@@ -11,22 +11,27 @@ disrupting another human or agent.
 
 ## Connect outside the repository
 
-This skill does not configure MCP. The user must add the URL and authorization
-header from `worktree-control config mcp` to the client's private MCP
-configuration. Worktree Control was previously named Worktree Switcher, so an
-existing client may still list the same tools under a `worktree-switcher`
-server name; the tool names are unchanged.
+Use the host-configured `worktree-control` MCP server. Some clients still
+list it under its former name, `worktree-switcher`, with the same tool names.
+The host operator manages the endpoint and credentials in private client
+configuration.
 
-Never ask the user to put that output in `AGENTS.md`, `CLAUDE.md`, source files,
-logs, issues, or chat. If the Worktree Control tools are unavailable, say so
-and follow the repository's normal development instructions. Do not invent an
-endpoint or token.
+If the session has no Worktree Control MCP tools, report “The worktree-control
+MCP server is not connected in this session” in the user's language and stop
+the WTC operation. CLI commands such as `worktree-control project list` and
+`worktree-control knowledge projects` are not substitutes for MCP, even for
+read-only operations. Never ask the user or a secret-entry tool for
+`WORKTREE_CONTROL_TOKEN`, `WORKTREE_CONTROL_KNOWLEDGE_TOKEN`, or any other
+WTC token. Do not retrieve credentials or run `worktree-control config mcp`
+to work around missing tools.
 
 ## Check the controller without exposing credentials
 
 When the user asks why MCP is unavailable and the local CLI exists, you may run
 `worktree-control service status`. This is read-only and does not print the
-browser pairing token or MCP bearer token.
+browser pairing token or MCP bearer token. A listed MCP endpoint describes
+the controller configuration. If the tools are missing from this session,
+report the missing connection to the host operator.
 
 Do not install, uninstall, stop, or restart the user service unless the user
 explicitly asks for that lifecycle change. Do not run `service url` as a
@@ -222,8 +227,9 @@ is unchanged. The error `run_directory_unavailable` means that the run never
 started because no directory could be created.
 
 Do not bypass an available managed test preset by starting the same command in
-a terminal. If test-queue tools are unavailable, follow the repository's own
-finite verification command and host resource policy.
+a terminal. If this session has no Worktree Control MCP connection, report it and
+stop. If only the test-queue tools are missing, follow the repository's own
+finite verification instructions and host resource policy.
 
 Newer controllers accept `responseMode: compact` for `run_test`. Follow a
 pending project or run cursor with `wait_for_status_change` (10-second default,

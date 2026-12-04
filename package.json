@@ -70,6 +70,7 @@
     "start": "node dist/cli/index.js start",
     "smoke:package": "node scripts/package-smoke.mjs",
     "test": "vitest run",
+    "test:cli-mcp-guidance": "vitest run src/cli/project-management.test.ts src/server/installation-token-transports.test.ts",
     "test:watch": "vitest",
     "test:godot-web-cleanup": "vitest run --maxWorkers 1 src/server/godot-web.test.ts src/server/modules/godot-web src/server/modules/lifecycle/project-lifecycle.test.ts src/server/test-job-manager.test.ts",
     "typecheck": "tsc --noEmit",

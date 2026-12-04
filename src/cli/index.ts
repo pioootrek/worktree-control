@@ -700,7 +700,10 @@ async function printServiceStatus(manager: UserServiceManager, paths: ReturnType
   if (currentAccess) {
     writeCliLine(`Version: ${currentAccess.version}`);
     writeCliLine(`Dashboard: ${publicDashboardEndpoint(currentAccess)}`);
-    if (currentAccess.mcpEndpoint) writeCliLine(`MCP: ${currentAccess.mcpEndpoint}`);
+    if (currentAccess.mcpEndpoint) {
+      writeCliLine(`MCP: ${currentAccess.mcpEndpoint}`);
+      writeCliLine("If your session has no worktree-control MCP tools, report the missing connection to the host operator.");
+    }
     writeCliLine(`Logs: ${currentAccess.logDirectory}`);
     writeCliLine("Access URL: worktree-control service url");
     try {
