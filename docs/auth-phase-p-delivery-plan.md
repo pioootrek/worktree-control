@@ -183,6 +183,17 @@ operations, and eliminated old entry points. Report denominator 13 for newly
 migrated account/role operations and list the separately cleaned four mounted
 reads; do not inflate throughput by counting deletions as new operations.
 
+The ledger has a row for each of the 13 new operation IDs and separate rows
+for each of the four mounted-read cleanups. Each row records actual production
+lines added, removed and net, linked PRs and active calendar dates/days. Put
+shared runner, transport and dashboard changes in an explicit shared-cost row
+with the consuming operation IDs; count each changed line once, not once per
+consumer. Reconcile those rows with family totals. Report family PRs/days and
+production additions/removals per new operation using the denominator 13,
+alongside the actual rows, never as a uniform cost estimate. Overlapping
+per-operation dates are not summed into family elapsed days. Test/docs changes
+remain separate, and already-mounted cleanup does not inflate the denominator.
+
 CP asks whether one breaking release still holds and whether the remaining
 family cut is affordable. Provide remaining target operations and unresolved
 dependencies, never multiply one unusually easy family into a confident

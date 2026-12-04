@@ -43,7 +43,7 @@ for claims, test origin and worker assignment are the consumers to wire.
 ## D1c contract proposal
 
 Use the sole SQLite adapter to store coordination ID, secret verifier, trusted
-actor identity, credential path/ID/generation, session generation, creation,
+actor identity, a discriminated authority binding, session generation, creation,
 first qualifying use, last persisted qualifying activity, expiry and closed
 state. Schema structure is separate from fresh/upgrade data acts; there are
 no migrated legacy owners. The session table is fenced and quarantined from
@@ -52,10 +52,61 @@ not expand the known fence interruption problem.
 
 An unpredictable session secret is shown once; store only its verifier.
 Possession is necessary but never sufficient: every request also needs current
-authentication, its original identity/generation and current grants. An
+authentication, its original binding/generation and current grants. An
 account's second token cannot resume the first token's session. Rotation,
 disable, generation change, expiry or explicit close invalidates it. No
 mutation takes the session ID or owner from its business payload.
+
+### Credential and local-operator bindings
+
+The credential branch stores the original accepted path, credential ID and
+generation. Anonymous open mode already uses `anonymous-installation` and
+its policy-derived generation in `installation-verifier.ts`; reuse that
+identity, not an invented agent identity. Token and better-auth bindings use
+their existing verifier identities without changing credential authentication.
+
+The online unix operator has no credential. Add an explicit `local_operator`
+binding with installation ID, actor `operator`, `via: unix`, active mode and
+the installation authentication-policy generation. These are server-resolved
+facts, read under the same admission as the session. They are neither a token
+nor the reserved provenance row from S2. Presenting the session secret must
+also pass the live private unix boundary at initial admission and release.
+TCP, browser, MCP and a lock-held offline context cannot present this binding,
+even when they have full authority. An ordinary unix reconnect or controller
+restart may resume the same unexpired session when all binding facts match
+and the new live boundary is valid; no old socket is itself authority.
+
+Policy-generation change or a change of **active** mode permanently invalidates
+the local binding. A stored pending mode choice alone has the existing effect
+of taking effect at the next controller start. Before any normal admission,
+startup must invalidate all persisted bindings that mismatch its activated
+mode/policy generation. Invalidation is durable and never reversed, so changing
+mode A→B→A cannot revive an old A session. In-process generation changes use
+the same invalidation boundary. If invalidation cannot commit, admission stays
+closed. This is bounded by the coordination-store capacity and uses S1's sole
+owner/fence protocol; it creates no second lifecycle or connection owner.
+
+D1c-1 explicitly amends `CoordinationSessionRef`: retain ID/session generation
+and replace the credential-only member with the discriminated binding above.
+Copying, mint-baseline equality, revalidation, resolver relation snapshots,
+claim-holder and run-origin comparisons all compare the complete binding;
+no wildcard/null-credential equality. Credential-backed refs still require
+an exact verifier identity match. The unix mint path gets its own trusted
+session reader because it bypasses `CredentialVerifier`; its credential
+baseline remains null. Neither a session nor `StoredPrincipal(operator)`
+supplies credential/provider evidence. `intent_origin` still requires its
+existing real credential proof: this change does not invent an operator
+credential to satisfy it. Any later operator intent-lookup support needs an
+explicit D3-7 contract decision, while ordinary claim ownership uses the
+coordination binding. No legacy claim ownership is adopted by the new shape.
+
+Offline commands retain their existing lock-based authority and do not resume
+an online unix coordination session. CLI `session open/renew/close` in this
+proposal uses the running controller's unix path; an unavailable controller
+is an explicit refusal, not a fallback that changes the binding. Record that
+online-only coordination choice and the reference-shape amendment in the
+D1c contract review before mounting; it is not an implicit change to the
+catalogue's broad CLI surface or authority for unrelated offline operations.
 
 `coordination.open` creates an independent session and secret after admitted
 validation. Its retained receipt contains identifiers only. Lost delivery of
@@ -101,7 +152,7 @@ foreign keys. Deleting a session row cannot delete claims or accepted jobs.
 | Surface | Presentation and lifecycle |
 | --- | --- |
 | Browser | One session per tab, secret in tab storage as specified by OPEN-2. Reload may continue the same still-valid session. Opening a second tab creates a new session; copied IDs alone give nothing. Existing origin/CSRF/cookie and release checks precede any session write. |
-| CLI | Explicit `session open` writes a private file bound to installation and credential identity; `session close` removes it after confirmed close. Reject symlinks, unsafe ownership/mode and wrong installation. File content is never a CLI argument or diagnostic. Lock-first offline commands remain full-authority operations; they do not borrow a network session or create resumable offline idempotency state. |
+| CLI | Explicit online `session open` writes a private file bound to installation and the discriminated authority binding (local operator on unix); `session close` removes it after confirmed close. Reject symlinks, unsafe ownership/mode and wrong installation. File content is never a CLI argument or diagnostic. Lock-first offline commands remain full-authority operations; they do not borrow an online session or create resumable offline idempotency state. |
 | MCP | Initialize creates a coordination binding automatically, without a public `coordination_open` tool. Proposed opaque `Mcp-Session-Id` handle is a secret presentation, mapping to an internal coordination ID and verified with the bearer on every request. DELETE closes that binding; disconnect alone does not. Per-request SDK owners still dispose after each response. |
 | Worker | Assignments bind to a durable coordination session established by the worker protocol. Assignment/report wiring belongs to the worker family, after D1c; an arbitrary report cannot pick a session. |
 
@@ -219,6 +270,13 @@ No claims, test cancellation or worker report family mounts before D1c is done.
 Use existing operations boundary/installed-artifact and MCP diagnostics
 presets, new narrowly scoped session tests and docs validation through WTC.
 After schema changes run full check/build and all provider proof shards.
+
+Include online unix operator open/renew/close and claim-ownership positive
+cases; wrong installation, cross-listener/offline presentation, another unix
+session, listener loss before release, policy-generation changes and active
+mode A→B→A negative cases. Prove valid same-policy reconnect/restart resumes
+without an invented credential, and closed/expired bindings never revive.
+Test anonymous open mode separately against its existing verifier identity.
 Test each phase with one manual clock and then actual HTTP/SDK clients; fake
 clock success is not a real-client certificate. Record operation outcomes,
 source SHA and `observed_match`, not only a green process exit.
