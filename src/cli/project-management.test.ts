@@ -222,7 +222,7 @@ describe("project management CLI", () => {
     }
   });
 
-  it("asks for the installation token when a token-mode controller is running", async () => {
+  it("directs agents to MCP when the token-mode controller requires a credential", async () => {
     const dataDirectory = temporaryDirectory("worktree-control-cli-token-data-");
     const stateDirectory = temporaryDirectory("worktree-control-cli-token-state-");
     const paths = resolveAppPaths(dataDirectory, stateDirectory);
@@ -239,7 +239,7 @@ describe("project management CLI", () => {
     const previous = process.env.WORKTREE_CONTROL_TOKEN;
     delete process.env.WORKTREE_CONTROL_TOKEN;
     try {
-      await expect(openProjectGateway(paths, "en")).rejects.toThrow("Set WORKTREE_CONTROL_TOKEN");
+      await expect(openProjectGateway(paths, "en")).rejects.toThrow(/Set WORKTREE_CONTROL_TOKEN.*worktree-control MCP server.*Never ask the user/);
     } finally {
       if (previous !== undefined) process.env.WORKTREE_CONTROL_TOKEN = previous;
     }
