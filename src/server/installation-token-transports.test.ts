@@ -233,7 +233,7 @@ describe("installation token mode across transports", () => {
     const create = (environment: Record<string, string>, key: string) => f.cli("knowledge", ["create_task", "--json", JSON.stringify({
       projectId: f.project.id, title: "Protected", description: "Token mode", idempotencyKey: key,
     })], environment);
-    await expect(create({}, "missing")).rejects.toThrow("WORKTREE_CONTROL_KNOWLEDGE_TOKEN");
+    await expect(create({}, "missing")).rejects.toThrow(/WORKTREE_CONTROL_KNOWLEDGE_TOKEN.*worktree-control MCP server.*Never ask the user/);
     await expect(f.cli("identity", ["list-agents"])).rejects.toThrow("WORKTREE_CONTROL_OWNER_TOKEN");
     const forged = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
     await expect(create({ WORKTREE_CONTROL_TOKEN: forged }, "forged")).rejects.toThrow("invalid_credential");
