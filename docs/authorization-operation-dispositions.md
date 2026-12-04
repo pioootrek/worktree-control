@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-11-22"
+last_reviewed: "2026-12-04"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -8,8 +8,8 @@ status: "active"
 # Authorization operation dispositions
 
 **Accepted. It describes an unreleased breaking change.** Review `ce8aa214`
-is applied and the focused re-review accepted it. Nothing in the product follows
-this page yet. It is the slice 1 deliverable that
+is applied and the focused re-review accepted it. The integration branch has begun mounting this target; section 10 records
+the delivered foundation and the remaining work. It is the slice 1 deliverable that
 [the authorization contract](authorization-contract.md) lists under "Not
 implemented": the disposition of every operation that exists today.
 
@@ -1790,108 +1790,77 @@ proves mutation, release and replay through the real adapter stack. The legacy
 paths write the same tables but share no idempotency records.
 
 
-A proposal, not a decision. It reproduces the ordering of review `ce8aa214`.
-Treat the catalogue as a draft inventory, not as a single implementation pull
-request or a fixed final count. Split pull requests by security boundary rather
-than equal row count. The lead's estimate for the whole of slice 4 is 30 to 40
-pull requests. It extrapolates from slice 3, whose steps C1 to C4 were planned
-as four pull requests and took eleven; it is not a measurement. It replaces an
-earlier aim of 12 to 15.
+### Revision 5: accepted delivery order and phase P
 
-State on 2026-11-17: item 1 (#129), slice 2 (session freshness, #133) and
-steps C0 to C4 of slice 3 (projects, roles and the fence) are merged. Slice 3's
-gate report and documentation (C5) are not. Slice 3 is on the branch
-`integration/auth-unification`. It left two unmounted SQLite adapters: the
-grants snapshot, and a resolver for the `registration` and `project` kinds
-only. That was the slice-3 baseline. D1a now wires them for `session.describe`
-on API, unix, worker, MCP and the lock-first CLI; other operations remain unmounted.
+The owner accepted the changed order on 2026-11-28 (Knowledge reply
+`27a4e509-7d6f-41e3-aa6e-74f6444145dc`) and authorized phase P on 2026-12-04
+(reply `d569eef1-f700-4708-b3ab-8df513493ded`). This replaces the earlier
+D1c/D3/E/F ordering. The mounted-foundation descriptions above describe the
+integration baseline; they are not a claim that the old paths have been removed.
 
-Item 2 is split by what each consumer needs, in this order (a proposal, plan
-revision 3 in task 040062b4):
+The [phase P package](auth-phase-p-plan.md) contains four implementation
+proposals. Their exact protocols and tuning remain proposals until accepted;
+the following order and family-removal rules already come from revision 5.
 
-- the read path: the credential verifier, the trusted TCP, unix, MCP and
-  offline boundaries, bootstrap, and one synchronous runtime eligibility
-  predicate for provider sessions. It uses the grants snapshot and resolver
-  that exist;
-- then the four reads of item 3 (`session.describe`, `project.list`,
-  `project.status`, `project.worktrees`);
-- then the bounded synchronous idempotency store with restart repair (D1b,
-  done: schema step 53, the SQLite adapter, the fingerprint key file, bounds
-  without early eviction, restart repair and the quarantine's invalidation; the
-  controller composes it);
-- then the one retained Knowledge write of item 3 (D2b, done:
-  `knowledge.create_thread`, the first mounted operation that declares
-  `retain`);
-- the coordination-session lifecycle, before item 7 and before any cancel or
-  worker report.
+| Step | Scope | Prerequisite |
+| --- | --- | --- |
+| P | D1c lifecycle plan; D3 family order, completion and test/measurement budgets; fence fix with red team and old-epoch decision; operator principal design; this documentation PR | owner start, recorded 2026-12-04 |
+| S1 | Fence fix as an integration schema step; preserve failure cause | accepted P(c) |
+| S2 | Operator principal and method; knowledge.create_thread attribution | accepted P(d); schema allocation coordinated after S1 |
+| D1c | Coordination-session lifecycle | accepted P(a); production durable writes after S1 |
+| D3-1 | Accounts/tokens/project/admin roles, including the grant writer; remove old paths of this family and already-mounted operations, with named exceptions | S1 and S2 |
+| CP | Owner checkpoint on actual PRs, days and production additions/removals per operation; whether one breaking release still holds | complete D3-1 |
+| D3-2 onward | Remaining families in the accepted D3 plan, each with its own removals and browser data access | CP |
+| E | One shell and descriptors; removal of mode/prefix gating and named shell deferrals | D3 |
+| F | Legacy conversion/removal, consolidated migrations, rehearsals and release | E and release blockers |
 
-1. Contract integration prerequisites: the reviewed deltas of section 1.2,
-   admission interfaces for asynchronous work, expected-transition receipts and
-   the secret-safe retention design. No production family yet. Done in #129,
-   except coordination sessions, which belong to item 2.
-2. Production adapters and bootstrap: credential verifier, active-grants
-   snapshot, typed and versioned resolver, bounded synchronous idempotency store
-   with restart repair, coordination-session lifecycle and the trusted TCP, unix,
-   MCP and offline boundaries. Depends on slices 2 and 3; new RBAC and session
-   state is fenced and quarantined from its first migration. The idempotency
-   store is done (D1b). Its records are quarantined (invalidated) but not
-   fenced until the fence repair `13e00db3`, an accepted deviation of
-   [the contract](authorization-contract.md#accepted-deviations).
-3. First vertical family: `session.describe` plus `project.list`,
-   `project.status` and `project.worktrees`, through the shared HTTP adapter,
-   unix, MCP and CLI. This proves zero-role visibility, per-item authorization,
-   projections, asynchronous discovery and transport parity. Include a real
-   retained Knowledge write as a small follow-on pull request to prove mutation
-   and replay; read-only success is not enough to certify the adapter stack.
-4. Knowledge content CRUD, then attachments and context exports in a separate
-   pull request. Archive and restore stay under `project:manage`, and approval
-   under fresh human authorization.
-5. Account and token administration and project and admin role management, with
-   bootstrap and lost-admin recovery and specialized provider integration. Split
-   token delivery from role changes if review size warrants it.
-6. Project create, archive, restore and registration attach, detach and move,
-   including two-project authorization and expected-transition receipts.
-7. Claims and the coordination-session consumers.
-8. Runtime start, restart, stop, switch and force stop, including process
-   ownership, capacity and multi-effect rechecks.
-9. Configuration, profile and preset operations, with structure and value
-   separation and reservation protection.
-10. Local test enqueue, read, cancel, history and metrics plus the I1 lookup and
-    proof; administrative stop and recovery may be a separate pull request.
-11. Storage, capacity and settings, diagnostics, Godot and SSE. Split SSE and
-    Godot if this exceeds one focused review; each has distinct background and
-    release boundaries.
-12. Vault read, write, audit and key recovery integration, including encrypted
-    retention and registration mapping and AAD preservation.
-13. User schedules and artifacts and Knowledge transfer, following the owner's
-    answers to questions A and B (`17802524`).
-14. Installation backups, restore, rebind and the recovery handoff.
-15. Remote submitter operations and the worker protocol and recovery; split
-    submitter versus executor integration if necessary, but verify their joint
-    dispatch contract before acceptance.
+D1c and D3-1 do not depend on each other. P(b) proposes D3-1 first to measure
+one complete family; D1c still precedes claims, cancellation and worker-report
+consumers. The old item numbers remain references to operation families, not
+a mandate to implement Knowledge before account/role administration.
 
-Dependency notes.
+The section-10 item identifiers below retain their original scope. They are
+distinct from the numbered behaviour changes elsewhere on this page and do
+not prescribe execution order; the revision-5 table above does that.
 
-- Ordering after the first vertical family can vary with dependencies. Do not
-  migrate workers before durable requester and session and lifecycle semantics
-  exist, or secret-bearing mutations before the receipt design exists.
-- Family pull requests replace all relevant adapters and remove duplicate
-  authority paths together, and stay unreleased until the breaking-release gates
-  pass. Scope the unmounted guard deliberately during integration rather than
-  deleting its protection globally. Minimal dashboard migration is still a
-  release dependency in slice 5.
-- Hard prerequisites. Before the first family mounts, require real resolver,
-  grants and verifier adapters and the complete transport boundary. Before the
-  first retained write, require the store adapter. Before the first claim,
-  cancel or report, require coordination sessions. Do not ship fixture adapters
-  or transport-local authorization. Beyond these three, no foundation has to
-  land before the first family: mount the four reads as soon as their
-  prerequisites exist, so that a design error shows on four reads and not on
-  twelve families.
-- Future verification must exercise actor by mode by listener by role, hidden and
-  missing resources, revocation during waits, effects, replay and streams, and
-  ownership and cleanup. No such verification was run for this page.
+| Item | Family or foundation scope |
+| --- | --- |
+| 1 | Contract extensions, admission, expected transitions and secret-safe retention |
+| 2 | Production adapters and bootstrap: verifier, grants, resolver, idempotency and coordination-session lifecycle |
+| 3 | First vertical family: session.describe, project.list, project.status, project.worktrees and the retained knowledge.create_thread proof |
+| 4 | Knowledge content, approval, attachments and context exports |
+| 5 | Accounts, token administration, project/admin roles, bootstrap and lost-admin recovery |
+| 6 | Project create/archive/restore and registration attach/detach/move |
+| 7 | Claims and coordination-session consumers |
+| 8 | Runtime start/restart/stop/switch/force-stop and process ownership/capacity |
+| 9 | Configuration, profiles and presets, with separate structure/value operations |
+| 10 | Local test enqueue/read/cancel, history, metrics, administrative recovery and intent lookup/proof |
+| 11 | Storage, capacity/settings, diagnostics, Godot and events/SSE |
+| 12 | Vault read/write/audit/key recovery, encrypted retention and mapping/AAD |
+| 13 | User schedules, artifacts and Knowledge transfer |
+| 14 | Installation backups, restore/rebind and recovery handoff |
+| 15 | Remote submitter operations, worker protocol and recovery |
 
+A family is done only when its old MCP tools, HTTP routes, CLI paths and
+credentials are removed in the family's own step set. Both dashboards' data
+access moves with the family; layout stays unchanged. Each surviving old path
+has a name, a deleting step and a reason. The merge record reports production
+lines added, removed and net. A new mount alone is not completion.
+
+P(b)'s [delivery plan](auth-phase-p-delivery-plan.md) specifies the proposed
+remaining order, first-family cut, per-family test budget and CP ledger. Its
+named deferrals place legacy create_thread in the Knowledge family, the
+aggregate dashboard endpoint and event stream in the system/events family,
+and enumerate the existing release blockers and smaller D2b residues. After
+S1, that plan must explicitly revisit usage recording on the new surface.
+
+The gate remains managed verification on the exact source, final-head Verify,
+independent review, shared review and lead critical review; security-bearing
+changes receive the dedicated attack and re-check. Integration builds use
+isolated synthetic/released-baseline fixtures. The per-run real-backup
+inspection exception in AGENTS.md is separate and never authorizes
+upgrade apply on real data. Every merge is a reviewed merge commit; main and
+release/cutover require the owner's word.
 
 ## Appendix: matrix open questions
 

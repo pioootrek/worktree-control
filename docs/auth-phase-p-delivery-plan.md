@@ -1,0 +1,231 @@
+---
+audience: "owner, implementers and reviewers of auth unification"
+last_reviewed: "2026-12-04"
+source_of_truth: "P(b) D3 delivery proposal implementing the owner-accepted order of revision 5"
+status: "reference"
+---
+
+# P(b): deliver and remove one operation family at a time
+
+This proposal makes revision 5 executable. The accepted order and removal
+rule come from Knowledge reply `27a4e509-7d6f-41e3-aa6e-74f6444145dc`.
+The cuts and budgets below are proposals, not elapsed-time measurements or
+authorization to implement the next stage. Baseline: `fcaa3ea4`, schema 53,
+five mounted registry operations out of the 150-operation target inventory.
+All five still have old paths. The old 30–40-PR estimate did not estimate the
+remaining families and must not be used as a delivery promise.
+
+## Sequence and family boundaries
+
+First accept P(c)/P(d), then S1 fence repair and S2 operator authorship.
+Recommend D3-1 next, to measure an entire migrated family and exercise grant
+creation. D1c can follow it; it has no dependency on D3-1 and may be brought
+forward if a concrete session consumer demands it. D1c still precedes claims,
+cancel/ownership consumers and worker reports. CP follows completed D3-1,
+before committing to the rest of the family sequence below.
+
+The section-10 item numbers remain identifiers, not execution order. Each
+family includes its operations on every allowed surface, application wiring,
+both dashboards' data access, removal of old paths, and its own gate. Splitting
+a family into PRs does not defer its removal to the end of the release.
+
+| Delivery | Dispositions item / scope | Prerequisites | Primary risk / removal obligation |
+| --- | --- | --- | --- |
+| D3-1 | 5: accounts, token delivery, project roles, admin roles; remove old paths of already-mounted reads | S1, S2 | grant writer and lost-admin recovery; old identity/admin and project-read callers |
+| CP | Owner checkpoint on completed D3-1 | D3-1 measured | choose continuation, revise cut or reconsider one breaking release |
+| D1c | Coordination sessions, item 2 remainder | S1/S2 schema coordination; its own accepted plan | durable binding and expiry; preserve existing request budgets |
+| D3-2 | 4: Knowledge content, approval, then attachments/context exports | D3-1 | ID grammar in create/Hub import; old Knowledge MCP/HTTP/CLI removal including create_thread |
+| D3-3 | 6: projects and registration create/archive/restore/attach/detach/move | D3-1 | one project identity, two-project access, port selection, transition receipts |
+| D3-4 | 7: claims | D1c, D3-3 | session ownership, availability bound, no permission from possession of a claim |
+| D3-5 | 8: runtime lifecycle and metrics | D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
+| D3-6 | 9: configuration, profiles and presets | D3-4/5 | structural/value split, secret-safe receipts, reservation protection |
+| D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
+| D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
+| D3-9 | 12: Vault | D3-3/6, secret delivery contract | ciphertext grants confer no authority; preserve AAD and mapping semantics |
+| D3-10 | 13: user schedules/artifacts and logical transfer | Knowledge, grants, safe file delivery | operator-owned schedules invisible to accounts; imported history never authorizes |
+| D3-11 | 14: installation backups/restore/rebind | S1, earlier authority/state adapters | post-shutdown completion authority and restore handoff; old backup adapters |
+| D3-12 | 15: remote submitters and worker protocol/recovery | D1c, D3-7/9/11 as used | separately authorized requester/executor, generation-bound work, open-mode exposure acknowledgement |
+| E | Slice 5: common shell, descriptors and remaining named shell deferrals | all families | remove mode/prefix UI gating; no remaining duplicate family API |
+| F | Slice 6: legacy conversion/removal, consolidated schema, upgrade rehearsals, release | E and all release blockers | immutable released baselines, one-way migration, owner-authorized release/cutover |
+
+Items may need more than one PR, particularly attachments, streams, Vault and
+backups. Cut on an authorization or effect boundary, never by equal row count.
+If dependencies discovered in a family change this order, record the exact
+dependency and revised removal owner before starting the conflicting work.
+
+## Definition of done for every family
+
+1. List target operation IDs and map **every** old MCP tool, raw HTTP route,
+   CLI command, background caller, credential type and browser accessor to its
+   replacement, named deferral or intended removal. Use section 5's inventory
+   and source search, not just tool names. Each allowed transport shares the
+   runner and application operation; transport DTO conversion adds no policy.
+2. Exact input bounds and output allowlists are implemented and covered. The
+   runner authorizes before effects and again at required rechecks/release.
+   Keep one eligibility policy; grant/token revocation, project remapping,
+   stale session, archived/parentless resources and retained replay get negative
+   controls with their exact reasons. Every neighbour-checklist row maps to an
+   executable assertion or a named deferral.
+3. Dashboard and AccountDashboard data access use the new operations for the
+   family; i18n, accessibility, reading flow and layout stay intact. Browser
+   tests exercise both, including refused access and refresh. Delegate any
+   actual GUI code/review to an eligible model; this plan specifies data
+   contracts only. A descriptor is a hint, never a permission check.
+4. Delete obsolete production paths and their live callers within that family.
+   Test the old path is absent/terminally refused and cannot fall through to a
+   broader legacy authenticator. Narrow import guards deliberately, never
+   delete the global guard to make a mount pass. No compatibility alias is
+   silently carried into the breaking release.
+5. Managed verification has source attribution, the final PR head has green
+   Verify, independent review and security attack/recheck as applicable, and
+   the lead has read the complete production diff. Report production lines
+   added and removed **separately and net**, tests/docs separately, along with
+   operation IDs and every surviving named deferral.
+
+No family is done solely because it mounted new operations. Branch/PR
+acceptance is distinct from release readiness and real-host validation.
+
+## D3-1: first measured family
+
+The 13 target operations are `account.create`, `account.enroll`,
+`account.list`, `account.get`, `account.disable`, `account.recover`,
+`account.token_issue`, `account.token_revoke`, `role.grant`, `role.revoke`,
+`role.list`, `admin_role.grant`, `admin_role.revoke`. Verify their flags against
+section 3.11: token delivery, provider enrolment and fresh human authority are
+not interchangeable. Full-authority open/token/operator behaviour comes from
+the common contract; do not make a new scoped-token exception in token mode.
+
+| Proposed PR | Work and deletion | Acceptance boundary |
+| --- | --- | --- |
+| D3-1a | Principal/owner conversion and continuity readers; account list/get/create/disable; both account data clients | S1 tuple version and S2 authorship preserved; disabled identities fail live/replay; owner→human data act explicit, not relabelled history |
+| D3-1b | Project/admin role grant/revoke/list plus atomic last-admin protection; replace old role writers/readers | create an agent, grant project role and perform authorized knowledge.create_thread via installed artifact; revoke and prove denial; concurrent last-admin changes |
+| D3-1c | Token issue/revoke and once-only delivery; delete old owner/worker token issuance and acceptance for this family | lost secret answer gives receipt/no replayed secret, revoked generation fails, no credential fallback or duplicate admin path |
+| D3-1d | Enrolment/recovery and specialized provider integration with local operator recovery | fresh-login requirements, wrong subject, factor changes, last-admin recovery; safe completion after authority changes |
+| D3-1e | Remove old paths of mounted reads, finish browser migration and family gate/measurement | removed session/project read paths; exact named residuals below; cross-mode installed matrix and two dashboards |
+
+This five-PR cut is a planning hypothesis. Tight code dependencies may require
+splitting a row into two green PRs; record that before dispatch. If the family
+exceeds six PRs, or two calendar weeks from its first implementation assignment,
+hold an early scope checkpoint instead of silently consuming an unbounded
+budget. These are review thresholds, not promises or execution timeouts.
+
+Each PR must be green with its own removal set. For temporarily shared routers,
+name the remaining operation and delete only its family dispatch cases; do not
+remove a module still needed by an explicitly deferred family. Grant writing
+must be in the first measured family; a raw fixture INSERT does not prove it.
+
+The grant/write proof in D3-1b needs a normally issued agent credential. Move
+the minimal `account.token_issue` path from D3-1c into that PR if an existing
+supported issuer cannot satisfy the new contract without preserving a removed
+credential path. Do not substitute fixture insertion or defer the proof until
+the family gate. D3-1c then completes delivery/revocation and removes the
+remaining issuance paths; report the actual cut in the measurement ledger.
+
+## Explicit deferrals and exclusions
+
+| Old path / unfinished obligation | Why it remains | Deleting or resolving step |
+| --- | --- | --- |
+| Legacy Knowledge create_thread tools and `/api/knowledge` dispatch case | shared legacy Knowledge router and its clients | D3-2, alongside the full Knowledge data client; do not call it deleted at D3-1 |
+| Aggregate `/api/dashboard` and its browser snapshot accessor | still serves fields of later runtime/configuration/test/storage families | D3-1 replaces project-read use with registry projections; each family removes its fields/callers; D3-8 deletes the final aggregate endpoint |
+| Legacy `/api/events` and browser event source | event stream spans several not-yet-migrated families | D3-8 implements events.subscribe and removes it; earlier families use their new reads for refresh, not its payload as authority |
+| Remaining legacy `/mcp` router and non-migrated descriptors | families still in migration; no proxy aliases from new tools | remove descriptors per family; E removes the empty router, F removes the legacy mode and startup conversion |
+| Old current-user/owner projection needed by legacy Knowledge/Vault readers | deleting account administration does not yet delete every content reader | D3-2 and D3-9 migrate those readers; D3-1 inventories and denies any obsolete credential they would otherwise accept |
+| `owner` kind and fence owner-continuity readers | must convert with account authority, not only change a label | D3-1a, in one versioned data/reader transition; historical author IDs stay |
+| Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
+| Intent origin lookup and proof (`6d680061`, deferred D2) | first real cancellation/recovery consumer | D3-7 |
+| Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
+| Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
+
+The deferral inventory is bounded by these deletion steps. Before D3-1e is
+accepted, replace module-level names with the exact source dispatch cases and
+browser call sites found on its implementation head. A newly discovered old
+path cannot disappear from accounting because it was absent in this plan.
+
+## Test budget and execution policy
+
+The following are planned per-family verification envelopes, not benchmark
+results and not permission to increase WTC timeouts. Avoid repeating a full
+unchanged suite after a docs-only amendment; record which evidence is reused.
+All commands use managed presets, one heavy job at a time.
+
+| Family group | Focused tests during implementation | Mandatory final gate / budget accounting |
+| --- | --- | --- |
+| D3-1 accounts/roles | runner/identity/role negative matrix and each changed provider boundary | full node:check (configured 1800s ceiling), build, installed artifact, both dashboards; three provider proof shards after schema changes |
+| D3-2 Knowledge | content/approval, attachments/exports as separate focused groups | check/build, installed authorization matrix, two dashboard flows, docs; record large-payload test cost separately |
+| D3-3 projects | mapping/transition/resolver and port-selection tests | check/build, installed matrix, project creation/move UI; provider shards if schema changes |
+| D3-4/5 claims/runtime | session/lease races, exact expiry, process ownership and capacity fixtures | check/build, installed matrix, managed runtime UI in synthetic environment; each actual process test marked heavy |
+| D3-6 configuration | structure/value projections and secret receipts | check/build, installed matrix, profile/config UI |
+| D3-7 tests | queue/cancel/intent/release outcomes and diagnostics | check/build, installed matrix and two test views; do not replay unrelated remote reboot acceptance |
+| D3-8 system/streams | waiter/event cancellation, cache admission, bounded aggregates; Godot separately | check/build, installed matrix, event/live-refresh UI; actual external tooling checks explicitly scoped |
+| D3-9 Vault | crypto/AAD/grants/retention and restore boundary | check/build, installed matrix and Vault data flow; no real secrets |
+| D3-10 schedules/transfer | owner isolation, artifact delivery, imported history and ID grammar | check/build, package transfer fixtures, both relevant dashboards |
+| D3-11 backups | interrupted restore and handoff, old-format baseline fixtures | check/build, package backup/restore acceptance, synthetic recovery only |
+| D3-12 remote | requester/executor/session assignment, rotation and recovery | check/build, installed worker matrix, open non-loopback acknowledgement; distinguish isolated fixtures from later approved real worker trial |
+
+For each PR budget **one** targeted run while stabilizing and **one** final
+full gate once the head is stable; failures or changed code justify more, not
+automatic repetition of every historical acceptance. Use `node:test:fast`
+for the fast tier when applicable. Full `node:check` remains the PR gate, not
+the older 900-second `node:test` preset as its substitute. Most other existing
+presets have a 900-second ceiling: discover the actual binding each time. If
+a suite exceeds it, split tests at meaningful boundaries/register appropriate
+presets; do not bypass WTC or alter guards. The ceiling is not estimated
+runtime. Record actual wall time, queue time, suite count, retries and failures
+for each family. Auth-provider proof shards are not silently credited to CI.
+
+## CP measurement and decision
+
+Start the ledger with D3-1a's first assignment and finish at the final merged
+family head. Include preparation, implementation, review and correction time;
+separate queue time and owner wait. List PR count, calendar days, human
+decisions, actual added/removed production lines, test/docs lines, new target
+operations, and eliminated old entry points. Report denominator 13 for newly
+migrated account/role operations and list the separately cleaned four mounted
+reads; do not inflate throughput by counting deletions as new operations.
+
+The ledger has a row for each of the 13 new operation IDs and separate rows
+for each of the four mounted-read cleanups. Each row records actual production
+lines added, removed and net, linked PRs and active calendar dates/days. Put
+shared runner, transport and dashboard changes in an explicit shared-cost row
+with the consuming operation IDs; count each changed line once, not once per
+consumer. Reconcile those rows with family totals. Report family PRs/days and
+production additions/removals per new operation using the denominator 13,
+alongside the actual rows, never as a uniform cost estimate. Overlapping
+per-operation dates are not summed into family elapsed days. Test/docs changes
+remain separate, and already-mounted cleanup does not inflate the denominator.
+
+CP asks whether one breaking release still holds and whether the remaining
+family cut is affordable. Provide remaining target operations and unresolved
+dependencies, never multiply one unusually easy family into a confident
+project estimate. Options are continue, reduce/re-cut scope, or change the
+release strategy; the owner chooses. No automatic release or continuation
+past this checkpoint is implied by approving P.
+
+## Release blockers and carried findings
+
+| Finding | Resolving step and proof |
+| --- | --- |
+| Unclean-stop fence (`13e00db3`) and hidden failure causes (`bed9dded`) | P(c), S1 matrix and safe cause preservation |
+| Operator writes recorded as installation/none | P(d), S2 provenance and stored/live distinction |
+| No project grant writer / no installed authorized agent write | D3-1b, use the public new operation then the retained Knowledge write |
+| Project-ID grammar create/Hub import and manual nonconforming-ID migration | D3-2; inspect before release, explicit operator mapping, never silently rename |
+| Vault ciphertext embeds grants | D3-9: retained ciphertext grants have no authorization effect |
+| Open worker listener off loopback | D3-12: explicit operator acknowledgement or refusal; no synthetic test certifies live exposure |
+| Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
+| HTTP read/query refusal outside admission (D2b-1) | D3-1e, mounted reads and all refusal delivery share final admission |
+| Already-aborted signal at re-admission (D2b-1) | D3-1b before first new mutation release; exact cancellation/no-effect assertion |
+| Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
+| Shutdown between content transaction and completion (D2b-2) | D3-1b installed retained write gate; outcome unknown or original result, never duplicate effect |
+| New-surface usage recording deferred | after S1, D3-1 plan addendum chooses bounded recording or explicit continued omission; passive auth must not create unreviewed security writes |
+| Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
+| Worker re-registration / generation-bound installation jobs | D3-12 |
+| Resume recovery fails without useful row/category | S1 diagnostics: bounded protected category, no secret rows in public errors |
+| No supported repair of fence-covered data | F operator runbook: explicit restore/quarantine only; a repair tool needs separate design, never ad-hoc SQL |
+| Maintenance-backup deletion missing | D3-11 retention/cleanup command design; operator-controlled, owned bounded files |
+| upgrade_backup_failed hides its cause / 0700 requirement | S1 diagnostics and F installed upgrade negative case |
+| Ordinary startup cost unmeasured | S1 measurement and F final released-baseline timing |
+| Provisional schema consolidation, legacy conversion, startup upgrade policy | F; released migration checksums frozen and rehearsed |
+
+The original MCP task's production evidence gaps remain separate acceptance
+work, mapped in [P(a)](auth-phase-p-sessions-plan.md). Completing a design or
+passing synthetic tests does not close them.
