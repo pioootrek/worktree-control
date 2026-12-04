@@ -1819,6 +1819,28 @@ one complete family; D1c still precedes claims, cancellation and worker-report
 consumers. The old item numbers remain references to operation families, not
 a mandate to implement Knowledge before account/role administration.
 
+The section-10 item identifiers below retain their original scope. They are
+distinct from the numbered behaviour changes elsewhere on this page and do
+not prescribe execution order; the revision-5 table above does that.
+
+| Item | Family or foundation scope |
+| --- | --- |
+| 1 | Contract extensions, admission, expected transitions and secret-safe retention |
+| 2 | Production adapters and bootstrap: verifier, grants, resolver, idempotency and coordination-session lifecycle |
+| 3 | First vertical family: session.describe, project.list, project.status, project.worktrees and the retained knowledge.create_thread proof |
+| 4 | Knowledge content, approval, attachments and context exports |
+| 5 | Accounts, token administration, project/admin roles, bootstrap and lost-admin recovery |
+| 6 | Project create/archive/restore and registration attach/detach/move |
+| 7 | Claims and coordination-session consumers |
+| 8 | Runtime start/restart/stop/switch/force-stop and process ownership/capacity |
+| 9 | Configuration, profiles and presets, with separate structure/value operations |
+| 10 | Local test enqueue/read/cancel, history, metrics, administrative recovery and intent lookup/proof |
+| 11 | Storage, capacity/settings, diagnostics, Godot and events/SSE |
+| 12 | Vault read/write/audit/key recovery, encrypted retention and mapping/AAD |
+| 13 | User schedules, artifacts and Knowledge transfer |
+| 14 | Installation backups, restore/rebind and recovery handoff |
+| 15 | Remote submitter operations, worker protocol and recovery |
+
 A family is done only when its old MCP tools, HTTP routes, CLI paths and
 credentials are removed in the family's own step set. Both dashboards' data
 access moves with the family; layout stays unchanged. Each surviving old path
