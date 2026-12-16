@@ -69,11 +69,26 @@ The existing envelope checksum covers the whole payload in schema order.
 Confirmation uses format 1 or 2 with the new checkpoint and final policy and
 owner. This keeps the receipt chain bounded across ordinary transactions.
 
-The pure classifier compares an observed checkpoint with at most 4096 bytes.
-The caller must independently establish that this is an ordinary opening.
-A pending maintenance, upgrade or restore operation excludes ordinary recovery.
-A prepared candidate still needs all independent checks and durable confirmation.
-The mounted reader continues to reject format 3. No writer emits it in S1-1.
+The caller supplies a `FenceObservation` independently of the witness. It
+contains the path binding, file identity, installation, epoch, policy, owner,
+restore ID and `pendingOperation`. An incomplete or unknown observation
+returns `observation`. Only `pendingOperation: "none"` allows inspection of
+the bytes. A pending maintenance, upgrade or restore operation returns
+`maintenance_pending`, `upgrade_pending` or `restore_pending` respectively,
+even when the witness is missing or matches the observed checkpoint.
+
+The classifier accepts at most 4096 bytes. It distinguishes missing, oversized
+and malformed input from a checksum mismatch. The only format 3 purpose is
+`ordinary`. A historical pending record returns `pending`, and one embedded
+as the base returns `unconfirmed_base`. The classifier rejects epoch reuse
+(`reused_epoch`), an announcement without preparation (`unprepared`), a
+prepared digest mismatch (`digest`) and a prepared E0 image (`old_epoch`).
+Other mismatches identify the field without returning its value.
+
+Only a matching confirmed checkpoint yields `current`. An exact prepared E1
+yields `prepared_candidate` and still requires independent checks and durable
+confirmation. These results remain internal. The mounted reader continues to
+reject format 3. No writer emits it in S1-1.
 
 ## Protocol
 
