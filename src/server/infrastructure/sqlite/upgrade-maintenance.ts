@@ -113,15 +113,16 @@ function recognize(path: string, database: Database.Database, schemaVersion: num
 /**
  * The supported sources of an upgrade to step 53 or above are the released 49
  * and a database whose marker a quarantine or establishment set to pending. A
- * trusted database completed at an intermediate schema (50 to 52) was built by
- * an unreleased integration build: it is disposable, and the target-only
+ * trusted database completed at an intermediate schema (from 50 to the one
+ * below the target: 50 to 52 at target 53, 50 to 53 at target 54) was built
+ * by an unreleased integration build: it is disposable, and the target-only
  * mapping and authority acts must not run on it a second time. It is refused
  * here, after recognition and before any proposal, plan file or backup. An
  * untrusted fence keeps its own next step, and a pending marker its proposal.
  */
 function refuseIntermediate(status: UpgradeStatus): void {
   if (status.state === "upgrade_needed" && status.marker === "complete" && status.target >= OPERATION_IDEMPOTENCY_VERSION
-    && status.schemaVersion > SECURITY_FENCE_SCHEMA_VERSION && status.schemaVersion < OPERATION_IDEMPOTENCY_VERSION) {
+    && status.schemaVersion > SECURITY_FENCE_SCHEMA_VERSION && status.schemaVersion < status.target) {
     throw new UpgradeError("upgrade_intermediate_schema", "none", false, "upgrade_needed");
   }
 }
@@ -332,7 +333,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
       // copy of the trusted record, and its bytes are the final preflight's.
       database = owner.enableVerifiedWrites(current => {
         try {
-          SecurityFence.registerUpgradeObserver(path, current, runReceipt);
+          SecurityFence.registerUpgradeObserver(path, current, runReceipt, version);
           if (sourceImage(path) !== image) throw new Error();
         } catch { throw new ReopenedDatabaseChangedError(); }
       });
@@ -343,8 +344,9 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     verified = true;
     configureDurability(database);
     // Steps, acts, marker and audit event commit together or not at all.
-    initializeSchema(database, owner.inspection.fresh, current => inspectSchema(current, version),
-      { target: version, acts: current => upgradeActs(current, plan, runReceipt, hash) });
+    // The upgrade epoch owner's only transaction: one fresh E1 for every fenced row the acts write.
+    SecurityFence.maintenanceTransaction(database, () => initializeSchema(database, owner.inspection.fresh, current => inspectSchema(current, version),
+      { target: version, acts: current => upgradeActs(current, plan, runReceipt, hash) }));
     committed = true;
     assertDurability(database);
     validateDatabase(database, version);

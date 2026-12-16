@@ -1,11 +1,15 @@
 import Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
 
 /** Test construction of old/corrupt/offline SQLite files, outside an application
- * owner. Covered rows still change their checkpoint; this no-op cannot publish
- * or confirm a witness. Production always uses the real owned observer. */
+ * owner. Covered rows still change their checkpoint (the historical triggers
+ * through their own random epochs, the step-54 triggers through a new random
+ * epoch per row); these stand-ins cannot publish or confirm a witness and own
+ * no transaction. Production always uses the real owned observer. */
 export function unmanagedFixtureDatabase(filename:string|Buffer=":memory:",options?:Database.Options):Database.Database {
   const database=new Database(filename,options);
   database.function("worktree_security_pending",()=>0);
+  database.function("worktree_security_epoch",(_observed:unknown)=>randomBytes(32).toString("hex"));
   return database;
 }
 

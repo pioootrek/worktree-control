@@ -1,4 +1,4 @@
-import type { SqliteExecutionBoundary } from "./security-fence";
+import type { SqliteExecutionBoundary, SqliteOperation, SqliteTransactionMode } from "./security-fence";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type Database from "better-sqlite3";
 
@@ -85,6 +85,7 @@ type State = "open" | "provider_closed" | "poisoned" | "closed";
 const fail = (code: ExclusiveConnectionErrorCode, message: string) => new ExclusiveConnectionError(code, message);
 const SUSPENDED: Suspended = Object.freeze({ kind: "suspended" });
 const isThenable = (value: unknown): value is PromiseLike<unknown> => !!value && typeof (value as { then?: unknown }).then === "function";
+const PREPARE: SqliteOperation = { kind: "prepare" }, PRAGMA: SqliteOperation = { kind: "pragma" }, ROLLBACK: SqliteOperation = { kind: "rollback" };
 
 /** Point-in-time admission state for drains and tests; carries no SQL or identities. */
 export interface AdmissionSnapshot {
@@ -314,7 +315,7 @@ export class ExclusiveSqliteConnection {
       prepare: (sql: string): BorrowedSqliteStatement => {
         if (facade.closed) throw fail("closed", "The provider connection was closed.");
         const borrow = this.#currentBorrow();
-        return borrowedStatement(this.boundary ? this.boundary.execute(() => this.#raw.prepare(sql),true) : this.#raw.prepare(sql), () => {
+        return borrowedStatement(this.boundary ? this.boundary.execute(() => this.#raw.prepare(sql), true, PREPARE) : this.#raw.prepare(sql), () => {
           if (facade.closed) throw fail("closed", "The provider connection was closed.");
           if (!borrow.active || this.#currentBorrow() !== borrow) throw this.#released();
         }, borrow.iterators, this.boundary);
@@ -599,7 +600,7 @@ export class ExclusiveSqliteConnection {
     if (this.#raw.open && this.#raw.inTransaction) {
       let ran=false;
       const rollback=()=>{ran=true;this.#options.rollback(this.#raw);};
-      try { if(this.boundary)this.boundary.execute(rollback,false);else rollback(); }
+      try { if(this.boundary)this.boundary.execute(rollback,false,ROLLBACK);else rollback(); }
       catch { if(!ran)try{rollback();}catch{/* Cleanup remains independent of lost authority. */} }
       if (this.#raw.inTransaction) {
         this.#state = "poisoned";
@@ -630,7 +631,8 @@ export class ExclusiveSqliteConnection {
 }
 
 function borrowedStatement(statement: Database.Statement, check: () => void, iterators: Set<IterableIterator<unknown>>, boundary?: SqliteExecutionBoundary): BorrowedSqliteStatement {
-  const execute = <T>(operation: () => T) => boundary ? boundary.execute(operation, statement.readonly) : operation();
+  const kind: SqliteOperation = { kind: "statement", source: statement.source };
+  const execute = <T>(operation: () => T) => boundary ? boundary.execute(operation, statement.readonly, kind) : operation();
   return {
     reader: statement.reader,
     all(parameters) { check(); return execute(() => statement.all(...parameters)); },
@@ -684,7 +686,7 @@ function coreFacade(
   backup: (destination: string, options?: Database.BackupOptions) => Promise<Database.BackupMetadata>,
   boundary?: SqliteExecutionBoundary,
 ): Database.Database {
-  const execute = <T>(operation: () => T, readonly = false) => boundary ? boundary.execute(operation, readonly) : operation();
+  const execute = <T>(operation: () => T, readonly: boolean, kind: SqliteOperation) => boundary ? boundary.execute(operation, readonly, kind) : operation();
   const checked = assert;
   assert = () => { checked(); boundary?.assert(); };
   const facade = {
@@ -693,15 +695,19 @@ function coreFacade(
     get name() { return raw.name; },
     get open() { return raw.open; },
     get inTransaction() { return raw.inTransaction; },
-    prepare(source: string) { checked(); return coreStatement(execute(() => raw.prepare(source),true), facade as unknown as Database.Database, checked, track, boundary); },
+    prepare(source: string) { checked(); return coreStatement(execute(() => raw.prepare(source), true, PREPARE), facade as unknown as Database.Database, checked, track, boundary); },
     transaction(fn: (...parameters: unknown[]) => unknown) {
       checked();
       const inner = raw.transaction(fn);
-      const guard = (variant: (...parameters: unknown[]) => unknown) => function guardedTransaction(this: unknown, ...parameters: unknown[]) {
+      // With a boundary, its transaction owner runs BEGIN, savepoints and
+      // COMMIT itself, so it observes how the transaction ends (better-sqlite3's
+      // wrapper would hide a failed COMMIT behind its own rollback attempt).
+      const guard = (variant: (...parameters: unknown[]) => unknown, mode: SqliteTransactionMode) => function guardedTransaction(this: unknown, ...parameters: unknown[]) {
         checked();
-        return execute(() => variant.apply(this, parameters), true);
+        return boundary ? boundary.transaction(mode, () => fn.apply(this, parameters)) : variant.apply(this, parameters);
       };
-      const variants = { default: guard(inner.default), deferred: guard(inner.deferred), immediate: guard(inner.immediate), exclusive: guard(inner.exclusive) };
+      // better-sqlite3's default variant is a plain (deferred) BEGIN.
+      const variants = { default: guard(inner.default, "deferred"), deferred: guard(inner.deferred, "deferred"), immediate: guard(inner.immediate, "immediate"), exclusive: guard(inner.exclusive, "exclusive") };
       const properties = {
         default: { value: variants.default }, deferred: { value: variants.deferred },
         immediate: { value: variants.immediate }, exclusive: { value: variants.exclusive },
@@ -710,8 +716,8 @@ function coreFacade(
       for (const variant of Object.values(variants)) Object.defineProperties(variant, properties);
       return variants.default;
     },
-    exec(source: string) { checked(); execute(() => raw.exec(source)); return facade; },
-    pragma(source: string, options?: Database.PragmaOptions) { checked(); return execute(() => raw.pragma(source, options)); },
+    exec(source: string) { checked(); execute(() => raw.exec(source), false, { kind: "batch", source }); return facade; },
+    pragma(source: string, options?: Database.PragmaOptions) { checked(); return execute(() => raw.pragma(source, options), false, PRAGMA); },
     function(...parameters: unknown[]) { assert(); (raw.function as (...values: unknown[]) => unknown)(...parameters); return facade; },
     aggregate(name: string, options: Database.AggregateOptions) { assert(); raw.aggregate(name, options); return facade; },
     loadExtension(path: string) { assert(); raw.loadExtension(path); return facade; },
@@ -732,7 +738,8 @@ function coreStatement(
   track: (iterator: IterableIterator<unknown>) => (() => void) | undefined,
   boundary?: SqliteExecutionBoundary,
 ): Database.Statement {
-  const execute = <T>(operation: () => T) => boundary ? boundary.execute(operation, statement.readonly) : operation();
+  const kind: SqliteOperation = { kind: "statement", source: statement.source };
+  const execute = <T>(operation: () => T) => boundary ? boundary.execute(operation, statement.readonly, kind) : operation();
   const wrapper = {
     get database() { return database; },
     get source() { return statement.source; },
