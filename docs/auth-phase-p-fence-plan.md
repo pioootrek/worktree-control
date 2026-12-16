@@ -70,6 +70,8 @@ Confirmation uses format 1 or 2 with the new checkpoint and final policy and
 owner. This keeps the receipt chain bounded across ordinary transactions.
 
 The pure classifier compares an observed checkpoint with at most 4096 bytes.
+The caller must independently establish that this is an ordinary opening.
+A pending maintenance, upgrade or restore operation excludes ordinary recovery.
 A prepared candidate still needs all independent checks and durable confirmation.
 The mounted reader continues to reject format 3. No writer emits it in S1-1.
 
