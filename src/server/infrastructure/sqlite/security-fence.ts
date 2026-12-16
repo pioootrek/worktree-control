@@ -536,11 +536,40 @@ export class SecurityFence implements SqliteExecutionBoundary {
     // open: a transaction that ended there never continues under its E1.
     if (!before && (control !== null || (!readonly && kind.kind !== "pragma"))) throw new FenceTransactionError(this.#owner ? "ended" : "autocommit");
     if (this.#owner?.phase === "committing" || this.#owner?.phase === "commit_failed") throw new FenceTransactionError(this.#owner.phase);
+    this.#liveImage();
     if (this.#owner && control === "commit") this.#owner.phase = "committing";
     let threw = false;
     try { return operation(); }
     catch (error) { threw = true; throw error; }
-    finally { this.#transition(before, control, threw); }
+    finally { this.#transition(before, control, threw); this.#restamp(); }
+  }
+  /**
+   * Before a nested statement: the same file at the path, and no change of the
+   * database or its WAL since the last owned execution accounted for it. Only
+   * file metadata, no SQL. A mismatch or a failed read latches before the
+   * statement runs, so the outer owner rolls back instead of committing.
+   */
+  #liveImage(): void {
+    try {
+      const stat = lstatSync(this.path);
+      if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path) !== this.images) throw new Error();
+    } catch { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required"); }
+  }
+  /**
+   * After a nested statement, whether or not it threw: account for SQLite's own
+   * writes in the owned transaction (cache spills, savepoints), so the next
+   * statement never mistakes them for an outside change. A stamp that cannot
+   * be read latches; the error is `committed` only when that statement was a
+   * COMMIT the owner observed.
+   */
+  #restamp(): void {
+    if (this.failed) return;
+    try { this.images = imageStamp(this.path); }
+    catch {
+      this.failed = true;
+      const owner = this.#owner;
+      throw new SecurityFenceError("security_fence_pending", owner?.phase === "ended" && owner.outcome === "committed" ? true : undefined);
+    }
   }
   /** What the end of one statement shows about the owned transaction. */
   #transition(before: boolean, control: TransactionControl, threw: boolean): void {

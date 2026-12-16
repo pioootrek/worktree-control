@@ -295,7 +295,8 @@ const audit = (db: Database.Database, type: string) => db.prepare("INSERT INTO c
 function writable(path: string) {
   const owned = new OwnedSqliteDatabase(path), db = owned.enableWrites(); configureDurability(db);
   db.function("worktree_security_pending", () => 0);
-  db.function("worktree_security_epoch", () => randomBytes(32).toString("hex")); return { owned, db };
+  // One argument, as the step-54 triggers call it (`worktree_security_epoch(epoch)`); better-sqlite3 takes the arity from the callback.
+  db.function("worktree_security_epoch", (_observed: unknown) => randomBytes(32).toString("hex")); return { owned, db };
 }
 
 describe("schema initialization data acts", () => {
