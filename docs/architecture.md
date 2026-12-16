@@ -1458,10 +1458,12 @@ After a failed commit leaves the transaction open, the owner permits only
 inspection and rollback.
 
 If a rollback fails or a fenced transaction ends without the owner observing
-how it ended, the fence refuses further work. After a successful rollback or
-a commit in which savepoints undid all fenced changes, the owner confirms the
-old epoch only after verifying the checkpoint, installation, policy, owner,
-file identity, restore state and pending witness against the trusted record.
+how it ended, the fence refuses further work. Before confirming either epoch,
+the owner verifies the checkpoint, installation, file identity, restore state
+and pending witness. A failed read or a mismatch stops confirmation and leaves
+the witness untouched. A committed new epoch can carry a changed policy or
+owner. After a rollback or a commit in which savepoints undid all fenced
+changes, the old epoch requires the original policy and owner as well.
 
 The ordinary writer still publishes a pending witness before the first
 fenced change. A pending witness at startup still requires explicit recovery.
