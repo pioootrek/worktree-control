@@ -573,12 +573,9 @@ export class SecurityFence implements SqliteExecutionBoundary {
     this.#owner = null;
     // No fenced effect announced anything; a latched fence publishes nothing more.
     if (owner.epoch === null || this.failed) return;
-    if (owner.outcome === "committed" && !this.#atBase()) return this.confirm(owner.epoch);
-    // A proved rollback, or a commit after savepoints undid every fenced effect: E0 needs the base tuple.
-    if (owner.outcome === "committed" || owner.outcome === "rolled_back") return this.#confirmBase();
     // The pending witness stays: neither a commit nor a rollback is inferred.
-    this.failed = true;
-    throw new SecurityFenceError("security_fence_pending");
+    if (owner.outcome !== "committed" && owner.outcome !== "rolled_back") { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
+    this.confirm(this.#prove(owner.outcome, owner.epoch));
   }
   /**
    * The epoch function of the fixed triggers, inside SQLite's step: it
@@ -612,47 +609,48 @@ export class SecurityFence implements SqliteExecutionBoundary {
     }
     return owner.epoch;
   }
-  /** Whether the checkpoint still holds E0 (an unreadable one counts as not: `confirm` then refuses it). */
-  #atBase(): boolean {
-    try { return checkpoint(this.database).epoch === this.record.epoch; } catch { return false; }
-  }
   /**
-   * E0 is confirmed again only on positive evidence from the live owner: the
-   * checkpoint holds E0 and the installation, the policy and owner are the
-   * trusted ones, and the live binding is unchanged (the same file at the
-   * path, the same restore state, and the witness this fence published).
-   * Anything else latches with the pending witness kept.
+   * The live owner's proof of an ended transaction, from one observation of
+   * the checkpoint: the confirmed record it allows, and whether the checkpoint
+   * shows a commit. Every case needs the live binding unchanged: the witness
+   * this fence published (the pending record, nothing else), the same file at
+   * the path, the installation and the restore state. E0 (a proved rollback, or
+   * a commit after savepoints undid every fenced effect) also needs the
+   * trusted policy and owner. A changed checkpoint is accepted only after a
+   * COMMIT the owner observed, as its E1 at step 54 (any new epoch from the
+   * historical triggers below it), with the final policy and owner. Any read
+   * error or mismatch latches and writes nothing: the pending witness, or
+   * whatever replaced it, stays as it is.
    */
-  #confirmBase(): void {
+  #prove(outcome: "committed" | "rolled_back", epoch: string): { next: Record; committed: true | undefined } {
     let committed: true | undefined;
     try {
       const point = checkpoint(this.database);
-      if (point.epoch !== this.record.epoch) committed = true;
+      const base = point.epoch === this.record.epoch;
+      if (!base) committed = true;
       const stat = lstatSync(this.path), current = this.readCurrent();
-      if (committed || point.installation !== this.record.installation || hash(policy(this.database)) !== hash(this.record.policy)
-        || ownerIdentity(this.database) !== this.record.owner || stat.dev !== this.inode.dev || stat.ino !== this.inode.ino
-        || hash(fileIdentity(this.path)) !== hash(this.record.file) || restore(this.path) !== this.record.restore
-        || !current || hash(current) !== hash(this.record)) throw new Error();
-    } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending", committed); }
-    this.confirm(null);
-  }
-  /** Publishes the confirmed witness of the committed checkpoint: E1 (`epoch`), or E0 when savepoints undid every fenced effect. */
-  private confirm(epoch: string | null): void {
-    let changed=false;
-    try {
-      const point = checkpoint(this.database); changed=point.epoch!==this.record.epoch;
-      if (point.installation !== this.record.installation || (epoch !== null && changed && point.epoch !== epoch && this.#epochTriggers)) throw new Error();
+      if (!current || hash(current) !== hash(this.record) || this.record.state !== "pending" || stat.dev !== this.inode.dev || stat.ino !== this.inode.ino
+        || hash(fileIdentity(this.path)) !== hash(this.record.file) || point.installation !== this.record.installation || restore(this.path) !== this.record.restore) throw new Error();
+      const finalPolicy = policy(this.database), finalOwner = ownerIdentity(this.database);
+      if (base ? hash(finalPolicy) !== hash(this.record.policy) || finalOwner !== this.record.owner
+        : outcome !== "committed" || (this.#epochTriggers && point.epoch !== epoch)) throw new Error();
       assertDurability(this.database);
-      const next: Record = {...this.record,...point,state:"confirmed",policy:policy(this.database),owner:ownerIdentity(this.database)};
-      publish(this.path,next);
-      this.record=next; this.pending=false;
-    } catch {
-      this.failed=true;
-      // A visible confirmed rename followed by an fsync refusal must not let a
-      // later clean process accept this attempt as a recovery receipt.
-      try { publish(this.path,{...this.record,state:"pending"}); } catch { /* Keep original uncertainty; never announce success. */ }
-      throw new SecurityFenceError("security_fence_pending",changed ? true : undefined);
+      return { next: { ...this.record, installation: point.installation, epoch: point.epoch, state: "confirmed", policy: finalPolicy, owner: finalOwner }, committed };
+    } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending", committed); }
+  }
+  /**
+   * Publishes the confirmed witness the proof allowed. A publication that
+   * failed, even after its rename became visible, is replaced by the pending
+   * record again so that a later clean process never accepts this attempt.
+   */
+  private confirm({ next, committed }: { next: Record; committed: true | undefined }): void {
+    try { publish(this.path, next); }
+    catch {
+      this.failed = true;
+      try { publish(this.path, { ...this.record, state: "pending" }); } catch { /* Keep original uncertainty; never announce success. */ }
+      throw new SecurityFenceError("security_fence_pending", committed);
     }
+    this.record = next; this.pending = false;
   }
 }
 

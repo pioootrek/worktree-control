@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
@@ -70,19 +70,26 @@ const logEpochs = (db: Database.Database) => db.exec("CREATE TEMP TABLE seen(epo
 const seen = (db: Database.Database) => db.prepare("SELECT epoch FROM seen ORDER BY rowid").pluck().all() as string[];
 const refusal = (reason: string) => expect.objectContaining({ name: "FenceTransactionError", reason });
 const ORPHAN = "INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at) VALUES('tx-orphan','missing','agent_token','x','x',printf('%064d',0),'active','now')";
-/** Every statement's run goes through better-sqlite3's one Statement prototype; `fault` decides for the first `source`. */
-function faultRun(source: string, fault: (run: () => unknown) => unknown) {
+/** Every statement's run and get go through better-sqlite3's one Statement prototype; `fault` decides for the first `source`. */
+function faultStatement(method: "run" | "get", source: string, fault: (call: () => unknown) => unknown) {
   const probe = new Database(":memory:");
   const prototype = Object.getPrototypeOf(probe.prepare("SELECT 1")) as Database.Statement;
   probe.close();
-  const original = prototype.run;
+  const original = prototype[method] as (...parameters: unknown[]) => unknown;
   let armed = true;
-  vi.spyOn(prototype, "run").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+  vi.spyOn(prototype, method).mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
     if (armed && this.source === source) { armed = false; return fault(() => original.apply(this, parameters)); }
     return original.apply(this, parameters);
-  } as Database.Statement["run"]);
+  } as never);
 }
+const faultRun = (source: string, fault: (run: () => unknown) => unknown) => faultStatement("run", source, fault);
 const faultCommit = (fault: (commit: () => unknown) => unknown) => faultRun("COMMIT", fault);
+/** The fence's own read of the checkpoint (a test reads it with other SQL). */
+const CHECKPOINT = "SELECT installation,epoch FROM security_checkpoint WHERE singleton=1";
+const committedRow = (path: string, id: string) => {
+  const reader = new Database(path, { readonly: true });
+  try { return reader.prepare("SELECT count(*) FROM remote_principals WHERE id=?").pluck().get(id); } finally { reader.close(); }
+};
 const pending = expect.objectContaining({ code: "security_fence_pending" });
 
 describe("transaction epochs at schema 54", () => {
@@ -510,6 +517,69 @@ describe("the owner's failures inside one outer transaction", () => {
       expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
       const reader = new Database(f.path, { readonly: true });
       try { expect(reader.prepare("SELECT count(*) FROM remote_principals WHERE id='tx-a'").pluck().get()).toBe(0); } finally { reader.close(); }
+    }
+  });
+
+  it("latches when its one checkpoint read after the end fails, even though a later read would show E0", () => {
+    for (const end of ["savepoint", "rollback", "control"] as const) {
+      const f = installation(), e0 = epoch(f.db);
+      const run = () => f.db.transaction(() => {
+        expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); throw new Error("inner"); })()).toThrow("inner");
+        expect(epoch(f.db)).toBe(e0);
+        // The fence's next read of the checkpoint (after COMMIT or the owner's ROLLBACK) fails once.
+        if (end !== "control") faultStatement("get", CHECKPOINT, () => { throw new Error("fixture checkpoint read failed"); });
+        if (end === "rollback") throw new Error("body");
+      })();
+      if (end === "control") {
+        run();
+        expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: e0 });
+        f.db.prepare(principal("tx-b")).run();
+        expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: epoch(f.db) });
+        continue;
+      }
+      // The outcome is unproved: no known commit, the pending witness stays and the fence latches.
+      expect(run).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: false }));
+      vi.restoreAllMocks();
+      expect(f.db.inTransaction).toBe(false);
+      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
+      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      // The database holds E0; only the failed read stood between it and a confirmation.
+      const reader = new Database(f.path, { readonly: true });
+      try { expect(reader.prepare("SELECT epoch FROM security_checkpoint").pluck().get()).toBe(e0); } finally { reader.close(); }
+      expect(committedRow(f.path, "tx-a")).toBe(0);
+    }
+  });
+
+  it("confirms a committed E1 only over the witness it published: a missing or substituted one is left as it is and latches", () => {
+    for (const change of ["missing", "substituted", "control"] as const) {
+      const f = installation(), e0 = epoch(f.db);
+      let e1 = "", substituted: Buffer | null = null;
+      const run = () => f.db.transaction(() => {
+        f.db.prepare(principal("tx-a")).run();
+        e1 = epoch(f.db);
+        expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+        if (change === "missing") rmSync(witnessFile(f.path));
+        // A well-formed witness this fence did not publish, which would otherwise describe the commit.
+        if (change === "substituted") { forgeWitness(f.path, payload => { payload.state = "confirmed"; payload.epoch = e1; }); substituted = readFileSync(witnessFile(f.path)); }
+      })();
+      if (change === "control") {
+        run();
+        expect(e1).not.toBe(e0);
+        expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: e1 });
+        expect(committedRow(f.path, "tx-a")).toBe(1);
+        continue;
+      }
+      // The commit is known; its confirmation is not, and nothing was published over the foreign or missing evidence.
+      expect(run).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: true }));
+      expect(f.db.inTransaction).toBe(false);
+      if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
+      else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
+      expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
+      if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
+      else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
+      expect(e1).not.toBe(e0);
+      expect(committedRow(f.path, "tx-a")).toBe(1);
     }
   });
 
