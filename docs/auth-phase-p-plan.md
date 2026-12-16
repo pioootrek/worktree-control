@@ -1,15 +1,18 @@
 ---
 audience: "owner and contributors planning the next auth-unification steps"
-last_reviewed: "2026-12-04"
-source_of_truth: "phase P proposals under Knowledge auth-unification plan revision 5"
+last_reviewed: "2026-12-16"
+source_of_truth: "accepted phase P under Knowledge auth-unification plan revision 5"
 status: "reference"
 ---
 
 # Phase P: plans before the next auth implementation
 
-The owner authorized starting phase P on 2026-12-04. This package prepares
-decisions and implementation cuts; it does not implement or approve S1, S2,
-D1c or D3. The accepted sequence is revision 5, Knowledge reply
+The owner accepted phase P on 2026-12-16 and authorized starting S1.
+Knowledge reply `ad17b9d4-1760-4f1e-b2e4-0eb27ffb675f` records the decision.
+D3-1a now includes atomic last-admin protection for account disable and
+the cancellation check at re-admission before the first new mutation.
+Implementation and client measurements remain separate from plan approval.
+The accepted sequence is revision 5, Knowledge reply
 `27a4e509-7d6f-41e3-aa6e-74f6444145dc`, task
 `040062b4-eaa3-4540-9e7a-ca6d32408179`. Start record:
 `d569eef1-f700-4708-b3ab-8df513493ded`.
@@ -22,9 +25,9 @@ the three accepted modes: open, one installation token, and better-auth with
 human/agent accounts and project RBAC. In particular, the October suggestion
 to split installation tokens is not the accepted token-mode design.
 
-## Package and proposed sequence
+## Package and accepted sequence
 
-| P item | Reviewable plan | Next implementation after acceptance |
+| P item | Reviewable plan | Implementation sequence |
 | --- | --- | --- |
 | (a) | [Coordination sessions and MCP capacity](auth-phase-p-sessions-plan.md) | D1c: durable lifecycle and binding, then bounded first-use/rate policy |
 | (b) | [Family delivery and removal](auth-phase-p-delivery-plan.md) | D3-1 accounts/roles, CP with the owner, then remaining families |
@@ -33,13 +36,13 @@ to split installation tokens is not the accepted token-mode design.
 | (e) | [Dispositions section 10](authorization-operation-dispositions.md#10-proposed-cut-of-slice-4) | One documentation PR to the integration branch |
 
 S1 and S2 precede D3-1. D1c and D3-1 have no product dependency on each other;
-this proposal puts D3-1 first to obtain the agreed whole-family measurement
+the plan puts D3-1 first to obtain the agreed whole-family measurement
 sooner. D1c precedes every ownership/cancellation/worker consumer. CP remains
 an owner decision before committing to the rest of D3. Family browser data
 access migrates with that family, and old paths are removed there or explicitly
 assigned a deleting step. E is the remaining shell work; F is release work.
 
-## Decisions to accept with this package
+## Decisions accepted on 2026-12-16
 
 1. **Fence recovery:** prefer automatic recovery of a prepared committed E1,
    while E0 after a process death still needs explicit quarantine. Automatic
@@ -81,12 +84,10 @@ infer approval or test success from this paragraph.
 
 ## Completion and handoff
 
-P is ready for owner acceptance when all four plans are source-grounded,
-independently reviewed (including the fence red team), material objections are
-resolved or explicitly offered as owner choices, section 10 reflects revision
-5, and managed documentation/check gates on the final head are recorded.
-The documentation PR targets `integration/auth-unification`; publication of a
-package, a merge to main, release and host cutover remain separate owner acts.
+PR #189 merged into `integration/auth-unification` on 2026-12-05.
+Knowledge reply `c0269377-8473-4a00-895f-e1613202c53f` records the review,
+fence red team and managed gate results. Package publication, merge to main,
+release and host cutover remain separate owner decisions.
 Plan approval does not imply any production rollout.
 
 The auth task remains in progress. The original MCP task also remains in

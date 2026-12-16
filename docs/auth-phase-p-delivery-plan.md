@@ -1,24 +1,24 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-04"
-source_of_truth: "P(b) D3 delivery proposal implementing the owner-accepted order of revision 5"
+last_reviewed: "2026-12-16"
+source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
 
 # P(b): deliver and remove one operation family at a time
 
-This proposal makes revision 5 executable. The accepted order and removal
+The owner accepted this plan with the D3-1a corrections on 2026-12-16
+([decision record](auth-phase-p-plan.md)). The accepted order and removal
 rule come from Knowledge reply `27a4e509-7d6f-41e3-aa6e-74f6444145dc`.
-The cuts and budgets below are proposals, not elapsed-time measurements or
-authorization to implement the next stage. Baseline: `fcaa3ea4`, schema 53,
+The budgets are estimates. Baseline: `fcaa3ea4`, schema 53,
 five mounted registry operations out of the 150-operation target inventory.
 All five still have old paths. The old 30–40-PR estimate did not estimate the
 remaining families and must not be used as a delivery promise.
 
 ## Sequence and family boundaries
 
-First accept P(c)/P(d), then S1 fence repair and S2 operator authorship.
-Recommend D3-1 next, to measure an entire migrated family and exercise grant
+S1 fence repair and S2 operator authorship precede D3-1.
+D3-1 comes before D1c to measure an entire migrated family and exercise grant
 creation. D1c can follow it; it has no dependency on D3-1 and may be brought
 forward if a concrete session consumer demands it. D1c still precedes claims,
 cancel/ownership consumers and worker reports. CP follows completed D3-1,
@@ -97,8 +97,8 @@ the common contract; do not make a new scoped-token exception in token mode.
 
 | Proposed PR | Work and deletion | Acceptance boundary |
 | --- | --- | --- |
-| D3-1a | Principal/owner conversion and continuity readers; account list/get/create/disable; both account data clients | S1 tuple version and S2 authorship preserved; disabled identities fail live/replay; owner→human data act explicit, not relabelled history |
-| D3-1b | Project/admin role grant/revoke/list plus atomic last-admin protection; replace old role writers/readers | create an agent, grant project role and perform authorized knowledge.create_thread via installed artifact; revoke and prove denial; concurrent last-admin changes |
+| D3-1a | Convert principals and owner continuity readers. Move account list/get/create/disable and both account data clients. | Reject cancelled requests at re-admission before effects. Protect the last active admin atomically on disable, including the operator exception in section 4.8. Preserve S1 continuity and S2 attribution. Deny disabled identities on live calls and replay. Convert owner accounts explicitly while preserving history. |
+| D3-1b | Replace old role writers and readers. Extend atomic last-admin protection to role revocation. | Use the installed package to create an agent, grant a project role and write via knowledge.create_thread. Revoke the grant and verify denial. Test concurrent last-admin changes. |
 | D3-1c | Token issue/revoke and once-only delivery; delete old owner/worker token issuance and acceptance for this family | lost secret answer gives receipt/no replayed secret, revoked generation fails, no credential fallback or duplicate admin path |
 | D3-1d | Enrolment/recovery and specialized provider integration with local operator recovery | fresh-login requirements, wrong subject, factor changes, last-admin recovery; safe completion after authority changes |
 | D3-1e | Remove old paths of mounted reads, finish browser migration and family gate/measurement | removed session/project read paths; exact named residuals below; cross-mode installed matrix and two dashboards |
@@ -213,7 +213,7 @@ past this checkpoint is implied by approving P.
 | Open worker listener off loopback | D3-12: explicit operator acknowledgement or refusal; no synthetic test certifies live exposure |
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e, mounted reads and all refusal delivery share final admission |
-| Already-aborted signal at re-admission (D2b-1) | D3-1b before first new mutation release; exact cancellation/no-effect assertion |
+| Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
 | Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b installed retained write gate; outcome unknown or original result, never duplicate effect |
 | New-surface usage recording deferred | after S1, D3-1 plan addendum chooses bounded recording or explicit continued omission; passive auth must not create unreviewed security writes |
