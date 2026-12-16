@@ -2643,7 +2643,7 @@ not implemented.
 
 `knowledge.create_thread` stores a thread written by the operator (unix or
 offline) with `created_by` and `principal_id` `installation` and
-`authentication_method` `none`, because schema 53 has no operator principal or
+`authentication_method` `none`, because schema 54 has no operator principal or
 method. Such a row is stored like an anonymous open-mode write, and the two
 can never be told apart later. The owner decides before the release candidate
 whether to keep this or to add an operator principal and method in a schema

@@ -14,7 +14,7 @@ The accepted order is Knowledge reply `27a4e509-7d6f-41e3-aa6e-74f6444145dc`
 in task `040062b4-eaa3-4540-9e7a-ca6d32408179`. The incident and existing
 isolated measurements belong to task `13e00db3-b180-4734-b2c4-9f553cc26165`.
 
-## Current mechanism and threat boundary
+## Schema 53 baseline and threat boundary
 
 [`security-fence.ts`](../src/server/infrastructure/sqlite/security-fence.ts)
 publishes a pending witness before a fenced row changes. The BEFORE triggers
@@ -194,15 +194,15 @@ process may accept only the durable evidence it actually reads and validates.
 An ordinary transaction may change policy/owner legitimately: validate its
 prepared final tuple, not the old tuple. An upgrade or quarantine cannot gain
 ordinary recovery merely by having an E1. Purpose, receipt chain and entry
-point must match. Existing maintenance/upgrade flows currently register a
+point must match. At the schema 53 baseline the maintenance and upgrade flows register a
 no-op pending callback; the new epoch function therefore needs an explicit
 maintenance transaction adapter. Unknown combinations refuse, never fall back.
 
 ## Schema and implementation cut
 
-All cuts target the integration branch. Allocate the next schema number only
-after inspecting the merged head (53 at this planning baseline); S2 and D1c
-allocate theirs after S1. Do not edit the released schema-49 definition.
+All cuts target the integration branch. S1-1 merged in PR #191 at schema 53.
+S1-2 uses schema 54 for [transaction epochs](architecture.md#transaction-epochs-schema-step-54-integration-branch-only).
+S2 and D1c allocate their steps after S1. Keep schema 49 frozen.
 
 | Cut | Owned area and deliverable | Required evidence |
 | --- | --- | --- |
@@ -223,7 +223,7 @@ inspection, `security-maintenance.ts`, upgrade/restore entry points,
 `sqlite-state-store.ts`, and `operation-idempotency-queries.ts`.
 The existing boundary and private-storage helpers remain the sole owners.
 
-The current coverage helpers concatenate trigger additions. S1-2 must define
+The schema 53 coverage helpers concatenate trigger additions. S1-2 must define
 an effective, versioned replacement by trigger name, retaining the exact
 historical inventory below its schema version and selecting exactly one new
 definition at/above it. Migration drop/create SQL, `securityTriggersAt`,

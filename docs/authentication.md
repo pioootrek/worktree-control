@@ -593,7 +593,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 53 is described in
+unreleased integration build's explicit upgrade to schema 54 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -651,20 +651,20 @@ an informational hint; every later operation must authorize again.
 
 
 This section describes `integration/auth-unification`, not a release. The
-build runs schema 53 and never migrates an existing database at an ordinary
+build runs schema 54 and never migrates an existing database at an ordinary
 start. An installation's database is in one of four states:
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 53, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 53 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 53 with the marker pending; then upgrade needed |
+| Current | trusted fence, schema 54, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 54 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 54 with the marker pending; then upgrade needed |
 | Fenced | a pending or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
-A fresh installation is created at schema 53 with the marker `complete`. A
-schema-53 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 54 with the marker `complete`. A
+schema-54 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50, 51 or 52 is upgrade needed, but
+integration build completed at schema 50 through 53 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
@@ -750,9 +750,9 @@ upgrade again.
 
 ### Operation idempotency records and their key (integration branch)
 
-Schema 53 keeps the records of the new operations runner's idempotency keys
-(`operation_idempotency`). No mounted operation accepts an idempotency key yet;
-the first one is a later step. What an operator needs to know now:
+Schema step 53 introduced `operation_idempotency`. The new operations runner
+uses it for `knowledge.create_thread`. The legacy Knowledge write has its own
+records. Retry on the original surface with the original identity and key.
 
 - **The key file.** At each start the controller loads, or on first start
   creates, `state.sqlite3.operation-key` beside the database: 32 random bytes,
@@ -1808,7 +1808,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 53 with the upgrade marker `pending`. A fence already trusted
+structure to schema 54 with the upgrade marker `pending`. A fence already trusted
 returns at once with `changed: false`, takes no backup and writes nothing to the
 directory. Every fence result carries `nextStep`: `auth fence establish` or
 `auth fence resume` while the fence is not trusted, and `upgrade inspect` once
@@ -2013,14 +2013,14 @@ Release-candidate evidence, Linux x64 only:
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the same harness follows the reset: the
   `public-0.1.1` baseline is refused at an ordinary start as needing
-  establishment, `auth fence establish --backup-dir` brings it to schema 53 with
+  establishment, `auth fence establish --backup-dir` brings it to schema 54 with
   the marker pending, ordinary openings are refused with `upgrade_required`,
   `upgrade inspect` and `upgrade apply` complete it, every pre-upgrade owner and
   agent credential is rejected, a new credential without a new grant is denied,
   and the existing acceptance continues with an explicitly recovered owner and
   new, explicitly granted credentials. Every resume (raw rollback and both
   restore destinations) is followed by inspect and apply before credentials.
-  The `fresh` lane checks schema 53 with a complete marker and no upgrade.
+  The `fresh` lane checks schema 54 with a complete marker and no upgrade.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real
   controller and provider behind the HTTPS proxy fixture) passed during the
