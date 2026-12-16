@@ -5,39 +5,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, opendirSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
-import { z } from "zod";
+import type { z } from "zod";
 import { durableJson, privateDirectory, privateBoundedFileReader, readPrivateBoundedFile, syncDirectory, validateSensitivePath } from "../../private-storage";
+import { envelope, hash, policySchema, upgradeSchema, type FenceRecord as Record } from "./security-fence-record";
 import { getOwnedRestoreStatus } from "./restore-recovery";
 
-const hex = z.string().regex(/^[0-9a-f]{64}$/);
-const policySchema = z.object({ mode: z.enum(["legacy", "token", "open", "better-auth"]), generation: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict();
-const recordV1 = z.object({ format: z.literal(1), binding: hex, installation: hex, epoch: hex,
-  state: z.enum(["pending", "confirmed"]), file:z.object({device:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),inode:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict(), policy: policySchema, owner: z.string().min(1).max(160).nullable(),
-  restore: z.uuid().nullable(), receipt: z.uuid().nullable(), recoveredAt: z.iso.datetime().nullable(),
-}).strict();
-/** What the explicit offline upgrade (`upgrade-maintenance.ts`) applied: its run
- * receipt, the hash of the executed plan and when the run started. */
-const upgradeSchema = z.object({ receipt: z.uuid(), plan: hex, at: z.iso.datetime() }).strict();
-/**
- * Format 2 is format 1 plus a required upgrade receipt, added last. Format 1 is
- * unchanged byte for byte: every record without an upgrade is still written and
- * hashed as format 1, so existing witnesses decode, verify and compare as before.
- * A binary that knows only format 1 refuses a format-2 record at `format`, as
- * recovery required; it never reads it as format 1 without the upgrade.
- * `receipt` and `recoveredAt` keep their meaning (the last establish/resume) in
- * both formats; an upgrade never writes them.
- *
- * A format-2 record once written is read, verified and carried forward by
- * ordinary fenced writes. Only the explicit upgrade starts or finishes one
- * ({@link SecurityFence.beginUpgrade}, {@link SecurityFence.registerUpgradeObserver},
- * {@link SecurityFence.upgradeReceipt}).
- */
-const recordV2 = recordV1.extend({ format: z.literal(2), upgrade: upgradeSchema }).strict();
-const recordSchema = z.discriminatedUnion("format", [recordV1, recordV2]);
-type Record = z.infer<typeof recordSchema>;
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
-const envelope = z.object({ payload: recordSchema, sha256: hex }).strict();
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
   | "security_fence_backup_failed";
 export class SecurityFenceError extends AuthenticationProviderError {

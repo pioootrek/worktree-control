@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-04"
+last_reviewed: "2026-12-16"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -1798,9 +1798,9 @@ The owner accepted the changed order on 2026-11-28 (Knowledge reply
 D1c/D3/E/F ordering. The mounted-foundation descriptions above describe the
 integration baseline; they are not a claim that the old paths have been removed.
 
-The [phase P package](auth-phase-p-plan.md) contains four implementation
-proposals. Their exact protocols and tuning remain proposals until accepted;
-the following order and family-removal rules already come from revision 5.
+The owner accepted the [phase P package](auth-phase-p-plan.md) on 2026-12-16
+with two D3-1a corrections. Session tuning still requires real-client evidence.
+Revision 5 sets the dependencies and family-removal rules.
 
 | Step | Scope | Prerequisite |
 | --- | --- | --- |
@@ -1814,7 +1814,7 @@ the following order and family-removal rules already come from revision 5.
 | E | One shell and descriptors; removal of mode/prefix gating and named shell deferrals | D3 |
 | F | Legacy conversion/removal, consolidated migrations, rehearsals and release | E and release blockers |
 
-D1c and D3-1 do not depend on each other. P(b) proposes D3-1 first to measure
+D1c and D3-1 do not depend on each other. P(b) puts D3-1 first to measure
 one complete family; D1c still precedes claims, cancellation and worker-report
 consumers. The old item numbers remain references to operation families, not
 a mandate to implement Knowledge before account/role administration.
@@ -1847,7 +1847,7 @@ access moves with the family; layout stays unchanged. Each surviving old path
 has a name, a deleting step and a reason. The merge record reports production
 lines added, removed and net. A new mount alone is not completion.
 
-P(b)'s [delivery plan](auth-phase-p-delivery-plan.md) specifies the proposed
+P(b)'s [delivery plan](auth-phase-p-delivery-plan.md) specifies the accepted
 remaining order, first-family cut, per-family test budget and CP ledger. Its
 named deferrals place legacy create_thread in the Knowledge family, the
 aggregate dashboard endpoint and event stream in the system/events family,

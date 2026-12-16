@@ -1,13 +1,14 @@
 ---
 audience: "owner, security reviewers and implementers of auth unification"
-last_reviewed: "2026-12-04"
-source_of_truth: "P(c) implementation proposal for task 13e00db3 under auth plan revision 5"
+last_reviewed: "2026-12-16"
+source_of_truth: "P(c) implementation plan for task 13e00db3 under auth plan revision 5"
 status: "reference"
 ---
 
 # P(c): interrupted fence writes
 
-This is a proposal, not an implemented protocol or owner acceptance of S1.
+The owner accepted this design and the start of S1 on 2026-12-16
+([decision record](auth-phase-p-plan.md)). Recovery remains unmounted.
 It targets `integration/auth-unification`, baseline `fcaa3ea4`, schema 53.
 The accepted order is Knowledge reply `27a4e509-7d6f-41e3-aa6e-74f6444145dc`
 in task `040062b4-eaa3-4540-9e7a-ca6d32408179`. The incident and existing
@@ -38,16 +39,15 @@ together, or arbitrary SQL tampering that preserves all trusted checkpoints.
 The existing inode, canonical path binding, installation, owner continuity,
 policy generation, restore provenance, private-file and live-image checks stay.
 
-## Proposed choice and the old-epoch decision
+## Recovery and the old-epoch decision
 
-Recommend automatic recovery only of a **prepared, committed announced E1**.
+Only consider automatic recovery of a **prepared, committed announced E1**.
 Keep E0 after a process death fenced and requiring the existing explicit
 quarantine recovery. This fixes the post-commit window without silently
 weakening rollback detection. It does not fix every interruption.
 
-The owner must accept this remaining availability cost before S1 starts, or
-explicitly accept the weaker E0 alternative. E0 acceptance is a separate
-product/security decision, not an implementation detail. An alternative that
+The owner accepted this remaining availability cost. Any change to E0
+recovery requires a separate decision. An alternative that
 distinguishes a crash from restoration of the identical E0 image needs another
 trusted durable fact; this proposal does not invent one. Do not add a generic
 "trust this database" command as a shortcut.
@@ -58,7 +58,22 @@ a successful fenced transaction. A two-publication optimization is deferred
 until it proves the same post-state binding. Cost must be measured before
 acceptance; the previous two-publication timing is not its performance result.
 
-## Proposed protocol
+## S1-1 wire format
+
+Format 3 covers ordinary `announced` and `prepared` records only. The base is
+a confirmed format 1 or 2 payload, including any previous recovery and upgrade
+receipts. The announcement carries E1 and a transaction nonce. Preparation adds
+the final policy and owner and a SHA-256 digest of the ordered JSON array
+`["worktree-control/security-fence/ordinary/v3", base, nextEpoch, nonce, policy, owner]`.
+The existing envelope checksum covers the whole payload in schema order.
+Confirmation uses format 1 or 2 with the new checkpoint and final policy and
+owner. This keeps the receipt chain bounded across ordinary transactions.
+
+The pure classifier compares an observed checkpoint with at most 4096 bytes.
+A prepared candidate still needs all independent checks and durable confirmation.
+The mounted reader continues to reject format 3. No writer emits it in S1-1.
+
+## Protocol
 
 Use a new bounded witness format for ordinary transactions, discriminated from
 establish/resume/upgrade/restore receipts. Keep strict readers for historical
