@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { parseStrictProviderJson } from "../../modules/authentication";
-import { hash, hex, policySchema, recordSchema, type FenceRecord } from "./security-fence-record";
+import { hash, hex, ownerSchema, policySchema, recordSchema, recordV1 } from "./security-fence-record";
 
 // Format 3 only spans an ordinary transaction. Confirmation returns to the
 // existing format 1/2 checkpoint, preserving maintenance and upgrade receipts.
@@ -17,7 +17,7 @@ const announcement = z.object({
 const preparation = announcement.extend({
   state: z.literal("prepared"),
   policy: policySchema,
-  owner: z.string().min(1).max(160).nullable(),
+  owner: ownerSchema,
   digest: hex,
 }).strict();
 
@@ -26,22 +26,34 @@ const witness = z.object({
   sha256: hex,
 }).strict();
 
-type Prepared = z.infer<typeof preparation>;
-type Observation = Pick<FenceRecord, "binding" | "file" | "installation" | "epoch" | "policy" | "owner" | "restore">;
+// Facts the caller observed without trusting the witness. `pendingOperation`
+// is the independently observed external maintenance, upgrade or restore
+// state, never derived from the witness. Values outside this closed set refuse.
+const observationSchema = recordV1.pick({
+  binding: true, file: true, installation: true, epoch: true, policy: true, owner: true, restore: true,
+}).extend({
+  pendingOperation: z.enum(["none", "maintenance", "upgrade", "restore"]),
+}).strict();
 
-type Refusal =
+type Prepared = z.infer<typeof preparation>;
+export type FenceObservation = z.infer<typeof observationSchema>;
+
+export type FenceRefusal =
+  | "observation" | "maintenance_pending" | "upgrade_pending" | "restore_pending"
   | "missing" | "oversized" | "malformed" | "checksum" | "pending" | "unconfirmed_base"
   | "reused_epoch" | "unprepared" | "old_epoch" | "digest"
   | "binding" | "file" | "installation" | "restore" | "epoch" | "policy" | "owner";
 
 export type FenceClassification =
-  | { kind: "refused"; reason: Refusal }
+  | { kind: "refused"; reason: FenceRefusal }
   | { kind: "current" }
   | { kind: "prepared_candidate" };
 
-function refuse(reason: Refusal): FenceClassification {
+function refuse(reason: FenceRefusal): FenceClassification {
   return { kind: "refused", reason };
 }
+
+const pendingRefusal = { maintenance: "maintenance_pending", upgrade: "upgrade_pending", restore: "restore_pending" } as const;
 
 // Fixed order, including E0 and its receipt chain. The outer envelope checksum
 // and this tuple digest serve different purposes. Neither authenticates the UID.
@@ -52,11 +64,20 @@ function preparedDigest(record: Prepared): string {
 
 /**
  * Pure comparison of a protected witness with independently observed facts.
- * S1-1 has no startup caller. A candidate still requires ownership, private
- * storage, image, durability and maintenance/restore checks and revalidation
- * before any publication. Never use this result as permission to open.
+ * S1-1 has no startup caller. The caller observes every fact, including any
+ * pending external operation, without reading it from the witness; this
+ * function performs no I/O. A candidate still requires ownership, private
+ * storage, image and durability checks and revalidation before any
+ * publication. Never use this result as permission to open.
  */
-export function classifyFenceWitness(bytes: Uint8Array | null, observed: Observation): FenceClassification {
+export function classifyFenceWitness(bytes: Uint8Array | null, observation: FenceObservation): FenceClassification {
+  // An external operation outranks every witness: only its explicit recovery
+  // may continue, even when an otherwise valid ordinary witness is supplied.
+  const context = observationSchema.safeParse(observation);
+  if (!context.success) return refuse("observation");
+  const observed = context.data;
+  if (observed.pendingOperation !== "none") return refuse(pendingRefusal[observed.pendingOperation]);
+
   if (bytes === null) return refuse("missing");
   if (bytes.byteLength > 4096) return refuse("oversized");
 

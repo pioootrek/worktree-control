@@ -3,8 +3,9 @@ import { z } from "zod";
 
 export const hex = z.string().regex(/^[0-9a-f]{64}$/);
 export const policySchema = z.object({ mode: z.enum(["legacy", "token", "open", "better-auth"]), generation: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict();
-const recordV1 = z.object({ format: z.literal(1), binding: hex, installation: hex, epoch: hex,
-  state: z.enum(["pending", "confirmed"]), file:z.object({device:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),inode:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict(), policy: policySchema, owner: z.string().min(1).max(160).nullable(),
+export const ownerSchema = z.string().min(1).max(160).nullable();
+export const recordV1 = z.object({ format: z.literal(1), binding: hex, installation: hex, epoch: hex,
+  state: z.enum(["pending", "confirmed"]), file:z.object({device:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),inode:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict(), policy: policySchema, owner: ownerSchema,
   restore: z.uuid().nullable(), receipt: z.uuid().nullable(), recoveredAt: z.iso.datetime().nullable(),
 }).strict();
 /** What the explicit offline upgrade (`upgrade-maintenance.ts`) applied: its run
