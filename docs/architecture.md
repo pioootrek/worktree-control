@@ -1436,11 +1436,32 @@ epoch. A trigger without an active transaction owner must refuse the write.
 The trigger callback performs no SQL. The trigger itself updates the checkpoint
 in the same transaction as the affected row.
 
-Step 54 replaces the fence triggers by name. Schema inspection, live validation
+[`fence-epoch-migration.ts`](../src/server/infrastructure/sqlite/fence-epoch-migration.ts)
+replaces the fence triggers by name. Schema inspection, live validation
 and backup recognition use the trigger definitions for the database's own
 version. Earlier versions retain their original definitions and checksums.
 Project mapping and grant guards keep their original definitions at 54.
 Coverage stays the same, including the exclusion of `operation_idempotency`.
+
+The connection wraps a standalone write or an entire `exec` batch in one
+transaction. It refuses transaction control inside `exec` before running the
+batch. Use a transaction function for core writes. A provider can issue
+`BEGIN`, `COMMIT` and `ROLLBACK` as separate prepared statements so the
+owner can observe each transition. Offline maintenance and upgrade each
+register a single-use owner for their schema transaction.
+
+The internal `FenceTransactionError` distinguishes a missing owner (`unowned`),
+a write outside a transaction (`autocommit`), a transaction that ended inside
+the call (`ended`), a call during or after a failed commit (`committing` or
+`commit_failed`) and a batch with transaction control (`batch_control`).
+After a failed commit leaves the transaction open, the owner permits only
+inspection and rollback.
+
+If a rollback fails or a fenced transaction ends without the owner observing
+how it ended, the fence refuses further work. After a successful rollback or
+a commit in which savepoints undid all fenced changes, the owner confirms the
+old epoch only after verifying the checkpoint, installation, policy, owner,
+file identity, restore state and pending witness against the trusted record.
 
 The ordinary writer still publishes a pending witness before the first
 fenced change. A pending witness at startup still requires explicit recovery.
