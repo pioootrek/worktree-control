@@ -1756,10 +1756,12 @@ the protected resume below.
 
 Migration 49 adds one `security_checkpoint` row and fixed triggers over the
 provider, identity, grant, policy, encrypted vault and durable execution authority
-tables. Migrations 1 through 48 and their checksums are unchanged. Each covered
-write changes a 256-bit checkpoint nonce inside its own transaction. The
-installation nonce stays fixed. Trigger definitions, required tables and row
-shape are recognized before writable PRAGMAs or migration effects.
+tables. Migrations 1 through 48 and their checksums are unchanged. Through
+schema 53, each affected row gets a new checkpoint epoch. At schema 54,
+all covered changes in one outer transaction share a fresh 256-bit epoch,
+including changes inside savepoints. The installation nonce stays fixed.
+Trigger definitions, required tables and row shape are recognized before
+writable PRAGMAs or migration effects.
 
 The witness is `<canonical-database-path>.security/witness.json`. This private
 sibling directory is outside the application backup payload, which contains only
