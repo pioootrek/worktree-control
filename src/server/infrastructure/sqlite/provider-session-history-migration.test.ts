@@ -118,9 +118,10 @@ describe("provider session history migration 39", () => {
       else {
         const table = kind === "constraint" ? "knowledge_history" : "knowledge_import_batches";
         db.pragma("foreign_keys = OFF");
+        // Step 56 extends the column's list with the local provenance methods; the tamper still drops provider_session.
         if (kind === "constraint") rebuildTable(db, table,
-          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'provider_session'))",
-          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none'))");
+          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'provider_session', 'local_socket', 'local_lock'))",
+          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'local_socket', 'local_lock'))");
         else rebuildTable(db, table, "'legacy_unknown'))", "'legacy_unknown', 'provider_session'))");
       }
     });

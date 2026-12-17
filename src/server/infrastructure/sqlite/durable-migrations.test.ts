@@ -177,12 +177,12 @@ describe("durable SQLite initialization and migration", () => {
     const f=fixture();new SqliteStateStore(f.path).close();
     raw(f.path,db=>{
       if(kind==="fk") db.exec("PRAGMA foreign_keys=OFF; INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at) VALUES('bad','missing','agent_token','x','x',printf('%064d',0),'active','now')");
-      if(kind==="integrity") db.exec("PRAGMA ignore_check_constraints=ON; UPDATE remote_principals SET status='broken'");
+      if(kind==="integrity") db.exec("PRAGMA ignore_check_constraints=ON; UPDATE remote_principals SET status='broken' WHERE id<>'operator'");
       if(kind==="policy") db.exec("UPDATE controller_settings SET value_json='{}' WHERE key='authentication'");
       if(kind==="reply-project") db.exec("INSERT INTO knowledge_projects VALUES('k','K','active',1,'now','now'); INSERT INTO knowledge_projects VALUES('other','Other','active',1,'now','now'); INSERT INTO knowledge_threads VALUES('t','other','T','B',1,'installation','now','now'); INSERT INTO knowledge_replies VALUES('r','k','t','B',1,'installation','now','now')");
     });
     const before=readFileSync(f.path);expect(()=>new SqliteStateStore(f.path)).toThrow();expect(readFileSync(f.path)).toEqual(before);released(f.path);
-    raw(f.path,db=>{db.exec("DELETE FROM principal_credentials; DELETE FROM knowledge_relations; DELETE FROM knowledge_replies; UPDATE remote_principals SET status='active'; UPDATE controller_settings SET value_json='{\"mode\":\"token\",\"token\":null,\"generation\":0}' WHERE key='authentication'");});
+    raw(f.path,db=>{db.exec("DELETE FROM principal_credentials; DELETE FROM knowledge_relations; DELETE FROM knowledge_replies; UPDATE remote_principals SET status='active' WHERE id<>'operator'; UPDATE controller_settings SET value_json='{\"mode\":\"token\",\"token\":null,\"generation\":0}' WHERE key='authentication'");});
     await resumeFixtureSecurity(f.path);new SqliteStateStore(f.path).close();
   });
 
@@ -192,8 +192,12 @@ describe("durable SQLite initialization and migration", () => {
     const spy = vi.spyOn(Database.prototype, "exec").mockImplementation(function(this: Database.Database, sql) {
       const result = original.call(this, sql);
       // Inject after the final parent rebuild so integrity_check, rather than
-      // the table-copy CHECK, remains the boundary under test.
-      if (sql.includes("ALTER TABLE remote_principals_rebuild RENAME TO remote_principals")) {
+      // the table-copy CHECK, remains the boundary under test. Step 56 copies
+      // remote_principals again, so the CHECK breach goes in after that copy.
+      const finalRebuild = kind === "foreign-key"
+        ? "ALTER TABLE remote_principals_rebuild RENAME TO remote_principals"
+        : "ALTER TABLE remote_principals_s56 RENAME TO remote_principals";
+      if (sql.includes(finalRebuild)) {
         if (kind === "foreign-key") original.call(this, "INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at) VALUES('bad','missing','agent_token','x','x',printf('%064d',0),'active','now')");
         else original.call(this, "PRAGMA ignore_check_constraints=ON; UPDATE remote_principals SET status='broken'; PRAGMA ignore_check_constraints=OFF");
       }
