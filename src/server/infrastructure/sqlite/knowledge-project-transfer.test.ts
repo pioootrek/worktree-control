@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { IdentityService } from "@/server/modules/identity";
 import { exportKnowledgeProject, importKnowledgeProject, KnowledgeAttachmentService, KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { runBackupCommand } from "@/cli/backup-management";
 import { resolveAppPaths } from "@/server/paths";
 
@@ -24,11 +25,19 @@ function fixture(root:string){
   return {store,identity,owner,token,project,attachmentDirectory};
 }
 
+/** A fresh installation whose owner has the source fixture's owner ID, so every legacy author of an export exists there. */
+function target(root:string){
+  let n=0; const ids=["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"]; const store=new SqliteStateStore(join(root,"state.sqlite3")); const identity=new IdentityService(store,undefined,()=>ids[n++]!,()=>"a".repeat(64));
+  return {store,identity,owner:identity.authenticateBearer(identity.bootstrapOwnerSession().token)};
+}
+
 describe("logical knowledge project transfer",()=>{
   it("round-trips one project without runtime state, grants or credentials",()=>{
     const sourceRoot=mkdtempSync(join(tmpdir(),"knowledge-export-source-")),targetRoot=mkdtempSync(join(tmpdir(),"knowledge-export-target-")); roots.push(sourceRoot,targetRoot);
     const source=fixture(sourceRoot), destination=join(sourceRoot,"portable-project"); const manifest=exportKnowledgeProject(source.store,source.identity,source.project.id,destination,source.attachmentDirectory,source.owner,{applicationVersion:"test"});
     expect(manifest.counts).toMatchObject({threads:1,replies:1,tasks:1,memories:1,relations:1,attachments:1});
+    // No reserved operator author: the version older builds read.
+    expect(manifest.formatVersion).toBe(1);
     const sourceSnapshot=source.store.exportKnowledgeProject(source.project.id); source.store.close();
     let n=0; const ids=["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"]; const targetStore=new SqliteStateStore(join(targetRoot,"state.sqlite3")); const targetIdentity=new IdentityService(targetStore,undefined,()=>ids[n++]!,()=>"a".repeat(64)); const targetOwner=targetIdentity.authenticateBearer(targetIdentity.bootstrapOwnerSession().token);
     targetStore.saveKnowledgeProject({id:"existing-project",name:"Existing",status:"active",revision:1,createdAt:"2026-09-14T09:00:00.000Z",updatedAt:"2026-09-14T09:00:00.000Z"},targetOwner.principalId);
@@ -91,7 +100,158 @@ describe("logical knowledge project transfer",()=>{
 
   it("retains durable objects when database publication fails",()=>{
     const sourceRoot=mkdtempSync(join(tmpdir(),"knowledge-import-rollback-source-")),targetRoot=mkdtempSync(join(tmpdir(),"knowledge-import-rollback-target-")); roots.push(sourceRoot,targetRoot); const source=fixture(sourceRoot),destination=join(sourceRoot,"export"); exportKnowledgeProject(source.store,source.identity,source.project.id,destination,source.attachmentDirectory,source.owner,{applicationVersion:"test"}); source.store.close();
-    let next=0; const ids=["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002"],store=new SqliteStateStore(join(targetRoot,"state.sqlite3")),identity=new IdentityService(store,undefined,()=>ids[next++]!,()=>"d".repeat(64)),actor=identity.authenticateBearer(identity.bootstrapOwnerSession().token),attachments=join(targetRoot,"knowledge-attachments"),sha=createHash("sha256").update("evidence").digest("hex");
-    expect(()=>importKnowledgeProject(store,identity,destination,attachments,actor)).toThrowError(expect.objectContaining({code:"invalid_request"})); expect(existsSync(join(attachments,sha.slice(0,2),sha))).toBe(true); expect(store.getKnowledgeProject(source.project.id)).toBeNull(); store.close();
+    // The target knows every author (the same owner ID), so the import passes its checks and publishes the object; the
+    // database publication then fails on a project that already exists there, and the published object is kept.
+    const {store,identity,owner:actor}=target(targetRoot),attachments=join(targetRoot,"knowledge-attachments"),sha=createHash("sha256").update("evidence").digest("hex");
+    store.saveKnowledgeProject({id:source.project.id,name:"Taken",status:"active",revision:1,createdAt:"2026-09-14T09:00:00.000Z",updatedAt:"2026-09-14T09:00:00.000Z"},actor.principalId);
+    expect(()=>importKnowledgeProject(store,identity,destination,attachments,actor)).toThrowError(expect.objectContaining({code:"invalid_request",message:"Knowledge project already exists or has an invalid ID."})); expect(existsSync(join(attachments,sha.slice(0,2),sha))).toBe(true); expect(store.getKnowledgeProject(source.project.id)).toMatchObject({name:"Taken"}); store.close();
+  });
+
+  it("refuses a missing historical author before publishing any attachment",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"knowledge-import-author-source-")),targetRoot=mkdtempSync(join(tmpdir(),"knowledge-import-author-target-")); roots.push(sourceRoot,targetRoot); const source=fixture(sourceRoot),destination=join(sourceRoot,"export"); exportKnowledgeProject(source.store,source.identity,source.project.id,destination,source.attachmentDirectory,source.owner,{applicationVersion:"test"}); source.store.close();
+    let next=0; const ids=["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002"],store=new SqliteStateStore(join(targetRoot,"state.sqlite3")),identity=new IdentityService(store,undefined,()=>ids[next++]!,()=>"d".repeat(64)),actor=identity.authenticateBearer(identity.bootstrapOwnerSession().token),attachments=join(targetRoot,"knowledge-attachments");
+    expect(()=>importKnowledgeProject(store,identity,destination,attachments,actor)).toThrowError(expect.objectContaining({code:"invalid_request",message:`Required historical principal is missing: ${source.owner.principalId}`}));
+    expect(existsSync(attachments)).toBe(false); expect(store.getKnowledgeProject(source.project.id)).toBeNull(); store.close();
+  });
+});
+
+/**
+ * S2-2: project exports carry the reserved operator author's provenance in
+ * format 2; format 1 keeps its closed methods and never names the reserved ID.
+ * Imported authorship is attribution only. Every tampered export below has its
+ * data size and hash recomputed, so the refusal comes from the provenance rule
+ * and not from the integrity check, and each refusal leaves the target's
+ * projects, history and attachments as they were.
+ */
+describe("operator provenance in project transfer",()=>{
+  type Row=Record<string,unknown>; type Snapshot={threads:Row[];tasks:Row[];memories:Row[];history:Row[];requiredPrincipals:string[]};
+  const OPERATOR="operator", AT="2026-09-14T10:00:00.000Z";
+  /** Rewrites the data and manifest of an export, recomputing the data's size and hash. */
+  const rewrite=(directory:string,change:(snapshot:Snapshot,manifest:Row&{counts:Record<string,number>})=>void)=>{
+    const dataPath=join(directory,"project.json"),manifestPath=join(directory,"manifest.json"),snapshot=JSON.parse(readFileSync(dataPath,"utf8")) as Snapshot,manifest=JSON.parse(readFileSync(manifestPath,"utf8"));
+    change(snapshot,manifest); const data=Buffer.from(JSON.stringify(snapshot)); writeFileSync(dataPath,data);
+    manifest.data.size=data.byteLength; manifest.data.sha256=createHash("sha256").update(data).digest("hex"); writeFileSync(manifestPath,JSON.stringify(manifest));
+  };
+  /** The source fixture plus one thread written by the reserved operator through the private socket, as `knowledge.create_thread` writes it. */
+  const operatorSource=(root:string)=>{
+    const source=fixture(root);
+    source.store.knowledgeThreadWriter().createThread({id:"operator-thread",projectId:source.project.id,title:"From the socket",body:"Local write.",revision:1,createdBy:OPERATOR,createdAt:AT,updatedAt:AT},
+      {principalId:OPERATOR,authenticationMethod:"local_socket"});
+    return source;
+  };
+  const exported=(source:ReturnType<typeof fixture>,root:string)=>{const destination=join(root,"export"); return {destination,manifest:exportKnowledgeProject(source.store,source.identity,source.project.id,destination,source.attachmentDirectory,source.owner,{applicationVersion:"test"})};};
+  const sha=createHash("sha256").update("evidence").digest("hex");
+  /** A target with the source owner's ID; `refused` asserts a refusal with no project, attachment or principal change. */
+  const world=(root:string)=>{
+    const t=target(root), attachments=join(root,"knowledge-attachments");
+    const principals=()=>({accounts:t.store.listPrincipals(),operator:t.store.knowledgeThreadWriter().principal(OPERATOR),credentials:t.store.listPrincipalCredentials(OPERATOR),grants:t.store.listKnowledgeProjectGrants(OPERATOR)});
+    const before=principals();
+    const run=(destination:string)=>importKnowledgeProject(t.store,t.identity,destination,attachments,t.owner);
+    const refused=(destination:string,message:string)=>{
+      expect(()=>run(destination)).toThrowError(expect.objectContaining({code:"invalid_request",message}));
+      expect(t.store.getKnowledgeProject("project-1")).toBeNull(); expect(existsSync(join(attachments,sha.slice(0,2),sha))).toBe(false); expect(principals()).toEqual(before);
+    };
+    return {...t,attachments,principals,before,run,refused};
+  };
+  const state=(writtenBy:{principalId:string;authenticationMethod:string})=>JSON.stringify({changeNote:"Imported state.",outcome:{known:false},blockers:{known:false},nextStep:{known:false},ownerDecision:{state:"not_needed"},
+    delivery:{merge:{known:false},ci:{known:false},review:{known:false},evidence:{known:false},deploy:{known:false}},formatVersion:1,taskRevision:1,statusAtWrite:"open",writtenAt:AT,writtenBy});
+
+  it("exports operator authorship as format 2 and imports it as provenance only, with no principal, credential or grant",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-export-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-export-target-")); roots.push(sourceRoot,targetRoot);
+    const source=operatorSource(sourceRoot),{destination,manifest}=exported(source,sourceRoot);
+    expect(manifest.formatVersion).toBe(2); expect(manifest.counts.threads).toBe(2);
+    const snapshot=source.store.exportKnowledgeProject(source.project.id)!; source.store.close();
+    expect(snapshot.requiredPrincipals).toEqual([source.owner.principalId,OPERATOR].sort());
+    expect(snapshot.history.filter(entry=>entry.principal_id===OPERATOR).map(entry=>[entry.record_id,entry.operation,entry.authentication_method])).toEqual([["operator-thread","created","local_socket"]]);
+    const w=world(targetRoot);
+    expect(w.run(destination).formatVersion).toBe(2);
+    expect(w.store.exportKnowledgeProject(source.project.id)).toEqual(snapshot);
+    // The import bound nothing to the reserved row and created no principal: attribution, not authority.
+    expect(w.principals()).toEqual(w.before);
+    expect(w.before.operator).toEqual({kind:"operator",status:"active"}); expect(w.before.credentials).toEqual([]); expect(w.before.grants).toEqual([]);
+    expect(w.store.getPrincipal(OPERATOR)).toBeNull(); expect(w.before.accounts.map(each=>each.id)).not.toContain(OPERATOR);
+    expect(w.store.listHistory(source.project.id,"thread","operator-thread",25,0).items.map(entry=>[entry.principalId,entry.authenticationMethod])).toEqual([[OPERATOR,"local_socket"]]);
+    w.store.close();
+  });
+
+  it("round-trips a task state written by the operator under the lock, and refuses a writer that breaks the pairing either way",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-state-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-state-target-")); roots.push(sourceRoot,targetRoot);
+    const source=operatorSource(sourceRoot),{destination}=exported(source,sourceRoot); source.store.close();
+    const w=world(targetRoot);
+    for (const writtenBy of [{principalId:OPERATOR,authenticationMethod:"none"},{principalId:OPERATOR,authenticationMethod:"owner_session"},{principalId:source.owner.principalId,authenticationMethod:"local_lock"},
+      {principalId:source.owner.principalId,authenticationMethod:"local_socket"},{principalId:OPERATOR,authenticationMethod:"operator_session"}]) {
+      rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state(writtenBy);});
+      w.refused(destination,"Knowledge project snapshot is invalid.");
+    }
+    rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:OPERATOR,authenticationMethod:"local_lock"});});
+    w.run(destination);
+    const stored=taskCurrentStateSchema.safeParse(JSON.parse(w.store.getTaskStateJson(source.project.id,"task-1")!));
+    expect(stored.success).toBe(true); expect(stored.data?.writtenBy).toEqual({principalId:OPERATOR,authenticationMethod:"local_lock"});
+    w.store.close();
+  });
+
+  it("refuses history that pairs the reserved ID and a local method inconsistently, in format 2",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-history-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-history-target-")); roots.push(sourceRoot,targetRoot);
+    const source=operatorSource(sourceRoot),{destination}=exported(source,sourceRoot); const owner=source.owner.principalId; source.store.close();
+    const w=world(targetRoot);
+    const operatorRow=(snapshot:Snapshot)=>snapshot.history.find(entry=>entry.principal_id===OPERATOR)!;
+    rewrite(destination,snapshot=>{operatorRow(snapshot).authentication_method="none";});
+    w.refused(destination,"Knowledge export history attributes the reserved operator author inconsistently.");
+    rewrite(destination,snapshot=>{const row=operatorRow(snapshot); row.authentication_method="installation_token";});
+    w.refused(destination,"Knowledge export history attributes the reserved operator author inconsistently.");
+    rewrite(destination,snapshot=>{const row=operatorRow(snapshot); row.authentication_method="local_socket"; snapshot.history.find(entry=>entry.principal_id===owner)!.authentication_method="local_lock";});
+    w.refused(destination,"Knowledge export history attributes the reserved operator author inconsistently.");
+    // Not a method at all: the schema refuses it before the pairing rule.
+    rewrite(destination,snapshot=>{snapshot.history.find(entry=>entry.principal_id===owner)!.authentication_method="local_root";});
+    w.refused(destination,"Knowledge project snapshot is invalid.");
+    w.store.close();
+  });
+
+  it("refuses an approval by the reserved operator author in any form",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-approval-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-approval-target-")); roots.push(sourceRoot,targetRoot);
+    const source=operatorSource(sourceRoot),{destination}=exported(source,sourceRoot); source.store.close();
+    const w=world(targetRoot), message="Knowledge export records an approval by the reserved operator author, which never approves.";
+    rewrite(destination,snapshot=>{snapshot.memories[0]!.approval_json=JSON.stringify({revision:1,principalId:OPERATOR,approvedAt:AT});});
+    w.refused(destination,message);
+    rewrite(destination,snapshot=>{snapshot.memories[0]!.approval_json=null; snapshot.history.push({...snapshot.history.find(entry=>entry.record_kind==="memory")!,ordinal:snapshot.history.length+1,operation:"approved",principal_id:OPERATOR,authentication_method:"local_socket"});},);
+    expect(()=>w.run(destination)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    // With the count in the manifest kept in step, the refusal is the approval rule's.
+    rewrite(destination,(snapshot,manifest)=>{manifest.counts.history=snapshot.history.length;});
+    w.refused(destination,message);
+    w.store.close();
+  });
+
+  it("refuses a format 1 export that names the reserved ID: before schema 56 that author is ambiguous, and nothing is relabelled",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-v1-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-v1-target-")); roots.push(sourceRoot,targetRoot);
+    const source=fixture(sourceRoot),{destination,manifest}=exported(source,sourceRoot); const owner=source.owner.principalId; source.store.close();
+    expect(manifest.formatVersion).toBe(1);
+    const w=world(targetRoot), ambiguous="A version 1 knowledge export names the reserved operator ID; its author is ambiguous and is not imported.";
+    const variants:Array<(snapshot:Snapshot)=>void>=[
+      // A pre-56 principal called operator authored a thread with an agent token.
+      snapshot=>{snapshot.threads[0]!.created_by=OPERATOR; snapshot.history.find(entry=>entry.record_kind==="thread")!.principal_id=OPERATOR;
+        snapshot.history.find(entry=>entry.record_kind==="thread")!.authentication_method="agent_token"; snapshot.requiredPrincipals=[owner,OPERATOR].sort();},
+      snapshot=>{snapshot.memories[0]!.approval_json=JSON.stringify({revision:1,principalId:OPERATOR,approvedAt:AT}); snapshot.requiredPrincipals=[owner,OPERATOR].sort();},
+      snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:OPERATOR,authenticationMethod:"local_lock"});},
+    ];
+    const pristine=["project.json","manifest.json"].map(file=>[join(destination,file),readFileSync(join(destination,file))] as const);
+    for (const change of variants) { for (const [file,bytes] of pristine) writeFileSync(file,bytes); rewrite(destination,change); w.refused(destination,ambiguous); }
+    // The untouched format 1 export still imports: older exports stay readable.
+    for (const [file,bytes] of pristine) writeFileSync(file,bytes);
+    expect(w.run(destination).formatVersion).toBe(1);
+    w.store.close();
+  });
+
+  it("reads formats 1 and 2 only: another version is unsupported, and format 1 keeps its closed methods",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-version-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-version-target-")); roots.push(sourceRoot,targetRoot);
+    const source=operatorSource(sourceRoot),{destination}=exported(source,sourceRoot); source.store.close();
+    const w=world(targetRoot);
+    for (const version of [3,99]) { rewrite(destination,(_snapshot,manifest)=>{manifest.formatVersion=version;}); w.refused(destination,"Unsupported knowledge export version."); }
+    for (const version of [0,"2",null]) { rewrite(destination,(_snapshot,manifest)=>{manifest.formatVersion=version;}); w.refused(destination,"Invalid knowledge export manifest."); }
+    // The same operator data labelled format 1: its local method is outside format 1, never read as installation or none.
+    rewrite(destination,(_snapshot,manifest)=>{manifest.formatVersion=1;});
+    w.refused(destination,"Knowledge project snapshot is invalid.");
+    rewrite(destination,(_snapshot,manifest)=>{manifest.formatVersion=2;});
+    expect(w.run(destination).formatVersion).toBe(2);
+    w.store.close();
   });
 });

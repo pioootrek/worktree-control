@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
 import { MAPPING_CLOCK_MAX, PROJECT_MAPPING_VERSION } from "./mapping-structure-migration";
 import {
@@ -909,6 +910,10 @@ export function describeProjectMapping(acts: readonly UpgradeAct[], review: Mapp
       if (row.link.lastChange) {
         const change = row.link.lastChange;
         lines.push(`  Recorded history, not an approval: the last link change (${change.operation ?? "?"}) was attributed to principal ${change.principalId ?? "?"} (${change.principalKind ?? "unknown kind"}, ${change.authenticationMethod ?? "?"}) at ${change.at ?? "?"}.`);
+        // The reserved operator author (step 56) is provenance of a local write, never an account, grant or approval.
+        if (change.principalId === OPERATOR_PRINCIPAL_ID && change.principalKind === OPERATOR_PRINCIPAL_KIND) {
+          lines.push("  That author is the reserved local operator: it records a write through the private socket or the offline lock and holds no account, grant or approval.");
+        }
       }
     }
     lines.push(...nominationLine(row.nomination, row.outcome));

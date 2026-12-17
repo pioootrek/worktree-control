@@ -34,7 +34,8 @@ export interface KnowledgeProjectSnapshot {
   requiredPrincipals: string[];
 }
 export interface KnowledgeProjectExportManifest {
-  formatVersion: 1;
+  /** 1, or 2 when the project names the reserved operator author (see `KNOWLEDGE_EXPORT_FORMAT_VERSIONS`). */
+  formatVersion: 1 | 2;
   applicationVersion: string;
   schemaVersion: number;
   createdAt: string;

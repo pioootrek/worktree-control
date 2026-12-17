@@ -1,5 +1,5 @@
 import { projectId, type KnowledgeCreateThreadResult, type KnowledgeThreadDto, type ProjectId } from "@/shared/contracts/operations";
-import type { CurrentAuthority } from "./authentication-context";
+import { trustedAuthor, verifyAuthorRow } from "./author";
 import { OperationError } from "./errors";
 import type { AdmittedCommitScope, MutationOperation } from "./operation";
 import { pick } from "./release";
@@ -19,7 +19,7 @@ import { absorb, isThenable } from "./synchronous";
  *
  * One admitted phase on the owner's connection reads the project's status and
  * refuses an archived project, resolves and verifies the author from the
- * phase's authority, crosses the declared commit point (the durable `started`
+ * phase's authority (`author.ts`), crosses the declared commit point (the durable `started`
  * record, outside any transaction), and then inserts the thread and its
  * `created` history row in one store transaction.
  */
@@ -115,25 +115,6 @@ function parse(raw: unknown): CreateThreadInput {
   return { projectId: id, title, body };
 }
 
-/**
- * Decision 8: the author from the phase's authority, never from input. The
- * first four rows equal the legacy attribution; the operator row is
- * provisional (accepted deviation, release item).
- */
-function authorOf(authority: CurrentAuthority): { principalId: string; authenticationMethod: string; kinds: readonly string[] } {
-  const actor = authority.actor;
-  switch (actor.kind) {
-    case "human": return { principalId: actor.accountId, authenticationMethod: "provider_session", kinds: ["owner", "human"] };
-    case "agent": return { principalId: actor.accountId, authenticationMethod: "agent_token", kinds: ["agent"] };
-    case "installation":
-      if (authority.mode === "token") return { principalId: "installation", authenticationMethod: "installation_token", kinds: ["installation"] };
-      if (authority.mode === "open") return { principalId: "installation", authenticationMethod: "none", kinds: ["installation"] };
-      throw corrupt("author_unavailable");
-    case "operator": return { principalId: "installation", authenticationMethod: "none", kinds: ["installation"] };
-    default: throw corrupt("author_unavailable");
-  }
-}
-
 /** The released thread: exactly the eight named fields, validated; anything else is `internal`. */
 function threadOf(value: unknown): KnowledgeThreadDto {
   const id = own(value, "id"), project = own(value, "projectId"), title = own(value, "title"), body = own(value, "body");
@@ -164,10 +145,10 @@ function createThreadOperation(ports: KnowledgeWritePorts): MutationOperation<Cr
         const status = port(() => ports.writer.projectStatus(input.projectId), "project_read_failed");
         if (status === "archived") throw new OperationError("conflict", "project_archived");
         if (status !== "active") throw corrupt("invalid_stored_project");
-        // 2. The author, verified before the commit point.
-        const author = authorOf(scope.authority);
-        const principal = port(() => ports.writer.principal(author.principalId), "principal_read_failed");
-        if (own(principal, "status") !== "active" || !author.kinds.includes(own(principal, "kind") as string)) throw corrupt("author_unverified");
+        // 2. The author (decision 8, S2-2): the shared trusted projection of the phase's authority, never input,
+        //    verified against its stored row before the commit point.
+        const author = trustedAuthor(scope.authority);
+        verifyAuthorRow(author, port(() => ports.writer.principal(author.principalId), "principal_read_failed"));
         const id = port(() => ports.id(), "thread_id_failed");
         if (typeof id !== "string" || !ID.test(id)) throw corrupt("thread_id_failed");
         // The phase clock; an unusable time is an untyped failure before the commit point.

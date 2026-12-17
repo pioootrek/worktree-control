@@ -24,7 +24,7 @@ import {
   canonicalJson, FindingList, normaliseUpgradeDecisions, UPGRADE_DETAILS_LIMITS, upgradePlanHash, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan,
 } from "./upgrade-plan";
 import {
-  applicationProjectName, deriveProjectName, MAPPING_ACT_DOMAIN, MAPPING_READ_LIMIT, MAPPING_STORED_COLUMNS, MAPPING_TEXT_COLUMNS, normaliseMappingDecisions, PROJECT_NAME_LIMIT, proposeProjectMapping,
+  applicationProjectName, deriveProjectName, describeProjectMapping, MAPPING_ACT_DOMAIN, MAPPING_READ_LIMIT, MAPPING_STORED_COLUMNS, MAPPING_TEXT_COLUMNS, normaliseMappingDecisions, PROJECT_NAME_LIMIT, proposeProjectMapping,
   type MappingReview,
 } from "./mapping-upgrade-acts";
 import { parseKnowledgeProjectSnapshot } from "../../modules/knowledge/project-transfer-schema";
@@ -207,6 +207,23 @@ describe("project mapping: outcomes", () => {
         expect(database.prepare(`SELECT count(*) FROM ${table} WHERE ${column} IN (?,?,?)`).pluck().get(...destinations), table).toBe(0);
       }
     });
+  });
+
+  it("describes a link change by the reserved operator author as local provenance, never as an account, grant or approval", () => {
+    const { paths, ids } = standard();
+    const inspection = inspect(paths);
+    const owned = describeProjectMapping(inspection.plan!.acts, review(inspection)).join("\n");
+    expect(owned).toContain("(owner, owner_session)");
+    expect(owned).not.toContain("reserved local operator");
+    const operated = structuredClone(review(inspection));
+    const row = operated.registrations.find(each => each.id === ids.linked)!;
+    row.link!.lastChange = { ...row.link!.lastChange!, principalId: "operator", principalKind: "operator", authenticationMethod: "local_socket" };
+    const text = describeProjectMapping(inspection.plan!.acts, operated).join("\n");
+    expect(text).toContain("was attributed to principal operator (operator, local_socket)");
+    expect(text).toContain("That author is the reserved local operator: it records a write through the private socket or the offline lock and holds no account, grant or approval.");
+    // A principal merely named operator but of another kind is described as stored, without the provenance line.
+    row.link!.lastChange = { ...row.link!.lastChange!, principalKind: "agent", authenticationMethod: "agent_token" };
+    expect(describeProjectMapping(inspection.plan!.acts, operated).join("\n")).not.toContain("reserved local operator");
   });
 
   it("attaches an accepted link to the existing project and shows its inventory and principals; refuses a decision naming no such link", async () => {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { memorySchemas } from "./knowledge-memory-schemas";
 import { taskStateInputSchema } from "./knowledge-task-state";
+import type { KnowledgeProvenanceMethod } from "./operator-provenance";
 
 export interface KnowledgeProject {
   id: string;
@@ -103,7 +104,12 @@ export interface KnowledgeHistoryEntry {
   operation: "created" | "updated" | "archived" | "linked" | "unlinked" | "approved" | "superseded";
   previousJson: string | null;
   principalId: string;
-  authenticationMethod: "provider_session" | "owner_session" | "agent_token" | "worker_token" | "installation_token" | "none";
+  /**
+   * How the author was attributed. `local_socket` and `local_lock` belong to
+   * the reserved operator author only (schema 56): provenance of a local
+   * write, never a credential or an approval.
+   */
+  authenticationMethod: KnowledgeProvenanceMethod;
   revision: number;
   createdAt: string;
   /** Read-only, verified Memory snapshots. Null means the comparison cannot be established. */

@@ -7,12 +7,15 @@ import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-att
 import { DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, attachmentLimits } from "./attachment-policy";
 import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
-import { parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot } from "./project-transfer-schema";
+import { isKnowledgeExportFormatVersion, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion } from "./project-transfer-schema";
+import { OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 
 interface TransferStore {
   schemaVersion(): number;
   exportKnowledgeProject(projectId: string): KnowledgeProjectSnapshot | null;
   importKnowledgeProject(snapshot: KnowledgeProjectSnapshot): void;
+  /** The first of `ids` with no principal row, or null. Read-only; the import checks it before any attachment or data effect. */
+  missingKnowledgePrincipal(ids: readonly string[]): string | null;
 }
 const MAX_FILE_BYTES = 10 * 1024 * 1024, MAX_DATA_BYTES = 64 * 1024 * 1024, MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 function checkAttachments(snapshot: KnowledgeProjectSnapshot, limits: KnowledgeAttachmentLimits) {
@@ -44,6 +47,47 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
   if(canonical([...required].sort())!==canonical([...new Set(snapshot.requiredPrincipals)].sort())) throw new KnowledgeError("invalid_request","Required principals do not match project authorship.");
 }
 
+/**
+ * Every principal ID a snapshot names as an author: record creators, history
+ * principals, memory approvers, task-state writers and the declared required
+ * principals. Read after the schema has validated the nested JSON.
+ */
+function authorReferences(snapshot: KnowledgeProjectSnapshot): string[] {
+  const ids: unknown[] = [...snapshot.requiredPrincipals];
+  for (const rows of [snapshot.threads, snapshot.replies, snapshot.tasks, snapshot.memories, snapshot.relations, snapshot.attachments]) for (const row of rows) ids.push(row.created_by);
+  for (const entry of snapshot.history) ids.push(entry.principal_id);
+  for (const memory of snapshot.memories) if (typeof memory.approval_json === "string") ids.push((JSON.parse(memory.approval_json) as { principalId?: unknown }).principalId);
+  for (const task of snapshot.tasks) if (typeof task.current_state_json === "string") ids.push((JSON.parse(task.current_state_json) as { writtenBy?: { principalId?: unknown } }).writtenBy?.principalId);
+  return ids.filter((value): value is string => typeof value === "string");
+}
+const namesOperator = (snapshot: KnowledgeProjectSnapshot) => authorReferences(snapshot).includes(OPERATOR_PRINCIPAL_ID)
+  || snapshot.history.some(entry => (OPERATOR_PROVENANCE_METHODS as readonly unknown[]).includes(entry.authentication_method));
+
+/**
+ * The provenance rules of an import, after the schema and before any
+ * attachment or data effect (S2-2). Imported authorship is attribution only:
+ * it never authenticates, approves, grants, requests or creates a principal.
+ *
+ * - Version 1 never names the reserved operator ID: before schema 56 that ID
+ *   could belong to any principal, so such an author is ambiguous and the
+ *   import is refused rather than relabelled as the reserved operator.
+ * - Version 2 pairs the reserved ID with a local method and a local method
+ *   with the reserved ID, in history (task states are checked by their schema).
+ * - The reserved operator author never approves: no memory approval and no
+ *   `approved` history row names it, in any version.
+ */
+function validateProvenance(snapshot: KnowledgeProjectSnapshot, version: KnowledgeExportFormatVersion): void {
+  if (version === 1 && namesOperator(snapshot)) {
+    throw new KnowledgeError("invalid_request", "A version 1 knowledge export names the reserved operator ID; its author is ambiguous and is not imported.");
+  }
+  for (const entry of snapshot.history) {
+    if (!operatorProvenanceConsistent(entry.principal_id, entry.authentication_method)) throw new KnowledgeError("invalid_request", "Knowledge export history attributes the reserved operator author inconsistently.");
+  }
+  const approvedByOperator = snapshot.history.some(entry => entry.operation === "approved" && entry.principal_id === OPERATOR_PRINCIPAL_ID)
+    || snapshot.memories.some(memory => typeof memory.approval_json === "string" && (JSON.parse(memory.approval_json) as { principalId?: unknown }).principalId === OPERATOR_PRINCIPAL_ID);
+  if (approvedByOperator) throw new KnowledgeError("invalid_request", "Knowledge export records an approval by the reserved operator author, which never approves.");
+}
+
 export function exportKnowledgeProject(store: TransferStore, identity: Pick<IdentityService,"authorizeKnowledge">, projectId: string, destination: string,
   attachmentDirectory: string, actor: AuthenticatedPrincipal, options: {applicationVersion:string;clock?:()=>string;limits?:KnowledgeAttachmentLimits}): KnowledgeProjectExportManifest {
   const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS);
@@ -60,7 +104,8 @@ export function exportKnowledgeProject(store: TransferStore, identity: Pick<Iden
 
     const attachments=[...unique].sort(([a],[b])=>a.localeCompare(b)).map(([sha256,size])=>{const file=join(sha256.slice(0,2),sha256), source=safe(attachmentDirectory,file), target=safe(join(staging,"attachments"),file); const bytes=readRegular(source,limits.fileBytes); if(bytes.byteLength!==size||hashData(bytes)!==sha256) throw new KnowledgeError("invalid_request","Attachment integrity check failed."); mkdirSync(dirname(target),{recursive:true}); copyFileSync(source,target); return {file,size,sha256};});
     const counts=Object.fromEntries((["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const).map(key=>[key,snapshot[key].length]));
-    const manifest:KnowledgeProjectExportManifest={formatVersion:1,applicationVersion:options.applicationVersion,schemaVersion:store.schemaVersion(),createdAt:(options.clock??(()=>new Date().toISOString()))(),projectId,data,attachments,counts};
+    // Version 2 only when the project names the reserved operator author, so every other export stays readable by older builds.
+    const manifest:KnowledgeProjectExportManifest={formatVersion:namesOperator(snapshot)?2:1,applicationVersion:options.applicationVersion,schemaVersion:store.schemaVersion(),createdAt:(options.clock??(()=>new Date().toISOString()))(),projectId,data,attachments,counts};
     const manifestJson = JSON.stringify(manifest,null,2);
     if (Buffer.byteLength(manifestJson) > MAX_MANIFEST_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge project manifest exceeds 4 MiB transfer limit.");
     writeFileSync(join(staging,"manifest.json"),manifestJson,{mode:0o600}); renameSync(staging,destination); return manifest;
@@ -71,14 +116,18 @@ export function importKnowledgeProject(store: TransferStore, identity: Pick<Iden
   const limits = attachmentLimits(configuredLimits);
   identity.requireOwnerSession(actor);
   let manifest:KnowledgeProjectExportManifest; try { manifest=parseKnowledgeProjectExportManifest(JSON.parse(readRegular(safe(source,"manifest.json"),MAX_MANIFEST_BYTES).toString("utf8"))); } catch(error) { if(error instanceof KnowledgeError) throw error; throw new KnowledgeError("invalid_request","Invalid knowledge export manifest."); }
-  if(manifest.formatVersion!==1||manifest.schemaVersion>store.schemaVersion()) throw new KnowledgeError("invalid_request","Unsupported knowledge export version.");
+  const formatVersion: unknown = manifest.formatVersion;
+  if(!isKnowledgeExportFormatVersion(formatVersion)||manifest.schemaVersion>store.schemaVersion()) throw new KnowledgeError("invalid_request","Unsupported knowledge export version.");
   if(!manifest.data||manifest.data.file!=="project.json"||!Number.isSafeInteger(manifest.data.size)||manifest.data.size<1||manifest.data.size>MAX_DATA_BYTES||!/^[a-f0-9]{64}$/.test(manifest.data.sha256)) throw new KnowledgeError("invalid_request","Invalid knowledge export data manifest.");
   const dataPath=safe(source,manifest.data.file); if(lstatSync(dataPath).size!==manifest.data.size) throw new KnowledgeError("invalid_request","Knowledge export size does not match its manifest.");
   const dataBytes=readRegular(dataPath,MAX_DATA_BYTES); if(hashData(dataBytes)!==manifest.data.sha256) throw new KnowledgeError("invalid_request","Knowledge export integrity check failed.");
-  let snapshot:KnowledgeProjectSnapshot; try { snapshot=parseKnowledgeProjectSnapshot(JSON.parse(dataBytes.toString("utf8"))); } catch { throw new KnowledgeError("invalid_request","Knowledge project snapshot is invalid."); } if(snapshot.project.id!==manifest.projectId) throw new KnowledgeError("invalid_request","Manifest project ID does not match the snapshot.");
+  let snapshot:KnowledgeProjectSnapshot; try { snapshot=parseKnowledgeProjectSnapshot(JSON.parse(dataBytes.toString("utf8")),formatVersion); } catch { throw new KnowledgeError("invalid_request","Knowledge project snapshot is invalid."); } if(snapshot.project.id!==manifest.projectId) throw new KnowledgeError("invalid_request","Manifest project ID does not match the snapshot.");
   if(snapshot.project.status!=="active") throw new KnowledgeError("invalid_request","Archived knowledge projects cannot be imported.");
   const arrays=["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const; for(const key of arrays) if(!Array.isArray(snapshot[key])||snapshot[key].length!==(manifest.counts[key]??0)) throw new KnowledgeError("invalid_request",`Knowledge export count mismatch: ${key}`);
   if(!Array.isArray(snapshot.requiredPrincipals)||snapshot.requiredPrincipals.some(id=>typeof id!=="string")) throw new KnowledgeError("invalid_request","Required principals are invalid."); validateRelations(snapshot);
+  validateProvenance(snapshot, formatVersion);
+  // Every author must already exist: an import never creates, authenticates or binds a principal. Checked before any attachment is published.
+  const missing=store.missingKnowledgePrincipal(snapshot.requiredPrincipals); if(missing!==null) throw new KnowledgeError("invalid_request",`Required historical principal is missing: ${missing}`);
   checkAttachments(snapshot, limits);
   if(!Array.isArray(manifest.attachments)||manifest.attachments.length>limits.projectFiles||manifest.attachments.some(item=>!Number.isSafeInteger(item.size)||item.size<1||item.size>limits.fileBytes)) throw new KnowledgeError("limit_exceeded","Knowledge import object manifest exceeds attachment limits.");
   const declared=new Map(manifest.attachments.map(item=>[item.sha256,item.size])); const referenced=new Map(snapshot.attachments.map(item=>[String(item.sha256),Number(item.size)])); if(canonical([...declared].sort())!==canonical([...referenced].sort())) throw new KnowledgeError("invalid_request","Attachment manifest does not match project metadata.");

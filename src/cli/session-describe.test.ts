@@ -747,7 +747,7 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     await runThreadsCreateCommand([...threadInput, ...dirs], { write: line => { seen.opened[0].getAuthenticationPolicy(); events.push("write"); f.write(line); },
       reportError: line => { errors.push(line); } });
     expect(events).toEqual(["write"]); expect(errors).toEqual([]);
-    expect(JSON.parse(f.lines.pop()!)).toMatchObject({ thread: { projectId: "project-a", title: "From the CLI", body: "Written by the operator.", createdBy: "installation", revision: 1 } });
+    expect(JSON.parse(f.lines.pop()!)).toMatchObject({ thread: { projectId: "project-a", title: "From the CLI", body: "Written by the operator.", createdBy: "operator", revision: 1 } });
     // Keyed offline: refused inside admission (the write proves it), before any reservation or thread.
     await runThreadsCreateCommand([...threadInput, "--idempotency-key", "k", ...dirs], { write: f.write,
       reportError: line => { seen.opened[1].getAuthenticationPolicy(); errors.push(line); } });
@@ -755,7 +755,8 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     expect(f.lines).toEqual([]);
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
     vi.restoreAllMocks();
-    expect(rows(f)).toEqual({ threads: [{ title: "From the CLI", created_by: "installation", principal_id: "installation", authentication_method: "none" }], records: [], legacy: 0 });
+    // The offline lock is the trusted boundary: the reserved operator with local_lock, never installation/none.
+    expect(rows(f)).toEqual({ threads: [{ title: "From the CLI", created_by: "operator", principal_id: "operator", authentication_method: "local_lock" }], records: [], legacy: 0 });
   });
 
   it("through the private socket: the key is the header, the replay is the same DTO, a mutation error decodes with its effect", async () => {
@@ -772,7 +773,7 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     await runThreadsCreateCommand([...threadInput, "--idempotency-key", "k-1", ...dirs], output);
     await runThreadsCreateCommand([...threadInput, "--idempotency-key", "k-1", ...dirs], output);
     const [first, replay] = f.lines.splice(0).map(line => JSON.parse(line));
-    expect(replay).toEqual(first); expect(first.thread).toMatchObject({ createdBy: "installation", title: "From the CLI" });
+    expect(replay).toEqual(first); expect(first.thread).toMatchObject({ createdBy: "operator", title: "From the CLI" });
     await expect(runThreadsCreateCommand([...threadInput.slice(0, 4), "--body", "Different.", "--idempotency-key", "k-1", ...dirs], output))
       .rejects.toMatchObject({ error: { category: "conflict", status: 409, reason: "idempotency_conflict", retry: "none", effect: "not_started" } });
     await expect(runThreadsCreateCommand(["--project", "missing", "--title", "t", "--body", "b", ...dirs], output))
@@ -783,6 +784,10 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     expect(errors).toEqual([]);
     expect(seen.opened).toHaveLength(0);
     expect(await store.admission.run(() => (ownedFixtureDatabase(store).prepare("SELECT count(*) AS n FROM knowledge_threads").get() as { n: number }).n)).toBe(1);
+    // The private socket is the trusted boundary: one history row, the reserved operator with local_socket; the replay added none.
+    expect(await store.admission.run(() => ownedFixtureDatabase(store).prepare(
+      "SELECT t.created_by, h.principal_id, h.authentication_method FROM knowledge_threads t JOIN knowledge_history h ON h.record_id=t.id AND h.record_kind='thread'").all()))
+      .toEqual([{ created_by: "operator", principal_id: "operator", authentication_method: "local_socket" }]);
   });
 
   it("an unknown outcome after a broken socket or an invalid reply, and never an offline fallback", async () => {
@@ -965,7 +970,7 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     });
     const created = await cli([], "pipe");
     expect(created.stderr).toBe(""); expect(created.code).toBe(0);
-    expect(JSON.parse(created.stdout)).toMatchObject({ thread: { projectId: "project-a", title: "From the CLI", createdBy: "installation", revision: 1 } });
+    expect(JSON.parse(created.stdout)).toMatchObject({ thread: { projectId: "project-a", title: "From the CLI", createdBy: "operator", revision: 1 } });
     const keyed = await cli(["--idempotency-key", "k"], "pipe");
     expect(keyed).toEqual({ code: 1, stdout: "", stderr: `${JSON.stringify({ error: { category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" } })}\n` });
     const gone = await cli([], "gone");

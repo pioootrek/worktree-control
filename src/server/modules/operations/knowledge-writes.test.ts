@@ -4,14 +4,19 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { OPERATIONS_HTTP_LIMITS } from "@/server/transports/operations-http";
 import { OPERATIONS_MCP_ENVELOPE_OVERHEAD } from "@/server/transports/operations-mcp";
 import type { ProjectId, ProjectPermission } from "@/shared/contracts/operations";
-import { none, NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
+import { none, NOW, presentedBearer, token } from "./adapters/credential-verifier-fixture";
 import { IDEMPOTENCY_RECORD_BYTES } from "./adapters/sqlite-idempotency";
 import type { AuthenticationContext, CurrentAuthority } from "./authentication-context";
 import { decideWith } from "./decide";
 import type { EffectivePermissions } from "./grants";
-import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode, type Written } from "./knowledge-writes-fixture";
 import { KNOWLEDGE_THREAD_BODY_BYTES, KNOWLEDGE_THREAD_BODY_JSON_BYTES, KNOWLEDGE_THREAD_TITLE_BYTES, type KnowledgeThreadWriter } from "./knowledge-writes";
 import { OperationRunner, type IdempotencyStore } from "./runner";
+import { join } from "node:path";
+import { maintainSecurityFence } from "@/server/bootstrap/security-maintenance";
+import { applyUpgrade, inspectUpgrade } from "@/server/bootstrap/upgrade-maintenance";
+import { unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 
 /**
  * D2b-2 decision 9 and its tests: `knowledge.create_thread` over the real
@@ -57,6 +62,12 @@ async function world(mode: Mode = "better-auth", setup: { retention?: boolean; h
 const input = (extra: Record<string, unknown> = {}) => ({ projectId: "project-a", title: "Release plan", body: "First draft.", ...extra });
 const notStarted = (category: string, status: number, reason: string, retry = "none") => answer(category, status, reason, retry, "not_started");
 const committed = { status: "committed" };
+/** The one refusal a release reached the caller with: written through `refuse`, or returned when nothing could be written. */
+const refusalOf = (released: { result: unknown; writes: Written[] }): unknown => {
+  expect(released.writes.filter(write => write.kind === "commit")).toEqual([]);
+  expect(released.writes.length).toBeLessThanOrEqual(1);
+  return released.writes[0]?.value ?? (released.result as { error?: unknown }).error;
+};
 
 describe("knowledge.create_thread: definition and input", () => {
   it("is a declared, retained, admitted mutation on the project, excluded from the worker listener", async () => {
@@ -516,14 +527,162 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
       .toEqual({ createdBy: "installation", created_by: "installation", principal_id: "installation", authentication_method: "none" });
   });
 
-  it.each(["unix", "offline"] as const)("operator (%s), provisional: installation and none, in every mode", async via => {
+  it.each(["unix", "offline"] as const)("operator (%s): the reserved operator and its trusted local method, in every mode", async via => {
     for (const mode of ["open", "token", "better-auth"] as const) {
       const { f, c, mint, offline } = await world(mode);
       const context = via === "unix" ? await mint("unix") : await offline();
-      expect(await authored(f, c.runner, context))
-        .toEqual({ createdBy: "installation", created_by: "installation", principal_id: "installation", authentication_method: "none" });
+      const method = via === "unix" ? "local_socket" : "local_lock";
+      expect(await authored(f, c.runner, context), mode)
+        .toEqual({ createdBy: OPERATOR_PRINCIPAL_ID, created_by: OPERATOR_PRINCIPAL_ID, principal_id: OPERATOR_PRINCIPAL_ID, authentication_method: method });
+      // The reserved row is read, never written: still the one active row, with nothing bound to it.
+      expect(await f.admitted(() => f.database.prepare("SELECT id,kind,status FROM remote_principals WHERE id=? OR kind=?").all(OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND)))
+        .toEqual([{ id: "operator", kind: "operator", status: "active" }]);
+      expect(await f.admitted(() => f.store.getPrincipal(OPERATOR_PRINCIPAL_ID))).toBeNull();
     }
   });
+
+  it("an account holding the project role named operator stays itself; the role is not the reserved author", async () => {
+    const { f, c, mint } = await world("better-auth", { humans: true });
+    const h = await f.human("ada", [["operator", "project-a"]]);
+    expect(await authored(f, c.runner, await mint("api", h.presented, h.session)))
+      .toEqual({ createdBy: "ada", created_by: "ada", principal_id: "ada", authentication_method: "provider_session" });
+    expect(await authored(f, c.runner, await mint("mcp", await f.agent("bot", [["operator", "project-a"]]))))
+      .toEqual({ createdBy: "bot", created_by: "bot", principal_id: "bot", authentication_method: "agent_token" });
+    expect((await f.history()).map(row => row.principal_id)).not.toContain(OPERATOR_PRINCIPAL_ID);
+  });
+
+  it("no network account can hold or present the reserved ID: the store refuses the row and a token for it never mints", async () => {
+    const { f, c } = await world();
+    await expect(f.agent(OPERATOR_PRINCIPAL_ID)).rejects.toThrow(/reserved_operator_principal/);
+    await expect(f.human(OPERATOR_PRINCIPAL_ID)).rejects.toThrow(/reserved_operator_principal/);
+    for (const listener of ["api", "mcp"] as const) {
+      expect(await c.mint(listener, presentedBearer(token("wts")), null, {}), listener)
+        .toEqual({ ok: false, error: answer("unauthenticated", 401, "invalid_credential", "reauthenticate", null) });
+    }
+    expect(await f.threads()).toEqual([]);
+  });
+
+  it("refuses an operator write as author_unverified, with no effect, when the reserved row is missing or not the operator", async () => {
+    for (const via of ["unix", "offline"] as const) {
+      const { f, c, mint, offline } = await world("token");
+      const writer = f.store.knowledgeThreadWriter();
+      for (const principal of [null, { kind: "installation", status: "active" }, { kind: "operator", status: "revoked" }, { kind: "agent", status: "active" }]) {
+        const op = f.operation({ writer: { ...writer, principal: id => (id === OPERATOR_PRINCIPAL_ID ? principal : writer.principal(id)) } });
+        const context = via === "unix" ? await mint("unix") : await offline();
+        expect((await f.release(c.runner, op, context, input(), via === "unix" ? { idempotencyKey: "k" } : {})).writes, `${via} ${JSON.stringify(principal)}`)
+          .toEqual([{ kind: "refuse", value: notStarted("internal", 500, "author_unverified"), admitted: 1 }]);
+      }
+      expect(await f.records()).toEqual([]);
+      expect(await f.threads()).toEqual([]);
+      expect(await f.history()).toEqual([]);
+      expect(f.notifications).toEqual([]);
+    }
+  });
+
+  it("never takes the author from input: a payload naming an author or method is refused before any effect", async () => {
+    const { f, c, mint } = await world("token");
+    const unix = await mint("unix");
+    for (const extra of [{ createdBy: "installation" }, { createdBy: OPERATOR_PRINCIPAL_ID }, { authenticationMethod: "local_lock" }, { principalId: "bot" }, { actor: { kind: "operator", via: "offline" } }]) {
+      expect((await f.release(c.runner, f.operation(), unix, input(extra), { idempotencyKey: "k" })).writes, JSON.stringify(extra))
+        .toEqual([{ kind: "refuse", value: notStarted("invalid_request", 400, "unexpected_input"), admitted: 1 }]);
+    }
+    expect(await f.threads()).toEqual([]);
+    expect(await f.records()).toEqual([]);
+  });
+
+  it("a counterfeit operator context is unauthenticated: a lookalike object, a copy of a real one and a proxy write nothing", async () => {
+    const { f, c, mint } = await world("token");
+    const real = await mint("unix");
+    const authority: CurrentAuthority = { actor: { kind: "operator", via: "unix" }, mode: "token", listener: "unix", evidence: null, coordinationSession: null };
+    const lookalike = Object.freeze({ mode: "token", listener: "unix", revalidate: () => authority, toJSON: () => ({}) }) as unknown as AuthenticationContext;
+    const copy = Object.freeze({ ...real }) as AuthenticationContext;
+    const proxy = new Proxy(real, {}) as AuthenticationContext;
+    for (const context of [lookalike, copy, proxy]) {
+      const released = await f.release(c.runner, f.operation(), context, input(), { idempotencyKey: "k" });
+      expect(refusalOf(released)).toMatchObject({ category: "unauthenticated", reason: "unrecognized_context" });
+    }
+    expect(await f.threads()).toEqual([]);
+    expect(await f.records()).toEqual([]);
+  });
+
+  it("socket closure or lock loss during the effect: the thread keeps its operator author and the release is refused", async () => {
+    const { f } = await world("token");
+    const socket = { open: true }, lock = { held: true };
+    const built = buildOperationsRuntime({ ...f.runtimeOptions(), listeners: { ...f.runtimeOptions().listeners, unix: () => socket.open } });
+    if (!built.supported) throw new Error("expected a supported mode");
+    const unix = await built.mint("unix", none(), null, {});
+    const offline = await built.mintOffline(() => lock.held, {});
+    if (!unix.ok || !offline.ok) throw new Error("mint refused");
+    const writer = f.store.knowledgeThreadWriter();
+    const losing = (lose: () => void) => f.operation({ writer: { ...writer, createThread: (thread, author) => { writer.createThread(thread, author); lose(); } } });
+    const viaSocket = await f.release(built.runner, losing(() => { socket.open = false; }), unix.context, input({ title: "Socket" }), { idempotencyKey: "k" });
+    expect(refusalOf(viaSocket)).toMatchObject({ category: "unauthenticated", reason: "listener_closed", effect: "committed" });
+    const viaLock = await f.release(built.runner, losing(() => { lock.held = false; }), offline.context, input({ title: "Lock" }));
+    expect(refusalOf(viaLock)).toMatchObject({ category: "unauthenticated", reason: "offline_lock_not_held", effect: "committed" });
+    // Both effects are durable and attributed from the boundary that admitted them; neither boundary is re-opened by the row.
+    expect((await f.threads()).map(row => [row.title, row.created_by])).toEqual([["Socket", "operator"], ["Lock", "operator"]]);
+    expect((await f.history()).map(row => [row.principal_id, row.authentication_method])).toEqual([["operator", "local_socket"], ["operator", "local_lock"]]);
+    // The closed socket and the lost lock still refuse new work before any effect.
+    expect(refusalOf(await f.release(built.runner, f.operation(), unix.context, input({ title: "Again" })))).toMatchObject({ category: "unauthenticated", reason: "listener_closed" });
+    expect(refusalOf(await f.release(built.runner, f.operation(), offline.context, input({ title: "Again" })))).toMatchObject({ category: "unauthenticated", reason: "offline_lock_not_held" });
+    expect(await f.threads()).toHaveLength(2);
+  });
+
+  it("offline: a keyed operator write is refused before any effect; an unkeyed one is local_lock", async () => {
+    const { f, c, offline } = await world("token");
+    const keyed = await f.release(c.runner, f.operation(), await offline(), input(), { idempotencyKey: "k" });
+    expect(refusalOf(keyed)).toMatchObject({ category: "unavailable", reason: "idempotency_unavailable", effect: "not_started" });
+    expect(await f.threads()).toEqual([]);
+    expect(await f.records()).toEqual([]);
+    expect(await authored(f, c.runner, await offline()))
+      .toEqual({ createdBy: "operator", created_by: "operator", principal_id: "operator", authentication_method: "local_lock" });
+  });
+
+  it("a socket replay in the same generation keeps the author and the history count, across a controller restart too", async () => {
+    const { f, c, mint } = await world("token");
+    const first = await f.release(c.runner, f.operation(), await mint("unix"), input(), { idempotencyKey: "k" });
+    expect(first.result).toEqual(committed);
+    expect((await f.release(c.runner, f.operation(), await mint("unix"), input(), { idempotencyKey: "k" })).writes).toEqual(first.writes);
+    // The same key under the installation token is another namespace: it runs fresh, as the installation.
+    const token = await mint("api", presentedBearer(f.installationSecret));
+    expect(((await f.release(c.runner, f.operation(), token, input(), { idempotencyKey: "k" })).writes[0].value as { thread: { createdBy: string } }).thread.createdBy).toBe("installation");
+    await f.reopen();
+    const next = compose(f);
+    const minted = await next.mint("unix", none(), null, {});
+    if (!minted.ok) throw new Error("mint");
+    expect((await f.release(next.runner, f.operation(), minted.context, input(), { idempotencyKey: "k" })).writes).toEqual(first.writes);
+    expect((first.writes[0].value as { thread: { createdBy: string } }).thread.createdBy).toBe("operator");
+    expect((await f.records()).sort()).toEqual(["k installation completed", "k operator completed"]);
+    expect((await f.history()).map(row => [row.principal_id, row.authentication_method])).toEqual([["operator", "local_socket"], ["installation", "installation_token"]]);
+  });
+
+  it("after a quarantine and the explicit upgrade the surviving key answers unknown; the thread keeps its author", async () => {
+    const { f, c, mint } = await world("token");
+    const first = await f.release(c.runner, f.operation(), await mint("unix"), input(), { idempotencyKey: "k" });
+    expect(first.result).toEqual(committed);
+    const before = { threads: await f.threads(), history: await f.history() };
+    await f.offlineThenReopen(async () => {
+      // A change outside the owner that the fence detects, then the operator's resume and upgrade.
+      const outside = unmanagedFixtureDatabase(f.paths.databasePath);
+      try { outside.prepare("UPDATE security_checkpoint SET epoch=lower(hex(randomblob(32)))").run(); } finally { outside.close(); }
+      const status = maintainSecurityFence(f.paths, { action: "inspect" });
+      expect(maintainSecurityFence(f.paths, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true });
+      const inspection = inspectUpgrade(f.paths);
+      expect(inspection).toMatchObject({ state: "upgrade_needed", marker: "pending" });
+      expect(await applyUpgrade(f.paths, { expect: inspection.planHash! }, { directory: join(f.root, "maintenance"), applicationVersion: "test" })).toMatchObject({ state: "current" });
+    });
+    expect(await f.records()).toEqual(["k operator unknown"]);
+    const next = compose(f);
+    const minted = await next.mint("unix", none(), null, {});
+    if (!minted.ok) throw new Error("mint");
+    expect((await f.release(next.runner, f.operation(), minted.context, input(), { idempotencyKey: "k" })).writes)
+      .toEqual([{ kind: "refuse", value: answer("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown"), admitted: 1 }]);
+    expect(await f.threads()).toEqual(before.threads);
+    expect(await f.history()).toEqual(before.history);
+    expect(before.history.map(row => [row.principal_id, row.authentication_method])).toEqual([["operator", "local_socket"]]);
+    expect(await f.admitted(() => f.database.prepare("SELECT id,kind,status FROM remote_principals WHERE kind=?").all(OPERATOR_PRINCIPAL_KIND)))
+      .toEqual([{ id: "operator", kind: "operator", status: "active" }]);
+  }, 30_000);
 
   it("refuses a missing, inactive or wrong-kind author row as internal before the commit point", async () => {
     const { f, c, mint } = await world();
