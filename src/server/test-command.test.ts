@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ProjectTestCommandResolver } from "./test-command";
+import { presetArgumentsOf, ProjectTestCommandResolver } from "./test-command";
 
 const directories: string[] = [];
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
@@ -131,8 +131,8 @@ describe("Godot project preset manifest", () => {
 
   it.each([
     "", "{", "null", "[]", "{}",
-    JSON.stringify({ version: 1 }),
     JSON.stringify({ version: 1, godot: {} }),
+    JSON.stringify({ version: 1, godot: { presets: [] }, node: {} }),
     JSON.stringify({ version: 2, godot: { presets: [] } }),
     JSON.stringify({ version: "1", godot: { presets: [] } }),
     JSON.stringify({ version: 1, godot: [] }),
@@ -203,10 +203,30 @@ describe("Godot project preset manifest", () => {
   it("does not apply Godot manifests to Node or Django projects", () => {
     const directory = project();
     rmSync(join(directory, "project.godot"));
-    writeFileSync(join(directory, manifestPath), "malformed");
+    manifest(directory, ["suite-game"]);
     writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { check: "tsc" } }));
     writeFileSync(join(directory, "manage.py"), "# django");
     expect(resolver.discover(directory).map(({ id }) => id)).toEqual(["node:check", "django:test"]);
+  });
+
+  it("refuses Node discovery with a malformed manifest instead of ignoring it", () => {
+    const directory = project();
+    rmSync(join(directory, "project.godot"));
+    writeFileSync(join(directory, manifestPath), "malformed");
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { check: "tsc" } }));
+    expect(() => resolver.discover(directory)).toThrow("(invalid_json)");
+    rmSync(join(directory, "package.json"));
+    writeFileSync(join(directory, "manage.py"), "# django");
+    expect(resolver.discover(directory).map(({ id }) => id)).toEqual(["django:test"]);
+  });
+
+  it("keeps Godot presets when the manifest also declares a Node section", () => {
+    const directory = project();
+    writeFileSync(join(directory, manifestPath), JSON.stringify({ version: 1, godot: { presets: ["suite"] }, node: { presets: [] } }));
+    expect(resolver.discover(directory).map(({ id }) => id)).toEqual([...builtins, "godot:suite"]);
+    writeFileSync(join(directory, manifestPath), JSON.stringify({ version: 1 }));
+    expect(resolver.discover(directory).map(({ id }) => id)).toEqual(builtins);
+    expect(() => resolver.resolve(directory, "godot:check", ["--diff"])).toThrow("(not_allowed)");
   });
 
   it("does not expose Godot presets without the public script, even with a malformed manifest", () => {
@@ -261,5 +281,201 @@ describe("Godot project preset manifest", () => {
     expect(() => resolver.discover(directory)).toThrow("(invalid_json)");
     manifest(directory, ["private-invalid-name;id"]);
     expect(() => resolver.discover(directory)).toThrow("(invalid_schema)");
+  });
+});
+
+describe("Node.js project preset manifest", () => {
+  const manifestPath = "scripts/worktree-control-presets.json";
+  const resolver = new ProjectTestCommandResolver();
+  const qaArguments = {
+    maxCount: 8,
+    flags: {
+      "--path": { kind: "text", maxLength: 40, leadingSlash: true, repeatable: true },
+      "--viewport": { kind: "enum", values: ["mobile", "desktop"] },
+      "--against": { kind: "text" },
+      "--diff": { kind: "switch" },
+    },
+  };
+  function project(packageManager = "pnpm@11.22.0", scripts: Record<string, string> = {}): string {
+    const directory = fixture();
+    mkdirSync(join(directory, "scripts"));
+    writeFileSync(join(directory, "package.json"), JSON.stringify({
+      packageManager,
+      scripts: { test: "vitest run", "qa:shots": "node qa.mjs", "qa:shots:manifest": "node qa.mjs --manifest", "qa:serve": "node serve.mjs", "qa:watch": "node qa.mjs --watch", ...scripts },
+    }));
+    return directory;
+  }
+  function manifest(directory: string, node: unknown, extra: Record<string, unknown> = {}): void {
+    writeFileSync(join(directory, manifestPath), JSON.stringify({ version: 1, ...extra, node }));
+  }
+
+  it("keeps plain Node discovery and refuses arguments without a manifest", () => {
+    const directory = project();
+    expect(resolver.discover(directory)).toEqual([{ id: "node:test", name: "test", adapter: "node", timeoutMs: 900_000 }]);
+    expect(resolver.resolve(directory, "node:test").args).toEqual(["run", "test"]);
+    expect(() => resolver.resolve(directory, "node:test", ["--diff"])).toThrow("Argumenty presetu testowego są niedozwolone (not_allowed).");
+    expect(() => resolver.resolve(directory, "node:qa:shots")).toThrow("nie istnieje");
+  });
+
+  it("adds declared scripts in package.json order with normalized allowlists", () => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots:manifest", args: qaArguments }, { script: "qa:shots" }, { script: "test", args: { flags: { "--diff": { kind: "switch" } } } }] });
+    expect(resolver.discover(directory)).toEqual([
+      { id: "node:test", name: "test", adapter: "node", timeoutMs: 900_000, args: { maxCount: 16, flags: { "--diff": { kind: "switch", repeatable: false } } } },
+      { id: "node:qa:shots", name: "qa:shots", adapter: "node", timeoutMs: 900_000 },
+      { id: "node:qa:shots:manifest", name: "qa:shots:manifest", adapter: "node", timeoutMs: 900_000, args: { maxCount: 8, flags: {
+        "--path": { kind: "text", maxLength: 40, leadingSlash: true, repeatable: true },
+        "--viewport": { kind: "enum", values: ["mobile", "desktop"], repeatable: false },
+        "--against": { kind: "text", maxLength: 128, leadingSlash: false, repeatable: false },
+        "--diff": { kind: "switch", repeatable: false },
+      } } },
+    ]);
+    expect(resolver.resolve(directory, "node:qa:shots")).toMatchObject({ executable: "pnpm", args: ["run", "qa:shots"], cwd: directory });
+    expect(() => resolver.resolve(directory, "node:qa:shots", ["--diff"])).toThrow("(not_allowed)");
+  });
+
+  it("passes validated arguments as separate argv elements without a separator for pnpm", () => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots:manifest", args: qaArguments }] });
+    const args = ["--path", "/pl/dashboard", "--viewport", "mobile", "--diff", "--path", "/en"];
+    expect(resolver.resolve(directory, "node:qa:shots:manifest", args)).toMatchObject({
+      executable: "pnpm", args: ["run", "qa:shots:manifest", ...args], cwd: directory,
+    });
+    expect(resolver.resolve(directory, "node:qa:shots:manifest").args).toEqual(["run", "qa:shots:manifest"]);
+  });
+
+  it("uses the npm separator and refuses arguments for unverified package managers", () => {
+    const npm = project("npm@11.17.0");
+    manifest(npm, { presets: [{ script: "qa:shots", args: qaArguments }] });
+    expect(resolver.resolve(npm, "node:qa:shots", ["--diff"])).toMatchObject({ executable: "npm", args: ["run", "qa:shots", "--", "--diff"] });
+    for (const packageManager of ["yarn@4.5.0", "bun@1.2.0", "pnpm@6.35.1"]) {
+      const directory = project(packageManager);
+      manifest(directory, { presets: [{ script: "qa:shots", args: qaArguments }] });
+      expect(resolver.resolve(directory, "node:qa:shots").args).toEqual(["run", "qa:shots"]);
+      expect(() => resolver.resolve(directory, "node:qa:shots", ["--diff"])).toThrow("(unsupported_package_manager)");
+    }
+  });
+
+  it.each([
+    [["--unknown"], "unknown_flag"],
+    [["--diff=1"], "unknown_flag"],
+    [["mobile"], "unknown_flag"],
+    [["--diff", "--diff"], "repeated_flag"],
+    [["--viewport", "mobile", "--viewport", "desktop"], "repeated_flag"],
+    [["--viewport"], "missing_value"],
+    [["--viewport", "tablet"], "invalid_value"],
+    [["--against", "/etc/passwd"], "invalid_value"],
+    [["--against", "../outside"], "invalid_value"],
+    [["--against", "a/../../b"], "invalid_value"],
+    [["--against", "--diff"], "invalid_value"],
+    [["--against", "-x"], "invalid_value"],
+    [["--path", "/a//b"], "invalid_value"],
+    [["--path", "/a b"], "invalid_value"],
+    [["--path", "$(id)"], "invalid_value"],
+    [["--path", "/a;rm"], "invalid_value"],
+    [["--path", "/a*"], "invalid_value"],
+    [["--path", "/a\nb"], "invalid_value"],
+    [["--path", `/${"a".repeat(40)}`], "invalid_value"],
+    [["--path", "/a", "--path", "/b", "--path", "/c", "--path", "/d", "--diff"], "too_many"],
+  ])("refuses %j (%s) before any process is described", (args, reason) => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots", args: qaArguments }] });
+    expect(() => resolver.resolve(directory, "node:qa:shots", args)).toThrow(`(${reason})`);
+  });
+
+  it("accepts boundary values of the declared rules", () => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots", args: qaArguments }] });
+    const args = ["--against", "main@origin:v1.2,x+y=z", "--path", `/${"a".repeat(39)}`, "--path", "./a.b_c-d", "--viewport", "desktop"];
+    expect(resolver.resolve(directory, "node:qa:shots", args).args).toEqual(["run", "qa:shots", ...args]);
+  });
+
+  it("refuses manifests that name missing, non-string or watch scripts", () => {
+    const directory = project("pnpm@11.22.0", { "qa:object": "x" });
+    manifest(directory, { presets: [{ script: "qa:missing" }] });
+    expect(() => resolver.discover(directory)).toThrow("(unknown_script)");
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { "qa:shots": ["node"] } }));
+    manifest(directory, { presets: [{ script: "qa:shots" }] });
+    expect(() => resolver.discover(directory)).toThrow("(unknown_script)");
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { "qa:watch": "x", dev: "x" } }));
+    manifest(directory, { presets: [{ script: "qa:watch" }] });
+    expect(() => resolver.discover(directory)).toThrow("(watch_script)");
+    manifest(directory, { presets: [{ script: "dev" }] });
+    expect(() => resolver.discover(directory)).toThrow("(watch_script)");
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { "__proto__": "x" } }));
+    manifest(directory, { presets: [{ script: "constructor" }] });
+    expect(() => resolver.discover(directory)).toThrow("(unknown_script)");
+  });
+
+  it.each([
+    ["an unknown top-level section", { version: 1, node: { presets: [] }, shell: {} }],
+    ["an unknown version", { version: 2, node: { presets: [] } }],
+    ["a duplicate script", { version: 1, node: { presets: [{ script: "qa:shots" }, { script: "qa:shots" }] } }],
+    ["a script name with shell characters", { version: 1, node: { presets: [{ script: "qa;id" }] } }],
+    ["a script entry with extra keys", { version: 1, node: { presets: [{ script: "qa:shots", command: "rm" }] } }],
+    ["too many scripts", { version: 1, node: { presets: Array.from({ length: 33 }, (_, index) => ({ script: `qa:${index}` })) } }],
+    ["an empty flag set", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: {} } }] } }],
+    ["too many flags", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`--f${index}`, { kind: "switch" }])) } }] } }],
+    ["a short flag", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "-d": { kind: "switch" } } } }] } }],
+    ["a flag with a value suffix", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--d=1": { kind: "switch" } } } }] } }],
+    ["a prototype key", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: JSON.parse('{"__proto__":{"kind":"switch"}}') } }] } }],
+    ["an unknown kind", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "regex", pattern: "(a+)+$" } } } }] } }],
+    ["an enum value with shell characters", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "enum", values: ["a;b"] } } } }] } }],
+    ["an enum value that looks like a flag", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "enum", values: ["--diff"] } } } }] } }],
+    ["an empty enum", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "enum", values: [] } } } }] } }],
+    ["a duplicate enum value", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "enum", values: ["a", "a"] } } } }] } }],
+    ["an oversized text limit", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "text", maxLength: 257 } } } }] } }],
+    ["an oversized count", { version: 1, node: { presets: [{ script: "qa:shots", args: { maxCount: 33, flags: { "--x": { kind: "switch" } } } }] } }],
+    ["a rule with extra keys", { version: 1, node: { presets: [{ script: "qa:shots", args: { flags: { "--x": { kind: "switch", value: "a" } } } }] } }],
+  ])("refuses %s as an invalid schema", (_name, document) => {
+    const directory = project();
+    writeFileSync(join(directory, manifestPath), JSON.stringify(document));
+    expect(() => resolver.discover(directory)).toThrow("(invalid_schema)");
+    expect(() => resolver.resolve(directory, "node:test")).toThrow("(invalid_schema)");
+  });
+
+  it("refuses symlinked, escaping, oversized and non-JSON manifests for Node projects", () => {
+    const directory = project();
+    const outside = fixture();
+    writeFileSync(join(outside, "presets.json"), JSON.stringify({ version: 1, node: { presets: [{ script: "qa:shots" }] } }));
+    symlinkSync(join(outside, "presets.json"), join(directory, manifestPath));
+    expect(() => resolver.discover(directory)).toThrow("(outside_worktree)");
+    rmSync(join(directory, manifestPath));
+    symlinkSync(join(directory, "missing.json"), join(directory, manifestPath));
+    expect(() => resolver.discover(directory)).toThrow("(io_error)");
+    rmSync(join(directory, manifestPath));
+    mkdirSync(join(directory, manifestPath));
+    expect(() => resolver.discover(directory)).toThrow("(not_regular_file)");
+    rmSync(join(directory, manifestPath), { recursive: true });
+    writeFileSync(join(directory, manifestPath), " ".repeat(16 * 1024 + 1));
+    expect(() => resolver.discover(directory)).toThrow("(too_large)");
+    writeFileSync(join(directory, manifestPath), "{\"version\":1,");
+    expect(() => resolver.discover(directory)).toThrow("(invalid_json)");
+    writeFileSync(join(directory, manifestPath), JSON.stringify({ version: 1, node: { presets: [{ script: "qa:shots" }] } }));
+    expect(resolver.discover(directory).map(({ id }) => id)).toEqual(["node:test", "node:qa:shots"]);
+  });
+
+  it("revalidates the allowlist at resolution after the manifest changes", () => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots", args: qaArguments }] });
+    expect(resolver.resolve(directory, "node:qa:shots", ["--diff"]).args).toEqual(["run", "qa:shots", "--diff"]);
+    manifest(directory, { presets: [{ script: "qa:shots", args: { flags: { "--viewport": { kind: "enum", values: ["mobile"] } } } }] });
+    expect(() => resolver.resolve(directory, "node:qa:shots", ["--diff"])).toThrow("(unknown_flag)");
+    manifest(directory, { presets: [] });
+    expect(() => resolver.resolve(directory, "node:qa:shots")).toThrow("nie istnieje");
+  });
+
+  it("recovers stored caller arguments only from the encodings it produces", () => {
+    const directory = project();
+    manifest(directory, { presets: [{ script: "qa:shots", args: qaArguments }] });
+    const pnpm = resolver.resolve(directory, "node:qa:shots", ["--viewport", "mobile"]);
+    expect(presetArgumentsOf({ presetId: "node:qa:shots", ...pnpm })).toEqual(["--viewport", "mobile"]);
+    expect(presetArgumentsOf({ presetId: "node:qa:shots", executable: "npm", args: ["run", "qa:shots", "--", "--diff"] })).toEqual(["--diff"]);
+    expect(presetArgumentsOf({ presetId: "node:qa:shots", executable: "npm", args: ["run", "qa:shots"] })).toEqual([]);
+    expect(presetArgumentsOf({ presetId: "node:test", executable: "pnpm", args: ["run", "test"] })).toEqual([]);
+    expect(presetArgumentsOf({ presetId: "node:test", executable: "/opt/pnpm", args: ["run", "test", "--x"] })).toEqual([]);
+    expect(presetArgumentsOf({ presetId: "node:test", executable: "pnpm", args: ["run", "other", "--x"] })).toEqual([]);
+    expect(presetArgumentsOf({ presetId: "godot:check", executable: "bash", args: ["scripts/project.sh", "check"] })).toEqual([]);
+    expect(presetArgumentsOf({ presetId: "django:test", executable: "python3", args: ["manage.py", "test"] })).toEqual([]);
   });
 });

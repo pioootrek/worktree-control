@@ -320,7 +320,7 @@ to expose additional finite operations through the same public script:
 
 This adds `godot:suite-game` and `godot:suite-ai`, executed as `bash` with
 arguments `scripts/project.sh` and the chosen name. The built-in presets remain.
-The manifest accepts only the fields shown, at most 16 unique names, each
+The `godot` section accepts only the fields shown, at most 16 unique names, each
 1–63 lowercase ASCII letters, digits or hyphens, beginning with a letter.
 Names cannot duplicate `check` or `export-macos`. An empty list is valid.
 The JSON file must be at most 16 KiB and resolve to a regular file inside the
@@ -328,12 +328,55 @@ worktree; dangling links and links outside it are refused. Invalid files fail
 discovery and resolution rather than silently falling back to the defaults.
 The manifest is read again when resolving a command. Commit it with the public
 script for reproducible verification; discovery does not check Git tracking.
-It cannot configure commands, arguments, environment or timeouts. New presets
+It cannot configure commands, environment or timeouts. New presets
 keep the default 15-minute timeout and the Godot default `tooling` test profile.
 Existing per-preset timeout and profile controls apply as they do to built-ins.
 Errors identify a bounded reason: `io_error`, `outside_worktree`,
 `not_regular_file`, `too_large`, `invalid_utf8`, `invalid_json` or `invalid_schema`.
 They do not include the file contents or resolved filesystem paths.
+
+For Node.js, the queue discovers the `package.json` scripts `test`, `test:*`,
+`check`, `lint`, `typecheck` and `build`, except names ending in `watch` or
+`dev`. The same manifest can add other scripts of the worktree under `node`,
+and can let callers pass a bounded set of arguments to a preset:
+
+```json
+{"version":1,"node":{"presets":[
+  {"script":"qa:shots"},
+  {"script":"qa:report","args":{"maxCount":8,"flags":{
+    "--path":{"kind":"text","maxLength":120,"leadingSlash":true,"repeatable":true},
+    "--viewport":{"kind":"enum","values":["mobile","desktop"]},
+    "--diff":{"kind":"switch"}}}}]}}
+```
+
+Each `script` must be a string script in `package.json` of the same worktree and
+must not end in `watch` or `dev`. A script that the default names already
+discover can appear to declare its `args`. At most 32 unique scripts are
+allowed. Without `args`, a preset accepts no caller arguments.
+
+`args.flags` lists 1–16 long flags (`--` followed by 1–41 lowercase letters,
+digits or hyphens). A flag is a `switch` with no value, an `enum` with 1–32
+values, or `text`. Each flag may appear once unless `repeatable` is `true`.
+`maxCount` (1–32, default 16) bounds the argument list, counting flags and
+values. `text` values use only ASCII letters, digits and `. _ / : @ , + = -`.
+They are at most `maxLength` characters (1–256, default 128), and cannot begin
+with `-`, contain `//` or a `..` path segment, or begin with `/` unless
+`leadingSlash` is `true`. Enum values follow the same character rules, at most
+64 characters. Repository-supplied patterns are not supported.
+
+Callers pass arguments as a list of separate elements, for example MCP
+`run_test` with `"args": ["--viewport", "mobile", "--diff"]`. An empty list, an
+unknown flag, a missing or invalid value, a repeated flag or too many elements is
+refused before anything is queued, with reasons `not_allowed`, `too_many`,
+`unknown_flag`, `repeated_flag`, `missing_value`, `invalid_value` or
+`unsupported_package_manager`. Refusals never include the rejected values.
+Arguments never pass through a shell. npm receives `run <script> -- <args>`;
+pnpm 7 or later receives `run <script> <args>`, because pnpm forwards a literal
+`--` to the script. Yarn, Bun and a declared pnpm before 7 refuse arguments.
+A retry with the same idempotency key must repeat the same arguments. The
+allowlist is checked again when the run leaves the queue. Remote workers do not
+accept arguments. In a Node.js project an invalid manifest fails Node.js
+discovery as well, and `unknown_script` and `watch_script` join the error reasons.
 
 To play the game in a browser while editing, opt the project into `godot-web`.
 Worktree Control then exports through the queue on source changes, publishes

@@ -5,7 +5,21 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ## Unreleased
 
+### Added
+
+- **Node.js presets from the repository manifest, with allowlisted arguments.**
+  `scripts/worktree-control-presets.json` accepts an optional `node` section
+  that adds `package.json` scripts outside the default names (for example
+  `qa:*`) to the test queue, and lets a preset declare the flags and values a
+  caller may pass. `run_test` (MCP), `POST /api/projects/:id/tests` and the
+  scoped and account verification requests take an optional `args` list. The
+  arguments are separate argv elements, never a shell string. Presets without
+  an allowlist refuse them. See [supported projects](README.md#supported-projects).
+
 ### Changed
+
+- In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
+  fails Node.js preset discovery. Before, only Godot projects read the file.
 
 - **Runtime links are owner or installation only.** `knowledge_link_runtime`
   (linking, re-pointing or unlinking the runtime project of a Knowledge

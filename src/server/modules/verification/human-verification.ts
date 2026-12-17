@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { admissionOf, databaseAdmissionFailure, type DatabaseAdmissionOptions } from "@/server/database-admission";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { StateStore, HumanTestRunRequester } from "@/server/state-store";
-import type { ProjectTestCommandResolver } from "@/server/test-command";
+import { PresetArgumentsError, type ProjectTestCommandResolver } from "@/server/test-command";
 import type { TestRun, TestPreset, Project } from "@/shared/contracts";
 import { humanVerificationSchema } from "@/shared/contracts/human-verification";
 import type { ProviderSessionActor, HumanVerificationAuthorizer } from "../identity";
@@ -12,7 +12,7 @@ import { testProfileFor } from "../environments";
 import type { StatusService } from "../status";
 import { projectTestPreset } from "./preset-timeout";
 import type { VerificationService } from "./verification-service";
-import { safeTestStatus } from "./scoped-verification";
+import { presetArgumentsRefused, safeTestStatus } from "./scoped-verification";
 
 /** Human queue operations use actual provider authority; they never manufacture an agent/session. */
 export class HumanVerificationService {
@@ -63,9 +63,10 @@ export class HumanVerificationService {
               if (projectId !== original.projectId || path !== input.worktreePath) throw new RuntimeAccessDenied();
               verify();
             },
-          }, input.idempotencyKey, original, cleanProfile);
+          }, input.idempotencyKey, original, cleanProfile, input.args);
         } catch (error) {
           if (databaseAdmissionFailure(error) || error instanceof ScopedRuntimeError || error instanceof RuntimeAccessDenied) throw error;
+          if (error instanceof PresetArgumentsError) throw presetArgumentsRefused(error);
           throw new ScopedRuntimeError("test_enqueue_failed", "The discovered test preset could not be queued.");
         }
         const retained = this.owned(actor, run.id, input.projectId);

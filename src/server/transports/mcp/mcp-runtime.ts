@@ -21,6 +21,7 @@ import * as z from "zod/v4";
 
 import packageJson from "../../../../package.json";
 import type { ClaimedRuntimeAction, ProjectSnapshot } from "@/shared/contracts";
+import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
 import type { ControllerAuthentication, IdentityService } from "../../modules/identity";
@@ -587,17 +588,18 @@ export class McpRuntime {
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).testPresets));
 
     server.registerTool("run_test", {
-      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree.",
+      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements and must match the preset's repository-declared allowlist (see args in list_test_presets); presets without one refuse args.",
       inputSchema: {
         projectId: z.string().uuid(),
         worktreePath: z.string().min(1).max(4096),
         presetId: z.string().min(1).max(160),
         idempotencyKey: z.string().min(1).max(120),
+        args: testPresetArgsSchema.optional(),
         responseMode: z.enum(["full", "compact"]).optional(),
       },
       annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, worktreePath, presetId, idempotencyKey, responseMode }) => {
-      const run = await english(() => this.service.enqueueTest(projectId, worktreePath, presetId, actorFor(projectId), idempotencyKey));
+    }, async ({ projectId, worktreePath, presetId, idempotencyKey, args, responseMode }) => {
+      const run = await english(() => this.service.enqueueTest(projectId, worktreePath, presetId, actorFor(projectId), idempotencyKey, args));
       return jsonContent(responseMode === "compact" ? await english(() => this.service.compactTestRunStatus(run.id)) : run);
     });
 
