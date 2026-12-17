@@ -45,11 +45,13 @@ test("only an error class name, a closed-pattern code and the fixture's constant
   const privateValue = "unregistered-database-detail";
   const sqlite = Object.assign(new Error(privateValue), { name: "SqliteError", code: "SQLITE_BUSY" });
   assert.equal(acceptanceError(sqlite), "Acceptance step failed (SqliteError SQLITE_BUSY)");
-  assert.equal(acceptanceError(Object.assign(new Error(privateValue), { code: "ECONNRESET" })), "Acceptance step failed (Error ECONNRESET)");
+  assert.equal(acceptanceError(Object.assign(new Error(privateValue), { code: "ECONNRESET" })), "Acceptance step failed (ECONNRESET)");
   for (const error of [Object.assign(new Error(privateValue), { name: `Private${privateValue}Error`, code: privateValue }),
     Object.assign(new Error(privateValue), { name: "SqliteError", code: `SQLITE_${privateValue}` })]) {
     assert(!acceptanceError(error).includes(privateValue));
   }
   assert.equal(acceptanceError(new Error("Operations socket deadline")), "Acceptance step failed: Operations socket deadline");
-  assert.equal(acceptanceError(new Error(`Operations socket deadline ${privateValue}`)), "Acceptance step failed (Error)");
+  // A plain Error names no class beyond Error itself, so only the generic text remains.
+  assert.equal(acceptanceError(new Error(`Operations socket deadline ${privateValue}`)), "Acceptance step failed");
+  assert.equal(acceptanceError(new ReferenceError(privateValue)), "Acceptance step failed (ReferenceError)");
 });
