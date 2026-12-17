@@ -7,9 +7,13 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
-- **Transaction epochs on the authorization integration branch.** Schema 54
-  uses one epoch per transaction across all fenced rows. If the controller
-  stops with a pending witness, explicit recovery is still required.
+- **Recovery after an interrupted write on the authorization integration
+  branch.** Schema 54 uses one epoch per transaction across all fenced rows.
+  If the controller stops after SQLite commits but before the final
+  confirmation, startup can finish confirmation when the prepared witness
+  matches the committed database. This preserves current credentials and
+  grants without replaying the write. See
+  [recovery after an unclean stop](docs/authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 - **Unreleased authorization integration:** `upgrade inspect` names every
   Knowledge project ID outside the contract grammar
@@ -112,9 +116,10 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 - **A stop the controller cannot catch, or a storage failure, during a
   protected write can leave the installation refusing to start until
   `auth fence resume`.** Resume removes all credentials, grants and the
-  installation token. The problem has been present since 0.2.0. This release
-  does not change the fence behaviour described here; a fix is planned for the
-  next breaking release. See
+  installation token. The problem has been present since 0.2.0. On the
+  integration branch, an announcement alone, the previous database epoch
+  after a crash, or a legacy pending witness still requires explicit recovery.
+  See
   [After an unclean stop or a storage failure](docs/authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 ## 0.2.0 - 2026-11-09

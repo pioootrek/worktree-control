@@ -1040,12 +1040,13 @@ P3b now requires an external checkpoint and protected quarantine receipt before 
 
 ### External restore checkpoint and protected resume (P3b)
 
-Migration49 adds a fixed SQLite checkpoint and authority-table triggers, preserving
-migrations1..48. The sole core/provider connection publishes a private external
-pending witness from the BEFORE-trigger observer before authority rows change,
-and a confirmed witness after FULL SQLite COMMIT. A process killed between the
-two leaves the witness pending, and the next opening is fenced until
-`auth fence resume`, as after a restore; see
+Migration 49 adds a fixed SQLite checkpoint and authority-table triggers,
+preserving migrations 1 through 48. The sole core/provider connection records
+the start of a protected write in a private external witness before authority
+rows change and confirms it after FULL SQLite COMMIT. A legacy pending witness
+requires `auth fence resume`. The integration branch also records the intended
+checkpoint before COMMIT to support [transaction recovery](#transaction-epochs-schema-step-54-integration-branch-only).
+For the operator procedure see
 [unclean stops](authentication.md#external-security-fence-and-protected-resume-p3b).
 Normal confirmed restarts preserve current rights. Supported restore and raw
 DB-only rollback fail closed before provider/listeners, including older schemas.
@@ -1465,11 +1466,33 @@ the witness untouched. A committed new epoch can carry a changed policy or
 owner. After a rollback or a commit in which savepoints undid all fenced
 changes, the old epoch requires the original policy and owner as well.
 
-The ordinary writer still publishes a pending witness before the first
-fenced change. A pending witness at startup still requires explicit recovery.
-The [S1 plan](auth-phase-p-fence-plan.md) assigns prepared publication and
-automatic recovery to S1-3. Establishment, quarantine and upgrade continue
-to use their own receipts.
+An ordinary transaction that commits a new epoch makes three durable
+publications. Each publication syncs the file, renames it into place and
+syncs its private directory.
+
+1. The first fenced change publishes an `announced` format 3 witness. It
+   carries the last confirmed record, the new epoch and a transaction nonce.
+2. Before COMMIT, the owner reads the final checkpoint, policy and owner on
+   the same connection and publishes `prepared`. Its
+   [digest](auth-phase-p-fence-plan.md#s1-1-wire-format) binds those values
+   to the announcement. No application statement runs between this publication
+   and COMMIT. If savepoints restored the original epoch, the owner must
+   prove the original state and cannot prepare the new epoch.
+3. After COMMIT and verification, the owner publishes `confirmed` in the
+   original format 1 or 2, retaining the receipt history. A caller can receive
+   success only after durable confirmation.
+
+Before normal admission, an ordinary opening holding both ownership locks
+can finish step 3. It needs the exact prepared epoch, matching final policy
+and owner, the original installation, path, file and restore bindings, and
+no outstanding maintenance, upgrade or restore. It rechecks the inspected
+state before publishing. Read-only inspection never confirms a transaction.
+Establishment, quarantine and upgrade keep their own receipts.
+
+An announcement alone cannot prove a commit. Even a prepared record with
+the old epoch cannot distinguish a rollback before COMMIT from restoration of
+a copy taken before a committed revocation. Both cases stay fenced. See the
+[startup matrix](auth-phase-p-fence-plan.md#startup-and-failure-matrix).
 
 ### Explicit offline upgrade (integration branch only)
 
@@ -1735,10 +1758,11 @@ the lock.
 
 The check reads, in this order:
 
-1. The fence, by `SecurityFence.inspect`. Its refusals
-   (`security_fence_establishment_required`, `security_fence_recovery_required`)
-   win: a rolled-back, restored or pending database goes to recovery, never to
-   the upgrade. A fresh, initialising database the fence accepts is admitted.
+1. The fence. A writable ordinary opening can first finish
+   [an interrupted confirmation](#transaction-epochs-schema-step-54-integration-branch-only).
+   Fence refusals (`security_fence_establishment_required`,
+   `security_fence_recovery_required`) take precedence over the upgrade.
+   A fresh, initialising database the fence accepts is admitted.
 2. The schema version must equal the target (the supported 54) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
    "upgrade inspect", false, "upgrade_needed")`. A schema-54 database without a
