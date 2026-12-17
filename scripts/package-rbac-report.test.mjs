@@ -40,3 +40,16 @@ test("assertion diffs, messages and thrown values remain private", () => {
   }
   assert.equal(acceptanceError(new Error("Finite fixture condition timed out.")), "Finite fixture condition timed out.");
 });
+
+test("only an error class name, a closed-pattern code and the fixture's constant messages are reported", () => {
+  const privateValue = "unregistered-database-detail";
+  const sqlite = Object.assign(new Error(privateValue), { name: "SqliteError", code: "SQLITE_BUSY" });
+  assert.equal(acceptanceError(sqlite), "Acceptance step failed (SqliteError SQLITE_BUSY)");
+  assert.equal(acceptanceError(Object.assign(new Error(privateValue), { code: "ECONNRESET" })), "Acceptance step failed (Error ECONNRESET)");
+  for (const error of [Object.assign(new Error(privateValue), { name: `Private${privateValue}Error`, code: privateValue }),
+    Object.assign(new Error(privateValue), { name: "SqliteError", code: `SQLITE_${privateValue}` })]) {
+    assert(!acceptanceError(error).includes(privateValue));
+  }
+  assert.equal(acceptanceError(new Error("Operations socket deadline")), "Acceptance step failed: Operations socket deadline");
+  assert.equal(acceptanceError(new Error(`Operations socket deadline ${privateValue}`)), "Acceptance step failed (Error)");
+});
