@@ -51,5 +51,6 @@ export interface VerificationJobs {
   configureRequesterAuthorizer?(authorize: (run: TestRun, requester: VerificationRequester) => void): void;
   revalidateRequester?(runId: string): void;
   configureSourceObserver?(observer: TestSourceObserver): void;
-  replay?(actor: string, idempotencyKey: string, projectId: string, worktreePath: string, presetId: string): TestRun | null;
+  /** `presetArgs` are the caller arguments; a retry with different ones is a conflict. */
+  replay?(actor: string, idempotencyKey: string, projectId: string, worktreePath: string, presetId: string, presetArgs?: readonly string[]): TestRun | null;
 }

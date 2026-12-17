@@ -167,7 +167,9 @@ without an MCP runtime claim. A Godot project with `scripts/project.sh` exposes
 `scripts/worktree-control-presets.json` v1 declares up to 16 additional finite
 operation names through the same script, without changing timeout or profile
 policy. Malformed manifests are refused; without the script, there are no
-Godot presets.
+Godot presets. The same manifest can add other finite `package.json` scripts
+to Node.js discovery and declare, per preset, which flags and values a caller
+may pass; arguments outside that allowlist are refused.
 
 For Node.js
 projects, it detects `pnpm`, `npm`, `yarn`, or `bun` from

@@ -13,7 +13,8 @@ import { IdentityService } from "./modules/identity";
 import { RuntimeAccessDenied } from "./modules/runtime";
 import type { ProcessManager } from "./process-manager";
 import { SqliteStateStore } from "./sqlite-store";
-import type { ProjectTestCommandResolver } from "./test-command";
+import { PresetArgumentsError, type ProjectTestCommandResolver } from "./test-command";
+import { humanVerificationSchema } from "@/shared/contracts/human-verification";
 import { TestJobManager } from "./test-job-manager";
 import { OwnedProcessGroup } from "./owned-process-group";
 
@@ -164,6 +165,35 @@ describe("scoped finite verification", () => {
     f.store.assignProjectTestPresetProfile(f.projects[0].id, "node:test", "inherited", "test");
     await expect(f.enqueue()).rejects.toThrow(/separate environment authority/);
     expect(f.exists()).toBe(false); expect(f.store.listTestRuns()).toEqual([]);
+  });
+
+  it("passes caller arguments to resolution and refuses them as an invalid request without executing", async () => {
+    const f = fixture();
+    const allowed = f.resolver.resolve.getMockImplementation()!;
+    (f.resolver.resolve as unknown as { mockImplementation(fn: (path: string, id: string, args?: readonly string[]) => unknown): void })
+      .mockImplementation((_path, _id, args = []) => {
+        if (args.includes("--refused")) throw new PresetArgumentsError("unknown_flag");
+        return allowed();
+      });
+    await expect(f.enqueue({ ...f.input, args: ["--refused"] }))
+      .rejects.toMatchObject({ code: "invalid_request", message: "Test preset arguments are not allowed (unknown_flag)." });
+    for (const args of [[], [""], ["x".repeat(257)], Array.from({ length: 33 }, () => "--a"), "--diff", [1]]) {
+      await expect(f.enqueue({ ...f.input, args })).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    expect(f.exists()).toBe(false); expect(f.store.listTestRuns()).toEqual([]);
+    const run = await f.enqueue({ ...f.input, args: ["--allowed", "value"] });
+    expect(f.resolver.resolve).toHaveBeenCalledWith(f.root, "node:test", ["--allowed", "value"]);
+    safe(run);
+    await f.terminal(run.runId);
+  });
+
+  it("shares the bounded argument shape with human verification requests", () => {
+    const base = { operation: "enqueue", projectId: randomUUID(), worktreePath: "/w", presetId: "node:qa", idempotencyKey: "k" };
+    expect(humanVerificationSchema.safeParse({ ...base, args: ["--viewport", "mobile"] }).success).toBe(true);
+    expect(humanVerificationSchema.safeParse(base).success).toBe(true);
+    for (const args of [[], [""], ["x".repeat(257)], Array.from({ length: 33 }, () => "--a"), "--diff"]) {
+      expect(humanVerificationSchema.safeParse({ ...base, args }).success).toBe(false);
+    }
   });
 
   for (const stage of ["enqueue", "discovery", "resolution", "source", "dispatch", "pre-spawn", "retained-retry", "status", "wait"] as const) {

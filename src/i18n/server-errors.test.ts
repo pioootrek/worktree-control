@@ -3,9 +3,15 @@ import { describe, expect, it } from "vitest";
 import { localizeServerMessage } from "./server-errors";
 
 describe("server error localization", () => {
-  it.each(["io_error", "outside_worktree", "not_regular_file", "too_large", "invalid_utf8", "invalid_json", "invalid_schema"])("translates a bounded Godot manifest reason: %s", (reason) => {
+  it.each(["io_error", "outside_worktree", "not_regular_file", "too_large", "invalid_utf8", "invalid_json", "invalid_schema", "unknown_script", "watch_script"])("translates a bounded preset manifest reason: %s", (reason) => {
     const message = `Nie można wczytać scripts/worktree-control-presets.json (${reason}).`;
     expect(localizeServerMessage(message, "en")).toBe(`Cannot load scripts/worktree-control-presets.json (${reason}).`);
+    expect(localizeServerMessage(message, "pl")).toBe(message);
+  });
+
+  it.each(["not_allowed", "too_many", "unknown_flag", "repeated_flag", "missing_value", "invalid_value", "unsupported_package_manager"])("translates a refused preset argument reason: %s", (reason) => {
+    const message = `Argumenty presetu testowego są niedozwolone (${reason}).`;
+    expect(localizeServerMessage(message, "en")).toBe(`Test preset arguments are not allowed (${reason}).`);
     expect(localizeServerMessage(message, "pl")).toBe(message);
   });
 

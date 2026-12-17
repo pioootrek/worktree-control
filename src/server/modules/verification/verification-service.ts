@@ -4,7 +4,7 @@ import { type LogWriter } from "@/server/log-writer";
 import { projectTestPreset, testPresetTimeoutSchema } from "./preset-timeout";
 import { redactProject, resolveTestEnvironment, testProfileFor } from "../environments";
 import type { StateStore, VerificationRequester } from "@/server/state-store";
-import type { ProjectTestCommandResolver } from "@/server/test-command";
+import { presetArgumentsOf, type ProjectTestCommandResolver } from "@/server/test-command";
 import type { VerificationJobs } from "./verification-jobs";
 import type { Project, TestQueueStatus, TestRun, WorktreeTestPresets } from "@/shared/contracts";
 import { type LifecycleAccess, type OperationActor } from "../lifecycle";
@@ -30,7 +30,8 @@ export class VerificationService {
         const worktrees = await admissionOf(this.store).idle(() => this.git.list(project.repositoryPath));
         current();
         const worktree = this.lifecycle.resolveWorktree(project, worktrees, run.worktreePath);
-        const command = this.testCommands.resolve(worktree.path, run.presetId);
+        // Re-validates the stored caller arguments against the current allowlist.
+        const command = this.testCommands.resolve(worktree.path, run.presetId, presetArgumentsOf(run));
         if (command.cwd !== run.cwd || command.executable !== run.executable || JSON.stringify(command.args) !== JSON.stringify(run.args)) {
           throw new Error("Definicja polecenia testowego zmieniła się po dodaniu do kolejki.");
         }
@@ -64,6 +65,7 @@ export class VerificationService {
     idempotencyKey?: string,
     requester?: VerificationRequester,
     validateEnvironment?: (project: Project, preset: import("@/shared/contracts").TestPreset) => void,
+    presetArgs: readonly string[] = [],
   ): Promise<TestRun> {
     actor.revalidate?.();
     return this.lifecycle.serialized(projectId, async () => {
@@ -74,13 +76,13 @@ export class VerificationService {
       const worktree = this.lifecycle.resolveWorktree(project, worktrees, worktreePath);
       this.lifecycle.assertReservationAllows(projectId, worktree.path, actor);
       if (idempotencyKey && this.tests?.replay) {
-        const repeated = this.tests.replay(actor.owner, idempotencyKey, projectId, worktree.path, presetId);
+        const repeated = this.tests.replay(actor.owner, idempotencyKey, projectId, worktree.path, presetId, presetArgs);
         if (repeated) return repeated;
       }
       if (requester && !this.testCommands.discover(worktree.path).some(preset => preset.id === presetId)) {
         throw new Error("Test preset is not discovered.");
       }
-      const resolved = this.testCommands.resolve(worktree.path, presetId);
+      const resolved = this.testCommands.resolve(worktree.path, presetId, presetArgs);
       const command = { ...resolved, preset: projectTestPreset(project, resolved.preset) };
       validateEnvironment?.(project, command.preset);
       const environment = resolveTestEnvironment({
