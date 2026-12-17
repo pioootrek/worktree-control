@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderSqliteConnection } from "../../../src/server/modules/authentication/provider-contract";
 import { TOTP_SETTINGS } from "../src/totp-step";
 import { ADMISSION, factorBinding, FixtureAdmission } from "./factor-admission";
-import { Authenticator, Browser, cleanupFactorRoots, closeFactor, factorFixture, factorState, fixtureSql, loadFactorProvider, type FactorFixture } from "./factor-fixture";
+import { Authenticator, Browser, cleanupFactorRoots, closeFactor, factorFixture, factorState, fixtureSql, loadFactorProvider, principalRows, readPrincipals, REVOKE_MAPPED_PRINCIPALS, withRevoked, type FactorFixture, type PrincipalRow } from "./factor-fixture";
 import { COOKIE, FACTOR_MODEL } from "./factor-provider";
 import { OWNER_EMAIL, OWNER_PASSWORD, SECRET } from "./fixture";
 
@@ -489,7 +489,7 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
       db.prepare("INSERT INTO remote_principals (id,kind,status) VALUES ('different-active-owner','owner','active')").run([]);
       db.prepare("UPDATE authentication_provider_subjects SET principal_id='different-active-owner'").run([]);
     }
-    if (kind === "principal") db.prepare("UPDATE remote_principals SET status='revoked'").run([]);
+    if (kind === "principal") { const before = readPrincipals(db), changes = Number(db.prepare(REVOKE_MAPPED_PRINCIPALS).run([]).changes); return { before, changes, after: readPrincipals(db) }; }
     if (kind === "session") db.prepare('DELETE FROM authentication_ba_session').run([]);
     if (kind === "generation") db.prepare(`UPDATE ${ADMISSION.subjects} SET generation=generation+1`).run([]);
     if (kind === "factor") db.prepare(`UPDATE ${FACTOR_MODEL} SET id=id || '-changed'`).run([]);
@@ -497,18 +497,29 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
     if (kind === "enabled") db.prepare('UPDATE authentication_ba_user SET "twoFactorEnabled"=0').run([]);
     if (kind === "origin") db.prepare(`UPDATE ${ADMISSION.evidence} SET originalDeadline=?`).run([new Date(Date.now() - 1).toISOString()]);
     if (kind === "context") db.prepare(`UPDATE ${ADMISSION.contexts} SET credential='changed' WHERE purpose='reauthentication'`).run([]);
+    return undefined;
+  };
+  /** The principal change revoked exactly the mapped account under test; the reserved operator author and every other row stayed as they were. */
+  const revokedOnlyOwner = (f: FactorFixture, revocation: { before: PrincipalRow[]; changes: number; after: PrincipalRow[] } | undefined) => {
+    expect(revocation?.changes).toBe(1);
+    expect(revocation?.before).toContainEqual({ id: "operator", kind: "operator", status: "active" });
+    expect(revocation?.before).toContainEqual({ id: f.owner.principalId, kind: "owner", status: "active" });
+    expect(revocation?.after).toEqual(withRevoked(revocation!.before, [f.owner.principalId]));
   };
   it.each(mutations)("current %s changes before reauthentication entry refuse without evaluation", async kind => {
     const f = await create(); const { browser, app } = await setup(f); const context = await reauthContext(browser), retained = await stepRows(f), entries = f.control.admission.entries.length;
-    await f.storage.borrow(async () => { const db = f.storage.createProviderConnection(); try { mutate(kind, db); } finally { db.close(); } });
+    const revocation = await f.storage.borrow(async () => { const db = f.storage.createProviderConnection(); try { return mutate(kind, db); } finally { db.close(); } });
     expect((await reauth(browser, context, app.code())).status).toBeGreaterThanOrEqual(400);
     expect(f.control.admission.entries.length).toBe(entries); expect(await stepRows(f)).toEqual(retained); expect(await charges(f)).toBe(1);
+    if (kind === "principal") { revokedOnlyOwner(f, revocation); expect(await principalRows(f)).toEqual(revocation!.after); }
   });
   it.each(mutations.flatMap(kind => (["after-admission", "native-entry", "after-native"] as const).map(stage => ({ kind, stage }))))("current $kind change at $stage refuses settlement and retains charge", async ({ kind, stage }) => {
     const f = await create(); const { browser, app } = await setup(f); const context = await reauthContext(browser), retained = await stepRows(f);
-    f.control.admission.pause = async (at, db) => { if (at === stage) mutate(kind, db); };
+    let revocation: ReturnType<typeof mutate>;
+    f.control.admission.pause = async (at, db) => { if (at === stage) revocation = mutate(kind, db); };
     const result = await reauth(browser, context, app.code()); expect(result.status).toBeGreaterThanOrEqual(400); expect(result.setCookie.length).toBe(0);
     f.control.admission.pause = undefined;
+    if (kind === "principal") revokedOnlyOwner(f, revocation);
     expect(await stepRows(f)).toEqual(retained); expect(await charges(f)).toBe(2); expect((await receipt(f))?.state).toBe("failed");
   });
 

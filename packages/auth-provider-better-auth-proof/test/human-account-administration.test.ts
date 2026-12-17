@@ -360,7 +360,11 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const result = await requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action: "human-create" }, 15, 16 * 1024).catch(error => error);
       expect(result).toMatchObject({ code: "admin_timeout" }); expect(result).not.toHaveProperty("committed");
       release.open(); await holding;
-      await vi.waitFor(() => expect(count(f.paths.databasePath, "remote_principals")).toBe(3)); // installation, legacy owner, one human
+      await vi.waitFor(() => expect(count(f.paths.databasePath, "remote_principals")).toBe(4)); // installation, legacy owner, reserved operator author, one human
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT kind,count(*) n FROM remote_principals GROUP BY kind ORDER BY kind").all()))
+        .toEqual([{ kind: "human", n: 1 }, { kind: "installation", n: 1 }, { kind: "operator", n: 1 }, { kind: "owner", n: 1 }]);
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT id,kind,status FROM remote_principals WHERE id='operator' OR kind='operator'").all()))
+        .toEqual([{ id: "operator", kind: "operator", status: "active" }]);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='identity.human_created'").get())).toEqual({ n: 1 });
       expect(await f.run(["human", "list"])).toMatchObject({ items: [{ kind: "human" }], nextAfter: null });
       expect(f.loads()).toBe(0);

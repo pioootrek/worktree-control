@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { Browser, cleanupFactorRoots, fixtureSql } from "./factor-fixture";
+import type { ProviderSqliteConnection } from "../../../src/server/modules/authentication/provider-contract";
+import { Browser, cleanupFactorRoots, fixtureSql, principalRows, readPrincipals, REVOKE_MAPPED_PRINCIPALS, withRevoked } from "./factor-fixture";
 import { COOKIE } from "./factor-provider";
 import { OWNER_PASSWORD } from "./fixture";
 import { PasskeyAdmission, PASSKEY_BOUNDS } from "./passkey-admission";
@@ -90,7 +91,7 @@ describe("A3-I15 staged fmt:none enrollment, real native signed UV confirmation"
   }));
   const changes={
     mapping:"UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-02T00:00:00Z'",
-    principal:"UPDATE remote_principals SET status='revoked'",
+    principal:REVOKE_MAPPED_PRINCIPALS,
     generation:"UPDATE passkey_fixture_generation SET generation=generation+1",
     session:"DELETE FROM authentication_ba_session",
     deadline:"UPDATE passkey_fixture_evidence SET originalDeadline=0",
@@ -100,10 +101,19 @@ describe("A3-I15 staged fmt:none enrollment, real native signed UV confirmation"
     protection:'UPDATE authentication_ba_user SET "twoFactorEnabled"=1',
   };
   for(const phase of ["before-admission","after-admission","native-entry","after-native"] as const) for(const [name,sql] of Object.entries(changes)) test(`${name} change at ${phase} refuses confirmation and trust`,async()=>owned(async f=>{
-    const {b,a}=await stage(f),o=await options(b,"confirm"),before=await passkeyState(f);
-    if(phase==="before-admission") await fixtureSql(f,sql);
-    else f.control.pause=async(point,db)=>{if(point===phase) db.prepare(sql).run([]);};
+    const {b,a}=await stage(f),o=await options(b,"confirm"),before=await passkeyState(f),principals=await principalRows(f);
+    let changed=-1,revoked:unknown;
+    const change=(db:ProviderSqliteConnection)=>{const changes=Number(db.prepare(sql).run([]).changes);if(name==="principal"){changed=changes;revoked=readPrincipals(db);}};
+    if(phase==="before-admission") await f.storage.borrow(async()=>{const db=f.storage.createProviderConnection();try{change(db);}finally{db.close();}});
+    else f.control.pause=async(point,db)=>{if(point===phase) change(db);};
     refused(await confirm(b,a.assert(o)));f.control.pause=undefined;
+    if(name==="principal"){
+      // The account under test was actually revoked when the change ran; the reserved operator author and every other row stayed as they were.
+      expect(changed).toBe(1);expect(revoked).toEqual(withRevoked(principals,[f.owner.principalId]));
+      expect(principals).toContainEqual({id:"operator",kind:"operator",status:"active"});
+      if(phase==="before-admission") expect(await principalRows(f)).toEqual(withRevoked(principals,[f.owner.principalId]));
+    }
+    expect((await principalRows(f)).filter(row=>row.id!==f.owner.principalId)).toEqual(principals.filter(row=>row.id!==f.owner.principalId));
     const after=await passkeyState(f);expect(after.trusted.length).toBe(0);expect(after.staged.length).toBe(1);
     expect(after.evidence.some(e=>e.method==="passkey_uv")).toBe(false);expect(after.sessions.length<=before.sessions.length).toBe(true);expect(after.credentials[0]?.counter).toBe(0);expect(f.evidence.events.length).toBe(0);
   }));

@@ -8,6 +8,7 @@ import { Kysely, SqliteDialect } from "kysely";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ExclusiveConnectionOptions } from "@/server/infrastructure/sqlite/exclusive-connection";
 import { loadAuthenticationProvider } from "@/server/modules/authentication";
+import type { ProviderSqliteConnection } from "../../../src/server/modules/authentication/provider-contract";
 import { IdentityService } from "@/server/modules/identity";
 import { BASE_URL, IP_HEADER, ISSUANCE, loadProof, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, readyIssuance, SECRET, type ProviderEvidence } from "./fixture";
 import { EVIDENCE_TABLE, factorLibraryOptions, FACTOR_MODEL, newFactorControl, type FactorControl, type FactorMode } from "./factor-provider";
@@ -58,6 +59,28 @@ export function fixtureSql({ storage }: FactorStore, sql: string, parameters: re
     try { connection.prepare(sql).run(parameters); } finally { connection.close(); }
   });
 }
+
+/**
+ * Revokes the accounts under test: every principal the better-auth provider
+ * maps. From schema step 56 the store also holds the reserved operator author,
+ * which no provider maps and whose row refuses every UPDATE, so a fixture
+ * revokes the mapped principals and leaves every other row as it was.
+ */
+export const REVOKE_MAPPED_PRINCIPALS = "UPDATE remote_principals SET status='revoked' WHERE id IN (SELECT principal_id FROM authentication_provider_subjects WHERE provider_id='better-auth')";
+export type PrincipalRow = { id: string; kind: string; status: string };
+/** Every principal row in ID order, read on a connection the caller holds. */
+export const readPrincipals = (connection: ProviderSqliteConnection) =>
+  connection.prepare("SELECT id,kind,status FROM remote_principals ORDER BY id").all([]) as PrincipalRow[];
+/** Every principal row in ID order, read inside its own exclusive borrow. */
+export function principalRows({ storage }: FactorStore): Promise<PrincipalRow[]> {
+  return storage.borrow(async () => {
+    const connection = storage.createProviderConnection();
+    try { return readPrincipals(connection); } finally { connection.close(); }
+  });
+}
+/** The rows `before` with exactly the principals `ids` revoked. */
+export const withRevoked = (before: readonly PrincipalRow[], ids: readonly string[]) =>
+  before.map(row => ids.includes(row.id) ? { ...row, status: "revoked" } : row);
 
 /**
  * The temporary owner, never a provider, generates and applies candidate DDL
