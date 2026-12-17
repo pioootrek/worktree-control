@@ -2556,11 +2556,14 @@ NUL-free value, made absolute. Only the fence command calls the composition
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
 reaches schema 56 with the upgrade marker `pending`. Every fence result carries
-`nextStep`, which is `upgrade inspect` once the fence is trusted. The order is:
+`nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
+ID collision requires a reviewed migration first, even on a trusted source.
+Establishment follows this order:
 
 1. Both locks and ownership, the status, the `--expect` comparison, the
-   handoff preflight, the trusted no-op (which takes no backup),
-   `establishmentAllowed` and owner continuity, as establish does today.
+   handoff preflight and the reserved ID check. A trusted source with no
+   collision returns without a backup. A source that needs establishment
+   must pass `establishmentAllowed` and owner continuity checks before backup.
 2. The backup, through the owner's read-only connection, accepted only as this
    run's bound copy (step 5 of the upgrade, from the shared
    `takeBoundBackup`). A pre-fence source has no checkpoint, so its copy must

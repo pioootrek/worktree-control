@@ -715,8 +715,9 @@ checkpoint.
   the database still needs fence establishment or recovery. It writes no
   plan. When the database is ready for upgrade, `upgrade apply` checks
   again before taking a backup.
-- `auth fence establish` and `auth fence resume` refuse a conflicting
-  migration with `security_fence_operator_collision`.
+- `auth fence establish` and `auth fence resume` report
+  `security_fence_operator_collision` even when the fence is already
+  trusted. They leave the database and witness unchanged.
 
 ### Ordinary admission
 
@@ -1869,9 +1870,10 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 56 with the upgrade marker `pending`. A fence already trusted
-returns at once with `changed: false`, takes no backup and writes nothing to the
-directory. After establishment, resume or a trusted no-op, `nextStep` is
+structure to schema 56 with the upgrade marker `pending`. For a trusted fence,
+the command checks for an [operator ID collision](#operator-id-collisions)
+before returning `changed: false`. It takes no backup and writes nothing to
+the directory. After establishment, resume or a trusted no-op, `nextStep` is
 `upgrade inspect`. Run the upgrade if inspection requires it. A fresh database
 uses its verified creation marker. A missing witness on an established
 database always requires investigation.
