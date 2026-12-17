@@ -61,13 +61,13 @@ const internal = (reason: string) => expect.objectContaining({ category: "intern
 const plain = (snapshot: GrantsSnapshot, id: string) => snapshot.grantsFor(A(id)).map(grant => ({ ...grant, scope: { ...grant.scope } }));
 
 describe("SQLite grants adapter: stored kinds", () => {
-  it("reports owner and human as human and agent as agent; worker, installation, revoked and unknown as null without grants", () => {
+  it("reports owner and human as human and agent as agent; worker, installation, the reserved operator, revoked and unknown as null without grants", () => {
     const { grants, projectA, projectB, database } = accounts();
     const snapshot = grants();
     expect(snapshot.accountKind(A("owner"))).toBe("human");
     expect(snapshot.accountKind(A("human-a"))).toBe("human");
     expect(snapshot.accountKind(A("agent-a"))).toBe("agent");
-    for (const id of ["worker-a", "installation", "agent-r", "nobody"]) {
+    for (const id of ["worker-a", "installation", "operator", "agent-r", "nobody"]) {
       expect(snapshot.accountKind(A(id)), id).toBeNull();
       expect(snapshot.grantsFor(A(id)), id).toEqual([]);
     }
@@ -190,6 +190,11 @@ describe("SQLite grants adapter: refusals", () => {
     for (const kind of ["superuser", "Owner", null, 1]) expect(ask(() => ({ ...ok, kind })), String(kind)).toThrowError(internal("invalid_stored_account"));
     for (const status of ["disabled", null]) expect(ask(() => ({ ...ok, status })), String(status)).toThrowError(internal("invalid_stored_account"));
     expect(ask(() => ({ ...ok, grants: null }))).toThrowError(internal("invalid_stored_account"));
+    // The operator kind is the reserved author only: under another ID, or holding any grant row, it is not a stored account.
+    expect(ask(() => ({ ...ok, kind: "operator" }))).toThrowError(internal("invalid_stored_account"));
+    const operatorWith = (grants: unknown[]) => () => sqliteGrants({ accountGrants: (() => ({ kind: "operator", status: "active", grants })) as AccountGrantsReader["accountGrants"] })().grantsFor(A("operator"));
+    expect(operatorWith([{ role: "reader", scopeKind: "project", projectId: "p" }])).toThrowError(internal("invalid_stored_account"));
+    expect(operatorWith([])()).toEqual([]);
     expect(ask(() => ({ ...ok, grants: Array.from({ length: MAX_ACCOUNT_GRANTS + 1 }, () => ({ role: "reader", scopeKind: "project", projectId: "p" })) })))
       .toThrowError(internal("grants_limit_exceeded"));
     const badRows: unknown[] = [

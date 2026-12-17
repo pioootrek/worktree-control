@@ -1,4 +1,5 @@
 import { isRole, projectId, type AccountId } from "@/shared/contracts/operations";
+import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { OperationError } from "../errors";
 import type { GrantsSnapshot, StoredGrant } from "../grants";
 import { absorb, isThenable } from "../synchronous";
@@ -31,8 +32,8 @@ export const MAX_ACCOUNT_GRANTS = 5 * 1000 + 1;
  */
 export const MAX_SNAPSHOT_ACCOUNTS = 64;
 
-/** Every principal kind and status the schema allows (`remote_principals`). */
-const PRINCIPAL_KINDS: readonly unknown[] = Object.freeze(["owner", "human", "agent", "worker", "installation"]);
+/** Every principal kind and status the schema allows (`remote_principals`), from step 56 also the reserved operator author. */
+const PRINCIPAL_KINDS: readonly unknown[] = Object.freeze(["owner", "human", "agent", "worker", "installation", OPERATOR_PRINCIPAL_KIND]);
 const PRINCIPAL_STATUSES: readonly unknown[] = Object.freeze(["active", "revoked"]);
 
 interface Account { readonly kind: "human" | "agent" | null; readonly grants: readonly StoredGrant[] }
@@ -71,14 +72,17 @@ function grantOf(accountId: AccountId, row: unknown): StoredGrant {
  * extra authority in the target model; its authority is its grants), `human`
  * as `human`, `agent` as `agent`. A `worker` or `installation` principal, a
  * revoked account and an unknown ID are `null` and hold no grant, whatever
- * rows remain stored for them. A stored kind or status outside the schema's
- * domain is `internal`, never a permission.
+ * rows remain stored for them. The reserved operator author is provenance,
+ * not an account: it is `null` too, and only under its reserved ID with no
+ * stored grant; anything else claiming its kind is `internal`. A stored kind
+ * or status outside the schema's domain is `internal`, never a permission.
  */
 function accountOf(accountId: AccountId, stored: unknown): Account {
   if (stored === null) return UNKNOWN;
   if (typeof stored !== "object") throw invalidAccount();
   const kind = own(stored, "kind"), status = own(stored, "status"), rows = own(stored, "grants");
   if (!PRINCIPAL_KINDS.includes(kind) || !PRINCIPAL_STATUSES.includes(status) || !Array.isArray(rows)) throw invalidAccount();
+  if (kind === OPERATOR_PRINCIPAL_KIND && (accountId !== OPERATOR_PRINCIPAL_ID || rows.length !== 0)) throw invalidAccount();
   if (rows.length > MAX_ACCOUNT_GRANTS) throw new OperationError("internal", "grants_limit_exceeded");
   // Every row is validated, also for an account that holds none of them, so a corrupt row is never silently ignored.
   const grants = Object.freeze(rows.map(row => grantOf(accountId, row)));
