@@ -8,7 +8,8 @@ import { DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, attachmentLimits }
 import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
 import { isKnowledgeExportFormatVersion, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
-import { OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
+import { KNOWLEDGE_PROVENANCE_METHODS, OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
+import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 
 interface TransferStore {
   schemaVersion(): number;
@@ -49,7 +50,7 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
 
 const isLocalMethod = (method: unknown) => (OPERATOR_PROVENANCE_METHODS as readonly unknown[]).includes(method);
 
-/** What one pass over a snapshot's provenance finds. Read after the schema has validated the nested JSON. */
+/** What one pass over a snapshot's provenance finds. Read after the importer's schema, or on export after {@link validateExportedProvenance}, has validated the nested task states. */
 interface ProvenanceScan {
   /**
    * Every author the target must already hold: the declared required
@@ -130,8 +131,31 @@ function validateProvenance(scan: ProvenanceScan, version: KnowledgeExportFormat
   if (scan.operatorApproves) throw new KnowledgeError("invalid_request", "Knowledge export records an approval by the reserved operator author, which never approves.");
 }
 
+/**
+ * The provenance the importer's snapshot schema reads before its provenance
+ * scan, checked on the store's snapshot before an export scans it: every
+ * history method is one Knowledge records, and every task state is read by
+ * the stored state's own schema (`taskCurrentStateSchema`), which admits only
+ * those methods and pairs the writer with its method in both directions. The
+ * scan then pairs the exact writer ID. The version's narrower set of format 1
+ * is the scan's rule.
+ */
+function validateExportedProvenance(snapshot: KnowledgeProjectSnapshot): void {
+  for (const entry of snapshot.history) if (!(KNOWLEDGE_PROVENANCE_METHODS as readonly unknown[]).includes(entry.authentication_method)) {
+    throw new KnowledgeError("invalid_request", "Knowledge export history records an authentication method that Knowledge does not record.");
+  }
+  for (const task of snapshot.tasks) {
+    const stored: unknown = task.current_state_json;
+    if (stored === null || stored === undefined) continue;
+    let readable = false;
+    try { readable = typeof stored === "string" && taskCurrentStateSchema.safeParse(JSON.parse(stored)).success; } catch { /* Not JSON: unreadable. */ }
+    if (!readable) throw new KnowledgeError("invalid_request", "A knowledge export task state is not readable by its own schema, which pairs its writer with its method; it is not exported.");
+  }
+}
+
 /** The format an export of `snapshot` takes, after refusing what the importer of that format would refuse. */
 function exportFormat(snapshot: KnowledgeProjectSnapshot): KnowledgeExportFormatVersion {
+  validateExportedProvenance(snapshot);
   const scan = scanProvenance(snapshot), version = scan.namesOperator ? 2 : 1;
   validateProvenance(scan, version);
   return version;

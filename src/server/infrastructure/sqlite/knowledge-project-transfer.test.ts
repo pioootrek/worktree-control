@@ -331,13 +331,27 @@ describe("operator provenance in project transfer",()=>{
       ["padded",snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:" operator ",authenticationMethod:"local_lock"});},"A knowledge export task state names its writer with an ID that is not exact; the writer is ambiguous and is not relabelled."],
       ["approval",snapshot=>{snapshot.memories[0]!.approval_json=JSON.stringify({revision:1,principalId:OPERATOR,approvedAt:AT}); snapshot.requiredPrincipals=[...snapshot.requiredPrincipals,OPERATOR].sort();},"Knowledge export records an approval by the reserved operator author, which never approves."],
       ["history",snapshot=>{snapshot.history[0]!.authentication_method="local_socket";},"Knowledge export history attributes the reserved operator author inconsistently."],
+      ["history-method",snapshot=>{snapshot.history[0]!.authentication_method="local_root";},"Knowledge export history records an authentication method that Knowledge does not record."],
     ];
+    // A task state the importer's schema would refuse: a writer that breaks the pairing either way, a method Knowledge does not record, or no state at all.
+    const unreadable="A knowledge export task state is not readable by its own schema, which pairs its writer with its method; it is not exported.";
+    const owner=source.owner.principalId;
+    const states:Array<[string,string]>=[
+      ["operator-none",state({principalId:OPERATOR,authenticationMethod:"none"})],["operator-owner-session",state({principalId:OPERATOR,authenticationMethod:"owner_session"})],
+      ["owner-lock",state({principalId:owner,authenticationMethod:"local_lock"})],["owner-socket",state({principalId:owner,authenticationMethod:"local_socket"})],
+      ["operator-session",state({principalId:OPERATOR,authenticationMethod:"operator_session"})],["owner-unknown",state({principalId:owner,authenticationMethod:"local_root"})],
+      ["not-json","{"],
+    ];
+    for (const [name,stored] of states) refusals.push([`state-${name}`,snapshot=>{snapshot.tasks[0]!.current_state_json=stored;},unreadable]);
     for (const [name,change,message] of refusals) {
       const attempt=exportWith(change,name);
       expect(attempt.run,name).toThrowError(expect.objectContaining({code:"invalid_request",message}));
       expect(existsSync(attempt.destination),name).toBe(false);
       expect(readdirSync(sourceRoot).filter(entry=>entry.includes(".partial-")),name).toEqual([]);
     }
+    // Positive control: an exact writer with its own method stays format 1, as before.
+    const ownState=exportWith(snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:owner,authenticationMethod:"owner_session"});},"owner-state");
+    expect(ownState.run().formatVersion).toBe(1);
     // The only operator provenance is a task state written under the lock: format 2, and the target imports it.
     const lock=exportWith(snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:OPERATOR,authenticationMethod:"local_lock"});},"lock");
     expect(lock.run().formatVersion).toBe(2);
