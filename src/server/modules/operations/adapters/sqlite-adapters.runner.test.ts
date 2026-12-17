@@ -341,7 +341,7 @@ describe("C4 gate 6: fresh and upgraded installs answer alike", () => {
     for (const principal of principals) {
       // Both installs hold the installation row and the reserved operator author from their own migrations; no writer may create them.
       if (principal.kind === "human") fresh.store.humanAccounts().createHumanPrincipal({ id: principal.id, kind: "human", status: principal.status }, "fixture");
-      else if (principal.kind !== "installation" && principal.kind !== "operator") fresh.store.saveRemotePrincipal(principal, "fixture");
+      else if (principal.kind !== "installation" && principal.kind !== "operator") fresh.store.saveRemotePrincipal({ id: principal.id, kind: principal.kind, status: principal.status }, "fixture");
     }
     const projects = upgraded.database.prepare("SELECT id,name,status,revision,created_at,updated_at FROM knowledge_projects ORDER BY id").all() as Array<Record<string, unknown>>;
     for (const row of projects) {
