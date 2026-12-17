@@ -125,7 +125,7 @@ async function child(size: { name: string; projects: number }, directory: string
 
   // Ordinary start of an existing, confirmed database (lock, ownership, validation, admission), then close.
   const startSamples: number[] = [];
-  let before = snapshot();
+  const before = snapshot();
   for (let index = 0; index < SAMPLES.starts; index++) {
     const started = performance.now();
     handle = open();
