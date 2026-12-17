@@ -1940,15 +1940,11 @@ Each case writes one diagnostic to standard error and exits 1; retry is `none`,
 since the thread exists. A stream error before any write only sets exit code 1;
 the command's own answer is then the one diagnostic.
 
-**Rollback limit.** Neither content table has a fence trigger, and the
-idempotency records are unfenced (D1b's accepted deviation). A latched fence
-still refuses keyed and unkeyed calls as any store call. Restoring an older
-image can lose writes made since that image. An absent key may run fresh. A
-snapshot taken between the durable `started` write and the thread and history
-transaction, or between that transaction and completion, can retain a live key
-with the thread absent or present. Startup repair converts a surviving
-`started` record to `unknown`. Inspect the stored thread and history before
-repeating an uncertain write.
+**Rollback limit.** Schema 55 fences the idempotency record. The thread and
+history tables still have no fence triggers. A crash after `started` can leave
+the thread absent or present. Startup repair turns a surviving `started`
+record into `unknown`. Inspect the thread and history before repeating an
+uncertain write. A latched fence refuses both keyed and unkeyed calls.
 
 **Tests.** The runner's own suites cover the complete answer table of
 `mutationRelease` with fixture operations. The suites of this operation assert
@@ -2267,7 +2263,8 @@ synchronous.
   record may replay its stored result after authentication, authorization,
   fingerprint, resource and release checks. A surviving `started` record
   becomes `unknown`. Never reconstruct completion from the business effect.
-  At schema 54 the idempotency table itself remains outside fence coverage.
+  At schema 55, reservation, start and completion each advance the checkpoint.
+  A retry that only reads the retained record leaves the checkpoint unchanged.
 - **Explicit recovery.** The quarantine (`auth fence resume`, also after a restore, at a
   target of 53 or more) and `upgrade apply` at such a target turn every
   surviving record that is not `unknown` into `unknown` with one horizon and
@@ -2641,7 +2638,7 @@ implementation.
 | Agent tokens on the better-auth TCP API | Correct. |
 | Run-origin comparison as a replacement for the I1 original-intent lookup | Wrong as stated; see below. |
 | Retention rule as a complete idempotency contract | Wrong as stated; replaced by [Idempotency](#idempotency). |
-| Idempotency records outside the security fence (D1b) | Accepted by the lead on the owner's general delegation, until the fence repair `13e00db3`; see below. |
+| Idempotency records outside the security fence (D1b) | Applies only to schemas 53 and 54. [Step 55](architecture.md#idempotency-fence-schema-step-55-integration-branch-only) adds all three triggers. |
 | Operator thread writes attributed as `installation` with method `none` (D2b-2) | Provisional, for disposable integration fixtures only. Release item: the owner decides before the release candidate; see below. |
 
 The `run_originating_session` predicate only compares the caller's
@@ -2653,20 +2650,17 @@ not implemented.
 
 `knowledge.create_thread` stores a thread written by the operator (unix or
 offline) with `created_by` and `principal_id` `installation` and
-`authentication_method` `none`, because schema 54 has no operator principal or
+`authentication_method` `none`, because schema 55 has no operator principal or
 method. Such a row is stored like an anonymous open-mode write, and the two
 can never be told apart later. The owner decides before the release candidate
 whether to keep this or to add an operator principal and method in a schema
 step. The idempotency namespace of the operator stays `operator`.
 
-Writes of the idempotency records publish no pending witness: the table has no
-fence trigger, because the fence repair (`13e00db3`) comes first. The
-quarantine and the upgrade invalidate the records instead. The rollback
-guarantee is therefore: a database file replaced by an older copy without
-detection by the fence loses the idempotency history written since that copy,
-and a retry of such a key runs fresh. A detected restore keeps the guarantee of
-[SQLite idempotency store](#sqlite-idempotency-store-d1b) for every record in
-the restored snapshot.
+From schema 55, ordinary opening refuses a database rolled back past an
+acknowledged completion while the later witness remains in place. Explicit
+restore can recover only records present in the snapshot. The
+[SQLite idempotency store](#sqlite-idempotency-store-d1b) describes how
+quarantine and upgrade invalidate those records and when protection expires.
 
 ## Unmounted guard
 

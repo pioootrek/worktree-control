@@ -146,8 +146,8 @@ separate temporary prefixes and drives only installed executables:
 
 | Baseline | Command | What it proves |
 | --- | --- | --- |
-| `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The registry `worktree-control@0.1.1` (schema 28, pinned sha256/sha512) seeds owner, agent grant, tokens and Knowledge history. The candidate refuses every ordinary opening before fence establishment, and after it with `upgrade_required`, writing nothing. `auth fence establish --backup-dir` and `upgrade apply --backup-dir` each take their backup, and the upgrade to schema 54 resets authority: every old grant and credential is revoked, only the owner gets the `admin` grant, and the installation token, mode, principals and history are kept. Old owner session and agent token are rejected; a newly issued agent token is refused until the owner grants it again. Token and open modes work without a provider; the installed provider closure equals the shipped lock; then provider enrollment of the existing owner, explicit RBAC selection, login, scoped MCP, revocation, TOTP replay, rollback fence, and protected recovery followed by the upgrade again |
-| `fresh` | `pnpm test:rbac-artifact:fresh` | The same account-mode flow on a new candidate installation at schema 54, whose fence is current without establishment and whose upgrade marker is complete; no upgrade runs, so its seeded grants and tokens keep working |
+| `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The registry `worktree-control@0.1.1` (schema 28, pinned sha256/sha512) seeds owner, agent grant, tokens and Knowledge history. The candidate refuses every ordinary opening before fence establishment, and after it with `upgrade_required`, writing nothing. `auth fence establish --backup-dir` and `upgrade apply --backup-dir` each take their backup, and the upgrade to schema 55 resets authority: every old grant and credential is revoked, only the owner gets the `admin` grant, and the installation token, mode, principals and history are kept. Old owner session and agent token are rejected; a newly issued agent token is refused until the owner grants it again. Token and open modes work without a provider; the installed provider closure equals the shipped lock; then provider enrollment of the existing owner, explicit RBAC selection, login, scoped MCP, revocation, TOTP replay, rollback fence, and protected recovery followed by the upgrade again |
+| `fresh` | `pnpm test:rbac-artifact:fresh` | The same account-mode flow on a new candidate installation at schema 55, whose fence is current without establishment and whose upgrade marker is complete; no upgrade runs, so its seeded grants and tokens keep working |
 | historical installed | `node scripts/package-rbac.mjs <input.json>` | An explicitly fingerprinted installed old package, such as the earlier schema-43 trial |
 
 Both package scripts test the exact `dist/provider-release/` directory. Pass
@@ -159,11 +159,11 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 
 On the integration branch, both baselines also exercise interrupted writes.
 The `fenceRecovery` report records an ordinary keyed write as a control,
-then a lost confirmation and a restart. In the disposable controller process,
-a temporary trigger touches a protected settings row without changing its
-value when the chosen idempotency record reaches `completed`. This puts
-the completion and a protected write in one transaction. Schema 54 still
-leaves the idempotency table itself outside the fence.
+then a lost confirmation and a restart. The fixture observes the chosen
+idempotency record reaching `completed` in the disposable controller
+process. Only the schema 55 triggers on the idempotency table should
+advance the checkpoint in that transaction. A fixture write to settings
+would mask a missing trigger.
 
 The fixture fails one confirmation rename. The first caller receives
 `cleanup_unconfirmed` and `inspect_first`. Two offline inspections leave
@@ -175,7 +175,7 @@ token command leaves only an announcement and the old checkpoint. Both
 startup and offline status refuse access until explicit recovery and upgrade.
 
 The table describes the script in this checkout, which on the
-`integration/auth-unification` branch targets the unreleased schema 54. The
+`integration/auth-unification` branch targets the unreleased schema 55. The
 `0.2.0` release was accepted with the earlier script, which migrated the
 public `0.1.1` installation to schema 49 at start and preserved its grants and
 tokens.
