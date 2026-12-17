@@ -459,12 +459,12 @@ describe("schema step 56: the reserved operator author", () => {
     const database = at();
     database.pragma("foreign_keys=ON");
     const identity = new IdentityQueries(database), remote = new RemoteVerificationQueries(database);
-    const credential = (id: string, principalId: string, kind: CredentialAuthenticationRecord["kind"]) => ({ id, principalId, kind, label: "x", tokenPrefix: "wtc_x", verifierHash: "d".repeat(64),
+    const credential = (id: string, principalId: string, kind: CredentialAuthenticationRecord["kind"], hash: string) => ({ id, principalId, kind, label: "x", tokenPrefix: "wtc_x", verifierHash: hash.repeat(64),
       status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }) as CredentialAuthenticationRecord;
     // The first owner and its session credential, the credential called by the reserved ID.
-    expect(identity.createFirstOwner({ id: "owner-1", kind: "owner", status: "active" }, credential("operator", "owner-1", "owner_session"), "local-cli")).toBe(true);
+    expect(identity.createFirstOwner({ id: "owner-1", kind: "owner", status: "active" }, credential("operator", "owner-1", "owner_session", "d"), "local-cli")).toBe(true);
     identity.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
-    identity.saveCredential(credential("credential-operator", "agent-1", "agent_token"), "local-cli");
+    identity.saveCredential(credential("credential-operator", "agent-1", "agent_token", "e"), "local-cli");
     expect(database.prepare("SELECT id,principal_id FROM principal_credentials ORDER BY id").all())
       .toEqual([{ id: "credential-operator", principal_id: "agent-1" }, { id: "operator", principal_id: "owner-1" }]);
     // A worker called by the reserved ID, its principal's project grant, and a request to that worker by an account.
