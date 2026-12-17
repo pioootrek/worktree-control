@@ -15,15 +15,18 @@ import { cleanupRestartFixture, trackFixtureChild } from "./auth-provider-restar
 // passkey over a Unix socket with a trusted test peer. No browser, hardware, TLS,
 // proxy or service restart is covered, and nothing here is installed anywhere.
 //
-// Two kinds of case. "recovered": the owner is killed outside a write to a fenced table (after the native
+// Three kinds of case. "recovered": the owner is killed outside a write to a fenced table (after the native
 // COMMIT and the fence's confirmed witness, at a held result, between recovery batches, or idle), and the
-// next ordinary opening recovers the provider sessions; these keep their original assertions. "fenced": the
-// owner is killed inside a write to a fenced table. The fence publishes a pending witness from the BEFORE
-// trigger, before SQLite changes the first authority row, and confirms it only after the COMMIT; every
-// ordinary opening refuses a pending witness, whatever SQLite kept (security-fence.ts, inspect and
-// beginWrite; unit-tested by "survives a real SIGKILL" in security-fence.test.ts). So these cases assert the
-// fence's designed outcome on an installation of their own: the opening refused with every byte unchanged,
-// `auth fence resume` and the upgrade, and no session from before the crash afterwards.
+// next ordinary opening recovers the provider sessions; these keep their original assertions. An ordinary
+// fenced write publishes a format 3 witness: `announced` (E0, a fresh E1 and a nonce) at its first fenced
+// effect, `prepared` (the final tuple) immediately before its COMMIT, and the confirmed E1 after it
+// (security-fence.ts; unit-tested in prepared-recovery.test.ts). "fenced": the owner is killed inside the
+// write, before its COMMIT: the announced witness (or a prepared one over a database still at E0) stays, and
+// every ordinary opening refuses it. These assert the refusal on an installation of their own: every byte
+// unchanged, then `auth fence resume` and the upgrade, and no session from before the crash afterwards.
+// "prepared": the owner is killed after the native COMMIT, before the confirmation. The next ordinary opening,
+// under both ownership locks and before admission, confirms exactly the prepared E1; nothing is quarantined,
+// the session from before the crash still authenticates and the unreleased committed session is recovered.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const temporary = mkdtempSync(join(tmpdir(), "session-restart-"));
 const workerSource = "packages/auth-provider-better-auth-proof/test/fixtures/session-restart-worker.ts";
@@ -38,7 +41,10 @@ const children = new Map();
 const output = [], cookiesSeen = new Set();
 const counts = { boots: 0, killed: 0, graceful: 0 };
 const cases = [];
-/** `outcome`: "recovered" (ordinary recovery after the kill) or "fenced" (the fence's refusal, resume and quarantine). */
+/**
+ * `outcome`: "recovered" (ordinary recovery after the kill), "fenced" (the fence's refusal, resume and
+ * quarantine) or "prepared" (startup confirmation of a committed prepared E1, then ordinary recovery).
+ */
 const record = (id, evidence, outcome = "recovered") => { cases.push({ id, outcome, ...evidence }); };
 /** Cases that cannot be expressed any more, by name with the reason. None at present; each one is reported. */
 const skipped = [];
@@ -498,31 +504,46 @@ async function refusedOpening(emitted, inst, code) {
   assert.deepEqual(await worker.exited, { code: 0, signal: null });
   assert.deepEqual(databaseFiles(inst), before, "a refused opening writes nothing");
 }
-/** The fence's external witness record, read from its private file. Only its state is compared. */
-const witness = inst => JSON.parse(readFileSync(join(inst.root, "data/state.sqlite3.security/witness.json"), "utf8")).payload;
+/** The fence's external witness record, read from its private file: its bytes, and its payload. */
+const witnessPath = inst => join(inst.root, "data/state.sqlite3.security/witness.json");
+const witnessBytes = inst => readFileSync(witnessPath(inst));
+const witness = inst => JSON.parse(readFileSync(witnessPath(inst), "utf8")).payload;
+/** An ordinary format 3 witness in `state`, over exactly the confirmed `base`, with a fresh E1. */
+function ordinaryWitness(inst, state, base) {
+  const payload = witness(inst);
+  assert.deepEqual({ format: payload.format, purpose: payload.purpose, state: payload.state }, { format: 3, purpose: "ordinary", state });
+  assert.deepEqual(payload.base, base, "the witness names the checkpoint confirmed before the write");
+  assert.match(payload.nextEpoch, /^[0-9a-f]{64}$/); assert.notEqual(payload.nextEpoch, base.epoch, "E1 is fresh");
+  return payload;
+}
 
 /**
- * One kill inside a write to a fenced table, on a fresh installation of its own: a seeded owner with one
- * published session, then `crash`, which kills the owner while the fence's witness is pending. Asserted for
- * every such kill, as designed: the witness stays pending; the next ordinary opening is refused with
- * security_fence_recovery_required, before any store, recovery or listener, with every byte unchanged; the
+ * One kill inside a write to a fenced table, before its COMMIT, on a fresh installation of its own: a
+ * seeded owner with one published session, then `crash`, which kills the owner with the fence's ordinary
+ * witness `announced` (or `prepared` when the kill came after the preparation, before SQLite's COMMIT ran:
+ * the database is still at E0). Asserted for every such kill, as designed: that witness stays; the next
+ * ordinary opening is refused with security_fence_recovery_required, before any store, recovery or
+ * listener, with every byte of the database and the witness unchanged (no automatic recovery of E0); the
  * operator's resume and upgrade succeed; their quarantine leaves no session, evidence or issuance row, the
  * session from before the crash no longer authenticates and the password from before no longer signs in.
  * What SQLite kept of the killed transaction is not observable on this path: no ordinary opening reads it.
  */
-async function fencedCrash(emitted, label, crash) {
+async function fencedCrash(emitted, label, crash, { state = "announced" } = {}) {
   const inst = installation(`fenced-${label}`, BOUNDS);
   const jar = () => new Jar(inst.socketPath);
   let worker = await owner(emitted, inst, "seed");
   const kept = jar();
   assert.equal((await kept.login()).status, 200);
   await until(async () => witness(inst).state === "confirmed");
-  const before = await worker.snapshot();
+  const base = witness(inst), before = await worker.snapshot();
   assert.equal(before.sessions.length, 1);
   const evidence = await crash({ inst, worker, before, jar });
-  assert.equal(witness(inst).state, "pending", "the kill left the fence's pending witness");
+  ordinaryWitness(inst, state, base);
+  const left = witnessBytes(inst);
   await refusedOpening(emitted, inst, "security_fence_recovery_required");
-  assert.equal(witness(inst).state, "pending", "the refused opening confirmed nothing");
+  assert.deepEqual(witnessBytes(inst), left, "the refused opening published nothing");
+  await refusedOpening(emitted, inst, "security_fence_recovery_required");
+  assert.deepEqual(witnessBytes(inst), left, "a second opening refuses the same witness again");
   const backups = join(inst.root, "maintenance-backups");
   mkdirSync(backups, { mode: 0o700 });
   const resumed = await offline(emitted, inst, "maintain", { maintenance: "resume", backup: backups });
@@ -538,19 +559,61 @@ async function fencedCrash(emitted, label, crash) {
   const again = await jar().login();
   assert.notEqual(again.status, 200, "the password from before the crash was quarantined"); noCookie(again);
   await worker.shutdown();
-  record(label, { ...evidence, witness: "pending", refusal: "security_fence_recovery_required", rowsChanged: 0, resumedAndUpgraded: true, sessionsAfterResume: 0 }, "fenced");
+  record(label, { ...evidence, witness: state, refusal: "security_fence_recovery_required", refusedBoots: 2, rowsChanged: 0, resumedAndUpgraded: true, sessionsAfterResume: 0 }, "fenced");
+}
+
+/**
+ * One kill after the native COMMIT of a fenced write, before the fence confirmed it, on a fresh
+ * installation of its own. The witness is the ordinary `prepared` record over the confirmed base. The
+ * next ordinary opening (the controller's, holding the controller lock and the database owner lock)
+ * confirms exactly that E1 with its prepared policy and owner before admission, then runs the ordinary
+ * session recovery: the committed but unreleased session is removed, the session from before the crash
+ * still authenticates and its password still signs in. Nothing is quarantined and no operator acts.
+ */
+async function preparedCrash(emitted, label, crash) {
+  const inst = installation(`prepared-${label}`, BOUNDS);
+  const jar = () => new Jar(inst.socketPath);
+  let worker = await owner(emitted, inst, "seed");
+  const kept = jar();
+  assert.equal((await kept.login()).status, 200);
+  await until(async () => witness(inst).state === "confirmed");
+  const base = witness(inst), before = await worker.snapshot();
+  assert.equal(before.sessions.length, 1);
+  const evidence = await crash({ inst, worker, before, jar });
+  const prepared = ordinaryWitness(inst, "prepared", base);
+  assert.match(prepared.digest, /^[0-9a-f]{64}$/);
+  worker = await owner(emitted, inst);
+  assert.deepEqual(witness(inst), { ...prepared.base, epoch: prepared.nextEpoch, state: "confirmed", policy: prepared.policy, owner: prepared.owner },
+    "the opening confirmed exactly the prepared E1 with its final tuple");
+  const [id, ...rest] = added(worker.opened.pending, before.pending);
+  assert.equal(rest.length, 0); assert(id, "the committed write's unreleased session reached the opening");
+  assert(!worker.recovered.sessions.includes(id) && !worker.recovered.evidence.some(row => row.id === id) && !worker.recovered.issuance.some(row => row.id === id));
+  assert.deepEqual(worker.recovered.sessions, before.sessions, "the session from before the crash is kept");
+  assert.equal((await kept.retarget(inst.socketPath).session()).body.authenticated, true, "the session from before the crash still authenticates");
+  assert.equal((await jar().login()).status, 200, "the password from before the crash still signs in");
+  await worker.shutdown();
+  assert.equal(witness(inst).state, "confirmed");
+  record(label, { ...evidence, witness: "prepared", recoveredAtOpening: "confirmed-E1", operatorRecovery: false, unreleasedRemoved: 1, sessionKept: true }, "prepared");
 }
 
 /** R5, R6 and the kill inside a recovery batch: every kill inside a write to a fenced table. */
 async function fencedCrashes(emitted) {
-  // R5: killed inside the native mint's transaction, after its first fenced INSERT.
-  for (const cut of [CUT.beforeEvidence, CUT.beforeMarker, CUT.beforeCommit]) {
+  // R5: killed inside the native mint's transaction, after its first fenced INSERT: announced, E0.
+  for (const cut of [CUT.beforeEvidence, CUT.beforeMarker]) {
     await fencedCrash(emitted, `mint-${cut.point}`, async ({ inst, worker, jar }) => {
       const { response } = await crashAt(emitted, inst, worker, cut, () => jar().login());
       assert.equal(response.dropped, true);
       return { cut: cut.point };
     });
   }
+  // R5: killed at the native COMMIT statement, after the preparation, before SQLite ran it: a prepared
+  // witness over E0 (old-epoch ambiguity), which is never recovered automatically.
+  await fencedCrash(emitted, `mint-${CUT.beforeCommit.point}`, async ({ inst, worker, before, jar }) => {
+    const { held, response } = await crashAt(emitted, inst, worker, CUT.beforeCommit, () => jar().login());
+    assert.equal(response.dropped, true);
+    assert.deepEqual(added(held.pending, before.pending).length, 1, "the cut is inside the mint, before its COMMIT");
+    return { cut: CUT.beforeCommit.point };
+  }, { state: "prepared" });
   // R5: killed after the publication's UPDATE, inside its transaction.
   await fencedCrash(emitted, "publication-before-commit", async ({ inst, worker, before, jar }) => {
     const { held, response } = await crashAt(emitted, inst, worker, CUT.insideMark, () => jar().login());
@@ -560,22 +623,24 @@ async function fencedCrashes(emitted) {
     return { cut: CUT.insideMark.point, uncommitted: "may_publish" };
   });
   // R5: killed after the native COMMIT returned, before the fence confirmed it. The database already holds
-  // the state after the write; the pending witness is refused all the same.
-  await fencedCrash(emitted, "native-commit-before-acknowledgment", async ({ inst, worker, before, jar }) => {
+  // the state after the write, and the prepared witness binds it: the next ordinary opening confirms E1.
+  await preparedCrash(emitted, "native-commit-before-acknowledgment", async ({ inst, worker, before, jar }) => {
     const { held } = await crashAt(emitted, inst, worker, CUT.afterCommit, () => jar().login());
     const [id] = added(held.pending, before.pending);
     assert(id, "the native COMMIT was visible before the kill");
     return { cut: CUT.afterCommit.point, committedBeforeKill: true };
   });
-  // R6: the COMMIT acknowledgment lost while the process lives. The fence cannot prove the outcome of a
-  // committed authority write, so it fails closed in that owner, which then refuses all admitted work.
-  await fencedCrash(emitted, "lost-acknowledgment-live", async ({ inst, worker, jar }) => {
+  // R6: the COMMIT acknowledgment lost while the process lives. The live fence cannot prove the outcome of
+  // a committed authority write, so it fails closed in that owner, which then refuses all admitted work and
+  // keeps the prepared witness. After the kill, the next ordinary opening confirms the committed E1.
+  await preparedCrash(emitted, "lost-acknowledgment-live", async ({ inst, worker, jar }) => {
     await worker.arm(CUT.lostAcknowledgment);
     const refused = await jar().login();
     assert.equal(refused.status, 503); noCookie(refused);
     worker.child.send({ command: "snapshot" });
     const after = await worker.waitFor("snapshot", "command-failed");
     assert.equal(after.type, "command-failed", "the owner refuses admitted work after the lost acknowledgment");
+    assert.equal(witness(inst).state, "prepared", "the latched owner keeps the prepared witness");
     await worker.kill();
     staleLocks(inst, worker.pid);
     return { status: refused.status, code: refused.body.code, liveOwnerRefusesWork: true };
@@ -674,11 +739,11 @@ try {
   await fencedCrashes(emitted);
   await restored(emitted);
   const by = outcome => cases.filter(entry => entry.outcome === outcome).map(entry => entry.id);
-  const summary = { casesRun: cases.length, recovered: by("recovered"), fencedOutcome: by("fenced"), skipped };
+  const summary = { casesRun: cases.length, recovered: by("recovered"), fencedOutcome: by("fenced"), preparedRecovered: by("prepared"), skipped };
   // One line per record: a run log keeps whole lines, and evidence must not end mid-case.
   const report = [...cases.map(entry => JSON.stringify(entry)), JSON.stringify({ summary }), JSON.stringify({ result: "passed", source: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
     dirty: execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).length > 0, ...emitted.hashes, bounds: BOUNDS, ...counts,
-    cases: cases.length, fencedCases: summary.fencedOutcome.length, skippedCases: skipped.length })];
+    cases: cases.length, fencedCases: summary.fencedOutcome.length, preparedCases: summary.preparedRecovered.length, skippedCases: skipped.length })];
   const everything = `${output.join("")}${report.join("")}`;
   for (const secret of [PASSWORD, SECRET, ...cookiesSeen]) assert(!everything.includes(secret), "no credential reaches a report or a process stream");
   console.log(report.join("\n"));
