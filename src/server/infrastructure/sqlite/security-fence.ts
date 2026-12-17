@@ -9,7 +9,7 @@ import type { z } from "zod";
 import { durableJson, privateDirectory, privateBoundedFileReader, readPrivateBoundedFile, syncDirectory, validateSensitivePath } from "../../private-storage";
 import { announcementSchema, confirmedFromPrepared, envelope, hash, policySchema, preparationSchema, preparedDigest, upgradeSchema, witnessEnvelope, witnessPayloadSchema,
   type FenceRecord as Record, type OrdinaryPreparation, type WitnessPayload } from "./security-fence-record";
-import { getOwnedRestoreStatus } from "./restore-recovery";
+import { getOwnedRestoreStatus, observeOwnedRestoreJournal } from "./restore-recovery";
 import { FENCE_EPOCH_FUNCTION, FENCE_EPOCH_VERSION } from "./fence-epoch-migration";
 import { statementControl, batchHasTransactionControl, savepointStatement, type SavepointStatement, type TransactionControl } from "./transaction-control";
 import { classifyFenceWitness, type FenceObservation, type FenceRefusal } from "./security-fence-classification";
@@ -290,7 +290,9 @@ export interface WitnessInspection {
  * What startup recovery did: nothing to recover, a refusal with its reason, or
  * a durable confirmation of the prepared E1. A refusal keeps the first failure
  * that led to it as `cause` when there was one (a read error); a mismatch has
- * none. `unsafe` and `oversized` are the witness file's own refusals.
+ * none. `unsafe` and `oversized` are the witness file's own refusals, unless a
+ * pending restore or upgrade outranks them (`restore_pending`,
+ * `upgrade_pending`, with the read error still the cause).
  */
 export type PreparedRecoveryRefusal = { readonly outcome: "refused"; readonly reason: FenceRefusal | "unsafe" | "schema" | "changed" | "unreadable"; readonly cause?: unknown };
 export type PreparedRecovery = { readonly outcome: "none" } | { readonly outcome: "confirmed" } | PreparedRecoveryRefusal;
@@ -313,13 +315,30 @@ export function preparedRecoveryRefusal(refusal: PreparedRecoveryRefusal, admiss
 }
 
 /**
- * The restore operations outside the witness: the whole restore journal (its
- * operation, state and actor) and the backups module's restore handoff. Its
- * digest changes with any of them, not only with the operation ID.
+ * The restore operations outside the witness: the whole restore journal and
+ * the backups module's restore handoff. `journal` is the journal's status
+ * (operation, state and actor); the digest covers every field of the valid
+ * journal (`observeOwnedRestoreJournal`) and the handoff's exact bytes, so it
+ * changes with any of them, not only with the status.
  */
 function externalOperations(path: string) {
-  const journal = getOwnedRestoreStatus(path), handoff = observeRestoreHandoff(path);
-  return { journal, handoff, digest: hash([journal, handoff.digest]) };
+  const { status: journal, digest: journalDigest } = observeOwnedRestoreJournal(path), handoff = observeRestoreHandoff(path);
+  return { journal, handoff, digest: hash([journalDigest, handoff.digest]) };
+}
+/**
+ * A pending external operation, observed without the witness as
+ * {@link observe} observes it: an unfinished restore (journal or handoff)
+ * first, then a pending upgrade marker. It outranks a missing, oversized or
+ * unsafe witness, as it outranks every witness the classifier reads. Null when
+ * nothing is pending, and when the operations cannot be observed: the
+ * witness's own refusal then stands.
+ */
+function pendingExternal(path: string, database: Database.Database, version: number): "restore_pending" | "upgrade_pending" | null {
+  try {
+    const { journal, handoff } = externalOperations(path);
+    if ((journal && journal.state !== "verified") || handoff.pending) return "restore_pending";
+    return readUpgradeMarker(database, version).marker === "pending" ? "upgrade_pending" : null;
+  } catch { return null; }
 }
 /**
  * The facts of the database that classification compares, observed without
@@ -358,6 +377,15 @@ export class SecurityFence implements SqliteExecutionBoundary {
   #depth = 0;
   /** The failure that latched a nested statement's stamp while its own failure propagated; the cause of the owner's later refusal. */
   #latch: unknown;
+  /**
+   * Whether the current outermost call observed its outer transaction's COMMIT
+   * (or END, or outermost RELEASE) succeed. Reset when each outermost call
+   * starts, so a later call never reports an earlier call's commit; a
+   * rollback, an ambiguous end or a read never sets it.
+   */
+  #committed = false;
+  /** The error a stamp fault after that commit latched with, which the owner reports if its body caught it. */
+  #committedFault: SecurityFenceError | null = null;
   /** Step 54 or above: every fenced row writes the owner's E1. Below it the historical triggers write random epochs. */
   readonly #epochTriggers: boolean;
   readonly #sql: { begin: { readonly [mode in SqliteTransactionMode]: Database.Statement }; commit: Database.Statement; rollback: Database.Statement;
@@ -411,16 +439,21 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * `automatic` needs what startup recovery needs besides the locks: an exact
    * prepared candidate (no pending restore journal, restore handoff or upgrade)
    * at `target` (default: `version`), at or above step 54 with its triggers
-   * and a complete marker. Anything else is `explicit`.
+   * and a complete marker. Anything else is `explicit`. A pending restore or
+   * upgrade is the reason even when the witness file is missing, oversized or
+   * unsafe (whose phase it keeps), as the classifier ranks it above every witness.
    */
   static inspectWitness(path: string, database: Database.Database, version: number, target: number = version): WitnessInspection {
     const file = witnessPath(path);
+    // A pending restore or upgrade outranks the witness file's own refusal; the phase stays the file's.
+    const unread = (phase: "missing" | "oversized" | "unsafe"): WitnessInspection =>
+      ({ phase, reason: pendingExternal(path, database, version) ?? phase, recovery: "explicit" });
     let bytes: Buffer;
     try {
-      if (!existsSync(securityFenceRoot(path)) || !existsSync(file)) return { phase: "missing", reason: "missing", recovery: "explicit" };
-      if (lstatSync(file).size > 4096) return { phase: "oversized", reason: "oversized", recovery: "explicit" };
+      if (!existsSync(securityFenceRoot(path)) || !existsSync(file)) return unread("missing");
+      if (lstatSync(file).size > 4096) return unread("oversized");
       bytes = readPrivateBoundedFile(file, 4096);
-    } catch { return { phase: "unsafe", reason: "unsafe", recovery: "explicit" }; }
+    } catch { return unread("unsafe"); }
     let phase: WitnessPhase;
     try { phase = decodeWitness(path, bytes).state; } catch { phase = "malformed"; }
     let observation: FenceObservation;
@@ -468,9 +501,10 @@ export class SecurityFence implements SqliteExecutionBoundary {
       bytes = readPrivateBoundedFile(file, 4096);
     } catch (error) {
       // The read's own failure is the refusal, as inspection names it; a later reading cannot replace it.
+      // A pending restore or upgrade outranks it as it outranks every witness; the read error stays the cause.
       let reason: "oversized" | "unsafe" = "unsafe";
       try { if (lstatSync(file).size > 4096) reason = "oversized"; } catch { /* Unsafe, as the read found it. */ }
-      return refusedRecovery(reason, error);
+      return refusedRecovery(pendingExternal(path, database, schema.version) ?? reason, error);
     }
     let payload: WitnessPayload | null = null, undecoded: unknown;
     try { payload = decodeWitness(path, bytes); } catch (error) { undecoded = error; }
@@ -707,17 +741,31 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * BEFORE the next admitted effect, even if SQLite cached its epoch. A stamp
    * that cannot be read latches; when the call itself failed, its failure is
    * the first and is the one thrown, otherwise the stamp's failure is the
-   * cause of `security_fence_pending`.
+   * cause of `security_fence_pending`. After a COMMIT this call observed
+   * succeed (and its settlement, which confirmed the witness), that error is
+   * `committed` with the `confirm` phase: the transaction stays committed.
    */
   #settled<T>(operation: () => T): T {
+    this.#committed = false; this.#committedFault = null;
     let result!: T, threw = false, failure: unknown;
     try { result = operation(); } catch (error) { threw = true; failure = error; }
     if (!this.failed) {
       try { this.images = imageStamp(this.path); }
-      catch (error) { this.failed = true; this.#latch = error; if (!threw) throw new SecurityFenceError("security_fence_pending", undefined, undefined, error); }
+      catch (error) { const fault = this.#stampFault(error, "confirm"); if (!threw) throw fault; }
     }
     if (threw) throw failure;
     return result;
+  }
+  /**
+   * Latches after an image stamp that could not be read and returns the error
+   * to report: `security_fence_pending` with the stamp's failure as its cause,
+   * and, only after a COMMIT the current outermost call observed succeed,
+   * `committed` with a bounded diagnostic (`phase`, `unreadable`, `committed`).
+   */
+  #stampFault(error: unknown, phase: "commit" | "confirm"): SecurityFenceError {
+    this.failed = true; this.#latch = error;
+    if (!this.#committed) return new SecurityFenceError("security_fence_pending", undefined, undefined, error);
+    return this.#committedFault = new SecurityFenceError("security_fence_pending", true, { phase, reason: "unreadable", commit: "committed" }, error);
   }
   /**
    * The outermost call's own explicit transaction around `body`: BEGIN, the
@@ -742,8 +790,12 @@ export class SecurityFence implements SqliteExecutionBoundary {
         throw error;
       }
       // The body caught a fatal fence failure (a refused or failed publication):
-      // nothing of the transaction commits, and the latch stays.
-      if (this.failed) { this.#abort(owner); throw new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch); }
+      // nothing of the transaction commits, and the latch stays. A stamp fault
+      // after a COMMIT inside the body that committed keeps its own committed error.
+      if (this.failed) {
+        this.#abort(owner);
+        throw this.#committedFault ?? new SecurityFenceError("security_fence_pending", undefined, { phase: "commit", reason: "publication", commit: "not_committed" }, this.#latch);
+      }
       // The body caught a failed nested COMMIT, or a statement of the body ended
       // the transaction: the call fails, and an active transaction is rolled back
       // (and proved) rather than committed or left open.
@@ -765,7 +817,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         else { owner.phase = "ended"; owner.outcome = "ambiguous"; owner.cause = error; }
         throw error;
       }
-      owner.phase = "ended"; owner.outcome = "committed";
+      owner.phase = "ended"; owner.outcome = "committed"; this.#committed = true;
       return result;
     } finally {
       this.#depth = 0;
@@ -894,10 +946,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
     if (this.failed) return;
     try { this.images = imageStamp(this.path); }
     catch (error) {
-      this.failed = true; this.#latch = error;
-      if (threw) return;
-      const owner = this.#owner;
-      throw new SecurityFenceError("security_fence_pending", owner?.phase === "ended" && owner.outcome === "committed" ? true : undefined, undefined, error);
+      const fault = this.#stampFault(error, "commit");
+      if (!threw) throw fault;
     }
   }
   /** What the end of one statement shows about the owned transaction, and the savepoint names it changed. */
@@ -921,6 +971,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
         // evidence of a rollback.
         : "ambiguous";
       if (owner.outcome === "ambiguous") owner.cause = failure;
+      else if (owner.outcome === "committed") this.#committed = true;
       return;
     }
     if (!threw && savepoint && owner.savepoints) {

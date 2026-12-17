@@ -63,16 +63,22 @@ function owner(f: ReturnType<typeof fixture>) {
   const lock = locks.acquireControllerLock(f.paths.controllerLockPath);
   cleanup.push(() => lock.release()); return lock;
 }
+/**
+ * Observes the entry points' ordinary opening, `SqliteStateStore.open(path, lock)`:
+ * every call is forwarded to the real static with its own path and the real
+ * controller lock, and the store it returns opens under strict admission (core SQL
+ * outside an admitted phase is refused). `opened` lists the stores that opened;
+ * `open` counts every attempt, including a refused one.
+ */
 function observe() {
   const opened: stores.SqliteStateStore[] = [];
-  vi.spyOn(stores, "SqliteStateStore").mockImplementation(class {
-    constructor(...args: ConstructorParameters<typeof RealStore>) {
-      const store = new RealStore(args[0], args[1], { ...args[2], admission: "strict" });
-      opened.push(store); return store;
-    }
-  } as unknown as typeof RealStore);
+  const realOpen = RealStore.open.bind(RealStore);
+  const open = vi.spyOn(RealStore, "open").mockImplementation((path, lock, connectionOptions) => {
+    const store = realOpen(path, lock, { ...connectionOptions, admission: "strict" });
+    opened.push(store); return store;
+  });
   const acquire = vi.spyOn(locks, "acquireControllerLock");
-  return { opened, acquire };
+  return { opened, open, acquire };
 }
 const options = (store: stores.SqliteStateStore, mode: string) => ({ store, activeMode: mode, now: Date.now,
   logs: { controller: vi.fn() }, projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
@@ -138,7 +144,7 @@ describe("session describe CLI mount", () => {
     mkdirSync(f.paths.stateDirectory, { recursive: true, mode: 0o700 });
     writeFileSync(f.paths.controllerLockPath, "private malformed lock", { mode: 0o600 });
     await expect(f.run()).rejects.toMatchObject({ error: operationError("offline_lock_unavailable") });
-    expect(request).not.toHaveBeenCalled(); expect(stores.SqliteStateStore).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled(); expect(seen.open).not.toHaveBeenCalled();
     expect(seen.opened).toEqual([]); expect(f.lines).toEqual([]);
   });
 
@@ -146,7 +152,12 @@ describe("session describe CLI mount", () => {
     const f = fixture(); rmSync(`${f.paths.databasePath}.security/witness.json`);
     const seen = observe();
     await expect(f.run()).rejects.toMatchObject({ code: "security_fence_recovery_required" });
-    expect(seen.opened).toEqual([]); expect(stores.SqliteStateStore).toHaveBeenCalledTimes(1);
+    expect(seen.opened).toEqual([]); expect(seen.open).toHaveBeenCalledTimes(1);
+    // The refused opening was the locked one: the real controller lock was passed through.
+    expect(seen.open.mock.calls[0]?.[0]).toBe(f.paths.databasePath);
+    const controller = seen.acquire.mock.calls.findIndex(([path]) => path === f.paths.controllerLockPath);
+    expect(controller).toBeGreaterThanOrEqual(0);
+    expect(seen.open.mock.calls[0]?.[1]).toBe(seen.acquire.mock.results[controller]?.value);
     expect(f.lines).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 

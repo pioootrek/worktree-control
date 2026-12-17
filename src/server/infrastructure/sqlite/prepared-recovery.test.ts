@@ -1,6 +1,6 @@
 // test-tier: heavy (child processes)
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import { SecurityFence, securityFenceRoot } from "./security-fence";
 import { confirmedFromPrepared, hash, preparedDigest, witnessPayloadSchema, type OrdinaryPreparation } from "./security-fence-record";
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 import { recordHash } from "./restore-handoff-record";
+import { getOwnedRestoreStatus } from "./restore-recovery";
 import { runSecurityFenceCommand } from "../../../cli/security-fence";
 import { runUpgradeCommand, upgradeErrorBody } from "../../../cli/upgrade";
 
@@ -734,4 +735,203 @@ describe("the image between the last statement and the preparation", () => {
         f.close();
       }
     });
+});
+
+const journalFile = (path: string) => join(`${path}.restore`, "journal.json");
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+/**
+ * A valid `verified` restore journal of `path`, as a finished restore leaves one: every field in the
+ * journal schema's order, which `readJournal` checksums. `createdAt` and the manifest's application
+ * version vary fields outside the status projection (operation, state and actor).
+ */
+function journalPayload(path: string, operationId: string, variant = 0): Record<string, unknown> {
+  const identity = (kind: "file" | "directory") => ({ device: 1, inode: 1, kind, size: 0, sha256: sha256(kind) });
+  return { formatVersion: 1, operationId, createdAt: `2026-12-17T00:00:0${variant}.000Z`, databasePath: path, attachmentDirectory: join(dirname(path), "attachments"),
+    actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" }, sourceManifestHash: sha256("source"),
+    manifest: { formatVersion: 1, applicationVersion: `0.0.${variant}-fixture`, createdAt: "2026-12-16T00:00:00.000Z",
+      database: { file: "state.sqlite3", size: 0, sha256: sha256("database"), schemaVersion: 1 }, attachments: [] },
+    previous: [null, null, null, null, null, null], staged: [identity("file"), identity("directory")], completed: 8, intent: null, state: "verified" };
+}
+/** Writes the journal privately in place, with its canonical checksum. */
+function writeJournal(path: string, payload: Record<string, unknown>) {
+  fs.mkdirSync(`${path}.restore`, { recursive: true, mode: 0o700 });
+  writeFileSync(journalFile(path), JSON.stringify({ payload, sha256: sha256(JSON.stringify(payload)) }), { mode: 0o600 });
+}
+
+describe("the whole restore journal startup recovery revalidates", () => {
+  it("refuses as changed a valid journal rewritten between the observation and the write with the same operation, state and actor", () => {
+    const f = installation(), prepared = commitUnconfirmed(f), operationId = randomUUID();
+    writeJournal(f.path, journalPayload(f.path, operationId));
+    // The confirmed base names the finished restore, as the live owner's would after it.
+    rewrite(f.path, payload => { payload.base!.restore = operationId; });
+    const status = getOwnedRestoreStatus(f.path), bytes = readFileSync(witnessFile(f.path));
+    expect(status).toEqual({ operationId, state: "verified", actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" } });
+    atImageStamp(f.path, 2, () => writeJournal(f.path, journalPayload(f.path, operationId, 1)));
+    const outcome = start(f.paths);
+    vi.restoreAllMocks();
+    // The rewrite is valid and its status projection is the same: only the whole journal shows it.
+    expect(JSON.parse(readFileSync(journalFile(f.path), "utf8")).payload).toMatchObject({ createdAt: "2026-12-17T00:00:01.000Z", manifest: { applicationVersion: "0.0.1-fixture" } });
+    expect(getOwnedRestoreStatus(f.path)).toEqual(status);
+    expect(outcome).toEqual({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "changed", commit: "none" } });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(epochOf(f.path)).toBe(prepared.nextEpoch);
+    // Unchanged since, the same journal lets the next start confirm the prepared E1 with its restore.
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch, restore: operationId });
+  });
+});
+
+describe("a pending restore or upgrade outranks a witness file that cannot be read", () => {
+  const UNREADABLE: Record<"missing" | "oversized" | "unsafe", (path: string) => void> = {
+    missing: path => rmSync(witnessFile(path)),
+    oversized: path => writeFileSync(witnessFile(path), "x".repeat(5000)),
+    // Readable by others: the private reader refuses it, within the size bound.
+    unsafe: path => fs.chmodSync(witnessFile(path), 0o644),
+  };
+  const PENDING: Record<"restore_pending" | "upgrade_pending", (path: string) => void> = {
+    restore_pending: path => writeHandoff(path, "requested"),
+    upgrade_pending: path => { const db = unmanagedFixtureDatabase(path); try { db.prepare("UPDATE upgrade_marker SET state='pending'").run(); } finally { db.close(); } },
+  };
+  const evidence = (path: string) => [witnessFile(path), handoffFile(path), path].map(file => existsSync(file) ? readFileSync(file) : null);
+  const cases = Object.keys(UNREADABLE).flatMap(phase => Object.keys(PENDING).map(pending => [phase, pending] as [keyof typeof UNREADABLE, keyof typeof PENDING]));
+  it.each(cases)("a %s witness under %s: the locked start and the mounted inspection name the pending operation and change nothing", (phase, pending) => {
+    const f = installation();
+    f.close();
+    UNREADABLE[phase](f.path);
+    // Control: nothing pending, the witness file's own refusal.
+    expect(start(f.paths)).toEqual(refused(phase));
+    expect(maintainSecurityFence(f.paths, { action: "inspect" })).toMatchObject({ trusted: false, witness: { phase, reason: phase, recovery: "explicit" } });
+    PENDING[pending](f.path);
+    const before = evidence(f.path);
+    const opened = opening(f.paths);
+    expect(failure(opened)).toMatchObject({ code: "security_fence_recovery_required", diagnostic: { phase: "admission", reason: pending, commit: "none" } });
+    // A refused read keeps its own failure as the cause.
+    if (phase !== "missing") expect(failure(opened).cause).toBeInstanceOf(Error);
+    expect(maintainSecurityFence(f.paths, { action: "inspect" })).toMatchObject({ trusted: false, code: "security_fence_recovery_required",
+      witness: { phase, reason: pending, recovery: "explicit" } });
+    expect(evidence(f.path)).toEqual(before);
+  });
+});
+
+describe("an image stamp fault after the transaction's settlement", () => {
+  /** Faults the first image stamp of `path` after a confirmed witness was published; returns the fault count. */
+  function stampFaultAfterConfirmation(path: string) {
+    const rename = fs.renameSync, lstat = fs.lstatSync;
+    let armed = false, faults = 0;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const state = String(to) === witnessFile(path) ? envelopeOf(String(from)).payload.state : null;
+      rename(from, to);
+      if (state === "confirmed") armed = true;
+    });
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean }) => {
+      if (armed && String(file) === path && options?.bigint) { armed = false; faults++; throw Object.assign(new Error("fixture stamp fault"), { code: "EIO" }); }
+      return lstat(file, options as never);
+    }) as never);
+    return () => faults;
+  }
+  const provider = (f: Installation, statements: string[]) => {
+    const storage = f.store.authenticationProviderStorage();
+    return storage.borrow(async () => {
+      const connection = storage.createProviderConnection();
+      try { for (const statement of statements) connection.prepare(statement).run([]); } finally { connection.close(); }
+    });
+  };
+  const stampFault = expect.objectContaining({ message: "fixture stamp fault" });
+  const latched = (f: Installation) => expect(() => f.db.prepare("SELECT 1").get()).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
+
+  it.each(["implicit", "transaction", "provider"] as const)("keeps the committed outcome of a %s write whose E1 was confirmed, latches, and a restart admits it", async shape => {
+    const f = installation(), faults = stampFaultAfterConfirmation(f.path), id = `stamp-${shape}`;
+    let error: unknown;
+    try {
+      if (shape === "implicit") f.db.prepare(principal(id)).run();
+      else if (shape === "transaction") f.db.transaction(() => { f.db.prepare(AUDIT).run(); f.db.prepare(principal(id)).run(); })();
+      else await provider(f, ["BEGIN IMMEDIATE", principal(id), "COMMIT"]);
+    } catch (caught) { error = caught; }
+    vi.restoreAllMocks();
+    expect(faults()).toBe(1);
+    expect(failure(error)).toEqual({ code: "security_fence_pending", diagnostic: { phase: "confirm", reason: "unreadable", commit: "committed" }, cause: stampFault });
+    expect((error as { committed?: unknown }).committed).toBe(true);
+    const confirmed = payloadOf(f.path);
+    expect(confirmed).toMatchObject({ state: "confirmed" });
+    latched(f);
+    f.close();
+    expect(rows(f.path, id)).toBe(1);
+    expect(epochOf(f.path)).toBe(confirmed.epoch);
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toEqual(confirmed);
+  });
+
+  it.each(["propagated", "caught"] as const)("keeps the committed outcome of a COMMIT inside a transaction function whose stamp fails, %s by the body", shape => {
+    const f = installation(), prototype = statementPrototype(), run = prototype.run as (...parameters: unknown[]) => unknown, lstat = fs.lstatSync;
+    let armed = false, faults = 0;
+    vi.spyOn(prototype, "run").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+      const result = run.apply(this, parameters);
+      if (this.source === "COMMIT") armed = true;
+      return result;
+    } as never);
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean }) => {
+      if (armed && String(file) === f.path && options?.bigint) { armed = false; faults++; throw Object.assign(new Error("fixture stamp fault"), { code: "EIO" }); }
+      return lstat(file, options as never);
+    }) as never);
+    let error: unknown;
+    try {
+      f.db.transaction(() => {
+        f.db.prepare(principal("nested-commit")).run();
+        if (shape === "propagated") f.db.prepare("COMMIT").run();
+        else try { f.db.prepare("COMMIT").run(); } catch { /* The body goes on. */ }
+      })();
+    } catch (caught) { error = caught; }
+    vi.restoreAllMocks();
+    expect(faults).toBe(1);
+    expect(failure(error)).toEqual({ code: "security_fence_pending", diagnostic: { phase: "commit", reason: "unreadable", commit: "committed" }, cause: stampFault });
+    expect((error as { committed?: unknown }).committed).toBe(true);
+    latched(f);
+    f.close();
+    // The latch confirmed nothing: the prepared E1 stays for startup recovery, which confirms it.
+    const prepared = payloadOf(f.path);
+    expect(prepared).toMatchObject({ format: 3, state: "prepared" });
+    expect(rows(f.path, "nested-commit")).toBe(1);
+    expect(epochOf(f.path)).toBe(prepared.nextEpoch);
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  it("reports no commit for a proved rollback, nor for a read after a committed write", async () => {
+    // A provider's ROLLBACK proved E0 and confirmed it; the stamp after it fails.
+    const r = installation(), e0 = payloadOf(r.path).epoch, faults = stampFaultAfterConfirmation(r.path);
+    let error: unknown;
+    try { await provider(r, ["BEGIN IMMEDIATE", principal("rolled-back"), "ROLLBACK"]); } catch (caught) { error = caught; }
+    vi.restoreAllMocks();
+    expect(faults()).toBe(1);
+    expect(failure(error)).toEqual({ code: "security_fence_pending", diagnostic: undefined, cause: stampFault });
+    expect((error as { committed?: unknown }).committed).toBe(false);
+    latched(r);
+    r.close();
+    expect(rows(r.path, "rolled-back")).toBe(0);
+    expect(payloadOf(r.path)).toMatchObject({ state: "confirmed", epoch: e0 });
+    expect(start(r.paths)).toBe("admitted");
+
+    // A committed write first, then a read whose stamp fails: the earlier commit is not this call's.
+    const f = installation(), prototype = statementPrototype(), get = prototype.get as (...parameters: unknown[]) => unknown, lstat = fs.lstatSync;
+    f.db.prepare(principal("committed-before")).run();
+    const probe = "SELECT 'fixture stamp probe'";
+    let armed = false;
+    vi.spyOn(prototype, "get").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+      if (this.source === probe) armed = true;
+      return get.apply(this, parameters);
+    } as never);
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean }) => {
+      if (armed && String(file) === f.path && options?.bigint) { armed = false; throw Object.assign(new Error("fixture stamp fault"), { code: "EIO" }); }
+      return lstat(file, options as never);
+    }) as never);
+    error = undefined;
+    try { f.db.prepare(probe).get(); } catch (caught) { error = caught; }
+    vi.restoreAllMocks();
+    expect(failure(error)).toEqual({ code: "security_fence_pending", diagnostic: undefined, cause: stampFault });
+    expect((error as { committed?: unknown }).committed).toBe(false);
+    latched(f);
+    f.close();
+    expect(rows(f.path, "committed-before")).toBe(1);
+    expect(start(f.paths)).toBe("admitted");
+  });
 });

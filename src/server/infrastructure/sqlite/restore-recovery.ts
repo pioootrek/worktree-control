@@ -213,3 +213,17 @@ export function getOwnedRestoreStatus(databasePath: string, requestedOperationId
   if (!info(root)) return null;
   const { operationId, state, actor } = readJournal(root, databasePath); return { operationId, state, actor };
 }
+/**
+ * Internal observation of the active restore journal for the security fence:
+ * the status {@link getOwnedRestoreStatus} projects, and a digest of the whole
+ * journal as `readJournal` validated it (bounded, checksummed and consistent),
+ * so that any change of the journal, not only of its operation, state or
+ * actor, changes the digest. Absent is `null` with the digest `absent`; an
+ * invalid journal throws as the status does. Reads only.
+ */
+export function observeOwnedRestoreJournal(databasePath: string): { status: ReturnType<typeof getOwnedRestoreStatus>; digest: string } {
+  const root = restoreRoot(databasePath);
+  if (!info(root)) return { status: null, digest: "absent" };
+  const journal = readJournal(root, databasePath), { operationId, state, actor } = journal;
+  return { status: { operationId, state, actor }, digest: digest(journal) };
+}
