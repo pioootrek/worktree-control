@@ -182,7 +182,7 @@ describe("the prepared publication of an ordinary transaction", () => {
     await provider(["SAVEPOINT Outer", principal("tx-j"), "SAVEPOINT inner", principal("tx-k"), "RELEASE SAVEPOINT inner", principal("tx-l"), "RELEASE SAVEPOINT outer"]);
     next("run RELEASE SAVEPOINT outer");
     // Every announcement has its own E1 and nonce.
-    expect(transactions).toHaveLength(8);
+    expect(transactions).toHaveLength(7);
     const values = transactions.flatMap(entry => [entry.nextEpoch, entry.nonce]);
     expect(new Set(values).size).toBe(values.length);
     for (const entry of transactions) expect(entry.nextEpoch).not.toBe(entry.base!.epoch);

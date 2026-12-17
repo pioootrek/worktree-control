@@ -27,6 +27,12 @@ fs.renameSync = ((from: string, to: string) => {
   if (state === "confirmed" && (edge === "confirmed" || edge === "recovery-after-rename")) crash();
 }) as typeof fs.renameSync;
 syncBuiltinESMExports();
+const { acquireControllerLock } = await import("../../../controller-lock");
+const { SqliteStateStore } = await import("../sqlite-state-store");
+const lock = acquireControllerLock(controllerLockPath);
+const store = SqliteStateStore.open(databasePath, lock);
+if (edge.startsWith("recovery-")) { fs.writeSync(1, "recovered-without-crash\n"); process.exit(3); }
+// Armed only after the opening, whose own schema transaction also ends with COMMIT.
 if (edge === "commit") {
   const Database = require("better-sqlite3") as typeof import("better-sqlite3");
   const probe = new Database(":memory:"), prototype = Object.getPrototypeOf(probe.prepare("SELECT 1")) as { run: (...parameters: unknown[]) => unknown };
@@ -34,11 +40,6 @@ if (edge === "commit") {
   const run = prototype.run;
   prototype.run = function (this: { source: string }, ...parameters: unknown[]) { const result = run.apply(this, parameters); if (this.source === "COMMIT") crash(); return result; };
 }
-const { acquireControllerLock } = await import("../../../controller-lock");
-const { SqliteStateStore } = await import("../sqlite-state-store");
-const lock = acquireControllerLock(controllerLockPath);
-const store = SqliteStateStore.open(databasePath, lock);
-if (edge.startsWith("recovery-")) { fs.writeSync(1, "recovered-without-crash\n"); process.exit(3); }
 const REVOKE = "INSERT INTO remote_principals(id,kind,status) VALUES('child-revoked','agent','revoked')";
 if (path === "provider") {
   const storage = store.authenticationProviderStorage();
