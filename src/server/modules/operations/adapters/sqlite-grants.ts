@@ -73,16 +73,22 @@ function grantOf(accountId: AccountId, row: unknown): StoredGrant {
  * as `human`, `agent` as `agent`. A `worker` or `installation` principal, a
  * revoked account and an unknown ID are `null` and hold no grant, whatever
  * rows remain stored for them. The reserved operator author is provenance,
- * not an account: it is `null` too, and only under its reserved ID with no
- * stored grant; anything else claiming its kind is `internal`. A stored kind
- * or status outside the schema's domain is `internal`, never a permission.
+ * not an account: its row answers `null` with no grant, and only as the
+ * schema stores it (reserved ID, reserved kind, active, no grant row). The
+ * reserved ID with another kind, the reserved kind under another ID, a
+ * revoked reserved row or one holding a grant row is `internal`. A stored
+ * kind or status outside the schema's domain is `internal`, never a
+ * permission. The project role named `operator` is unrelated and is read as
+ * any other role.
  */
 function accountOf(accountId: AccountId, stored: unknown): Account {
   if (stored === null) return UNKNOWN;
   if (typeof stored !== "object") throw invalidAccount();
   const kind = own(stored, "kind"), status = own(stored, "status"), rows = own(stored, "grants");
   if (!PRINCIPAL_KINDS.includes(kind) || !PRINCIPAL_STATUSES.includes(status) || !Array.isArray(rows)) throw invalidAccount();
-  if (kind === OPERATOR_PRINCIPAL_KIND && (accountId !== OPERATOR_PRINCIPAL_ID || rows.length !== 0)) throw invalidAccount();
+  // The reserved ID and kind pair in both directions, and the reserved row is active with no grant.
+  const reservedId = accountId === OPERATOR_PRINCIPAL_ID, reservedKind = kind === OPERATOR_PRINCIPAL_KIND;
+  if (reservedId !== reservedKind || (reservedId && (status !== "active" || rows.length !== 0))) throw invalidAccount();
   if (rows.length > MAX_ACCOUNT_GRANTS) throw new OperationError("internal", "grants_limit_exceeded");
   // Every row is validated, also for an account that holds none of them, so a corrupt row is never silently ignored.
   const grants = Object.freeze(rows.map(row => grantOf(accountId, row)));
