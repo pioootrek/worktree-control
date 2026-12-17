@@ -88,7 +88,7 @@ function validateProvenance(snapshot: KnowledgeProjectSnapshot, version: Knowled
   if (approvedByOperator) throw new KnowledgeError("invalid_request", "Knowledge export records an approval by the reserved operator author, which never approves.");
 }
 
-export function exportKnowledgeProject(store: TransferStore, identity: Pick<IdentityService,"authorizeKnowledge">, projectId: string, destination: string,
+export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"|"exportKnowledgeProject">, identity: Pick<IdentityService,"authorizeKnowledge">, projectId: string, destination: string,
   attachmentDirectory: string, actor: AuthenticatedPrincipal, options: {applicationVersion:string;clock?:()=>string;limits?:KnowledgeAttachmentLimits}): KnowledgeProjectExportManifest {
   const limits = attachmentLimits(options.limits ?? DEFAULT_ATTACHMENT_LIMITS);
   identity.authorizeKnowledge(actor,projectId,"knowledge:export",{allowArchived:true}); identity.authorizeKnowledge(actor,projectId,"attachments:read",{allowArchived:true});
