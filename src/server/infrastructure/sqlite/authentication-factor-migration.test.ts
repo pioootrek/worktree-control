@@ -14,6 +14,8 @@ import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 const roots: string[] = [];
+/** The reserved operator author the explicit upgrade to 56 writes, after every existing principal. */
+const OPERATOR_ROW = { id: "operator", kind: "operator", status: "active" };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const FACTOR_TABLES = ["authentication_account_policies", "authentication_ba_passkey", "authentication_ba_two_factor", "authentication_factor_budgets", "authentication_factor_contexts",
   "authentication_factor_receipts", "authentication_passkey_staged", "authentication_passkey_trust", "authentication_session_evidence", "authentication_totp_steps"];
@@ -55,11 +57,11 @@ describe("authentication factor migration 40", () => {
   it("creates recognized empty storage on a fresh database", () => {
     const f = directory(), store = new SqliteStateStore(f.path);
     try {
-      expect(store.schemaVersion()).toBe(55);
+      expect(store.schemaVersion()).toBe(56);
       expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     } finally { store.close(); }
     raw(f.path, db => {
-      expect(inspectSchema(db)).toEqual({ version: 55, fresh: false });
+      expect(inspectSchema(db)).toEqual({ version: 56, fresh: false });
       expect(factorTables(db)).toEqual(FACTOR_TABLES);
       for (const table of FACTOR_TABLES) expect(db.prepare(`SELECT count(*) n FROM "${table}"`).get()).toEqual({ n: 0 });
       expect(db.prepare("SELECT name, checksum FROM schema_migrations WHERE version=40").get()).toEqual({ name: authenticationFactorMigration.name, checksum: authenticationFactorChecksum });
@@ -95,8 +97,8 @@ describe("authentication factor migration 40", () => {
     restoreControllerBackup(join(backups, backup!), restoredPath);
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
-    try { expect(restored.schemaVersion()).toBe(55); } finally { restored.close(); }
-    raw(restoredPath, db => { expect(db.prepare("SELECT * FROM remote_principals ORDER BY rowid").all()).toEqual(before.rows.remote_principals); expect(db.prepare("SELECT * FROM authentication_totp_steps ORDER BY rowid").all()).toEqual(before.rows.authentication_totp_steps ?? []); expect(db.prepare("SELECT * FROM authentication_ba_session").all()).toEqual([]); });
+    try { expect(restored.schemaVersion()).toBe(56); } finally { restored.close(); }
+    raw(restoredPath, db => { expect(db.prepare("SELECT * FROM remote_principals ORDER BY rowid").all()).toEqual([...before.rows.remote_principals, OPERATOR_ROW]); expect(db.prepare("SELECT * FROM authentication_totp_steps ORDER BY rowid").all()).toEqual(before.rows.authentication_totp_steps ?? []); expect(db.prepare("SELECT * FROM authentication_ba_session").all()).toEqual([]); });
   });
 
   it("backs up and restores recognized authority rows without inventing or losing any", async () => {
@@ -110,7 +112,7 @@ describe("authentication factor migration 40", () => {
     restoreControllerBackup(target, restoredPath);
     await resumeFixtureSecurity(restoredPath);
     const reopened = new SqliteStateStore(restoredPath);
-    try { expect(reopened.schemaVersion()).toBe(55); } finally { reopened.close(); }
+    try { expect(reopened.schemaVersion()).toBe(56); } finally { reopened.close(); }
     raw(restoredPath, db => {
       expect(db.prepare("SELECT last_step FROM authentication_totp_steps").all()).toEqual([{ last_step: 59788416 }]);
       expect(db.prepare("SELECT method, generation FROM authentication_session_evidence").all()).toEqual([]);

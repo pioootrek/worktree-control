@@ -35,9 +35,9 @@ function insert(database: Database.Database, change: Row = {}) {
 }
 
 describe("schema step 53: operation idempotency records", () => {
-  it("is an explicit target below the supported 55, with its name, checksum and structural step", () => {
-    // Step 55 is the supported version; it is pinned in idempotency-fence-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
+  it("is an explicit target below the supported 56, with its name, checksum and structural step", () => {
+    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
     expect(OPERATION_IDEMPOTENCY_VERSION).toBe(53);
     expect(schemaTarget(53)).toBe(53);
     expect(upgradeTarget(53)).toBe(53);
@@ -48,7 +48,7 @@ describe("schema step 53: operation idempotency records", () => {
     // The step adds no trigger: the table is fenced only from step 55 (idempotency-fence-migration.test.ts).
     expect(schemaTriggersAt(53)).toEqual(schemaTriggersAt(52));
     expect(schemaTriggersAt(54).map(trigger => trigger.name)).not.toContain("security_operation_idempotency_insert");
-    expect(() => schemaTarget(56)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(57)).toThrow("Unsupported schema target.");
   });
 
   it("is created fresh at 53 and at the default with its exact text and indexes, and recorded with its checksum", () => {
@@ -99,7 +99,7 @@ describe("schema step 53: operation idempotency records", () => {
     expect(inspectSchema(database)).toEqual({ version: 53, fresh: false });
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 55", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 56", () => {
     const at53 = at(53);
     rewindOperationIdempotency(at53);
     expect(inspectSchema(at53, 52)).toEqual({ version: 52, fresh: false });
