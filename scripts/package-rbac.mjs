@@ -842,11 +842,12 @@ async function preparedRecoveryAcceptance({ agentToken }) {
  */
 async function interruptedWriteAcceptance({ maintenanceBackups }) {
   const settings = () => observe(db => db.prepare("SELECT value_json, updated_at FROM controller_settings WHERE key='authentication'").get());
-  let announced, tokenCommandName;
+  let announced, tokenCommandName, mode;
   await step("s1-3-interrupted-write-leaves-announced-e0", async () => {
-    if ((await json(currentCli, ["auth", "status"])).mode !== "token") await json(currentCli, ["auth", "mode", "set", "token"]);
-    // The installation token's own fenced write: rotate it when it exists, otherwise generate the first.
-    const tokenCommand = ["auth", "token", (await json(currentCli, ["auth", "status"])).token === null ? "generate" : "rotate"];
+    // The configured mode stays as the lane left it (token mode needs an installation token, which a quarantine may have
+    // removed); the interrupted write is the installation token's own: rotate it when it exists, otherwise generate the first.
+    const status = await json(currentCli, ["auth", "status"]); mode = status.configuredMode;
+    const tokenCommand = ["auth", "token", status.token === null ? "generate" : "rotate"];
     const base = await witnessPayload(), before = settings(), evidence = join(root, "s1-3-interruption.jsonl"), fault = "kill-after-announcement";
     assert.equal(base.state, "confirmed"); assert.equal(checkpointEpoch(), base.epoch);
     const killed = await faultedCommand({ fault, evidence }, tokenCommand);
@@ -873,7 +874,7 @@ async function interruptedWriteAcceptance({ maintenanceBackups }) {
   });
   await step("s1-3-announced-e0-explicit-recovery", async () => {
     const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
-    const resumed = await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", "token"]);
+    const resumed = await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", mode]);
     assert.equal(resumed.nextStep, "upgrade inspect");
     assert.deepEqual(await refusal(currentCli, ["auth", "status"]), UPGRADE_REQUIRED);
     const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]);
@@ -882,10 +883,10 @@ async function interruptedWriteAcceptance({ maintenanceBackups }) {
     const applied = await json(currentCli, ["upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", maintenanceBackups]);
     assert.equal(applied.state, "current");
     const confirmed = await witnessPayload(); assert.equal(confirmed.state, "confirmed"); assert.equal(confirmed.epoch, checkpointEpoch());
-    assert.equal((await json(currentCli, ["auth", "status"])).mode, "token");
+    assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, mode, "The explicit recovery keeps the configured mode.");
     assert.equal(observe(db => db.prepare("SELECT count(*) n FROM principal_credentials WHERE status='active'").get().n), 0, "The resume quarantined every credential.");
     fenceRecovery.interrupted = { command: tokenCommandName, ended: "SIGKILL after the announcement", witness: "announced", checkpoint: "E0", committed: false,
-      refusals: ["auth status", "start"], inspections: 2, published: false, recovery: "auth fence resume, upgrade inspect, upgrade apply" };
+      refusals: ["auth status", "start"], inspections: 2, published: false, recovery: `auth fence resume --mode ${mode}, upgrade inspect, upgrade apply` };
   });
 }
 let report;
