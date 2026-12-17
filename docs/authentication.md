@@ -1820,11 +1820,10 @@ is required (one non-blank directory, made absolute; refused for `inspect` and
 there and accepts it only as this run's copy of this source, then migrates the
 structure to schema 54 with the upgrade marker `pending`. A fence already trusted
 returns at once with `changed: false`, takes no backup and writes nothing to the
-directory. Every fence result carries `nextStep`: `auth fence establish` or
-`auth fence resume` while the fence is not trusted, and `upgrade inspect` once
-it is, after a successful establish or resume and for the no-op alike. A trusted
-fence is not yet an ordinary start: the upgrade runs first. A fresh database uses its verified creation
-marker; a missing witness on an established database is never first boot.
+directory. After establishment, resume or a trusted no-op, `nextStep` is
+`upgrade inspect`. Run the upgrade if inspection requires it. A fresh database
+uses its verified creation marker. A missing witness on an established
+database always requires investigation.
 
 For a restore, a stale, missing or corrupt witness, or a startup that still
 requires explicit recovery, inspect again and choose the resumed mode:
@@ -1902,7 +1901,17 @@ controller with the same database, state directory and witness. If it opens
 normally, leave the credentials and grants in place. If it refuses with
 `security_fence_recovery_required`, stop the controller and run
 `auth fence inspect` before deciding whether to resume. Inspection alone
-does not confirm a write.
+does not confirm a write. In the inspection result, `witness.phase` names
+the last recorded stage and `witness.reason` identifies a mismatch without
+exposing credential values. Check `witness.recovery` before taking action.
+
+- `automatic` means the prepared record matches a committed transaction.
+  Restart normally with the same paths. Leave `auth fence resume` unused.
+- `none` means the witness is current. Check the upgrade status if startup
+  still refuses access.
+- `explicit` means startup cannot finish an ordinary confirmation. Check
+  whether this is a pre-fence installation, an interrupted upgrade or a
+  restore before choosing the protected command.
 
 A protected write can be as routine as recording when an agent credential
 was last used, renewing a claim or saving a test run. During an ordinary
