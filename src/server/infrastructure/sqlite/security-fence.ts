@@ -920,12 +920,16 @@ export class SecurityFence implements SqliteExecutionBoundary {
     let reason: FenceFailureReason = "unreadable";
     let prepared: OrdinaryPreparation;
     try {
-      if (owner.prepared || this.#published.format !== 3 || this.#published.state !== "announced") { reason = "witness_changed"; throw new Error(); }
-      const announced = this.#published;
-      const stat = lstatSync(this.path), current = this.readCurrent(), point = checkpoint(this.database);
       reason = "witness_changed";
+      if (owner.prepared || this.#published.format !== 3 || this.#published.state !== "announced") throw new Error();
+      const announced = this.#published;
+      const stat = lstatSync(this.path), current = this.readCurrent();
       if (hash(current) !== hash(announced) || stat.dev !== this.inode.dev || stat.ino !== this.inode.ino
-        || hash(fileIdentity(this.path)) !== hash(this.#base.file) || point.installation !== this.#base.installation || restore(this.path) !== this.#base.restore) throw new Error();
+        || hash(fileIdentity(this.path)) !== hash(this.#base.file) || restore(this.path) !== this.#base.restore) throw new Error();
+      reason = "unreadable";
+      const point = checkpoint(this.database);
+      reason = "tuple";
+      if (point.installation !== this.#base.installation) throw new Error();
       reason = "unreadable";
       const finalPolicy = policy(this.database), finalOwner = ownerIdentity(this.database);
       reason = "tuple";
@@ -969,8 +973,8 @@ export class SecurityFence implements SqliteExecutionBoundary {
       const point = checkpoint(this.database);
       const base = point.epoch === this.#base.epoch;
       if (!base) committed = true;
-      const stat = lstatSync(this.path), current = this.readCurrent();
       reason = "witness_changed";
+      const stat = lstatSync(this.path), current = this.readCurrent();
       if (!current || hash(current) !== hash(this.#published) || !this.pending || stat.dev !== this.inode.dev || stat.ino !== this.inode.ino
         || hash(fileIdentity(this.path)) !== hash(this.#base.file) || point.installation !== this.#base.installation || restore(this.path) !== this.#base.restore) throw new Error();
       reason = "unreadable";

@@ -209,7 +209,8 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     const first = await launch();
     await vi.waitFor(() => expect(f.controller.status(request.id, f.owner).attempt?.phase).toBe("running"), { timeout: 10_000 });
     await vi.waitFor(() => expect(existsSync(descendantFile)).toBe(true), { timeout: 10_000 });
-    expect(await first.freeze(edge)).toEqual({ crash: `crash-${edge}`, fenceState: edge,
+    // An unfinished ordinary transaction shows the format-3 announcement (S1-3).
+    expect(await first.freeze(edge)).toEqual({ crash: `crash-${edge}`, fenceState: edge === "pending" ? "announced" : edge,
       attemptId: f.controller.status(request.id, f.owner).attempt!.id });
     // Both singleton owners remain held at the crash boundary.
     expect(() => acquireControllerLock(join(f.root, "worker.lock"))).toThrow(ControllerAlreadyRunningError);
@@ -231,7 +232,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
       // security-fence.test.ts covers protected resume at real commit/crash edges.
       const witnessPath = join(f.root, "worker.sqlite3.security", "witness.json");
       const witness = readFileSync(witnessPath);
-      expect(JSON.parse(witness.toString()).payload.state).toBe("pending");
+      expect(JSON.parse(witness.toString()).payload.state).toBe("announced");
       expect(() => new SqliteStateStore(join(f.root, "worker.sqlite3"))).toThrowError(
         expect.objectContaining({ code: "security_fence_recovery_required" }));
       await expect(launch()).rejects.toThrow("security_fence_recovery_required");

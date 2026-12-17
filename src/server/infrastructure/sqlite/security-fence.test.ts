@@ -260,7 +260,8 @@ describe("external security checkpoint",()=>{
     expect(()=>resume(f.paths)).toThrow(/security_fence/);
     expect(readFileSync(target,"utf8")).toBe("preserve");expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
   });
-  it.each(["pending-file","pending-directory","confirmed-file","confirmed-directory"])("fails truthfully at %s fsync and never silently resumes uncertainty",stage=>{
+  // S1-3: an ordinary write publishes the announcement, the preparation (before COMMIT) and the confirmation.
+  it.each(["announced-file","announced-directory","prepared-file","prepared-directory","confirmed-file","confirmed-directory"])("fails truthfully at %s fsync and never silently resumes uncertainty",stage=>{
     const f=fixture(), before=readFileSync(witness(f.paths.databasePath));
     const sync=fs.fsyncSync, rename=fs.renameSync;let published:string|undefined, failed=false;
     vi.spyOn(fs,"renameSync").mockImplementation((from,to)=>{
@@ -277,7 +278,9 @@ describe("external security checkpoint",()=>{
     });
     try{expect(()=>new AuthenticationService(f.store).rotateToken("local-cli")).toThrowError(expect.objectContaining({code:"security_fence_pending",committed:stage.startsWith("confirmed")}));expect(failed).toBe(true);}
     finally{vi.restoreAllMocks();f.store.close();}
-    if(stage==="pending-file") {expect(readFileSync(witness(f.paths.databasePath))).toEqual(before);const s=new SqliteStateStore(f.paths.databasePath);try{expect(new AuthenticationService(s).verifyInstallationToken(f.token)).toBe(true);}finally{s.close();}}
+    // A failed confirmation puts the exact prepared witness back: a later start under both locks may confirm it.
+    if(stage.startsWith("confirmed"))expect(witnessState(f.paths)).toBe("prepared");
+    if(stage==="announced-file") {expect(readFileSync(witness(f.paths.databasePath))).toEqual(before);const s=new SqliteStateStore(f.paths.databasePath);try{expect(new AuthenticationService(s).verifyInstallationToken(f.token)).toBe(true);}finally{s.close();}}
     else{expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   });
   it("rolls back the entire quarantine on SQL failure and reports no committed authority change",()=>{

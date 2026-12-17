@@ -8,6 +8,7 @@ import { resolveAppPaths } from "../../paths";
 import { configureDurability } from "./database-validation";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { SecurityFence, securityFenceRoot } from "./security-fence";
+import { acquireControllerLock } from "../../controller-lock";
 import { hash } from "./security-fence-record";
 import { createFencedDatabase, openStoreAt } from "./fixtures/released-schema";
 
@@ -20,11 +21,12 @@ vi.mock("node:crypto", async original => {
 });
 
 /**
- * S1-2: one fresh epoch (E1) per explicit outer transaction at schema 54. Every
- * fenced row of the transaction writes E1, the witness is pending from its
- * first fenced effect and confirmed after COMMIT, a proved rollback confirms E0,
- * and an end the owner cannot prove leaves the witness pending and latches
- * the fence. Synthetic databases only.
+ * S1-2 and S1-3: one fresh epoch (E1) per explicit outer transaction at schema
+ * 54. Every fenced row of the transaction writes E1, the witness is an
+ * ordinary announcement from its first fenced effect, prepared immediately
+ * before COMMIT and confirmed after it; a proved rollback confirms E0, and an
+ * end the owner cannot prove leaves the announcement or preparation and
+ * latches the fence. Synthetic databases only.
  */
 const roots: string[] = [];
 const closers: Array<() => void> = [];
@@ -61,7 +63,12 @@ function forgeWitness(path: string, change: (payload: { [key: string]: unknown }
   envelope.sha256 = hash(envelope.payload);
   writeFileSync(witnessFile(path), JSON.stringify(envelope));
 }
-const witness = (path: string) => (JSON.parse(readFileSync(join(securityFenceRoot(path), "witness.json"), "utf8")) as { payload: { state: string; epoch: string } }).payload;
+type WitnessView = { format: number; state: string; epoch: string; nextEpoch?: string; [field: string]: unknown };
+/** The witness payload; an ordinary format-3 announcement or preparation shows its base epoch as `epoch`. */
+const witness = (path: string): WitnessView => {
+  const payload = (JSON.parse(readFileSync(join(securityFenceRoot(path), "witness.json"), "utf8")) as { payload: WitnessView & { base?: { epoch: string } } }).payload;
+  return payload.format === 3 ? { ...payload, epoch: payload.base!.epoch } : payload;
+};
 const epoch = (db: Database.Database) => db.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get() as string;
 const principal = (id: string) => `INSERT INTO remote_principals(id,kind,status) VALUES('${id}','agent','active')`;
 const ids = (db: Database.Database) => db.prepare("SELECT id FROM remote_principals WHERE id LIKE 'tx-%' ORDER BY id").pluck().all();
@@ -101,7 +108,7 @@ describe("transaction epochs at schema 54", () => {
       f.db.prepare(principal("tx-a")).run();
       const e1 = epoch(f.db);
       expect(e1).not.toBe(e0);
-      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      expect(witness(f.path)).toMatchObject({ format: 3, state: "announced", epoch: e0, nextEpoch: e1 });
       f.db.prepare(principal("tx-b")).run();
       f.db.prepare("UPDATE remote_principals SET status='revoked' WHERE id='tx-a'").run();
       f.db.prepare("DELETE FROM remote_principals WHERE id='tx-b'").run();
@@ -165,7 +172,7 @@ describe("transaction epochs at schema 54", () => {
     f.db.transaction(() => {
       expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); expect(epoch(f.db)).not.toBe(e0); throw new Error("inner"); })()).toThrow("inner");
       expect(epoch(f.db)).toBe(e0);
-      expect(witness(f.path).state).toBe("pending");
+      expect(witness(f.path).state).toBe("announced");
     })();
     expect(ids(f.db)).toEqual([]);
     expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: e0 });
@@ -254,18 +261,29 @@ describe("transaction epochs at schema 54", () => {
     expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: epoch(f.db) });
   });
 
-  it("never proves a COMMIT that failed after the transaction ended: the witness stays pending and the fence refuses", () => {
+  it("never proves a COMMIT that failed after the transaction ended: the prepared witness stays, and only a lock-holding start confirms it", () => {
     const f = installation(), e0 = epoch(f.db);
     faultCommit(commit => { commit(); throw new Error("fixture commit outcome lost"); });
-    expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); })()).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
-    expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+    expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); })()).toThrowError(expect.objectContaining({
+      code: "security_fence_pending", diagnostic: { phase: "commit", reason: "commit_unknown", commit: "unknown" } }));
+    const prepared = witness(f.path);
+    expect(prepared).toMatchObject({ format: 3, state: "prepared", epoch: e0 });
     expect(() => f.db.prepare("SELECT 1").get()).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
     vi.restoreAllMocks();
     f.close();
-    // The transaction did commit; only the explicit recovery may accept it.
+    // The transaction did commit. A store without the controller lock never recovers it.
     expect(() => new SqliteStateStore(f.paths.databasePath)).toThrowError(expect.objectContaining({ code: "security_fence_recovery_required" }));
-    const reader = new Database(f.path, { readonly: true });
-    try { expect(reader.prepare("SELECT count(*) FROM remote_principals WHERE id='tx-a'").pluck().get()).toBe(1); } finally { reader.close(); }
+    expect(witness(f.path)).toEqual(prepared);
+    expect(committedRow(f.path, "tx-a")).toBe(1);
+    // The start under the controller lock and the owner lock confirms exactly the prepared E1.
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    try {
+      const store = SqliteStateStore.open(f.paths.databasePath, lock);
+      const db = (store as unknown as { database: Database.Database }).database;
+      expect(epoch(db)).toBe(prepared.nextEpoch);
+      expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch, policy: prepared.policy, owner: prepared.owner });
+      store.close();
+    } finally { lock.release(); }
   });
 
   it("runs a provider's BEGIN, writes, RETURNING and COMMIT under one E1, and allows only a rollback or a read after its COMMIT failed", async () => {
@@ -277,7 +295,7 @@ describe("transaction epochs at schema 54", () => {
         connection.prepare("BEGIN IMMEDIATE").run([]);
         connection.prepare(principal("tx-a")).run([]);
         expect(connection.prepare("INSERT INTO remote_principals(id,kind,status) VALUES('tx-b','agent','active') RETURNING id").all([])).toEqual([{ id: "tx-b" }]);
-        expect(witness(f.path).state).toBe("pending");
+        expect(witness(f.path).state).toBe("announced");
         connection.prepare("COMMIT").run([]);
       } finally { connection.close(); }
     });
@@ -370,7 +388,7 @@ describe("the transaction owner on its raw connection", () => {
     })).toThrowError(pending);
     expect(ids(f.raw)).toEqual([]);
     expect(epoch(f.raw)).toBe(e0);
-    expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+    expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
     expect(() => f.fence.assert()).toThrowError(pending);
     // Ended by an unobserved COMMIT: the committed E1 cannot be proved a rollback, and the fence latches.
     const g = attached(), g0 = epoch(g.raw);
@@ -380,7 +398,8 @@ describe("the transaction owner on its raw connection", () => {
       g.fence.execute(() => g.raw.prepare(principal("tx-d")).run(), false);
     })).toThrowError(pending);
     expect(ids(g.raw)).toEqual(["tx-c"]);
-    expect(witness(g.path)).toMatchObject({ state: "pending", epoch: g0 });
+    // Never prepared: a restart refuses the announcement (`unprepared`), never recovers it.
+    expect(witness(g.path)).toMatchObject({ state: "announced", epoch: g0 });
     expect(() => g.fence.assert()).toThrowError(pending);
   });
 
@@ -392,7 +411,7 @@ describe("the transaction owner on its raw connection", () => {
     })).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
     expect(ids(f.raw)).toEqual([]);
     expect(epoch(f.raw)).toBe(e0);
-    expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+    expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
     expect(() => f.fence.assert()).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
   });
 
@@ -441,7 +460,7 @@ describe("the owner's failures inside one outer transaction", () => {
     faultRun("ROLLBACK", rollback => { rollback(); throw new Error("fixture rollback outcome lost"); });
     expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); throw new Error("body"); })()).toThrowError(pending);
     expect(f.db.inTransaction).toBe(false);
-    expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+    expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
     expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
     vi.restoreAllMocks();
     const reader = new Database(f.path, { readonly: true });
@@ -456,7 +475,7 @@ describe("the owner's failures inside one outer transaction", () => {
         .toThrowError(pending);
       vi.restoreAllMocks();
       expect(f.raw.inTransaction).toBe(!after);
-      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
       expect(() => f.fence.assert()).toThrowError(pending);
       if (!after) f.raw.exec("ROLLBACK");
     }
@@ -504,12 +523,12 @@ describe("the owner's failures inside one outer transaction", () => {
 
   it("confirms a savepoint-restored or rolled-back E0 only with the live witness binding: a replaced witness latches", () => {
     for (const end of ["savepoint", "rollback"] as const) {
-      const f = installation(), e0 = epoch(f.db);
+      const f = installation(), e0 = epoch(f.db), base = readFileSync(witnessFile(f.path));
       const run = () => f.db.transaction(() => {
         expect(() => f.db.transaction(() => { f.db.prepare(principal("tx-a")).run(); throw new Error("inner"); })()).toThrow("inner");
         expect(epoch(f.db)).toBe(e0);
-        // A well-formed witness this fence did not publish: a confirmed one for E0.
-        forgeWitness(f.path, payload => { payload.state = "confirmed"; });
+        // A well-formed witness this fence did not publish last: the confirmed one for E0, in place of the announcement.
+        writeFileSync(witnessFile(f.path), base);
         if (end === "rollback") throw new Error("body");
       })();
       expect(run).toThrowError(pending);
@@ -537,13 +556,15 @@ describe("the owner's failures inside one outer transaction", () => {
         expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: epoch(f.db) });
         continue;
       }
-      // The outcome is unproved: no known commit, the pending witness stays and the fence latches.
-      expect(run).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: false }));
+      // The outcome is unproved: no known commit, the announcement stays and the fence latches. At the
+      // savepoint end the failed read is the preparation's, before COMMIT: the owner rolls back instead.
+      expect(run).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: false,
+        diagnostic: end === "savepoint" ? { phase: "prepare", reason: "unreadable", commit: "not_committed" } : { phase: "confirm", reason: "unreadable", commit: "not_committed" } }));
       vi.restoreAllMocks();
       expect(f.db.inTransaction).toBe(false);
-      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
       expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
-      expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
+      expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
       // The database holds E0; only the failed read stood between it and a confirmation.
       const reader = new Database(f.path, { readonly: true });
       try { expect(reader.prepare("SELECT epoch FROM security_checkpoint").pluck().get()).toBe(e0); } finally { reader.close(); }
@@ -551,35 +572,50 @@ describe("the owner's failures inside one outer transaction", () => {
     }
   });
 
-  it("confirms a committed E1 only over the witness it published: a missing or substituted one is left as it is and latches", () => {
-    for (const change of ["missing", "substituted", "control"] as const) {
-      const f = installation(), e0 = epoch(f.db);
-      let e1 = "", substituted: Buffer | null = null;
-      const run = () => f.db.transaction(() => {
-        f.db.prepare(principal("tx-a")).run();
-        e1 = epoch(f.db);
-        expect(witness(f.path)).toMatchObject({ state: "pending", epoch: e0 });
-        if (change === "missing") rmSync(witnessFile(f.path));
-        // A well-formed witness this fence did not publish, which would otherwise describe the commit.
-        if (change === "substituted") { forgeWitness(f.path, payload => { payload.state = "confirmed"; payload.epoch = e1; }); substituted = readFileSync(witnessFile(f.path)); }
-      })();
-      if (change === "control") {
-        run();
+  it("prepares and confirms a committed E1 only over the witness it published: a missing or substituted one is left as it is and latches", () => {
+    for (const when of ["before commit", "after commit"] as const) {
+      for (const change of ["missing", "substituted", "control"] as const) {
+        const f = installation(), e0 = epoch(f.db), base = readFileSync(witnessFile(f.path));
+        let e1 = "", substituted: Buffer | null = null;
+        const replace = () => {
+          if (change === "missing") rmSync(witnessFile(f.path));
+          // A well-formed witness this fence did not publish, which would otherwise describe the commit.
+          if (change === "substituted") {
+            writeFileSync(witnessFile(f.path), base);
+            forgeWitness(f.path, payload => { payload.epoch = e1; });
+            substituted = readFileSync(witnessFile(f.path));
+          }
+        };
+        if (when === "after commit") faultCommit(commit => { const result = commit(); expect(witness(f.path).state).toBe("prepared"); replace(); return result; });
+        const run = () => f.db.transaction(() => {
+          f.db.prepare(principal("tx-a")).run();
+          e1 = epoch(f.db);
+          expect(witness(f.path)).toMatchObject({ state: "announced", epoch: e0 });
+          if (when === "before commit") replace();
+        })();
+        if (change === "control") {
+          run();
+          expect(e1).not.toBe(e0);
+          expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: e1 });
+          expect(committedRow(f.path, "tx-a")).toBe(1);
+          vi.restoreAllMocks();
+          continue;
+        }
+        // Before COMMIT the preparation refuses and the owner rolls back; after it the commit is known and its
+        // confirmation is not. Either way nothing was published over the foreign or missing evidence.
+        expect(run).toThrowError(when === "before commit"
+          ? expect.objectContaining({ code: "security_fence_pending", committed: false, diagnostic: { phase: "prepare", reason: "witness_changed", commit: "not_committed" } })
+          : expect.objectContaining({ code: "security_fence_pending", committed: true, diagnostic: { phase: "confirm", reason: "witness_changed", commit: "committed" } }));
+        vi.restoreAllMocks();
+        expect(f.db.inTransaction).toBe(false);
+        if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
+        else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
+        expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
+        if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
+        else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
         expect(e1).not.toBe(e0);
-        expect(witness(f.path)).toMatchObject({ state: "confirmed", epoch: e1 });
-        expect(committedRow(f.path, "tx-a")).toBe(1);
-        continue;
+        expect(committedRow(f.path, "tx-a")).toBe(when === "before commit" ? 0 : 1);
       }
-      // The commit is known; its confirmation is not, and nothing was published over the foreign or missing evidence.
-      expect(run).toThrowError(expect.objectContaining({ code: "security_fence_pending", committed: true }));
-      expect(f.db.inTransaction).toBe(false);
-      if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
-      else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
-      expect(() => f.db.prepare("SELECT 1").get()).toThrowError(pending);
-      if (change === "missing") expect(existsSync(witnessFile(f.path))).toBe(false);
-      else expect(readFileSync(witnessFile(f.path))).toEqual(substituted);
-      expect(e1).not.toBe(e0);
-      expect(committedRow(f.path, "tx-a")).toBe(1);
     }
   });
 
