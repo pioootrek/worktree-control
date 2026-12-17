@@ -338,7 +338,23 @@ describe("MCP loopback server", () => {
     });
     expect(enqueueTest).toHaveBeenCalledWith(projectId, "/code/web", "node:test", {
       owner: expect.stringMatching(/^agent:mcp:/), leaseToken: undefined,
-    }, "test-job-1");
+    }, "test-job-1", undefined);
+    await client.callTool({
+      name: "run_test",
+      arguments: { projectId, worktreePath: "/code/web", presetId: "node:qa", idempotencyKey: "test-job-args", args: ["--viewport", "mobile"] },
+    });
+    expect(enqueueTest).toHaveBeenLastCalledWith(projectId, "/code/web", "node:qa", {
+      owner: expect.stringMatching(/^agent:mcp:/), leaseToken: undefined,
+    }, "test-job-args", ["--viewport", "mobile"]);
+    const enqueued = enqueueTest.mock.calls.length;
+    for (const args of [[], [""], "--diff", Array.from({ length: 33 }, () => "--a")]) {
+      const refused = await client.callTool({
+        name: "run_test",
+        arguments: { projectId, worktreePath: "/code/web", presetId: "node:qa", idempotencyKey: "test-job-bad-args", args },
+      });
+      expect(refused.isError).toBe(true);
+    }
+    expect(enqueueTest).toHaveBeenCalledTimes(enqueued);
     const compactEnqueue = await client.callTool({
       name: "run_test",
       arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-compact", responseMode: "compact" },

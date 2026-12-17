@@ -104,8 +104,10 @@ export function localizeServerMessage(message: string, locale: Locale): string {
   const exact = exactEnglish.get(message);
   if (exact) return exact;
 
-  let match = message.match(/^Nie można wczytać scripts\/worktree-control-presets\.json \((io_error|outside_worktree|not_regular_file|too_large|invalid_utf8|invalid_json|invalid_schema)\)\.$/);
+  let match = message.match(/^Nie można wczytać scripts\/worktree-control-presets\.json \((io_error|outside_worktree|not_regular_file|too_large|invalid_utf8|invalid_json|invalid_schema|unknown_script|watch_script)\)\.$/);
   if (match) return `Cannot load scripts/worktree-control-presets.json (${match[1]}).`;
+  match = message.match(/^Argumenty presetu testowego są niedozwolone \((not_allowed|too_many|unknown_flag|repeated_flag|missing_value|invalid_value|unsupported_package_manager)\)\.$/);
+  if (match) return `Test preset arguments are not allowed (${match[1]}).`;
   match = message.match(/^Nieprawidłowe pole (.+)\.$/);
   if (match) return `Invalid ${match[1]} field.`;
   match = message.match(/^Wskaż plik: (.+)\.$/);

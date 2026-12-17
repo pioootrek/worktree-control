@@ -1,6 +1,6 @@
 import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { StateStore, TestRunRequester } from "@/server/state-store";
-import type { ProjectTestCommandResolver } from "@/server/test-command";
+import { PresetArgumentsError, type ProjectTestCommandResolver } from "@/server/test-command";
 import type { Project, TestPreset, TestRun } from "@/shared/contracts";
 import { scopedRunTestSchema, scopedTestPresetsSchema, scopedTestRunSchema, type ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 import { type AuthenticatedPrincipal } from "../identity";
@@ -77,9 +77,10 @@ export class ScopedVerificationService {
     try {
       run = await this.verification.enqueueTest(input.projectId, input.worktreePath, input.presetId, {
         owner: session.owner, leaseToken: token, binding, revalidate,
-      }, input.idempotencyKey, requester, cleanProfile);
+      }, input.idempotencyKey, requester, cleanProfile, input.args);
     } catch (error) {
       if (error instanceof RuntimeAccessDenied || error instanceof ScopedRuntimeError) throw error;
+      if (error instanceof PresetArgumentsError) throw presetArgumentsRefused(error);
       throw new ScopedRuntimeError("test_enqueue_failed", "The discovered test preset could not be queued.");
     }
     // The underlying durable retry may refer to a job bound to an older credential or claim.
@@ -179,4 +180,9 @@ export function safeTestStatus(run: import("@/server/state-store").TestRunStatus
       attribution: run.source.attribution, processOutcome: run.source.processOutcome,
     },
   };
+}
+
+/** The reason is a fixed code; the refused values are never echoed. */
+export function presetArgumentsRefused(error: PresetArgumentsError): ScopedRuntimeError {
+  return new ScopedRuntimeError("invalid_request", `Test preset arguments are not allowed (${error.reason}).`);
 }

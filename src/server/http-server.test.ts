@@ -496,7 +496,17 @@ describe("controller access boundary", () => {
       method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:test" }),
     });
     expect(queued.status).toBe(202);
-    expect(enqueueTest).toHaveBeenCalledWith("project-1", "/code/web", "node:test");
+    expect(enqueueTest).toHaveBeenCalledWith("project-1", "/code/web", "node:test", undefined, undefined, undefined);
+    expect((await fetch(`${base}/api/projects/project-1/tests`, {
+      method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:qa", args: ["--viewport", "mobile"] }),
+    })).status).toBe(202);
+    expect(enqueueTest).toHaveBeenLastCalledWith("project-1", "/code/web", "node:qa", undefined, undefined, ["--viewport", "mobile"]);
+    for (const args of [[], [""], "--diff", [1], Array.from({ length: 33 }, () => "--a")]) {
+      expect((await fetch(`${base}/api/projects/project-1/tests`, {
+        method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:qa", args }),
+      })).status).toBe(400);
+    }
+    expect(enqueueTest).toHaveBeenCalledTimes(2);
 
     expect((await fetch(`${base}/api/test-runs/run-1`, { headers })).status).toBe(200);
     expect(testRun).toHaveBeenCalledWith("run-1");
