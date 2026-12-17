@@ -65,7 +65,8 @@ function resumeAt(paths: AppPaths, target?: number) {
   const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, target);
   return maintainSqliteSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" }, HANDOFF, target);
 }
-const SEED = `INSERT INTO remote_principals(id,kind,status) VALUES('installation','installation','active'),('agent-1','agent','revoked');
+const SEED = `INSERT OR IGNORE INTO remote_principals(id,kind,status) VALUES('installation','installation','active');
+  INSERT INTO remote_principals(id,kind,status) VALUES('agent-1','agent','revoked');
   INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');
   INSERT INTO knowledge_history(id,project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
     (3,'project-a','project','project-a','created',NULL,'installation','installation_token',1,'${AT}'),
@@ -130,7 +131,7 @@ describe("the reserved operator author through the explicit upgrade", () => {
       INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
         ('project-a','project','project-a','created',NULL,'operator','local_lock',1,'${AT}'),('project-a','project','project-a','updated','{}','operator','local_socket',2,'${AT}');`);
     const before = { principals: principals(paths), history: history(paths) };
-    expect(before.principals).toEqual([OPERATOR_ROW]);
+    expect(before.principals.filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
     expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 56 });
     expect(markerState(paths)).toBe("pending");
     expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
@@ -155,7 +156,7 @@ describe("the reserved operator author through the explicit upgrade", () => {
     expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
     expect(raw(paths, database => database.prepare("SELECT idempotency_key,state,result_json FROM operation_idempotency").all()))
       .toEqual([{ idempotency_key: "k-1", state: "unknown", result_json: null }]);
-    expect(principals(paths)).toEqual([OPERATOR_ROW]);
+    expect(principals(paths).filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
   }, CYCLE);
 });
 

@@ -34,6 +34,8 @@ afterEach(() => { for (const database of databases.splice(0)) database.close(); 
 const AT = "2026-12-01T00:00:00.000Z";
 const RECOGNITION = /Unsupported or unrecognized database schema/;
 const OPERATOR_ROW = { id: "operator", kind: "operator", status: "active" };
+/** Every installation holds this principal from its historical steps; step 56 leaves it as it is. */
+const INSTALLATION_ROW = { id: "installation", kind: "installation", status: "active" };
 /** A database at `target` (default: the supported version), with stand-ins for the fence's functions so covered rows can be written outside an owner. */
 const at = (target?: number) => {
   const database = unmanagedFixtureDatabase(":memory:");
@@ -50,9 +52,9 @@ const principals = (database: Database.Database) => database.prepare("SELECT row
 const history = (database: Database.Database) => database.prepare("SELECT * FROM knowledge_history ORDER BY id").all();
 const watermark = (database: Database.Database) => database.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").pluck().get();
 const marker = (database: Database.Database, state: "pending" | "complete") => database.prepare("UPDATE upgrade_marker SET state=?,plan_hash=NULL WHERE singleton=1").run(state);
-/** Accounts, a project and history of every older kind, written at step 55: rowids out of order, history IDs with gaps and a watermark above the highest row. */
+/** Accounts, a project and history of every older kind (with the installation's own principal), written at step 55: rowids out of order, history IDs with gaps and a watermark above the highest row. */
 function seed55(database: Database.Database): void {
-  database.exec(`INSERT INTO remote_principals(rowid,id,kind,status) VALUES(7,'owner-1','owner','active'),(3,'agent-1','agent','revoked'),(12,'installation','installation','active'),(9,'human-1','human','active');
+  database.exec(`INSERT INTO remote_principals(rowid,id,kind,status) VALUES(7,'owner-1','owner','active'),(3,'agent-1','agent','revoked'),(12,'human-1','human','active');
     INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');
     INSERT INTO knowledge_history(id,project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
       (5,'project-a','project','project-a','created',NULL,'owner-1','owner_session',1,'${AT}'),
@@ -111,7 +113,7 @@ describe("schema step 56: the reserved operator author", () => {
   it("initializes a fresh installation with the one reserved row, a complete marker, the exact tables and the effective triggers", () => {
     const database = at();
     expect(inspectSchema(database)).toEqual({ version: 56, fresh: false });
-    expect(database.prepare("SELECT id,kind,status FROM remote_principals").all()).toEqual([OPERATOR_ROW]);
+    expect(database.prepare("SELECT id,kind,status FROM remote_principals ORDER BY rowid").all()).toEqual([INSTALLATION_ROW, OPERATOR_ROW]);
     expect(database.prepare("SELECT state,plan_hash FROM upgrade_marker").get()).toEqual({ state: "complete", plan_hash: null });
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=56").get()).toEqual({ name: operatorPrincipalMigration.name, checksum: operatorPrincipalChecksum });
     for (const table of OPERATOR_REBUILT_TABLES) expect(tableSql(database, table).endsWith(OPERATOR_TABLE_DEFINITIONS[table]), table).toBe(true);
@@ -121,7 +123,7 @@ describe("schema step 56: the reserved operator author", () => {
     expect(() => validateDatabase(database, 56)).not.toThrow();
     // A step-55 installation has neither the row nor a guard.
     const earlier = at(55);
-    expect(earlier.prepare("SELECT count(*) FROM remote_principals").pluck().get()).toBe(0);
+    expect(earlier.prepare("SELECT id,kind,status FROM remote_principals").all()).toEqual([INSTALLATION_ROW]);
     expect([...triggers(earlier).keys()].some(name => name.startsWith("reserved_operator_"))).toBe(false);
   });
 
@@ -162,11 +164,13 @@ describe("schema step 56: the reserved operator author", () => {
     marker(database, "pending");
     const external = "CREATE TRIGGER fixture_external AFTER UPDATE ON knowledge_projects BEGIN SELECT RAISE(ABORT,'fixture') WHERE NOT EXISTS(SELECT 1 FROM remote_principals) OR EXISTS(SELECT 1 FROM knowledge_history WHERE id<0); END";
     database.exec(external);
+    // A database whose history never had a watermark row (its sequence row removed here) gets none.
+    database.exec("DELETE FROM sqlite_sequence WHERE name='knowledge_history'");
     expect(watermark(database)).toBeUndefined();
     applyStep(database);
     expect(triggers(database).get("fixture_external")).toBe(external);
     expect(watermark(database)).toBeUndefined();
-    expect(database.prepare("SELECT count(*) FROM remote_principals").pluck().get()).toBe(0);
+    expect(database.prepare("SELECT id,kind,status FROM remote_principals").all()).toEqual([INSTALLATION_ROW]);
     for (const table of OPERATOR_REBUILT_TABLES) expect(tableSql(database, table), table).toBe(tableSql(at(), table));
   });
 
@@ -259,7 +263,7 @@ describe("schema step 56: the reserved operator author", () => {
 
   it("pairs the local provenance methods with the reserved author in history, and nothing else", () => {
     const database = at();
-    database.exec(`INSERT INTO remote_principals(id,kind,status) VALUES('owner-1','owner','active'),('installation','installation','active');
+    database.exec(`INSERT INTO remote_principals(id,kind,status) VALUES('owner-1','owner','active');
       INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');`);
     const write = (principal: string, method: string) => run(database, "INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES('project-a','project','project-a','updated',NULL,?,?,1,?)", principal, method, AT);
     for (const method of OPERATOR_PROVENANCE_METHODS) expect(write("operator", method), method).toBe("accepted");
@@ -321,7 +325,7 @@ describe("schema step 56: the reserved operator author", () => {
     const audit = () => database.prepare("SELECT count(*) FROM controller_audit_events").pluck().get();
     const before = { principals: principals(database), audit: audit() };
     expect(identity.getPrincipal("operator")).toBeNull();
-    expect(identity.listPrincipals()).toEqual([]);
+    expect(identity.listPrincipals()).toEqual([INSTALLATION_ROW]);
     expect(identity.listPrincipals("owner")).toEqual([]);
     expect(remote.getRemotePrincipal("operator")).toBeNull();
     const credential = { id: "credential-1", principalId: "operator", kind: "agent_token", label: "x", tokenPrefix: "wtc_x", verifierHash: "c".repeat(64), status: "active",
@@ -348,7 +352,7 @@ describe("schema step 56: the reserved operator author", () => {
     expect(database.prepare("SELECT count(*) FROM principal_credentials").pluck().get()).toBe(0);
     // Ordinary accounts are still saved and listed, without the reserved author.
     identity.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
-    expect(identity.listPrincipals()).toEqual([{ id: "agent-1", kind: "agent", status: "active" }]);
+    expect(identity.listPrincipals()).toEqual([{ id: "agent-1", kind: "agent", status: "active" }, INSTALLATION_ROW]);
   });
 
   it("is rewound by the synthetic fixture to a database recognised at 55, and refuses to rewind history the reserved author wrote", () => {
@@ -359,7 +363,7 @@ describe("schema step 56: the reserved operator author", () => {
     // The rebuild names the table again (SQLite may quote the new name); its definition is step 55's.
     const definition = (target: Database.Database, table: string) => tableSql(target, table).slice(tableSql(target, table).indexOf("("));
     for (const table of OPERATOR_REBUILT_TABLES) expect(definition(database, table), table).toBe(definition(at(55), table));
-    expect(database.prepare("SELECT count(*) FROM remote_principals").pluck().get()).toBe(0);
+    expect(database.prepare("SELECT id,kind,status FROM remote_principals").all()).toEqual([INSTALLATION_ROW]);
     rewindOperatorPrincipal(database);
     expect(inspectSchema(database, 55)).toEqual({ version: 55, fresh: false });
     const written = at();
