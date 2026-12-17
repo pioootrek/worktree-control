@@ -1497,6 +1497,17 @@ the old epoch cannot distinguish a rollback before COMMIT from restoration of
 a copy taken before a committed revocation. Both cases stay fenced. See the
 [startup matrix](auth-phase-p-fence-plan.md#startup-and-failure-matrix).
 
+The managed `node:test:security-fence-cost` profile measures this protocol
+with WAL and `synchronous=FULL` on disposable databases seeded with 10,
+1,000 and 10,000 projects. It times store opening under both locks,
+reopening with a committed preparation, project registration, policy changes
+and a full project listing. Store opening excludes HTTP and provider startup.
+The report counts witness publications and Node file synchronization calls.
+SQLite's own native synchronization calls are outside that count. Each size
+has its own process, so peak memory includes seeding and all measured phases.
+The profile checks publication counts and reports latency distributions
+without imposing a timing threshold.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The

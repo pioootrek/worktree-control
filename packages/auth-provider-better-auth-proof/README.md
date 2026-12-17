@@ -913,6 +913,13 @@ after native COMMIT, inside and after the publication transaction, and after the
 received a cookie, with repeated crashes for all four evidence writers, capacity across
 boots, recovery batches, a private clock for expiry, and a restored snapshot.
 
+On the integration branch, a kill after the announcement or after preparation
+with the old checkpoint still in SQLite requires explicit recovery. A kill
+after SQLite committed the prepared checkpoint allows ordinary startup to
+confirm it. The proof checks the witness at store opening, before session
+recovery can advance it again. It also checks that the previous session
+survives and the unreleased session is removed.
+
 It uses U=2, B=4, Q=1, which are test inputs only. Ordinary fixtures use finite larger
 bounds through `ISSUANCE`, and `readyIssuance` runs the owner's recovery before a load.
 In-process faults that need a live runtime, such as unreadable markers and failed cleanup,
