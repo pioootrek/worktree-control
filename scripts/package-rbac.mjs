@@ -888,7 +888,8 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   });
   const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
   const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
-  let prepared, authority, retainedRecord;
+  // committedAuthor: the stored thread and its single created entry of the committed uncertain write (S2).
+  let prepared, authority, retainedRecord, committedAuthor;
   await step("s1-3-lost-confirmation-leaves-prepared-e1-and-an-uncertain-answer", async () => {
     authority = authorityState();
     await start(currentCli, currentRoot, { fault, idempotencyKey: key, evidence });
@@ -911,7 +912,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     assert.deepEqual(records(key), ["completed"], "The completion committed and the latched fence refused its repair to unknown.");
     const [threadId, ...others] = threads(body.title); assert(threadId); assert.deepEqual(others, []);
     // S2: the committed effect behind the uncertain answer is the operator's, by local_socket, with one created entry.
-    const committedAuthor = [{ id: threadId, created_by: OPERATOR, operation: "created", principal_id: OPERATOR, authentication_method: "local_socket" }];
+    committedAuthor = [{ id: threadId, created_by: OPERATOR, operation: "created", principal_id: OPERATOR, authentication_method: "local_socket" }];
     assert.deepEqual(threadProvenance(body.title), committedAuthor, "The committed thread and its single created entry are the operator's.");
     const witnessBytes = await readFile(witnessFile());
     retainedRecord = idempotencyRecords(key);
