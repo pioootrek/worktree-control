@@ -375,10 +375,12 @@ to an account. A write using that account records the account's own ID.
 
 When you transfer a project with local authorship, use a reader that supports
 [Knowledge export format 2](architecture.md#knowledge-project-transfer-and-local-authorship).
-Older projects in format 1 remain readable unless they use the now-reserved
-ID `operator` for a historical principal. Import refuses that ambiguity
-before copying attachments. It cannot determine which account the old ID
-represented.
+Format 2 requires a source database at schema 56 or later. A format 1
+project that uses the now-reserved ID `operator` for a historical principal
+is ambiguous. Import refuses it before copying attachments. For either
+format, the destination must already have every historical author,
+including each task-state writer. A missing writer or a writer ID with
+leading or trailing whitespace also stops the import.
 
 Over MCP the tool is `knowledge_create_thread`, with the key as the optional
 `idempotencyKey` argument. A refusal is a JSON-RPC error whose `data` is the

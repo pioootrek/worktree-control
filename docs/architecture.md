@@ -464,14 +464,19 @@ understands the manifest format.
 
 The importer reads both formats. Format 1 predates the reserved ID. An
 occurrence of `operator` as a historical principal in that format is
-ambiguous, so the importer refuses the project. Format 2 allows
-`local_socket` and `local_lock` exclusively with that ID in history and in
-the `writtenBy` field of stored task states. The task state's own format
-version remains 1.
+ambiguous, so the importer refuses the project. Format 2 requires a source
+schema of at least 56. It pairs `local_socket` and `local_lock` exclusively
+with the reserved ID in history and in the `writtenBy` field of stored task
+states. Even a single task state with that author requires format 2 for
+the project. The task state's own format version remains 1.
 
-The importer checks provenance and the presence of the required principals
-before publishing attachments. The database transaction checks those
-principals again. Import creates no accounts or credentials. A memory
+The importer checks provenance and the presence of all historical authors
+before publishing attachments. This includes task-state writers even when
+the original `requiredPrincipals` list omits them. The list retains its
+original meaning across formats, and the database transaction rechecks its
+entries. Both export and import reject a task-state writer ID with leading
+or trailing whitespace because reading that state would change the ID.
+Import creates no accounts or credentials. A memory
 approval or an approval event attributed to the reserved author is invalid.
 Only `owner_session` and `installation_token` remain eligible methods for
 owner consent. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
@@ -1589,8 +1594,13 @@ quarantine of a database that already contains the reserved author. A
 `complete` marker requires exactly one valid row. Ordinary startup never
 creates a missing author.
 
-The identity and remote account readers exclude the reserved author. Generic
-identity writers reject a reserved principal with `reserved_operator_principal`.
+The identity and remote account readers exclude the reserved author. The
+grants reader returns no account and no grants for the active reserved row.
+It refuses an inconsistent ID, kind, status or grant as `invalid_stored_account`.
+Generic identity writers check the principal's ID and kind. Credential,
+worker, grant and requester writers check the principal ID they bind. An
+unrelated worker or credential may itself have ID `operator`. A forbidden
+binding fails with `reserved_operator_principal`.
 SQLite guards also protect the row against replacement, revocation and
 deletion and reject references from credentials, provider subjects, roles,
 grants, memberships, leases, workers and requester records. In particular,
