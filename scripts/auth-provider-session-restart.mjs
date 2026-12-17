@@ -238,6 +238,7 @@ const CUT = {
   lostAcknowledgment: { kind: "sql", point: "commit-acknowledgment-lost", armedBy: '^insert into "authentication_ba_session"', at: "^commit$", when: "after", effect: "throw" },
   recoveryBatch: { kind: "sql", point: "inside-recovery-batch", at: '^DELETE FROM "authentication_ba_session"', when: "after" },
   betweenBatches: { kind: "sql", point: "between-recovery-batches", at: '^DELETE FROM "authentication_ba_session"', when: "before", nth: 2 },
+  beforeRecovery: { kind: "sql", point: "before-first-recovery-batch", at: '^DELETE FROM "authentication_ba_session"', when: "before" },
 };
 
 /** Stops a live owner at a cut, proves the locks, kills it and leaves stale locks for the next boot. */
@@ -589,11 +590,20 @@ async function preparedCrash(emitted, label, crash) {
   const evidence = await crash({ inst, worker, before, jar });
   const prepared = ordinaryWitness(inst, "prepared", base);
   assert.match(prepared.digest, /^[0-9a-f]{64}$/);
-  worker = await owner(emitted, inst);
+  // The opening confirms E1 before admission; the session recovery that follows is the next fenced write
+  // and confirms an epoch of its own. Stop the opening owner just before that write to read the witness.
+  const opening = start(emitted, inst, "owner", { cut: CUT.beforeRecovery });
+  const [id, ...rest] = added((await opening.waitFor("opened")).snapshot.pending, before.pending);
+  assert.equal(rest.length, 0); assert(id, "the committed write's unreleased session reached the admitted opening");
+  await opening.waitFor("cut");
+  assert(!existsSync(inst.socketPath), "no issuer can reach an owner still recovering");
   assert.deepEqual(witness(inst), { ...prepared.base, epoch: prepared.nextEpoch, state: "confirmed", policy: prepared.policy, owner: prepared.owner },
-    "the opening confirmed exactly the prepared E1 with its final tuple");
-  const [id, ...rest] = added(worker.opened.pending, before.pending);
-  assert.equal(rest.length, 0); assert(id, "the committed write's unreleased session reached the opening");
+    "the opening confirmed exactly the prepared E1 with its final tuple, before any later write");
+  // Killed before its first recovery write: nothing was announced, so the next opening is ordinary.
+  await opening.kill();
+  staleLocks(inst, opening.pid);
+  worker = await owner(emitted, inst);
+  assert.deepEqual(worker.opened.pending, [...before.pending, id].sort(), "the unreleased session is still there for the ordinary recovery");
   assert(!worker.recovered.sessions.includes(id) && !worker.recovered.evidence.some(row => row.id === id) && !worker.recovered.issuance.some(row => row.id === id));
   assert.deepEqual(worker.recovered.sessions, before.sessions, "the session from before the crash is kept");
   assert.equal((await kept.retarget(inst.socketPath).session()).body.authenticated, true, "the session from before the crash still authenticates");
