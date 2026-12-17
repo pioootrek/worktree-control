@@ -37,7 +37,11 @@ const LIMIT_OUTPUT = 65_536, BOOT_MS = 30_000, STEP_MS = 31_000, HOUR_MS = 3_600
 const SECRET = randomBytes(32).toString("hex"), PASSWORD = `restart-password-${randomBytes(12).toString("hex")}`, EMAIL = "owner@fixture.invalid";
 const ORIGIN = "https://controller.test";
 const SESSION_COOKIE = "__Secure-wtc.session_token";
-/** The explicit upgrade names its backup after the schema it brings the database to: the current step, 55. */
+/**
+ * The explicit upgrade names its pre-upgrade backup after the database's source schema (upgrade-maintenance.ts:
+ * `pre-upgrade-v<source schema>-<UUID>`). Here every upgrade follows fence establishment or `auth fence resume`,
+ * which leave the structure at the current step with the marker pending, so the source schema is 55.
+ */
 const PRE_UPGRADE_BACKUP = /\/pre-upgrade-v55-[0-9a-f-]{36}$/;
 const children = new Map();
 const output = [], cookiesSeen = new Set();

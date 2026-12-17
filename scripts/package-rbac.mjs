@@ -740,53 +740,70 @@ async function providerArtifact(argumentDirectory) {
   return { path: join(directory, provenance.artifact.filename), sha256: provenance.artifact.sha256, dependencyLockSha256: provenance.dependencyLock.sha256,
     providerId: provenance.provider.id, contract: provenance.provider.contract, implementationVersion: provenance.provider.implementationVersion, source: provenance.source, provenance };
 }
-/** S1-3 installed evidence: what each step observed, for the report. */
+/** S1-3 and S1-4 installed evidence: what each step observed, for the report. */
 const fenceRecovery = {};
+/** The idempotency records of one caller key (any operation and principal): state, attempt and times, never the retained result. */
+const idempotencyRecords = key => observe(db => db.prepare(`SELECT state, attempt, created_at, updated_at, expires_at, result_json IS NOT NULL AS retained
+  FROM operation_idempotency WHERE idempotency_key=? ORDER BY operation_id, principal`).all(key));
 /**
- * S1-3 on the installed package, uninstrumented first. A control: a keyed thread write through the private
- * socket completes, replays the same answer and leaves a confirmed witness. Then one installed flow:
- * the same kind of write in an installed controller started with the fault preload, whose TEMP trigger (this
- * process only, this key only) makes the completion of the idempotency record touch the fenced
- * authentication settings row without changing it, and whose publication of the confirmed witness fails
- * once. operation_idempotency gains its own fence only in S1-4, so the trigger supplies a fenced effect in
- * the completion's transaction; this is not idempotency fence coverage. The caller gets an uncertain answer
- * (cleanup_unconfirmed); the committed completion leaves a real prepared E1, and the latched owner refuses
- * both the repair to `unknown` and a second attempt. After a SIGKILL, inspection reports the prepared witness
- * and publishes nothing; the next ordinary start (uninstrumented) confirms exactly E1 with every credential
- * and grant kept; the same key and payload then replay the retained result without a second thread, another
- * payload is refused by its fingerprint and other callers are denied.
+ * S1-3 and S1-4 on the installed package, uninstrumented first. A control: a keyed thread write through the
+ * private socket completes and advances the checkpoint; its replay answers the same, leaves the checkpoint,
+ * the witness and the record as they were, and the witness stays confirmed. Then one installed flow: the same
+ * kind of write in an installed controller started with the fault preload, whose TEMP trigger (this process
+ * only, this key only) observes the completion of the idempotency record (`started` to `completed`) and
+ * writes nothing, and whose publication of the confirmed witness fails once. Only the schema 55 fence
+ * triggers on operation_idempotency make that completion a fenced transaction (S1-4), so the prepared E1 below
+ * is the table's own coverage. The caller gets an uncertain answer (cleanup_unconfirmed, inspect_first); the
+ * committed completion leaves a real prepared E1, and the latched owner refuses both the repair to `unknown`
+ * and a second attempt. After a SIGKILL, inspection reports the prepared witness and publishes nothing; the
+ * next ordinary start (uninstrumented) confirms exactly E1 with every credential and grant kept; the same key
+ * and payload then replay the retained result without a second thread, another payload is refused by its
+ * fingerprint and other callers are denied. Returns the keys for the quarantine check that follows.
  */
 async function preparedRecoveryAcceptance({ agentToken }) {
   const projectId = firstProjectId();
   const threads = title => observe(db => db.prepare("SELECT id FROM knowledge_threads WHERE title=? ORDER BY id").all(title).map(row => row.id));
   const records = key => observe(db => db.prepare("SELECT state FROM operation_idempotency WHERE idempotency_key=?").all(key).map(row => row.state));
   const write = (body, key) => socketOperation("knowledge.create_thread", body, { "Idempotency-Key": key });
+  const controlKey = `s1-3-control-${baseline}`;
   await step("s1-3-uninstrumented-keyed-write-control", async () => {
-    const key = `s1-3-control-${baseline}`, body = { projectId, title: `S1-3 control thread ${baseline}`, body: "Uninstrumented control." };
+    const key = controlKey, body = { projectId, title: `S1-3 control thread ${baseline}`, body: "Uninstrumented control." };
     await start();
     try {
-      assert.equal((await witnessPayload()).state, "confirmed");
+      const base = await witnessPayload(); assert.equal(base.state, "confirmed"); assert.equal(base.epoch, checkpointEpoch());
       const first = await write(body, key);
       assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title); assert.equal(first.body.thread.createdBy, "installation");
+      const written = await witnessPayload(), epoch = checkpointEpoch(), witnessBytes = await readFile(witnessFile()), record = idempotencyRecords(key);
+      assert.notEqual(epoch, base.epoch, "The uninstrumented keyed write advanced the checkpoint.");
+      assert.deepEqual({ state: written.state, epoch: written.epoch }, { state: "confirmed", epoch });
       assert.deepEqual(await write(body, key), first, "The uninstrumented keyed write replays its answer.");
+      assert.equal(checkpointEpoch(), epoch, "The replay reads its record and leaves the checkpoint.");
+      assert.deepEqual(await readFile(witnessFile()), witnessBytes, "The replay publishes no witness.");
+      assert.deepEqual(idempotencyRecords(key), record, "The replay rewrites no record.");
       assert.deepEqual(threads(body.title), [first.body.thread.id]); assert.deepEqual(records(key), ["completed"]);
-      const confirmed = await witnessPayload(); assert.equal(confirmed.state, "confirmed"); assert.equal(confirmed.epoch, checkpointEpoch());
     } finally { await stop(); }
     assert.equal((await witnessPayload()).state, "confirmed", "An orderly stop leaves the confirmed witness.");
-    fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed" };
+    fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed",
+      writeAdvancedCheckpoint: true, replay: { checkpoint: "unchanged", witness: "unchanged", record: "unchanged" } };
   });
   const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
   const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
-  let prepared, authority;
+  let prepared, authority, retainedRecord;
   await step("s1-3-lost-confirmation-leaves-prepared-e1-and-an-uncertain-answer", async () => {
     authority = authorityState();
     await start(currentCli, currentRoot, { fault, idempotencyKey: key, evidence });
     const seeded = await witnessPayload(); assert.equal(seeded.state, "confirmed");
     const uncertain = await write(body, key);
-    assert.equal(uncertain.status, uncertain.body.error?.status, "An error answer."); assert.notEqual(uncertain.status, 200);
-    assert.equal(uncertain.body.error.effect, "cleanup_unconfirmed"); assert.equal(uncertain.body.error.retry, "inspect_first");
+    // The runner reports the lost acknowledgement of its completion as unavailable/finalization_unconfirmed when its
+    // release decision can still read (operation-retention.fence.test.ts resolves the project in memory). Here the
+    // release re-reads the project through the installed store, which the failed confirmation latched, so that read
+    // fails first: internal/project_read_failed, classified with the observed effect (cleanup_unconfirmed) and hence
+    // inspect_first. Either answer tells the caller that the effect may have happened and must be inspected first.
+    assert.deepEqual(uncertain, { status: 500, body: { error: { category: "internal", status: 500, reason: "project_read_failed", retry: "inspect_first", effect: "cleanup_unconfirmed" } } },
+      "The first answer is uncertain: the effect may have committed and must be inspected before a retry.");
     assert.deepEqual(await faultEvidence(evidence), [{ fault, trigger: "temp" }, { fault, armed: true }, { fault, publication: "confirmed", renamed: false }],
-      "The TEMP trigger armed the fault at this key's completion and the confirmation's publication failed once.");
+      "The TEMP trigger observed this key's completion once and the confirmation's publication failed once.");
+    assert.deepEqual(authorityState(), authority, "The fixture wrote no settings row, credential or grant: only the table's own triggers fenced the completion.");
     prepared = await witnessPayload();
     assert.deepEqual({ format: prepared.format, purpose: prepared.purpose, state: prepared.state }, { format: 3, purpose: "ordinary", state: "prepared" });
     assert.deepEqual(witnessIdentity(prepared.base), witnessIdentity(seeded)); assert.notEqual(prepared.nextEpoch, prepared.base.epoch);
@@ -794,13 +811,18 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     assert.deepEqual(records(key), ["completed"], "The completion committed and the latched fence refused its repair to unknown.");
     const [threadId, ...others] = threads(body.title); assert(threadId); assert.deepEqual(others, []);
     const witnessBytes = await readFile(witnessFile());
+    retainedRecord = idempotencyRecords(key);
     const latched = await write(body, key);
-    assert.notEqual(latched.status, 200, "The latched owner refuses the same request.");
+    // The latched owner cannot read the record either; the refusal is the generic one, before any effect.
+    assert.deepEqual(latched, { status: 500, body: { error: { category: "internal", status: 500, reason: "unexpected_failure", retry: "none", effect: null } } },
+      "The latched owner refuses the same request.");
     assert.deepEqual(threads(body.title), [threadId], "No second effect."); assert.deepEqual(records(key), ["completed"]);
+    assert.deepEqual(idempotencyRecords(key), retainedRecord, "The latched owner changed no record.");
     assert.deepEqual(await readFile(witnessFile()), witnessBytes, "The latched owner publishes nothing more.");
     await killController();
     fenceRecovery.lostConfirmation = { uncertain: uncertain.body.error, latchedRetry: { status: latched.status, error: latched.body.error ?? null },
-      faultHits: 1, witness: "prepared", checkpoint: "E1", record: "completed", threads: 1, ended: "SIGKILL" };
+      faultHits: 1, fencedBy: "schema 55 operation_idempotency triggers only (the fixture trigger writes nothing)", authorityUnchanged: true,
+      witness: "prepared", checkpoint: "E1", record: "completed", repairToUnknown: "refused by the latch", threads: 1, ended: "SIGKILL" };
   });
   await step("s1-3-inspection-reports-prepared-and-publishes-nothing", async () => {
     const files = await sourceFiles();
@@ -835,12 +857,14 @@ async function preparedRecoveryAcceptance({ agentToken }) {
       assert.deepEqual(await api({}), { status: 401, body: operationRefusal("credential_required") });
       assert.deepEqual(await api({ Authorization: `Bearer ${agentToken}` }), { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
       assert.deepEqual(threads(body.title), [threadId], "Denied callers wrote nothing.");
+      assert.deepEqual(idempotencyRecords(key), retainedRecord, "Neither the recovery nor the replays rewrote the record or moved its expiry.");
     } finally { await stop(); }
     assert.equal(observe(db => db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'wtc_fixture%'").get().n), 0, "The fixture trigger was TEMP only.");
     assert.equal((await witnessPayload()).state, "confirmed");
     fenceRecovery.recovery = { opening: "uninstrumented ordinary start", confirmed: "prepared E1", authorityKept: true, replay: { status: 200, sameThread: true, threads: 1 },
-      fingerprint: "idempotency_conflict", denied: ["credential_required", "resource_not_found"], persistentSchemaChange: false };
+      fingerprint: "idempotency_conflict", denied: ["credential_required", "resource_not_found"], recordUnchanged: true, persistentSchemaChange: false };
   });
+  return { controlKey, key, body, threads };
 }
 /**
  * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
@@ -1315,14 +1339,20 @@ try {
     assert.equal((await invalid.call("/api/auth/two-factor/verify-totp", { code: code() })).status, 429);
     await stop();
   });
-  await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
+  const retained = await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
   await step("raw-database-rollback-fence-and-protected-recovery", async () => {
     const backup = join(root, "rollback.sqlite3"); const db = new native.Database(join(data, "state.sqlite3"), { readonly: true }); try { await db.backup(backup); } finally { db.close(); }
     await json(currentCli, ["auth", "provider", "recover", "--principal-id", oldOwner.principalId, "--input-stdin"], {}, { newPassword: replacement });
     await cp(backup, join(data, "state.sqlite3")); await rm(join(data, "state.sqlite3-wal"), { force: true }); await rm(join(data, "state.sqlite3-shm"), { force: true });
+    // S1-4: the restored image still holds both completed keys of the S1-3 flow; the explicit quarantine invalidates them.
+    const surviving = () => [retained.controlKey, retained.key].map(key => idempotencyRecords(key).map(({ state, retained: kept }) => ({ state, retained: kept })));
+    assert.deepEqual(surviving(), [[{ state: "completed", retained: 1 }], [{ state: "completed", retained: 1 }]], "The restored image holds both completed keys.");
     await fenceRefusal(currentCli, ["auth", "status"], "security_fence_recovery_required");
     const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
     await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", "better-auth"]);
+    assert.deepEqual(surviving(), [[{ state: "unknown", retained: 0 }], [{ state: "unknown", retained: 0 }]], "The quarantine turned every surviving completed key into unknown without its result.");
+    assert.equal(observe(db => db.prepare("SELECT count(*) n FROM operation_idempotency WHERE state<>'unknown' OR result_json IS NOT NULL").get().n), 0,
+      "No record keeps a replayable result after the quarantine.");
     // The resumed database needs the upgrade again before any credential recovery.
     assert.deepEqual(await refusal(currentCli, ["auth", "status"]), UPGRADE_REQUIRED);
     // The quarantine cleared every parent; the operator accepts the same links again (link rows are never changed).
@@ -1346,7 +1376,15 @@ try {
       await repositoryReads("api-cookie/better-auth/admin-after-rollback-recovery", (operation, input) => recovered.call(`/api/operations/${operation}`, input), true);
     }
     for (const agent of new Set([oldAgentCredential, currentAgentCredential])) await knowledgeCredentialRejected(agent.token, knowledge.id);
+    // The same operator, key and input after the quarantine: outcome unknown, never the pre-recovery result and never a second run.
+    const [threadId] = retained.threads(retained.body.title);
+    const afterQuarantine = await socketOperation("knowledge.create_thread", retained.body, { "Idempotency-Key": retained.key });
+    assert.deepEqual(afterQuarantine, { status: 409, body: { error: { category: "outcome_unknown", status: 409, reason: "previous_attempt_outcome_unknown", retry: "inspect_first", effect: "unknown" } } },
+      "A surviving key answers outcome_unknown after the explicit recovery.");
+    assert.deepEqual(retained.threads(retained.body.title), [threadId], "No second thread after the quarantine.");
     await stop();
+    fenceRecovery.quarantine = { path: "restored earlier image, auth fence resume, upgrade inspect, upgrade apply", survivingKeys: 2, before: "completed",
+      afterResume: "unknown without result", replayableRecords: 0, retry: afterQuarantine.body.error, threads: 1 };
     const principals = observe(db => db.prepare("SELECT id,kind,status FROM remote_principals WHERE kind='owner'").all()); assert.deepEqual(principals, [before.principal]);
     assert.equal(observe(db => db.prepare("SELECT title FROM knowledge_tasks WHERE id=?").get(task.value.id).title), "Old history");
   });

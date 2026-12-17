@@ -1,4 +1,4 @@
-// Trusted fixture preload only (installed-artifact acceptance, S1-3): arm one test-only security-fence
+// Trusted fixture preload only (installed-artifact acceptance, S1-3 and S1-4): arm one test-only security-fence
 // fault in one installed CLI process. Production code has no hook. The parent runs the installed CLI
 // itself as the Node entry point and preloads this module only in a faulted child:
 //
@@ -11,10 +11,12 @@
 //
 // fixture JSON: { packageRoot, evidence, fault, idempotencyKey? }; no secrets.
 //   fault "lost-confirmation": a TEMP trigger on this process's own writable connection (never persisted)
-//     arms the fault when the completion of `idempotencyKey` updates its operation_idempotency record to
-//     `completed`, and touches the existing fenced `authentication` settings row in that same transaction
-//     without changing it. The fence then announces and prepares E1 and COMMITs; the publication of the
-//     confirmed witness that follows fails once, before its rename. Nothing else is changed.
+//     observes exactly one transition, the completion of `idempotencyKey` (its operation_idempotency record
+//     from `started` to `completed`), and only arms the fault: it writes nothing. The schema 55 fence
+//     triggers on operation_idempotency alone make that completion an owned fenced transaction (S1-4): the
+//     fence announces and prepares its E1 and COMMITs; the publication of the confirmed witness that follows
+//     fails once, before its rename. A missing table trigger would leave nothing to announce, and the
+//     parent's assertions of a prepared E1 would fail.
 //   fault "kill-after-announcement": SIGKILL this process right after the rename that publishes the first
 //     announced witness, before the fsync of the witness directory that follows that rename. Where the
 //     command's own work stood at that moment is not inferred here: the parent proves from the database
@@ -70,9 +72,10 @@ if (input.fault === "lost-confirmation") {
         record({ fault: input.fault, armed: true });
         return 1;
       });
+      // Observation only: the body selects the arming function and changes no row.
       prepare.call(this, `CREATE TEMP TRIGGER wtc_fixture_lost_confirmation AFTER UPDATE OF state ON operation_idempotency
         WHEN NEW.state='completed' AND OLD.state='started' AND NEW.idempotency_key='${input.idempotencyKey}'
-        BEGIN SELECT wtc_fixture_arm_lost_confirmation(); UPDATE controller_settings SET updated_at=updated_at WHERE key='authentication'; END`).run();
+        BEGIN SELECT wtc_fixture_arm_lost_confirmation(); END`).run();
       record({ fault: input.fault, trigger: "temp" });
     }
     return prepare.call(this, source);
