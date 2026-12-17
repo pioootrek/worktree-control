@@ -33,23 +33,25 @@ function insert(database: Database.Database, change: Row = {}) {
 }
 
 describe("schema step 53: operation idempotency records", () => {
-  it("is the supported version: the default target, ceiling and upgrade target, with its name, checksum and structural step", () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(53);
+  it("is an explicit target below the supported 54, with its name, checksum and structural step", () => {
+    // Step 54 is the supported version; it is pinned in fence-epoch-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(54);
     expect(OPERATION_IDEMPOTENCY_VERSION).toBe(53);
-    expect(schemaTarget()).toBe(53);
-    expect(upgradeTarget()).toBe(53);
+    expect(schemaTarget(53)).toBe(53);
+    expect(upgradeTarget(53)).toBe(53);
     expect(operationIdempotencyMigration.name).toBe("operation-idempotency-structure");
     expect(operationIdempotencyChecksum).toBe(createHash("sha256").update(`53\0operation-idempotency-structure\0${operationIdempotencyMigration.sql}`).digest("hex"));
     expect(structuralSteps(49, 53).map(step => step.version)).toEqual([50, 51, 52, 53]);
     expect(structuralSteps(52, 53)).toEqual([{ version: 53, name: operationIdempotencyMigration.name, checksum: operationIdempotencyChecksum }]);
     // The table adds no trigger: it is not covered by the security fence.
     expect(schemaTriggersAt(53)).toEqual(schemaTriggersAt(52));
-    expect(() => schemaTarget(54)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(55)).toThrow("Unsupported schema target.");
   });
 
-  it("is created fresh at 53 with its exact text and indexes, and recorded with its checksum", () => {
-    const database = at();
+  it("is created fresh at 53 and at the default with its exact text and indexes, and recorded with its checksum", () => {
+    const database = at(53);
     expect(inspectSchema(database)).toEqual({ version: 53, fresh: false });
+    expect(sql(at(), "operation_idempotency")).toBe(sql(database, "operation_idempotency"));
     expect(`${sql(database, "operation_idempotency")};\n${sql(database, "operation_idempotency_principal")};\n${sql(database, "operation_idempotency_expiry")};`)
       .toBe(operationIdempotencyMigration.sql);
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=53").get()).toEqual({ name: operationIdempotencyMigration.name, checksum: operationIdempotencyChecksum });
@@ -90,11 +92,14 @@ describe("schema step 53: operation idempotency records", () => {
     expect(() => initializeSchema(database, false, undefined, { acts: () => { throw new Error("act failed"); } })).toThrow("act failed");
     expect(inspectSchema(database)).toEqual({ version: 52, fresh: false });
     expect(sql(database, "operation_idempotency")).toBeUndefined();
-    initializeSchema(database, false, current => { inspectSchema(current); });
+    initializeSchema(database, false, current => { inspectSchema(current, 53); }, { target: 53 });
     expect(inspectSchema(database)).toEqual({ version: 53, fresh: false });
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 52", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 54", () => {
+    const at53 = at(53);
+    rewindOperationIdempotency(at53);
+    expect(inspectSchema(at53, 52)).toEqual({ version: 52, fresh: false });
     const database = at();
     rewindOperationIdempotency(database);
     expect(inspectSchema(database, 52)).toEqual({ version: 52, fresh: false });

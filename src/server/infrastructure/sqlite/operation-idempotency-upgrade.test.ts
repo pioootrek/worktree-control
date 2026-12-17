@@ -17,9 +17,9 @@ import type { UpgradeError } from "./upgrade-contract";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
 
 /**
- * D1b decision 1: the upgrade source matrix at target 53. The released 49 is
- * the supported source; a database completed at an intermediate schema (50 to
- * 52, built only by unreleased integration builds) is refused before any
+ * D1b decision 1: the upgrade source matrix, at the supported target 54 since
+ * S1-2. The released 49 is the supported source; a database completed at an
+ * intermediate schema (50 to 53, built only by unreleased integration builds) is refused before any
  * proposal, plan file or backup; a pending marker keeps its proposal and an
  * untrusted fence its next step.
  */
@@ -52,15 +52,15 @@ function resumeAt(paths: AppPaths, target: number) {
   return maintainSqliteSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" }, HANDOFF, target);
 }
 
-describe("the upgrade to 53", () => {
-  it("takes the released 49 through inspect and apply to 53 once, with the bound backup, marker and plan hash, and reports a repeated apply as applied", async () => {
+describe("the upgrade to 54", () => {
+  it("takes the released 49 through inspect and apply to 54 once, with the bound backup, marker and plan hash, and reports a repeated apply as applied", async () => {
     const paths = installation(), calls = { count: 0 };
     createFencedAt49(paths.databasePath);
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 53, marker: "absent" });
-    expect(inspection.plan!.steps.map(step => step.version)).toEqual([50, 51, 52, 53]);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 54, marker: "absent" });
+    expect(inspection.plan!.steps.map(step => step.version)).toEqual([50, 51, 52, 53, 54]);
     const result = await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls));
-    expect(result).toMatchObject({ state: "current", alreadyApplied: false, planHash: inspection.planHash, schemaVersion: 53, planRemoved: true });
+    expect(result).toMatchObject({ state: "current", alreadyApplied: false, planHash: inspection.planHash, schemaVersion: 54, planRemoved: true });
     expect(calls.count).toBe(1);
     expect(raw(paths, database => database.prepare("SELECT state,plan_hash FROM upgrade_marker").get())).toEqual({ state: "complete", plan_hash: inspection.planHash });
     expect(raw(paths, database => database.prepare("SELECT count(*) FROM operation_idempotency").pluck().get())).toBe(0);
@@ -71,7 +71,7 @@ describe("the upgrade to 53", () => {
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 
-  it.each([50, 51, 52])("refuses a trusted database completed at %i before any proposal, plan file or backup", async source => {
+  it.each([50, 51, 52, 53])("refuses a trusted database completed at %i before any proposal, plan file or backup", async source => {
     const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, source);
     const before = bytes(paths);
@@ -90,15 +90,19 @@ describe("the upgrade to 53", () => {
     expect(inspectSqliteUpgrade(paths, source)).toMatchObject({ state: "current" });
   }, CYCLE);
 
-  it("keeps the proposal of a pending 52 (no unexpected grants) and applies it to 53", async () => {
+  it.each([[52, [53, 54]], [53, [54]]] as const)("keeps the proposal of a pending %i (no unexpected grants) and applies it to 54", async (source, steps) => {
     const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 52);
-    expect(resumeAt(paths, 52)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 52 });
+    createFencedDatabase(paths.databasePath, source);
+    expect(resumeAt(paths, source)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: source });
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 52, target: 53, marker: "pending" });
-    expect(inspection.plan!.steps.map(step => step.version)).toEqual([53]);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 53 });
-    expect(version(paths)).toBe(53);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: source, target: 54, marker: "pending" });
+    expect(inspection.plan!.steps.map(step => step.version)).toEqual(steps);
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 54 });
+    expect(version(paths)).toBe(54);
+    // The ordinary store opens the result, and a fenced write commits under one transaction epoch.
+    const store = new SqliteStateStore(paths.databasePath);
+    try { store.addProject({ name: "After", repositoryPath: join(paths.dataDirectory, "..", "repo"), port: 3456, executable: "pnpm", args: ["dev"] }); } finally { store.close(); }
+    new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 
   it("keeps the unexpected-grants refusal of a pending 52", async () => {

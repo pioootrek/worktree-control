@@ -218,12 +218,13 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     SecurityFence.beginMaintenance(databasePath, runReceipt, command.action === "resume" ? new Date().toISOString() : null,ownerId);
     const database = owner.enableWrites();
     configureDurability(database);
-    SecurityFence.registerMaintenanceObserver(databasePath,database,runReceipt);
+    SecurityFence.registerMaintenanceObserver(databasePath,database,runReceipt,version);
     // Resume commits the schema steps and the quarantine in ONE transaction: no
     // committed state has a current structure with the old authority intact.
+    // That transaction is the maintenance epoch owner's only one: one fresh E1.
     const mode = command.action === "resume" ? command.mode : undefined;
-    initializeSchema(database, owner.inspection.fresh, current => inspectSchema(current, version),
-      mode ? { target: version, acts: current => quarantineAuthority(current, runReceipt, mode, version) } : { target: version });
+    SecurityFence.maintenanceTransaction(database, () => initializeSchema(database, owner!.inspection.fresh, current => inspectSchema(current, version),
+      mode ? { target: version, acts: current => quarantineAuthority(current, runReceipt, mode, version) } : { target: version }));
     if (mode) committed = true;
     assertDurability(database);
     validateDatabase(database,version);

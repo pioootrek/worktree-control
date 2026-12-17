@@ -2,13 +2,14 @@ import { SECURITY_TABLES, securityTriggers } from "./security-fence-migration";
 import { UPGRADE_MARKER_SECURITY_TABLES, upgradeMarkerTriggers } from "./upgrade-marker-migration";
 import { PROJECT_MAPPING_SECURITY_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "./mapping-structure-migration";
 import { ACCOUNT_GRANTS_SECURITY_TABLES, accountGrantsFenceTriggers, accountGrantsTriggers } from "./account-grants-migration";
+import { FENCE_EPOCH_VERSION, fenceEpochTriggers } from "./fence-epoch-migration";
 
 type Trigger = { name: string; sql: string };
 
 /**
  * Fence coverage per schema step: the frozen schema-49 list first, then each
- * later step's own additions. The expected triggers of a database are those of
- * every entry up to its version.
+ * later step's own additions. A step adds tables and their triggers; it never
+ * names a trigger an earlier step created.
  */
 export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonly string[]; triggers: ReadonlyArray<Trigger> }> = [
   { version: 49, tables: SECURITY_TABLES, triggers: securityTriggers },
@@ -18,10 +19,21 @@ export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonl
 ];
 
 /**
+ * Replacements of fence triggers by name. From its version on, a replacement
+ * is the one effective definition of a trigger an earlier coverage step
+ * created; below it, the historical definition stays exactly as it was. A
+ * replacement adds no name and removes none. Step 54 gives every fence
+ * trigger the transaction epoch (`fence-epoch-migration.ts`).
+ */
+export const SECURITY_REPLACEMENTS: ReadonlyArray<{ version: number; triggers: ReadonlyArray<Trigger> }> = [
+  { version: FENCE_EPOCH_VERSION, triggers: fenceEpochTriggers },
+];
+
+/**
  * Triggers other than the fence's, per schema step (none before 51): the
  * project-mapping stamping, immutability and append-only guards (51) and the
  * account grants' insert and immutability guards (52). Together
- * with {@link SECURITY_COVERAGE} they are every trigger a database of that
+ * with the effective fence coverage they are every trigger a database of that
  * version has, and recognition accepts no other.
  */
 export const STEP_TRIGGERS: ReadonlyArray<{ version: number; triggers: ReadonlyArray<Trigger> }> = [
@@ -29,12 +41,41 @@ export const STEP_TRIGGERS: ReadonlyArray<{ version: number; triggers: ReadonlyA
   { version: 52, triggers: accountGrantsTriggers },
 ];
 
-export function securityTriggersAt(version: number): Trigger[] {
-  return SECURITY_COVERAGE.filter(step => step.version <= version).flatMap(step => [...step.triggers]);
+/**
+ * The effective fence triggers of a database at `version`, each with the step
+ * whose definition is in effect: the coverage of every step up to `version`,
+ * in its order, with every replacement up to `version` applied by name.
+ * Throws when a coverage step repeats a name or a replacement names a trigger
+ * that is not covered, so a later step can neither append a duplicate nor
+ * replace nothing.
+ */
+function effectiveFenceTriggers(version: number): Array<Trigger & { step: number }> {
+  const triggers = new Map<string, Trigger & { step: number }>();
+  for (const step of SECURITY_COVERAGE) {
+    if (step.version > version) continue;
+    for (const trigger of step.triggers) {
+      if (triggers.has(trigger.name)) throw new Error(`Duplicate fence trigger ${trigger.name}.`);
+      triggers.set(trigger.name, { ...trigger, step: step.version });
+    }
+  }
+  for (const step of SECURITY_REPLACEMENTS) {
+    if (step.version > version) continue;
+    const names = new Set<string>();
+    for (const trigger of step.triggers) {
+      if (!triggers.has(trigger.name) || names.has(trigger.name)) throw new Error(`Fence trigger replacement ${trigger.name} does not replace exactly one trigger.`);
+      names.add(trigger.name);
+      triggers.set(trigger.name, { ...trigger, step: step.version });
+    }
+  }
+  return [...triggers.values()];
 }
 
-/** Every trigger of a database at `version`, with the step that adds it: fence coverage first. */
+export function securityTriggersAt(version: number): Trigger[] {
+  return effectiveFenceTriggers(version).map(({ name, sql }) => ({ name, sql }));
+}
+
+/** Every trigger of a database at `version`, with the step whose definition it has: fence coverage first. */
 export function schemaTriggersAt(version: number): Array<Trigger & { step: number }> {
-  return [...SECURITY_COVERAGE, ...STEP_TRIGGERS].filter(step => step.version <= version)
-    .flatMap(step => step.triggers.map(trigger => ({ ...trigger, step: step.version })));
+  return [...effectiveFenceTriggers(version), ...STEP_TRIGGERS.filter(step => step.version <= version)
+    .flatMap(step => step.triggers.map(trigger => ({ ...trigger, step: step.version })))];
 }

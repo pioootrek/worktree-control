@@ -59,12 +59,12 @@ function effect(counter: { runs: number }): MutationOperation<{ note: string }, 
 async function recover(paths: AppPaths): Promise<void> {
   expect(code(() => new SqliteStateStore(paths.databasePath).close())).toBe("security_fence_recovery_required");
   const status = maintainSecurityFence(paths, { action: "inspect" });
-  expect(maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 53 });
+  expect(maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 54 });
   expect(code(() => new SqliteStateStore(paths.databasePath).close())).toBe("upgrade_required");
   const inspection = inspectUpgrade(paths);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 53, target: 53, marker: "pending" });
+  expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 54, target: 54, marker: "pending" });
   expect(await applyUpgrade(paths, { expect: inspection.planHash! }, { directory: join(paths.dataDirectory, "..", "maintenance"), applicationVersion: "test" }))
-    .toMatchObject({ state: "current", schemaVersion: 53 });
+    .toMatchObject({ state: "current", schemaVersion: 54 });
 }
 
 describe("retained outcomes across a recovery", () => {

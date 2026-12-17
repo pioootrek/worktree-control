@@ -9,6 +9,8 @@ import type { z } from "zod";
 import { durableJson, privateDirectory, privateBoundedFileReader, readPrivateBoundedFile, syncDirectory, validateSensitivePath } from "../../private-storage";
 import { envelope, hash, policySchema, upgradeSchema, type FenceRecord as Record } from "./security-fence-record";
 import { getOwnedRestoreStatus } from "./restore-recovery";
+import { FENCE_EPOCH_FUNCTION, FENCE_EPOCH_VERSION } from "./fence-epoch-migration";
+import { statementControl, batchHasTransactionControl, type TransactionControl } from "./transaction-control";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
@@ -100,26 +102,138 @@ function publish(database: string, payload: Record): void {
   durableJson(witnessPath(database), { payload, sha256: hash(payload) });
 }
 
+/** What one facade call runs, so the transaction owner can interpret what it observes. */
+export type SqliteOperation =
+  /** Compiles a statement and runs nothing. */
+  | { kind: "prepare" }
+  /** One prepared statement; its source names any transaction control it performs. */
+  | { kind: "statement"; source: string }
+  /** A batch (`exec`); a batch with transaction control is refused before it runs. */
+  | { kind: "batch"; source: string }
+  /** A pragma: never wrapped in a transaction, never a fenced effect. */
+  | { kind: "pragma" }
+  /** A cleanup rollback of the open transaction (a borrow left it open). */
+  | { kind: "rollback" };
+export type SqliteTransactionMode = "deferred" | "immediate" | "exclusive";
+
 /** Synchronous boundary shared by every core statement, transaction and provider statement. */
 export interface SqliteExecutionBoundary {
   assert(): void;
-  execute<T>(operation: () => T, readonly: boolean): T;
+  /** `operation` is one facade call; omitted, `kind` is a statement without transaction control. */
+  execute<T>(operation: () => T, readonly: boolean, kind?: SqliteOperation): T;
+  /** A transaction function: an owned explicit transaction, or a savepoint inside the open one. */
+  transaction<T>(mode: SqliteTransactionMode, body: () => T): T;
 }
 
+export type FenceTransactionReason = "unowned" | "autocommit" | "ended" | "committing" | "commit_failed" | "batch_control";
+/**
+ * A fenced execution refused before or instead of its effect, because it
+ * would break the one-transaction protocol: a write outside an owned explicit
+ * transaction, a statement after its transaction ended inside the same call,
+ * an application statement while COMMIT runs or after it failed, or a batch
+ * with transaction control. It carries no SQL, parameter or path.
+ */
+export class FenceTransactionError extends Error {
+  constructor(readonly reason: FenceTransactionReason) {
+    super(`The security fence refused SQLite execution outside its transaction protocol (${reason}).`);
+    this.name = "FenceTransactionError";
+  }
+}
+
+/** How an owned transaction ended, as its live owner observed it. */
+type Outcome = "committed" | "rolled_back" | "ambiguous";
+/**
+ * The owner of one explicit SQLite transaction. `epoch` is its E1, chosen at
+ * the transaction's first fenced effect; every fenced row of the transaction
+ * writes it. `phase` is `committing` while COMMIT (or RELEASE) runs,
+ * `commit_failed` after a COMMIT failed with the transaction still active
+ * (only a rollback or a read may follow) and `ended` once the transaction is
+ * gone, with the outcome the owner observed.
+ */
+interface TransactionOwner {
+  epoch: string | null;
+  phase: "open" | "committing" | "commit_failed" | "ended";
+  outcome: Outcome | null;
+}
+const STATEMENT: SqliteOperation = { kind: "statement", source: "" };
+const isThenable = (value: unknown): value is PromiseLike<unknown> => !!value && typeof (value as { then?: unknown }).then === "function";
+const freshEpoch = (previous: string) => { let epoch: string; do { epoch = randomBytes(32).toString("hex"); } while (epoch === previous); return epoch; };
+const controlOf = (kind: SqliteOperation): TransactionControl => kind.kind === "statement" ? statementControl(kind.source) : kind.kind === "rollback" ? "rollback" : null;
+/** Whether the step-54 triggers (the transaction epoch) are in this database. Older ones call the legacy function. */
+const hasEpochTriggers = (database: Database.Database) => Boolean(database.prepare(`SELECT 1 FROM schema_migrations WHERE version=${FENCE_EPOCH_VERSION}`).get());
+
+/**
+ * The maintenance and upgrade counterpart of the ordinary owner, for the
+ * explicit offline schema transaction (which runs on the raw connection, after
+ * this run's pending witness): one fresh E1 for the one transaction it is
+ * armed for. Outside {@link SecurityFence.maintenanceTransaction}, outside an
+ * explicit transaction or after it was used once, the epoch function refuses.
+ */
+class MaintenanceEpoch {
+  #armed = false;
+  #used = false;
+  /** E0: the checkpoint the first fenced row of the transaction observed. */
+  #base: string | null = null;
+  #epoch: string | null = null;
+  constructor(private readonly database: Database.Database, legacy: boolean) {
+    database.function(FENCE_EPOCH_FUNCTION, (observed: unknown) => this.#next(observed));
+    // A target below step 54 keeps the historical triggers, whose observer is a no-op here as before.
+    if (legacy) database.function("worktree_security_pending", () => { this.#next(null); return 0; });
+  }
+  #next(observed: unknown): string {
+    if (!this.#armed || !this.database.inTransaction) throw new FenceTransactionError("unowned");
+    // The historical observer (below step 54) only announces; its value is unused.
+    if (observed === null) return this.#epoch ??= randomBytes(32).toString("hex");
+    if (typeof observed !== "string") throw new SecurityFenceError("security_fence_recovery_required");
+    // The first fenced row observes E0 and chooses an E1 that differs from it;
+    // every later row must observe E0 (before) or this E1 (after), nothing else.
+    if (this.#base === null) { this.#base = observed; this.#epoch = freshEpoch(observed); }
+    else if (observed !== this.#base && observed !== this.#epoch) throw new SecurityFenceError("security_fence_recovery_required");
+    return this.#epoch!;
+  }
+  run<T>(transaction: () => T): T {
+    if (this.#used || this.database.inTransaction) throw new FenceTransactionError("unowned");
+    this.#used = this.#armed = true;
+    try { return transaction(); }
+    finally { this.#armed = false; }
+  }
+}
+const maintenanceEpochs = new WeakMap<Database.Database, MaintenanceEpoch>();
+
 export class SecurityFence implements SqliteExecutionBoundary {
+  /** True while the current transaction has a published pending witness (its first fenced effect ran). */
   private pending = false;
   private failed = false;
   private readonly inode: { dev: number; ino: number };
   private readonly readCurrent:()=>Record;
   private images:string;
+  /** The owner of the open transaction, from its BEGIN until the owner settles it. */
+  #owner: TransactionOwner | null = null;
+  /** Nesting of facade calls: only the outermost call (depth 0 on entry) settles an ended transaction. */
+  #depth = 0;
+  /** Step 54 or above: every fenced row writes the owner's E1. Below it the historical triggers write random epochs. */
+  readonly #epochTriggers: boolean;
+  readonly #sql: { begin: { readonly [mode in SqliteTransactionMode]: Database.Statement }; commit: Database.Statement; rollback: Database.Statement;
+    savepoint: Database.Statement; release: Database.Statement; rollbackTo: Database.Statement };
   private constructor(private readonly path: string, private readonly database: Database.Database, private record: Record) {
     const {dev,ino} = lstatSync(path); this.inode = {dev,ino};
     this.images=imageStamp(path);
     const reader=privateBoundedFileReader(witnessPath(path),4096);
     this.readCurrent=()=>decode(path,reader());
-    // Runs from fixed BEFORE triggers on this same connection. The callback
-    // performs no SQL and publishes before SQLite changes an authority row.
-    database.function("worktree_security_pending",()=>{if(!this.pending)this.beginWrite();return 0;});
+    this.#sql = {
+      begin: { deferred: database.prepare("BEGIN DEFERRED"), immediate: database.prepare("BEGIN IMMEDIATE"), exclusive: database.prepare("BEGIN EXCLUSIVE") },
+      commit: database.prepare("COMMIT"), rollback: database.prepare("ROLLBACK"),
+      savepoint: database.prepare("SAVEPOINT worktree_fence"), release: database.prepare("RELEASE worktree_fence"), rollbackTo: database.prepare("ROLLBACK TO worktree_fence"),
+    };
+    // Runs from fixed BEFORE triggers on this same connection, inside SQLite's
+    // step: the callback performs no SQL (the connection is busy) and publishes
+    // the pending witness before SQLite changes the first authority row.
+    database.function(FENCE_EPOCH_FUNCTION, (observed: unknown) => this.#epochFor(observed, false));
+    // A database below step 54 (only an explicit lower target) keeps the
+    // historical triggers: they announce through the same owner and write
+    // their own random epochs.
+    this.#epochTriggers = hasEpochTriggers(database);
+    if (!this.#epochTriggers) database.function("worktree_security_pending", () => { this.#epochFor(null, true); return 0; });
   }
   /** Called on the READONLY inspected database before enabling writes or migrating. */
   static inspect(path: string, database: Database.Database, fresh: boolean): void {
@@ -167,10 +281,31 @@ export class SecurityFence implements SqliteExecutionBoundary {
     publish(path,{format:1,binding:binding(path),installation:randomBytes(32).toString("hex"),epoch:randomBytes(32).toString("hex"),
       state:"pending",file:fileIdentity(path),policy:{mode:"token",generation:0},owner,restore:restore(path),receipt,recoveredAt});
   }
-  static registerMaintenanceObserver(path:string,database:Database.Database,receipt:string):void {
+  /**
+   * Registers the maintenance epoch adapter on the connection reopened for
+   * writing, after this run's pending witness. `target` is the run's schema
+   * target: below step 54 the historical triggers keep their no-op observer.
+   * The adapter answers only inside {@link maintenanceTransaction}.
+   */
+  static registerMaintenanceObserver(path:string,database:Database.Database,receipt:string,target:number=FENCE_EPOCH_VERSION):void {
     const record=read(path);
     if(!record || record.state!=="pending" || record.receipt!==receipt)throw new SecurityFenceError("security_fence_recovery_required");
-    database.function("worktree_security_pending",()=>0);
+    maintenanceEpochs.set(database,new MaintenanceEpoch(database,target<FENCE_EPOCH_VERSION));
+  }
+  /**
+   * Runs the one explicit schema transaction of a maintenance or upgrade run
+   * (`initializeSchema`, with its acts) with one fresh E1. The adapter
+   * registered by {@link registerMaintenanceObserver} or
+   * {@link registerUpgradeObserver} is required and used once; nothing
+   * falls back to an unowned write.
+   */
+  static maintenanceTransaction<T>(database:Database.Database,transaction:()=>T):T {
+    const epoch=maintenanceEpochs.get(database);
+    if(!epoch)throw new FenceTransactionError("unowned");
+    maintenanceEpochs.delete(database);
+    const result=epoch.run(transaction);
+    if(database.inTransaction)throw new FenceTransactionError("ended");
+    return result;
   }
   /** Only the protected offline maintenance composition calls this after migration/quarantine. */
   static maintenanceReceipt(path: string, database: Database.Database, receipt: string, phase: "pending" | "confirmed"): void {
@@ -207,7 +342,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * the pending witness copied), policy, owner and restore. Only then is the
    * observer registered. Nothing here writes.
    */
-  static registerUpgradeObserver(path: string, database: Database.Database, receipt: string): void {
+  static registerUpgradeObserver(path: string, database: Database.Database, receipt: string, target: number = FENCE_EPOCH_VERSION): void {
     try {
       const record = read(path);
       if (!record || record.state !== "pending" || record.format !== 2 || record.upgrade.receipt !== receipt) throw new Error();
@@ -215,7 +350,7 @@ export class SecurityFence implements SqliteExecutionBoundary {
       if (hash(record.file) !== hash(fileIdentity(path)) || record.installation !== point.installation || record.epoch !== point.epoch
         || hash(record.policy) !== hash(policy(database)) || record.owner !== ownerIdentity(database) || record.restore !== restore(path)) throw new Error();
     } catch { throw new SecurityFenceError("security_fence_recovery_required"); }
-    database.function("worktree_security_pending", () => 0);
+    maintenanceEpochs.set(database, new MaintenanceEpoch(database, target < FENCE_EPOCH_VERSION));
   }
   /** The upgrade's counterpart of {@link maintenanceReceipt}: the witness of the
    * upgraded database, keeping the earlier recovery receipt and this run's upgrade.
@@ -251,58 +386,300 @@ export class SecurityFence implements SqliteExecutionBoundary {
       }
     } catch { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required"); }
   }
-  execute<T>(operation: () => T, readonly: boolean): T {
+  /**
+   * One facade call. The outermost call (no other call running) is the
+   * write boundary: it is admitted by `assert`, and a write that no
+   * transaction holds yet gets its own explicit transaction, which this call
+   * owns and commits. A statement inside an open transaction joins its owner,
+   * and a provider's BEGIN opens an owner for its later statements. Only the
+   * outermost call settles a transaction that ended: it confirms a committed
+   * E1, proves a rollback before confirming E0, and latches an outcome it
+   * cannot prove. A nested call (inside a transaction function) never settles
+   * one, and nothing writes once its transaction ended inside the outer call.
+   */
+  execute<T>(operation: () => T, readonly: boolean, kind: SqliteOperation = STATEMENT): T {
+    if (this.#depth > 0) return this.#nested(operation, readonly, kind);
+    this.#enter();
+    if (kind.kind === "batch" && batchHasTransactionControl(kind.source)) throw new FenceTransactionError("batch_control");
+    const control = controlOf(kind), owner = this.#owner;
+    // After a failed COMMIT that left the transaction active, only a rollback or a read may run.
+    if (owner?.phase === "commit_failed" && control !== "rollback" && !(readonly && control === null)) throw new FenceTransactionError("commit_failed");
+    if (!readonly) { assertDurability(this.database); this.images = imageStamp(this.path); }
+    if (!owner && !readonly && kind.kind !== "pragma" && control === null) return this.#settled(() => this.#own("immediate", operation));
+    return this.#settled(() => this.#observe(operation, control));
+  }
+  /** A transaction function: the outermost one owns an explicit transaction; inside an open one it is a savepoint. */
+  transaction<T>(mode: SqliteTransactionMode, body: () => T): T {
+    if (this.#depth > 0) {
+      if (!this.database.inTransaction) throw new FenceTransactionError(this.#owner ? "ended" : "autocommit");
+      return this.#nested(() => this.#savepoint(body), true, STATEMENT);
+    }
+    this.#enter();
+    const owner = this.#owner;
+    if (owner?.phase === "commit_failed") throw new FenceTransactionError("commit_failed");
+    if (owner) return this.#settled(() => this.#observe(() => this.#savepoint(body), null));
+    assertDurability(this.database); this.images = imageStamp(this.path);
+    return this.#settled(() => this.#own(mode, body));
+  }
+  /** Admission of an outermost call: the external checks, and no transaction outside an owner. */
+  #enter(): void {
     this.assert();
-    if(!readonly){assertDurability(this.database);this.images=imageStamp(this.path);}
-    let result: T;
-    try { result = operation(); }
-    catch (error) {
-      if (this.failed) throw error;
-      if (this.pending && !this.database.inTransaction) {
-        const changed = checkpoint(this.database).epoch !== this.record.epoch;
-        if (changed) { this.failed = true; throw new SecurityFenceError("security_fence_pending", true); }
-        this.confirm(); // Proven rollback on the sole connection, before returning the original failure.
-      }
-      throw error;
-    } finally {
+    const owner = this.#owner;
+    if (owner && !this.database.inTransaction) {
+      // Only raw use of the connection ends a transaction unobserved.
+      if (owner.phase !== "ended") { owner.phase = "ended"; owner.outcome = "ambiguous"; }
+      this.#finish();
+    }
+    if (!this.#owner && this.database.inTransaction) { this.failed = true; throw new FenceTransactionError("unowned"); }
+  }
+  #settled<T>(operation: () => T): T {
+    try { return operation(); }
+    finally {
       // Only a completed owned execution may account for SQLite's own writes,
       // WAL creation/checkpointing or rollback. Outside changes are refused by
       // assert BEFORE the next admitted effect, even if SQLite cached its epoch.
       if(!this.failed)try{this.images=imageStamp(this.path);}catch{this.failed=true;throw new SecurityFenceError("security_fence_pending");}
     }
-    if (this.pending && !this.database.inTransaction) this.confirm();
+  }
+  /** The outermost call's own explicit transaction around `body`: BEGIN, the body, COMMIT, then settlement. */
+  #own<T>(mode: SqliteTransactionMode, body: () => T): T {
+    this.#depth = 1;
+    try {
+      this.#sql.begin[mode].run();
+      const owner: TransactionOwner = this.#owner = { epoch: null, phase: "open", outcome: null };
+      let result: T;
+      try {
+        result = body();
+        if (isThenable(result)) throw new TypeError("Transaction function cannot return a promise");
+      } catch (error) {
+        this.#abort(owner);
+        throw error;
+      }
+      // The body caught a fatal fence failure (a refused or failed publication):
+      // nothing of the transaction commits, and the latch stays.
+      if (this.failed) { this.#abort(owner); throw new SecurityFenceError("security_fence_pending"); }
+      // The body caught a failed nested COMMIT, or a statement of the body ended
+      // the transaction: the call fails, and an active transaction is rolled back
+      // (and proved) rather than committed or left open.
+      if (owner.phase !== "open" || !this.database.inTransaction) {
+        const reason = owner.phase === "commit_failed" ? "commit_failed" : "ended";
+        this.#abort(owner);
+        throw new FenceTransactionError(reason);
+      }
+      // Every application statement of the transaction has run; none may run
+      // until it ends. S1-3 publishes the prepared witness here, immediately
+      // before COMMIT.
+      owner.phase = "committing";
+      try { this.#sql.commit.run(); }
+      catch (error) {
+        // Still active: the owner may prove a rollback. Ended: COMMIT may or
+        // may not have committed, so it proves neither.
+        if (this.database.inTransaction) { owner.phase = "commit_failed"; this.#abort(owner); }
+        else { owner.phase = "ended"; owner.outcome = "ambiguous"; }
+        throw error;
+      }
+      owner.phase = "ended"; owner.outcome = "committed";
+      return result;
+    } finally {
+      this.#depth = 0;
+      this.#finish();
+    }
+  }
+  /**
+   * Ends an owned transaction after a failure with the owner's own ROLLBACK.
+   * Only a ROLLBACK that returned and left no transaction is evidence (and
+   * `#finish` still proves the base tuple). A transaction that already ended
+   * without it, or a ROLLBACK that threw (even after the native rollback ran),
+   * proves nothing: a failed rollback latches the fence and the call fails
+   * with `security_fence_pending` instead of the error that led here.
+   */
+  #abort(owner: TransactionOwner): void {
+    if (owner.phase === "ended") return;
+    owner.phase = "ended"; owner.outcome = "ambiguous";
+    if (!this.database.inTransaction) return;
+    try { this.#sql.rollback.run(); } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
+    if (this.database.inTransaction) { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
+    owner.outcome = "rolled_back";
+  }
+  #savepoint<T>(body: () => T): T {
+    this.#sql.savepoint.run();
+    let result: T;
+    try {
+      result = body();
+      if (isThenable(result)) throw new TypeError("Transaction function cannot return a promise");
+    } catch (error) {
+      // A savepoint that cannot be undone leaves an unknown transaction: latch.
+      if (this.database.inTransaction) try { this.#sql.rollbackTo.run(); this.#sql.release.run(); } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
+      throw error;
+    }
+    try { this.#sql.release.run(); } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
     return result;
   }
-  private beginWrite():void {
-    if(this.failed)throw new SecurityFenceError("security_fence_pending");
-    // No SQLite re-entry from a scalar function. All ordinary execution was
-    // admitted and checked before reaching the statement; verify external state
-    // again at the actual security row boundary.
-    try {
-      const stat=lstatSync(this.path),current=this.readCurrent();
-      if(stat.dev!==this.inode.dev || stat.ino!==this.inode.ino || hash(current)!==hash(this.record)) throw new Error();
-    } catch {
-      this.failed=true;throw new SecurityFenceError("security_fence_recovery_required");
-    }
-    this.pending = true;
-    this.record = { ...this.record, state:"pending" };
-    try { publish(this.path,this.record); } catch { this.failed=true; throw new SecurityFenceError("security_fence_pending"); }
+  /** An outermost call inside the open transaction (or opening one): run it, interpret the transition, settle. */
+  #observe<T>(operation: () => T, control: TransactionControl): T {
+    const before = this.database.inTransaction;
+    if (this.#owner && control === "commit") this.#owner.phase = "committing";
+    let result!: T, failure: unknown, threw = false;
+    this.#depth = 1;
+    try { result = operation(); } catch (error) { threw = true; failure = error; }
+    finally { this.#depth = 0; this.#transition(before, control, threw); }
+    this.#finish();
+    if (threw) throw failure;
+    return result;
   }
-  private confirm(): void {
-    let changed=false;
+  #nested<T>(operation: () => T, readonly: boolean, kind: SqliteOperation): T {
+    // A latched fence (a failed publication or rollback the body caught) runs nothing more in this call.
+    if (this.failed) throw new SecurityFenceError("security_fence_pending");
+    if (kind.kind === "batch" && batchHasTransactionControl(kind.source)) throw new FenceTransactionError("batch_control");
+    const control = controlOf(kind), before = this.database.inTransaction;
+    // Inside one outer call nothing writes or opens a transaction once none is
+    // open: a transaction that ended there never continues under its E1.
+    if (!before && (control !== null || (!readonly && kind.kind !== "pragma"))) throw new FenceTransactionError(this.#owner ? "ended" : "autocommit");
+    if (this.#owner?.phase === "committing" || this.#owner?.phase === "commit_failed") throw new FenceTransactionError(this.#owner.phase);
+    this.#liveImage();
+    if (this.#owner && control === "commit") this.#owner.phase = "committing";
+    let threw = false;
+    try { return operation(); }
+    catch (error) { threw = true; throw error; }
+    finally { this.#transition(before, control, threw); this.#restamp(); }
+  }
+  /**
+   * Before a nested statement: the same file at the path, and no change of the
+   * database or its WAL since the last owned execution accounted for it. Only
+   * file metadata, no SQL. A mismatch or a failed read latches before the
+   * statement runs, so the outer owner rolls back instead of committing.
+   */
+  #liveImage(): void {
     try {
-      const point = checkpoint(this.database); changed=point.epoch!==this.record.epoch;
-      assertDurability(this.database);
-      const next: Record = {...this.record,...point,state:"confirmed",policy:policy(this.database),owner:ownerIdentity(this.database)};
-      publish(this.path,next);
-      this.record=next; this.pending=false;
-    } catch {
-      this.failed=true;
-      // A visible confirmed rename followed by an fsync refusal must not let a
-      // later clean process accept this attempt as a recovery receipt.
-      try { publish(this.path,{...this.record,state:"pending"}); } catch { /* Keep original uncertainty; never announce success. */ }
-      throw new SecurityFenceError("security_fence_pending",changed ? true : undefined);
+      const stat = lstatSync(this.path);
+      if (stat.dev !== this.inode.dev || stat.ino !== this.inode.ino || imageStamp(this.path) !== this.images) throw new Error();
+    } catch { this.failed = true; throw new SecurityFenceError("security_fence_recovery_required"); }
+  }
+  /**
+   * After a nested statement, whether or not it threw: account for SQLite's own
+   * writes in the owned transaction (cache spills, savepoints), so the next
+   * statement never mistakes them for an outside change. A stamp that cannot
+   * be read latches; the error is `committed` only when that statement was a
+   * COMMIT the owner observed.
+   */
+  #restamp(): void {
+    if (this.failed) return;
+    try { this.images = imageStamp(this.path); }
+    catch {
+      this.failed = true;
+      const owner = this.#owner;
+      throw new SecurityFenceError("security_fence_pending", owner?.phase === "ended" && owner.outcome === "committed" ? true : undefined);
     }
+  }
+  /** What the end of one statement shows about the owned transaction. */
+  #transition(before: boolean, control: TransactionControl, threw: boolean): void {
+    const after = this.database.inTransaction, owner = this.#owner;
+    // A ROLLBACK of an open transaction that threw latches, whether or not the transaction ended.
+    if (control === "rollback" && threw && before) this.failed = true;
+    if (!before && after) {
+      // A statement (a provider's BEGIN) opened the transaction that later calls join.
+      if (!owner) this.#owner = { epoch: null, phase: "open", outcome: null };
+      return;
+    }
+    if (!owner || owner.phase === "ended") return;
+    if (before && !after) {
+      owner.phase = "ended";
+      owner.outcome = control === "commit" ? (threw ? "ambiguous" : "committed")
+        // A failed rollback that still ended the transaction proves nothing.
+        : control === "rollback" ? (threw ? "ambiguous" : "rolled_back")
+        // No ROLLBACK by the owner: SQLite ended the transaction on a statement's
+        // error (or an unrecognised statement ended it). The exception is not
+        // evidence of a rollback.
+        : "ambiguous";
+      return;
+    }
+    if (owner.phase === "committing") owner.phase = threw ? "commit_failed" : "open";
+  }
+  /** Settles an ended transaction once: confirm a commit, prove a rollback, or latch an outcome it cannot prove. */
+  #finish(): void {
+    const owner = this.#owner;
+    if (!owner || owner.phase !== "ended") return;
+    this.#owner = null;
+    // No fenced effect announced anything; a latched fence publishes nothing more.
+    if (owner.epoch === null || this.failed) return;
+    // The pending witness stays: neither a commit nor a rollback is inferred.
+    if (owner.outcome !== "committed" && owner.outcome !== "rolled_back") { this.failed = true; throw new SecurityFenceError("security_fence_pending"); }
+    this.confirm(this.#prove(owner.outcome, owner.epoch));
+  }
+  /**
+   * The epoch function of the fixed triggers, inside SQLite's step: it
+   * requires the outermost call's open owned transaction, performs no SQL,
+   * and at the transaction's first fenced effect chooses a fresh E1 (never
+   * E0) and publishes the pending witness before the row changes. Every
+   * later fenced row of the transaction writes the same E1.
+   */
+  #epochFor(observed: unknown, legacy: boolean): string {
+    if (this.failed) throw new SecurityFenceError("security_fence_pending");
+    const owner = this.#owner;
+    if (this.#depth === 0 || !owner || !this.database.inTransaction) throw new FenceTransactionError(owner ? "ended" : "unowned");
+    if (owner.phase !== "open") throw new FenceTransactionError(owner.phase === "ended" ? "ended" : owner.phase);
+    // The checkpoint inside the transaction is E0, or E1 after an earlier fenced row.
+    if (!legacy && (typeof observed !== "string" || (observed !== this.record.epoch && observed !== owner.epoch))) {
+      this.failed = true; throw new SecurityFenceError("security_fence_recovery_required");
+    }
+    if (owner.epoch === null) {
+      // All ordinary execution was admitted and checked before reaching the
+      // statement; verify external state again at the actual security row boundary.
+      try {
+        const stat=lstatSync(this.path),current=this.readCurrent();
+        if(stat.dev!==this.inode.dev || stat.ino!==this.inode.ino || hash(current)!==hash(this.record)) throw new Error();
+      } catch {
+        this.failed=true;throw new SecurityFenceError("security_fence_recovery_required");
+      }
+      owner.epoch = freshEpoch(this.record.epoch);
+      this.pending = true;
+      this.record = { ...this.record, state:"pending" };
+      try { publish(this.path,this.record); } catch { this.failed=true; throw new SecurityFenceError("security_fence_pending"); }
+    }
+    return owner.epoch;
+  }
+  /**
+   * The live owner's proof of an ended transaction, from one observation of
+   * the checkpoint: the confirmed record it allows, and whether the checkpoint
+   * shows a commit. Every case needs the live binding unchanged: the witness
+   * this fence published (the pending record, nothing else), the same file at
+   * the path, the installation and the restore state. E0 (a proved rollback, or
+   * a commit after savepoints undid every fenced effect) also needs the
+   * trusted policy and owner. A changed checkpoint is accepted only after a
+   * COMMIT the owner observed, as its E1 at step 54 (any new epoch from the
+   * historical triggers below it), with the final policy and owner. Any read
+   * error or mismatch latches and writes nothing: the pending witness, or
+   * whatever replaced it, stays as it is.
+   */
+  #prove(outcome: "committed" | "rolled_back", epoch: string): { next: Record; committed: true | undefined } {
+    let committed: true | undefined;
+    try {
+      const point = checkpoint(this.database);
+      const base = point.epoch === this.record.epoch;
+      if (!base) committed = true;
+      const stat = lstatSync(this.path), current = this.readCurrent();
+      if (!current || hash(current) !== hash(this.record) || this.record.state !== "pending" || stat.dev !== this.inode.dev || stat.ino !== this.inode.ino
+        || hash(fileIdentity(this.path)) !== hash(this.record.file) || point.installation !== this.record.installation || restore(this.path) !== this.record.restore) throw new Error();
+      const finalPolicy = policy(this.database), finalOwner = ownerIdentity(this.database);
+      if (base ? hash(finalPolicy) !== hash(this.record.policy) || finalOwner !== this.record.owner
+        : outcome !== "committed" || (this.#epochTriggers && point.epoch !== epoch)) throw new Error();
+      assertDurability(this.database);
+      return { next: { ...this.record, installation: point.installation, epoch: point.epoch, state: "confirmed", policy: finalPolicy, owner: finalOwner }, committed };
+    } catch { this.failed = true; throw new SecurityFenceError("security_fence_pending", committed); }
+  }
+  /**
+   * Publishes the confirmed witness the proof allowed. A publication that
+   * failed, even after its rename became visible, is replaced by the pending
+   * record again so that a later clean process never accepts this attempt.
+   */
+  private confirm({ next, committed }: { next: Record; committed: true | undefined }): void {
+    try { publish(this.path, next); }
+    catch {
+      this.failed = true;
+      try { publish(this.path, { ...this.record, state: "pending" }); } catch { /* Keep original uncertainty; never announce success. */ }
+      throw new SecurityFenceError("security_fence_pending", committed);
+    }
+    this.record = next; this.pending = false;
   }
 }
 

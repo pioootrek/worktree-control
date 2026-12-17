@@ -6,6 +6,7 @@ import { initializeSchema } from "./migrations";
 import { configureDurability } from "./database-validation";
 import { inspectSchema } from "./schema-inspection";
 import { fork } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,7 +111,7 @@ describe("durable SQLite initialization and migration", () => {
     const store = new SqliteStateStore(f.path, owned);
     try {
       assertDurability(owned.database);
-      expect(store.schemaVersion()).toBe(version ? 49 : 53);
+      expect(store.schemaVersion()).toBe(version ? 49 : 54);
       expect(store.getAuthenticationPolicy().mode).toBe(version && version < 25 ? "legacy" : "token");
       expect(owned.database.prepare("SELECT name,checksum FROM schema_migrations WHERE version<28").all()).toEqual(Array.from({length:27},()=>({name:null,checksum:null})));
       expect(owned.database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=28").get()).toEqual({name:registryMigration.name,checksum:registryChecksum});
@@ -168,7 +169,7 @@ describe("durable SQLite initialization and migration", () => {
       const [message]=await once(child,"message",{signal:AbortSignal.timeout(5000)});expect(message).toEqual({interrupted:true});
     } finally { const ended=once(child,"exit");child.kill("SIGKILL");await ended; }
     if(stage!=="fresh")establishFixtureSecurity(f.path);
-    const retry=stage==="fresh"?new SqliteStateStore(f.path):openStoreAt49(f.path);try{expect(retry.schemaVersion()).toBe(stage==="fresh"?53:49);expect(retry.getAuthenticationPolicy().mode).toBe("token");}finally{retry.close();}
+    const retry=stage==="fresh"?new SqliteStateStore(f.path):openStoreAt49(f.path);try{expect(retry.schemaVersion()).toBe(stage==="fresh"?54:49);expect(retry.getAuthenticationPolicy().mode).toBe("token");}finally{retry.close();}
     released(f.path);
   },10000);
 
@@ -290,10 +291,12 @@ function contents(db: Database.Database, except: string[] = []) {
 function snapshot(path: string) { let result: ReturnType<typeof contents> | undefined; raw(path, db => { result = contents(db); }); return result!; }
 const version = (db: Database.Database) => (db.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number }).version;
 const audit = (db: Database.Database, type: string) => db.prepare("INSERT INTO controller_audit_events(event_type,actor,details_json,created_at) VALUES(?,'fixture','{}','2026-11-15T00:00:00.000Z')").run(type);
-/** The maintenance observer's no-op stands in for the fence on covered rows. */
+/** Stand-ins for the fence on covered rows: the historical no-op observer, and a fresh epoch per row for the step-54 triggers. */
 function writable(path: string) {
   const owned = new OwnedSqliteDatabase(path), db = owned.enableWrites(); configureDurability(db);
-  db.function("worktree_security_pending", () => 0); return { owned, db };
+  db.function("worktree_security_pending", () => 0);
+  // One argument, as the step-54 triggers call it (`worktree_security_epoch(epoch)`); better-sqlite3 takes the arity from the callback.
+  db.function("worktree_security_epoch", (_observed: unknown) => randomBytes(32).toString("hex")); return { owned, db };
 }
 
 describe("schema initialization data acts", () => {

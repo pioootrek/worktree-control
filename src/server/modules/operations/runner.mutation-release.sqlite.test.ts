@@ -386,12 +386,13 @@ describe("mutationRelease over SQLite: a failed refusal delivery", () => {
 describe("mutationRelease over SQLite: a release the store refuses (amendment C2)", () => {
   it("a handler that leaves its transaction open: the store refuses the release, the refusal is still written once, `finally` does not repeat it", async () => {
     const s = await start();
-    const first = await s.release({ before: () => { s.current.database.exec("BEGIN"); throw new OperationError("conflict", "project_archived"); } });
+    // A statement, not a batch: the fence refuses transaction control inside `exec`.
+    const first = await s.release({ before: () => { s.current.database.prepare("BEGIN").run(); throw new OperationError("conflict", "project_archived"); } });
     expect(first.result).toEqual(committed);
     // Refused by the adapter (`idempotency_in_transaction`): the reservation is still there when the refusal is written.
     expect(first.writes).toEqual([refused(answer("conflict", 409, "project_archived", "none", "not_started"), inside(["reserved"], true))]);
     // The broken handler's transaction is this test's to end; nothing of the runner ran after the refusal.
-    await s.current.store.admission.run(() => { s.current.database.exec("ROLLBACK"); });
+    await s.current.store.admission.run(() => { s.current.database.prepare("ROLLBACK").run(); });
     expect(await s.current.recorded()).toEqual(["reserved"]);
     await s.reopen();
     // The next start's repair deletes the reservation; a retry runs fresh.
