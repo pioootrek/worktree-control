@@ -33,7 +33,9 @@ const relation = z.strictObject({ ...record, type: z.enum(["derived_from", "bloc
  * A history row of a project export. Version 1 records the closed
  * authentication methods only; version 2 adds the reserved operator author's
  * local methods (schema 56), whose pairing with the reserved ID the importer
- * checks in both directions (`project-transfer.ts`).
+ * checks in both directions (`project-transfer.ts`). A task state's method is
+ * read by the state's own schema in both versions; the importer keeps local
+ * methods out of version 1 there too.
  */
 const historyOf = (methods: readonly [string, ...string[]]) => z.strictObject({ ordinal: z.number().int().positive(), ...projectId, record_kind: z.enum(["project", "thread", "reply", "task", "memory", "relation"]), record_id: id,
   operation: z.enum(["created", "updated", "archived", "linked", "unlinked", "approved", "superseded"]), previous_json: nullableJson(z.unknown()), principal_id: id,
@@ -49,12 +51,26 @@ const count=z.number().int().nonnegative();
 /**
  * The export formats this build reads. 1: every export before schema 56, and
  * any later export whose project names no reserved operator author. 2: an
- * export that does (the history's local methods). Any other version is
- * reported as unsupported, never read as version 1.
+ * export that does (the reserved ID, or a local method in history or a task
+ * state). Any other version is reported as unsupported, never read as
+ * version 1.
  */
 export const KNOWLEDGE_EXPORT_FORMAT_VERSIONS = Object.freeze([1, 2] as const);
 export type KnowledgeExportFormatVersion = typeof KNOWLEDGE_EXPORT_FORMAT_VERSIONS[number];
 export const isKnowledgeExportFormatVersion = (value: unknown): value is KnowledgeExportFormatVersion => (KNOWLEDGE_EXPORT_FORMAT_VERSIONS as readonly unknown[]).includes(value);
+/**
+ * The lowest source schema each format can come from. Format 2 records the
+ * reserved operator author, which exists from schema step 56
+ * (`OPERATOR_PRINCIPAL_VERSION`; a test compares the two), so a format 2
+ * manifest naming an older source schema is refused.
+ */
+export const KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA: Readonly<Record<KnowledgeExportFormatVersion, number>> = Object.freeze({ 1: 1, 2: 56 });
+/**
+ * A manifest as read, before its format is checked: `formatVersion` is any
+ * positive integer here, and the importer narrows it with
+ * {@link isKnowledgeExportFormatVersion} instead of trusting a cast.
+ */
+export type ParsedKnowledgeProjectExportManifest = Omit<KnowledgeProjectExportManifest, "formatVersion"> & { formatVersion: number };
 const manifestSchema=z.strictObject({formatVersion:z.number().int().positive(),applicationVersion:z.string().min(1).max(100),schemaVersion:z.number().int().positive(),createdAt:timestamp,projectId:id,
   data:z.strictObject({file:z.literal("project.json"),size:z.number().int().positive(),sha256:z.string().regex(/^[a-f0-9]{64}$/)}),
   attachments:z.array(z.strictObject({file:z.string().min(1),size:z.number().int().positive(),sha256:z.string().regex(/^[a-f0-9]{64}$/)})),
@@ -65,4 +81,4 @@ export function parseKnowledgeProjectSnapshot(value: unknown, formatVersion: Kno
   if (!isKnowledgeExportFormatVersion(formatVersion)) throw new TypeError("Unsupported knowledge export version.");
   return snapshotSchemas[formatVersion].parse(value) as KnowledgeProjectSnapshot;
 }
-export function parseKnowledgeProjectExportManifest(value:unknown):KnowledgeProjectExportManifest{return manifestSchema.parse(value) as KnowledgeProjectExportManifest;}
+export function parseKnowledgeProjectExportManifest(value:unknown):ParsedKnowledgeProjectExportManifest{return manifestSchema.parse(value) as ParsedKnowledgeProjectExportManifest;}

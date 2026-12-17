@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,6 +9,8 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { runBackupCommand } from "@/cli/backup-management";
 import { resolveAppPaths } from "@/server/paths";
+import { KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA } from "@/server/modules/knowledge/project-transfer-schema";
+import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 
 const roots:string[]=[]; afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 type MutableSnapshot={memories:Array<Record<string,unknown>>;attachments:Array<Record<string,unknown>>;requiredPrincipals:string[]};
@@ -238,6 +240,113 @@ describe("operator provenance in project transfer",()=>{
     // The untouched format 1 export still imports: older exports stay readable.
     for (const [file,bytes] of pristine) writeFileSync(file,bytes);
     expect(w.run(destination).formatVersion).toBe(1);
+    w.store.close();
+  });
+
+  it("refuses a task-state writer ID the state's schema would trim, in either format, so nothing is read as another author",()=>{
+    const v1Root=mkdtempSync(join(tmpdir(),"operator-padded-v1-")),v2Root=mkdtempSync(join(tmpdir(),"operator-padded-v2-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-padded-target-")); roots.push(v1Root,v2Root,targetRoot);
+    const v1Source=fixture(v1Root),v1=exported(v1Source,v1Root); const owner=v1Source.owner.principalId; v1Source.store.close();
+    const v2Source=operatorSource(v2Root),v2=exported(v2Source,v2Root); v2Source.store.close();
+    expect([v1.manifest.formatVersion,v2.manifest.formatVersion]).toEqual([1,2]);
+    const w=world(targetRoot), ambiguous="A knowledge export task state names its writer with an ID that is not exact; the writer is ambiguous and is not relabelled.";
+    // The regression: format 1 with only a padded operator writer under the lock; the state's schema reads it as the reserved author.
+    const padded=state({principalId:" operator ",authenticationMethod:"local_lock"});
+    expect(taskCurrentStateSchema.parse(JSON.parse(padded)).writtenBy).toEqual({principalId:OPERATOR,authenticationMethod:"local_lock"});
+    const writers=[{principalId:" operator ",authenticationMethod:"local_lock"},{principalId:"operator\t",authenticationMethod:"local_socket"},{principalId:`${owner} `,authenticationMethod:"owner_session"},{principalId:`\n${owner}`,authenticationMethod:"none"}];
+    for (const {destination} of [v1,v2]) {
+      const pristine=["project.json","manifest.json"].map(file=>[join(destination,file),readFileSync(join(destination,file))] as const);
+      for (const writtenBy of writers) {
+        for (const [file,bytes] of pristine) writeFileSync(file,bytes);
+        rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state(writtenBy);});
+        w.refused(destination,ambiguous);
+        expect(w.store.getTaskStateJson("project-1","task-1")).toBeUndefined();
+      }
+      for (const [file,bytes] of pristine) writeFileSync(file,bytes);
+    }
+    // Positive control: the exact writer of the same format 1 export imports, and its stored state reads as that writer.
+    rewrite(v1.destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:owner,authenticationMethod:"owner_session"});});
+    expect(w.run(v1.destination).formatVersion).toBe(1);
+    expect(taskCurrentStateSchema.parse(JSON.parse(w.store.getTaskStateJson("project-1","task-1")!)).writtenBy).toEqual({principalId:owner,authenticationMethod:"owner_session"});
+    w.store.close();
+  });
+
+  it("keeps local methods out of format 1 even when only a task state records one",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-v1-state-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-v1-state-target-")); roots.push(sourceRoot,targetRoot);
+    const source=fixture(sourceRoot),{destination}=exported(source,sourceRoot); const owner=source.owner.principalId; source.store.close();
+    const w=world(targetRoot);
+    for (const method of ["local_lock","local_socket"]) {
+      rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:OPERATOR,authenticationMethod:method});});
+      w.refused(destination,"A version 1 knowledge export names the reserved operator ID; its author is ambiguous and is not imported.");
+      // Another writer with a local method breaks the state's own pairing.
+      rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:owner,authenticationMethod:method});});
+      w.refused(destination,"Knowledge project snapshot is invalid.");
+    }
+    w.store.close();
+  });
+
+  it("checks that every task-state writer exists before any effect, though required principals never listed writers",()=>{
+    const v1Root=mkdtempSync(join(tmpdir(),"operator-writer-v1-")),v2Root=mkdtempSync(join(tmpdir(),"operator-writer-v2-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-writer-target-")); roots.push(v1Root,v2Root,targetRoot);
+    const v1Source=fixture(v1Root),v1=exported(v1Source,v1Root); v1Source.store.close();
+    const v2Source=operatorSource(v2Root),v2=exported(v2Source,v2Root); v2Source.store.close();
+    const w=world(targetRoot), writer={principalId:"agent-writer",authenticationMethod:"agent_token"};
+    for (const {destination} of [v1,v2]) {
+      rewrite(destination,snapshot=>{snapshot.tasks[0]!.current_state_json=state(writer);});
+      expect((JSON.parse(readFileSync(join(destination,"project.json"),"utf8")) as Snapshot).requiredPrincipals).not.toContain("agent-writer");
+      w.refused(destination,"Required historical principal is missing: agent-writer");
+    }
+    // Positive control: once the writer exists the same format 1 export imports unchanged, its required principals still without the writer.
+    w.store.saveRemotePrincipal({id:"agent-writer",kind:"agent",status:"active"},"fixture");
+    expect(w.run(v1.destination).formatVersion).toBe(1);
+    expect(taskCurrentStateSchema.parse(JSON.parse(w.store.getTaskStateJson("project-1","task-1")!)).writtenBy).toEqual(writer);
+    expect(w.store.exportKnowledgeProject("project-1")!.requiredPrincipals).not.toContain("agent-writer");
+    w.store.close();
+  });
+
+  it("refuses a format 2 manifest that claims a source schema before 56; format 1 from an older source still imports",()=>{
+    const v1Root=mkdtempSync(join(tmpdir(),"operator-schema-v1-")),v2Root=mkdtempSync(join(tmpdir(),"operator-schema-v2-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-schema-target-")); roots.push(v1Root,v2Root,targetRoot);
+    expect(KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA).toEqual({1:1,2:OPERATOR_PRINCIPAL_VERSION});
+    const v1Source=fixture(v1Root),v1=exported(v1Source,v1Root); v1Source.store.close();
+    const v2Source=operatorSource(v2Root),v2=exported(v2Source,v2Root); v2Source.store.close();
+    expect(v2.manifest.schemaVersion).toBeGreaterThanOrEqual(OPERATOR_PRINCIPAL_VERSION);
+    const w=world(targetRoot);
+    for (const schemaVersion of [OPERATOR_PRINCIPAL_VERSION-1,49,1]) {
+      rewrite(v2.destination,(_snapshot,manifest)=>{manifest.schemaVersion=schemaVersion;});
+      w.refused(v2.destination,`Knowledge export format 2 requires source schema ${OPERATOR_PRINCIPAL_VERSION} or later.`);
+    }
+    // Above the target's own ceiling every format is unsupported, as before.
+    rewrite(v2.destination,(_snapshot,manifest)=>{manifest.schemaVersion=w.store.schemaVersion()+1;});
+    w.refused(v2.destination,"Unsupported knowledge export version.");
+    rewrite(v1.destination,(_snapshot,manifest)=>{manifest.schemaVersion=49;});
+    expect(w.run(v1.destination)).toMatchObject({formatVersion:1,schemaVersion:49});
+    w.store.close();
+  });
+
+  it("exports with the importer's rules: a task state's local method alone selects format 2, and a refused author is never written",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-export-rules-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-export-rules-target-")); roots.push(sourceRoot,targetRoot);
+    const source=fixture(sourceRoot);
+    /** The real store's snapshot with one change, through the readers the export uses. */
+    const changed=(change:(snapshot:Snapshot)=>void)=>({schemaVersion:()=>source.store.schemaVersion(),exportKnowledgeProject:(id:string)=>{const snapshot=source.store.exportKnowledgeProject(id)!; change(snapshot as unknown as Snapshot); return snapshot;}});
+    const exportWith=(change:(snapshot:Snapshot)=>void,name:string)=>{const destination=join(sourceRoot,name); return {destination,run:()=>exportKnowledgeProject(changed(change),source.identity,source.project.id,destination,source.attachmentDirectory,source.owner,{applicationVersion:"test"})};};
+    const refusals:Array<[string,(snapshot:Snapshot)=>void,string]>=[
+      ["padded",snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:" operator ",authenticationMethod:"local_lock"});},"A knowledge export task state names its writer with an ID that is not exact; the writer is ambiguous and is not relabelled."],
+      ["approval",snapshot=>{snapshot.memories[0]!.approval_json=JSON.stringify({revision:1,principalId:OPERATOR,approvedAt:AT}); snapshot.requiredPrincipals=[...snapshot.requiredPrincipals,OPERATOR].sort();},"Knowledge export records an approval by the reserved operator author, which never approves."],
+      ["history",snapshot=>{snapshot.history[0]!.authentication_method="local_socket";},"Knowledge export history attributes the reserved operator author inconsistently."],
+    ];
+    for (const [name,change,message] of refusals) {
+      const attempt=exportWith(change,name);
+      expect(attempt.run,name).toThrowError(expect.objectContaining({code:"invalid_request",message}));
+      expect(existsSync(attempt.destination),name).toBe(false);
+      expect(readdirSync(sourceRoot).filter(entry=>entry.includes(".partial-")),name).toEqual([]);
+    }
+    // The only operator provenance is a task state written under the lock: format 2, and the target imports it.
+    const lock=exportWith(snapshot=>{snapshot.tasks[0]!.current_state_json=state({principalId:OPERATOR,authenticationMethod:"local_lock"});},"lock");
+    expect(lock.run().formatVersion).toBe(2);
+    expect((JSON.parse(readFileSync(join(lock.destination,"project.json"),"utf8")) as Snapshot).requiredPrincipals).toEqual([source.owner.principalId]);
+    source.store.close();
+    const w=world(targetRoot);
+    expect(w.run(lock.destination).formatVersion).toBe(2);
+    expect(taskCurrentStateSchema.parse(JSON.parse(w.store.getTaskStateJson("project-1","task-1")!)).writtenBy).toEqual({principalId:OPERATOR,authenticationMethod:"local_lock"});
+    expect(w.principals()).toEqual(w.before);
     w.store.close();
   });
 

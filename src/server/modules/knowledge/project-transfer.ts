@@ -7,14 +7,14 @@ import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-att
 import { DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, attachmentLimits } from "./attachment-policy";
 import { KnowledgeError } from "./knowledge-error";
 import { publishKnowledgeAttachment } from "./durable-attachments";
-import { isKnowledgeExportFormatVersion, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion } from "./project-transfer-schema";
+import { isKnowledgeExportFormatVersion, KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA, parseKnowledgeProjectExportManifest, parseKnowledgeProjectSnapshot, type KnowledgeExportFormatVersion, type ParsedKnowledgeProjectExportManifest } from "./project-transfer-schema";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 
 interface TransferStore {
   schemaVersion(): number;
   exportKnowledgeProject(projectId: string): KnowledgeProjectSnapshot | null;
   importKnowledgeProject(snapshot: KnowledgeProjectSnapshot): void;
-  /** The first of `ids` with no principal row, or null. Read-only; the import checks it before any attachment or data effect. */
+  /** The first of `ids` with no principal row, or null. Read-only; the import checks every author and task-state writer before any attachment or data effect. */
   missingKnowledgePrincipal(ids: readonly string[]): string | null;
 }
 const MAX_FILE_BYTES = 10 * 1024 * 1024, MAX_DATA_BYTES = 64 * 1024 * 1024, MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -47,45 +47,94 @@ function validateRelations(snapshot: KnowledgeProjectSnapshot): void {
   if(canonical([...required].sort())!==canonical([...new Set(snapshot.requiredPrincipals)].sort())) throw new KnowledgeError("invalid_request","Required principals do not match project authorship.");
 }
 
-/**
- * Every principal ID a snapshot names as an author: record creators, history
- * principals, memory approvers, task-state writers and the declared required
- * principals. Read after the schema has validated the nested JSON.
- */
-function authorReferences(snapshot: KnowledgeProjectSnapshot): string[] {
-  const ids: unknown[] = [...snapshot.requiredPrincipals];
-  for (const rows of [snapshot.threads, snapshot.replies, snapshot.tasks, snapshot.memories, snapshot.relations, snapshot.attachments]) for (const row of rows) ids.push(row.created_by);
-  for (const entry of snapshot.history) ids.push(entry.principal_id);
-  for (const memory of snapshot.memories) if (typeof memory.approval_json === "string") ids.push((JSON.parse(memory.approval_json) as { principalId?: unknown }).principalId);
-  for (const task of snapshot.tasks) if (typeof task.current_state_json === "string") ids.push((JSON.parse(task.current_state_json) as { writtenBy?: { principalId?: unknown } }).writtenBy?.principalId);
-  return ids.filter((value): value is string => typeof value === "string");
+const isLocalMethod = (method: unknown) => (OPERATOR_PROVENANCE_METHODS as readonly unknown[]).includes(method);
+
+/** What one pass over a snapshot's provenance finds. Read after the schema has validated the nested JSON. */
+interface ProvenanceScan {
+  /**
+   * Every author the target must already hold: the declared required
+   * principals, then each task-state writer they leave out. Exports never
+   * listed writers there, and adding them would break older importers'
+   * exact comparison, so the writers are checked beside the list.
+   */
+  readonly authors: readonly string[];
+  /** The reserved ID as any author, or a local method in any history row or task state. */
+  readonly namesOperator: boolean;
+  /** A task-state writer ID that the stored state's schema would trim into another ID. */
+  readonly ambiguousWriter: boolean;
+  /** A history row whose author and method break the pairing in either direction. */
+  readonly inconsistentHistory: boolean;
+  /** A memory approval or an `approved` history row by the reserved author. */
+  readonly operatorApproves: boolean;
 }
-const namesOperator = (snapshot: KnowledgeProjectSnapshot) => authorReferences(snapshot).includes(OPERATOR_PRINCIPAL_ID)
-  || snapshot.history.some(entry => (OPERATOR_PROVENANCE_METHODS as readonly unknown[]).includes(entry.authentication_method));
 
 /**
- * The provenance rules of an import, after the schema and before any
- * attachment or data effect (S2-2). Imported authorship is attribution only:
- * it never authenticates, approves, grants, requests or creates a principal.
+ * One pass over a snapshot's authorship: record creators, history principals
+ * and methods, memory approvers, task-state writers and methods, and the
+ * declared required principals. Each nested JSON value is parsed once.
+ */
+function scanProvenance(snapshot: KnowledgeProjectSnapshot): ProvenanceScan {
+  const named = new Set<unknown>(snapshot.requiredPrincipals);
+  let localMethod = false, inconsistentHistory = false, operatorApproves = false, ambiguousWriter = false;
+  for (const rows of [snapshot.threads, snapshot.replies, snapshot.tasks, snapshot.memories, snapshot.relations, snapshot.attachments]) for (const row of rows) named.add(row.created_by);
+  for (const entry of snapshot.history) {
+    named.add(entry.principal_id);
+    if (isLocalMethod(entry.authentication_method)) localMethod = true;
+    if (!operatorProvenanceConsistent(entry.principal_id, entry.authentication_method)) inconsistentHistory = true;
+    if (entry.operation === "approved" && entry.principal_id === OPERATOR_PRINCIPAL_ID) operatorApproves = true;
+  }
+  for (const memory of snapshot.memories) {
+    if (typeof memory.approval_json !== "string") continue;
+    const approver = (JSON.parse(memory.approval_json) as { principalId?: unknown }).principalId;
+    named.add(approver);
+    if (approver === OPERATOR_PRINCIPAL_ID) operatorApproves = true;
+  }
+  const authors = [...snapshot.requiredPrincipals], listed = new Set<string>(authors);
+  for (const task of snapshot.tasks) {
+    if (typeof task.current_state_json !== "string") continue;
+    const writer = (JSON.parse(task.current_state_json) as { writtenBy?: { principalId?: unknown; authenticationMethod?: unknown } }).writtenBy;
+    const id = writer?.principalId;
+    named.add(id);
+    if (isLocalMethod(writer?.authenticationMethod)) localMethod = true;
+    // The stored state's schema trims the writer ID on every read, so a padded ID would be read as another principal: refused, never relabelled.
+    if (typeof id !== "string" || id !== id.trim()) ambiguousWriter = true;
+    else if (!listed.has(id)) { listed.add(id); authors.push(id); }
+  }
+  return { authors, namesOperator: localMethod || named.has(OPERATOR_PRINCIPAL_ID), ambiguousWriter, inconsistentHistory, operatorApproves };
+}
+
+/**
+ * The provenance rules of a transfer, checked by the export before it writes
+ * anything and by the import after the schema and before any attachment or
+ * data effect (S2-2). Imported authorship is attribution only: it never
+ * authenticates, approves, grants, requests or creates a principal.
  *
- * - Version 1 never names the reserved operator ID: before schema 56 that ID
- *   could belong to any principal, so such an author is ambiguous and the
- *   import is refused rather than relabelled as the reserved operator.
+ * - A task-state writer ID is exact: one the stored state's schema would trim
+ *   is ambiguous and refused, in any version. With it exact, that schema's
+ *   pairing check (`knowledge-task-state.ts`) pairs the exact writer.
+ * - Version 1 never names the reserved operator ID nor records a local
+ *   method, in history or in a task state: before schema 56 that ID could
+ *   belong to any principal, so such an author is ambiguous and the import is
+ *   refused rather than relabelled as the reserved operator.
  * - Version 2 pairs the reserved ID with a local method and a local method
- *   with the reserved ID, in history (task states are checked by their schema).
+ *   with the reserved ID, in history and (by the schema) in task states.
  * - The reserved operator author never approves: no memory approval and no
  *   `approved` history row names it, in any version.
  */
-function validateProvenance(snapshot: KnowledgeProjectSnapshot, version: KnowledgeExportFormatVersion): void {
-  if (version === 1 && namesOperator(snapshot)) {
+function validateProvenance(scan: ProvenanceScan, version: KnowledgeExportFormatVersion): void {
+  if (scan.ambiguousWriter) throw new KnowledgeError("invalid_request", "A knowledge export task state names its writer with an ID that is not exact; the writer is ambiguous and is not relabelled.");
+  if (version === 1 && scan.namesOperator) {
     throw new KnowledgeError("invalid_request", "A version 1 knowledge export names the reserved operator ID; its author is ambiguous and is not imported.");
   }
-  for (const entry of snapshot.history) {
-    if (!operatorProvenanceConsistent(entry.principal_id, entry.authentication_method)) throw new KnowledgeError("invalid_request", "Knowledge export history attributes the reserved operator author inconsistently.");
-  }
-  const approvedByOperator = snapshot.history.some(entry => entry.operation === "approved" && entry.principal_id === OPERATOR_PRINCIPAL_ID)
-    || snapshot.memories.some(memory => typeof memory.approval_json === "string" && (JSON.parse(memory.approval_json) as { principalId?: unknown }).principalId === OPERATOR_PRINCIPAL_ID);
-  if (approvedByOperator) throw new KnowledgeError("invalid_request", "Knowledge export records an approval by the reserved operator author, which never approves.");
+  if (scan.inconsistentHistory) throw new KnowledgeError("invalid_request", "Knowledge export history attributes the reserved operator author inconsistently.");
+  if (scan.operatorApproves) throw new KnowledgeError("invalid_request", "Knowledge export records an approval by the reserved operator author, which never approves.");
+}
+
+/** The format an export of `snapshot` takes, after refusing what the importer of that format would refuse. */
+function exportFormat(snapshot: KnowledgeProjectSnapshot): KnowledgeExportFormatVersion {
+  const scan = scanProvenance(snapshot), version = scan.namesOperator ? 2 : 1;
+  validateProvenance(scan, version);
+  return version;
 }
 
 export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"|"exportKnowledgeProject">, identity: Pick<IdentityService,"authorizeKnowledge">, projectId: string, destination: string,
@@ -94,6 +143,9 @@ export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"
   identity.authorizeKnowledge(actor,projectId,"knowledge:export",{allowArchived:true}); identity.authorizeKnowledge(actor,projectId,"attachments:read",{allowArchived:true});
   if(existsSync(destination)) throw new KnowledgeError("invalid_request","Export destination already exists.");
   const snapshot=store.exportKnowledgeProject(projectId); if(!snapshot) throw new KnowledgeError("not_found","Knowledge project not found.");
+  // Version 2 only when the project names the reserved operator author. Every other export stays format 1, which a build
+  // from before schema 56 reads as long as the manifest's source schema is within that build's own ceiling.
+  const formatVersion: KnowledgeExportFormatVersion = exportFormat(snapshot);
   checkAttachments(snapshot, limits);
   mkdirSync(dirname(destination),{recursive:true}); const staging=mkdtempSync(join(dirname(destination),`.${basename(destination)}.partial-`));
   try {
@@ -104,8 +156,7 @@ export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"
 
     const attachments=[...unique].sort(([a],[b])=>a.localeCompare(b)).map(([sha256,size])=>{const file=join(sha256.slice(0,2),sha256), source=safe(attachmentDirectory,file), target=safe(join(staging,"attachments"),file); const bytes=readRegular(source,limits.fileBytes); if(bytes.byteLength!==size||hashData(bytes)!==sha256) throw new KnowledgeError("invalid_request","Attachment integrity check failed."); mkdirSync(dirname(target),{recursive:true}); copyFileSync(source,target); return {file,size,sha256};});
     const counts=Object.fromEntries((["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const).map(key=>[key,snapshot[key].length]));
-    // Version 2 only when the project names the reserved operator author, so every other export stays readable by older builds.
-    const manifest:KnowledgeProjectExportManifest={formatVersion:namesOperator(snapshot)?2:1,applicationVersion:options.applicationVersion,schemaVersion:store.schemaVersion(),createdAt:(options.clock??(()=>new Date().toISOString()))(),projectId,data,attachments,counts};
+    const manifest:KnowledgeProjectExportManifest={formatVersion,applicationVersion:options.applicationVersion,schemaVersion:store.schemaVersion(),createdAt:(options.clock??(()=>new Date().toISOString()))(),projectId,data,attachments,counts};
     const manifestJson = JSON.stringify(manifest,null,2);
     if (Buffer.byteLength(manifestJson) > MAX_MANIFEST_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge project manifest exceeds 4 MiB transfer limit.");
     writeFileSync(join(staging,"manifest.json"),manifestJson,{mode:0o600}); renameSync(staging,destination); return manifest;
@@ -115,9 +166,11 @@ export function exportKnowledgeProject(store: Pick<TransferStore,"schemaVersion"
 export function importKnowledgeProject(store: TransferStore, identity: Pick<IdentityService,"requireOwnerSession">, source: string, attachmentDirectory: string, actor: AuthenticatedPrincipal, configuredLimits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS): KnowledgeProjectExportManifest {
   const limits = attachmentLimits(configuredLimits);
   identity.requireOwnerSession(actor);
-  let manifest:KnowledgeProjectExportManifest; try { manifest=parseKnowledgeProjectExportManifest(JSON.parse(readRegular(safe(source,"manifest.json"),MAX_MANIFEST_BYTES).toString("utf8"))); } catch(error) { if(error instanceof KnowledgeError) throw error; throw new KnowledgeError("invalid_request","Invalid knowledge export manifest."); }
-  const formatVersion: unknown = manifest.formatVersion;
+  let manifest:ParsedKnowledgeProjectExportManifest; try { manifest=parseKnowledgeProjectExportManifest(JSON.parse(readRegular(safe(source,"manifest.json"),MAX_MANIFEST_BYTES).toString("utf8"))); } catch(error) { if(error instanceof KnowledgeError) throw error; throw new KnowledgeError("invalid_request","Invalid knowledge export manifest."); }
+  const formatVersion = manifest.formatVersion;
   if(!isKnowledgeExportFormatVersion(formatVersion)||manifest.schemaVersion>store.schemaVersion()) throw new KnowledgeError("invalid_request","Unsupported knowledge export version.");
+  const minimumSchema = KNOWLEDGE_EXPORT_FORMAT_MINIMUM_SCHEMA[formatVersion];
+  if(manifest.schemaVersion<minimumSchema) throw new KnowledgeError("invalid_request",`Knowledge export format ${formatVersion} requires source schema ${minimumSchema} or later.`);
   if(!manifest.data||manifest.data.file!=="project.json"||!Number.isSafeInteger(manifest.data.size)||manifest.data.size<1||manifest.data.size>MAX_DATA_BYTES||!/^[a-f0-9]{64}$/.test(manifest.data.sha256)) throw new KnowledgeError("invalid_request","Invalid knowledge export data manifest.");
   const dataPath=safe(source,manifest.data.file); if(lstatSync(dataPath).size!==manifest.data.size) throw new KnowledgeError("invalid_request","Knowledge export size does not match its manifest.");
   const dataBytes=readRegular(dataPath,MAX_DATA_BYTES); if(hashData(dataBytes)!==manifest.data.sha256) throw new KnowledgeError("invalid_request","Knowledge export integrity check failed.");
@@ -125,9 +178,9 @@ export function importKnowledgeProject(store: TransferStore, identity: Pick<Iden
   if(snapshot.project.status!=="active") throw new KnowledgeError("invalid_request","Archived knowledge projects cannot be imported.");
   const arrays=["threads","replies","tasks","memories","relations","history","attachments","importSources"] as const; for(const key of arrays) if(!Array.isArray(snapshot[key])||snapshot[key].length!==(manifest.counts[key]??0)) throw new KnowledgeError("invalid_request",`Knowledge export count mismatch: ${key}`);
   if(!Array.isArray(snapshot.requiredPrincipals)||snapshot.requiredPrincipals.some(id=>typeof id!=="string")) throw new KnowledgeError("invalid_request","Required principals are invalid."); validateRelations(snapshot);
-  validateProvenance(snapshot, formatVersion);
-  // Every author must already exist: an import never creates, authenticates or binds a principal. Checked before any attachment is published.
-  const missing=store.missingKnowledgePrincipal(snapshot.requiredPrincipals); if(missing!==null) throw new KnowledgeError("invalid_request",`Required historical principal is missing: ${missing}`);
+  const scan=scanProvenance(snapshot); validateProvenance(scan, formatVersion);
+  // Every author, each task-state writer included, must already exist: an import never creates, authenticates or binds a principal. Checked before any attachment is published.
+  const missing=store.missingKnowledgePrincipal(scan.authors); if(missing!==null) throw new KnowledgeError("invalid_request",`Required historical principal is missing: ${missing}`);
   checkAttachments(snapshot, limits);
   if(!Array.isArray(manifest.attachments)||manifest.attachments.length>limits.projectFiles||manifest.attachments.some(item=>!Number.isSafeInteger(item.size)||item.size<1||item.size>limits.fileBytes)) throw new KnowledgeError("limit_exceeded","Knowledge import object manifest exceeds attachment limits.");
   const declared=new Map(manifest.attachments.map(item=>[item.sha256,item.size])); const referenced=new Map(snapshot.attachments.map(item=>[String(item.sha256),Number(item.size)])); if(canonical([...declared].sort())!==canonical([...referenced].sort())) throw new KnowledgeError("invalid_request","Attachment manifest does not match project metadata.");
@@ -140,5 +193,5 @@ export function importKnowledgeProject(store: TransferStore, identity: Pick<Iden
     publishKnowledgeAttachment(attachmentDirectory, item, { path: sourcePath });
   }
   store.importKnowledgeProject(snapshot);
-  return manifest;
+  return { ...manifest, formatVersion };
 }
