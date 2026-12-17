@@ -340,10 +340,22 @@ async function operationSocket(mode) {
       call.setTimeout(10_000, () => call.destroy(new Error("Operations socket deadline"))); call.on("error", reject); call.end(JSON.stringify(thread));
     });
     const written = await writeThread();
-    assert.equal(written.status, 200); assert.equal(written.body.thread.createdBy, "installation"); assert.equal(written.body.thread.title, thread.title);
+    // S2: the private socket's write is the reserved operator's, by local_socket, whatever the mode.
+    assert.equal(written.status, 200); assert.equal(written.body.thread.title, thread.title);
+    assertThreadAuthor(`unix/${mode}`, written.body.thread, OPERATOR, "local_socket");
     assert.deepEqual(await writeThread(), written);
     assert.deepEqual(await json(currentCli, ["knowledge", "threads", "create", "--project", thread.projectId, "--title", thread.title, "--body", thread.body, "--idempotency-key", threadKey]), written.body);
     assert.equal(observe(db => db.prepare("SELECT count(*) AS n FROM knowledge_threads WHERE title=?").get(thread.title).n), 1);
+    assertThreadAuthor(`unix/${mode} replayed by the socket and the connected CLI`, written.body.thread, OPERATOR, "local_socket");
+    // The connected CLI's own keyed write goes through the same socket: the same author and method, and the raw socket replays it.
+    const cliInput = { projectId: thread.projectId, title: `Installed CLI socket ${mode} thread`, body: "Written by the CLI through the private socket." }, cliKey = `installed-cli-socket-${mode}`;
+    const cliThread = ["knowledge", "threads", "create", "--project", cliInput.projectId, "--title", cliInput.title, "--body", cliInput.body, "--idempotency-key", cliKey];
+    const cliWritten = await json(currentCli, cliThread);
+    assert.equal(cliWritten.thread.title, cliInput.title);
+    assertThreadAuthor(`cli-socket/${mode}`, cliWritten.thread, OPERATOR, "local_socket");
+    assert.deepEqual(await json(currentCli, cliThread), cliWritten, "The connected CLI replays its keyed write.");
+    assert.deepEqual(await socketOperation("knowledge.create_thread", cliInput, { "Idempotency-Key": cliKey }), { status: 200, body: cliWritten }, "The socket replays the CLI's keyed write.");
+    assertThreadAuthor(`cli-socket/${mode} replayed by the CLI and the socket`, cliWritten.thread, OPERATOR, "local_socket");
     await repositoryReads(`cli-socket/${mode}`, cliRead, true);
     for (const closedStderr of [false, true]) await step(`session-describe-unix-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
       () => closedSessionOutput("socket", closedStderr));
@@ -372,12 +384,20 @@ async function operationOffline(mode) {
     // D2b-2 offline: no retention, so an unkeyed write runs and a keyed one answers idempotency_unavailable before any effect.
     const offlineThread = ["knowledge", "threads", "create", "--project", firstProjectId(), "--title", `Installed offline ${mode} thread`, "--body", "Written offline."];
     const offlineWritten = await json(currentCli, offlineThread);
-    assert.equal(offlineWritten.thread.createdBy, "installation"); assert.equal(offlineWritten.thread.title, `Installed offline ${mode} thread`);
+    // S2: the write under the offline controller lock is the reserved operator's, by local_lock.
+    assert.equal(offlineWritten.thread.title, `Installed offline ${mode} thread`);
+    assertThreadAuthor(`cli-offline/${mode}`, offlineWritten.thread, OPERATOR, "local_lock");
     // The keyed refusal: exit 1, the error alone on stderr (the complete stream is its one serialized line), nothing on stdout.
-    const offlineKeyed = await command(currentCli, [...offlineThread, "--idempotency-key", `installed-offline-${mode}`]);
+    const offlineKey = `installed-offline-${mode}`, watermark = historyWatermark();
+    const offlineKeyed = await command(currentCli, [...offlineThread, "--idempotency-key", offlineKey]);
     assert.equal(offlineKeyed.code, 1); assert.equal(offlineKeyed.stdout, "");
     assert.equal(offlineKeyed.stderr, `${JSON.stringify(mutationRefusal("idempotency_unavailable", "unavailable", 503))}\n`);
     assert.equal(observe(db => db.prepare("SELECT count(*) AS n FROM knowledge_threads WHERE title=?").get(`Installed offline ${mode} thread`).n), 1);
+    // No effect: the same single thread and entry, no history row or sequence step, and no idempotency record of the key.
+    assertThreadAuthor(`cli-offline/${mode} after the keyed refusal`, offlineWritten.thread, OPERATOR, "local_lock");
+    assert.deepEqual(historyWatermark(), watermark, "The keyed offline refusal wrote no history.");
+    assert.deepEqual(idempotencyRecords(offlineKey), [], "The keyed offline refusal retained no idempotency record.");
+    operatorProvenance.offlineKeyedRefusals.push({ mode, refusal: "idempotency_unavailable", threads: 1, historyUnchanged: true, records: 0 });
     for (const closedStderr of [false, true]) await step(`session-describe-offline-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
       () => closedSessionOutput("offline", closedStderr));
     matrixCell("cli-offline", mode, "operator", "offline", "not applicable: no credential input; mode-independent upgrade-required-offline-session-describe step covers the released-baseline refusal once", `operations-offline-${mode}`);
@@ -444,10 +464,15 @@ async function operationMcp(mode, secret) {
     const callThread = async () => (await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(threadCall) })).json();
     const mcpThread = await callThread();
-    if (mode === "better-auth") assert.deepEqual(mcpThread, { jsonrpc: "2.0", id: 21, error: { code: -32000, message: "resource_not_found", data: mutationRefusal("resource_not_found", "not_found", 404).error } });
-    else {
+    if (mode === "better-auth") {
+      assert.deepEqual(mcpThread, { jsonrpc: "2.0", id: 21, error: { code: -32000, message: "resource_not_found", data: mutationRefusal("resource_not_found", "not_found", 404).error } });
+      assertNoThread(`mcp/${mode} zero-role agent`, threadCall.params.arguments.title);
+    } else {
+      // S2: a network installation write stays the installation's, by installation_token or none, never the operator's.
       assert.equal(mcpThread.result.structuredContent.thread.createdBy, "installation");
+      assertThreadAuthor(`mcp/${mode}`, mcpThread.result.structuredContent.thread, "installation", installationMethod(mode));
       assert.deepEqual(await callThread(), mcpThread);
+      assertThreadAuthor(`mcp/${mode} replayed`, mcpThread.result.structuredContent.thread, "installation", installationMethod(mode));
     }
     for (const name of ["X-Worktree-Control-Token", "X-Worktree-Switcher-Token"]) {
       const refused = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [name]: secret ?? storedWorker },
@@ -533,11 +558,15 @@ async function operationProjectReads(mode, secret) {
       return { status: reply.status, body: await reply.json() };
     };
     const apiWritten = await apiThread();
-    if (mode === "better-auth") assert.deepEqual(apiWritten, { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
-    else {
+    if (mode === "better-auth") {
+      assert.deepEqual(apiWritten, { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
+      assertNoThread(`api-bearer/${mode} zero-role agent`, `Installed API ${mode} thread`);
+    } else {
       assert.equal(apiWritten.status, 200); assert.equal(apiWritten.body.thread.createdBy, "installation");
+      assertThreadAuthor(`api-bearer/${mode}`, apiWritten.body.thread, "installation", installationMethod(mode));
       assert.deepEqual(await apiThread(), apiWritten);
       assert.equal(observe(db => db.prepare("SELECT count(*) AS n FROM knowledge_threads WHERE title=?").get(`Installed API ${mode} thread`).n), 1);
+      assertThreadAuthor(`api-bearer/${mode} replayed`, apiWritten.body.thread, "installation", installationMethod(mode));
     }
     await repositoryReads(`api-bearer/${mode}`, bearerRead(secret), mode !== "better-auth");
   });
@@ -581,6 +610,8 @@ async function projectReadsAsHuman(browser, accountId, agentToken) {
     assert.equal(written.body.thread.createdBy, accountId); assert.equal(written.body.thread.projectId, writable); assert.equal(written.body.thread.title, title);
     assert.deepEqual(await writeThread(), written, "The keyed cookie write replays the same answer.");
     assert.deepEqual(stored(), [{ created_by: accountId, principal_id: accountId, authentication_method: "provider_session" }]);
+    // S2: the human's write keeps its account and provider session, distinct from the operator and the installation.
+    assertThreadAuthor("api-cookie/better-auth human", written.body.thread, accountId, "provider_session");
   } else {
     assert.deepEqual(written, { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
     assert.deepEqual(stored(), []);
@@ -746,6 +777,72 @@ const fenceRecovery = {};
 const idempotencyRecords = key => observe(db => db.prepare(`SELECT state, attempt, created_at, updated_at, expires_at, result_json IS NOT NULL AS retained
   FROM operation_idempotency WHERE idempotency_key=? ORDER BY operation_id, principal`).all(key));
 /**
+ * S2 (schema step 56): the reserved local operator author. Its ID and kind are OPERATOR_PRINCIPAL_ID and
+ * OPERATOR_PRINCIPAL_KIND of src/shared/contracts/operator-provenance.ts; the installed package is checked
+ * from outside, so the values are spelled here.
+ */
+const OPERATOR = "operator";
+/**
+ * The tables and principal columns that bind a principal to authority (OPERATOR_AUTHORITY_COLUMNS of
+ * operator-principal-migration.ts). From step 56 none names the reserved author and a guard trigger refuses it.
+ */
+const OPERATOR_AUTHORITY_COLUMNS = [
+  ["principal_credentials", ["principal_id"]], ["account_grants", ["account_id"]], ["knowledge_project_grants", ["principal_id"]],
+  ["knowledge_role_bindings", ["principal_id"]], ["remote_principal_project_grants", ["principal_id"]], ["remote_workers", ["principal_id"]],
+  ["runtime_delegations", ["principal_id", "sponsor_id"]], ["runtime_human_memberships", ["principal_id"]], ["authentication_provider_subjects", ["principal_id"]],
+  ["reservations", ["principal_id"]], ["human_runtime_leases", ["principal_id"]], ["human_runtime_intents", ["principal_id"]],
+  ["test_run_requesters", ["principal_id"]], ["human_test_run_requesters", ["principal_id"]], ["human_test_run_intents", ["principal_id"]],
+  ["remote_verification_requests", ["requested_by"]],
+];
+/** The step-56 guard triggers: the reserved row's own three and an insert and update guard per authority table. */
+const OPERATOR_GUARDS = ["reserved_operator_principal_insert", "reserved_operator_principal_update", "reserved_operator_principal_delete",
+  ...OPERATOR_AUTHORITY_COLUMNS.flatMap(([table]) => [`reserved_operator_${table}_insert`, `reserved_operator_${table}_update`])].sort();
+/** S2 installed evidence: where the reserved author was checked, the upgrade reviews of it, and the provenance of each checked write. */
+const operatorProvenance = { reservedAuthor: [], upgradeReviews: [], writes: [], history: null, offlineKeyedRefusals: [] };
+/** Every principal row holding the reserved ID or kind. */
+const reservedRows = () => observe(db => db.prepare("SELECT id, kind, status FROM remote_principals WHERE id=? OR kind=? ORDER BY rowid").all(OPERATOR, OPERATOR));
+/**
+ * Exactly one reserved author: ID and kind `operator`, active, named by no credential, grant, role, worker,
+ * lease, requester or provider-subject row, and guarded by every step-56 trigger. Records `label` for the report.
+ */
+function assertReservedOperator(label) {
+  assert.deepEqual(reservedRows(), [{ id: OPERATOR, kind: OPERATOR, status: "active" }], `${label}: exactly one active reserved operator author`);
+  observe(db => {
+    for (const [table, columns] of OPERATOR_AUTHORITY_COLUMNS) {
+      const named = db.prepare(`SELECT count(*) n FROM ${table} WHERE ${columns.map(column => `${column}=?`).join(" OR ")}`).get(...columns.map(() => OPERATOR)).n;
+      assert.equal(named, 0, `${label}: no ${table} row names the reserved author`);
+    }
+    const guards = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND substr(name, 1, 18)='reserved_operator_'").all().map(row => row.name).sort();
+    assert.deepEqual(guards, OPERATOR_GUARDS, `${label}: every step-56 guard trigger is installed`);
+  });
+  operatorProvenance.reservedAuthor.push(label);
+}
+/** The operator domain of an upgrade inspection's review: `create` without the row, `present` when it exists. Recorded for the report. */
+function assertOperatorReview(label, inspection, expected) {
+  assert.deepEqual(inspection.review.operator, { principal: expected }, `${label}: the upgrade reviews the reserved author as ${expected}`);
+  operatorProvenance.upgradeReviews.push({ label, principal: expected });
+}
+/** Every stored thread titled `title`, each joined with its Knowledge history entries. */
+const threadProvenance = title => observe(db => db.prepare(`SELECT t.id, t.created_by, h.operation, h.principal_id, h.authentication_method
+  FROM knowledge_threads t LEFT JOIN knowledge_history h ON h.record_kind='thread' AND h.record_id=t.id WHERE t.title=? ORDER BY t.id, h.id`).all(title));
+/**
+ * A returned thread is the only stored thread of its title, its stored `created_by` is the returned `createdBy`,
+ * and exactly one Knowledge history entry records its creation by `principal` with `method`. Recorded for the report.
+ */
+function assertThreadAuthor(surface, thread, principal, method) {
+  assert.equal(thread.createdBy, principal, `${surface}: the returned author`);
+  assert.deepEqual(threadProvenance(thread.title), [{ id: thread.id, created_by: thread.createdBy, operation: "created", principal_id: principal, authentication_method: method }],
+    `${surface}: one stored thread whose author and single created history entry match the answer`);
+  operatorProvenance.writes.push({ surface, createdBy: [OPERATOR, "installation"].includes(principal) ? principal : "account", method, storedAuthor: "equal", createdEntries: 1 });
+}
+/** A refused write stored no thread of its title. */
+const assertNoThread = (surface, title) => assert.deepEqual(threadProvenance(title), [], `${surface}: the refused write stored no thread`);
+/** The history watermark: row count, highest ID and the AUTOINCREMENT sequence. */
+const historyWatermark = () => observe(db => ({ rows: db.prepare("SELECT count(*) n FROM knowledge_history").get().n, last: db.prepare("SELECT max(id) m FROM knowledge_history").get().m,
+  sequence: db.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").get()?.seq ?? null }));
+/** The network installation's method: the installation token in token mode, none in open mode. */
+const installationMethod = mode => mode === "token" ? "installation_token" : "none";
+/**
  * S1-3 and S1-4 on the installed package, uninstrumented first. A control: a keyed thread write through the
  * private socket completes and advances the checkpoint; its replay answers the same, leaves the checkpoint,
  * the witness and the record as they were, and the witness stays confirmed. Then one installed flow: the same
@@ -765,14 +862,15 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   const threads = title => observe(db => db.prepare("SELECT id FROM knowledge_threads WHERE title=? ORDER BY id").all(title).map(row => row.id));
   const records = key => observe(db => db.prepare("SELECT state FROM operation_idempotency WHERE idempotency_key=?").all(key).map(row => row.state));
   const write = (body, key) => socketOperation("knowledge.create_thread", body, { "Idempotency-Key": key });
-  const controlKey = `s1-3-control-${baseline}`;
+  const controlKey = `s1-3-control-${baseline}`, controlTitle = `S1-3 control thread ${baseline}`;
   await step("s1-3-uninstrumented-keyed-write-control", async () => {
-    const key = controlKey, body = { projectId, title: `S1-3 control thread ${baseline}`, body: "Uninstrumented control." };
+    const key = controlKey, body = { projectId, title: controlTitle, body: "Uninstrumented control." };
     await start();
     try {
       const base = await witnessPayload(); assert.equal(base.state, "confirmed"); assert.equal(base.epoch, checkpointEpoch());
       const first = await write(body, key);
-      assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title); assert.equal(first.body.thread.createdBy, "installation");
+      assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title);
+      assertThreadAuthor("s1-3 control unix", first.body.thread, OPERATOR, "local_socket");
       const written = await witnessPayload(), epoch = checkpointEpoch(), witnessBytes = await readFile(witnessFile()), record = idempotencyRecords(key);
       assert.notEqual(epoch, base.epoch, "The uninstrumented keyed write advanced the checkpoint.");
       assert.deepEqual({ state: written.state, epoch: written.epoch }, { state: "confirmed", epoch });
@@ -781,10 +879,12 @@ async function preparedRecoveryAcceptance({ agentToken }) {
       assert.deepEqual(await readFile(witnessFile()), witnessBytes, "The replay publishes no witness.");
       assert.deepEqual(idempotencyRecords(key), record, "The replay rewrites no record.");
       assert.deepEqual(threads(body.title), [first.body.thread.id]); assert.deepEqual(records(key), ["completed"]);
+      assertThreadAuthor("s1-3 control unix replayed", first.body.thread, OPERATOR, "local_socket");
     } finally { await stop(); }
     assert.equal((await witnessPayload()).state, "confirmed", "An orderly stop leaves the confirmed witness.");
     fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed",
-      writeAdvancedCheckpoint: true, replay: { checkpoint: "unchanged", witness: "unchanged", record: "unchanged" } };
+      writeAdvancedCheckpoint: true, replay: { checkpoint: "unchanged", witness: "unchanged", record: "unchanged" },
+      author: { createdBy: OPERATOR, method: "local_socket", createdEntries: 1 } };
   });
   const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
   const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
@@ -810,6 +910,9 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     assert.equal(checkpointEpoch(), prepared.nextEpoch, "The completion committed E1.");
     assert.deepEqual(records(key), ["completed"], "The completion committed and the latched fence refused its repair to unknown.");
     const [threadId, ...others] = threads(body.title); assert(threadId); assert.deepEqual(others, []);
+    // S2: the committed effect behind the uncertain answer is the operator's, by local_socket, with one created entry.
+    const committedAuthor = [{ id: threadId, created_by: OPERATOR, operation: "created", principal_id: OPERATOR, authentication_method: "local_socket" }];
+    assert.deepEqual(threadProvenance(body.title), committedAuthor, "The committed thread and its single created entry are the operator's.");
     const witnessBytes = await readFile(witnessFile());
     retainedRecord = idempotencyRecords(key);
     const latched = await write(body, key);
@@ -817,12 +920,14 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     assert.deepEqual(latched, { status: 500, body: { error: { category: "internal", status: 500, reason: "unexpected_failure", retry: "none", effect: null } } },
       "The latched owner refuses the same request.");
     assert.deepEqual(threads(body.title), [threadId], "No second effect."); assert.deepEqual(records(key), ["completed"]);
+    assert.deepEqual(threadProvenance(body.title), committedAuthor, "The latched retry added no thread or history entry.");
     assert.deepEqual(idempotencyRecords(key), retainedRecord, "The latched owner changed no record.");
     assert.deepEqual(await readFile(witnessFile()), witnessBytes, "The latched owner publishes nothing more.");
     await killController();
     fenceRecovery.lostConfirmation = { uncertain: uncertain.body.error, latchedRetry: { status: latched.status, error: latched.body.error ?? null },
       faultHits: 1, fencedBy: "schema 55 operation_idempotency triggers only (the fixture trigger writes nothing)", authorityUnchanged: true,
-      witness: "prepared", checkpoint: "E1", record: "completed", repairToUnknown: "refused by the latch", threads: 1, ended: "SIGKILL" };
+      witness: "prepared", checkpoint: "E1", record: "completed", repairToUnknown: "refused by the latch", threads: 1, ended: "SIGKILL",
+      storedAuthor: { createdBy: OPERATOR, method: "local_socket", createdEntries: 1 } };
   });
   await step("s1-3-inspection-reports-prepared-and-publishes-nothing", async () => {
     const files = await sourceFiles();
@@ -847,7 +952,8 @@ async function preparedRecoveryAcceptance({ agentToken }) {
       const [threadId] = threads(body.title);
       const replay = await write(body, key);
       assert.equal(replay.status, 200); assert.equal(replay.body.thread.id, threadId); assert.equal(replay.body.thread.title, body.title);
-      assert.equal(replay.body.thread.createdBy, "installation");
+      // S2: the replayed answer names the stored author: the operator, by local_socket, with one created entry.
+      assertThreadAuthor("s1-3 recovered replay unix", replay.body.thread, OPERATOR, "local_socket");
       assert.deepEqual(await write(body, key), replay, "The retained result replays again unchanged.");
       assert.deepEqual(threads(body.title), [threadId], "No second thread."); assert.deepEqual(records(key), ["completed"]);
       const conflict = await write({ ...body, body: "Another payload under the same key." }, key);
@@ -857,14 +963,16 @@ async function preparedRecoveryAcceptance({ agentToken }) {
       assert.deepEqual(await api({}), { status: 401, body: operationRefusal("credential_required") });
       assert.deepEqual(await api({ Authorization: `Bearer ${agentToken}` }), { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
       assert.deepEqual(threads(body.title), [threadId], "Denied callers wrote nothing.");
+      assert.deepEqual(threadProvenance(body.title), committedAuthor, "Replays, the conflict and the denied callers added no thread or history entry.");
       assert.deepEqual(idempotencyRecords(key), retainedRecord, "Neither the recovery nor the replays rewrote the record or moved its expiry.");
     } finally { await stop(); }
     assert.equal(observe(db => db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'wtc_fixture%'").get().n), 0, "The fixture trigger was TEMP only.");
     assert.equal((await witnessPayload()).state, "confirmed");
     fenceRecovery.recovery = { opening: "uninstrumented ordinary start", confirmed: "prepared E1", authorityKept: true, replay: { status: 200, sameThread: true, threads: 1 },
-      fingerprint: "idempotency_conflict", denied: ["credential_required", "resource_not_found"], recordUnchanged: true, persistentSchemaChange: false };
+      fingerprint: "idempotency_conflict", denied: ["credential_required", "resource_not_found"], recordUnchanged: true, persistentSchemaChange: false,
+      replayAuthor: { createdBy: OPERATOR, method: "local_socket", storedAuthor: "equal", createdEntries: 1, duplicates: 0 } };
   });
-  return { controlKey, key, body, threads };
+  return { controlKey, controlTitle, key, body, threads };
 }
 /**
  * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
@@ -914,13 +1022,16 @@ async function interruptedWriteAcceptance({ maintenanceBackups }) {
     const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]);
     assert.equal(upgrade.state, "upgrade_needed"); assert.equal(upgrade.marker, "pending");
     if (repositories.projectId) assertLinkedReview(upgrade);
+    // S2: the resume keeps the reserved author, so the repeated upgrade finds it present and creates none.
+    assertOperatorReview("interrupted-write resume", upgrade, "present");
     const applied = await json(currentCli, ["upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", maintenanceBackups]);
     assert.equal(applied.state, "current");
+    assertReservedOperator("interrupted-write resume and upgrade");
     const confirmed = await witnessPayload(); assert.equal(confirmed.state, "confirmed"); assert.equal(confirmed.epoch, checkpointEpoch());
     assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, mode, "The explicit recovery keeps the configured mode.");
     assert.equal(observe(db => db.prepare("SELECT count(*) n FROM principal_credentials WHERE status='active'").get().n), 0, "The resume quarantined every credential.");
     fenceRecovery.interrupted = { command: tokenCommandName, ended: "SIGKILL after the announcement", witness: "announced", checkpoint: "E0", committed: false,
-      refusals: ["auth status", "start"], inspections: 2, published: false, recovery: `auth fence resume --mode ${mode}, upgrade inspect, upgrade apply` };
+      refusals: ["auth status", "start"], inspections: 2, published: false, recovery: `auth fence resume --mode ${mode}, upgrade inspect, upgrade apply`, operatorPrincipal: "present" };
   });
 }
 let report;
@@ -1021,7 +1132,10 @@ try {
     principal: db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=?").get(oldOwner.principalId),
     grants: db.prepare("SELECT * FROM knowledge_project_grants ORDER BY principal_id,project_id").all(),
     credentials: db.prepare("SELECT * FROM principal_credentials ORDER BY id").all(),
-    audit: db.prepare("SELECT * FROM controller_audit_events ORDER BY id").all() }));
+    audit: db.prepare("SELECT * FROM controller_audit_events ORDER BY id").all(),
+    // S2: every Knowledge history row with its author labels, and the table's AUTOINCREMENT watermark.
+    history: db.prepare("SELECT * FROM knowledge_history ORDER BY id").all(),
+    historySequence: db.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").get()?.seq ?? null }));
   const before = continuity();
   let oldBackup;
   if (baseline === `public-${PUBLIC_BASELINE.version}`) {
@@ -1049,6 +1163,8 @@ try {
       assert.equal(inspection.state, "current"); assert.equal(inspection.nextStep, "none"); assert.equal(inspection.schemaVersion, CURRENT_SCHEMA);
       assert.equal(inspection.planHash, undefined); assert.equal(inspection.appliedPlan, null);
       assert.deepEqual(await sourceFiles(), files, "Inspecting a current database writes nothing, and no plan.");
+      // S2: the fresh installation's own initialization wrote the reserved author in step 56.
+      assertReservedOperator("fresh installation");
     });
   } else {
     await step("pre-fence-ordinary-refusal-preserves-database", async () => {
@@ -1067,6 +1183,9 @@ try {
       assert.match(established.backup, new RegExp(`/pre-establishment-v${before.schema}-[0-9a-f-]{36}$`));
       assert.equal(JSON.parse(await readFile(join(established.backup, "manifest.json"), "utf8")).database.schemaVersion, before.schema);
       assert.deepEqual(marker(), { state: "pending", plan_hash: null }, "Establishment brings the structure to 56 with the marker pending.");
+      // S2: the structure is at 56 but only the explicit upgrade act creates the reserved author.
+      assert.deepEqual(before.history.filter(row => row.principal_id === OPERATOR), [], "The released history names no reserved author.");
+      assert.deepEqual(reservedRows(), [], "Establishment does not create the reserved author.");
     });
     await step("upgrade-required-refusal-preserves-database", async () => {
       const files = await sourceFiles(), copies = (await readdir(maintenanceBackups)).sort(), port = await freePort();
@@ -1091,6 +1210,7 @@ try {
       const grants = authority.grantTables.find(item => item.table === "knowledge_project_grants");
       assert.equal(grants.rows, before.grants.length); assert.equal(grants.revokes, before.grants.filter(row => row.revoked_at === null || row.revoked_at === undefined).length);
       assert(Array.isArray(value.acts) && value.acts.length > 0, "The review lists the operator's lines.");
+      assertOperatorReview("public-0.1.1 upgrade", value, "create");
       return value;
     });
     await step("upgrade-required-offline-session-describe", async () => {
@@ -1107,6 +1227,7 @@ try {
       assert.equal(JSON.parse(await readFile(join(result.backup, "manifest.json"), "utf8")).database.schemaVersion, CURRENT_SCHEMA);
       assert.deepEqual(marker(), { state: "complete", plan_hash: inspection.planHash });
       assertLinkedParents();
+      assertReservedOperator("public-0.1.1 upgrade apply");
       planHash = inspection.planHash;
     });
   }
@@ -1118,6 +1239,12 @@ try {
     assert.equal(after.schema, CURRENT_SCHEMA); assert.deepEqual(after.principal, before.principal);
     assert.deepEqual(projected(after.audit.slice(0, before.audit.length), columns(before.audit)), before.audit);
     assert.equal(observe(db => db.prepare("SELECT title FROM knowledge_tasks WHERE id=?").get(task.value.id).title), "Old history");
+    // S2: every earlier history row keeps its author labels (none is relabelled to the operator), and the watermark never moves back.
+    assert(before.history.length > 0, "The seeded installation has Knowledge history.");
+    assert.deepEqual(projected(after.history.slice(0, before.history.length), columns(before.history)), before.history, "Earlier history keeps every value, including its author labels.");
+    assert(after.historySequence >= before.historySequence, "The history watermark never moves back.");
+    operatorProvenance.history = { preservedRows: before.history.length, relabelled: 0,
+      methods: [...new Set(before.history.map(row => row.authentication_method))].sort(), watermarkKept: true };
     if (fresh) {
       assert.deepEqual(projected(after.grants, columns(before.grants)), before.grants);
       assert(JSON.stringify(projected(after.credentials, columns(before.credentials))) === JSON.stringify(before.credentials), "Every credential field must be preserved.");
@@ -1342,11 +1469,21 @@ try {
   const retained = await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
   await step("raw-database-rollback-fence-and-protected-recovery", async () => {
     const backup = join(root, "rollback.sqlite3"); const db = new native.Database(join(data, "state.sqlite3"), { readonly: true }); try { await db.backup(backup); } finally { db.close(); }
+    // S2: both S1-3 threads (the control and the committed uncertain write) with their history, as the operator wrote them.
+    const titles = [retained.controlTitle, retained.body.title];
+    const operatorThreads = () => observe(db => ({
+      threads: db.prepare("SELECT * FROM knowledge_threads WHERE title IN (?, ?) ORDER BY id").all(...titles),
+      history: db.prepare("SELECT h.* FROM knowledge_history h JOIN knowledge_threads t ON h.record_kind='thread' AND h.record_id=t.id WHERE t.title IN (?, ?) ORDER BY h.id").all(...titles) }));
+    const original = operatorThreads();
+    assert.equal(original.threads.length, 2); assert.equal(original.history.length, 2);
+    for (const thread of original.threads) assert.equal(thread.created_by, OPERATOR);
+    for (const entry of original.history) assert.deepEqual([entry.operation, entry.principal_id, entry.authentication_method], ["created", OPERATOR, "local_socket"]);
     await json(currentCli, ["auth", "provider", "recover", "--principal-id", oldOwner.principalId, "--input-stdin"], {}, { newPassword: replacement });
     await cp(backup, join(data, "state.sqlite3")); await rm(join(data, "state.sqlite3-wal"), { force: true }); await rm(join(data, "state.sqlite3-shm"), { force: true });
     // S1-4: the restored image still holds both completed keys of the S1-3 flow; the explicit quarantine invalidates them.
     const surviving = () => [retained.controlKey, retained.key].map(key => idempotencyRecords(key).map(({ state, retained: kept }) => ({ state, retained: kept })));
     assert.deepEqual(surviving(), [[{ state: "completed", retained: 1 }], [{ state: "completed", retained: 1 }]], "The restored image holds both completed keys.");
+    assert.deepEqual(operatorThreads(), original, "The restored image holds both operator threads and their history.");
     await fenceRefusal(currentCli, ["auth", "status"], "security_fence_recovery_required");
     const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
     await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", "better-auth"]);
@@ -1358,8 +1495,12 @@ try {
     // The quarantine cleared every parent; the operator accepts the same links again (link rows are never changed).
     const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]); assert.equal(upgrade.state, "upgrade_needed"); assert.equal(upgrade.marker, "pending");
     if (repositories.projectId) assertLinkedReview(upgrade);
+    // S2: the quarantine keeps the reserved author and its history; the repeated upgrade finds it present.
+    assertOperatorReview("rollback quarantine", upgrade, "present");
     await json(currentCli, ["upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", maintenanceBackups]);
     if (repositories.projectId) assertLinkedParents();
+    assertReservedOperator("rollback quarantine and upgrade");
+    assert.deepEqual(operatorThreads(), original, "The quarantine and the upgrade keep both operator threads and their history unchanged.");
     observe(db => {
       assert.equal(db.prepare("SELECT count(*) n FROM principal_credentials WHERE status='active'").get().n, 0);
       for (const table of ["knowledge_project_grants", "runtime_delegations", "runtime_human_memberships"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table} WHERE revoked_at IS NULL`).get().n, 0);
@@ -1382,9 +1523,11 @@ try {
     assert.deepEqual(afterQuarantine, { status: 409, body: { error: { category: "outcome_unknown", status: 409, reason: "previous_attempt_outcome_unknown", retry: "inspect_first", effect: "unknown" } } },
       "A surviving key answers outcome_unknown after the explicit recovery.");
     assert.deepEqual(retained.threads(retained.body.title), [threadId], "No second thread after the quarantine.");
+    assert.deepEqual(operatorThreads(), original, "The unknown outcome reattributes nothing and adds no history.");
     await stop();
     fenceRecovery.quarantine = { path: "restored earlier image, auth fence resume, upgrade inspect, upgrade apply", survivingKeys: 2, before: "completed",
-      afterResume: "unknown without result", replayableRecords: 0, retry: afterQuarantine.body.error, threads: 1 };
+      afterResume: "unknown without result", replayableRecords: 0, retry: afterQuarantine.body.error, threads: 1,
+      operatorPrincipal: "present", operatorThreadsAndHistory: { threads: 2, createdEntries: 2, author: OPERATOR, method: "local_socket", unchanged: true } };
     const principals = observe(db => db.prepare("SELECT id,kind,status FROM remote_principals WHERE kind='owner'").all()); assert.deepEqual(principals, [before.principal]);
     assert.equal(observe(db => db.prepare("SELECT title FROM knowledge_tasks WHERE id=?").get(task.value.id).title), "Old history");
   });
@@ -1409,12 +1552,20 @@ try {
         // The 0.1.1 backup holds both registrations and their current links; the operator accepts the links again.
         const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]); assert.equal(upgrade.state, "upgrade_needed"); assert.equal(upgrade.marker, "pending");
         assert.equal(upgrade.schemaVersion, CURRENT_SCHEMA); assertLinkedReview(upgrade);
+        // S2: the restored 0.1.1 data has no reserved author; the resume does not create it, the upgrade act does.
+        assert.deepEqual(reservedRows(), [], "The resume of restored 0.1.1 data does not create the reserved author.");
+        assertOperatorReview(`${label} restore`, upgrade, "create");
         const applied = await json(currentCli, ["upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", join(root, `${label}-maintenance-backups`)]);
         assert.equal(applied.state, "current"); assert.deepEqual(marker(), { state: "complete", plan_hash: upgrade.planHash });
         assertLinkedParents();
+        assertReservedOperator(`${label} restore, resume and upgrade`);
       });
       await step(`${label}-restored-data-preserved-and-authority-quarantined`, async () => {
         const after = continuity(); assert.equal(after.schema, CURRENT_SCHEMA); assert.deepEqual(after.principal, before.principal);
+        // S2: the restored history keeps its released author labels through the resume and the upgrade.
+        const columns = Object.keys(before.history[0]);
+        assert.deepEqual(after.history.slice(0, before.history.length).map(row => Object.fromEntries(columns.map(name => [name, row[name]]))), before.history);
+        assert(after.historySequence >= before.historySequence);
         assert(after.credentials.every(value => value.status === "revoked"));
         assert(after.grants.every(value => value.revoked_at !== null));
         observe(db => {
@@ -1456,12 +1607,18 @@ try {
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
   const authority = fresh ? { upgrade: "none: fresh installation at schema 56 with a complete marker", seededGrantsAndTokensKeepWorking: true }
     : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, explicitGrantRestoresAccess: true, installationTokenKept: true };
+  // S2: every local path in every supported mode, and the network installation in token and open mode, had its provenance checked.
+  const checkedSurfaces = new Set(operatorProvenance.writes.map(write => write.surface));
+  for (const mode of ["open", "token", "better-auth"]) for (const surface of ["unix", "cli-socket", "cli-offline"]) assert(checkedSurfaces.has(`${surface}/${mode}`), `${surface}/${mode} provenance`);
+  for (const mode of ["open", "token"]) for (const surface of ["api-bearer", "mcp"]) assert(checkedSurfaces.has(`${surface}/${mode}`), `${surface}/${mode} provenance`);
+  assert.deepEqual(operatorProvenance.offlineKeyedRefusals.map(entry => entry.mode).sort(), ["better-auth", "open", "token"]);
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
       worktrees: { linked: 2, neighbour: 1 }, reads: repositoryEvidence,
       scopedReader: "not provisionable in an installed package: no supported interface writes a project-scoped account grant; covered by src/server/modules/operations/project-reads-transports.test.ts" },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
+    operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),
