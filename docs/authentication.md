@@ -360,8 +360,18 @@ same key with a different request refuses `idempotency_conflict` (409). Keys are
 1 to 128 characters of `A-Z a-z 0-9 . _ : -`. Keys are separate per caller and
 per surface family: a key used here never matches one used with the legacy
 `knowledge create_thread` command or tool. A human, an agent or the installation is
-recorded as the author as on the legacy write. The local operator is recorded as
-`installation` with method `none` in this integration build.
+recorded as the author as on the legacy write.
+
+From schema 56, a local write returns `createdBy: "operator"`. The thread
+and its creation event record the same author. History shows `local_socket`
+when the CLI uses the running controller's private socket and `local_lock`
+when it holds the controller lock offline. These values identify the access
+path. They cannot identify which person or process used the OS account.
+Earlier `installation` / `none` events retain their original labels.
+
+The reserved author cannot sign in, receive a token or hold a project role.
+The project role named `operator` still grants its usual project permissions
+to an account. A write using that account records the account's own ID.
 
 Over MCP the tool is `knowledge_create_thread`, with the key as the optional
 `idempotencyKey` argument. A refusal is a JSON-RPC error whose `data` is the

@@ -1806,7 +1806,7 @@ Revision 5 sets the dependencies and family-removal rules.
 | --- | --- | --- |
 | P | D1c lifecycle plan; D3 family order, completion and test/measurement budgets; fence fix with red team and old-epoch decision; operator principal design; this documentation PR | owner start, recorded 2026-12-04 |
 | S1 | Fence fix as an integration schema step; preserve failure cause | accepted P(c) |
-| S2 | Operator principal and method; knowledge.create_thread attribution | accepted P(d); schema allocation coordinated after S1 |
+| S2 | Reserved author and local methods for `knowledge.create_thread` | [Accepted P(d)](auth-phase-p-operator-plan.md), provisional schema 56 after S1 |
 | D1c | Coordination-session lifecycle | accepted P(a); production durable writes after S1 |
 | D3-1 | Accounts/tokens/project/admin roles, including the grant writer; remove old paths of this family and already-mounted operations, with named exceptions | S1 and S2 |
 | CP | Owner checkpoint on actual PRs, days and production additions/removals per operation; whether one breaking release still holds | complete D3-1 |
