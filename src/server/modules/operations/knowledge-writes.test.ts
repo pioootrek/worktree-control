@@ -629,7 +629,8 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
   });
 
   it("offline: a keyed operator write is refused before any effect; an unkeyed one is local_lock", async () => {
-    const { f, c, offline } = await world("token");
+    // The offline composition has no retention, so its runner has no idempotency store.
+    const { f, c, offline } = await world("token", { retention: false });
     const keyed = await f.release(c.runner, f.operation(), await offline(), input(), { idempotencyKey: "k" });
     expect(refusalOf(keyed)).toMatchObject({ category: "unavailable", reason: "idempotency_unavailable", effect: "not_started" });
     expect(await f.threads()).toEqual([]);
@@ -658,6 +659,8 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
 
   it("after a quarantine and the explicit upgrade the surviving key answers unknown; the thread keeps its author", async () => {
     const { f, c, mint } = await world("token");
+    // Resume and upgrade read the real clock: a record written at the fixed fixture time would already be past its horizon.
+    f.clock.now = Date.now();
     const first = await f.release(c.runner, f.operation(), await mint("unix"), input(), { idempotencyKey: "k" });
     expect(first.result).toEqual(committed);
     const before = { threads: await f.threads(), history: await f.history() };

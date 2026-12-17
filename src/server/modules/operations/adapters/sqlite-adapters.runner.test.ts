@@ -337,10 +337,11 @@ describe("C4 gate 6: fresh and upgraded installs answer alike", () => {
 
     // The same data written into a fresh install, through the same paths where the product has one.
     const fresh = freshInstall();
-    const principals = upgraded.database.prepare("SELECT id,kind,status FROM remote_principals ORDER BY id").all() as Array<{ id: string; kind: "owner" | "human" | "agent" | "worker" | "installation"; status: "active" | "revoked" }>;
+    const principals = upgraded.database.prepare("SELECT id,kind,status FROM remote_principals ORDER BY id").all() as Array<{ id: string; kind: "owner" | "human" | "agent" | "worker" | "installation" | "operator"; status: "active" | "revoked" }>;
     for (const principal of principals) {
+      // Both installs hold the installation row and the reserved operator author from their own migrations; no writer may create them.
       if (principal.kind === "human") fresh.store.humanAccounts().createHumanPrincipal({ id: principal.id, kind: "human", status: principal.status }, "fixture");
-      else if (principal.kind !== "installation") fresh.store.saveRemotePrincipal(principal, "fixture");
+      else if (principal.kind !== "installation" && principal.kind !== "operator") fresh.store.saveRemotePrincipal(principal, "fixture");
     }
     const projects = upgraded.database.prepare("SELECT id,name,status,revision,created_at,updated_at FROM knowledge_projects ORDER BY id").all() as Array<Record<string, unknown>>;
     for (const row of projects) {
