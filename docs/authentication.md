@@ -699,14 +699,22 @@ keep the existing reserved row. There is no decision to supply for it.
 The upgrade keeps all previous author labels, including `installation` with
 method `none`.
 
-If an older database already uses that ID, stop the upgrade. In the
-upgrade-needed state, `upgrade inspect` and `upgrade apply` refuse with
-`upgrade_operator_collision`. Fence establishment and recovery refuse the
-conflict with `security_fence_operator_collision`. Neither command family
-renames or converts an account. Keep the original database and its witness
-together and retain the backup. Resolve the ID conflict through a reviewed
-migration before starting again. Editing the live tables or deleting the
-witness can invalidate the security checkpoint.
+If an older database already uses that ID, stop the upgrade. The
+`nextStep` value `"resolve the operator ID collision"` means the existing
+principal needs a reviewed migration. Keep the database, its witness and
+backups together. Neither command family renames or converts an account.
+Editing the live tables or deleting the witness can invalidate the security
+checkpoint.
+
+- `auth fence inspect` includes `operatorCollision` only when it finds a
+  conflict. The report retains the witness diagnostics. Resolve the ID
+  conflict first, even if `establishmentAllowed` is true.
+- `upgrade inspect` refuses with `upgrade_operator_collision` even when
+  the database still needs fence establishment or recovery. It writes no
+  plan. When the database is ready for upgrade, `upgrade apply` checks
+  again before taking a backup.
+- `auth fence establish` and `auth fence resume` refuse a conflicting
+  migration with `security_fence_operator_collision`.
 
 ### Ordinary admission
 

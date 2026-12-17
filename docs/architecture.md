@@ -1573,7 +1573,8 @@ Step 56 reserves the active `remote_principals` row with ID and kind
 `operator`. It rebuilds that table and `knowledge_history` inside the schema
 transaction. The history constraint pairs the reserved ID exclusively with
 `local_socket` or `local_lock`. Other authors keep their existing methods.
-The rebuild copies row IDs and foreign keys, restores the history sequence
+The rebuild copies row IDs and foreign keys, restores the full 64-bit history
+sequence even when the highest history row has been deleted,
 and re-creates the indexes and triggers, including the step-54 fence triggers
 on principals. Schema inspection checks the rebuilt definitions and the
 additional guards against the versioned schema.
@@ -1592,14 +1593,20 @@ The identity and remote account readers exclude the reserved author. Generic
 identity writers reject a reserved principal with `reserved_operator_principal`.
 SQLite guards also protect the row against replacement, revocation and
 deletion and reject references from credentials, provider subjects, roles,
-grants, memberships, leases and workers. A project role named `operator`
-remains available to real accounts. The [operator plan](auth-phase-p-operator-plan.md)
+grants, memberships, leases, workers and requester records. In particular,
+the legacy remote verification service uses `requested_by` for replay and
+cancellation, so the reserved author cannot occupy that column. A project
+role named `operator` remains available to real accounts.
+The [operator plan](auth-phase-p-operator-plan.md)
 distinguishes historical authorship, live local authority and trusted
 requesters recorded by the operations module.
 
 The migration itself rejects a conflicting ID as `operator_principal_collision`.
 The offline commands check for the conflict before migration so they can
 report it before writing a plan, taking a backup or publishing a witness.
+At target 56 a collision takes precedence over the usual next step in both
+inspection commands. The fence report includes the bounded finding alongside
+the witness. A source from before step 14 has no principals table to check.
 See [upgrade refusals](authentication.md#operator-id-collisions).
 
 ### Explicit offline upgrade (integration branch only)
