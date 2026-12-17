@@ -148,8 +148,8 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     expect(() => database.prepare("DELETE FROM operation_idempotency").run()).toThrow(/no such function: worktree_security_epoch/);
     expect(database.prepare("SELECT state FROM operation_idempotency").pluck().all()).toEqual(["completed"]);
     expect(epoch(database)).toBe(before);
-    // A write that matches no row fires no trigger and changes nothing.
-    expect(database.prepare("DELETE FROM operation_idempotency WHERE idempotency_key='absent'").run().changes).toBe(0);
+    // SQLite resolves the trigger's function when it prepares the write, so even one that would match no row refuses.
+    expect(() => database.prepare("DELETE FROM operation_idempotency WHERE idempotency_key='absent'")).toThrow(/no such function: worktree_security_epoch/);
     // The checkpoint's CHECK still refuses anything but 64 lower-case hex digits.
     database.function(FENCE_EPOCH_FUNCTION, (_observed: unknown) => "not-an-epoch");
     expect(() => database.prepare("DELETE FROM operation_idempotency").run()).toThrow(/CHECK constraint failed/);
