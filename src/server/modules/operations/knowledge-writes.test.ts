@@ -614,14 +614,17 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
     const offline = await built.mintOffline(() => lock.held, {});
     if (!unix.ok || !offline.ok) throw new Error("mint refused");
     const writer = f.store.knowledgeThreadWriter();
-    const losing = (lose: () => void) => f.operation({ writer: { ...writer, createThread: (thread, author) => { writer.createThread(thread, author); lose(); } } });
-    const viaSocket = await f.release(built.runner, losing(() => { socket.open = false; }), unix.context, input({ title: "Socket" }), { idempotencyKey: "k" });
+    // Fixed IDs in reverse creation order: the fixture lists threads by (created_at, id) on a shared clock, so the later write sorts first.
+    const losing = (id: string, lose: () => void) => f.operation({ id: () => id, writer: { ...writer, createThread: (thread, author) => { writer.createThread(thread, author); lose(); } } });
+    const viaSocket = await f.release(built.runner, losing("thread-2", () => { socket.open = false; }), unix.context, input({ title: "Socket" }), { idempotencyKey: "k" });
     expect(refusalOf(viaSocket)).toMatchObject({ category: "unauthenticated", reason: "listener_closed", effect: "committed" });
-    const viaLock = await f.release(built.runner, losing(() => { lock.held = false; }), offline.context, input({ title: "Lock" }));
+    const viaLock = await f.release(built.runner, losing("thread-1", () => { lock.held = false; }), offline.context, input({ title: "Lock" }));
     expect(refusalOf(viaLock)).toMatchObject({ category: "unauthenticated", reason: "offline_lock_not_held", effect: "committed" });
     // Both effects are durable and attributed from the boundary that admitted them; neither boundary is re-opened by the row.
-    expect((await f.threads()).map(row => [row.title, row.created_by])).toEqual([["Socket", "operator"], ["Lock", "operator"]]);
-    expect((await f.history()).map(row => [row.principal_id, row.authentication_method])).toEqual([["operator", "local_socket"], ["operator", "local_lock"]]);
+    expect((await f.threads()).map(row => [row.id, row.title, row.created_by])).toEqual([["thread-1", "Lock", "operator"], ["thread-2", "Socket", "operator"]]);
+    // History keeps the write sequence, and each record belongs to the thread its boundary wrote.
+    expect((await f.history()).map(row => [row.record_id, row.principal_id, row.authentication_method]))
+      .toEqual([["thread-2", "operator", "local_socket"], ["thread-1", "operator", "local_lock"]]);
     // The closed socket and the lost lock still refuse new work before any effect.
     expect(refusalOf(await f.release(built.runner, f.operation(), unix.context, input({ title: "Again" })))).toMatchObject({ category: "unauthenticated", reason: "listener_closed" });
     expect(refusalOf(await f.release(built.runner, f.operation(), offline.context, input({ title: "Again" })))).toMatchObject({ category: "unauthenticated", reason: "offline_lock_not_held" });
