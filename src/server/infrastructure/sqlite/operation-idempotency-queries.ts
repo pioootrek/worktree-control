@@ -47,7 +47,13 @@ const unexpired = "(expires_at IS NULL OR expires_at>?)";
  * is synchronous and runs on the store's owned core connection, inside an
  * admitted phase; this class opens no connection of its own. Writes are
  * qualified by key and owning attempt and run in their own transaction, which
- * checks the changed row count before it commits. The caller
+ * checks the changed row count before it commits. From step 55 that
+ * transaction is the fence's owned outer transaction: its fenced rows share
+ * one E1, announced at the first changed row, prepared before COMMIT and
+ * confirmed after it (three witness publications per write that changed a
+ * row, none for a write that changed nothing or a read). Nothing here
+ * re-enters admission or opens a second transaction, and a latched fence
+ * refuses every later write, including a repair to `unknown`. The caller
  * (`modules/operations/adapters/sqlite-idempotency.ts`) validates values and
  * refuses calls inside an open transaction.
  */

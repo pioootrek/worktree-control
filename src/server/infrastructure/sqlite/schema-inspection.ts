@@ -5,6 +5,7 @@ import { PROJECT_MAPPING_COLUMN_SUFFIX, PROJECT_MAPPING_VERSION, projectMappingC
 import { accountGrantsChecksum, accountGrantsMigration } from "./account-grants-migration";
 import { operationIdempotencyChecksum, operationIdempotencyMigration } from "./operation-idempotency-migration";
 import { fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration";
+import { idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
 import { humanConfigurationMigration, humanConfigurationChecksum } from "./human-configuration-migration";
 import { humanTestRunMigration, humanTestRunChecksum } from "./human-test-run-migration";
 import { humanRuntimeMigration, humanRuntimeChecksum } from "./human-runtime-migration";
@@ -217,6 +218,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 55 ? x.name !== idempotencyFenceMigration.name || x.checksum !== idempotencyFenceChecksum
       : x.version === 54 ? x.name !== fenceEpochMigration.name || x.checksum !== fenceEpochChecksum
       : x.version === 53 ? x.name !== operationIdempotencyMigration.name || x.checksum !== operationIdempotencyChecksum
       : x.version === 52 ? x.name !== accountGrantsMigration.name || x.checksum !== accountGrantsChecksum

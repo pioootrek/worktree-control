@@ -7,6 +7,7 @@ import { inspectSchema } from "./schema-inspection";
 import { schemaTriggersAt } from "./security-coverage";
 import { structuralSteps, upgradeTarget } from "./upgrade-plan";
 import { rewindOperationIdempotency } from "./fixtures/schema-rewind";
+import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import {
   invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_HORIZON_MS, OPERATION_IDEMPOTENCY_VERSION, operationIdempotencyChecksum, operationIdempotencyMigration,
 } from "./operation-idempotency-migration";
@@ -14,8 +15,9 @@ import {
 /** Step 53: the structure of the idempotency records, its recognition and its invalidation. */
 const databases: Database.Database[] = [];
 afterEach(() => { for (const database of databases.splice(0)) database.close(); });
+/** Outside an owner: from step 55 the table's fence triggers need the stand-in epoch function. */
 const at = (target?: number) => {
-  const database = new Database(":memory:");
+  const database = unmanagedFixtureDatabase(":memory:");
   databases.push(database);
   initializeSchema(database, true, current => { inspectSchema(current, target); }, { target });
   return database;
@@ -33,9 +35,9 @@ function insert(database: Database.Database, change: Row = {}) {
 }
 
 describe("schema step 53: operation idempotency records", () => {
-  it("is an explicit target below the supported 54, with its name, checksum and structural step", () => {
-    // Step 54 is the supported version; it is pinned in fence-epoch-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(54);
+  it("is an explicit target below the supported 55, with its name, checksum and structural step", () => {
+    // Step 55 is the supported version; it is pinned in idempotency-fence-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
     expect(OPERATION_IDEMPOTENCY_VERSION).toBe(53);
     expect(schemaTarget(53)).toBe(53);
     expect(upgradeTarget(53)).toBe(53);
@@ -43,9 +45,10 @@ describe("schema step 53: operation idempotency records", () => {
     expect(operationIdempotencyChecksum).toBe(createHash("sha256").update(`53\0operation-idempotency-structure\0${operationIdempotencyMigration.sql}`).digest("hex"));
     expect(structuralSteps(49, 53).map(step => step.version)).toEqual([50, 51, 52, 53]);
     expect(structuralSteps(52, 53)).toEqual([{ version: 53, name: operationIdempotencyMigration.name, checksum: operationIdempotencyChecksum }]);
-    // The table adds no trigger: it is not covered by the security fence.
+    // The step adds no trigger: the table is fenced only from step 55 (idempotency-fence-migration.test.ts).
     expect(schemaTriggersAt(53)).toEqual(schemaTriggersAt(52));
-    expect(() => schemaTarget(55)).toThrow("Unsupported schema target.");
+    expect(schemaTriggersAt(54).map(trigger => trigger.name)).not.toContain("security_operation_idempotency_insert");
+    expect(() => schemaTarget(56)).toThrow("Unsupported schema target.");
   });
 
   it("is created fresh at 53 and at the default with its exact text and indexes, and recorded with its checksum", () => {
@@ -96,7 +99,7 @@ describe("schema step 53: operation idempotency records", () => {
     expect(inspectSchema(database)).toEqual({ version: 53, fresh: false });
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 54", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 52, from 53 and from the default 55", () => {
     const at53 = at(53);
     rewindOperationIdempotency(at53);
     expect(inspectSchema(at53, 52)).toEqual({ version: 52, fresh: false });
@@ -154,7 +157,7 @@ describe("schema step 53: operation idempotency records", () => {
 
 describe("invalidation of a record past the CHECK", () => {
   it("gives a terminal record without an expiry one horizon instead of keeping it forever", () => {
-    const database = new Database(":memory:");
+    const database = unmanagedFixtureDatabase(":memory:");
     try {
       initializeSchema(database, true);
       database.pragma("ignore_check_constraints = ON");

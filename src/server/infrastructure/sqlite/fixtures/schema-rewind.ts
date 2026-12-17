@@ -4,6 +4,7 @@ import { upgradeMarkerTriggers } from "../upgrade-marker-migration";
 import { MAPPED_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "../mapping-structure-migration";
 import { accountGrantsFenceTriggers, accountGrantsTriggers } from "../account-grants-migration";
 import { fenceEpochTriggers } from "../fence-epoch-migration";
+import { idempotencyFenceTriggers } from "../idempotency-fence-migration";
 import { securityTriggersAt } from "../security-coverage";
 import type Database from "better-sqlite3";
 import { rebuildTable } from "../verification-project-migration";
@@ -24,12 +25,23 @@ export const WITHOUT_AUTHENTICATION_PROVIDER_STORAGE = `DROP TABLE authenticatio
   DELETE FROM schema_migrations WHERE version >= 38;`;
 
 /**
- * Removes step 54 from a synthetic fixture; a no-op below it. Every replaced
+ * Removes step 55 from a synthetic fixture; a no-op below it. Its triggers are
+ * dropped; the table and its rows stay as step 54 has them.
+ */
+export function rewindIdempotencyFence(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=55").get()) return;
+  for (const trigger of idempotencyFenceTriggers) database.exec(`DROP TRIGGER ${trigger.name}`);
+  database.exec("DELETE FROM schema_migrations WHERE version=55");
+}
+
+/**
+ * Removes step 54 (and 55 above it) from a synthetic fixture; a no-op below it. Every replaced
  * fence trigger gets its historical definition back, exactly as step 53 has it.
  * A trigger a fixture already removed with its table stays absent, as the
  * earlier rewinds leave it.
  */
 export function rewindFenceEpoch(database: Database.Database): void {
+  rewindIdempotencyFence(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=54").get()) return;
   const historical = new Map(securityTriggersAt(53).map(trigger => [trigger.name, trigger.sql]));
   const present = database.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?");
@@ -39,14 +51,14 @@ export function rewindFenceEpoch(database: Database.Database): void {
   database.exec("DELETE FROM schema_migrations WHERE version=54");
 }
 
-/** Removes step 53 (and 54 above it) from a synthetic fixture; a no-op below it. Its indexes go with its table. */
+/** Removes step 53 (and 54 and 55 above it) from a synthetic fixture; a no-op below it. Its indexes go with its table. */
 export function rewindOperationIdempotency(database: Database.Database): void {
   rewindFenceEpoch(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=53").get()) return;
   database.exec("DROP TABLE operation_idempotency; DELETE FROM schema_migrations WHERE version=53");
 }
 
-/** Removes step 52 (and 53 and 54 above it) from a synthetic fixture; a no-op below it. Its triggers and indexes go with its table. */
+/** Removes step 52 (and 53 to 55 above it) from a synthetic fixture; a no-op below it. Its triggers and indexes go with its table. */
 export function rewindAccountGrants(database: Database.Database): void {
   rewindOperationIdempotency(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=52").get()) return;
@@ -55,7 +67,7 @@ export function rewindAccountGrants(database: Database.Database): void {
 }
 
 /**
- * Removes step 51 (and 52 to 54 above it) from a synthetic fixture; a no-op below it. The
+ * Removes step 51 (and 52 to 55 above it) from a synthetic fixture; a no-op below it. The
  * triggers go first (the added columns cannot be dropped while a trigger names
  * them); dropping a column fires no trigger and restores the table's earlier
  * CREATE text exactly.
@@ -71,7 +83,7 @@ export function rewindProjectMapping(database: Database.Database): void {
   database.exec("DELETE FROM schema_migrations WHERE version=51");
 }
 
-/** Removes step 50 (and 51 to 54 above it) from a synthetic fixture; a no-op below it. */
+/** Removes step 50 (and 51 to 55 above it) from a synthetic fixture; a no-op below it. */
 export function rewindUpgradeMarker(database: Database.Database): void {
   rewindProjectMapping(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=50").get()) return;

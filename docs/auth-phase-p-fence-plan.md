@@ -1,6 +1,6 @@
 ---
 audience: "owner, security reviewers and implementers of auth unification"
-last_reviewed: "2026-12-16"
+last_reviewed: "2026-12-17"
 source_of_truth: "P(c) implementation plan for task 13e00db3 under auth plan revision 5"
 status: "reference"
 ---
@@ -213,11 +213,25 @@ S2 and D1c allocate their steps after S1. Keep schema 49 frozen.
 | S1-3 | Prepared publication, committed-E1 startup recovery, cause preservation and installed-artifact acceptance | complete crash/rollback matrix on released baseline versus new build; no live data |
 | S1-4 | Fence the operation idempotency table and settle usage recording proposal; proof-suite and gate report | restore/restart cannot erase acknowledged replay protection; measured cost and full gate |
 
-S1-2 must be usable and green without enabling automatic recovery: pending
-still refuses until S1-3. S1-4 closes the accepted unfenced-idempotency
-deviation. Transaction completion and repair must not recursively re-enter
-admission or acknowledge an uncertain mutation. If fencing idempotency changes
-the proposed transaction owner, resolve it before merging S1-2.
+S1-4 allocates provisional step 55 to the three row triggers on
+`operation_idempotency`. They use the step 54 transaction owner. Preserve
+the table and both indexes from step 53 and the trigger definitions and
+checksums through step 54. Keep passive credential checks free of usage
+writes under the [D3-1 addendum](auth-phase-p-delivery-plan.md#d3-1-addendum-on-credential-usage).
+
+Prove rollback protection by saving an image before a keyed write, completing
+the write, then presenting the older image at the same path and inode with
+the later witness. Ordinary startup must refuse before an absent key can run
+again. Test explicit restore separately. It invalidates surviving evidence
+and cannot recover a key first used after the snapshot. The operator must
+reconcile those later effects before retrying.
+
+The installed completion fault must rely on the table's own trigger. Remove
+the S1-3 fixture update to the authentication settings row. The harness may
+observe the selected transition and fail confirmation once. Completion and
+repair must never recursively re-enter admission or acknowledge an uncertain
+mutation. Measure the separate reservation, start and completion transactions
+and compare them with a retained replay.
 
 Primary source boundaries: `security-fence.ts`, `security-fence-migration.ts`,
 `security-coverage.ts`, `database-validation.ts`, migration registry and schema

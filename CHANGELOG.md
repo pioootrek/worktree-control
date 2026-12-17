@@ -18,6 +18,13 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Rollback protection for idempotency keys on the authorization integration
+  branch.** Schema 55 advances the security checkpoint when a key is reserved,
+  started, completed, repaired or removed. Ordinary startup refuses a database
+  rolled back past a completed write while the later witness remains in place.
+  After an explicit restore, reconcile effects made since the backup before
+  retrying them.
+
 - **Recovery after an interrupted write on the authorization integration
   branch.** Schema 54 uses one epoch per transaction across all fenced rows.
   If the controller stops after SQLite commits but before the final
@@ -57,12 +64,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   repairs the records; a recovery (`auth fence resume`, also after a restore)
   turns every surviving record into an unknown outcome. The new `knowledge.create_thread`
   operation uses this store. `upgrade inspect` and `upgrade apply` refuse a
-  database an earlier integration build completed at schema 50 through 53 as
+  database an earlier integration build completed at schema 50 through 54 as
   `upgrade_intermediate_schema`; such databases are disposable. See
   [authentication](docs/authentication.md#operation-idempotency-records-and-their-key-integration-branch).
 
-- **Explicit offline upgrade to schema 54 (integration branch, not
-  released).** This build runs schema 54 and no longer migrates an existing
+- **Explicit offline upgrade to schema 55 (integration branch, not
+  released).** This build runs schema 55 and no longer migrates an existing
   database at start. Every ordinary opening of the store (the controller, the
   service and `service install`, and the offline `auth`, `identity`,
   `knowledge`, `project`, `doctor`, `config mcp`, `remote-verification` and
@@ -83,7 +90,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-54).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-55).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

@@ -4,6 +4,7 @@ import { applyProjectMappingMigration } from "./mapping-structure-migration";
 import { applyAccountGrantsMigration } from "./account-grants-migration";
 import { applyOperationIdempotencyMigration } from "./operation-idempotency-migration";
 import { applyFenceEpochMigration } from "./fence-epoch-migration";
+import { applyIdempotencyFenceMigration } from "./idempotency-fence-migration";
 import { applyHumanConfigurationMigration } from "./human-configuration-migration";
 import { applyHumanTestRunMigration } from "./human-test-run-migration";
 import { applyHumanRuntimeMigration } from "./human-runtime-migration";
@@ -379,7 +380,7 @@ export interface SchemaInitializationOptions {
   acts?: (database: Database.Database) => void;
   /**
    * The highest step to apply, validated with `schemaTarget`. Defaults to
-   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 53) stops
+   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 54) stops
    * there. The acts and `validateDatabase` run at this version.
    */
   target?: number;
@@ -426,6 +427,7 @@ export function initializeSchema(database: Database.Database, fresh = !database.
       if (target >= 52) applyAccountGrantsMigration(database);
       if (target >= 53) applyOperationIdempotencyMigration(database);
       if (target >= 54) applyFenceEpochMigration(database);
+      if (target >= 55) applyIdempotencyFenceMigration(database);
       if (options.acts) {
         // Acts begin from a consistent database, so a violation found by the
         // check in validateDatabase below is the acts' own. Nothing repairs it.

@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { initializeSchema } from "@/server/infrastructure/sqlite/migrations";
+import { unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { OPERATION_IDEMPOTENCY_LIMITS, OperationIdempotencyQueries } from "@/server/infrastructure/sqlite/operation-idempotency-queries";
 import { OperationError } from "../errors";
 import type { EffectScope, MutationOperation, Receipt } from "../operation";
@@ -24,8 +25,9 @@ const OTHER_PRINT = `hmac-sha256:v1:${"b".repeat(64)}`;
 const HORIZON = OPERATION_IDEMPOTENCY_LIMITS.horizonMs;
 const RESOURCES = { registration: { ref: { kind: "registration", id: "reg-1" }, projectId: "project-a", version: 3, relation: null } };
 
+/** Outside an owner: from step 55 the table's fence triggers need the stand-in epoch function. */
 function database(): Database.Database {
-  const db = new Database(":memory:");
+  const db = unmanagedFixtureDatabase(":memory:");
   databases.push(db);
   initializeSchema(db, true);
   return db;

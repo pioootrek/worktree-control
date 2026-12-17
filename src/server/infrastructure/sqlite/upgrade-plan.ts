@@ -11,6 +11,7 @@ import { PROJECT_MAPPING_VERSION, projectMappingChecksum, projectMappingMigratio
 import { ACCOUNT_GRANTS_VERSION, accountGrantsChecksum, accountGrantsMigration } from "./account-grants-migration";
 import { OPERATION_IDEMPOTENCY_VERSION, operationIdempotencyChecksum, operationIdempotencyMigration } from "./operation-idempotency-migration";
 import { FENCE_EPOCH_VERSION, fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration";
+import { IDEMPOTENCY_FENCE_VERSION, idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
 import { MAPPING_ACT_DOMAIN } from "./mapping-upgrade-acts";
 import { AUTHORITY_ACT_DOMAIN } from "./authority-upgrade-acts";
 import {
@@ -59,6 +60,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [ACCOUNT_GRANTS_VERSION, { name: accountGrantsMigration.name, checksum: accountGrantsChecksum }],
   [OPERATION_IDEMPOTENCY_VERSION, { name: operationIdempotencyMigration.name, checksum: operationIdempotencyChecksum }],
   [FENCE_EPOCH_VERSION, { name: fenceEpochMigration.name, checksum: fenceEpochChecksum }],
+  [IDEMPOTENCY_FENCE_VERSION, { name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.

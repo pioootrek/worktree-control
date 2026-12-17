@@ -126,7 +126,8 @@ function fencedStep(path: string, database: Database.Database, schemaVersion: nu
  * The supported sources of an upgrade to step 53 or above are the released 49
  * and a database whose marker a quarantine or establishment set to pending. A
  * trusted database completed at an intermediate schema (from 50 to the one
- * below the target: 50 to 52 at target 53, 50 to 53 at target 54) was built
+ * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
+ * target 55) was built
  * by an unreleased integration build: it is disposable, and the target-only
  * mapping and authority acts must not run on it a second time. It is refused
  * here, after recognition and before any proposal, plan file or backup. An

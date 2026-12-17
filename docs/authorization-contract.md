@@ -412,7 +412,10 @@ ports on the store owner's admitted connection and open no connection.
 `CompositeCredentialVerifier` dispatches each accepted path to its configured
 verifier, including the existing provider-session verifier, without fallback.
 Installation and agent paths are mounted on API and worker; unix uses operator authority.
-They write no usage time or other state, including `last_used_at`.
+They write no usage time or other state, including `last_used_at`. The
+[D3-1 decision](auth-phase-p-delivery-plan.md#d3-1-addendum-on-credential-usage)
+keeps that rule for credential rechecks and replay. A stale or absent usage
+timestamp cannot establish that a credential is unused.
 
 The agent verifier compares SHA-256 of the entire presented token with the
 stored verifier hash in constant time, using an equal-length dummy for a
@@ -1301,9 +1304,10 @@ worker listener. Every other operation in the tests is a fixture.
    lease release that throws or returns a promise or other thenable writes
    `unknown`, never `completed`. The caller gets `cleanup_unconfirmed`, and a
    retry gets `outcome_unknown`. A record write that throws or returns a
-   thenable is repaired at once in the same admitted callback (decision Z):
-   the callback writes `unknown` before it returns, even when the failed write
-   was a `completed` one that landed.
+   thenable triggers one immediate attempt to write `unknown` in the same
+   admitted callback (decision Z). If the fence refuses that attempt, the
+   [durable record and witness](#sqlite-idempotency-store-d1b) determine
+   what the next controller can recover.
 5. Revalidate, re-resolve and decide, then release through the projector.
    `mutationRelease` writes this answer, and every refusal of the earlier
    phases, inside the admitted phase that established it.
@@ -1937,15 +1941,11 @@ Each case writes one diagnostic to standard error and exits 1; retry is `none`,
 since the thread exists. A stream error before any write only sets exit code 1;
 the command's own answer is then the one diagnostic.
 
-**Rollback limit.** Neither content table has a fence trigger, and the
-idempotency records are unfenced (D1b's accepted deviation). A latched fence
-still refuses keyed and unkeyed calls as any store call. Restoring an older
-image can lose writes made since that image. An absent key may run fresh. A
-snapshot taken between the durable `started` write and the thread and history
-transaction, or between that transaction and completion, can retain a live key
-with the thread absent or present. Startup repair converts a surviving
-`started` record to `unknown`. Inspect the stored thread and history before
-repeating an uncertain write.
+**Rollback limit.** Schema 55 fences the idempotency record. The thread and
+history tables still have no fence triggers. A crash after `started` can leave
+the thread absent or present. Startup repair turns a surviving `started`
+record into `unknown`. Inspect the thread and history before repeating an
+uncertain write. A latched fence refuses both keyed and unkeyed calls.
 
 **Tests.** The runner's own suites cover the complete answer table of
 `mutationRelease` with fixture operations. The suites of this operation assert
@@ -2136,25 +2136,27 @@ the record's answer. Otherwise the request gets:
 | none | a fresh run |
 
 A failed store call is any call that throws or returns a thenable (decision W).
-The runner owns the reservation before it writes it, so a `reserved` or
-`started` write that lands and then throws is still given back. An attempt
-that fails before its commit point releases its own reservation, so
-a retry runs fresh. If that release fails, the reservation stays and later
-requests see `request_in_progress`.
+The runner owns the reservation before it writes it. If an attempt fails
+before its commit point, the runner tries to release the reservation even
+when the `reserved` or `started` write threw after committing. A successful
+release allows a fresh retry. A live reservation still visible to a healthy
+store yields `request_in_progress`. A latched fence blocks access until
+recovery.
 
 Decision Z. The completion callback owns the final record of an attempt that
 crossed its commit point. If its write throws or returns a thenable, the same
-callback writes `unknown` at once, before it returns. No other admission runs
+callback tries to write `unknown` at once, before it returns. No other admission runs
 between the two writes, so no request can read a `completed` record that the
 runner is about to replace. The caller gets `cleanup_unconfirmed` (or
-`outcome_unknown` for an effect that failed), and a retry gets
-`outcome_unknown`. The `finally` block of the runner writes `unknown` only for
+`outcome_unknown` for an effect that failed). When the repair succeeds, an
+authorized retry within the retention period gets `outcome_unknown`.
+The `finally` block of the runner writes `unknown` only for
 an attempt whose completion callback never ran, for example because its
 admission was refused. It never writes after the callback ran. If the repair
-also fails, nothing more is tried: the record stays `started`, and later
-requests see `request_in_progress`, never a replay. If the failed write was a
-`completed` one that landed, the record stays `completed` and a retry replays
-it, while the original caller was told `cleanup_unconfirmed`. If a store
+also fails, the runner stops. A surviving `started` record blocks replay
+and becomes `unknown` on restart. If `completed` committed before confirmation
+failed, ordinary recovery can preserve it for an authorized replay even
+though the original caller received `cleanup_unconfirmed`. If a store
 returns a thenable and finishes the write later, that write can land after
 the runner's `unknown`. Store adapters must therefore be synchronous and must
 not report failure for a write that landed, with the one exception described
@@ -2240,9 +2242,9 @@ synchronous.
   result, keeping a finite expiry or getting one horizon (kept on later
   starts); then `reserved` records of this generation are deleted and `started`
   ones become `unknown`. An `unknown` record's expiry is never extended. A
-  reservation left by a failed release is therefore cleared at the next
-  controller start, not earlier; until then its key answers
-  `conflict`/`request_in_progress`.
+  `reserved` record left by a failed release is therefore cleared at the
+  next ordinary start with the same key generation. If explicit quarantine
+  is needed first, even a surviving `reserved` record becomes `unknown`.
 - **Failure classes.** A key failure, or a repair failure local to the records,
   disables only keyed requests (`unavailable`/`idempotency_unavailable`) with
   one bounded diagnostic that names the class and no key, path or message. A
@@ -2264,7 +2266,8 @@ synchronous.
   record may replay its stored result after authentication, authorization,
   fingerprint, resource and release checks. A surviving `started` record
   becomes `unknown`. Never reconstruct completion from the business effect.
-  At schema 54 the idempotency table itself remains outside fence coverage.
+  At schema 55, reservation, start and completion each advance the checkpoint.
+  A retry that only reads the retained record leaves the checkpoint unchanged.
 - **Explicit recovery.** The quarantine (`auth fence resume`, also after a restore, at a
   target of 53 or more) and `upgrade apply` at such a target turn every
   surviving record that is not `unknown` into `unknown` with one horizon and
@@ -2274,13 +2277,14 @@ synchronous.
   first used after the restored snapshot was taken has no record there and runs
   fresh; operators reconcile effects made after the snapshot before retrying.
 
-A synchronous write that lands and then throws at the owned boundary (the
-fence's post-commit image check) is the case decision Z describes. It is the one
-exception to "never reports failure for a write that landed": the adapter call
-throws after its transaction committed, the fence latches and refuses every
-later call of the process, no effect follows, decision Z leaves the record as
-described, and the next start (or the quarantine, when recovery is needed)
-settles it. The fault matrix in `src/server/bootstrap/operation-retention.faults.test.ts`
+A synchronous write can commit before the owner reports a failure in the
+post-commit checks or the publication of the confirmed witness. The fence
+then rejects further calls on that store, including the runner's attempt to
+record `unknown`. In `operation-retention.fence.test.ts` the locked restart
+confirms exactly the prepared epoch, the caller retrieves the same completed
+result twice, and the effect runs once in total. Restoring an older image
+with or without its WAL leaves the newer witness intact and fails with
+`epoch`. The fault matrix in `src/server/bootstrap/operation-retention.faults.test.ts`
 injects before commit, at an inner statement's image check (the transaction
 rolls back) and at the outer transaction's post-commit check for every
 transition, then reopens and compares the first caller's answer, the durable
@@ -2638,7 +2642,7 @@ implementation.
 | Agent tokens on the better-auth TCP API | Correct. |
 | Run-origin comparison as a replacement for the I1 original-intent lookup | Wrong as stated; see below. |
 | Retention rule as a complete idempotency contract | Wrong as stated; replaced by [Idempotency](#idempotency). |
-| Idempotency records outside the security fence (D1b) | Accepted by the lead on the owner's general delegation, until the fence repair `13e00db3`; see below. |
+| Idempotency records outside the security fence (D1b) | Applies only to schemas 53 and 54. [Step 55](architecture.md#idempotency-fence-schema-step-55-integration-branch-only) adds all three triggers. |
 | Operator thread writes attributed as `installation` with method `none` (D2b-2) | Provisional, for disposable integration fixtures only. Release item: the owner decides before the release candidate; see below. |
 
 The `run_originating_session` predicate only compares the caller's
@@ -2650,20 +2654,17 @@ not implemented.
 
 `knowledge.create_thread` stores a thread written by the operator (unix or
 offline) with `created_by` and `principal_id` `installation` and
-`authentication_method` `none`, because schema 54 has no operator principal or
+`authentication_method` `none`, because schema 55 has no operator principal or
 method. Such a row is stored like an anonymous open-mode write, and the two
 can never be told apart later. The owner decides before the release candidate
 whether to keep this or to add an operator principal and method in a schema
 step. The idempotency namespace of the operator stays `operator`.
 
-Writes of the idempotency records publish no pending witness: the table has no
-fence trigger, because the fence repair (`13e00db3`) comes first. The
-quarantine and the upgrade invalidate the records instead. The rollback
-guarantee is therefore: a database file replaced by an older copy without
-detection by the fence loses the idempotency history written since that copy,
-and a retry of such a key runs fresh. A detected restore keeps the guarantee of
-[SQLite idempotency store](#sqlite-idempotency-store-d1b) for every record in
-the restored snapshot.
+From schema 55, ordinary opening refuses a database rolled back past an
+acknowledged completion while the later witness remains in place. Explicit
+restore can recover only records present in the snapshot. The
+[SQLite idempotency store](#sqlite-idempotency-store-d1b) describes how
+quarantine and upgrade invalidate those records and when protection expires.
 
 ## Unmounted guard
 
@@ -2754,9 +2755,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   `reserved` records, turns `started` records into `unknown` and clears
   reservations left behind by a failed release. Its calls are synchronous. It
   never reports failure for a write that landed, except a synchronous terminal
-  acknowledgement failure at the owned boundary (the fence's post-commit image
-  check): there the fence latches and refuses every later call, no late effect
-  follows, decision Z cleans up, and the fault matrix pins the reopen outcomes.
+  acknowledgement failure at the owned boundary. If the post-commit checks
+  or confirmation fail, the fence blocks further calls. The fault matrix
+  covers retry after ordinary recovery and after explicit quarantine.
   Each further retained operation proves its own result's domain and size, as
   `knowledge.create_thread` does. Offline retention is closed by D2b-2: the
   offline CLI composes no store and refuses a keyed write as
@@ -2917,7 +2918,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   retry disposition is `retry`. Method refusals use 400 /
   `invalid_request` / `method_not_allowed`; malformed and unknown operation
   targets use 404 / `not_found` / `operation_not_found`. All replies are no-store.
-  Credential usage recording and principal-incarnation detection remain unimplemented.
+  Principal-incarnation detection remains unimplemented.
 - Enforcement of the project ID grammar. A project ID in the contract matches
   `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$` (`src/shared/contracts/operations.ts`),
   and the owner decided on 2026-11-17 that Knowledge project IDs must follow it

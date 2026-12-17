@@ -26,9 +26,14 @@ import { schemaTarget } from "./migration-registry";
  * them before it parses a value, so an oversized row refuses only its own key
  * (`internal`/`invalid_idempotency_record`) instead of the whole installation.
  *
- * The table is not covered by the security fence (an accepted deviation of
- * `docs/authorization-contract.md`): its writes publish no pending witness. The
- * quarantine and the upgrade invalidate it instead ({@link invalidateOperationIdempotency}).
+ * From step 55 the security fence covers the table
+ * (`idempotency-fence-migration.ts`): every write is part of an owned outer
+ * transaction and its E1, so restoring an earlier image of the file cannot
+ * erase an acknowledged record without the fence refusing it. Below step 55
+ * (an explicit lower target only) the table is unfenced, the accepted
+ * deviation that step closes. The quarantine and the upgrade still invalidate
+ * it ({@link invalidateOperationIdempotency}): an explicit recovery never
+ * preserves a completed result, unlike ordinary prepared-E1 recovery.
  */
 export const OPERATION_IDEMPOTENCY_VERSION = 53;
 /** The retention horizon of a `completed` or `unknown` record after its last write, in runtime-clock milliseconds. */

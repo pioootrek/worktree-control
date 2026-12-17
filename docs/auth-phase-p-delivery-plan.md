@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-16"
+last_reviewed: "2026-12-17"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -121,6 +121,23 @@ credential path. Do not substitute fixture insertion or defer the proof until
 the family gate. D3-1c then completes delivery/revocation and removes the
 remaining issuance paths; report the actual cut in the measurement ledger.
 
+### D3-1 addendum on credential usage
+
+The S1-4 decision is to keep credential usage recording off the shared
+operations surface. Verifying a bearer token, rechecking access and authorizing
+a replay leave `principal_credentials.last_used_at` unchanged. The legacy
+`IdentityService.authenticateBearer` still records successful uses until its
+callers move. A timestamp can therefore predate actual use, and a null value
+can belong to an active credential. D3-1 must never infer inactivity, expiry
+or permission to revoke a credential from that field.
+
+The credential table is fenced. Updating a timestamp on a read would require
+an announcement, preparation and confirmation, and a crash before commit
+could require operator recovery. Even a rate limit would give the first read
+in each interval that failure mode. Keep the HTTP and MCP checks that assert
+unchanged timestamps and no calls to the legacy usage writer. Issuance,
+revocation and explicit session renewal retain their own write rules.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -216,7 +233,6 @@ past this checkpoint is implied by approving P.
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
 | Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b installed retained write gate; outcome unknown or original result, never duplicate effect |
-| New-surface usage recording deferred | after S1, D3-1 plan addendum chooses bounded recording or explicit continued omission; passive auth must not create unreviewed security writes |
 | Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
 | Worker re-registration / generation-bound installation jobs | D3-12 |
 | Resume recovery fails without useful row/category | S1 diagnostics: bounded protected category, no secret rows in public errors |
