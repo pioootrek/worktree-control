@@ -1851,8 +1851,9 @@ P(b)'s [delivery plan](auth-phase-p-delivery-plan.md) specifies the accepted
 remaining order, first-family cut, per-family test budget and CP ledger. Its
 named deferrals place legacy create_thread in the Knowledge family, the
 aggregate dashboard endpoint and event stream in the system/events family,
-and enumerate the existing release blockers and smaller D2b residues. After
-S1, that plan must explicitly revisit usage recording on the new surface.
+and enumerate the existing release blockers and smaller D2b residues. The
+[D3-1 addendum](auth-phase-p-delivery-plan.md#d3-1-addendum-on-credential-usage)
+keeps credential verification free of usage writes on the shared surface.
 
 The gate remains managed verification on the exact source, final-head Verify,
 independent review, shared review and lead critical review; security-bearing

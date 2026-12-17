@@ -412,7 +412,10 @@ ports on the store owner's admitted connection and open no connection.
 `CompositeCredentialVerifier` dispatches each accepted path to its configured
 verifier, including the existing provider-session verifier, without fallback.
 Installation and agent paths are mounted on API and worker; unix uses operator authority.
-They write no usage time or other state, including `last_used_at`.
+They write no usage time or other state, including `last_used_at`. The
+[D3-1 decision](auth-phase-p-delivery-plan.md#d3-1-addendum-on-credential-usage)
+keeps that rule for credential rechecks and replay. A stale or absent usage
+timestamp cannot establish that a credential is unused.
 
 The agent verifier compares SHA-256 of the entire presented token with the
 stored verifier hash in constant time, using an equal-length dummy for a
@@ -2917,7 +2920,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   retry disposition is `retry`. Method refusals use 400 /
   `invalid_request` / `method_not_allowed`; malformed and unknown operation
   targets use 404 / `not_found` / `operation_not_found`. All replies are no-store.
-  Credential usage recording and principal-incarnation detection remain unimplemented.
+  Principal-incarnation detection remains unimplemented.
 - Enforcement of the project ID grammar. A project ID in the contract matches
   `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$` (`src/shared/contracts/operations.ts`),
   and the owner decided on 2026-11-17 that Knowledge project IDs must follow it
