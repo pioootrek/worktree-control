@@ -37,6 +37,8 @@ const LIMIT_OUTPUT = 65_536, BOOT_MS = 30_000, STEP_MS = 31_000, HOUR_MS = 3_600
 const SECRET = randomBytes(32).toString("hex"), PASSWORD = `restart-password-${randomBytes(12).toString("hex")}`, EMAIL = "owner@fixture.invalid";
 const ORIGIN = "https://controller.test";
 const SESSION_COOKIE = "__Secure-wtc.session_token";
+/** The explicit upgrade names its backup after the schema it brings the database to: the current step, 54. */
+const PRE_UPGRADE_BACKUP = /\/pre-upgrade-v54-[0-9a-f-]{36}$/;
 const children = new Map();
 const output = [], cookiesSeen = new Set();
 const counts = { boots: 0, killed: 0, graceful: 0 };
@@ -548,7 +550,7 @@ async function fencedCrash(emitted, label, crash, { state = "announced" } = {}) 
   mkdirSync(backups, { mode: 0o700 });
   const resumed = await offline(emitted, inst, "maintain", { maintenance: "resume", backup: backups });
   assert.equal(resumed.before.code, "security_fence_recovery_required"); assert.equal(resumed.fence.trusted, true);
-  assert.equal(resumed.upgrade.state, "current"); assert.match(resumed.upgrade.backup, /\/pre-upgrade-v52-[0-9a-f-]{36}$/);
+  assert.equal(resumed.upgrade.state, "current"); assert.match(resumed.upgrade.backup, PRE_UPGRADE_BACKUP);
   assert.equal(witness(inst).state, "confirmed");
   worker = await owner(emitted, inst);
   for (const rows of [worker.opened, worker.recovered]) {
@@ -691,7 +693,7 @@ async function restored(emitted) {
   const established = await offline(emitted, inst, "maintain", { maintenance: "establish", backup: maintenanceBackups });
   assert.equal(established.before.code, "security_fence_establishment_required"); assert.equal(established.before.schemaVersion, 40);
   assert.equal(established.fence.trusted, true); assert.match(established.fence.backup, /\/pre-establishment-v40-[0-9a-f-]{36}$/);
-  assert.deepEqual(established.upgrade.state, "current"); assert.match(established.upgrade.backup, /\/pre-upgrade-v52-[0-9a-f-]{36}$/);
+  assert.deepEqual(established.upgrade.state, "current"); assert.match(established.upgrade.backup, PRE_UPGRADE_BACKUP);
   let worker = await owner(emitted, inst, "seed");
   assert(worker.opened.sessions.includes("legacy-unmarked"), "the upgrade preserved the expired unmarked row");
   assert.deepEqual(worker.opened.issuance, [], "nothing was backfilled");
