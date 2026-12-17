@@ -12,8 +12,10 @@ import { ACCOUNT_GRANTS_VERSION, accountGrantsChecksum, accountGrantsMigration }
 import { OPERATION_IDEMPOTENCY_VERSION, operationIdempotencyChecksum, operationIdempotencyMigration } from "./operation-idempotency-migration";
 import { FENCE_EPOCH_VERSION, fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration";
 import { IDEMPOTENCY_FENCE_VERSION, idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
 import { MAPPING_ACT_DOMAIN } from "./mapping-upgrade-acts";
 import { AUTHORITY_ACT_DOMAIN } from "./authority-upgrade-acts";
+import { OPERATOR_ACT_DOMAIN } from "./operator-upgrade-acts";
 import {
   canonicalJson, FindingList, UPGRADE_PLAN_LIMITS, UpgradeError,
   type UpgradeAct, type UpgradeActContext, type UpgradeActDomain, type UpgradeActKind, type UpgradeProposalContext,
@@ -61,6 +63,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [OPERATION_IDEMPOTENCY_VERSION, { name: operationIdempotencyMigration.name, checksum: operationIdempotencyChecksum }],
   [FENCE_EPOCH_VERSION, { name: fenceEpochMigration.name, checksum: fenceEpochChecksum }],
   [IDEMPOTENCY_FENCE_VERSION, { name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }],
+  [OPERATOR_PRINCIPAL_VERSION, { name: operatorPrincipalMigration.name, checksum: operatorPrincipalChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.
@@ -80,9 +83,10 @@ export function structuralSteps(source: number, target: number): UpgradeStep[] {
 /**
  * The act domains, in the order their acts run: the project mapping (from 51),
  * then the authority reset and the first grant (from 52), whose acts run after
- * every mapping act.
+ * every mapping act, then the reserved operator author (from 56).
  */
-export const UPGRADE_ACT_DOMAINS: ReadonlyArray<UpgradeActDomain> = Object.freeze([MAPPING_ACT_DOMAIN as unknown as UpgradeActDomain, AUTHORITY_ACT_DOMAIN as unknown as UpgradeActDomain]);
+export const UPGRADE_ACT_DOMAINS: ReadonlyArray<UpgradeActDomain> = Object.freeze([MAPPING_ACT_DOMAIN as unknown as UpgradeActDomain, AUTHORITY_ACT_DOMAIN as unknown as UpgradeActDomain,
+  OPERATOR_ACT_DOMAIN as unknown as UpgradeActDomain]);
 /** The domains a plan of this target carries. */
 export function upgradeDomains(target: number, domains: ReadonlyArray<UpgradeActDomain> = UPGRADE_ACT_DOMAINS): UpgradeActDomain[] {
   return domains.filter(domain => target >= domain.minimumTarget);

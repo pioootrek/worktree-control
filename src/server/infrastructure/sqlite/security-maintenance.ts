@@ -12,6 +12,7 @@ import { schemaTarget } from "./migration-registry";
 import { applyMappingQuarantine, planMappingQuarantine } from "./mapping-structure-migration";
 import { clearAccountGrants } from "./account-grants-migration";
 import { invalidateOperationIdempotency } from "./operation-idempotency-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { takeBoundBackup, type MaintenanceBackup } from "./backup-binding";
 import type Database from "better-sqlite3";
@@ -203,6 +204,9 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     handoff.preflight(databasePath);
     if (status.trusted) return {...status, changed:false};
     if (command.action === "establish" && !status.establishmentAllowed) throw new SecurityFenceError("security_fence_recovery_required");
+    // Step 56 rebuilds the principals: one already holding the reserved operator ID is
+    // refused here, before any backup, witness or write, never converted or replaced.
+    if (version >= OPERATOR_PRINCIPAL_VERSION && operatorCollision(owner.database)) throw new SecurityFenceError("security_fence_operator_collision");
     const ownerId=SecurityFence.assertOwnerContinuity(databasePath,owner.database);
     if (backup && command.action === "establish") {
       // The pre-establishment backup, before anything is written. A failure

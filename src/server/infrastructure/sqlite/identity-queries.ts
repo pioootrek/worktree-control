@@ -8,6 +8,7 @@ import type {
   Principal,
   PrincipalCredential,
 } from "@/server/modules/identity";
+import { assertNotReservedOperator, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/server/modules/identity";
 import Database from "better-sqlite3";
 
 type CredentialRow = {
@@ -75,13 +76,21 @@ function publicCredential(record: CredentialAuthenticationRecord): PrincipalCred
   };
 }
 
-/** Borrows the controller's singleton connection and never owns database lifecycle. */
+/**
+ * Borrows the controller's singleton connection and never owns database lifecycle.
+ *
+ * Principals here are accounts. The reserved operator author (schema step 56)
+ * is provenance only: the account readers never return it, so no credential
+ * check, issuance or role path can resolve it, and every writer refuses it
+ * ({@link assertNotReservedOperator}) before touching anything; the schema's
+ * guards refuse a direct write as well.
+ */
 export class IdentityQueries implements IdentityStore {
   constructor(private readonly database: Database.Database) {}
 
   getPrincipal(id: string): Principal | null {
-    return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id = ?")
-      .get(id) as Principal | undefined) ?? null;
+    return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id = ? AND id <> ? AND kind <> ?")
+      .get(id, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND) as Principal | undefined) ?? null;
   }
 
   getOwnerPrincipal(): Principal | null {
@@ -94,6 +103,7 @@ export class IdentityQueries implements IdentityStore {
   }
 
   createFirstOwnerPrincipal(principal: Principal, actor: string): boolean {
+    assertNotReservedOperator(principal);
     return this.database.transaction(() => {
       if (this.database.prepare("SELECT 1 FROM remote_principals WHERE kind = 'owner' LIMIT 1").get()) return false;
       this.database.prepare("INSERT INTO remote_principals(id, kind, status) VALUES (?, 'owner', 'active')").run(principal.id);
@@ -104,12 +114,13 @@ export class IdentityQueries implements IdentityStore {
 
   listPrincipals(kind?: Principal["kind"]): Principal[] {
     const rows = kind
-      ? this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE kind = ? ORDER BY id").all(kind)
-      : this.database.prepare("SELECT id, kind, status FROM remote_principals ORDER BY kind, id").all();
+      ? this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE kind = ? AND id <> ? AND kind <> ? ORDER BY id").all(kind, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND)
+      : this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id <> ? AND kind <> ? ORDER BY kind, id").all(OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND);
     return rows as Principal[];
   }
 
   savePrincipal(principal: Principal, actor: string): void {
+    assertNotReservedOperator(principal);
     const existing = this.getPrincipal(principal.id);
     if (existing && existing.kind !== principal.kind) {
       throw new Error("Nie można zmienić rodzaju istniejącej tożsamości zdalnej.");
@@ -130,6 +141,7 @@ export class IdentityQueries implements IdentityStore {
   }
 
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void {
+    assertNotReservedOperator(credential);
     if (this.getPrincipal(credential.principalId)?.kind === "human") throw new Error("Human credentials are unavailable.");
     this.database.transaction(() => {
       this.database.prepare(`
@@ -154,6 +166,8 @@ export class IdentityQueries implements IdentityStore {
   }
 
   createFirstOwner(principal: Principal, credential: CredentialAuthenticationRecord, actor: string): boolean {
+    assertNotReservedOperator(principal);
+    assertNotReservedOperator(credential);
     return this.database.transaction(() => {
       const existing = this.database.prepare("SELECT 1 FROM remote_principals WHERE kind = 'owner' LIMIT 1").get();
       if (existing) return false;
@@ -250,6 +264,7 @@ export class IdentityQueries implements IdentityStore {
   }
 
   saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void {
+    assertNotReservedOperator(grant);
     if (this.getPrincipal(grant.principalId)?.kind === "human") throw new Error("Use atomic human membership operations.");
     this.database.transaction(() => {
       this.database.prepare(`
@@ -280,6 +295,7 @@ export class IdentityQueries implements IdentityStore {
   }
 
   saveKnowledgeRoleBinding(binding: KnowledgeRoleBinding, expectedRevision: number, actor: string): boolean {
+    assertNotReservedOperator(binding);
     if (this.getPrincipal(binding.principalId)?.kind === "human") throw new Error("Use atomic human membership operations.");
     return this.database.transaction(() => {
       const current = this.getKnowledgeRoleBinding(binding.principalId, binding.projectId);

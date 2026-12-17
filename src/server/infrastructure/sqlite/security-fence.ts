@@ -18,7 +18,7 @@ import { observeRestoreHandoff } from "./restore-handoff-observation";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
-  | "security_fence_backup_failed";
+  | "security_fence_backup_failed" | "security_fence_operator_collision";
 /**
  * Where a fence failure arose. `admission`: the ordinary opening's check;
  * `announce`, `prepare`, `commit`, `rollback` and `confirm`: the phases of one

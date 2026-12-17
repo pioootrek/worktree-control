@@ -1,6 +1,6 @@
 import { effectiveKnowledgePermissions } from "@/server/modules/authorization";
 import type Database from "better-sqlite3";
-import { HumanAccountError, type HumanAccountStore, type Principal } from "@/server/modules/identity";
+import { assertNotReservedOperator, HumanAccountError, type HumanAccountStore, type Principal } from "@/server/modules/identity";
 import type { HumanKnowledgeMembership, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanMembershipPage, HumanPage } from "@/shared/contracts/human-accounts";
 import { IdentityQueries } from "./identity-queries";
 
@@ -10,6 +10,7 @@ export class HumanAccountQueries implements HumanAccountStore {
   constructor(private readonly database: Database.Database) { this.identity = new IdentityQueries(database); }
   createHumanPrincipal(principal: Principal, actor: string): void {
     if (principal.kind !== "human" || principal.status !== "active") throw new HumanAccountError("invalid_input");
+    assertNotReservedOperator(principal);
     this.database.transaction(() => {
       this.database.prepare("INSERT INTO remote_principals(id,kind,status) VALUES(?,'human','active')").run(principal.id);
       this.audit("identity.human_created", actor, { principalId: principal.id });

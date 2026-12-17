@@ -8,6 +8,7 @@ import type {
   RemoteWorkerProjectGrant,
   RemoteWorkerRegistration,
 } from "@/server/modules/remote-verification";
+import { assertNotReservedOperator, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import Database from "better-sqlite3";
 
 type PrincipalRow = { id: string; kind: RemotePrincipal["kind"]; status: RemotePrincipal["status"] };
@@ -93,10 +94,12 @@ export class RemoteVerificationQueries {
   constructor(private readonly database: Database.Database) {}
 
   getRemotePrincipal(id: string): RemotePrincipal | null {
-    return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id = ?").get(id) as PrincipalRow | undefined) ?? null;
+    // The reserved operator author is provenance only, never a remote principal.
+    return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id = ? AND id <> ?").get(id, OPERATOR_PRINCIPAL_ID) as PrincipalRow | undefined) ?? null;
   }
 
   saveRemotePrincipal(principal: RemotePrincipal, actor: string): void {
+    assertNotReservedOperator(principal);
     const existing = this.getRemotePrincipal(principal.id);
     if (existing && existing.kind !== principal.kind) {
       throw new Error("Nie można zmienić rodzaju istniejącej tożsamości zdalnej.");
