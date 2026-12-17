@@ -170,7 +170,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
       return { id: `imported-${index}`, project_id: f.project.id, record_kind: "task", record_id: f.task.id, filename: `proof-${index}.bin`, media_type: "application/octet-stream", size: bytes.byteLength, sha256: sha(bytes), created_by: f.owner.principalId, created_at: "2026-10-04T21:00:00.000Z" };
     }) };
     const source = join(f.root, "source");
-    exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot, importKnowledgeProject: () => {} }, f.identity, f.project.id, source, f.directory, f.owner, { applicationVersion: "test" });
+    exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.identity, f.project.id, source, f.directory, f.owner, { applicationVersion: "test" });
     const target = fixture(DEFAULT_ATTACHMENT_LIMITS);
     importKnowledgeProject(target.store, target.identity, source, target.directory, target.owner);
     target.identity.setKnowledgeGrant({ principalId: target.owner.principalId, projectId: f.project.id, permissions: ["attachments:read", "attachments:write", "knowledge:export"] }, target.owner);
