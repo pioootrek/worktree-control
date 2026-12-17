@@ -26,22 +26,24 @@ const triggers = (database: Database.Database) => new Map((database.prepare("SEL
 const RECOGNITION = /Unsupported or unrecognized database schema/;
 
 describe("schema step 54: transaction epoch triggers", () => {
-  it("is the supported version: the default target, ceiling and upgrade target, with its name, checksum and structural step", () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(54);
+  it("is an explicit target below the supported 55, with its name, checksum and structural step", () => {
+    // Step 55 is the supported version; it is pinned in idempotency-fence-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
     expect(FENCE_EPOCH_VERSION).toBe(54);
-    expect(schemaTarget()).toBe(54);
-    expect(upgradeTarget()).toBe(54);
+    expect(schemaTarget(54)).toBe(54);
+    expect(upgradeTarget(54)).toBe(54);
     expect(fenceEpochMigration.name).toBe("security-fence-transaction-epoch");
     expect(fenceEpochChecksum).toBe(createHash("sha256").update(`54\0security-fence-transaction-epoch\0${fenceEpochMigration.sql}`).digest("hex"));
     expect(structuralSteps(53, 54)).toEqual([{ version: 54, name: fenceEpochMigration.name, checksum: fenceEpochChecksum }]);
-    expect(() => schemaTarget(55)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(56)).toThrow("Unsupported schema target.");
   });
 
   it("replaces exactly every fence trigger of 53 by name, with one body that asks the transaction owner for its epoch", () => {
     const before = securityTriggersAt(53), after = securityTriggersAt(54);
     expect(after.map(trigger => trigger.name)).toEqual(before.map(trigger => trigger.name));
     expect(fenceEpochTriggers.map(trigger => trigger.name)).toEqual(before.map(trigger => trigger.name));
-    expect(FENCE_EPOCH_TABLES).toEqual(SECURITY_COVERAGE.flatMap(step => step.tables));
+    // The tables covered before the step; step 55's coverage has the new body from the start.
+    expect(FENCE_EPOCH_TABLES).toEqual(SECURITY_COVERAGE.filter(step => step.version < FENCE_EPOCH_VERSION).flatMap(step => step.tables));
     for (const [index, trigger] of after.entries()) {
       const [, table, event] = /^security_(.+)_(insert|update|delete)$/.exec(trigger.name)!;
       expect(trigger.sql).toBe(`CREATE TRIGGER ${trigger.name} BEFORE ${event.toUpperCase()} ON ${table} BEGIN UPDATE security_checkpoint SET epoch=${FENCE_EPOCH_FUNCTION}(epoch) WHERE singleton=1; END`);
@@ -68,7 +70,7 @@ describe("schema step 54: transaction epoch triggers", () => {
   });
 
   it("is created fresh at 54 with exactly the effective triggers, and recorded with its checksum", () => {
-    const database = at();
+    const database = at(54);
     expect(inspectSchema(database)).toEqual({ version: 54, fresh: false });
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(54).map(trigger => [trigger.name, trigger.sql])));
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=54").get()).toEqual({ name: fenceEpochMigration.name, checksum: fenceEpochChecksum });
@@ -77,9 +79,9 @@ describe("schema step 54: transaction epoch triggers", () => {
   it("migrates a 53 database in place to exactly the triggers of a fresh 54, and is a no-op once applied", () => {
     const database = at(53);
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(53).map(trigger => [trigger.name, trigger.sql])));
-    initializeSchema(database, false, current => { inspectSchema(current); });
+    initializeSchema(database, false, current => { inspectSchema(current, 54); }, { target: 54 });
     expect(inspectSchema(database)).toEqual({ version: 54, fresh: false });
-    expect(triggers(database)).toEqual(triggers(at()));
+    expect(triggers(database)).toEqual(triggers(at(54)));
     applyFenceEpochMigration(database);
     expect(database.prepare("SELECT count(*) FROM schema_migrations WHERE version=54").pluck().get()).toBe(1);
   });
@@ -91,7 +93,7 @@ describe("schema step 54: transaction epoch triggers", () => {
       expect(triggers(database), String(target)).toEqual(new Map(schemaTriggersAt(target).map(trigger => [trigger.name, trigger.sql])));
       expect(inspectSchema(database)).toEqual({ version: target, fresh: false });
     }
-    expect(refusal(() => inspectSchema(at(), 53))).toMatch(RECOGNITION);
+    expect(refusal(() => inspectSchema(at(54), 53))).toMatch(RECOGNITION);
   });
 
   it("refuses a historical body at 54, a new body below 54, a missing, extra or altered trigger and a mis-recorded step", () => {
@@ -139,7 +141,11 @@ describe("schema step 54: transaction epoch triggers", () => {
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(53).map(trigger => [trigger.name, trigger.sql])));
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers, from 54 and from the default 55", () => {
+    const at54 = at(54);
+    rewindFenceEpoch(at54);
+    expect(inspectSchema(at54, 53)).toEqual({ version: 53, fresh: false });
+    expect(triggers(at54)).toEqual(triggers(at(53)));
     const database = at();
     rewindFenceEpoch(database);
     expect(inspectSchema(database, 53)).toEqual({ version: 53, fresh: false });

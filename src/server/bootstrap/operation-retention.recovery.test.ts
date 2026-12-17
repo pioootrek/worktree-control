@@ -1,11 +1,12 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
 import { SqliteStateStore } from "../infrastructure/sqlite";
+import { SecurityFence } from "../infrastructure/sqlite/security-fence";
 import { operationKeyPath } from "../infrastructure/sqlite/operation-fingerprint-key";
 import { unmanagedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { OperationRunner } from "../modules/operations";
@@ -59,12 +60,12 @@ function effect(counter: { runs: number }): MutationOperation<{ note: string }, 
 async function recover(paths: AppPaths): Promise<void> {
   expect(code(() => new SqliteStateStore(paths.databasePath).close())).toBe("security_fence_recovery_required");
   const status = maintainSecurityFence(paths, { action: "inspect" });
-  expect(maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 54 });
+  expect(maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
   expect(code(() => new SqliteStateStore(paths.databasePath).close())).toBe("upgrade_required");
   const inspection = inspectUpgrade(paths);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 54, target: 54, marker: "pending" });
+  expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 55, target: 55, marker: "pending" });
   expect(await applyUpgrade(paths, { expect: inspection.planHash! }, { directory: join(paths.dataDirectory, "..", "maintenance"), applicationVersion: "test" }))
-    .toMatchObject({ state: "current", schemaVersion: 54 });
+    .toMatchObject({ state: "current", schemaVersion: 55 });
 }
 
 describe("retained outcomes across a recovery", () => {
@@ -132,15 +133,23 @@ describe("retained outcomes across a recovery", () => {
     expect(code(() => new SqliteStateStore(paths.databasePath).close())).toBe("security_fence_recovery_required");
     const status = maintainSecurityFence(paths, { action: "inspect" });
     maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" });
-    // A record written after the quarantine, outside the owner (the table is not fenced): the upgrade meets it.
-    const write = new Database(paths.databasePath);
+    // A record written after the quarantine, outside the owner. From step 55 the table is fenced: a raw
+    // connection cannot write it at all, and a stand-in epoch moves the checkpoint, so the upgrade refuses.
+    const raw = new Database(paths.databasePath);
+    try { expect(() => raw.prepare("DELETE FROM operation_idempotency").run()).toThrow(/no such function: worktree_security_epoch/); } finally { raw.close(); }
+    const insertK2 = (write: Database.Database) => write.prepare(`INSERT INTO operation_idempotency(operation_id,principal,idempotency_key,attempt,key_id,fingerprint,state,resources_json,result_json,charged_bytes,created_at,updated_at,expires_at)
+        SELECT operation_id,principal,'k-2',attempt,key_id,fingerprint,'completed',resources_json,'{"run":9}',10,created_at,updated_at,? FROM operation_idempotency WHERE idempotency_key='k-1'`)
+      .run(world.clock.now + 60_000);
     let expiry: number;
+    const write = unmanagedFixtureDatabase(paths.databasePath);
     try {
       expiry = (write.prepare("SELECT expires_at FROM operation_idempotency WHERE idempotency_key='k-1'").pluck().get() as number);
-      write.prepare(`INSERT INTO operation_idempotency(operation_id,principal,idempotency_key,attempt,key_id,fingerprint,state,resources_json,result_json,charged_bytes,created_at,updated_at,expires_at)
-        SELECT operation_id,principal,'k-2',attempt,key_id,fingerprint,'completed',resources_json,'{"run":9}',10,created_at,updated_at,? FROM operation_idempotency WHERE idempotency_key='k-1'`)
-        .run(world.clock.now + 60_000);
+      insertK2(write);
     } finally { write.close(); }
+    expect(inspectUpgrade(paths)).toMatchObject({ state: "fenced", nextStep: "auth fence resume" });
+    // The fixture vouches for that write as a trusted witness would, so the upgrade meets the record.
+    const vouch = unmanagedFixtureDatabase(paths.databasePath);
+    try { SecurityFence.attach(join(realpathSync(dirname(paths.databasePath)), basename(paths.databasePath)), vouch, true); } finally { vouch.close(); }
     const inspection = inspectUpgrade(paths);
     await applyUpgrade(paths, { expect: inspection.planHash! }, { directory: join(paths.dataDirectory, "..", "maintenance"), applicationVersion: "test" });
     expect(states(paths)).toEqual({ "k-1": "unknown", "k-2": "unknown" });

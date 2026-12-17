@@ -5,6 +5,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths, type AppPaths } from "@/server/paths";
+import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { initializeOperationRetention } from "./operation-retention";
 import { maintainSecurityFence } from "./security-maintenance";
@@ -30,8 +31,20 @@ import { key, projectA } from "@/server/modules/operations/runner-fixture";
  *   landed write whose acknowledgement throws); the fence latches.
  *
  * Then the owner is closed and the database reopened as the next controller
- * start does (with its repair), and the first caller's answer, the durable
- * record and the retry's answer are compared with decision Z.
+ * start does (the controller lock, `SqliteStateStore.open`, then the repair),
+ * and the first caller's answer, the durable record and the retry's answer
+ * are compared with decision Z.
+ *
+ * From step 55 (S1-4) the idempotency table is fenced, so every write here is
+ * an owned outer transaction with its own E1 (`recovery` of each row):
+ * - `none`: nothing was announced, or the live owner proved the rollback and
+ *   confirmed E0; the next start opens normally;
+ * - `automatic`: the latched write committed after its prepared witness; the
+ *   locked start confirms the exact prepared E1, and the repair decides;
+ * - `explicit`: the latched write rolled back but the latch left its
+ *   announcement unconfirmed (E0 with an announced E1): the start refuses
+ *   (`unprepared`) and only `auth fence resume` and the upgrade recover, whose
+ *   invalidation turns every surviving record into `unknown`.
  */
 const injection = vi.hoisted(() => ({ path: "", armed: null as null | "inner" | "after", inTransaction: (): boolean => false, fired: 0 }));
 vi.mock("node:fs", async importOriginal => {
@@ -61,10 +74,32 @@ function installation(): AppPaths {
 type Point = "reserved" | "started" | "completed" | "unknown" | "release";
 type Mode = "before" | "inner" | "after";
 
+/** The controller's ordinary start: its lock, then the store opened under it (which may confirm a prepared E1). */
+function controllerStart(paths: AppPaths) {
+  const lock = acquireControllerLock(paths.controllerLockPath);
+  let store: SqliteStateStore;
+  try { store = SqliteStateStore.open(paths.databasePath, lock); } catch (error) { lock.release(); throw error; }
+  let open = true;
+  const close = () => { if (!open) return; open = false; try { store.close(); } finally { lock.release(); } };
+  closers.push(close);
+  return { store, close };
+}
+/** The start's refusal as its public code and bounded diagnostic, or "opened". */
+function startRefusal(paths: AppPaths): unknown {
+  try { controllerStart(paths).close(); return "opened"; }
+  catch (error) { return { code: (error as { code?: unknown }).code, diagnostic: (error as { diagnostic?: unknown }).diagnostic }; }
+}
+/** `auth fence resume`, then the upgrade the quarantine makes necessary, as the operator runs them. */
+async function explicitRecovery(paths: AppPaths) {
+  const status = maintainSecurityFence(paths, { action: "inspect" });
+  maintainSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" });
+  const inspection = inspectUpgrade(paths);
+  await applyUpgrade(paths, { expect: inspection.planHash! }, { directory: join(paths.dataDirectory, "..", "maintenance"), applicationVersion: "test" });
+}
+
 /** Opens the owner as the controller does and installs the one-shot injection for `point`. */
 async function owner(paths: AppPaths, world: ReturnType<typeof createWorld>, inject?: { point: Point; mode: Mode }) {
-  const store = new SqliteStateStore(paths.databasePath);
-  closers.push(() => store.close());
+  const { store, close } = controllerStart(paths);
   const retention = await initializeOperationRetention({ store, now: () => world.clock.now, logs: { controller: () => undefined } });
   if (!retention) throw new Error("retention unavailable");
   const database = ownedFixtureDatabase(store);
@@ -91,7 +126,7 @@ async function owner(paths: AppPaths, world: ReturnType<typeof createWorld>, inj
     // Read on the raw file after the owner closed, so a latched fence cannot hide the durable row.
     return () => (database.prepare("SELECT state FROM operation_idempotency").get() as { state: string } | undefined)?.state ?? "none";
   };
-  return { store, runner, database, record: record() };
+  return { store, runner, database, record: record(), close };
 }
 
 interface Counters { effects: number }
@@ -115,28 +150,42 @@ const summary = (result: RunResult<unknown>) => result.ok ? (result.replayed ? "
  * durable record before the reopen, after the reopen's repair, and the retry's
  * answer after the reopen.
  */
-const MATRIX: ReadonlyArray<{ point: Point; mode: Mode; first: string; before: string; after: string; retry: string; latched: boolean }> = [
-  { point: "reserved", mode: "before", first: "internal/not_started", before: "none", after: "none", retry: "fresh", latched: false },
-  { point: "reserved", mode: "inner", first: "internal/not_started", before: "none", after: "none", retry: "fresh", latched: true },
-  { point: "reserved", mode: "after", first: "internal/not_started", before: "reserved", after: "none", retry: "fresh", latched: true },
-  { point: "started", mode: "before", first: "internal/not_started", before: "none", after: "none", retry: "fresh", latched: false },
-  { point: "started", mode: "inner", first: "internal/not_started", before: "reserved", after: "none", retry: "fresh", latched: true },
-  { point: "started", mode: "after", first: "internal/not_started", before: "started", after: "unknown", retry: "outcome_unknown/unknown", latched: true },
-  { point: "completed", mode: "before", first: "unavailable/cleanup_unconfirmed", before: "unknown", after: "unknown", retry: "outcome_unknown/unknown", latched: false },
-  { point: "completed", mode: "inner", first: "unavailable/cleanup_unconfirmed", before: "started", after: "unknown", retry: "outcome_unknown/unknown", latched: true },
-  { point: "completed", mode: "after", first: "unavailable/cleanup_unconfirmed", before: "completed", after: "completed", retry: "replay", latched: true },
-  { point: "unknown", mode: "before", first: "outcome_unknown/unknown", before: "unknown", after: "unknown", retry: "outcome_unknown/unknown", latched: false },
-  { point: "unknown", mode: "inner", first: "outcome_unknown/unknown", before: "started", after: "unknown", retry: "outcome_unknown/unknown", latched: true },
-  { point: "unknown", mode: "after", first: "outcome_unknown/unknown", before: "unknown", after: "unknown", retry: "outcome_unknown/unknown", latched: true },
-  { point: "release", mode: "before", first: "internal/not_started", before: "reserved", after: "none", retry: "internal/not_started", latched: false },
-  { point: "release", mode: "inner", first: "internal/not_started", before: "reserved", after: "none", retry: "internal/not_started", latched: true },
-  { point: "release", mode: "after", first: "internal/not_started", before: "none", after: "none", retry: "internal/not_started", latched: true },
+type Recovery = "none" | "automatic" | "explicit";
+const MATRIX: ReadonlyArray<{ point: Point; mode: Mode; first: string; before: string; recovery: Recovery; after: string; retry: string; effects: number; latched: boolean }> = [
+  { point: "reserved", mode: "before", first: "internal/not_started", before: "none", recovery: "none", after: "none", retry: "fresh", effects: 1, latched: false },
+  { point: "reserved", mode: "inner", first: "internal/not_started", before: "none", recovery: "explicit", after: "none", retry: "fresh", effects: 1, latched: true },
+  { point: "reserved", mode: "after", first: "internal/not_started", before: "reserved", recovery: "automatic", after: "none", retry: "fresh", effects: 1, latched: true },
+  { point: "started", mode: "before", first: "internal/not_started", before: "none", recovery: "none", after: "none", retry: "fresh", effects: 1, latched: false },
+  // The quarantine's invalidation does not know that a reserved effect never began: it is unknown, never re-run.
+  { point: "started", mode: "inner", first: "internal/not_started", before: "reserved", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "started", mode: "after", first: "internal/not_started", before: "started", recovery: "automatic", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "completed", mode: "before", first: "unavailable/cleanup_unconfirmed", before: "unknown", recovery: "none", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: false },
+  { point: "completed", mode: "inner", first: "unavailable/cleanup_unconfirmed", before: "started", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  // The lost acknowledgement of a committed completion: the locked start confirms its prepared E1 and the retry replays.
+  { point: "completed", mode: "after", first: "unavailable/cleanup_unconfirmed", before: "completed", recovery: "automatic", after: "completed", retry: "replay", effects: 0, latched: true },
+  { point: "unknown", mode: "before", first: "outcome_unknown/unknown", before: "unknown", recovery: "none", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: false },
+  { point: "unknown", mode: "inner", first: "outcome_unknown/unknown", before: "started", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "unknown", mode: "after", first: "outcome_unknown/unknown", before: "unknown", recovery: "automatic", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "release", mode: "before", first: "internal/not_started", before: "reserved", recovery: "none", after: "none", retry: "internal/not_started", effects: 1, latched: false },
+  { point: "release", mode: "inner", first: "internal/not_started", before: "reserved", recovery: "explicit", after: "unknown", retry: "outcome_unknown/unknown", effects: 0, latched: true },
+  { point: "release", mode: "after", first: "internal/not_started", before: "none", recovery: "automatic", after: "none", retry: "internal/not_started", effects: 1, latched: true },
 ];
+/** What the witness of a latched owner leaves for the next start: a refusal only when the recovery is explicit. */
+const UNPREPARED = { code: "security_fence_recovery_required", diagnostic: { phase: "admission", reason: "unprepared", commit: "none" } };
+/** The next controller start of a matrix row: the explicit recovery first when its witness needs one, then the owner. */
+async function reopen(paths: AppPaths, world: ReturnType<typeof createWorld>, recovery: Recovery) {
+  if (recovery === "explicit") {
+    expect(startRefusal(paths)).toEqual(UNPREPARED);
+    await explicitRecovery(paths);
+  }
+  return owner(paths, world);
+}
 
 describe("idempotency writes through the real facade: decision Z", () => {
-  it.each(MATRIX)("$point $mode: first $first, durable $before → $after, retry $retry", async row => {
+  it.each(MATRIX)("$point $mode: first $first, durable $before, $recovery recovery → $after, retry $retry", async row => {
     const paths = installation();
-    const world = createWorld();
+    // The quarantine and the upgrade of an explicit recovery use the wall clock; the runtime clock follows it here.
+    const world = createWorld({ now: Date.now() });
     world.resolver.addProject(projectA).put({ kind: "registration", id: "reg-1" }, projectA);
     const operator = world.operator();
     const counters: Counters = { effects: 0 };
@@ -151,17 +200,17 @@ describe("idempotency writes through the real facade: decision Z", () => {
     else expect(first.record()).toBe(row.before);
     const effectsBefore = counters.effects;
     expect(effectsBefore).toBe(row.point === "reserved" || row.point === "started" ? 0 : 1);
-    first.store.close();
+    first.close();
     // The durable record, read without an owner's fence (read-only, after the close).
     const raw = new Database(paths.databasePath, { readonly: true });
     try { expect((raw.prepare("SELECT state FROM operation_idempotency").get() as { state: string } | undefined)?.state ?? "none").toBe(row.before); } finally { raw.close(); }
-    // The next controller start: an ordinary reopen (the fence was never told about this unfenced write), then the repair.
-    const second = await owner(paths, world);
+    // The next controller start: the locked opening (with the explicit recovery first when the witness needs it), then the repair.
+    const second = await reopen(paths, world, row.recovery);
     expect(second.record()).toBe(row.after);
     const retry = await second.runner.run(operation(kind, counters), operator, {}, key("k-1"));
     expect(summary(retry)).toBe(row.retry);
-    expect(counters.effects - effectsBefore).toBe(row.retry === "fresh" || (row.point === "release") ? 1 : 0);
-  });
+    expect(counters.effects - effectsBefore).toBe(row.effects);
+  }, 30_000);
 });
 
 describe("a landed write whose acknowledgement threw, then a recovery", () => {
@@ -173,7 +222,7 @@ describe("a landed write whose acknowledgement threw, then a recovery", () => {
     const operator = world.operator(), counters: Counters = { effects: 0 };
     const first = await owner(paths, world, { point: "completed", mode: "after" });
     expect(summary(await first.runner.run(operation("entry", counters), operator, {}, key("k-1")))).toBe("unavailable/cleanup_unconfirmed");
-    first.store.close();
+    first.close();
     // An outside change the fence detects at the next opening, so ordinary access needs the recovery.
     const outside = unmanagedFixtureDatabase(paths.databasePath);
     try {
@@ -235,9 +284,9 @@ function matrixWrite(summary: string, retry: boolean): Written {
 }
 
 describe("mutationRelease through the real facade: decision Z", () => {
-  it.each(MATRIX)("$point $mode: first $first, durable $before → $after, retry $retry", async row => {
+  it.each(MATRIX)("$point $mode: first $first, durable $before, $recovery recovery → $after, retry $retry", async row => {
     const paths = installation();
-    const world = createWorld();
+    const world = createWorld({ now: Date.now() });
     world.resolver.addProject(projectA).put({ kind: "registration", id: "reg-1" }, projectA);
     const operator = world.operator();
     const counters: Counters = { effects: 0 };
@@ -254,17 +303,17 @@ describe("mutationRelease through the real facade: decision Z", () => {
     else expect(first.record()).toBe(row.before);
     const effectsBefore = counters.effects;
     expect(effectsBefore).toBe(row.point === "reserved" || row.point === "started" ? 0 : 1);
-    first.store.close();
+    first.close();
     const raw = new Database(paths.databasePath, { readonly: true });
     try { expect((raw.prepare("SELECT state FROM operation_idempotency").get() as { state: string } | undefined)?.state ?? "none").toBe(row.before); } finally { raw.close(); }
-    const second = await owner(paths, world);
+    const second = await reopen(paths, world, row.recovery);
     expect(second.record()).toBe(row.after);
     const retry = await released(second, operation(kind, counters), operator);
     expect(retry.status).toBe("committed");
     expect(retry.writes).toEqual([matrixWrite(row.retry, true)]);
     expect(retry.summary).toBe(asWritten(row.retry));
-    expect(counters.effects - effectsBefore).toBe(row.retry === "fresh" || (row.point === "release") ? 1 : 0);
-  });
+    expect(counters.effects - effectsBefore).toBe(row.effects);
+  }, 30_000);
 
   it("negative control: a callback called after the runner returned observes no admitted participant", async () => {
     const paths = installation();
@@ -313,7 +362,7 @@ describe("mutationRelease through the real facade: decision 4 with a reopen", ()
     expect(JSON.stringify(answer)).not.toContain("secret");
     expect(first.record()).toBe(row.before);
     const effectsBefore = counters.effects;
-    first.store.close();
+    first.close();
     const second = await owner(paths, world);
     expect(second.record()).toBe(row.after);
     const retry = await released(second, write(row.kind, counters), operator);
@@ -331,7 +380,7 @@ describe("mutationRelease through the real facade: decision 4 with a reopen", ()
     const counters: Counters = { effects: 0 };
     const first = await owner(paths, world);
     expect((await released(first, write("entry", counters), operator)).summary).toBe("commit");
-    first.store.close();
+    first.close();
     const second = await owner(paths, world);
     const stored = second.database.prepare("SELECT * FROM operation_idempotency").all();
     const answer = await released(second, write("entry", counters), operator, () => { throw new Error("socket gone"); });

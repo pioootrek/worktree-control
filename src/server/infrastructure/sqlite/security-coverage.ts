@@ -3,6 +3,7 @@ import { UPGRADE_MARKER_SECURITY_TABLES, upgradeMarkerTriggers } from "./upgrade
 import { PROJECT_MAPPING_SECURITY_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "./mapping-structure-migration";
 import { ACCOUNT_GRANTS_SECURITY_TABLES, accountGrantsFenceTriggers, accountGrantsTriggers } from "./account-grants-migration";
 import { FENCE_EPOCH_VERSION, fenceEpochTriggers } from "./fence-epoch-migration";
+import { IDEMPOTENCY_FENCE_TABLES, IDEMPOTENCY_FENCE_VERSION, idempotencyFenceTriggers } from "./idempotency-fence-migration";
 
 type Trigger = { name: string; sql: string };
 
@@ -16,6 +17,8 @@ export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonl
   { version: 50, tables: UPGRADE_MARKER_SECURITY_TABLES, triggers: upgradeMarkerTriggers },
   { version: 51, tables: PROJECT_MAPPING_SECURITY_TABLES, triggers: projectMappingFenceTriggers },
   { version: 52, tables: ACCOUNT_GRANTS_SECURITY_TABLES, triggers: accountGrantsFenceTriggers },
+  // Added after the step-54 replacement: its triggers have the transaction-epoch body from the start.
+  { version: IDEMPOTENCY_FENCE_VERSION, tables: IDEMPOTENCY_FENCE_TABLES, triggers: idempotencyFenceTriggers },
 ];
 
 /**

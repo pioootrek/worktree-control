@@ -38,11 +38,21 @@ export const FENCE_EPOCH_TABLES: readonly string[] = Object.freeze([
   ...SECURITY_TABLES, ...UPGRADE_MARKER_SECURITY_TABLES, ...PROJECT_MAPPING_SECURITY_TABLES, ...ACCOUNT_GRANTS_SECURITY_TABLES,
 ]);
 
+/**
+ * The transaction-epoch fence triggers of `tables`, one per table and event
+ * (INSERT, UPDATE, DELETE), in that order. Step 54 uses it for its
+ * replacements and step 55 for its additions; the text is part of each step's
+ * checksum, so it never changes.
+ */
+export function epochFenceTriggers(tables: readonly string[]): ReadonlyArray<{ name: string; sql: string }> {
+  return Object.freeze(tables.flatMap(table => ["INSERT", "UPDATE", "DELETE"].map(event => ({
+    name: `security_${table}_${event.toLowerCase()}`,
+    sql: `CREATE TRIGGER security_${table}_${event.toLowerCase()} BEFORE ${event} ON ${table} BEGIN UPDATE security_checkpoint SET epoch=${FENCE_EPOCH_FUNCTION}(epoch) WHERE singleton=1; END`,
+  }))));
+}
+
 /** The effective fence triggers from step 54 on, one per table and event, in the historical order. */
-export const fenceEpochTriggers: ReadonlyArray<{ name: string; sql: string }> = Object.freeze(FENCE_EPOCH_TABLES.flatMap(table => ["INSERT", "UPDATE", "DELETE"].map(event => ({
-  name: `security_${table}_${event.toLowerCase()}`,
-  sql: `CREATE TRIGGER security_${table}_${event.toLowerCase()} BEFORE ${event} ON ${table} BEGIN UPDATE security_checkpoint SET epoch=${FENCE_EPOCH_FUNCTION}(epoch) WHERE singleton=1; END`,
-}))));
+export const fenceEpochTriggers: ReadonlyArray<{ name: string; sql: string }> = epochFenceTriggers(FENCE_EPOCH_TABLES);
 
 /** Every statement of the step, in the order it runs: each old trigger is dropped (it must exist) and its replacement created. */
 const statements = fenceEpochTriggers.flatMap(trigger => [`DROP TRIGGER ${trigger.name}`, trigger.sql]);
