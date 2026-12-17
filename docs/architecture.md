@@ -1535,6 +1535,14 @@ An earlier database image with a later witness fails admission, even if
 the only change was a key transition. An explicit restore still needs
 quarantine. See [retention and restore](authorization-contract.md#sqlite-idempotency-store-d1b).
 
+The cost profile also seeds 10, 1,000, 5,000 and 9,900 unexpired records.
+For each size it times 60 calls per phase after five warm-ups. It measures
+reservation, start, completion and a retained read separately inside the
+store's admission gate. These timings exclude the business operation,
+authorization and transport. Each changing call must publish three witnesses
+and advance the checkpoint. A retained read must leave the checkpoint
+unchanged with no publication or file synchronization.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The

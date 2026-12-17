@@ -165,14 +165,24 @@ process. Only the schema 55 triggers on the idempotency table should
 advance the checkpoint in that transaction. A fixture write to settings
 would mask a missing trigger.
 
-The fixture fails one confirmation rename. The first caller receives
-`cleanup_unconfirmed` and `inspect_first`. Two offline inspections leave
-the prepared witness intact. The installed controller then starts without
-the fixture, confirms the committed checkpoint and retains authority.
-The same operator, key and input return the original thread. Changed input
-and unauthorized callers are refused. A separate interruption during a
-token command leaves only an announcement and the old checkpoint. Both
-startup and offline status refuse access until explicit recovery and upgrade.
+The fixture fails one confirmation rename. The controller blocks further
+database access, including the project check before releasing the answer.
+The first caller receives HTTP 500 with reason `project_read_failed`,
+effect `cleanup_unconfirmed` and retry `inspect_first`. A second attempt on
+the blocked controller returns `unexpected_failure` and changes nothing.
+Two offline inspections leave the prepared witness intact. The installed
+controller then starts without the fixture, confirms the committed checkpoint
+and retains authority. The same operator, key and input return the original
+thread without extending the record's expiry. Changed input and unauthorized
+callers are refused.
+
+The explicit restore case keeps both completed keys in the snapshot.
+Quarantine drops their retained results and marks both outcomes `unknown`.
+After upgrade and restart the same request returns HTTP 409 with reason
+`previous_attempt_outcome_unknown` and creates no second thread. A separate
+interruption during a token command leaves only an announcement and the old
+checkpoint. Both startup and offline status refuse access until explicit
+recovery and upgrade.
 
 The table describes the script in this checkout, which on the
 `integration/auth-unification` branch targets the unreleased schema 55. The
