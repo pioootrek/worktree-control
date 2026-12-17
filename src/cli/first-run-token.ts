@@ -79,7 +79,7 @@ export function bootstrapServiceInstallationToken(paths: AppPaths, options: Firs
       throw error;
     }
     try {
-      store = openCurrentControllerStore(paths.databasePath);
+      store = openCurrentControllerStore(paths.databasePath, lock);
     } catch (error) {
       if (error instanceof ControllerAlreadyRunningError) return false;
       throw error;

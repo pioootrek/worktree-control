@@ -1,13 +1,14 @@
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
-import { acquireControllerLock, type ControllerLock } from "@/server/controller-lock";
+import { acquireControllerLock, heldControllerLock, type ControllerLock } from "@/server/controller-lock";
 import { privateDirectory, privateFile, syncDirectory } from "../../private-storage";
 import { inspectSchema, snapshotAttachments, type SchemaInspection } from "./schema-inspection";
 import { getOwnedRestoreStatus, recoverOwnedRestore, restoreRoot } from "./restore-recovery";
 import { validateDatabase } from "./database-validation";
 import { schemaTarget } from "./migration-registry";
 import { assertOrdinaryAdmission } from "./ordinary-admission";
+import { SecurityFence } from "./security-fence";
 
 /** The database and its sidecars, as ownership validates and normalises them. */
 const ownedFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`, `${path}.initializing`];
@@ -127,8 +128,19 @@ export class OwnedSqliteDatabase {
    * or copy the database. A refusal closes the connection and releases the
    * lock. This is the only call of the check. Maintenance openings (fence
    * maintenance, the upgrade, backup creation) omit it.
+   *
+   * `recovery` (ordinary openings only) names the caller's controller lock.
+   * With it, and only while that lock (issued by `acquireControllerLock` at
+   * another path) and this owner's database lock are both held, the
+   * constructor first lets `SecurityFence.recoverPrepared` durably confirm an
+   * ordinary prepared E1 that committed, on the read-only connection, before
+   * the admission check (and so before migration, the provider or workers).
+   * Without that proof, or when recovery refuses, nothing is published and
+   * the admission check refuses the prepared witness as before. A failed
+   * publication throws `security_fence_pending` (committed knowledge, first
+   * cause kept).
    */
-  constructor(path: string, create = false, ceiling?: number, options?: { inspectOnly?: boolean; ordinary?: boolean }) {
+  constructor(path: string, create = false, ceiling?: number, options?: { inspectOnly?: boolean; ordinary?: boolean; recovery?: { controllerLock: ControllerLock } }) {
     // Refuse an unsupported ceiling before any lock or file is touched.
     this.target = schemaTarget(ceiling);
     this.admitted = false;
@@ -162,6 +174,13 @@ export class OwnedSqliteDatabase {
       this.inspection = inspectSchema(connection, ceiling);
       if (this.inspection.fresh && !(create && initializing)) throw new Error("Unrecognized empty database without a verified initialization marker; startup stopped.");
       validateDatabase(connection, this.inspection.version);
+      if (options?.ordinary && options.recovery && !this.inspection.fresh) {
+        const controller = options.recovery.controllerLock, owner = this.ownership.lock, ownerPath = `${this.ownership.path}.owner.lock`;
+        // A refused or absent recovery publishes nothing: the admission check below refuses the
+        // witness in its usual order, with the classification as its diagnostic.
+        SecurityFence.recoverPrepared(this.ownership.path, connection, { version: this.inspection.version, target: this.target },
+          () => heldControllerLock(controller, ownerPath) && heldControllerLock(owner));
+      }
       if (options?.ordinary) {
         assertOrdinaryAdmission({ canonicalPath: this.ownership.path, database: connection, inspection: this.inspection }, this.target);
         this.admitted = true;

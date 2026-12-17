@@ -332,29 +332,31 @@ function entryNameFindings(fileName: string, names: readonly NameOccurrence[], i
  * upgrade, whole-installation backup creation, snapshot verification and
  * restore); `ownership` is the owner's own machinery; `test support` is a
  * fixture under `src/`. The key is file, kind, context and the argument text
- * without whitespace.
+ * without whitespace. `SqliteStateStore.open` is the ordinary opening of an
+ * entry point that holds the controller lock (it may recover a prepared E1);
+ * it constructs the store with its own ordinary owner.
  */
-type OpeningKind = "SqliteStateStore" | "OwnedSqliteDatabase" | "better-sqlite3" | "acquireDatabaseOwnership";
+type OpeningKind = "SqliteStateStore" | "SqliteStateStore.open" | "OwnedSqliteDatabase" | "better-sqlite3" | "acquireDatabaseOwnership";
 type OpeningClass = "ordinary" | "maintenance" | "ownership" | "test support";
 interface Opening { file: string; kind: OpeningKind; context: string; args: string }
 const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = Object.freeze([
-  { file: "src/cli/auth-management.ts", kind: "SqliteStateStore", context: "body of runAuthCommand", args: "paths.databasePath", class: "ordinary", why: "auth status, token and mode" },
-  { file: "src/cli/auth-management.ts", kind: "SqliteStateStore", context: "body of runProviderCommand", args: "paths.databasePath", class: "ordinary", why: "auth provider administration" },
+  { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runAuthCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth status, token and mode" },
+  { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runProviderCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth provider administration" },
   { file: "src/cli/backup-management.ts", kind: "OwnedSqliteDatabase", context: "body of runBackupCommand", args: "paths.databasePath", class: "maintenance", why: "offline whole-installation backup create" },
-  { file: "src/cli/backup-management.ts", kind: "SqliteStateStore", context: "body of runBackupCommand", args: "paths.databasePath", class: "ordinary", why: "project export and import" },
-  { file: "src/cli/identity-management.ts", kind: "SqliteStateStore", context: "body of runIdentityCommand", args: "paths.databasePath", class: "ordinary", why: "identity" },
-  { file: "src/cli/knowledge-management.ts", kind: "SqliteStateStore", context: "body of runHubImportExecuteCommand", args: "paths.databasePath", class: "ordinary", why: "knowledge execute-import" },
-  { file: "src/cli/mcp-config.ts", kind: "SqliteStateStore", context: "body of currentMode", args: "paths.databasePath", class: "ordinary", why: "config mcp of a stopped controller" },
-  { file: "src/cli/project-management.ts", kind: "SqliteStateStore", context: "body of openProjectGateway", args: "paths.databasePath", class: "ordinary", why: "project and doctor, offline" },
-  { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore", context: "body of runRemoteVerificationCommand", args: "paths.databasePath", class: "ordinary", why: "remote reconcile" },
-  { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore", context: "body of runRemoteVerificationCommand", args: "paths.databasePath", class: "ordinary", why: "remote provision and revoke-token" },
-  { file: "src/cli/sandbox.ts", kind: "SqliteStateStore", context: "body of prepareSandboxInstallation", args: "paths.databasePath", class: "ordinary", why: "the sandbox's fresh store" },
-  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore", context: "body of runLockFirstRead", args: "paths.databasePath", class: "ordinary", why: "lock-first offline session description and project reads after restore-handoff admission" },
-  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore", context: "body of runThreadsCreateCommand", args: "paths.databasePath", class: "ordinary", why: "lock-first offline thread write (D2b-2) after restore-handoff admission" },
+  { file: "src/cli/backup-management.ts", kind: "SqliteStateStore.open", context: "body of runBackupCommand", args: "paths.databasePath,lock", class: "ordinary", why: "project export and import" },
+  { file: "src/cli/identity-management.ts", kind: "SqliteStateStore.open", context: "body of runIdentityCommand", args: "paths.databasePath,lock", class: "ordinary", why: "identity" },
+  { file: "src/cli/knowledge-management.ts", kind: "SqliteStateStore.open", context: "body of runHubImportExecuteCommand", args: "paths.databasePath,lock", class: "ordinary", why: "knowledge execute-import" },
+  { file: "src/cli/mcp-config.ts", kind: "SqliteStateStore.open", context: "body of currentMode", args: "paths.databasePath,lock", class: "ordinary", why: "config mcp of a stopped controller" },
+  { file: "src/cli/project-management.ts", kind: "SqliteStateStore.open", context: "body of openProjectGateway", args: "paths.databasePath,lock", class: "ordinary", why: "project and doctor, offline" },
+  { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote reconcile" },
+  { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote provision and revoke-token" },
+  { file: "src/cli/sandbox.ts", kind: "SqliteStateStore.open", context: "body of prepareSandboxInstallation", args: "paths.databasePath,lock", class: "ordinary", why: "the sandbox's fresh store" },
+  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of runLockFirstRead", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline session description and project reads after restore-handoff admission" },
+  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of runThreadsCreateCommand", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline thread write (D2b-2) after restore-handoff admission" },
   { file: "src/server/controller-backup.ts", kind: "better-sqlite3", context: "body of createControllerBackup", args: "databaseFile,{fileMustExist:true}", class: "maintenance", why: "the backup's own snapshot copy" },
   { file: "src/server/controller-backup.ts", kind: "acquireDatabaseOwnership", context: "body of restoreControllerBackup", args: "databasePath", class: "maintenance", why: "offline restore" },
-  { file: "src/server/controller-storage.ts", kind: "SqliteStateStore", context: "body of openControllerStore", args: "databasePath", class: "ordinary", why: "controller start" },
-  { file: "src/server/controller-storage.ts", kind: "SqliteStateStore", context: "body of openCurrentControllerStore", args: "databasePath", class: "ordinary", why: "service install's pre-bootstrap" },
+  { file: "src/server/controller-storage.ts", kind: "SqliteStateStore.open", context: "body of openControllerStore", args: "databasePath,controllerLock", class: "ordinary", why: "controller start" },
+  { file: "src/server/controller-storage.ts", kind: "SqliteStateStore.open", context: "body of openCurrentControllerStore", args: "databasePath,controllerLock", class: "ordinary", why: "service install's pre-bootstrap" },
   { file: `${SQLITE}/backup-binding.ts`, kind: "better-sqlite3", context: "body of takeBoundBackup", args: "file,{readonly:true,fileMustExist:true}", class: "maintenance", why: "reads the maintenance backup's copy" },
   { file: `${SQLITE}/backup-validation.ts`, kind: "better-sqlite3", context: "body of validateSnapshot", args: "path,{readonly:true,fileMustExist:true}", class: "maintenance", why: "snapshot verification" },
   { file: `${SQLITE}/backup-validation.ts`, kind: "better-sqlite3", context: "body of stageVerifiedBackup", args: "path,{fileMustExist:true}", class: "maintenance", why: "restore staging" },
@@ -369,6 +371,8 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: `${SQLITE}/schema-inspection.ts`, kind: "better-sqlite3", context: "body of knownStructure", args: "\":memory:\"", class: "ownership", why: "the in-memory reference schema, no file" },
   { file: SQLITE_FENCE, kind: "OwnedSqliteDatabase", context: "body of maintenance", args: "paths.databasePath,false,version", class: "maintenance", why: "auth fence inspect, establish and resume" },
   { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.constructor", args: "databasePath,true,undefined,{ordinary:true}", class: "ordinary", why: "the store's own owner" },
+  { file: `${SQLITE}/sqlite-state-store.ts`, kind: "OwnedSqliteDatabase", context: "body of SqliteStateStore.open", args: "databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}", class: "ordinary", why: "the store's own owner, with prepared recovery under the caller's controller lock" },
+  { file: `${SQLITE}/sqlite-state-store.ts`, kind: "SqliteStateStore", context: "body of SqliteStateStore.open", args: "databasePath,newOwnedSqliteDatabase(databasePath,true,undefined,{ordinary:true,recovery:{controllerLock}}),connectionOptions", class: "ordinary", why: "the lock-holding ordinary opening" },
   { file: SQLITE_UPGRADE, kind: "OwnedSqliteDatabase", context: "body of ownership", args: "paths.databasePath,false,target,{inspectOnly:true}", class: "maintenance", why: "upgrade inspect and apply" },
   { file: "src/server/modules/backups/remote-rebind.ts", kind: "acquireDatabaseOwnership", context: "body of rebindRemoteBackup", args: "input.databasePath,{inspectOnly:true,inspect}", class: "maintenance", why: "remote rebind, which opens no SQLite connection" },
   { file: "src/server/restore-requests.ts", kind: "acquireDatabaseOwnership", context: "body of executeControllerRestoreRequest", args: "databasePath", class: "maintenance", why: "restore execution" },
@@ -411,6 +415,10 @@ function openings(fileName: string, text: string): Opening[] {
       const kindOf: OpeningKind | undefined = ts.isNewExpression(node) && (name === "SqliteStateStore" || name === "OwnedSqliteDatabase") ? name
         : drivers.has(name) ? "better-sqlite3" : ts.isCallExpression(node) && name === "acquireDatabaseOwnership" ? "acquireDatabaseOwnership" : undefined;
       if (kindOf) found.push({ file: fileName, kind: kindOf, context: context(node), args: args(node.arguments) });
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+      && node.expression.expression.text === "SqliteStateStore" && node.expression.name.text === "open") {
+      found.push({ file: fileName, kind: "SqliteStateStore.open", context: context(node), args: args(node.arguments) });
     }
     ts.forEachChild(node, visit);
   };
@@ -507,7 +515,10 @@ describe("schema entry points", () => {
     for (const opening of production) {
       expect(opening.why.length, openingKey(opening)).toBeGreaterThan(3);
       // A production store constructs its own ordinary owner; it is never handed one.
-      if (opening.kind === "SqliteStateStore") expect(opening.args.split(","), openingKey(opening)).toHaveLength(1);
+      // The one exception is `SqliteStateStore.open`, which hands it the owner it constructed with recovery.
+      if (opening.kind === "SqliteStateStore" && opening.context !== "body of SqliteStateStore.open") expect(opening.args.split(","), openingKey(opening)).toHaveLength(1);
+      // A lock-holding ordinary opening passes the path and the controller lock it holds, nothing else.
+      if (opening.kind === "SqliteStateStore.open") expect(opening.args.split(","), openingKey(opening)).toHaveLength(2);
       // Ordinary owners pass `ordinary` at the default ceiling; no other production owner passes it.
       if (opening.kind === "OwnedSqliteDatabase") {
         expect(opening.args.includes("ordinary:true"), openingKey(opening)).toBe(opening.class === "ordinary");

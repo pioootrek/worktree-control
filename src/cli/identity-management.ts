@@ -260,7 +260,7 @@ export async function runIdentityCommand(
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const service = new IdentityService(store);
     if (action === "bootstrap-owner" || action === "recover-owner") {
       const result = action === "bootstrap-owner"

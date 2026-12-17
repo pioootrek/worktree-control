@@ -110,7 +110,7 @@ export function prepareSandboxInstallation(paths: AppPaths, options: Pick<Sandbo
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     const { result } = executeAuthenticationCommand(authentication, { command: "token generate" }, SANDBOX_ACTOR);
     const installationToken = (result as IssuedInstallationToken).token;

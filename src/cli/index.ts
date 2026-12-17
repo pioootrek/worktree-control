@@ -284,7 +284,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     const handoff = recoverBackupHandoff(paths.databasePath, paths.knowledgeAttachmentDirectory, backupPolicy);
     // Admission before anything is written to an existing database: a database that needs
     // the upgrade, fence establishment or recovery is refused here, before any listener.
-    store = openControllerStore(paths.databasePath);
+    store = openControllerStore(paths.databasePath, controllerLock);
     if (handoff) finishBackupHandoff(paths.databasePath, handoff, store);
   } catch (error) { store?.close(); controllerLock.release(); throw error; }
   // Every producer below shares this store's single connection gate for database admission.

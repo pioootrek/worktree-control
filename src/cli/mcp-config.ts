@@ -38,7 +38,7 @@ async function currentMode(paths: AppPaths, dependencies: McpConfigDependencies)
     throw new Error(`The controller is running (PID ${error.pid}) without an access record or admin socket, so its MCP credential is unknown. Restart it with this version, or stop it and run config mcp again.`);
   }
   try {
-    const store = new SqliteStateStore(paths.databasePath);
+    const store = SqliteStateStore.open(paths.databasePath, lock);
     try { return new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline").mode(); } finally { store.close(); }
   } finally {
     lock.release();

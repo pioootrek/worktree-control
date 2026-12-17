@@ -23,6 +23,7 @@ import { AccountGrantsQueries } from "./account-grants-queries";
 import { createFencedAt49, createFencedDatabase, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 import { openControllerStore, openCurrentControllerStore } from "../../controller-storage";
+import { acquireControllerLock, type ControllerLock } from "../../controller-lock";
 
 /**
  * The ordinary-admission check. The first suites call the function directly on
@@ -42,6 +43,12 @@ const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const installationPaths = () => { const root = mkdtempSync(join(tmpdir(), "ordinary-admission-")); roots.push(root); return resolveAppPaths(join(root, "data")); };
 const canonical = (paths: AppPaths) => join(realpathSync(paths.dataDirectory), "state.sqlite3");
 const witnessPath = (paths: AppPaths) => join(securityFenceRoot(canonical(paths)), "witness.json");
+
+/** An entry point's opening under the controller lock it holds, as the real controller and offline commands do. */
+function locked(paths: AppPaths, open: (lock: ControllerLock) => void): void {
+  const lock = acquireControllerLock(paths.controllerLockPath);
+  try { open(lock); } finally { lock.release(); }
+}
 
 /** The check as the activation runs it: the store's ordinary ownership, then the check, then close. */
 function admit(paths: AppPaths, target: number): void {
@@ -288,13 +295,14 @@ describe("the admission at every ordinary entry point", () => {
   /** Every file beside the database other than its sidecars and lock: witness, plan, handoff, restore evidence, backups. */
   const neighbours = (paths: AppPaths) => {
     const data = realpathSync(paths.dataDirectory), parent = join(data, "..");
-    const allowed = new Set(["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", "state.sqlite3.owner.lock"]);
+    // `state` is the installation's state directory, where the controller lock an entry point holds lives.
+    const allowed = new Set(["state", "state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", "state.sqlite3.owner.lock"]);
     return { data: readdirSync(data).filter(name => !allowed.has(name)).sort(), parent: readdirSync(parent).sort() };
   };
   const ENTRIES: Array<[string, (paths: AppPaths) => void]> = [
     ["the store constructor", paths => new SqliteStateStore(paths.databasePath).close()],
-    ["openControllerStore (controller start)", paths => openControllerStore(paths.databasePath).close()],
-    ["openCurrentControllerStore (service install's pre-bootstrap)", paths => openCurrentControllerStore(paths.databasePath).close()],
+    ["openControllerStore (controller start)", paths => locked(paths, lock => openControllerStore(paths.databasePath, lock).close())],
+    ["openCurrentControllerStore (service install's pre-bootstrap)", paths => locked(paths, lock => openCurrentControllerStore(paths.databasePath, lock).close())],
     ["the read-only remote recovery inspection", paths => openRemoteRecoveryInspection(paths.databasePath).close()],
   ];
   it.each([
@@ -416,7 +424,7 @@ describe("a revoked grant and a database file put back in place at target 54", (
   const ENTRY_POINTS: Array<[string, (paths: AppPaths) => void]> = [
     ["the ordinary admission check", paths => admit(paths, TARGET)],
     ["the store constructor", paths => new SqliteStateStore(paths.databasePath).close()],
-    ["openControllerStore (controller start)", paths => openControllerStore(paths.databasePath).close()],
+    ["openControllerStore (controller start)", paths => locked(paths, lock => openControllerStore(paths.databasePath, lock).close())],
     ["the read-only remote recovery inspection", paths => openRemoteRecoveryInspection(paths.databasePath).close()],
   ];
   /** The main file and its WAL as they are now (the WAL is null when it holds no frames). */

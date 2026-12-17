@@ -62,7 +62,7 @@ export async function runAuthCommand(
   let store: SqliteStateStore | null = null;
   let administration: ReturnType<typeof createAuthenticationAdministration> | undefined;
   try {
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     if (request.command === "mode set" && request.value === "better-auth") {
       administration = createAuthenticationAdministration({ store, authentication, dataDirectory: paths.dataDirectory, actor: AUTH_CLI_ACTOR });
@@ -93,7 +93,7 @@ async function runProviderCommand(args: string[], paths: AppPaths, dependencies:
     }
   }
   let store: SqliteStateStore;
-  try { store = new SqliteStateStore(paths.databasePath); }
+  try { store = SqliteStateStore.open(paths.databasePath, lock); }
   // The admission's upgrade_required keeps its own body; fence refusals keep their codes through providerAdminFailure.
   catch (error) { lock.release(); throw error instanceof UpgradeError ? error : providerAdminFailure(error); }
   let administration: ReturnType<typeof createAuthenticationAdministration> | undefined;

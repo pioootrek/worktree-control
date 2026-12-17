@@ -111,3 +111,71 @@ export function statementControl(source: string): TransactionControl {
 export function batchHasTransactionControl(source: string): boolean {
   return statementHeads(source).some(head => CONTROL_KEYWORDS.has(head[0] ?? ""));
 }
+
+/** A savepoint statement: the action and its savepoint name, ASCII case-folded as SQLite compares names; `null` when the name cannot be read. */
+export interface SavepointStatement { readonly action: "savepoint" | "release" | "rollback_to"; readonly name: string | null }
+
+/**
+ * The single identifier of `SAVEPOINT name`, `RELEASE [SAVEPOINT] name` and
+ * `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name` (with an optional trailing
+ * semicolon), or `null` for every other statement. Only these exact forms
+ * yield a name: anything else (comments between the words, a second
+ * statement, an unterminated quote) yields `name: null`, which the owner
+ * refuses wherever it needs the name. SQLite matches savepoint names with an
+ * ASCII-only case-insensitive comparison, so the name is folded the same way.
+ */
+export function savepointStatement(source: string): SavepointStatement | null {
+  const head = statementHeads(source)[0] ?? [];
+  const action = head[0] === "SAVEPOINT" ? "savepoint" : head[0] === "RELEASE" ? "release"
+    : head[0] === "ROLLBACK" && control(head) === null ? "rollback_to" : null;
+  if (!action) return null;
+  const words = simpleWords(source);
+  if (!words) return { action, name: null };
+  const keywords = words.slice(0, -1).map(word => word.keyword);
+  const forms: Record<typeof action, string[][]> = {
+    savepoint: [["SAVEPOINT"]],
+    release: [["RELEASE"], ["RELEASE", "SAVEPOINT"]],
+    rollback_to: [["ROLLBACK", "TO"], ["ROLLBACK", "TRANSACTION", "TO"], ["ROLLBACK", "TO", "SAVEPOINT"], ["ROLLBACK", "TRANSACTION", "TO", "SAVEPOINT"]],
+  };
+  const name = words[words.length - 1];
+  if (!name || !forms[action].some(form => form.length === keywords.length && form.every((word, index) => word === keywords[index]))) return { action, name: null };
+  return { action, name: name.value.replace(/[a-z]/g, letter => letter.toUpperCase()) };
+}
+
+/** The words of one statement made of bare or quoted identifiers only, with an optional final semicolon; `null` otherwise. */
+function simpleWords(source: string): Array<{ keyword: string | null; value: string }> | null {
+  const words: Array<{ keyword: string | null; value: string }> = [];
+  let index = 0, ended = false;
+  const length = source.length;
+  while (index < length) {
+    const character = source[index]!;
+    if (/\s/.test(character)) { index++; continue; }
+    if (ended) return null;
+    if (character === ";") { ended = true; index++; continue; }
+    if (character === "\"" || character === "`" || character === "[") {
+      const close = character === "[" ? "]" : character;
+      let value = "", end = index + 1;
+      for (;;) {
+        const next = source.indexOf(close, end);
+        if (next < 0) return null;
+        if (close !== "]" && source[next + 1] === close) { value += source.slice(end, next + 1); end = next + 2; continue; }
+        value += source.slice(end, next);
+        end = next + 1;
+        break;
+      }
+      words.push({ keyword: null, value });
+      index = end;
+      continue;
+    }
+    if (/[A-Za-z_\u0080-\uffff]/.test(character)) {
+      let end = index + 1;
+      while (end < length && /[A-Za-z0-9_$\u0080-\uffff]/.test(source[end]!)) end++;
+      const value = source.slice(index, end);
+      words.push({ keyword: value.toUpperCase(), value });
+      index = end;
+      continue;
+    }
+    return null;
+  }
+  return words.length > 5 ? null : words;
+}

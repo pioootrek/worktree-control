@@ -79,7 +79,7 @@ export async function runRemoteVerificationCommand(args: string[], paths: AppPat
           write(JSON.stringify(attemptId ? recovery.inspect(attemptId, actor) : recovery.inspectAll(actor)));
         } finally { inspection.close(); }
       } else {
-        const store = new SqliteStateStore(paths.databasePath);
+        const store = SqliteStateStore.open(paths.databasePath, lock);
         try {
           const { identity, actor } = authenticateOfflineActor(store, cliCredential(process.env, OWNER_CREDENTIAL_VARIABLES), OWNER_CREDENTIAL_REQUIRED);
           const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
@@ -93,7 +93,7 @@ export async function runRemoteVerificationCommand(args: string[], paths: AppPat
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const { identity, actor } = authenticateOfflineActor(store, cliCredential(process.env, OWNER_CREDENTIAL_VARIABLES), OWNER_CREDENTIAL_REQUIRED);
     identity.requireOwnerSession(actor);
     if (action === "revoke-token") {

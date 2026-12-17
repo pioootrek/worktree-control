@@ -89,7 +89,7 @@ export async function openProjectGateway(paths: AppPaths, locale: Locale): Promi
   }
 
   try {
-    const store = new SqliteStateStore(paths.databasePath);
+    const store = SqliteStateStore.open(paths.databasePath, lock);
     const processes = new ProcessManager(() => undefined, nullLogWriter);
     const git = new SystemGitWorktreeReader();
     const lifecycle = new ProjectLifecycle(store, processes);
