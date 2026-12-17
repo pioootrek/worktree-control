@@ -454,6 +454,30 @@ without deleting knowledge. Logical project transfer and full-controller
 backup are different recovery operations; neither changes the authoritative
 write location of an existing Hub project automatically.
 
+### Knowledge project transfer and local authorship
+
+The logical export selects its manifest format from the project's authors.
+A project that names the reserved `operator` author uses format 2. Other
+projects keep format 1. The source schema version remains a separate
+compatibility check. A reader can reject a newer schema even when it
+understands the manifest format.
+
+The importer reads both formats. Format 1 predates the reserved ID. An
+occurrence of `operator` as a historical principal in that format is
+ambiguous, so the importer refuses the project. Format 2 allows
+`local_socket` and `local_lock` exclusively with that ID in history and in
+the `writtenBy` field of stored task states. The task state's own format
+version remains 1.
+
+The importer checks provenance and the presence of the required principals
+before publishing attachments. The database transaction checks those
+principals again. Import creates no accounts or credentials. A memory
+approval or an approval event attributed to the reserved author is invalid.
+Only `owner_session` and `installation_token` remain eligible methods for
+owner consent. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
+
+### Controller storage paths
+
 On Linux the database lives at
 `$XDG_DATA_HOME/worktree-control/state.sqlite3`, falling back to
 `~/.local/share/worktree-control/state.sqlite3`. Logs live below

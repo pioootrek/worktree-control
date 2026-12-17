@@ -373,6 +373,13 @@ The reserved author cannot sign in, receive a token or hold a project role.
 The project role named `operator` still grants its usual project permissions
 to an account. A write using that account records the account's own ID.
 
+When you transfer a project with local authorship, use a reader that supports
+[Knowledge export format 2](architecture.md#knowledge-project-transfer-and-local-authorship).
+Older projects in format 1 remain readable unless they use the now-reserved
+ID `operator` for a historical principal. Import refuses that ambiguity
+before copying attachments. It cannot determine which account the old ID
+represented.
+
 Over MCP the tool is `knowledge_create_thread`, with the key as the optional
 `idempotencyKey` argument. A refusal is a JSON-RPC error whose `data` is the
 public error, not a tool result with `isError`:

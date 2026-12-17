@@ -1858,6 +1858,15 @@ writes. History readers expose the stored principal and method verbatim.
 The upgrade's link-attribution query selects project link and unlink events
 only, so a thread creation cannot change that attribution.
 
+The runner supplies the admitted actor and listener to `trustedAuthor`.
+The operator's `via` and the listener must agree on `unix` or `offline`.
+An inconsistent boundary fails with `internal` / `author_unavailable`.
+The writer checks the active principal and its kind before crossing the
+commit point. A missing or mismatched row fails with `internal` /
+`author_unverified`. The same refusal applies to a human or agent claiming
+the reserved ID. Authorization still runs through release, including the
+checks for socket closure or loss of the offline lock.
+
 **Transports.** Each one releases the mutation through `mutationRelease` and
 validates only its own framing:
 
