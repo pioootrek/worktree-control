@@ -2,9 +2,11 @@
  * S1-3 managed cost profile of the security fence: ordinary starts and fenced
  * writes with the prepared publication, FULL durability only, at three
  * synthetic sizes. Each size runs in a child process of its own, over a fresh
- * database in a private directory on the repository parent's filesystem (the
- * OS temporary directory may be tmpfs, where fsync costs nothing), removed
- * afterwards. Nothing here changes a durability setting or production code:
+ * database in a private directory under the nearest ancestor of the repository
+ * that the controller accepts as a data-path ancestor (no group- or
+ * world-writable directory without the sticky bit up to the root), on that
+ * ancestor's filesystem (the OS temporary directory may be tmpfs, where fsync
+ * costs nothing), removed afterwards. Nothing here changes a durability setting or production code:
  * the child counts the witness publications it observes through `node:fs`
  * and refuses to measure unless the ordinary opening left synchronous=FULL.
  *
@@ -16,7 +18,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { strict as assert } from "node:assert";
 import { fileURLToPath } from "node:url";
@@ -35,6 +37,24 @@ function distribution(samples: number[]): Distribution {
   const round = (value: number) => Math.round(value * 1000) / 1000;
   return { n: sorted.length, meanMs: round(sorted.reduce((a, b) => a + b, 0) / sorted.length), p50Ms: round(at(0.5)), p90Ms: round(at(0.9)),
     p95Ms: round(at(0.95)), p99Ms: round(at(0.99)), maxMs: round(sorted.at(-1)!) };
+}
+
+/**
+ * The nearest ancestor of the repository (its parent first) where the controller's private-path rule holds for the
+ * whole chain up to the root, and which this user can write: the same rule private-storage.ts applies to data paths.
+ */
+function costParent(): string {
+  const accepted = (path: string) => {
+    for (let current = path; ; current = dirname(current)) {
+      const mode = fs.lstatSync(current).mode;
+      if ((mode & 0o022) && !(mode & 0o1000)) return false;
+      if (current === dirname(current)) return true;
+    }
+  };
+  for (let candidate = dirname(fs.realpathSync(repository)); ; candidate = dirname(candidate)) {
+    try { fs.accessSync(candidate, fs.constants.W_OK | fs.constants.X_OK); if (accepted(candidate)) return candidate; } catch { /* Not writable here. */ }
+    if (candidate === dirname(candidate)) throw new Error("No writable repository ancestor satisfies the controller's private-path rule.");
+  }
 }
 
 /** The filesystem type of the mount holding `path`, from /proc/self/mountinfo (Linux); "unknown" elsewhere. */
@@ -171,7 +191,7 @@ async function child(size: { name: string; projects: number }, directory: string
 }
 
 async function parent(): Promise<void> {
-  const parentDirectory = dirname(repository);
+  const parentDirectory = costParent();
   const leftovers = () => fs.readdirSync(parentDirectory).filter(name => name.startsWith(PREFIX));
   const preexisting = new Set(leftovers());
   const results: unknown[] = [];
@@ -199,7 +219,7 @@ async function parent(): Promise<void> {
   assert.deepEqual(remaining, [], "every private cost directory of this run is removed");
   const driver = createRequire(join(repository, "package.json"))("better-sqlite3/package.json") as { version: string };
   console.log("SECURITY_FENCE_COST " + JSON.stringify({ nodeVersion: process.version, betterSqlite3: driver.version, platform: `${process.platform}-${process.arch}`,
-    directory: "repository parent (not the OS temporary directory)", filesystem, durability: "synchronous=FULL, WAL (the ordinary opening's setting)",
+    directory: { choice: "nearest repository ancestor accepted by the private-path rule (not the OS temporary directory)", levelsAboveRepository: relative(parentDirectory, repository).split(sep).length }, filesystem, durability: "synchronous=FULL, WAL (the ordinary opening's setting)",
     samples: SAMPLES, thresholds: "none asserted", cleanIsolation: { directoriesRemoved: true, oneChildPerSize: true }, results }));
 }
 
