@@ -110,6 +110,13 @@ Discovery and execution revalidate the files and manifest; no script means no
 presets. An invalid manifest is an error, with a bounded 16 KiB read, strict
 schema, at most 16 additional names, and regular-file/worktree containment checks.
 The manifest does not change environment profiles or timeout policy.
+Its optional `node` section adds `package.json` scripts to Node discovery and
+may attach an argument allowlist to a Node preset. `test-preset-manifest.ts`
+owns the bounded read, the schema and argument validation. Caller arguments
+are appended as separate argv elements in the form the package manager forwards
+(`--` for npm, none for pnpm 7+; others refuse them). The queue stores them only
+inside `args`; retries and the preflight check recover them from that argv and
+resolve again, so a changed allowlist or encoding fails the run.
 All adapters produce shell-free executable
 and argument arrays for the shared queue; project scripts own their internal
 tool resolution and guards.

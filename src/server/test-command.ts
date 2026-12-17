@@ -1,9 +1,11 @@
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import { z } from "zod";
 
 import type { TestAdapterKind, TestPreset } from "@/shared/contracts";
 import { detectPackageManager } from "./launch-command";
+import { declaredNodePresets, GODOT_BUILTIN_PRESETS, PresetArgumentsError, readPresetManifest, validatePresetArguments, WATCH_SCRIPT } from "./test-preset-manifest";
+
+export { PresetArgumentsError, PresetManifestError } from "./test-preset-manifest";
 
 export interface TestCommand {
   preset: TestPreset;
@@ -15,7 +17,8 @@ export interface TestCommand {
 export interface TestCommandAdapter {
   readonly kind: TestAdapterKind;
   discover(worktreePath: string): TestPreset[];
-  resolve(worktreePath: string, presetId: string): TestCommand;
+  /** `args` are caller arguments; an adapter without an allowlist refuses any. */
+  resolve(worktreePath: string, presetId: string, args?: readonly string[]): TestCommand;
 }
 
 type PackageJson = {
@@ -24,7 +27,37 @@ type PackageJson = {
 };
 
 const NODE_SCRIPT = /^(?:test(?::[A-Za-z0-9._-]+)*|check|lint|typecheck|build)$/;
-const WATCH_SCRIPT = /(?:^|:)(?:watch|dev)$/;
+
+function refuseArguments(args: readonly string[]): void {
+  if (args.length) throw new PresetArgumentsError("not_allowed");
+}
+
+/**
+ * Caller arguments as argv after the script name. npm consumes a `--`
+ * separator; pnpm 7+ forwards everything after the script name, including a
+ * literal `--`, which many parsers read as "end of options". yarn and bun are
+ * not verified, so they refuse arguments instead of guessing.
+ */
+function nodeScriptArgv(packageManager: string, declared: unknown, script: string, args: readonly string[]): string[] {
+  if (!args.length) return ["run", script];
+  if (packageManager === "npm") return ["run", script, "--", ...args];
+  const major = typeof declared === "string" ? /^pnpm@(\d+)\./.exec(declared)?.[1] : undefined;
+  if (packageManager === "pnpm" && (major === undefined || Number(major) >= 7)) return ["run", script, ...args];
+  throw new PresetArgumentsError("unsupported_package_manager");
+}
+
+/**
+ * Recovers the caller arguments of a stored run so a retry or the preflight
+ * check can re-resolve the same request. It never authorizes anything: callers
+ * re-resolve with the result and compare the full argv, so an unrecognized
+ * encoding fails closed.
+ */
+export function presetArgumentsOf(run: { presetId: string; executable: string; args: readonly string[] }): string[] {
+  if (!run.presetId.startsWith("node:") || run.args[0] !== "run" || run.args[1] !== run.presetId.slice("node:".length)) return [];
+  if (run.executable === "npm") return run.args[2] === "--" ? run.args.slice(3) : run.args.slice(2);
+  if (run.executable === "pnpm") return run.args.slice(2);
+  return [];
+}
 
 function packageJson(worktreePath: string): PackageJson | null {
   const path = join(worktreePath, "package.json");
@@ -42,16 +75,24 @@ export class NodeTestCommandAdapter implements TestCommandAdapter {
   discover(worktreePath: string): TestPreset[] {
     const manifest = packageJson(worktreePath);
     if (!manifest) return [];
-    return Object.entries(manifest.scripts ?? {})
-      .filter(([name, value]) => typeof value === "string" && NODE_SCRIPT.test(name) && !WATCH_SCRIPT.test(name))
-      .map(([name]) => ({ id: `node:${name}`, name, adapter: this.kind, timeoutMs: 15 * 60_000 }));
+    const scripts = manifest.scripts && typeof manifest.scripts === "object" ? manifest.scripts : {};
+    // Package.json order; the repository manifest adds scripts and allowlists.
+    const declared = declaredNodePresets(worktreePath, scripts);
+    return Object.entries(scripts)
+      .filter(([name, value]) => typeof value === "string" && !WATCH_SCRIPT.test(name) && (NODE_SCRIPT.test(name) || declared.has(name)))
+      .map(([name]) => {
+        const args = declared.get(name);
+        return { id: `node:${name}`, name, adapter: this.kind, timeoutMs: 15 * 60_000, ...(args ? { args } : {}) };
+      });
   }
 
-  resolve(worktreePath: string, presetId: string): TestCommand {
+  resolve(worktreePath: string, presetId: string, args: readonly string[] = []): TestCommand {
     const preset = this.discover(worktreePath).find(({ id }) => id === presetId);
     if (!preset) throw new Error("Wybrany preset testowy Node.js nie istnieje już w tym worktree.");
+    const validated = validatePresetArguments(preset.args, args);
     const manifest = packageJson(worktreePath)!;
-    return { preset, executable: detectPackageManager(worktreePath, manifest), args: ["run", preset.name], cwd: worktreePath };
+    const executable = detectPackageManager(worktreePath, manifest);
+    return { preset, executable, args: nodeScriptArgv(executable, manifest.packageManager, preset.name, validated), cwd: worktreePath };
   }
 }
 
@@ -79,9 +120,10 @@ export class DjangoTestCommandAdapter implements TestCommandAdapter {
       : [];
   }
 
-  resolve(worktreePath: string, presetId: string): TestCommand {
+  resolve(worktreePath: string, presetId: string, args: readonly string[] = []): TestCommand {
     const preset = this.discover(worktreePath).find(({ id }) => id === presetId);
     if (!preset) throw new Error("Wybrany preset testowy Django nie istnieje już w tym worktree.");
+    refuseArguments(args);
     return { preset, executable: djangoPython(worktreePath), args: ["manage.py", "test"], cwd: worktreePath };
   }
 }
@@ -95,87 +137,19 @@ function worktreeFile(worktreePath: string, filename: string): boolean {
   } catch { return false; }
 }
 
-const GODOT_PRESETS = ["check", "export-macos"];
-const GODOT_MANIFEST = "scripts/worktree-control-presets.json";
-const GODOT_MANIFEST_MAX_BYTES = 16 * 1024;
-type GodotManifestReason = "io_error" | "outside_worktree" | "not_regular_file" | "too_large" | "invalid_utf8" | "invalid_json" | "invalid_schema";
-
-class GodotManifestError extends Error {
-  constructor(reason: GodotManifestReason) {
-    super(`Nie można wczytać ${GODOT_MANIFEST} (${reason}).`);
-  }
-}
-
-const godotManifestSchema = z.object({
-  version: z.literal(1),
-  godot: z.object({
-    presets: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,62}(?![\s\S])/)
-      .refine((name) => !GODOT_PRESETS.includes(name))).max(16)
-      .refine((names) => new Set(names).size === names.length),
-  }).strict(),
-}).strict();
-
-function additionalGodotPresets(worktreePath: string): string[] {
-  const path = join(worktreePath, GODOT_MANIFEST);
-  // Only an absent directory entry means no configuration. A dangling link,
-  // unreadable file or invalid document must not silently restore defaults.
-  try {
-    lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw new GodotManifestError("io_error");
-  }
-  let descriptor: number | undefined;
-  try {
-    const root = realpathSync(worktreePath);
-    const file = realpathSync(path);
-    const localPath = relative(root, file);
-    if (localPath === ".." || localPath.startsWith("../") || isAbsolute(localPath)) throw new GodotManifestError("outside_worktree");
-    if (!statSync(file).isFile()) throw new GodotManifestError("not_regular_file");
-    // NONBLOCK avoids hanging if the file is replaced by a FIFO before open;
-    // NOFOLLOW prevents following a replacement of the resolved final entry.
-    descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    const stat = fstatSync(descriptor);
-    if (!stat.isFile()) throw new GodotManifestError("not_regular_file");
-    if (stat.size > GODOT_MANIFEST_MAX_BYTES) throw new GodotManifestError("too_large");
-    // Bound the read even when the file grows after fstat.
-    const buffer = Buffer.alloc(GODOT_MANIFEST_MAX_BYTES + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const count = readSync(descriptor, buffer, length, buffer.length - length, null);
-      if (count === 0) break;
-      length += count;
-    }
-    if (length > GODOT_MANIFEST_MAX_BYTES) throw new GodotManifestError("too_large");
-    let text: string;
-    try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length)); }
-    catch { throw new GodotManifestError("invalid_utf8"); }
-    let document: unknown;
-    try { document = JSON.parse(text); }
-    catch { throw new GodotManifestError("invalid_json"); }
-    const parsed = godotManifestSchema.safeParse(document);
-    if (!parsed.success) throw new GodotManifestError("invalid_schema");
-    return parsed.data.godot.presets;
-  } catch (error) {
-    if (error instanceof GodotManifestError) throw error;
-    throw new GodotManifestError("io_error");
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
-}
-
 export class GodotTestCommandAdapter implements TestCommandAdapter {
   readonly kind = "godot" as const;
 
   discover(worktreePath: string): TestPreset[] {
     if (!worktreeFile(worktreePath, "project.godot") || !worktreeFile(worktreePath, "scripts/project.sh")) return [];
-    return [...GODOT_PRESETS, ...additionalGodotPresets(worktreePath)]
+    return [...GODOT_BUILTIN_PRESETS, ...(readPresetManifest(worktreePath)?.godot?.presets ?? [])]
       .map((name) => ({ id: `godot:${name}`, name, adapter: this.kind, timeoutMs: 15 * 60_000 }));
   }
 
-  resolve(worktreePath: string, presetId: string): TestCommand {
+  resolve(worktreePath: string, presetId: string, args: readonly string[] = []): TestCommand {
     const preset = this.discover(worktreePath).find(({ id }) => id === presetId);
     if (!preset) throw new Error("Wybrany preset testowy Godot nie istnieje już w tym worktree.");
+    refuseArguments(args);
     return { preset, executable: "bash", args: ["scripts/project.sh", preset.name], cwd: worktreePath };
   }
 }
@@ -187,10 +161,10 @@ export class ProjectTestCommandResolver {
     return this.adapters.flatMap((adapter) => adapter.discover(worktreePath));
   }
 
-  resolve(worktreePath: string, presetId: string): TestCommand {
+  resolve(worktreePath: string, presetId: string, args: readonly string[] = []): TestCommand {
     const kind = presetId.split(":", 1)[0];
     const adapter = this.adapters.find((candidate) => candidate.kind === kind);
     if (!adapter) throw new Error("Nieobsługiwany adapter testów.");
-    return adapter.resolve(worktreePath, presetId);
+    return adapter.resolve(worktreePath, presetId, args);
   }
 }

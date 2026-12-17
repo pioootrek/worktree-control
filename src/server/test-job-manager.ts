@@ -9,6 +9,7 @@ import { admissionOf, admitWithRetry, type DatabaseAdmission } from "./database-
 
 import { OwnedProcessGroup } from "./owned-process-group";
 import { emptyTelemetry, emptyRunResources, resourceReason, observeRunResources, TEST_RESOURCE_INTERVAL_MS, type RunResourceObservation, type RunResourceOptions, RunTelemetryRecorder, verificationClock, PreparationSession, PreparationError, type VerificationClock, type EnqueueTestInput, administrativeStopAction, type AdministrableTestJobs, type AdministrativeStopAction, type TestRunOwnershipEvidence, RUN_DIRECTORY_CLEANUP_FAILED, RUN_DIRECTORY_REMOVAL_DEADLINE, RUN_DIRECTORY_UNAVAILABLE, withRunDirectory, type RunDirectories } from "./modules/verification";
+import { presetArgumentsOf } from "./test-command";
 import { compareSource, legacySourceEvidence, pendingSourceEvidence, qualifySource, type TestSourceObserver } from "./test-source-attribution";
 
 const MAX_LOG_LINES = 200;
@@ -134,10 +135,11 @@ export class TestJobManager implements AdministrableTestJobs {
     this.runDirectories = directories;
   }
 
-  replay(actor: string, idempotencyKey: string, projectId: string, worktreePath: string, presetId: string): TestRun | null {
+  replay(actor: string, idempotencyKey: string, projectId: string, worktreePath: string, presetId: string, presetArgs: readonly string[] = []): TestRun | null {
     const repeated = this.store.findTestRunByIdempotency(actor, idempotencyKey);
     if (!repeated) return null;
-    if (repeated.projectId !== projectId || repeated.worktreePath !== worktreePath || repeated.presetId !== presetId) {
+    if (repeated.projectId !== projectId || repeated.worktreePath !== worktreePath || repeated.presetId !== presetId
+      || JSON.stringify(presetArgumentsOf(repeated)) !== JSON.stringify(presetArgs)) {
       throw new Error("Klucz idempotencji jest już używany przez inne uruchomienie testu.");
     }
     this.authorizeRequester(repeated);
@@ -170,7 +172,8 @@ export class TestJobManager implements AdministrableTestJobs {
     const preparationTimeout = input.preparation?.timeoutMs;
     if (preparationTimeout !== undefined && (!Number.isInteger(preparationTimeout) || preparationTimeout < 1 || preparationTimeout > 30 * 60_000)) throw new Error("invalid_preparation_timeout");
     if (input.idempotencyKey) {
-      const repeated = this.replay(input.actor, input.idempotencyKey, input.projectId, input.worktree.path, input.command.preset.id);
+      const repeated = this.replay(input.actor, input.idempotencyKey, input.projectId, input.worktree.path, input.command.preset.id,
+        presetArgumentsOf({ presetId: input.command.preset.id, executable: input.command.executable, args: input.command.args }));
       if (repeated) return repeated;
     }
     if (input.runId && this.store.hasTestRun(input.runId)) throw new Error("Execution identity is already accepted.");
