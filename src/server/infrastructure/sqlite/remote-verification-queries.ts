@@ -231,6 +231,8 @@ export class RemoteVerificationQueries {
   }
 
   createOrReplayRemoteVerificationRequest(request: RemoteVerificationRequest): RemoteVerificationRequest {
+    // The requester is authority (its replay key and cancellation compare it), never the reserved operator author.
+    assertNotReservedOperator({ principalId: request.requestedBy });
     return this.database.transaction(() => {
       this.database.prepare(`
         INSERT INTO remote_verification_requests(

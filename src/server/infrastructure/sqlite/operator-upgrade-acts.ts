@@ -3,7 +3,10 @@ import { z } from "zod";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
 import { OPERATOR_PRINCIPAL_INSERT, OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
-import { escapeDisplay, FindingList, UpgradeError, type UpgradeAct, type UpgradeActDomain, type UpgradeActKind, type UpgradeProposalContext } from "./upgrade-contract";
+import {
+  escapeDisplay, FindingList, OPERATOR_COLLISION_NEXT_STEP, UpgradeError, type UpgradeAct, type UpgradeActDomain, type UpgradeActKind, type UpgradeFindings,
+  type UpgradeProposalContext, type UpgradeState,
+} from "./upgrade-contract";
 
 /**
  * The operator act of the explicit offline upgrade (from target 56 on, not
@@ -47,18 +50,32 @@ const reviewSchema = z.object({ principal: z.enum(["create", "present"]) }).stri
 export type OperatorReview = z.infer<typeof reviewSchema>;
 
 /**
- * Refuses a principal that holds the reserved ID without being the reserved
- * author, as `upgrade_operator_collision` with the row named (bounded). The
- * upgrade's inspect and apply call it before anything else they do with the
- * database; the proposal calls it again.
+ * The bounded finding of a principal that holds the reserved ID without being
+ * the reserved author (its kind and status escaped and cut), or null. Read-only.
+ * The upgrade's refusal carries it as its details; `auth fence inspect` reports
+ * it beside the fence's status.
  */
-export function refuseOperatorCollision(database: Database.Database): void {
+export function operatorCollisionFindings(database: Database.Database): UpgradeFindings | null {
   const collision = operatorCollision(database);
-  if (!collision) return;
-  const refused = new FindingList();
-  refused.add("remote_principals", OPERATOR_PRINCIPAL_ID,
+  if (!collision) return null;
+  const found = new FindingList();
+  found.add("remote_principals", OPERATOR_PRINCIPAL_ID,
     `the reserved operator ID names a principal of kind ${escapeDisplay(collision.kind, 64) ?? `<${typeof collision.kind}>`} and status ${escapeDisplay(collision.status, 64) ?? `<${typeof collision.status}>`}; it is never converted or replaced`);
-  refused.raise("upgrade_operator_collision");
+  return found.details();
+}
+
+/**
+ * Refuses a principal that holds the reserved ID without being the reserved
+ * author, as `upgrade_operator_collision` with the row named (bounded) and
+ * {@link OPERATOR_COLLISION_NEXT_STEP}. The upgrade's inspect (in every state
+ * that leads to step 56: `upgrade_needed`, and `pre_fence` and `fenced`, whose
+ * establishment or resume would refuse it) and apply call it before anything
+ * else they do with the database; the proposal calls it again. `state` is the
+ * recognised state the refusal reports.
+ */
+export function refuseOperatorCollision(database: Database.Database, state?: UpgradeState): void {
+  const details = operatorCollisionFindings(database);
+  if (details) throw new UpgradeError("upgrade_operator_collision", OPERATOR_COLLISION_NEXT_STEP, false, state, details);
 }
 
 /** Re-checks at execution that no row holds the reserved ID, then writes the reserved author. */

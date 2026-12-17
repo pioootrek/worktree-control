@@ -58,7 +58,9 @@ export class SecurityFenceError extends AuthenticationProviderError {
   /** Bounded internal diagnostics; absent on refusals that predate them. */
   readonly diagnostic?: FenceDiagnostic;
   constructor(code: SecurityFenceCode, committed?: true, diagnostic?: FenceDiagnostic, cause?: unknown) {
-    super(code, `${code}: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.`, committed);
+    super(code, code === "security_fence_operator_collision"
+      ? `${code}: A principal already holds the reserved operator ID; establish and resume refuse it until a reviewed migration resolves it. Preserve recovery evidence.`
+      : `${code}: Use protected offline auth fence inspect, then establish or resume with its current preflight. Preserve recovery evidence.`, committed);
     this.name = "SecurityFenceError";
     if (diagnostic) this.diagnostic = Object.freeze({ ...diagnostic });
     // The first internal failure, kept for operators and tests; never serialised.

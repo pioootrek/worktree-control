@@ -103,7 +103,9 @@ const replacement = (table: RebuiltTable) => `${table}_s56`;
  * role, delegation, membership, worker, lease, requester or provider
  * subject), with the columns that name the principal. From step 56 none of
  * them may name the reserved author; attribution columns (`created_by`,
- * history, imports, Knowledge idempotency) are not listed and may.
+ * history, imports, Knowledge idempotency) are not listed and may. The legacy
+ * remote request's `requested_by` is its requester, the authority its replay
+ * key and cancellation compare, as `test_run_requesters.principal_id` is.
  */
 export const OPERATOR_AUTHORITY_COLUMNS: ReadonlyArray<readonly [table: string, columns: readonly string[]]> = Object.freeze([
   ["principal_credentials", ["principal_id"]],
@@ -121,6 +123,7 @@ export const OPERATOR_AUTHORITY_COLUMNS: ReadonlyArray<readonly [table: string, 
   ["test_run_requesters", ["principal_id"]],
   ["human_test_run_requesters", ["principal_id"]],
   ["human_test_run_intents", ["principal_id"]],
+  ["remote_verification_requests", ["requested_by"]],
 ] as const);
 
 /** The refusals of the guard triggers, as SQLite reports them. */
@@ -139,9 +142,11 @@ export const OPERATOR_GUARD_MESSAGES = Object.freeze({
  *   the row exists, or one naming its rowid, is refused before any conflict
  *   resolution, so `INSERT OR REPLACE`, `REPLACE INTO` and an upsert cannot
  *   delete and rewrite it (a REPLACE deletion fires no DELETE trigger).
- * - `reserved_operator_principal_update`: the row never changes, and no
- *   other row becomes it; `reserved_operator_principal_delete`: it is never
- *   deleted or revoked.
+ * - `reserved_operator_principal_update`: the row never changes, no other
+ *   row becomes it, and no other row moves onto its rowid, so `UPDATE OR
+ *   REPLACE` cannot delete it by a rowid conflict (a REPLACE deletion fires
+ *   no DELETE trigger while `recursive_triggers` is off);
+ *   `reserved_operator_principal_delete`: it is never deleted or revoked.
  * - `reserved_operator_<table>_insert|update`: no authority row names it.
  *
  * Like the other guards, these hold against application defects, not against
@@ -149,7 +154,7 @@ export const OPERATOR_GUARD_MESSAGES = Object.freeze({
  */
 export const operatorPrincipalTriggers: ReadonlyArray<{ name: string; sql: string }> = Object.freeze([
   { name: "reserved_operator_principal_insert", sql: `CREATE TRIGGER reserved_operator_principal_insert BEFORE INSERT ON remote_principals BEGIN SELECT RAISE(ABORT,'${OPERATOR_GUARD_MESSAGES.exists}') WHERE EXISTS(SELECT 1 FROM remote_principals WHERE id=${ID} AND (NEW.id=${ID} OR rowid=NEW.rowid)); END` },
-  { name: "reserved_operator_principal_update", sql: `CREATE TRIGGER reserved_operator_principal_update BEFORE UPDATE ON remote_principals WHEN OLD.id=${ID} OR NEW.id=${ID} OR NEW.kind=${KIND} BEGIN SELECT RAISE(ABORT,'${OPERATOR_GUARD_MESSAGES.immutable}'); END` },
+  { name: "reserved_operator_principal_update", sql: `CREATE TRIGGER reserved_operator_principal_update BEFORE UPDATE ON remote_principals WHEN OLD.id=${ID} OR NEW.id=${ID} OR NEW.kind=${KIND} OR EXISTS(SELECT 1 FROM remote_principals WHERE id=${ID} AND rowid=NEW.rowid) BEGIN SELECT RAISE(ABORT,'${OPERATOR_GUARD_MESSAGES.immutable}'); END` },
   { name: "reserved_operator_principal_delete", sql: `CREATE TRIGGER reserved_operator_principal_delete BEFORE DELETE ON remote_principals WHEN OLD.id=${ID} BEGIN SELECT RAISE(ABORT,'${OPERATOR_GUARD_MESSAGES.deleted}'); END` },
   ...OPERATOR_AUTHORITY_COLUMNS.flatMap(([table, columns]) => ["INSERT", "UPDATE"].map(event => {
     const name = `reserved_operator_${table}_${event.toLowerCase()}`;
@@ -194,6 +199,9 @@ export class OperatorCollisionError extends Error {
   }
 }
 
+/** The step that created `remote_principals` (see the table versions of `schema-inspection.ts`). */
+const REMOTE_PRINCIPALS_VERSION = 14;
+
 /**
  * The principal holding the reserved ID that is not the reserved author, or
  * null. Below step 56 every such row is a collision, whatever its kind; from
@@ -201,12 +209,23 @@ export class OperatorCollisionError extends Error {
  * anything else read here was written past them. Read-only; the kind and
  * status are returned as stored (their storage class unchecked) for a bounded
  * finding.
+ *
+ * A database recorded below step 14 (an empty one included) has no principals
+ * table and so no collision. A database recorded at 14 or above without it,
+ * or with a version that is not an integer, is corrupt: refused, never read
+ * as free of a collision.
  */
 export function operatorCollision(database: Database.Database): { kind: unknown; status: unknown } | null {
+  const tables = new Set(database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_principals','schema_migrations')").pluck().all() as string[]);
+  const version = tables.has("schema_migrations") ? database.prepare("SELECT max(version) FROM schema_migrations").pluck().get() ?? 0 : 0;
+  if (!Number.isSafeInteger(version)) throw new Error("The recorded schema version is malformed; the reserved operator ID cannot be checked.");
+  if (!tables.has("remote_principals")) {
+    if ((version as number) < REMOTE_PRINCIPALS_VERSION) return null;
+    throw new Error("The principals table is missing from a schema that has it; the reserved operator ID cannot be checked.");
+  }
   const row = database.prepare("SELECT kind,status FROM remote_principals WHERE id=? LIMIT 1").get(OPERATOR_PRINCIPAL_ID) as { kind: unknown; status: unknown } | undefined;
   if (!row) return null;
-  const version = database.prepare("SELECT max(version) FROM schema_migrations").pluck().get() as number;
-  if (version >= OPERATOR_PRINCIPAL_VERSION && row.kind === OPERATOR_PRINCIPAL_KIND && row.status === "active") return null;
+  if ((version as number) >= OPERATOR_PRINCIPAL_VERSION && row.kind === OPERATOR_PRINCIPAL_KIND && row.status === "active") return null;
   return row;
 }
 
@@ -223,7 +242,7 @@ const byName = (a: SchemaObject, b: SchemaObject) => a.name < b.name ? -1 : a.na
  * the RENAME fail), all re-created from their stored text in creation order,
  * and the exact `knowledge_history` watermark (the copy alone would leave the
  * highest copied ID, not the highest ever issued, and none for an empty
- * table). `beforeTriggers` runs after the copy and before any trigger on the
+ * table), with its value and storage class as stored, above 2^53 too. `beforeTriggers` runs after the copy and before any trigger on the
  * tables exists again. Afterwards the indexes and those triggers must be
  * exactly what they were, by name and text. Exported for the synthetic rewind.
  */
@@ -236,7 +255,8 @@ export function rebuildOperatorTables(database: Database.Database, definitions: 
     .all(...OPERATOR_REBUILT_TABLES) as SchemaObject[];
   const triggers = (database.prepare("SELECT name,tbl_name AS tableName,sql FROM sqlite_master WHERE type='trigger' ORDER BY rowid").all() as Array<SchemaObject & { tableName: string }>)
     .filter(trigger => tables.has(trigger.tableName) || OPERATOR_REBUILT_TABLES.some(table => WORD(table).test(trigger.sql)));
-  const watermark = database.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").get() as { seq: unknown } | undefined;
+  // Read as a 64-bit integer (BigInt), so a watermark above 2^53 is rebound exactly, as an INTEGER.
+  const watermark = database.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").safeIntegers(true).get() as { seq: unknown } | undefined;
 
   for (const trigger of triggers) if (!tables.has(trigger.tableName)) database.exec(`DROP TRIGGER "${trigger.name.replaceAll('"', '""')}"`);
   for (const table of OPERATOR_REBUILT_TABLES) {

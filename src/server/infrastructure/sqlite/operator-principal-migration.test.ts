@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "@/shared/contracts/operator-provenance";
@@ -174,6 +175,41 @@ describe("schema step 56: the reserved operator author", () => {
     for (const table of OPERATOR_REBUILT_TABLES) expect(tableSql(database, table), table).toBe(tableSql(at(), table));
   });
 
+  it("keeps a deleted watermark above 2^53 exactly, as an INTEGER, and continues the history above it", () => {
+    const database = at(55);
+    seed55(database);
+    marker(database, "pending");
+    // The highest row ever issued is deleted: the watermark stays above every remaining row.
+    database.exec(`INSERT INTO knowledge_history(id,project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at)
+      VALUES(9007199254740993,'project-a','project','project-a','updated',NULL,'owner-1','owner_session',5,'${AT}');
+      DELETE FROM knowledge_history WHERE id=9007199254740993;`);
+    const exact = () => database.prepare("SELECT typeof(seq) AS type,CAST(seq AS TEXT) AS seq FROM sqlite_sequence WHERE name='knowledge_history'").get();
+    expect(exact()).toEqual({ type: "integer", seq: "9007199254740993" });
+    const before = history(database);
+    applyStep(database);
+    expect(exact()).toEqual({ type: "integer", seq: "9007199254740993" });
+    expect(history(database)).toEqual(before);
+    database.prepare("INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES('project-a','project','project-a','updated',NULL,'owner-1','owner_session',6,?)").run(AT);
+    expect(database.prepare("SELECT CAST(max(id) AS TEXT) FROM knowledge_history").pluck().get()).toBe("9007199254740994");
+  });
+
+  it("finds no collision in a database recorded below step 14, which has no principals table, and refuses a later one without it", () => {
+    const empty = unmanagedFixtureDatabase(":memory:");
+    databases.push(empty);
+    expect(operatorCollision(empty)).toBeNull();
+    const v12 = unmanagedFixtureDatabase(":memory:");
+    databases.push(v12);
+    v12.exec(readFileSync(new URL("./fixtures/schema-v12.sql", import.meta.url), "utf8"));
+    expect(v12.prepare("SELECT max(version) FROM schema_migrations").pluck().get()).toBe(12);
+    expect(v12.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_principals'").get()).toBeUndefined();
+    expect(operatorCollision(v12)).toBeNull();
+    // From step 14 on the table belongs to the schema: its absence is corruption, never "no collision".
+    const missing = at(55);
+    missing.pragma("foreign_keys=OFF");
+    missing.exec("DROP TABLE remote_principals");
+    expect(() => operatorCollision(missing)).toThrow("The principals table is missing from a schema that has it; the reserved operator ID cannot be checked.");
+  });
+
   it("refuses an ordinary in-place migration of a complete step-55 database, which would admit it without the reserved row, and rolls it back", () => {
     const database = at(55);
     seed55(database);
@@ -232,6 +268,33 @@ describe("schema step 56: the reserved operator author", () => {
     expect(principals(database)).toEqual(before);
   });
 
+  it.each(["OFF", "ON"])("keeps the reserved row against another row moved onto its rowid, whatever the conflict clause, recursive_triggers %s", recursive => {
+    const database = at();
+    database.pragma(`recursive_triggers=${recursive}`);
+    database.exec("INSERT INTO remote_principals(id,kind,status) VALUES('agent-1','agent','active'),('agent-2','agent','active')");
+    const position = database.prepare("SELECT rowid FROM remote_principals WHERE id='operator'").pluck().get() as number;
+    const before = principals(database);
+    // A REPLACE deletion of the conflicting row fires no DELETE trigger while recursive_triggers is off:
+    // the update guard refuses the move itself, before any conflict resolution, under both settings.
+    const refused: string[] = [
+      `UPDATE OR REPLACE remote_principals SET rowid=${position} WHERE id='agent-1'`,
+      `UPDATE OR REPLACE remote_principals SET rowid=${position},status='revoked' WHERE id='agent-1'`,
+      `UPDATE remote_principals SET rowid=${position} WHERE id='agent-1'`,
+      `UPDATE OR IGNORE remote_principals SET rowid=${position} WHERE id='agent-1'`,
+      `INSERT INTO remote_principals(id,kind,status) VALUES('agent-1','agent','active') ON CONFLICT(id) DO UPDATE SET rowid=${position}`,
+    ];
+    for (const sql of refused) expect(run(database, sql), sql).toBe(OPERATOR_GUARD_MESSAGES.immutable);
+    // The insert guard refuses a replacing insert onto its rowid under both settings, as before.
+    for (const sql of [`INSERT OR REPLACE INTO remote_principals(rowid,id,kind,status) VALUES(${position},'agent-3','agent','active')`,
+      `REPLACE INTO remote_principals(rowid,id,kind,status) VALUES(${position},'agent-3','agent','active')`]) expect(run(database, sql), sql).toBe(OPERATOR_GUARD_MESSAGES.exists);
+    expect(principals(database)).toEqual(before);
+    // Legal updates of other rows still pass: a status change and a move to a free rowid.
+    expect(run(database, "UPDATE remote_principals SET status='revoked' WHERE id='agent-1'")).toBe("accepted");
+    expect(run(database, `UPDATE remote_principals SET rowid=${position + 100} WHERE id='agent-2'`)).toBe("accepted");
+    expect(database.prepare("SELECT rowid AS position,id,kind,status FROM remote_principals WHERE id='operator'").get()).toEqual({ position, ...OPERATOR_ROW });
+    expect(() => validateDatabase(database, 56)).not.toThrow();
+  });
+
   it("refuses the reserved row as the principal of every credential, grant, role, runtime, worker, lease, requester and provider subject", () => {
     const database = at();
     const counts = () => OPERATOR_AUTHORITY_COLUMNS.map(([table]) => database.prepare(`SELECT count(*) FROM ${table}`).pluck().get());
@@ -250,6 +313,39 @@ describe("schema step 56: the reserved operator author", () => {
     expect(run(database, "UPDATE principal_credentials SET principal_id='operator'")).toBe(OPERATOR_GUARD_MESSAGES.authority);
     expect(run(database, "UPDATE knowledge_role_bindings SET principal_id='operator'")).toBe(OPERATOR_GUARD_MESSAGES.authority);
     expect(database.prepare("SELECT principal_id FROM principal_credentials UNION ALL SELECT principal_id FROM knowledge_role_bindings").pluck().all()).toEqual(["agent-1", "agent-1"]);
+  });
+
+  it("refuses the reserved author as the requester of a legacy remote verification request, in the writer and in direct writes", () => {
+    const database = at();
+    database.pragma("foreign_keys=ON");
+    const remote = new RemoteVerificationQueries(database);
+    remote.saveRemotePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
+    remote.saveRemotePrincipal({ id: "worker-principal", kind: "worker", status: "active" }, "local-cli");
+    remote.saveRemoteProjectIdentity({ id: "remote-a", name: "A", sourceRemote: "origin", status: "active" }, "local-cli");
+    remote.saveRemoteWorker({ id: "worker-1", principalId: "worker-principal", name: "W", status: "active", lastContactAt: null }, "local-cli");
+    const request = (requestedBy: string, id: string) => ({ id, projectId: "remote-a", workerId: "worker-1", requestedBy, commitSha: "a".repeat(40), presetId: "node:test",
+      idempotencyKey: "key-1", phase: "pending" as const, createdAt: AT, updatedAt: AT });
+    const requests = () => database.prepare("SELECT id,requested_by FROM remote_verification_requests ORDER BY id").all();
+    let thrown: unknown;
+    try { remote.createOrReplayRemoteVerificationRequest(request("operator", "request-0")); } catch (error) { thrown = error; }
+    expect(thrown).toBeInstanceOf(ReservedOperatorPrincipalError);
+    expect(thrown).toMatchObject({ code: "reserved_operator_principal" });
+    expect(requests()).toEqual([]);
+    // The writer's positive control: an account's request is created once and replayed by its key.
+    expect(remote.createOrReplayRemoteVerificationRequest(request("agent-1", "request-1"))).toMatchObject({ id: "request-1", requestedBy: "agent-1" });
+    expect(remote.createOrReplayRemoteVerificationRequest(request("agent-1", "request-2"))).toMatchObject({ id: "request-1", requestedBy: "agent-1" });
+    // Direct writes past the writer: the schema guard refuses the reserved author as the requester.
+    const insert = (requestedBy: string, id: string, clause = "INSERT") => run(database, `${clause} INTO remote_verification_requests(id,project_id,worker_id,requested_by,commit_sha,preset_id,idempotency_key,phase,created_at,updated_at)
+      VALUES(?,'remote-a','worker-1',?,?,'node:test',?,'pending',?,?)`, id, requestedBy, "b".repeat(40), `key-${id}`, AT, AT);
+    expect(insert("operator", "request-3")).toBe(OPERATOR_GUARD_MESSAGES.authority);
+    expect(insert("operator", "request-3", "INSERT OR REPLACE")).toBe(OPERATOR_GUARD_MESSAGES.authority);
+    expect(run(database, "UPDATE remote_verification_requests SET requested_by='operator' WHERE id='request-1'")).toBe(OPERATOR_GUARD_MESSAGES.authority);
+    expect(insert("agent-1", "request-4")).toBe("accepted");
+    expect(requests()).toEqual([{ id: "request-1", requested_by: "agent-1" }, { id: "request-4", requested_by: "agent-1" }]);
+    expect(() => validateDatabase(database, 56)).not.toThrow();
+    // A requester written past the guard fails validation.
+    database.exec("DROP TRIGGER reserved_operator_remote_verification_requests_update; UPDATE remote_verification_requests SET requested_by='operator' WHERE id='request-4'");
+    expect(refusal(() => validateDatabase(database, 56))).toBe("SQLite application invariant failed (operator authority); startup stopped.");
   });
 
   it("keeps the project role named operator legal for real accounts", () => {

@@ -13,6 +13,7 @@ import { applyMappingQuarantine, planMappingQuarantine } from "./mapping-structu
 import { clearAccountGrants } from "./account-grants-migration";
 import { invalidateOperationIdempotency } from "./operation-idempotency-migration";
 import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
+import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { takeBoundBackup, type MaintenanceBackup } from "./backup-binding";
 import type Database from "better-sqlite3";
@@ -197,7 +198,14 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
     // The operator's inspection also names the witness's phase, the refusal and the recovery it needs, as
     // bounded categories; it writes nothing. Establish and resume return the status without it.
-    if (command.action === "inspect") return {...status, witness: SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version)};
+    // At a target from step 56 on it also names a principal already holding the reserved operator
+    // ID (bounded, as the upgrade's refusal names it), which establish, resume and the upgrade
+    // refuse: the field is present only then, so every other status keeps its shape.
+    if (command.action === "inspect") {
+      const witness = SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version);
+      const collision = version >= OPERATOR_PRINCIPAL_VERSION ? operatorCollisionFindings(owner.database) : null;
+      return collision ? {...status, witness, operatorCollision: collision} : {...status, witness};
+    }
     if (command.expect !== status.preflight) throw new SecurityFenceError("security_fence_preflight_changed");
     // No incomplete move or operation may be acknowledged by this path. An executing
     // handoff is allowed only after the durable restore journal verifies its move.

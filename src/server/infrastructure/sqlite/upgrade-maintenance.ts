@@ -220,10 +220,14 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     const path = owner.canonicalPath, source = owner.inspection.version;
     const status = recognize(path, owner.database, source, version);
     if (status.state === "current") return { ...status, projectIds: inspectProjectIds(owner.database) };
+    // Step 56: a principal holding the reserved operator ID is reported here, before any
+    // plan, backup or witness, also when the database first needs the fence's establishment
+    // or resume, which would refuse it: the next step is its migration, not those commands.
+    if (version >= OPERATOR_PRINCIPAL_VERSION && (status.state === "pre_fence" || status.state === "fenced")) refuseOperatorCollision(owner.database, status.state);
     if (status.state !== "upgrade_needed") return status;
     refuseIntermediate(status);
     // Step 56: a principal holding the reserved operator ID stops the plan before anything is proposed or written.
-    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database);
+    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     const header = {
       kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
@@ -318,7 +322,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     if (status.state !== "upgrade_needed") throw new UpgradeError("upgrade_wrong_state", status.nextStep, false, status.state);
     refuseIntermediate(status);
     // Before the plan, the backup or the witness: the same refusal as at inspect, nothing changed.
-    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database);
+    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     try { SecurityFence.assertOwnerContinuity(path, owner.database); } catch { throw new UpgradeError("upgrade_owner_changed", "auth fence resume", false, "fenced"); }
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");

@@ -13,10 +13,21 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
 /**
  * The operator's next step, named by its command. `start the controller`: an
  * ordinary start confirms a prepared witness that `auth fence inspect`
- * classifies as automatic recovery; no quarantine is needed.
+ * classifies as automatic recovery; no quarantine is needed. `resolve the
+ * operator ID collision`: a principal already holds the reserved operator ID,
+ * which no command of the fence or the upgrade converts or replaces; a
+ * reviewed migration of that principal comes first, and inspecting again
+ * changes nothing.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
-  | "start the controller";
+  | "start the controller" | "resolve the operator ID collision";
+/**
+ * The next step of every report of the reserved operator ID held by another
+ * principal (`auth fence inspect`, the upgrade's refusal): a reviewed
+ * migration of that principal, never another inspection, establishment,
+ * resume or upgrade, which would refuse it again.
+ */
+export const OPERATOR_COLLISION_NEXT_STEP: UpgradeNextStep = "resolve the operator ID collision";
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"
@@ -57,7 +68,7 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_mapping_clock: "The project mapping clock cannot advance once for every attach and map act; no plan was written.",
   upgrade_authority_malformed: "A stored value the authority reset depends on is malformed, of an unknown kind or status, or cannot advance; no plan was written.",
   upgrade_authority_unexpected: "Grants of the new model are stored although the upgrade is needed; no plan was written.",
-  upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written.",
+  upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
   upgrade_intermediate_schema: "The database was completed at an unreleased intermediate schema; it is disposable and is not upgraded. Nothing was read or written.",
 };
