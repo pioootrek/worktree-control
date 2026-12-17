@@ -48,7 +48,7 @@ export type {
 } from "./contracts";
 
 export { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "./contracts";
-export { assertNotReservedOperator, isReservedOperator, ReservedOperatorPrincipalError } from "./reserved-operator";
+export { assertNotReservedOperator, assertNotReservedOperatorId, isReservedOperator, ReservedOperatorPrincipalError } from "./reserved-operator";
 
 export { HumanAccountService, HumanAccountError, type HumanAccountStore } from "./human-account-service";
 

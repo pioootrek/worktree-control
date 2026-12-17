@@ -8,7 +8,7 @@ import type {
   RemoteWorkerProjectGrant,
   RemoteWorkerRegistration,
 } from "@/server/modules/remote-verification";
-import { assertNotReservedOperator, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
+import { assertNotReservedOperator, assertNotReservedOperatorId, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import Database from "better-sqlite3";
 
 type PrincipalRow = { id: string; kind: RemotePrincipal["kind"]; status: RemotePrincipal["status"] };
@@ -146,6 +146,8 @@ export class RemoteVerificationQueries {
   }
 
   saveRemoteWorker(worker: RemoteWorkerRegistration, actor: string): void {
+    // The worker's principal, not the worker's own ID: the reserved author never runs a worker.
+    assertNotReservedOperatorId(worker.principalId);
     const existing = this.getRemoteWorker(worker.id);
     if (existing && existing.principalId !== worker.principalId) {
       throw new Error("Nie można zmienić tożsamości istniejącego workera zdalnego.");
@@ -179,6 +181,7 @@ export class RemoteVerificationQueries {
   }
 
   saveRemotePrincipalProjectGrant(grant: RemotePrincipalProjectGrant, actor: string): void {
+    assertNotReservedOperatorId(grant.principalId);
     this.database.transaction(() => {
       this.database.prepare(`
         INSERT INTO remote_principal_project_grants(principal_id, project_id, permissions_json, revoked_at)
@@ -232,7 +235,7 @@ export class RemoteVerificationQueries {
 
   createOrReplayRemoteVerificationRequest(request: RemoteVerificationRequest): RemoteVerificationRequest {
     // The requester is authority (its replay key and cancellation compare it), never the reserved operator author.
-    assertNotReservedOperator({ principalId: request.requestedBy });
+    assertNotReservedOperatorId(request.requestedBy);
     return this.database.transaction(() => {
       this.database.prepare(`
         INSERT INTO remote_verification_requests(
