@@ -1078,17 +1078,17 @@ migration remain release gates. The five historical factor negatives remain visi
 ### Upgrade marker, schema step 50 (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. Steps 50
-to 55 are applied by default but may still change until the release candidate;
+to 56 are applied by default but may still change until the release candidate;
 a database an unreleased build migrated is disposable.
 
-`SUPPORTED_SCHEMA_VERSION` is 55: what this release creates, its default schema
+`SUPPORTED_SCHEMA_VERSION` is 56: what this release creates, its default schema
 target and recognition ceiling, and the highest step it knows.
 `initializeSchema`, `inspectSchema`, the owned database, offline fence
 maintenance, the quarantine, the upgrade and backup manifest validation take an
 optional target or ceiling that defaults to it. Each target and ceiling passes
-through `schemaTarget`, which accepts 49 to 55 and refuses 56 and above,
+through `schemaTarget`, which accepts 49 to 56 and refuses 57 and above,
 whichever alias, re-export or wrapper passes the value. The provisional switch
-of earlier integration builds is gone. Explicit lower targets (49 to 54)
+of earlier integration builds is gone. Explicit lower targets (49 to 55)
 remain for the steps themselves and for versioned test fixtures and snapshots.
 
 `schemaTarget` also refuses any value below `SECURITY_FENCE_SCHEMA_VERSION`
@@ -1286,7 +1286,7 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 55, so a default resume also runs this mapping quarantine,
+supported schema 56, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52) and invalidates every idempotency record
 (step 53). The explicit offline upgrade lists step
 51 among its structural steps, and at target 51 and above its plan carries the
@@ -1417,9 +1417,9 @@ records are deleted and every other record that is not `unknown` becomes
 Recognition at ceiling 53 compares the table's and its two indexes' `CREATE`
 text byte for byte, with the step's name and checksum. The step is DDL only.
 
-The explicit upgrade supports the released 49 as its source at a target of 55.
+The explicit upgrade supports the released 49 as its source at a target of 56.
 A trusted database whose marker is `complete` at an intermediate schema (50 to
-54) was built only by an unreleased integration build. `upgrade inspect` and
+55) was built only by an unreleased integration build. `upgrade inspect` and
 `upgrade apply` refuse it as `upgrade_intermediate_schema` (next step `none`)
 after recognition and before any proposal, plan file or backup, because the
 mapping and authority acts depend on the target alone and must not run twice.
@@ -1551,7 +1551,7 @@ machinery is in `upgrade-plan.ts` and `upgrade-maintenance.ts` under
 `upgrade inspect [--decisions <file>]` and `upgrade apply --expect <plan hash>
 --backup-dir <dir>` (see [Composition and commands](#composition-and-commands)).
 Every entry point needs a schema target of at least 50 and at most the
-supported 55, and refuses others as unsupported before any lock or file. A
+supported 56, and refuses others as unsupported before any lock or file. A
 format-2 witness once written is read, verified and carried forward by ordinary
 fenced writes. The project mapping acts and the authority acts are described
 below.
@@ -1559,9 +1559,10 @@ below.
 An installation's database is in one of four states. The fence decides trust
 exactly as `SecurityFence.preflight` does. A confirmed witness that carries an
 earlier recovery receipt is trusted like any other confirmed witness. The state
-depends on the target. A completed step-50 database is current at target 50
-but needs the upgrade at target 51: inspect plans step 51 only, and apply runs it
-and records the new plan hash in the marker. A database above the target is not
+depends on the target. A completed step-50 database is current at target 50.
+At a higher target it falls into the upgrade-needed state, but inspection
+and application refuse that disposable intermediate build with
+`upgrade_intermediate_schema`. A database above the target is not
 in any state: ownership's schema ceiling is the target, and it refuses a newer
 schema as unrecognised before the state is read.
 
@@ -1778,8 +1779,8 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 55: the default upgrade is the one the commands run,
-and a step-55 database whose marker a resume set to `pending` is its ordinary
+is the supported schema 56: the default upgrade is the one the commands run,
+and a step-56 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
 `src/cli/upgrade.ts` holds the runner of the `upgrade inspect [--decisions
@@ -1822,9 +1823,9 @@ The admission check then reads the following in order.
 1. The fence. Fence refusals (`security_fence_establishment_required`,
    `security_fence_recovery_required`) take precedence over the upgrade.
    A fresh, initialising database the fence accepts is admitted.
-2. The schema version must equal the target (the supported 55) and the upgrade
+2. The schema version must equal the target (the supported 56) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-55 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-56 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2260,7 +2261,7 @@ per displayed name.
 
 This section describes `integration/auth-unification`, not a release. The acts
 run through the mounted `upgrade` commands. The authority domain needs target
-52 or more; the supported version is 55. The code is in `authority-upgrade-acts.ts` (the pass, the review and
+52 or more; the supported version is 56. The code is in `authority-upgrade-acts.ts` (the pass, the review and
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
@@ -2477,7 +2478,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 55 with the upgrade marker `pending`. Every fence result carries
+reaches schema 56 with the upgrade marker `pending`. Every fence result carries
 `nextStep`, which is `upgrade inspect` once the fence is trusted. The order is:
 
 1. Both locks and ownership, the status, the `--expect` comparison, the
