@@ -510,12 +510,17 @@ async function refusedOpening(emitted, inst, code) {
 const witnessPath = inst => join(inst.root, "data/state.sqlite3.security/witness.json");
 const witnessBytes = inst => readFileSync(witnessPath(inst));
 const witness = inst => JSON.parse(readFileSync(witnessPath(inst), "utf8")).payload;
-/** An ordinary format 3 witness in `state`, over exactly the confirmed `base`, with a fresh E1. */
-function ordinaryWitness(inst, state, base) {
-  const payload = witness(inst);
+/**
+ * An ordinary format 3 witness in `state` with a fresh E1, over a confirmed base of the same installation,
+ * file and binding as `seeded`. The base is the checkpoint confirmed last before the killed transaction:
+ * an earlier transaction of the same request (the mint before its publication) may have confirmed a later
+ * epoch than `seeded` had.
+ */
+function ordinaryWitness(inst, state, seeded) {
+  const payload = witness(inst), identity = record => ({ format: record.format, binding: record.binding, installation: record.installation, file: record.file, state: record.state });
   assert.deepEqual({ format: payload.format, purpose: payload.purpose, state: payload.state }, { format: 3, purpose: "ordinary", state });
-  assert.deepEqual(payload.base, base, "the witness names the checkpoint confirmed before the write");
-  assert.match(payload.nextEpoch, /^[0-9a-f]{64}$/); assert.notEqual(payload.nextEpoch, base.epoch, "E1 is fresh");
+  assert.deepEqual(identity(payload.base), identity(seeded), "the witness names a confirmed checkpoint of the same installation and file");
+  assert.match(payload.nextEpoch, /^[0-9a-f]{64}$/); assert.notEqual(payload.nextEpoch, payload.base.epoch, "E1 is fresh");
   return payload;
 }
 
