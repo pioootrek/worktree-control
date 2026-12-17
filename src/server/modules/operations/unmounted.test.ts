@@ -63,6 +63,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/bootstrap/operation-retention.ts": "composes the controller's SQLite idempotency store and fingerprint key once per database owner (D1b)",
   "src/server/bootstrap/operation-retention.test.ts": "retention initialization tests drive the real runner and composition over the real store; not a production importer",
   "src/server/bootstrap/operation-retention.faults.test.ts": "fault injection drives the real runner over the real fenced store; not a production importer",
+  "src/server/bootstrap/operation-retention.fence.test.ts": "S1-4 fence evidence drives the real runner over the real fenced store; not a production importer",
   "src/server/infrastructure/sqlite/operation-fingerprint-key.test.ts": "checks the key file's generation with the adapter's own derivation; not a production importer",
   "src/server/bootstrap/operation-retention.recovery.test.ts": "recovery tests drive the real runner over restored and quarantined stores; not a production importer",
   "src/server/transports/operations-mcp.ts": "mounted request adapter uses public release and error policy and receives the runtime as a value",

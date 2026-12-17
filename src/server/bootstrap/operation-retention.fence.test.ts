@@ -277,7 +277,8 @@ describe("incomplete started evidence", () => {
     armAt(first, "started", published, "confirmed");
     const { operation, counts } = admittedWrite(world);
     expect(summary(await first.runner.run(operation, alice.context, { n: 1 }, key("k-1")))).toBe("internal/unexpected_failure/not_started");
-    expect(counts.runs).toBe(0);
+    // A declared commit point writes `started` from inside the handler: the handler ran, its commit() failed.
+    expect(counts.runs).toBe(1);
     // The owner's release of its attempt meets the latch.
     expect(stored.map(each => [each.write, each.outcome])).toEqual([["reserved", "ok"], ["started", "security_fence_pending"], ["release", expect.stringMatching(/^security_fence_/)]]);
     first.close();
@@ -294,7 +295,7 @@ describe("incomplete started evidence", () => {
     expect(await second.runner.run(operation, alice.context, { n: 1 }, key("k-1"))).toEqual({ ok: false, error: HISTORICAL_DENIAL });
     grant();
     expect(await second.runner.run(operation, alice.context, { n: 1 }, key("k-1"))).toEqual({ ok: false, error: RECORD_ANSWERS.unknown });
-    expect(counts.runs).toBe(0);
+    expect(counts.runs).toBe(1);
     expect(published.log).toEqual([]);
   }, 30_000);
 
@@ -345,7 +346,8 @@ describe("publications of the natural idempotency writes", () => {
     expect(summary(await first.runner.run(plain.operation, alice.context, { n: 2 }, key("k-1")))).toBe("conflict/idempotency_conflict/not_started");
     expect(summary(await first.runner.run(unknown.operation, alice.context, { n: 1 }, key("k-2")))).toBe("outcome_unknown/effect_interrupted/unknown");
     expect(summary(await first.runner.run(refusedBefore.operation, alice.context, { n: 1 }, key("k-3")))).toBe("internal/unexpected_failure/not_started");
-    expect(stored.map(each => each.write)).toEqual(["reserved", "started", "completed", "reserved", "started", "unknown", "reserved", "started", "release"]);
+    // A refusal before the declared commit point never wrote `started`: the reservation is given back.
+    expect(stored.map(each => each.write)).toEqual(["reserved", "started", "completed", "reserved", "started", "unknown", "reserved", "release"]);
     for (const each of stored) expect(each).toMatchObject({ outcome: "ok", published: TRIPLE, active: 1 });
     expect(published.take()).toEqual(stored.flatMap(() => TRIPLE));
     // A release of an attempt that no longer holds its key changes nothing and publishes nothing.
