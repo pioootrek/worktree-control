@@ -157,6 +157,23 @@ exact CI artifacts instead of packing the checkout; the CI job
 `dist/rbac-artifacts/acceptance-<baseline>.json` unless `--report` is given. A
 schema-43 result does not prove an upgrade from the public `0.1.1` release.
 
+On the integration branch, both baselines also exercise interrupted writes.
+The `fenceRecovery` report records an ordinary keyed write as a control,
+then a lost confirmation and a restart. In the disposable controller process,
+a temporary trigger touches a protected settings row without changing its
+value when the chosen idempotency record reaches `completed`. This puts
+the completion and a protected write in one transaction. Schema 54 still
+leaves the idempotency table itself outside the fence.
+
+The fixture fails one confirmation rename. The first caller receives
+`cleanup_unconfirmed` and `inspect_first`. Two offline inspections leave
+the prepared witness intact. The installed controller then starts without
+the fixture, confirms the committed checkpoint and retains authority.
+The same operator, key and input return the original thread. Changed input
+and unauthorized callers are refused. A separate interruption during a
+token command leaves only an announcement and the old checkpoint. Both
+startup and offline status refuse access until explicit recovery and upgrade.
+
 The table describes the script in this checkout, which on the
 `integration/auth-unification` branch targets the unreleased schema 54. The
 `0.2.0` release was accepted with the earlier script, which migrated the

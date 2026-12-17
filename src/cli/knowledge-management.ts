@@ -42,7 +42,7 @@ export function runHubImportExecuteCommand(args: string[], paths: AppPaths, depe
   const revisionRaw=args.includes("--expected-target-revision")?option(args,"--expected-target-revision"):undefined,expectedTargetRevision=revisionRaw===undefined?undefined:Number(revisionRaw);
   if(expectedTargetRevision!==undefined&&(!Number.isInteger(expectedTargetRevision)||expectedTargetRevision<1)) throw new Error("invalid_request: Expected target revision must be positive.");
   const lock=acquireControllerLock(paths.controllerLockPath);
-  try{const store=new SqliteStateStore(paths.databasePath);try{const {identity,actor}=authenticateOfflineActor(store,token,OWNER_CREDENTIAL_REQUIRED);
+  try{const store=SqliteStateStore.open(paths.databasePath, lock);try{const {identity,actor}=authenticateOfflineActor(store,token,OWNER_CREDENTIAL_REQUIRED);
     const result=executeHubImport(store,identity,actor,{plan,targetProjectId:option(args,"--target-id"),targetProjectName:option(args,"--target-name"),batchId:args.includes("--batch-id")?option(args,"--batch-id"):undefined,chunkSize,expectedTargetRevision,attachmentDirectory:paths.knowledgeAttachmentDirectory,limits:loadAttachmentLimits(paths.dataDirectory)},undefined,dependencies.verifyPlan);
     (dependencies.write??console.log)(JSON.stringify(result,null,2));
   }finally{store.close();}}finally{lock.release();}

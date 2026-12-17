@@ -186,7 +186,7 @@ async function owner(): Promise<void> {
     store = boot.fault === "poison"
       ? new SqliteStateStore(databasePath, undefined, { rollback: () => { throw new Error("Fixture rollback failure."); } })
       // The controller's ordinary opening: it admits only a current database and migrates nothing.
-      : openControllerStore(databasePath);
+      : openControllerStore(databasePath, lock);
   } catch (error) {
     // The ordinary admission refused before anything was written; no store, no recovery, no listener.
     const code = (error as { code?: unknown }).code;

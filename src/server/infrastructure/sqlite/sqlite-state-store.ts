@@ -51,6 +51,7 @@ import { RuntimeAccessQueries } from "./runtime-access-queries";
 import { AccountProtection, recoverIssuedSessions, validateSessionRowPolicy, type AuthenticationPolicy, type AuthenticationProviderStorage, type AuthenticationStore, type SessionRowPolicy } from "@/server/modules/authentication";
 import { ExclusiveSqliteConnection, type AdmissionSnapshot, type ExclusiveConnectionOptions } from "./exclusive-connection";
 import type { DatabaseAdmission } from "@/server/database-admission";
+import type { ControllerLock } from "@/server/controller-lock";
 import { AuthenticationProviderQueries } from "./authentication-provider-queries";
 import { AuthenticationProtectionQueries } from "./authentication-protection-queries";
 import { AuthenticationSessionIssuanceQueries } from "./authentication-session-issuance-queries";
@@ -141,6 +142,18 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       this.ownedDatabase.close();
       throw error;
     }
+  }
+
+  /**
+   * The ordinary opening of a real controller or offline entry point that
+   * holds the controller lock: like `new SqliteStateStore(path)`, and in
+   * addition, under that lock and the database owner lock, startup recovery
+   * may confirm an ordinary prepared E1 that committed before the admission
+   * check (see `OwnedSqliteDatabase`). A store opened without the lock never
+   * recovers anything.
+   */
+  static open(databasePath: string, controllerLock: ControllerLock, connectionOptions?: ExclusiveConnectionOptions): SqliteStateStore {
+    return new SqliteStateStore(databasePath, new OwnedSqliteDatabase(databasePath, true, undefined, { ordinary: true, recovery: { controllerLock } }), connectionOptions);
   }
 
   /** Core admission on the single connection gate; see `DatabaseAdmission`. */

@@ -25,9 +25,25 @@ export class ControllerAlreadyRunningError extends Error {
   }
 }
 
+/** Locks this module issued, with the path each was acquired at. A structural copy is never one of them. */
+const issued = new WeakMap<ControllerLock, string>();
+
 export function acquireControllerLock(path: string): ControllerLock {
   privateDirectory(dirname(path));
-  return withAcquisition(path, () => acquireLock(path));
+  const lock = withAcquisition(path, () => acquireLock(path));
+  issued.set(lock, path);
+  return lock;
+}
+
+/**
+ * True only for a lock this module issued that is still held now (`held()`),
+ * acquired at a path other than `except`. Proof of ownership for a caller that
+ * must not accept an object merely shaped like a lock, or the same lock twice.
+ */
+export function heldControllerLock(lock: unknown, except?: string): boolean {
+  if (typeof lock !== "object" || lock === null) return false;
+  const path = issued.get(lock as ControllerLock);
+  return path !== undefined && path !== except && (lock as ControllerLock).held();
 }
 
 /** Serializes publication and stale replacement; an abandoned guard requires operator inspection. */

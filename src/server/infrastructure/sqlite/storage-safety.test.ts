@@ -117,7 +117,7 @@ describe("SQLite storage safety", () => {
     const before = readFileSync(f.paths.databasePath);
     const walBefore = readFileSync(`${f.paths.databasePath}-wal`);
     expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow(/Unsupported/);
-    expect(() => openControllerStore(f.paths.databasePath)).toThrow(/Unsupported/);
+    expect(() => { const lock = acquireControllerLock(f.paths.controllerLockPath); try { openControllerStore(f.paths.databasePath, lock); } finally { lock.release(); } }).toThrow(/Unsupported/);
     await expect(runAuthCommand(["mode", "set", "open"], f.paths, { write: () => {} })).rejects.toThrow(/Unsupported/);
     await expect(runBackupCommand(["create", join(f.root, "backup")], f.paths, "test", () => {})).rejects.toThrow(/Unsupported/);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);
@@ -195,7 +195,7 @@ describe("SQLite storage safety", () => {
     });
     const before=readFileSync(f.paths.databasePath);
     expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/Unsupported|unrecognized/);
-    expect(()=>openControllerStore(f.paths.databasePath)).toThrow(/Unsupported|unrecognized/);
+    expect(()=>{ const lock=acquireControllerLock(f.paths.controllerLockPath); try { openControllerStore(f.paths.databasePath,lock); } finally { lock.release(); } }).toThrow(/Unsupported|unrecognized/);
     await expect(runAuthCommand(["mode","set","open"],f.paths,{write:()=>{}})).rejects.toThrow(/Unsupported|unrecognized/);
     await expect(runBackupCommand(["create",join(f.root,"backup")],f.paths,"test",()=>{})).rejects.toThrow(/Unsupported|unrecognized/);
     expect(readFileSync(f.paths.databasePath)).toEqual(before);

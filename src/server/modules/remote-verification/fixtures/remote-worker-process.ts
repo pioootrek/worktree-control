@@ -44,7 +44,7 @@ process.on("message", message => {
     };
     if (message === "crash-pending") {
       // A normal authority write inside an unfinished transaction durably
-      // publishes pending. Reopening this crash requires protected recovery.
+      // publishes the announcement. Reopening this crash requires protected recovery.
       store.remoteConnection.atomic(() => { store.saveTestRun(run!); freeze(); });
     } else freeze();
     return;

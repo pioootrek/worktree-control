@@ -1040,12 +1040,13 @@ P3b now requires an external checkpoint and protected quarantine receipt before 
 
 ### External restore checkpoint and protected resume (P3b)
 
-Migration49 adds a fixed SQLite checkpoint and authority-table triggers, preserving
-migrations1..48. The sole core/provider connection publishes a private external
-pending witness from the BEFORE-trigger observer before authority rows change,
-and a confirmed witness after FULL SQLite COMMIT. A process killed between the
-two leaves the witness pending, and the next opening is fenced until
-`auth fence resume`, as after a restore; see
+Migration 49 adds a fixed SQLite checkpoint and authority-table triggers,
+preserving migrations 1 through 48. The sole core/provider connection records
+the start of a protected write in a private external witness before authority
+rows change and confirms it after FULL SQLite COMMIT. A legacy pending witness
+requires `auth fence resume`. The integration branch also records the intended
+checkpoint before COMMIT to support [transaction recovery](#transaction-epochs-schema-step-54-integration-branch-only).
+For the operator procedure see
 [unclean stops](authentication.md#external-security-fence-and-protected-resume-p3b).
 Normal confirmed restarts preserve current rights. Supported restore and raw
 DB-only rollback fail closed before provider/listeners, including older schemas.
@@ -1453,23 +1454,63 @@ register a single-use owner for their schema transaction.
 The internal `FenceTransactionError` distinguishes a missing owner (`unowned`),
 a write outside a transaction (`autocommit`), a transaction that ended inside
 the call (`ended`), a call during or after a failed commit (`committing` or
-`commit_failed`) and a batch with transaction control (`batch_control`).
+`commit_failed`), a batch with transaction control (`batch_control`) and an
+unreadable savepoint name when the owner must track it (`savepoint`).
+When `SAVEPOINT` opens a transaction, releasing its outermost savepoint
+commits the transaction. Releasing an inner savepoint leaves it open.
 After a failed commit leaves the transaction open, the owner permits only
 inspection and rollback.
 
 If a rollback fails or a fenced transaction ends without the owner observing
 how it ended, the fence refuses further work. Before confirming either epoch,
 the owner verifies the checkpoint, installation, file identity, restore state
-and pending witness. A failed read or a mismatch stops confirmation and leaves
+and the exact witness it published. A failed read or a mismatch stops confirmation and leaves
 the witness untouched. A committed new epoch can carry a changed policy or
 owner. After a rollback or a commit in which savepoints undid all fenced
 changes, the old epoch requires the original policy and owner as well.
 
-The ordinary writer still publishes a pending witness before the first
-fenced change. A pending witness at startup still requires explicit recovery.
-The [S1 plan](auth-phase-p-fence-plan.md) assigns prepared publication and
-automatic recovery to S1-3. Establishment, quarantine and upgrade continue
-to use their own receipts.
+An ordinary transaction that commits a new epoch makes three durable
+publications. Each publication syncs the file, renames it into place and
+syncs its private directory.
+
+1. The first fenced change publishes an `announced` format 3 witness. It
+   carries the last confirmed record, the new epoch and a transaction nonce.
+2. Before COMMIT, the owner reads the final checkpoint, policy and owner on
+   the same connection and publishes `prepared`. Its
+   [digest](auth-phase-p-fence-plan.md#s1-1-wire-format) binds those values
+   to the announcement. No application statement runs between this publication
+   and COMMIT. If savepoints restored the original epoch, the owner must
+   prove the original state and cannot prepare the new epoch.
+3. After COMMIT and verification, the owner publishes `confirmed` in the
+   original format 1 or 2, retaining the receipt history. A caller can receive
+   success only after durable confirmation.
+
+Before normal admission, an ordinary opening holding both ownership locks
+can finish step 3. It needs the exact prepared epoch, matching final policy
+and owner, the original installation, path, file and restore bindings, and
+no outstanding maintenance, upgrade or restore. Before publishing, the
+owner rechecks both locks, the witness bytes, the database and WAL image,
+the restore journal status and the restore handoff. A handoff in
+`requested`, `maintenance` or `executing` blocks automatic confirmation.
+A failed check refuses the opening and preserves its first diagnostic
+even if a later read succeeds. Read-only inspection never confirms a transaction.
+Establishment, quarantine and upgrade keep their own receipts.
+
+An announcement alone cannot prove a commit. Even a prepared record with
+the old epoch cannot distinguish a rollback before COMMIT from restoration of
+a copy taken before a committed revocation. Both cases stay fenced. See the
+[startup matrix](auth-phase-p-fence-plan.md#startup-and-failure-matrix).
+
+The managed `node:test:security-fence-cost` profile measures this protocol
+with WAL and `synchronous=FULL` on disposable databases seeded with 10,
+1,000 and 10,000 projects. It times store opening under both locks,
+reopening with a committed preparation, project registration, policy changes
+and a full project listing. Store opening excludes HTTP and provider startup.
+The report counts witness publications and Node file synchronization calls.
+SQLite's own native synchronization calls are outside that count. Each size
+has its own process, so peak memory includes seeding and all measured phases.
+The profile checks publication counts and reports latency distributions
+without imposing a timing threshold.
 
 ### Explicit offline upgrade (integration branch only)
 
@@ -1498,7 +1539,13 @@ schema as unrecognised before the state is read.
 | Current | trusted fence, marker `complete`, schema at the target | nothing |
 | Upgrade needed | trusted fence, and marker absent (schema 49), marker `pending`, or schema below the target | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
 | Pre-fence | no fence, establishment allowed | `auth fence establish --backup-dir <dir>`, then upgrade |
-| Fenced | anything else: a pending, mismatched or missing witness on fenced data, or an unacknowledged restore | `auth fence resume`, then upgrade |
+| Fenced | the witness is unconfirmed, mismatched or missing on fenced data, or a restore is unacknowledged | Run `auth fence inspect`. Restart normally for automatic confirmation. For explicit recovery, run `auth fence resume`, then upgrade. |
+
+When a prepared witness qualifies for automatic confirmation, both
+`auth fence inspect` and `upgrade inspect` return
+`nextStep: "start the controller"`. The upgrade state stays `fenced` until
+confirmation. In that state `upgrade apply` refuses with `upgrade_wrong_state`
+and the same guidance, before any backup or schema change.
 
 Both commands take both singleton locks as the fence maintenance does, but take
 database ownership inspection-only: an unfinished restore (a restore journal
@@ -1733,12 +1780,17 @@ database. `SqliteStateStore` opens its own owner that way and refuses any owner
 that was not admitted. A refusal closes the read-only connection and releases
 the lock.
 
-The check reads, in this order:
+Before the admission check, `SqliteStateStore.open` supplies the controller
+lock to the database owner. Under both locks, recovery can finish
+[an interrupted confirmation](#transaction-epochs-schema-step-54-integration-branch-only)
+using the read-only SQLite connection. Only the external witness changes.
+The bare store constructor and remote recovery inspection skip this step.
 
-1. The fence, by `SecurityFence.inspect`. Its refusals
-   (`security_fence_establishment_required`, `security_fence_recovery_required`)
-   win: a rolled-back, restored or pending database goes to recovery, never to
-   the upgrade. A fresh, initialising database the fence accepts is admitted.
+The admission check then reads the following in order.
+
+1. The fence. Fence refusals (`security_fence_establishment_required`,
+   `security_fence_recovery_required`) take precedence over the upgrade.
+   A fresh, initialising database the fence accepts is admitted.
 2. The schema version must equal the target (the supported 54) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
    "upgrade inspect", false, "upgrade_needed")`. A schema-54 database without a
@@ -1784,17 +1836,14 @@ The order of the controller start, before and after:
 | 1 | state-directory lock | state-directory lock (and the deprecation notice of `--backup-before-migration`) |
 | 2 | restore handoff replay | restore handoff replay (unchanged) |
 | 3 | ordinary ownership: lock, restore recovery, mode normalisation, read-only inspection | the same |
-| 4 | `--backup-before-migration` copy of an older schema | the admission check (read-only) |
-| 5 | fence inspection | — (inside the check) |
+| 4 | `--backup-before-migration` copy of an older schema | finish a verified prepared confirmation, if present |
+| 5 | fence inspection | read-only admission check, including fence inspection |
 | 6 | writable reopen, durability pragmas, migrations | writable reopen, durability pragmas, the schema transaction: creation when fresh, otherwise only the idempotent bootstrap |
 | 7 | initialization marker removed, fence attached | fence attached, then the initialization marker removed |
 | 8 | token bootstrap, session recovery, listeners | the same |
 
-The check adds one marker read to an ordinary start. The schema transaction
-of a current database does what it did before: no step, the idempotent
-bootstrap and the validation.
-
-On a refusal the database file, a non-empty WAL, the witness, an upgrade plan
+When the admission check refuses an unresolved witness or a required
+upgrade, the database file, a non-empty WAL, the witness, an upgrade plan
 and the restore evidence are byte-identical. The opening may have created the
 state-directory and database-owner lock files, an empty WAL and a shared-memory
 file (a read-only SQLite open of a WAL database), and ordinary ownership may have

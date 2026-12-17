@@ -250,7 +250,7 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
       // Record parsing errors may contain the record's bytes. Never print them.
       throw localFailure("restore_handoff_unreadable");
     }
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
     git = new SystemGitWorktreeReader();
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
@@ -438,7 +438,7 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
       if (error instanceof BackupHandoffPendingError) throw error;
       throw localFailure("restore_handoff_unreadable");
     }
-    store = new SqliteStateStore(paths.databasePath);
+    store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
     // No retention offline: the composition gets no idempotency store and no fingerprint key.
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,

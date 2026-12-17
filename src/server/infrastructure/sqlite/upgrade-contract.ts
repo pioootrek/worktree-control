@@ -10,8 +10,13 @@ import type { z } from "zod";
 
 /** The four states of an installation's database; see `docs/architecture.md`. */
 export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced";
-/** The operator's next step, named by its command. */
-export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller";
+/**
+ * The operator's next step, named by its command. `start the controller`: an
+ * ordinary start confirms a prepared witness that `auth fence inspect`
+ * classifies as automatic recovery; no quarantine is needed.
+ */
+export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
+  | "start the controller";
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"

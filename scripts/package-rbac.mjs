@@ -166,6 +166,66 @@ async function stop() {
   children.delete(child); assert.equal(child.exitCode, 0, "Packaged controller must drain and exit normally.");
 }
 const observe = read => { const database = new native.Database(join(directoryArgs[1], "state.sqlite3"), { readonly: true }); try { return read(database); } finally { database.close(); } };
+/** The trusted fixture preload that arms one test-only fence fault in an installed CLI process (S1-3). */
+const FENCE_FAULT = pathToFileURL(join(import.meta.dirname, "package-installed-fence-fault.mjs")).href;
+/**
+ * Node arguments that run the installed CLI `cli` itself as the entry point with the fault preloaded. The
+ * fixture-only argument right after the entry point is removed by the preload before the CLI parses its own.
+ */
+const faultedNodeArgs = (cli, packageRoot, fault, args) =>
+  ["--import", FENCE_FAULT, cli, `--wtc-fixture-fence-fault=${JSON.stringify({ ...fault, packageRoot })}`, ...args];
+/** The fence's witness: its private file, and the payload it holds. */
+const witnessFile = () => join(directoryArgs[1], "state.sqlite3.security", "witness.json");
+const witnessPayload = async () => JSON.parse(await readFile(witnessFile(), "utf8")).payload;
+/** What stays the same across ordinary checkpoints of one installation: format, binding, installation and file. */
+const witnessIdentity = value => ({ format: value.format, binding: value.binding, installation: value.installation, file: value.file, state: value.state });
+/** The database's committed checkpoint epoch, read by a read-only connection. */
+const checkpointEpoch = () => observe(db => db.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").get().epoch);
+/** The witness classification an inspection reports, without its other fields. */
+const classification = inspected => ({ phase: inspected.witness?.phase, reason: inspected.witness?.reason, recovery: inspected.witness?.recovery });
+/** The lines the fault preload appended, one per fault step that actually ran, without the process id. */
+async function faultEvidence(path) {
+  let text; try { text = await readFile(path, "utf8"); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  return text.trim().split("\n").filter(Boolean).map(line => { const { pid, ...entry } = JSON.parse(line); assert.equal(typeof pid, "number"); return entry; });
+}
+/** Every credential, grant and the authentication settings row: what an ordinary recovery must leave as it was. */
+const authorityState = () => observe(db => ({
+  settings: db.prepare("SELECT value_json, updated_at FROM controller_settings WHERE key='authentication'").get(),
+  principals: db.prepare("SELECT id, kind, status FROM remote_principals ORDER BY id").all(),
+  credentials: db.prepare("SELECT id, kind, status FROM principal_credentials ORDER BY id").all(),
+  grants: db.prepare("SELECT * FROM knowledge_project_grants ORDER BY principal_id, project_id").all(),
+  accountGrants: db.prepare("SELECT * FROM account_grants ORDER BY account_id, role, scope_kind, project_id").all(),
+}));
+/** One operation through the private admin socket as the local operator, with optional headers. */
+const socketOperation = (operation, body, headers = {}) => new Promise((accept, reject) => {
+  const call = httpRequest({ socketPath: join(directoryArgs[3], "admin.sock"), path: `/api/operations/${operation}`, method: "POST", headers: { "Content-Type": "application/json", ...headers } }, response => {
+    const chunks = []; response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
+    response.on("end", () => { try { accept({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks)) }); } catch (error) { reject(error); } });
+  });
+  call.setTimeout(15_000, () => call.destroy(new Error("Operations socket deadline"))); call.on("error", reject); call.end(JSON.stringify(body));
+});
+/** Ends the running controller by SIGKILL through its own handle (the fixture's own child only). */
+async function killController() {
+  await Promise.allSettled(clients.splice(0).map(client => client.close()));
+  const child = controller; controller = undefined;
+  assert(child && child.exitCode === null && child.signalCode === null, "The controller to kill is still running.");
+  assert(child.kill("SIGKILL"));
+  await wait(() => child.exitCode !== null || child.signalCode !== null, 15_000);
+  children.delete(child); assert.equal(child.signalCode, "SIGKILL");
+}
+/** One offline installed CLI command with the fault preloaded; returns how it ended and its bounded output. */
+async function faultedCommand(fault, args) {
+  const child = spawn(process.execPath, faultedNodeArgs(currentCli, currentRoot, fault, [...args, ...directoryArgs]), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  children.add(child);
+  let stdout = "", stderr = "", forced = false;
+  child.stdout.on("data", chunk => { stdout = (stdout + chunk).slice(-65536); }); child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-65536); });
+  const timer = setTimeout(() => { forced = true; child.kill("SIGKILL"); }, 30_000);
+  const ended = await new Promise((accept, reject) => { child.once("error", reject); child.once("close", (code, signal) => accept({ code, signal })); });
+  clearTimeout(timer); children.delete(child);
+  assert(!forced, "The faulted command ended within its deadline.");
+  for (const secret of [password, replacement]) assert(!stdout.includes(secret) && !stderr.includes(secret));
+  return { ...ended, stdout, stderr };
+}
 let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorker;
 /**
  * The real Git repositories of the fixture (set while seeding): the linked registration's repository (`main`) with one
@@ -175,7 +235,12 @@ let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorke
 let repositories = null;
 /** Every caller and surface that read the real repositories, and whether it was permitted. */
 const repositoryEvidence = [];
-async function start(cli = currentCli, assets = currentRoot) {
+/**
+ * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
+ * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
+ * one test-only security-fence fault in that process only; see there.
+ */
+async function start(cli = currentCli, assets = currentRoot, fault) {
   const port = await freePort(), mcpPort = await freePort(); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
   const workerArgs = [];
   if (cli === currentCli) {
@@ -189,8 +254,9 @@ async function start(cli = currentCli, assets = currentRoot) {
     await writeFile(config, JSON.stringify({ version: 1, listener: { host: "127.0.0.1", port: workerPort, keyFile: key, certFile: cert } }));
     workerArgs.push("--remote-verification-config", config);
   }
-  const child = spawn(process.execPath, [cli, "start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
-    "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
+    "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
+  const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   controller = child; children.add(child); let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-65536); });
   await wait(async () => { assert.equal(child.exitCode, null, "Packaged controller exited before readiness."); try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
@@ -674,6 +740,165 @@ async function providerArtifact(argumentDirectory) {
   return { path: join(directory, provenance.artifact.filename), sha256: provenance.artifact.sha256, dependencyLockSha256: provenance.dependencyLock.sha256,
     providerId: provenance.provider.id, contract: provenance.provider.contract, implementationVersion: provenance.provider.implementationVersion, source: provenance.source, provenance };
 }
+/** S1-3 installed evidence: what each step observed, for the report. */
+const fenceRecovery = {};
+/**
+ * S1-3 on the installed package, uninstrumented first. A control: a keyed thread write through the private
+ * socket completes, replays the same answer and leaves a confirmed witness. Then one installed flow:
+ * the same kind of write in an installed controller started with the fault preload, whose TEMP trigger (this
+ * process only, this key only) makes the completion of the idempotency record touch the fenced
+ * authentication settings row without changing it, and whose publication of the confirmed witness fails
+ * once. operation_idempotency gains its own fence only in S1-4, so the trigger supplies a fenced effect in
+ * the completion's transaction; this is not idempotency fence coverage. The caller gets an uncertain answer
+ * (cleanup_unconfirmed); the committed completion leaves a real prepared E1, and the latched owner refuses
+ * both the repair to `unknown` and a second attempt. After a SIGKILL, inspection reports the prepared witness
+ * and publishes nothing; the next ordinary start (uninstrumented) confirms exactly E1 with every credential
+ * and grant kept; the same key and payload then replay the retained result without a second thread, another
+ * payload is refused by its fingerprint and other callers are denied.
+ */
+async function preparedRecoveryAcceptance({ agentToken }) {
+  const projectId = firstProjectId();
+  const threads = title => observe(db => db.prepare("SELECT id FROM knowledge_threads WHERE title=? ORDER BY id").all(title).map(row => row.id));
+  const records = key => observe(db => db.prepare("SELECT state FROM operation_idempotency WHERE idempotency_key=?").all(key).map(row => row.state));
+  const write = (body, key) => socketOperation("knowledge.create_thread", body, { "Idempotency-Key": key });
+  await step("s1-3-uninstrumented-keyed-write-control", async () => {
+    const key = `s1-3-control-${baseline}`, body = { projectId, title: `S1-3 control thread ${baseline}`, body: "Uninstrumented control." };
+    await start();
+    try {
+      assert.equal((await witnessPayload()).state, "confirmed");
+      const first = await write(body, key);
+      assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title); assert.equal(first.body.thread.createdBy, "installation");
+      assert.deepEqual(await write(body, key), first, "The uninstrumented keyed write replays its answer.");
+      assert.deepEqual(threads(body.title), [first.body.thread.id]); assert.deepEqual(records(key), ["completed"]);
+      const confirmed = await witnessPayload(); assert.equal(confirmed.state, "confirmed"); assert.equal(confirmed.epoch, checkpointEpoch());
+    } finally { await stop(); }
+    assert.equal((await witnessPayload()).state, "confirmed", "An orderly stop leaves the confirmed witness.");
+    fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed" };
+  });
+  const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
+  const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
+  let prepared, authority;
+  await step("s1-3-lost-confirmation-leaves-prepared-e1-and-an-uncertain-answer", async () => {
+    authority = authorityState();
+    await start(currentCli, currentRoot, { fault, idempotencyKey: key, evidence });
+    const seeded = await witnessPayload(); assert.equal(seeded.state, "confirmed");
+    const uncertain = await write(body, key);
+    assert.equal(uncertain.status, uncertain.body.error?.status, "An error answer."); assert.notEqual(uncertain.status, 200);
+    assert.equal(uncertain.body.error.effect, "cleanup_unconfirmed"); assert.equal(uncertain.body.error.retry, "inspect_first");
+    assert.deepEqual(await faultEvidence(evidence), [{ fault, trigger: "temp" }, { fault, armed: true }, { fault, publication: "confirmed", renamed: false }],
+      "The TEMP trigger armed the fault at this key's completion and the confirmation's publication failed once.");
+    prepared = await witnessPayload();
+    assert.deepEqual({ format: prepared.format, purpose: prepared.purpose, state: prepared.state }, { format: 3, purpose: "ordinary", state: "prepared" });
+    assert.deepEqual(witnessIdentity(prepared.base), witnessIdentity(seeded)); assert.notEqual(prepared.nextEpoch, prepared.base.epoch);
+    assert.equal(checkpointEpoch(), prepared.nextEpoch, "The completion committed E1.");
+    assert.deepEqual(records(key), ["completed"], "The completion committed and the latched fence refused its repair to unknown.");
+    const [threadId, ...others] = threads(body.title); assert(threadId); assert.deepEqual(others, []);
+    const witnessBytes = await readFile(witnessFile());
+    const latched = await write(body, key);
+    assert.notEqual(latched.status, 200, "The latched owner refuses the same request.");
+    assert.deepEqual(threads(body.title), [threadId], "No second effect."); assert.deepEqual(records(key), ["completed"]);
+    assert.deepEqual(await readFile(witnessFile()), witnessBytes, "The latched owner publishes nothing more.");
+    await killController();
+    fenceRecovery.lostConfirmation = { uncertain: uncertain.body.error, latchedRetry: { status: latched.status, error: latched.body.error ?? null },
+      faultHits: 1, witness: "prepared", checkpoint: "E1", record: "completed", threads: 1, ended: "SIGKILL" };
+  });
+  await step("s1-3-inspection-reports-prepared-and-publishes-nothing", async () => {
+    const files = await sourceFiles();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
+      assert.deepEqual(classification(inspected), { phase: "prepared", reason: null, recovery: "automatic" });
+      assert.equal(inspected.nextStep, "start the controller", "Automatic recovery is an ordinary start, never the quarantine of auth fence resume.");
+    }
+    assert.deepEqual(await sourceFiles(), files, "Inspection publishes and writes nothing.");
+    fenceRecovery.inspection = { inspections: 2, phase: "prepared", recovery: "automatic", published: false };
+  });
+  await step("s1-3-restart-recovers-prepared-e1-and-replays-the-retained-result", async () => {
+    await start();
+    try {
+      assert.deepEqual(await witnessPayload(), { ...prepared.base, epoch: prepared.nextEpoch, state: "confirmed", policy: prepared.policy, owner: prepared.owner },
+        "The uninstrumented opening confirmed exactly the prepared E1.");
+      assert.equal(checkpointEpoch(), prepared.nextEpoch);
+      assert.deepEqual(authorityState(), authority, "Recovery keeps every principal, credential, grant and the authentication settings.");
+      const operator = await socketOperation("session.describe", {}); assert.equal(operator.status, 200); assert.equal(operator.body.actor.kind, "operator");
+      const agent = await fetch(endpoint + "/api/operations/session.describe", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken}` }, body: "{}" });
+      assert.equal(agent.status, 200, "The agent credential issued before the fault still authenticates."); await agent.arrayBuffer();
+      const [threadId] = threads(body.title);
+      const replay = await write(body, key);
+      assert.equal(replay.status, 200); assert.equal(replay.body.thread.id, threadId); assert.equal(replay.body.thread.title, body.title);
+      assert.equal(replay.body.thread.createdBy, "installation");
+      assert.deepEqual(await write(body, key), replay, "The retained result replays again unchanged.");
+      assert.deepEqual(threads(body.title), [threadId], "No second thread."); assert.deepEqual(records(key), ["completed"]);
+      const conflict = await write({ ...body, body: "Another payload under the same key." }, key);
+      assert.deepEqual(conflict, { status: 409, body: mutationRefusal("idempotency_conflict", "conflict", 409) }, "Another payload is refused by its fingerprint.");
+      const api = async headers => { const reply = await fetch(endpoint + "/api/operations/knowledge.create_thread", { method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": key, ...headers }, body: JSON.stringify(body) }); return { status: reply.status, body: await reply.json() }; };
+      assert.deepEqual(await api({}), { status: 401, body: operationRefusal("credential_required") });
+      assert.deepEqual(await api({ Authorization: `Bearer ${agentToken}` }), { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) });
+      assert.deepEqual(threads(body.title), [threadId], "Denied callers wrote nothing.");
+    } finally { await stop(); }
+    assert.equal(observe(db => db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'wtc_fixture%'").get().n), 0, "The fixture trigger was TEMP only.");
+    assert.equal((await witnessPayload()).state, "confirmed");
+    fenceRecovery.recovery = { opening: "uninstrumented ordinary start", confirmed: "prepared E1", authorityKept: true, replay: { status: 200, sameThread: true, threads: 1 },
+      fingerprint: "idempotency_conflict", denied: ["credential_required", "resource_not_found"], persistentSchemaChange: false };
+  });
+}
+/**
+ * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
+ * right after the rename that publishes its first announced witness, before that directory's fsync. Which
+ * statement the command had reached is not inferred; the database proves that nothing committed. The witness
+ * stays announced over E0 (the checkpoint and the settings row are unchanged); every ordinary opening refuses
+ * it, inspection publishes nothing, and only the explicit resume and upgrade recover. Run last: the resume
+ * quarantines authority.
+ */
+async function interruptedWriteAcceptance({ maintenanceBackups }) {
+  const settings = () => observe(db => db.prepare("SELECT value_json, updated_at FROM controller_settings WHERE key='authentication'").get());
+  let announced, tokenCommandName, mode;
+  await step("s1-3-interrupted-write-leaves-announced-e0", async () => {
+    // The configured mode stays as the lane left it (token mode needs an installation token, which a quarantine may have
+    // removed); the interrupted write is the installation token's own: rotate it when it exists, otherwise generate the first.
+    const status = await json(currentCli, ["auth", "status"]); mode = status.configuredMode;
+    const tokenCommand = ["auth", "token", status.token === null ? "generate" : "rotate"];
+    const base = await witnessPayload(), before = settings(), evidence = join(root, "s1-3-interruption.jsonl"), fault = "kill-after-announcement";
+    assert.equal(base.state, "confirmed"); assert.equal(checkpointEpoch(), base.epoch);
+    const killed = await faultedCommand({ fault, evidence }, tokenCommand);
+    assert.deepEqual({ code: killed.code, signal: killed.signal }, { code: null, signal: "SIGKILL" }); assert.equal(killed.stdout, "", "The killed token write released no token.");
+    assert.deepEqual(await faultEvidence(evidence), [{ fault, publication: "announced", renamed: true }]);
+    announced = await witnessPayload();
+    assert.deepEqual({ format: announced.format, purpose: announced.purpose, state: announced.state }, { format: 3, purpose: "ordinary", state: "announced" });
+    assert.deepEqual(announced.base, base, "The announcement names the confirmed E0."); assert.notEqual(announced.nextEpoch, base.epoch);
+    tokenCommandName = tokenCommand.join(" ");
+    assert.equal(checkpointEpoch(), base.epoch, "The database stayed at E0."); assert.deepEqual(settings(), before, "The interrupted token write did not commit.");
+  });
+  await step("s1-3-announced-e0-refused-and-inspection-publishes-nothing", async () => {
+    const files = await sourceFiles(), port = await freePort();
+    for (const args of [["auth", "status"], ["start", "--service-mode", "--no-open", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(await freePort())]]) {
+      await fenceRefusal(currentCli, args, "security_fence_recovery_required");
+    }
+    assert.equal(await accepting(port), false, "A refused start opens no listener.");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
+      assert.equal(inspected.code, "security_fence_recovery_required");
+      assert.deepEqual(classification(inspected), { phase: "announced", reason: "unprepared", recovery: "explicit" });
+    }
+    assert.deepEqual(await sourceFiles(), files, "Refused openings and inspections leave the database, WAL and witness as they were.");
+  });
+  await step("s1-3-announced-e0-explicit-recovery", async () => {
+    const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
+    const resumed = await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", mode]);
+    assert.equal(resumed.nextStep, "upgrade inspect");
+    assert.deepEqual(await refusal(currentCli, ["auth", "status"]), UPGRADE_REQUIRED);
+    const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]);
+    assert.equal(upgrade.state, "upgrade_needed"); assert.equal(upgrade.marker, "pending");
+    if (repositories.projectId) assertLinkedReview(upgrade);
+    const applied = await json(currentCli, ["upgrade", "apply", "--expect", upgrade.planHash, "--backup-dir", maintenanceBackups]);
+    assert.equal(applied.state, "current");
+    const confirmed = await witnessPayload(); assert.equal(confirmed.state, "confirmed"); assert.equal(confirmed.epoch, checkpointEpoch());
+    assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, mode, "The explicit recovery keeps the configured mode.");
+    assert.equal(observe(db => db.prepare("SELECT count(*) n FROM principal_credentials WHERE status='active'").get().n), 0, "The resume quarantined every credential.");
+    fenceRecovery.interrupted = { command: tokenCommandName, ended: "SIGKILL after the announcement", witness: "announced", checkpoint: "E0", committed: false,
+      refusals: ["auth status", "start"], inspections: 2, published: false, recovery: `auth fence resume --mode ${mode}, upgrade inspect, upgrade apply` };
+  });
+}
 let report;
 try {
   await mkdir(data, { mode: 0o700 }); await mkdir(state, { mode: 0o700 });
@@ -1090,6 +1315,7 @@ try {
     assert.equal((await invalid.call("/api/auth/two-factor/verify-totp", { code: code() })).status, 429);
     await stop();
   });
+  await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
   await step("raw-database-rollback-fence-and-protected-recovery", async () => {
     const backup = join(root, "rollback.sqlite3"); const db = new native.Database(join(data, "state.sqlite3"), { readonly: true }); try { await db.backup(backup); } finally { db.close(); }
     await json(currentCli, ["auth", "provider", "recover", "--principal-id", oldOwner.principalId, "--input-stdin"], {}, { newPassword: replacement });
@@ -1188,6 +1414,7 @@ try {
     await mkdir(directoryArgs[1], { mode: 0o700 }); await mkdir(directoryArgs[3], { mode: 0o700 });
     try { await restoreAndResume("empty-installation"); } finally { directoryArgs = originalArgs; }
   }
+  await interruptedWriteAcceptance({ maintenanceBackups });
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
   const authority = fresh ? { upgrade: "none: fresh installation at schema 54 with a complete marker", seededGrantsAndTokensKeepWorking: true }
     : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, explicitGrantRestoresAccess: true, installationTokenKept: true };
@@ -1196,6 +1423,7 @@ try {
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
       worktrees: { linked: 2, neighbour: 1 }, reads: repositoryEvidence,
       scopedReader: "not provisionable in an installed package: no supported interface writes a project-scoped account grant; covered by src/server/modules/operations/project-reads-transports.test.ts" },
+    fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),

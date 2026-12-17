@@ -317,7 +317,14 @@ other one before it writes anything:
 | Current | trusted fence, schema 54, upgrade marker `complete` | none | start |
 | Upgrade needed | trusted fence, and schema below 54 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
 | Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
-| Fenced | a pending or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
+| Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
+
+After an interrupted ordinary write, check `auth fence inspect` for
+`witness.recovery: "automatic"` and `nextStep: "start the controller"`.
+In this case, startup can finish confirmation before admission because the
+prepared checkpoint and committed database match exactly. This keeps
+credentials and grants intact. The old checkpoint after a crash
+still requires recovery. See [restart outcomes](authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 A fence refusal always wins: a rolled-back, restored or pending database goes
 to recovery, never to the upgrade. A database that an earlier integration build

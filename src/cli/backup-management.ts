@@ -82,7 +82,7 @@ export async function runBackupCommand(args: string[], paths: AppPaths, applicat
       executeControllerRestoreRequest(paths.databasePath, paths.knowledgeAttachmentDirectory, actor, policy); write("Backup restored.");
     } else {
       const token=cliCredential(environment,OWNER_CREDENTIAL_VARIABLES);
-      const store=new SqliteStateStore(paths.databasePath); try { const {identity,actor}=authenticateOfflineActor(store,token,OWNER_CREDENTIAL_REQUIRED);
+      const store=SqliteStateStore.open(paths.databasePath, lock); try { const {identity,actor}=authenticateOfflineActor(store,token,OWNER_CREDENTIAL_REQUIRED);
         const result=operation==="export-project"?exportKnowledgeProject(store,identity,input[0]!,input[1]!,paths.knowledgeAttachmentDirectory,actor,{applicationVersion,limits:loadAttachmentLimits(paths.dataDirectory)})
           :importKnowledgeProject(store,identity,input[0]!,paths.knowledgeAttachmentDirectory,actor,loadAttachmentLimits(paths.dataDirectory)); write(JSON.stringify(result,null,2));
       } finally {store.close();}

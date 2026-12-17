@@ -273,12 +273,14 @@ describe("service install first-run token", () => {
     // ordinary opening refuses the restored database as fenced, before any token or listener.
     const handoff = recoverBackupHandoff(appPaths.databasePath, attachments, policy);
     expect(handoff?.state).toBe("executing");
-    expect(() => openControllerStore(appPaths.databasePath)).toThrowError(expect.objectContaining({ code: "security_fence_recovery_required" }));
+    // The start holds the controller lock while it opens the store, as `main` does.
+    const start = () => { const lock = acquireControllerLock(appPaths.controllerLockPath); try { openControllerStore(appPaths.databasePath, lock).close(); } finally { lock.release(); } };
+    expect(start).toThrowError(expect.objectContaining({ code: "security_fence_recovery_required" }));
     // After `auth fence resume` the database needs the upgrade, and only after it does the start open it.
     await resumeFixtureSecurity(appPaths.databasePath, "token", { attachmentDirectory: attachments, upgrade: false });
-    expect(() => openControllerStore(appPaths.databasePath)).toThrowError(expect.objectContaining({ code: "upgrade_required" }));
+    expect(start).toThrowError(expect.objectContaining({ code: "upgrade_required" }));
     await upgradeFixture(appPaths.databasePath, { attachmentDirectory: attachments });
-    openControllerStore(appPaths.databasePath).close();
+    start();
   }, 30_000);
 
   it("fails the installation on an unreadable restore handoff record instead of skipping", () => {

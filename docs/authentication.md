@@ -659,7 +659,13 @@ start. An installation's database is in one of four states:
 | Current | trusted fence, schema 54, upgrade marker `complete` | admitted | ordinary start |
 | Upgrade needed | trusted fence, and schema below 54 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
 | Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 54 with the marker pending; then upgrade needed |
-| Fenced | a pending or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
+| Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
+
+An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
+before admitting a current installation. Until then, `upgrade inspect` reports
+`fenced` with `nextStep: "start the controller"`. In this case restart normally
+with the same paths. Running `upgrade apply` would fail with
+`upgrade_wrong_state`. Confirmation never changes the schema.
 
 A fresh installation is created at schema 54 with the marker `complete`. A
 schema-54 database without a marker row is corrupt and refused by the database
@@ -671,8 +677,8 @@ before any plan or backup: such a database is disposable.
 Every ordinary opening (the controller, the service and `service install`, and
 the offline `auth`, `auth provider`, `identity`, `knowledge`, `project`,
 `doctor`, `config mcp`, `remote-verification` and project export and import
-commands) runs the admission check before it writes anything. A fence refusal
-wins over `upgrade_required`. One exception: with a restore handoff pending,
+commands) checks admission before ordinary database writes. A fence refusal
+takes precedence over `upgrade_required`. With a restore handoff pending,
 `service install` does not open the database, so it proceeds, issues no token
 and starts the service; that start completes the restore and is then refused
 until `auth fence resume` and the upgrade. The refusal is printed as one JSON
@@ -770,6 +776,11 @@ records. Retry on the original surface with the original identity and key.
   `outcome_unknown` until the record expires (24 hours after its last write),
   never a second run. To rotate the key, replace the file while the controller
   is stopped; there is no command.
+- **After automatic confirmation.** A completed record retains its result
+  for the rest of its normal lifetime. A retry still needs the original
+  identity, input and key and must pass current authorization. An interrupted
+  attempt that reached `started` without a durable completion becomes
+  `unknown`. A business change alone cannot establish completion.
 - **After a restore or a fence resume.** The quarantine turns every record
   that survived in the recovered database into `unknown`, so a retry of an
   old key never replays a pre-recovery result and never runs again silently.
@@ -1749,8 +1760,8 @@ Only the existing OS-protected Unix administration channel and offline singleton
 owner path authorize this operation. HTTP, MCP, browser sessions, shared tokens
 and agent credentials cannot request it. An agent running as the controller OS
 user remains trusted by that boundary. The independent signed vault proof is
-unchanged. A restored or unconfirmed database refuses provider loading until
-the protected resume below.
+unchanged. A restored database requires protected resume. An ordinary
+interrupted write must pass the recovery checks below before provider loading.
 
 ## External security fence and protected resume (P3b)
 
@@ -1812,40 +1823,23 @@ is required (one non-blank directory, made absolute; refused for `inspect` and
 there and accepts it only as this run's copy of this source, then migrates the
 structure to schema 54 with the upgrade marker `pending`. A fence already trusted
 returns at once with `changed: false`, takes no backup and writes nothing to the
-directory. Every fence result carries `nextStep`: `auth fence establish` or
-`auth fence resume` while the fence is not trusted, and `upgrade inspect` once
-it is, after a successful establish or resume and for the no-op alike. A trusted
-fence is not yet an ordinary start: the upgrade runs first. A fresh database uses its verified creation
-marker; a missing witness on an established database is never first boot.
+directory. After establishment, resume or a trusted no-op, `nextStep` is
+`upgrade inspect`. Run the upgrade if inspection requires it. A fresh database
+uses its verified creation marker. A missing witness on an established
+database always requires investigation.
 
-For restore, stale/missing/corrupt witness or uncertain publication, inspect again,
-then explicitly choose the resumed mode:
+For a restore, a stale, missing or corrupt witness, or a startup that still
+requires explicit recovery, inspect again and choose the resumed mode:
 
 ```sh
 worktree-control auth fence inspect --data-dir /private/installation
 worktree-control auth fence resume --expect <preflight-hash> --mode token --data-dir /private/installation
 ```
 
-An unclean stop needs the same resume. In an owner, every transaction that writes a fenced
-table publishes a pending witness before SQLite changes its first such row and
-confirms it only after the commit. A controller killed, crashed or powered off
-between the two leaves the witness pending, whether SQLite then rolls the write
-back or has already committed it. Every ordinary opening refuses a pending
-witness with `security_fence_recovery_required`; nothing confirms it
-automatically. A commit whose outcome the live process cannot prove (a lost
-commit acknowledgment) fails the fence in that process: it refuses further work
-with `security_fence_pending`, and its next start is refused in the same way.
-Ordinary operation writes fenced tables often: sign-in, password change and the
-recovery of issued sessions (native sessions, evidence and issuance markers),
-factor verification (TOTP steps, budgets and receipts), each bearer-token
-authentication (`principal_credentials.last_used_at`), each test run's queueing
-and phase changes (`test_runs`), claims, renewals, releases and expiry
-(`reservations`, `human_runtime_leases`), and remote-worker contact and
-verification attempts. After such a stop the operator runs `auth fence inspect`,
-`auth fence resume` and the upgrade, and the resume costs what it costs after a
-restore: all sessions, provider passwords, TOTP and passkey bindings, machine
-credentials, the installation token and grants are removed. Owners then recover
-their passwords, and tokens and grants are issued again.
+After an interrupted ordinary write, check the
+[restart outcomes](#after-an-unclean-stop-or-a-storage-failure) before
+choosing resume. When startup can verify the exact committed transaction,
+it finishes confirmation without removing credentials or grants.
 
 Resume first publishes a pending receipt. One sole-connection transaction applies
 any pending schema steps and, in the same commit, removes
@@ -1905,38 +1899,50 @@ the detailed test boundaries.
 
 ### After an unclean stop or a storage failure
 
-This section is for the person who operates an installation. It explains why a
-controller can refuse to start after it was killed, how likely that is, and
-what the way out costs.
+On the integration branch, first restore reliable storage and restart the
+controller with the same database, state directory and witness. If it opens
+normally, leave the credentials and grants in place. If it refuses with
+`security_fence_recovery_required`, stop the controller and run
+`auth fence inspect` before deciding whether to resume. Inspection alone
+does not confirm a write. In the inspection result, `witness.phase` names
+the last recorded stage and `witness.reason` identifies a mismatch without
+exposing credential values. Check `witness.recovery` before taking action.
 
-Every write to a table the fence protects publishes a witness marked pending
-before the row changes. After the commit it publishes a confirmed witness.
-Such writes are routine. Each authentication with an agent or owner credential
-writes one, because it records when the credential was last used. So do each
-saved test run, claims and their renewals, sign-in and sessions in account
-mode, remote-worker contact and settings. The check of the installation token in
-`token` mode writes nothing protected.
+- `automatic` means the prepared record matches a committed transaction.
+  Inspection still reports `trusted: false` until confirmation. Follow
+  `nextStep: "start the controller"` and restart normally with the same paths.
+  Running `auth fence resume` would revoke credentials and grants.
+- `none` means the witness is current. Check the upgrade status if startup
+  still refuses access.
+- `explicit` means startup cannot finish an ordinary confirmation. Check
+  whether this is a pre-fence installation, an interrupted upgrade or a
+  restore before choosing the protected command.
 
-If the controller is stopped in a way it cannot catch between the two
-publications, the next start is refused with `security_fence_recovery_required`.
-The stops it cannot catch are `SIGKILL`, the kernel's out-of-memory killer,
-power loss, a kernel crash, and the service manager killing the process after
-its stop timeout (the generated systemd unit uses `TimeoutStopSec=15`). An
-ordinary stop is safe: `SIGTERM`, or a `systemctl stop` that finishes in time.
-The controller finishes the write and its confirmation first. Tests cover this.
+A protected write can be as routine as recording when an agent credential
+was last used, renewing a claim or saving a test run. During an ordinary
+write the controller records the next checkpoint in the witness before
+SQLite changes the first protected row. It records the expected final state
+just before commit. Only after SQLite commits does it confirm the result.
 
-How long the gap lasts was measured on one host, with 200 samples per case. It
-is about 5 milliseconds per protected write on an ext4 disk. The medians were
-4.6 ms for an authentication with a credential and 5.6 ms for a saved test run,
-and single samples reached 14 ms. On tmpfs it is under 1.2 ms. The next figure
-is an estimate, not a measurement. An installation that handles 30 credential
-authentications and 12 test-run saves a minute spends about 0.3% of its time
-inside the gap, so roughly one uncatchable stop in 300 would land there. Stops
-caused by memory pressure during heavy test activity are more likely to land
-there than a stop at a random moment. A slower or busier disk lengthens the
-gap.
+| Evidence on restart | What happens |
+| --- | --- |
+| A confirmed witness matches the database | Normal startup |
+| A prepared ordinary witness matches the new committed checkpoint and all continuity checks pass | Startup finishes confirmation and preserves the committed state |
+| Only the announcement survived, or the database still has the old checkpoint with an announcement or preparation | Startup refuses access and requires explicit recovery |
+| A legacy pending witness, a mismatched or damaged witness, or an unfinished recovery operation | Ordinary confirmation is unavailable. Follow the protected recovery procedure |
 
-The only supported way out of a refused start is `auth fence inspect`, then
+An old checkpoint can mean that SQLite rolled the transaction back. It can
+also mean someone restored a copy from before a committed revocation. After
+a crash the controller cannot tell these cases apart. Never replace or delete
+the witness to force a start.
+
+Automatic confirmation does not execute the interrupted request again.
+If the caller received no answer, inspect the outcome before retrying.
+For a keyed operation use the same identity, input and idempotency key.
+A retained completion can replay only after authorization succeeds again.
+See [idempotency records](#operation-idempotency-records-and-their-key-integration-branch).
+
+If explicit recovery is required, use `auth fence inspect`, then
 `auth fence resume --expect <preflight> --mode <token|open|better-auth>` with
 the controller stopped. The steps are in
 [Protected operator workflow](#protected-operator-workflow). Resume keeps
@@ -1969,18 +1975,11 @@ that should return, as described in
 [Protected operator workflow](#protected-operator-workflow), and each of them
 enrols a second factor again.
 
-A storage failure while the controller runs, such as no space left or an I/O
-error, can strike during one of these publications. It does not stop the
-process. From then on that process refuses every protected write and every
-protected read with `security_fence_pending`, also after space is free again.
-No caller is told that a write succeeded when its confirmation was not
-published. Restart the controller. What the restart finds depends on where the
-failure struck. If it struck before the pending witness was in place, which is
-the usual case when the disk is already full, nothing was changed and the start
-is admitted. If it struck after the pending witness was in place, the start is
-refused as described above and needs the resume, even when the row change
-itself was rolled back. This was tested with injected errors, not with a really
-full disk.
+A publication failure can leave the process running but unable to serve
+protected reads or writes (`security_fence_pending`). Freeing space does
+not clear that state. Restart after correcting the storage problem. A
+failed confirmation can leave an uncertain answer even when SQLite
+committed the change. The next process checks what actually survived.
 
 To reduce the risk:
 
@@ -1992,9 +1991,10 @@ To reduce the risk:
 - Before deciding anything about a failed start, run `auth fence inspect` to
   see whether it is this case.
 
-Planned, not delivered: the next breaking release is meant to recognise at
-start the state that follows a completed write, so that part of these stops no
-longer needs a resume. The state before the write stays refused.
+Timing estimates for the earlier two-publication protocol do not describe
+this build. A successful protected transaction now publishes three times.
+The interruption point and the surviving evidence determine whether
+quarantine is necessary.
 
 ## Verification status and known limitations
 
@@ -2042,11 +2042,10 @@ Release-candidate evidence, Linux x64 only:
   before native verification. Its production-composition tests passed on the
   same commit.
 
-- **Unclean stop during a protected write.** A stop the controller cannot
-  catch, or a storage failure, between the pending and the confirmed witness can
-  leave a refused start that only `auth fence resume` clears, and resume removes
-  all credentials and grants. No behaviour change is planned for this release.
-  See
+- **Unclean stop during a protected write.** On the integration branch only
+  a matching prepared ordinary commit qualifies for automatic confirmation.
+  Earlier interruptions can still require `auth fence resume`, which removes
+  credentials and grants. See
   [After an unclean stop or a storage failure](#after-an-unclean-stop-or-a-storage-failure).
 
 Not claimed: ASVS or other compliance, MFA hardware coverage, macOS or Windows

@@ -1,30 +1,10 @@
 import { z } from "zod";
 import { parseStrictProviderJson } from "../../modules/authentication";
-import { hash, hex, ownerSchema, policySchema, recordSchema, recordV1 } from "./security-fence-record";
+import { hash, preparedDigest, recordV1, witnessEnvelope as witness } from "./security-fence-record";
 
-// Format 3 only spans an ordinary transaction. Confirmation returns to the
-// existing format 1/2 checkpoint, preserving maintenance and upgrade receipts.
-// A confirmed checkpoint never nests another transaction.
-const announcement = z.object({
-  format: z.literal(3),
-  purpose: z.literal("ordinary"),
-  state: z.literal("announced"),
-  base: recordSchema,
-  nextEpoch: hex,
-  nonce: hex,
-}).strict();
-
-const preparation = announcement.extend({
-  state: z.literal("prepared"),
-  policy: policySchema,
-  owner: ownerSchema,
-  digest: hex,
-}).strict();
-
-const witness = z.object({
-  payload: z.union([recordSchema, z.discriminatedUnion("state", [announcement, preparation])]),
-  sha256: hex,
-}).strict();
+// The wire definitions are shared with the mounted writer and startup recovery
+// (`security-fence-record.ts`). Confirmation returns to the existing format 1/2
+// checkpoint, preserving maintenance and upgrade receipts.
 
 // Facts the caller observed without trusting the witness. `pendingOperation`
 // is the independently observed external maintenance, upgrade or restore
@@ -35,7 +15,6 @@ const observationSchema = recordV1.pick({
   pendingOperation: z.enum(["none", "maintenance", "upgrade", "restore"]),
 }).strict();
 
-type Prepared = z.infer<typeof preparation>;
 export type FenceObservation = z.infer<typeof observationSchema>;
 
 export type FenceRefusal =
@@ -55,16 +34,11 @@ function refuse(reason: FenceRefusal): FenceClassification {
 
 const pendingRefusal = { maintenance: "maintenance_pending", upgrade: "upgrade_pending", restore: "restore_pending" } as const;
 
-// Fixed order, including E0 and its receipt chain. The outer envelope checksum
-// and this tuple digest serve different purposes. Neither authenticates the UID.
-function preparedDigest(record: Prepared): string {
-  const { base, nextEpoch, nonce, policy, owner } = record;
-  return hash(["worktree-control/security-fence/ordinary/v3", base, nextEpoch, nonce, policy, owner]);
-}
-
 /**
  * Pure comparison of a protected witness with independently observed facts.
- * S1-1 has no startup caller. The caller observes every fact, including any
+ * Its callers are the ordinary admission check (`SecurityFence.inspect`, which
+ * accepts only `current`), operator inspection and startup recovery of a
+ * prepared E1 (`SecurityFence.recoverPrepared`). The caller observes every fact, including any
  * pending external operation, without reading it from the witness; this
  * function performs no I/O. A candidate still requires ownership, private
  * storage, image and durability checks and revalidation before any

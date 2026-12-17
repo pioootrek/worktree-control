@@ -8,8 +8,10 @@ status: "reference"
 # P(c): interrupted fence writes
 
 The owner accepted this design and the start of S1 on 2026-12-16
-([decision record](auth-phase-p-plan.md)). Recovery remains unmounted.
-It targets `integration/auth-unification`, baseline `fcaa3ea4`, schema 53.
+([decision record](auth-phase-p-plan.md)). The planning baseline was
+`fcaa3ea4`, schema 53 on `integration/auth-unification`. S1-2 introduced
+schema 54 in PR #192. S1-3 uses that schema for
+[ordinary recovery](architecture.md#transaction-epochs-schema-step-54-integration-branch-only).
 The accepted order is Knowledge reply `27a4e509-7d6f-41e3-aa6e-74f6444145dc`
 in task `040062b4-eaa3-4540-9e7a-ca6d32408179`. The incident and existing
 isolated measurements belong to task `13e00db3-b180-4734-b2c4-9f553cc26165`.
@@ -87,8 +89,8 @@ Other mismatches identify the field without returning its value.
 
 Only a matching confirmed checkpoint yields `current`. An exact prepared E1
 yields `prepared_candidate` and still requires independent checks and durable
-confirmation. These results remain internal. The mounted reader continues to
-reject format 3. No writer emits it in S1-1.
+confirmation. These results remain internal. In S1-1 and S1-2 the mounted
+reader rejected format 3. S1-3 uses it only for ordinary transactions.
 
 ## Protocol
 

@@ -2258,10 +2258,17 @@ synchronous.
   input differs, which signals the key change, not different input) or
   `outcome_unknown` until the record expires, never a fresh run. Rotation is
   replacing the file while the controller is stopped; there is no command.
-- **Recovery.** The quarantine (`auth fence resume`, also after a restore, at a
+- **Ordinary confirmation after a crash.** When startup verifies a prepared
+  committed epoch, it confirms that transaction without quarantining the
+  database. Normal repair and retention still apply. A live `completed`
+  record may replay its stored result after authentication, authorization,
+  fingerprint, resource and release checks. A surviving `started` record
+  becomes `unknown`. Never reconstruct completion from the business effect.
+  At schema 54 the idempotency table itself remains outside fence coverage.
+- **Explicit recovery.** The quarantine (`auth fence resume`, also after a restore, at a
   target of 53 or more) and `upgrade apply` at such a target turn every
   surviving record that is not `unknown` into `unknown` with one horizon and
-  delete expired ones. After any recovery a retry of a key that survived in the
+  delete expired ones. After either operation a retry of a key that survived in the
   recovered database answers `outcome_unknown` (or `idempotency_conflict`) until
   it expires: never a replay of a pre-recovery result, never a fresh run. A key
   first used after the restored snapshot was taken has no record there and runs

@@ -8,10 +8,15 @@ import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityM
  * What the operator runs after a fence command. A trusted fence (after a
  * successful establish or resume, or a no-op on a fence already trusted) is
  * not yet an ordinary start: the database still needs `upgrade inspect`, which
- * says "current" when nothing is left to do.
+ * says "current" when nothing is left to do. An inspection whose witness needs
+ * `automatic` recovery (an exact prepared candidate at the current schema with
+ * nothing pending) needs an ordinary start, which confirms it; the quarantine
+ * of `auth fence resume` stays the step of an explicit recovery only.
  */
-function nextStep(status: { trusted: boolean; establishmentAllowed: boolean }): string {
-  return status.trusted ? "upgrade inspect" : status.establishmentAllowed ? "auth fence establish" : "auth fence resume";
+function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; witness?: { recovery: string } }): string {
+  if (status.trusted) return "upgrade inspect";
+  if (status.witness?.recovery === "automatic") return "start the controller";
+  return status.establishmentAllowed ? "auth fence establish" : "auth fence resume";
 }
 
 /**
