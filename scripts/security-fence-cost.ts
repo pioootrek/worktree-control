@@ -102,7 +102,7 @@ async function child(size: { name: string; projects: number }, directory: string
       publicationsPerOperation: publications, fsyncsPerOperation: Math.round((counts.fsyncs - before.fsyncs) / operations * 100) / 100 };
   };
 
-  // Seed: a fresh store, then `projects` synthetic registrations (each audited) in one fenced outer transaction.
+  // Seed: a fresh store, then `projects` synthetic registrations in one fenced outer transaction.
   let handle = open();
   const connection = raw(handle.store);
   assert.equal(connection.pragma("synchronous", { simple: true }), 2, "the ordinary opening enforces synchronous=FULL");
@@ -119,7 +119,7 @@ async function child(size: { name: string; projects: number }, directory: string
   assert.equal(rows.projects, size.projects);
   assert.equal(witness().state, "confirmed");
 
-  // Fenced writes: a project registration (projects + audit) and an authentication policy save (settings + audit).
+  // Fenced writes: a project registration and an authentication policy save, each its own outer transaction.
   const writes: Record<string, Phase> = {};
   for (const operation of ["project registration", "authentication policy save"] as const) {
     const samples: number[] = [];
@@ -194,7 +194,7 @@ async function parent(): Promise<void> {
   const parentDirectory = costParent();
   const leftovers = () => fs.readdirSync(parentDirectory).filter(name => name.startsWith(PREFIX));
   const preexisting = new Set(leftovers());
-  const results: unknown[] = [];
+  const results: Array<Record<string, unknown>> = [];
   const filesystem = filesystemOf(parentDirectory);
   for (const size of SIZES) {
     const directory = fs.mkdtempSync(join(parentDirectory, PREFIX));
@@ -212,15 +212,21 @@ async function parent(): Promise<void> {
           if (code === 0) accept(stdout); else reject(new Error(`Cost child ${size.name} failed (${code ?? signal}): ${stderr.slice(-4000)}`));
         });
       });
-      results.push(JSON.parse(output.trim().split("\n").at(-1)!));
+      results.push(JSON.parse(output.trim().split("\n").at(-1)!) as Record<string, unknown>);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }
   const remaining = leftovers().filter(name => !preexisting.has(name));
   assert.deepEqual(remaining, [], "every private cost directory of this run is removed");
   const driver = createRequire(join(repository, "package.json"))("better-sqlite3/package.json") as { version: string };
+  // One bounded line per record: the environment, then each size's metadata and each of its phases.
   console.log("SECURITY_FENCE_COST " + JSON.stringify({ nodeVersion: process.version, betterSqlite3: driver.version, platform: `${process.platform}-${process.arch}`,
     directory: { choice: "nearest repository ancestor accepted by the private-path rule (not the OS temporary directory)", levelsAboveRepository: relative(parentDirectory, repository).split(sep).length }, filesystem, durability: "synchronous=FULL, WAL (the ordinary opening's setting)",
-    samples: SAMPLES, thresholds: "none asserted", cleanIsolation: { directoriesRemoved: true, oneChildPerSize: true }, results }));
+    samples: SAMPLES, thresholds: "none asserted", cleanIsolation: { directoriesRemoved: true, oneChildPerSize: true }, sizes: results.map(result => result.size) }));
+  for (const { writes, read, start, recoveringStart, ...meta } of results) {
+    console.log(`SECURITY_FENCE_COST_SIZE ${JSON.stringify(meta)}`);
+    const phases = { ...(writes as Record<string, unknown>), read, start, "recovering start": recoveringStart };
+    for (const [phase, value] of Object.entries(phases)) console.log(`SECURITY_FENCE_COST_PHASE ${JSON.stringify({ size: meta.size, phase, ...(value as object) })}`);
+  }
 }
 
 const index = process.argv.indexOf("--child");
