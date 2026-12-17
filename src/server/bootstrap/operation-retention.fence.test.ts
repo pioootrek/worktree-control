@@ -125,7 +125,7 @@ function writes(target: Owner, published: ReturnType<typeof publications>) {
   const log: Array<{ write: string; outcome: string; published: string[]; active: number }> = [];
   const store = target.idempotency as IdempotencyStore;
   const wrap = <A extends unknown[]>(name: "put" | "release", label: (...args: A) => string) => {
-    const original = (store[name] as (...args: A) => void).bind(store);
+    const original = (store[name] as unknown as (...args: A) => void).bind(store);
     vi.spyOn(store, name).mockImplementation(((...args: A) => {
       const before = published.log.length, active = target.store.admissionSnapshot().coreActive;
       let outcome = "ok";
