@@ -1,24 +1,37 @@
-// Trusted fixture wrapper only (installed-artifact acceptance, S1-3): run the installed CLI with one
-// test-only security-fence fault. Production code has no hook; this process patches `node:fs` and the
-// installed better-sqlite3 before it loads the installed entry point. Node built-ins and the installed
-// package only: the CI acceptance job has no repository node_modules.
+// Trusted fixture preload only (installed-artifact acceptance, S1-3): arm one test-only security-fence
+// fault in one installed CLI process. Production code has no hook. The parent runs the installed CLI
+// itself as the Node entry point and preloads this module only in a faulted child:
 //
-// input (argv[2], JSON): { packageRoot, args, evidence, fault, idempotencyKey? }
+//   node --import <this file's URL> <packageRoot>/dist/cli/index.js --wtc-fixture-fence-fault=<JSON> ...cliArgs
+//
+// This module removes its fixture-only argument from process.argv before the CLI's own module runs, so
+// the CLI parses exactly the arguments an uninstrumented run gets. It patches `node:fs` and the installed
+// better-sqlite3 (loaded from the installed package, never this repository) before the CLI loads them.
+// Node built-ins and the installed package only: the CI acceptance job has no repository node_modules.
+//
+// fixture JSON: { packageRoot, evidence, fault, idempotencyKey? }; no secrets.
 //   fault "lost-confirmation": a TEMP trigger on this process's own writable connection (never persisted)
 //     arms the fault when the completion of `idempotencyKey` updates its operation_idempotency record to
 //     `completed`, and touches the existing fenced `authentication` settings row in that same transaction
 //     without changing it. The fence then announces and prepares E1 and COMMITs; the publication of the
 //     confirmed witness that follows fails once, before its rename. Nothing else is changed.
-//   fault "kill-after-announcement": SIGKILL this process right after the first announced witness is
-//     durably renamed into place, inside the fenced transaction and before its COMMIT.
-// `evidence` receives one JSON line per fault that actually fired, so the parent can prove it hit.
+//   fault "kill-after-announcement": SIGKILL this process right after the rename that publishes the first
+//     announced witness, before the fsync of the witness directory that follows that rename. Where the
+//     command's own work stood at that moment is not inferred here: the parent proves from the database
+//     that nothing committed (the checkpoint stayed at E0 and the settings row is unchanged).
+// `evidence` receives one JSON line per fault step that actually ran, so the parent can prove it hit.
 import fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
-const input = JSON.parse(process.argv[2]);
+const FLAG = "--wtc-fixture-fence-fault=";
+if (typeof process.argv[2] !== "string" || !process.argv[2].startsWith(FLAG)) throw new Error("Fixture fault input missing.");
+const input = JSON.parse(process.argv[2].slice(FLAG.length));
+process.argv.splice(2, 1);
 if (!["lost-confirmation", "kill-after-announcement"].includes(input.fault)) throw new Error("Unknown fixture fault.");
+if (typeof input.packageRoot !== "string" || typeof input.evidence !== "string") throw new Error("Fixture paths.");
+// Only the installed CLI of the named package may run under this preload.
+if (fs.realpathSync(process.argv[1]) !== fs.realpathSync(join(input.packageRoot, "dist/cli/index.js"))) throw new Error("Fixture entry point is not the installed CLI.");
 const append = fs.appendFileSync, rename = fs.renameSync, read = fs.readFileSync;
 const record = entry => append(input.evidence, `${JSON.stringify({ pid: process.pid, ...entry })}\n`, { mode: 0o600 });
 const WITNESS = "/state.sqlite3.security/witness.json";
@@ -35,6 +48,7 @@ fs.renameSync = function renameSync(from, to) {
   }
   rename(from, to);
   if (input.fault === "kill-after-announcement" && state === "announced" && fired === 0) {
+    // Renamed into place; the witness directory's fsync has not run yet.
     fired++;
     record({ fault: input.fault, publication: state, renamed: true });
     process.kill(process.pid, "SIGKILL");
@@ -64,7 +78,3 @@ if (input.fault === "lost-confirmation") {
     return prepare.call(this, source);
   };
 }
-
-const cli = join(input.packageRoot, "dist/cli/index.js");
-process.argv = [process.execPath, cli, ...input.args];
-await import(pathToFileURL(cli));

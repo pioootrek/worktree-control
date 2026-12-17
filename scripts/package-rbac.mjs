@@ -166,8 +166,14 @@ async function stop() {
   children.delete(child); assert.equal(child.exitCode, 0, "Packaged controller must drain and exit normally.");
 }
 const observe = read => { const database = new native.Database(join(directoryArgs[1], "state.sqlite3"), { readonly: true }); try { return read(database); } finally { database.close(); } };
-/** The trusted fixture wrapper that arms one test-only fence fault in an installed CLI process (S1-3). */
-const FENCE_FAULT = join(import.meta.dirname, "package-installed-fence-fault.mjs");
+/** The trusted fixture preload that arms one test-only fence fault in an installed CLI process (S1-3). */
+const FENCE_FAULT = pathToFileURL(join(import.meta.dirname, "package-installed-fence-fault.mjs")).href;
+/**
+ * Node arguments that run the installed CLI `cli` itself as the entry point with the fault preloaded. The
+ * fixture-only argument right after the entry point is removed by the preload before the CLI parses its own.
+ */
+const faultedNodeArgs = (cli, packageRoot, fault, args) =>
+  ["--import", FENCE_FAULT, cli, `--wtc-fixture-fence-fault=${JSON.stringify({ ...fault, packageRoot })}`, ...args];
 /** The fence's witness: its private file, and the payload it holds. */
 const witnessFile = () => join(directoryArgs[1], "state.sqlite3.security", "witness.json");
 const witnessPayload = async () => JSON.parse(await readFile(witnessFile(), "utf8")).payload;
@@ -177,7 +183,7 @@ const witnessIdentity = value => ({ format: value.format, binding: value.binding
 const checkpointEpoch = () => observe(db => db.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").get().epoch);
 /** The witness classification an inspection reports, without its other fields. */
 const classification = inspected => ({ phase: inspected.witness?.phase, reason: inspected.witness?.reason, recovery: inspected.witness?.recovery });
-/** The lines the fault wrapper appended, one per fault step that actually ran, without the process id. */
+/** The lines the fault preload appended, one per fault step that actually ran, without the process id. */
 async function faultEvidence(path) {
   let text; try { text = await readFile(path, "utf8"); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
   return text.trim().split("\n").filter(Boolean).map(line => { const { pid, ...entry } = JSON.parse(line); assert.equal(typeof pid, "number"); return entry; });
@@ -207,9 +213,9 @@ async function killController() {
   await wait(() => child.exitCode !== null || child.signalCode !== null, 15_000);
   children.delete(child); assert.equal(child.signalCode, "SIGKILL");
 }
-/** One offline CLI command through the fault wrapper; returns how it ended and its bounded output. */
+/** One offline installed CLI command with the fault preloaded; returns how it ended and its bounded output. */
 async function faultedCommand(fault, args) {
-  const child = spawn(process.execPath, [FENCE_FAULT, JSON.stringify({ ...fault, packageRoot: currentRoot, args: [...args, ...directoryArgs] })], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, faultedNodeArgs(currentCli, currentRoot, fault, [...args, ...directoryArgs]), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let stdout = "", stderr = "", forced = false;
   child.stdout.on("data", chunk => { stdout = (stdout + chunk).slice(-65536); }); child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-65536); });
@@ -230,8 +236,8 @@ let repositories = null;
 /** Every caller and surface that read the real repositories, and whether it was permitted. */
 const repositoryEvidence = [];
 /**
- * Starts the controller (`fault` omitted: the installed CLI itself, uninstrumented). With `fault`, the
- * same arguments run through the trusted fixture wrapper package-installed-fence-fault.mjs, which arms
+ * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
+ * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
  * one test-only security-fence fault in that process only; see there.
  */
 async function start(cli = currentCli, assets = currentRoot, fault) {
@@ -250,7 +256,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
   }
   const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
     "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
-  const child = spawn(process.execPath, fault ? [FENCE_FAULT, JSON.stringify({ ...fault, packageRoot: assets, args })] : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   controller = child; children.add(child); let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-65536); });
   await wait(async () => { assert.equal(child.exitCode, null, "Packaged controller exited before readiness."); try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
@@ -739,7 +745,7 @@ const fenceRecovery = {};
 /**
  * S1-3 on the installed package, uninstrumented first. A control: a keyed thread write through the private
  * socket completes, replays the same answer and leaves a confirmed witness. Then one installed flow:
- * the same kind of write in a controller started through the fault wrapper, whose TEMP trigger (this
+ * the same kind of write in an installed controller started with the fault preload, whose TEMP trigger (this
  * process only, this key only) makes the completion of the idempotency record touch the fenced
  * authentication settings row without changing it, and whose publication of the confirmed witness fails
  * once. operation_idempotency gains its own fence only in S1-4, so the trigger supplies a fenced effect in
@@ -837,10 +843,12 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   });
 }
 /**
- * S1-3: a kill inside a fenced write, after its announcement and before its COMMIT, through the fault
- * wrapper around the installed offline CLI. The witness stays announced over E0 (the token write never
- * committed); every ordinary opening refuses it, inspection publishes nothing, and only the explicit
- * resume and upgrade recover. Run last: the resume quarantines authority.
+ * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
+ * right after the rename that publishes its first announced witness, before that directory's fsync. Which
+ * statement the command had reached is not inferred; the database proves that nothing committed. The witness
+ * stays announced over E0 (the checkpoint and the settings row are unchanged); every ordinary opening refuses
+ * it, inspection publishes nothing, and only the explicit resume and upgrade recover. Run last: the resume
+ * quarantines authority.
  */
 async function interruptedWriteAcceptance({ maintenanceBackups }) {
   const settings = () => observe(db => db.prepare("SELECT value_json, updated_at FROM controller_settings WHERE key='authentication'").get());
