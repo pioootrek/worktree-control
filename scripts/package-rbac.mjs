@@ -799,7 +799,9 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   await step("s1-3-inspection-reports-prepared-and-publishes-nothing", async () => {
     const files = await sourceFiles();
     for (let attempt = 0; attempt < 2; attempt++) {
-      assert.deepEqual(classification(await json(currentCli, ["auth", "fence", "inspect"])), { phase: "prepared", reason: null, recovery: "automatic" });
+      const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
+      assert.deepEqual(classification(inspected), { phase: "prepared", reason: null, recovery: "automatic" });
+      assert.equal(inspected.nextStep, "start the controller", "Automatic recovery is an ordinary start, never the quarantine of auth fence resume.");
     }
     assert.deepEqual(await sourceFiles(), files, "Inspection publishes and writes nothing.");
     fenceRecovery.inspection = { inspections: 2, phase: "prepared", recovery: "automatic", published: false };

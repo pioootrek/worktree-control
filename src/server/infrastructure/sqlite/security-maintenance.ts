@@ -196,7 +196,7 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
     // The operator's inspection also names the witness's phase, the refusal and the recovery it needs, as
     // bounded categories; it writes nothing. Establish and resume return the status without it.
-    if (command.action === "inspect") return {...status, witness: SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version)};
+    if (command.action === "inspect") return {...status, witness: SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version)};
     if (command.expect !== status.preflight) throw new SecurityFenceError("security_fence_preflight_changed");
     // No incomplete move or operation may be acknowledged by this path. An executing
     // handoff is allowed only after the durable restore journal verifies its move.

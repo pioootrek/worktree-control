@@ -15,8 +15,10 @@ import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { SecurityFence, securityFenceRoot } from "./security-fence";
-import { hash, preparedDigest, type OrdinaryPreparation } from "./security-fence-record";
+import { confirmedFromPrepared, hash, preparedDigest, witnessPayloadSchema, type OrdinaryPreparation } from "./security-fence-record";
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
+import { runSecurityFenceCommand } from "../../../cli/security-fence";
+import { runUpgradeCommand, upgradeErrorBody } from "../../../cli/upgrade";
 
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
@@ -481,4 +483,196 @@ describe("real crashes at every publication and COMMIT boundary", () => {
     expect(readFileSync(witnessFile(f.path))).toEqual(confirmed);
     expect(rows(f.path, "child-revoked")).toBe(1);
   }, 60_000);
+});
+
+/** The backups module's restore handoff record, as it writes one (format 1), in `state`; the fence reads it without that module. */
+function writeHandoff(path: string, state: string, operationId = "6f1d2c3b-4a59-4e68-8f7a-0b1c2d3e4f50") {
+  const directory = `${path}.backup-operations`;
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const payload = { format: 1, actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" }, operationId,
+    createdAt: "2026-12-17T00:00:00.000Z", state, authentication: null, local: true };
+  writeFileSync(join(directory, "handoff.json"), JSON.stringify({ payload, sha256: hash(payload) }), { mode: 0o600 });
+}
+/** Runs `change` at the recovery's `nth` image stamp of the database: 1 is its observation, 2 its check immediately before the write. */
+function atImageStamp(path: string, nth: 1 | 2, change: () => void) {
+  const lstat = fs.lstatSync;
+  let stamps = 0;
+  vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean }) => {
+    if (String(file) === path && options?.bigint && ++stamps === nth) change();
+    return lstat(file, options as never);
+  }) as never);
+}
+/** The JSON a CLI command wrote. */
+async function cli(run: (write: (line: string) => void) => Promise<void>): Promise<Record<string, unknown>> {
+  const lines: string[] = [];
+  await run(line => lines.push(line));
+  return JSON.parse(lines.join("\n")) as Record<string, unknown>;
+}
+const fenceInspect = (paths: AppPaths) => cli(write => runSecurityFenceCommand(["fence", "inspect"], paths, write));
+const upgradeInspect = (paths: AppPaths) => cli(write => runUpgradeCommand(["upgrade", "inspect"], paths, write, { applicationVersion: "0.0.0-fixture" }));
+async function upgradeApplyRefusal(f: Installation): Promise<Record<string, unknown>> {
+  try { await runUpgradeCommand(["upgrade", "apply", "--expect", "0".repeat(64), "--backup-dir", join(f.root, "backups")], f.paths, () => undefined, { applicationVersion: "0.0.0-fixture" }); }
+  catch (error) { return upgradeErrorBody(error); }
+  throw new Error("upgrade apply was expected to refuse");
+}
+
+describe("operator guidance for a prepared E1", () => {
+  it("names the ordinary start for automatic recovery in auth fence inspect, upgrade inspect and upgrade apply, and writes nothing", async () => {
+    const f = installation(), prepared = commitUnconfirmed(f), bytes = readFileSync(witnessFile(f.path));
+    expect(await fenceInspect(f.paths)).toMatchObject({ trusted: false, code: "security_fence_recovery_required",
+      witness: { phase: "prepared", reason: null, recovery: "automatic" }, nextStep: "start the controller" });
+    expect(await upgradeInspect(f.paths)).toMatchObject({ state: "fenced", nextStep: "start the controller" });
+    expect(await upgradeApplyRefusal(f)).toMatchObject({ code: "upgrade_wrong_state", nextStep: "start the controller", state: "fenced" });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(existsSync(join(f.root, "backups"))).toBe(false);
+    // The ordinary start the guidance names confirms it; after it a trusted fence points to the upgrade, which is current.
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+    expect(await fenceInspect(f.paths)).toMatchObject({ trusted: true, nextStep: "upgrade inspect" });
+    expect(await upgradeInspect(f.paths)).toMatchObject({ state: "current", nextStep: "none" });
+  });
+
+  it("keeps the explicit recovery for a refused prepared witness and for one a pending restore handoff holds", async () => {
+    for (const refusal of ["policy", "restore_pending"] as const) {
+      const f = installation();
+      commitUnconfirmed(f);
+      if (refusal === "policy") rewrite(f.path, payload => { payload.policy = { ...payload.policy!, generation: payload.policy!.generation + 1 }; });
+      else writeHandoff(f.path, "requested");
+      const bytes = readFileSync(witnessFile(f.path));
+      expect(await fenceInspect(f.paths)).toMatchObject({ trusted: false, witness: { phase: "prepared", reason: refusal, recovery: "explicit" }, nextStep: "auth fence resume" });
+      expect(await upgradeInspect(f.paths)).toMatchObject({ state: "fenced", nextStep: "auth fence resume" });
+      expect(await upgradeApplyRefusal(f)).toMatchObject({ code: "upgrade_wrong_state", nextStep: "auth fence resume", state: "fenced" });
+      expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    }
+  });
+});
+
+describe("what startup recovery observes and keeps", () => {
+  it("never lets an inspection-only owner recover, even under a real controller lock", () => {
+    const f = installation();
+    commitUnconfirmed(f);
+    const bytes = readFileSync(witnessFile(f.path)), lock = acquireControllerLock(f.paths.controllerLockPath);
+    try {
+      expect(() => new OwnedSqliteDatabase(f.paths.databasePath, false, undefined, { inspectOnly: true, ordinary: true, recovery: { controllerLock: lock } }))
+        .toThrow("An inspection-only owner never recovers a prepared witness.");
+      expect(() => new OwnedSqliteDatabase(f.paths.databasePath, false, undefined, { inspectOnly: true, recovery: { controllerLock: lock } }))
+        .toThrow("An inspection-only owner never recovers a prepared witness.");
+    } finally { lock.release(); }
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    // Nothing was taken: the ordinary start recovers.
+    expect(start(f.paths)).toBe("admitted");
+  });
+
+  it.each(["requested", "maintenance", "executing"])("refuses a prepared E1 while a restore handoff is %s, publishes nothing, and recovers once it is finished", state => {
+    const f = installation(), prepared = commitUnconfirmed(f);
+    writeHandoff(f.path, state);
+    const bytes = readFileSync(witnessFile(f.path));
+    expect(start(f.paths)).toEqual(refused("restore_pending"));
+    expect(() => new SqliteStateStore(f.paths.databasePath)).toThrowError(expect.objectContaining({ code: "security_fence_recovery_required",
+      diagnostic: { phase: "admission", reason: "restore_pending", commit: "none" } }));
+    expect(maintainSecurityFence(f.paths, { action: "inspect" })).toMatchObject({ trusted: false, witness: { phase: "prepared", reason: "restore_pending", recovery: "explicit" } });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    writeHandoff(f.path, "interrupted");
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  it("refuses as changed a restore handoff rewritten with the same operation between the observation and the write", () => {
+    const f = installation(), prepared = commitUnconfirmed(f);
+    writeHandoff(f.path, "interrupted");
+    const bytes = readFileSync(witnessFile(f.path));
+    atImageStamp(f.path, 2, () => writeHandoff(f.path, "failed"));
+    const outcome = start(f.paths);
+    vi.restoreAllMocks();
+    expect(outcome).toEqual({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "changed", commit: "none" } });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  it("admits nothing in the same opening when the witness changed during recovery, even to the confirmed record the admission would accept", () => {
+    const f = installation(), prepared = commitUnconfirmed(f);
+    const confirmed = witnessPayloadSchema.parse(confirmedFromPrepared(prepared as unknown as OrdinaryPreparation));
+    const substituted = JSON.stringify({ payload: confirmed, sha256: hash(confirmed) });
+    atImageStamp(f.path, 1, () => writeFileSync(witnessFile(f.path), substituted));
+    const outcome = start(f.paths);
+    vi.restoreAllMocks();
+    expect(outcome).toEqual({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "changed", commit: "none" } });
+    // Nothing was published over the substituted bytes.
+    expect(readFileSync(witnessFile(f.path), "utf8")).toBe(substituted);
+  });
+
+  it("keeps a transient read error of the recovery as the refusal's reason and cause, and a later start recovers", () => {
+    const f = installation(), prepared = commitUnconfirmed(f), bytes = readFileSync(witnessFile(f.path));
+    atImageStamp(f.path, 1, () => { throw Object.assign(new Error("fixture transient read"), { code: "EIO" }); });
+    const outcome = opening(f.paths);
+    vi.restoreAllMocks();
+    expect(failure(outcome)).toEqual({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "unreadable", commit: "none" },
+      cause: expect.objectContaining({ message: "fixture transient read" }) });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+});
+
+describe("the image between the last statement and the preparation", () => {
+  it.each(["database", "wal"])("refuses the preparation after the %s at the pathname changed after the last statement, and nothing commits", kind => {
+    const f = installation();
+    let error: unknown;
+    try {
+      f.db.transaction(() => {
+        f.db.prepare(principal("gap")).run();
+        // Byte-identical in place at the same inode, or the WAL replaced by a byte-identical copy.
+        if (kind === "database") writeFileSync(f.path, readFileSync(f.path));
+        else { const wal = `${f.path}-wal`, copy = `${wal}.copy`; copyFileSync(wal, copy); fs.renameSync(copy, wal); }
+      })();
+    } catch (caught) { error = caught; }
+    expect(failure(error)).toMatchObject({ code: "security_fence_pending", diagnostic: { phase: "prepare", reason: "witness_changed", commit: "not_committed" } });
+    expect(payloadOf(f.path)).toMatchObject({ format: 3, state: "announced" });
+    f.close();
+    expect(rows(f.path, "gap")).toBe(0);
+  });
+
+  it("accounts for the cache spills of a single write statement and of a transaction's last statement before preparing", () => {
+    const f = installation();
+    f.db.pragma("cache_size=2");
+    const spill = (prefix: string) => f.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200)
+      INSERT INTO remote_principals(id,kind,status) SELECT printf('${prefix}-%d-%s',i,hex(randomblob(1000))),'agent','revoked' FROM n`).run();
+    spill("single");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed" });
+    f.db.transaction(() => { f.db.prepare(principal("before-spill")).run(); spill("last"); })();
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed" });
+    f.close();
+    for (const prefix of ["single", "last"]) expect(reader(f.path, db => db.prepare("SELECT count(*) FROM remote_principals WHERE id LIKE ?").pluck().get(`${prefix}-%`))).toBe(200);
+  });
+
+  it.each([["an outermost read", "outer"], ["a nested read", "nested"], ["a nested read the transaction caught", "caught"]] as const)(
+    "keeps the first failure when the image stamp after %s fails", (_label, shape) => {
+      for (const statementFails of [false, true]) {
+        const f = installation(), prototype = statementPrototype(), get = prototype.get as (...parameters: unknown[]) => unknown, lstat = fs.lstatSync;
+        const sql = statementFails ? "SELECT json_extract('fixture is not json','$')" : "SELECT 'fixture stamp probe'";
+        let armed = false;
+        vi.spyOn(prototype, "get").mockImplementation(function (this: Database.Statement, ...parameters: unknown[]) {
+          if (this.source === sql) armed = true;
+          return get.apply(this, parameters);
+        } as never);
+        vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: { bigint?: boolean }) => {
+          if (armed && String(file) === f.path && options?.bigint) { armed = false; throw Object.assign(new Error("fixture stamp fault"), { code: "EIO" }); }
+          return lstat(file, options as never);
+        }) as never);
+        let error: unknown;
+        try {
+          if (shape === "outer") f.db.prepare(sql).get();
+          else f.db.transaction(() => { if (shape === "nested") f.db.prepare(sql).get(); else try { f.db.prepare(sql).get(); } catch { /* The body goes on. */ } })();
+        } catch (caught) { error = caught; }
+        vi.restoreAllMocks();
+        const stampFault = expect.objectContaining({ message: "fixture stamp fault" });
+        if (shape === "caught") expect(failure(error)).toMatchObject({ code: "security_fence_pending", cause: stampFault });
+        else if (statementFails) { expect(error).toBeInstanceOf(Error); expect((error as Error).message).toMatch(/malformed JSON/); expect((error as { code?: unknown }).code).not.toBe("security_fence_pending"); }
+        else expect(failure(error)).toMatchObject({ code: "security_fence_pending", cause: stampFault });
+        // Either way the fence latched: nothing more runs on this owner.
+        expect(() => f.db.prepare("SELECT 1").get()).toThrowError(expect.objectContaining({ code: "security_fence_pending" }));
+        f.close();
+      }
+    });
 });

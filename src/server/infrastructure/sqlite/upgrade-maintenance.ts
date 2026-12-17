@@ -108,7 +108,19 @@ function recognize(path: string, database: Database.Database, schemaVersion: num
   // A confirmed witness with an earlier recovery receipt is trusted like any
   // other: `SecurityFence.preflight` decides trust, and nothing here refines it.
   const state = upgradeState(fence, marker, schemaVersion, target);
-  return { state, nextStep: UPGRADE_NEXT_STEP[state], schemaVersion, target, preflight: fence.preflight, marker, appliedPlan };
+  return { state, nextStep: fencedStep(path, database, schemaVersion, target, state), schemaVersion, target, preflight: fence.preflight, marker, appliedPlan };
+}
+/**
+ * The next step of a state. A fenced database whose witness is an exact
+ * prepared candidate that the next ordinary start confirms (inspection's
+ * `automatic` recovery: no pending restore, handoff or upgrade, the current
+ * schema with a complete marker) needs that start, never the quarantine of
+ * `auth fence resume`; every other fenced state keeps the explicit recovery.
+ * The inspection is read-only and never throws.
+ */
+function fencedStep(path: string, database: Database.Database, schemaVersion: number, target: number, state: UpgradeState): UpgradeNextStep {
+  if (state === "fenced" && SecurityFence.inspectWitness(path, database, schemaVersion, target).recovery === "automatic") return "start the controller";
+  return UPGRADE_NEXT_STEP[state];
 }
 /**
  * The supported sources of an upgrade to step 53 or above are the released 49
