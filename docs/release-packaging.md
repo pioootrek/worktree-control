@@ -157,6 +157,17 @@ exact CI artifacts instead of packing the checkout; the CI job
 `dist/rbac-artifacts/acceptance-<baseline>.json` unless `--report` is given. A
 schema-43 result does not prove an upgrade from the public `0.1.1` release.
 
+On the integration branch, `evidence.operatorProvenance` records the
+reserved author checks, upgrade decisions to create or retain the row,
+preservation of earlier history and the results for each access path.
+In open, token and account mode, the private socket and connected CLI
+record `operator` with `local_socket`. The offline CLI records `local_lock`
+and refuses a keyed write before any effect. Each successful write must
+match the returned author, the stored thread and exactly one creation
+event. A replay between the socket and CLI keeps that event. API and MCP
+installation requests keep `none` in open mode and `installation_token`
+in token mode. A project role named `operator` gives no local identity.
+
 On the integration branch, both baselines also exercise interrupted writes.
 The `fenceRecovery` report records an ordinary keyed write as a control,
 then a lost confirmation and a restart. The fixture observes the chosen
@@ -173,13 +184,15 @@ the blocked controller returns `unexpected_failure` and changes nothing.
 Two offline inspections leave the prepared witness intact. The installed
 controller then starts without the fixture, confirms the committed checkpoint
 and retains authority. The same operator, key and input return the original
-thread without extending the record's expiry. Changed input and unauthorized
-callers are refused.
+thread without extending the record's expiry. The `fenceRecovery` report
+tracks `operator` and `local_socket` through the lost confirmation and the
+restart. Changed input and unauthorized callers are refused.
 
 The explicit restore case keeps both completed keys in the snapshot.
 Quarantine drops their retained results and marks both outcomes `unknown`.
 After upgrade and restart the same request returns HTTP 409 with reason
-`previous_attempt_outcome_unknown` and creates no second thread. A separate
+`previous_attempt_outcome_unknown` and creates no second thread. The two
+original threads and their creation events retain their authors. A separate
 interruption during a token command leaves only an announcement and the old
 checkpoint. Both startup and offline status refuse access until explicit
 recovery and upgrade.
