@@ -1543,6 +1543,41 @@ authorization and transport. Each changing call must publish three witnesses
 and advance the checkpoint. A retained read must leave the checkpoint
 unchanged with no publication or file synchronization.
 
+### Operator authorship, schema step 56 (integration branch only)
+
+Step 56 reserves the active `remote_principals` row with ID and kind
+`operator`. It rebuilds that table and `knowledge_history` inside the schema
+transaction. The history constraint pairs the reserved ID exclusively with
+`local_socket` or `local_lock`. Other authors keep their existing methods.
+The rebuild copies row IDs and foreign keys, restores the history sequence
+and re-creates the indexes and triggers, including the step-54 fence triggers
+on principals. Schema inspection checks the rebuilt definitions and the
+additional guards against the versioned schema.
+
+On a fresh installation the schema transaction inserts the author before it
+restores the triggers. On an existing installation, structural migration can
+leave the row absent while the upgrade marker is `pending`. The last upgrade
+domain, `operator`, runs after project mapping and the authority reset. It
+accepts no decisions. Its review reports `principal: "create"` with one
+`create_operator_principal` act, or `principal: "present"` with no act after
+quarantine of a database that already contains the reserved author. A
+`complete` marker requires exactly one valid row. Ordinary startup never
+creates a missing author.
+
+The identity and remote account readers exclude the reserved author. Generic
+identity writers reject a reserved principal with `reserved_operator_principal`.
+SQLite guards also protect the row against replacement, revocation and
+deletion and reject references from credentials, provider subjects, roles,
+grants, memberships, leases and workers. A project role named `operator`
+remains available to real accounts. The [operator plan](auth-phase-p-operator-plan.md)
+distinguishes historical authorship, live local authority and trusted
+requesters recorded by the operations module.
+
+The migration itself rejects a conflicting ID as `operator_principal_collision`.
+The offline commands check for the conflict before migration so they can
+report it before writing a plan, taking a backup or publishing a witness.
+See [upgrade refusals](authentication.md#operator-id-collisions).
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The
@@ -1632,7 +1667,8 @@ and refuses links and unknown entries.
    "already applied" and change nothing. An earlier plan for a lower target is
    not already applied at a higher one: it is not the plan inspect wrote there. Refuse
    every other state with its next step.
-3. Check owner continuity.
+3. Reject a completed intermediate build or a reserved operator ID collision,
+   then check owner continuity.
 4. Read the plan. Refuse it when it is missing or malformed, when its hash
    differs from `--expect`, when its binding names another database, when its
    base differs from the current preflight, or when its steps differ from the

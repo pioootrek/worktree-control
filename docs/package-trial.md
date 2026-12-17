@@ -351,7 +351,10 @@ The upgrade is a one-way reset of the old authorization model:
   and their IDs, provider accounts, passwords and factors, registered
   projects, Knowledge and its history.
 - **Added.** One `admin` grant on the installation for the single active
-  owner, in the new grants table. Nothing reads that table yet.
+  owner, in the new grants table. The upgrade also creates the reserved
+  local author `operator` if absent. This author has no grants or credentials.
+  If the ID already belongs to an account, stop and follow the
+  [collision guidance](authentication.md#operator-id-collisions).
 
 After the upgrade you issue credentials and grant access again.
 

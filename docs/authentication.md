@@ -684,6 +684,25 @@ integration build completed at schema 50 through 55 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
+### Operator ID collisions
+
+Schema 56 reserves the principal ID `operator` for local authorship.
+`upgrade inspect` tells you whether the upgrade will create this author or
+keep the existing reserved row. There is no decision to supply for it.
+The upgrade keeps all previous author labels, including `installation` with
+method `none`.
+
+If an older database already uses that ID, stop the upgrade. In the
+upgrade-needed state, `upgrade inspect` and `upgrade apply` refuse with
+`upgrade_operator_collision`. Fence establishment and recovery refuse the
+conflict with `security_fence_operator_collision`. Neither command family
+renames or converts an account. Keep the original database and its witness
+together and retain the backup. Resolve the ID conflict through a reviewed
+migration before starting again. Editing the live tables or deleting the
+witness can invalidate the security checkpoint.
+
+### Ordinary admission
+
 Every ordinary opening (the controller, the service and `service install`, and
 the offline `auth`, `auth provider`, `identity`, `knowledge`, `project`,
 `doctor`, `config mcp`, `remote-verification` and project export and import
