@@ -319,9 +319,11 @@ other one before it writes anything:
 | Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
 
-On an interrupted ordinary write, startup may finish confirmation before
-admission when the prepared checkpoint and committed database match exactly.
-This keeps credentials and grants intact. The old checkpoint after a crash
+After an interrupted ordinary write, check `auth fence inspect` for
+`witness.recovery: "automatic"` and `nextStep: "start the controller"`.
+In this case, startup can finish confirmation before admission because the
+prepared checkpoint and committed database match exactly. This keeps
+credentials and grants intact. The old checkpoint after a crash
 still requires recovery. See [restart outcomes](authentication.md#after-an-unclean-stop-or-a-storage-failure).
 
 A fence refusal always wins: a rolled-back, restored or pending database goes

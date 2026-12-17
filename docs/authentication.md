@@ -662,7 +662,10 @@ start. An installation's database is in one of four states:
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
-before admitting a current installation. This never changes the schema.
+before admitting a current installation. Until then, `upgrade inspect` reports
+`fenced` with `nextStep: "start the controller"`. In this case restart normally
+with the same paths. Running `upgrade apply` would fail with
+`upgrade_wrong_state`. Confirmation never changes the schema.
 
 A fresh installation is created at schema 54 with the marker `complete`. A
 schema-54 database without a marker row is corrupt and refused by the database
@@ -674,8 +677,8 @@ before any plan or backup: such a database is disposable.
 Every ordinary opening (the controller, the service and `service install`, and
 the offline `auth`, `auth provider`, `identity`, `knowledge`, `project`,
 `doctor`, `config mcp`, `remote-verification` and project export and import
-commands) runs the admission check before it writes anything. A fence refusal
-wins over `upgrade_required`. One exception: with a restore handoff pending,
+commands) checks admission before ordinary database writes. A fence refusal
+takes precedence over `upgrade_required`. With a restore handoff pending,
 `service install` does not open the database, so it proceeds, issues no token
 and starts the service; that start completes the restore and is then refused
 until `auth fence resume` and the upgrade. The refusal is printed as one JSON
@@ -1906,7 +1909,9 @@ the last recorded stage and `witness.reason` identifies a mismatch without
 exposing credential values. Check `witness.recovery` before taking action.
 
 - `automatic` means the prepared record matches a committed transaction.
-  Restart normally with the same paths. Leave `auth fence resume` unused.
+  Inspection still reports `trusted: false` until confirmation. Follow
+  `nextStep: "start the controller"` and restart normally with the same paths.
+  Running `auth fence resume` would revoke credentials and grants.
 - `none` means the witness is current. Check the upgrade status if startup
   still refuses access.
 - `explicit` means startup cannot finish an ordinary confirmation. Check

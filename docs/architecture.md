@@ -1488,8 +1488,12 @@ syncs its private directory.
 Before normal admission, an ordinary opening holding both ownership locks
 can finish step 3. It needs the exact prepared epoch, matching final policy
 and owner, the original installation, path, file and restore bindings, and
-no outstanding maintenance, upgrade or restore. It rechecks the inspected
-state before publishing. Read-only inspection never confirms a transaction.
+no outstanding maintenance, upgrade or restore. Before publishing, the
+owner rechecks both locks, the witness bytes, the database and WAL image,
+the restore journal status and the restore handoff. A handoff in
+`requested`, `maintenance` or `executing` blocks automatic confirmation.
+A failed check refuses the opening and preserves its first diagnostic
+even if a later read succeeds. Read-only inspection never confirms a transaction.
 Establishment, quarantine and upgrade keep their own receipts.
 
 An announcement alone cannot prove a commit. Even a prepared record with
@@ -1536,6 +1540,12 @@ schema as unrecognised before the state is read.
 | Upgrade needed | trusted fence, and marker absent (schema 49), marker `pending`, or schema below the target | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
 | Pre-fence | no fence, establishment allowed | `auth fence establish --backup-dir <dir>`, then upgrade |
 | Fenced | the witness is unconfirmed, mismatched or missing on fenced data, or a restore is unacknowledged | Run `auth fence inspect`. Restart normally for automatic confirmation. For explicit recovery, run `auth fence resume`, then upgrade. |
+
+When a prepared witness qualifies for automatic confirmation, both
+`auth fence inspect` and `upgrade inspect` return
+`nextStep: "start the controller"`. The upgrade state stays `fenced` until
+confirmation. In that state `upgrade apply` refuses with `upgrade_wrong_state`
+and the same guidance, before any backup or schema change.
 
 Both commands take both singleton locks as the fence maintenance does, but take
 database ownership inspection-only: an unfinished restore (a restore journal
