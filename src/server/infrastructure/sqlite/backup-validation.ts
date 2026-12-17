@@ -66,9 +66,13 @@ export function readBoundedJson(path: string, limit: number, privateMode = false
     const bytes = Buffer.alloc(size); let offset = 0;
     while (offset < size) { const count = readSync(fd, bytes, offset, size - offset, offset); if (!count) throw new Error("Incomplete backup JSON."); offset += count; }
     if (fstatSync(fd).size !== size) throw new Error("Backup JSON changed while reading.");
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const value: unknown = JSON.parse(text); assertUnambiguousJson(text); return value;
+    return parseBoundedJsonBytes(bytes);
   } finally { closeSync(fd); }
+}
+/** Pure: strict UTF-8, JSON, and no duplicate keys or nesting beyond the bound, as `readBoundedJson` parses what it read. */
+export function parseBoundedJsonBytes(bytes: Uint8Array): unknown {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const value: unknown = JSON.parse(text); assertUnambiguousJson(text); return value;
 }
 /** `ceiling` (default `SUPPORTED_SCHEMA_VERSION`) is the highest accepted schema version. */
 export function parseManifest(value: unknown, ceiling?: number): ControllerBackupManifest {

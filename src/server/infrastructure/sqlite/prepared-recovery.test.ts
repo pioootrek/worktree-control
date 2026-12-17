@@ -17,6 +17,7 @@ import { OwnedSqliteDatabase } from "./owned-database";
 import { SecurityFence, securityFenceRoot } from "./security-fence";
 import { confirmedFromPrepared, hash, preparedDigest, witnessPayloadSchema, type OrdinaryPreparation } from "./security-fence-record";
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
+import { recordHash } from "./restore-handoff-record";
 import { runSecurityFenceCommand } from "../../../cli/security-fence";
 import { runUpgradeCommand, upgradeErrorBody } from "../../../cli/upgrade";
 
@@ -485,13 +486,20 @@ describe("real crashes at every publication and COMMIT boundary", () => {
   }, 60_000);
 });
 
-/** The backups module's restore handoff record, as it writes one (format 1), in `state`; the fence reads it without that module. */
-function writeHandoff(path: string, state: string, operationId = "6f1d2c3b-4a59-4e68-8f7a-0b1c2d3e4f50") {
-  const directory = `${path}.backup-operations`;
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const payload = { format: 1, actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" }, operationId,
-    createdAt: "2026-12-17T00:00:00.000Z", state, authentication: null, local: true };
-  writeFileSync(join(directory, "handoff.json"), JSON.stringify({ payload, sha256: hash(payload) }), { mode: 0o600 });
+const handoffFile = (path: string) => join(`${path}.backup-operations`, "handoff.json");
+/** A restore handoff payload as the backups module writes one (format 1), in `state`. */
+const handoffPayload = (state: string, operationId = "6f1d2c3b-4a59-4e68-8f7a-0b1c2d3e4f50"): Record<string, unknown> => ({ format: 1,
+  actor: { actorId: "local-admin", backupId: "fixture-backup", idempotencyKey: "fixture" }, operationId, createdAt: "2026-12-17T00:00:00.000Z", state, authentication: null, local: true });
+/** Writes `record` as the handoff file's bytes, privately; the fence reads it without the backups module. */
+function writeHandoffRecord(path: string, record: unknown) {
+  fs.mkdirSync(`${path}.backup-operations`, { recursive: true, mode: 0o700 });
+  rmSync(handoffFile(path), { force: true });
+  writeFileSync(handoffFile(path), JSON.stringify(record), { mode: 0o600 });
+}
+/** The backups module's restore handoff record in `state`, with its canonical checksum (`recordHash`), as that module writes it. */
+function writeHandoff(path: string, state: string, operationId?: string) {
+  const payload = handoffPayload(state, operationId);
+  writeHandoffRecord(path, { payload, sha256: recordHash(payload) });
 }
 /** Runs `change` at the recovery's `nth` image stamp of the database: 1 is its observation, 2 its check immediately before the write. */
 function atImageStamp(path: string, nth: 1 | 2, change: () => void) {
@@ -575,6 +583,57 @@ describe("what startup recovery observes and keeps", () => {
     writeHandoff(f.path, "interrupted");
     expect(start(f.paths)).toBe("admitted");
     expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  it.each(["verified", "failed", "interrupted"])("confirms a prepared E1 beside a valid finished (%s) restore handoff", state => {
+    const f = installation(), prepared = commitUnconfirmed(f);
+    writeHandoff(f.path, state);
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  /** Handoff files that look finished but are not the backups module's valid record, and one that is not a record at all. */
+  const corruptHandoffs: Record<string, (path: string) => void> = {
+    "a finished state under a wrong checksum": path => writeHandoffRecord(path, { payload: handoffPayload("verified"), sha256: "0".repeat(64) }),
+    "a finished state under a non-canonical checksum": path => { const payload = handoffPayload("interrupted"); writeHandoffRecord(path, { payload, sha256: hash(payload) }); },
+    "a finished state without its other fields, rehashed": path => { const payload = { format: 1, state: "verified" }; writeHandoffRecord(path, { payload, sha256: recordHash(payload) }); },
+    "a finished state with invalid execution authority, rehashed": path => {
+      const payload = { ...handoffPayload("failed"), format: 2, executionMode: "open", local: false, actor: { actorId: "installation:x", backupId: "fixture-backup", idempotencyKey: "fixture" } };
+      writeHandoffRecord(path, { payload, sha256: recordHash(payload) });
+    },
+    "a finished state in an unknown format, rehashed": path => { const payload = { ...handoffPayload("interrupted"), format: 3 }; writeHandoffRecord(path, { payload, sha256: recordHash(payload) }); },
+    "a dangling link": path => { fs.mkdirSync(`${path}.backup-operations`, { recursive: true, mode: 0o700 }); fs.symlinkSync(join(dirname(path), "missing-handoff.json"), handoffFile(path)); },
+    "a link to a valid finished record": path => {
+      const target = join(dirname(path), "linked-handoff.json"), payload = handoffPayload("verified");
+      writeFileSync(target, JSON.stringify({ payload, sha256: recordHash(payload) }), { mode: 0o600 });
+      fs.mkdirSync(`${path}.backup-operations`, { recursive: true, mode: 0o700 }); fs.symlinkSync(target, handoffFile(path));
+    },
+  };
+  it.each(Object.keys(corruptHandoffs))("refuses a prepared E1 beside %s, keeps the prepared E1, offers no automatic recovery, and recovers once the handoff is gone", async name => {
+    const f = installation(), prepared = commitUnconfirmed(f);
+    corruptHandoffs[name]!(f.path);
+    const bytes = readFileSync(witnessFile(f.path));
+    const outcome = opening(f.paths);
+    expect(failure(outcome)).toMatchObject({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "unreadable", commit: "none" } });
+    expect((failure(outcome).cause as Error | undefined)).toBeInstanceOf(Error);
+    expect(await fenceInspect(f.paths)).toMatchObject({ trusted: false, witness: { phase: "prepared", reason: "observation", recovery: "explicit" } });
+    expect((await fenceInspect(f.paths)).nextStep).not.toBe("start the controller");
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(payloadOf(f.path)).toMatchObject({ state: "prepared", nextEpoch: prepared.nextEpoch });
+    expect(epochOf(f.path)).toBe(prepared.nextEpoch);
+    rmSync(handoffFile(f.path), { force: true });
+    expect(start(f.paths)).toBe("admitted");
+    expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch });
+  });
+
+  it("refuses a prepared E1 when a link stands where the handoff directory belongs, even a dangling one", () => {
+    const f = installation(), prepared = commitUnconfirmed(f), bytes = readFileSync(witnessFile(f.path));
+    fs.symlinkSync(join(dirname(f.path), "missing-operations"), `${f.path}.backup-operations`);
+    expect(start(f.paths)).toEqual({ code: "security_fence_recovery_required", diagnostic: { phase: "recovery", reason: "unreadable", commit: "none" } });
+    expect(readFileSync(witnessFile(f.path))).toEqual(bytes);
+    expect(epochOf(f.path)).toBe(prepared.nextEpoch);
+    rmSync(`${f.path}.backup-operations`, { force: true });
+    expect(start(f.paths)).toBe("admitted");
   });
 
   it("refuses as changed a restore handoff rewritten with the same operation between the observation and the write", () => {

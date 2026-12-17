@@ -8,34 +8,15 @@ import { readRecord, recordHash, writeRecord } from "./records";
 import type { RestoreOperation, RestorePreview } from "@/shared/contracts/backups";
 import { backupCommandSchema } from "@/shared/contracts/backups";
 import { acknowledgeVerifiedControllerRestoreRequest, executeControllerRestoreRequest, finishControllerRestoreRequest, getControllerRestoreRequestStatus, requestControllerRestoreAsync, type RestoreRequestPolicy } from "@/server/restore-requests";
-import { getOwnedRestoreStatus, restoreActorSchema, type RestoreActor } from "@/server/infrastructure/sqlite";
+import { FINISHED_RESTORE_HANDOFF_STATES, getOwnedRestoreStatus, restoreHandoffSchema, type RestoreActor, type RestoreHandoff } from "@/server/infrastructure/sqlite";
 import { privateDirectory } from "@/server/private-storage";
 import type { AuthenticationMode, AuthenticationPolicy, AuthenticationStore } from "@/server/modules/authentication";
 import type { IdentityStore } from "@/server/modules/identity";
 import { BackupCatalog } from "./catalog";
 
-const authenticationSchema = z.object({ mode: z.enum(["legacy", "open", "token", "better-auth"]), generation: z.number().int().nonnegative(), token: z.object({ id: z.uuid(), prefix: z.string(), verifierHash: z.string().regex(/^[0-9a-f]{64}$/), createdAt: z.iso.datetime() }).strict().nullable() }).strict();
-const handoffFields = {
-  actor: restoreActorSchema, operationId: z.uuid(), createdAt: z.iso.datetime(),
-  state: z.enum(["requested", "maintenance", "executing", "verified", "interrupted", "failed"]),
-  authentication: authenticationSchema.nullable(), local: z.boolean(),
-};
-// Format 1 predates pending selections: its policy mode was also execution authority.
-const handoffSchema = z.union([
-  z.object({ format: z.literal(1), ...handoffFields }).strict(),
-  z.object({ format: z.literal(2), ...handoffFields,
-    executionMode: z.enum(["legacy", "open", "token", "better-auth"]),
-  }).strict().superRefine((record, context) => {
-    if (record.local !== (record.actor.actorId === "local-admin")
-      || (record.authentication?.token && record.authentication.token.prefix !== `wsi_${record.authentication.token.id}`)
-      || (["maintenance", "executing", "verified"].includes(record.state) && !record.authentication)
-      || (!record.local && (record.executionMode !== "token"
-        || (record.authentication !== null && record.actor.actorId !== `installation:${record.authentication?.token?.id}`)))) {
-      context.addIssue({ code: "custom", message: "Invalid restore execution authority." });
-    }
-  }),
-]);
-export type RestoreHandoff = z.infer<typeof handoffSchema>;
+// The handoff schema is shared with the security fence's read-only observation, so both accept the same records.
+const handoffSchema = restoreHandoffSchema;
+export type { RestoreHandoff };
 const handoffPath = (database: string) => join(privateDirectory(`${database}.backup-operations`), "handoff.json");
 const publicStatus = (record: RestoreHandoff): RestoreOperation => ({ operationId: record.operationId, backupId: record.actor.backupId, createdAt: record.createdAt, state: record.state });
 const sameActor = (actor: BackupActor): string => typeof actor === "string" ? actor : `installation:${actor.credentialId}`;
@@ -54,7 +35,7 @@ export function assertBackupHandoffCompleted(database: string): void {
 /** Read-only guard called under canonical ownership; does not run recovery. */
 export function assertNoUnfinishedBackupHandoff(database: string): RestoreHandoff | null {
   const record = readRecord(join(`${database}.backup-operations`, "handoff.json"), handoffSchema);
-  if (record && record.state !== "verified" && record.state !== "failed" && record.state !== "interrupted") throw new BackupError("backup_busy", 409);
+  if (record && !FINISHED_RESTORE_HANDOFF_STATES.has(record.state)) throw new BackupError("backup_busy", 409);
   return record;
 }
 /** Protected maintenance may acknowledge only a completely verified matching move. */
