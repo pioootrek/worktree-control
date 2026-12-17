@@ -1304,9 +1304,10 @@ worker listener. Every other operation in the tests is a fixture.
    lease release that throws or returns a promise or other thenable writes
    `unknown`, never `completed`. The caller gets `cleanup_unconfirmed`, and a
    retry gets `outcome_unknown`. A record write that throws or returns a
-   thenable is repaired at once in the same admitted callback (decision Z):
-   the callback writes `unknown` before it returns, even when the failed write
-   was a `completed` one that landed.
+   thenable triggers one immediate attempt to write `unknown` in the same
+   admitted callback (decision Z). If the fence refuses that attempt, the
+   [durable record and witness](#sqlite-idempotency-store-d1b) determine
+   what the next controller can recover.
 5. Revalidate, re-resolve and decide, then release through the projector.
    `mutationRelease` writes this answer, and every refusal of the earlier
    phases, inside the admitted phase that established it.
@@ -2135,25 +2136,27 @@ the record's answer. Otherwise the request gets:
 | none | a fresh run |
 
 A failed store call is any call that throws or returns a thenable (decision W).
-The runner owns the reservation before it writes it, so a `reserved` or
-`started` write that lands and then throws is still given back. An attempt
-that fails before its commit point releases its own reservation, so
-a retry runs fresh. If that release fails, the reservation stays and later
-requests see `request_in_progress`.
+The runner owns the reservation before it writes it. If an attempt fails
+before its commit point, the runner tries to release the reservation even
+when the `reserved` or `started` write threw after committing. A successful
+release allows a fresh retry. A live reservation still visible to a healthy
+store yields `request_in_progress`. A latched fence blocks access until
+recovery.
 
 Decision Z. The completion callback owns the final record of an attempt that
 crossed its commit point. If its write throws or returns a thenable, the same
-callback writes `unknown` at once, before it returns. No other admission runs
+callback tries to write `unknown` at once, before it returns. No other admission runs
 between the two writes, so no request can read a `completed` record that the
 runner is about to replace. The caller gets `cleanup_unconfirmed` (or
-`outcome_unknown` for an effect that failed), and a retry gets
-`outcome_unknown`. The `finally` block of the runner writes `unknown` only for
+`outcome_unknown` for an effect that failed). When the repair succeeds, an
+authorized retry within the retention period gets `outcome_unknown`.
+The `finally` block of the runner writes `unknown` only for
 an attempt whose completion callback never ran, for example because its
 admission was refused. It never writes after the callback ran. If the repair
-also fails, nothing more is tried: the record stays `started`, and later
-requests see `request_in_progress`, never a replay. If the failed write was a
-`completed` one that landed, the record stays `completed` and a retry replays
-it, while the original caller was told `cleanup_unconfirmed`. If a store
+also fails, the runner stops. A surviving `started` record blocks replay
+and becomes `unknown` on restart. If `completed` committed before confirmation
+failed, ordinary recovery can preserve it for an authorized replay even
+though the original caller received `cleanup_unconfirmed`. If a store
 returns a thenable and finishes the write later, that write can land after
 the runner's `unknown`. Store adapters must therefore be synchronous and must
 not report failure for a write that landed, with the one exception described
@@ -2239,9 +2242,9 @@ synchronous.
   result, keeping a finite expiry or getting one horizon (kept on later
   starts); then `reserved` records of this generation are deleted and `started`
   ones become `unknown`. An `unknown` record's expiry is never extended. A
-  reservation left by a failed release is therefore cleared at the next
-  controller start, not earlier; until then its key answers
-  `conflict`/`request_in_progress`.
+  `reserved` record left by a failed release is therefore cleared at the
+  next ordinary start with the same key generation. If explicit quarantine
+  is needed first, even a surviving `reserved` record becomes `unknown`.
 - **Failure classes.** A key failure, or a repair failure local to the records,
   disables only keyed requests (`unavailable`/`idempotency_unavailable`) with
   one bounded diagnostic that names the class and no key, path or message. A
@@ -2274,13 +2277,14 @@ synchronous.
   first used after the restored snapshot was taken has no record there and runs
   fresh; operators reconcile effects made after the snapshot before retrying.
 
-A synchronous write that lands and then throws at the owned boundary (the
-fence's post-commit image check) is the case decision Z describes. It is the one
-exception to "never reports failure for a write that landed": the adapter call
-throws after its transaction committed, the fence latches and refuses every
-later call of the process, no effect follows, decision Z leaves the record as
-described, and the next start (or the quarantine, when recovery is needed)
-settles it. The fault matrix in `src/server/bootstrap/operation-retention.faults.test.ts`
+A synchronous write can commit before the owner reports a failure in the
+post-commit checks or the publication of the confirmed witness. The fence
+then rejects further calls on that store, including the runner's attempt to
+record `unknown`. In `operation-retention.fence.test.ts` the locked restart
+confirms exactly the prepared epoch, the caller retrieves the same completed
+result twice, and the effect runs once in total. Restoring an older image
+with or without its WAL leaves the newer witness intact and fails with
+`epoch`. The fault matrix in `src/server/bootstrap/operation-retention.faults.test.ts`
 injects before commit, at an inner statement's image check (the transaction
 rolls back) and at the outer transaction's post-commit check for every
 transition, then reopens and compares the first caller's answer, the durable
@@ -2751,9 +2755,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   `reserved` records, turns `started` records into `unknown` and clears
   reservations left behind by a failed release. Its calls are synchronous. It
   never reports failure for a write that landed, except a synchronous terminal
-  acknowledgement failure at the owned boundary (the fence's post-commit image
-  check): there the fence latches and refuses every later call, no late effect
-  follows, decision Z cleans up, and the fault matrix pins the reopen outcomes.
+  acknowledgement failure at the owned boundary. If the post-commit checks
+  or confirmation fail, the fence blocks further calls. The fault matrix
+  covers retry after ordinary recovery and after explicit quarantine.
   Each further retained operation proves its own result's domain and size, as
   `knowledge.create_thread` does. Offline retention is closed by D2b-2: the
   offline CLI composes no store and refuses a keyed write as
