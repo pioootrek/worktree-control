@@ -33,11 +33,25 @@ export interface TestSourceEvidence {
   processOutcome: TestProcessOutcome | null;
 }
 
+/** One flag a repository allows a caller to pass to a Node.js preset. */
+export type TestPresetArgumentRule =
+  | { kind: "switch"; repeatable: boolean }
+  | { kind: "enum"; values: string[]; repeatable: boolean }
+  | { kind: "text"; maxLength: number; leadingSlash: boolean; repeatable: boolean };
+
+/** Repository-declared allowlist; absent means a preset accepts no caller arguments. */
+export interface TestPresetArguments {
+  /** Maximum number of argv elements, flags and values together. */
+  maxCount: number;
+  flags: Record<string, TestPresetArgumentRule>;
+}
+
 export interface TestPreset {
   id: string;
   name: string;
   adapter: TestAdapterKind;
   timeoutMs: number;
+  args?: TestPresetArguments;
 }
 
 /** A discovered preset together with the test environment profile that would be applied. */

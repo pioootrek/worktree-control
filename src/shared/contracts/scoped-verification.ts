@@ -2,9 +2,16 @@ import { z } from "zod";
 
 const projectId = z.string().uuid();
 const runId = z.string().uuid();
+/**
+ * Caller arguments for a preset, as separate argv elements. Shape bounds only:
+ * the repository's per-preset allowlist decides which flags and values pass.
+ * An empty list is refused so that "no arguments" has one representation.
+ */
+export const testPresetArgsSchema = z.array(z.string().min(1).max(256)).min(1).max(32);
 export const scopedTestPresetsSchema = z.object({ projectId }).strict();
 export const scopedRunTestSchema = z.object({
   projectId, worktreePath: z.string().min(1).max(4096), presetId: z.string().min(1).max(160),
+  args: testPresetArgsSchema.optional(),
   idempotencyKey: z.string().min(1).max(120), reservationId: z.string().uuid().optional(),
   responseMode: z.enum(["full", "compact"]).optional(),
 }).strict();

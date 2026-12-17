@@ -384,8 +384,9 @@ export class ControlService {
     presetId: string,
     actor: OperationActor = { owner: "local-user" },
     idempotencyKey?: string,
+    presetArgs: readonly string[] = [],
   ): Promise<TestRun> {
-    return this.verification.enqueueTest(projectId, worktreePath, presetId, actor, idempotencyKey);
+    return this.verification.enqueueTest(projectId, worktreePath, presetId, actor, idempotencyKey, undefined, undefined, presetArgs);
   }
 
   cancelTest(runId: string, actor: OperationActor = { owner: "local-user" }): Promise<TestRun> {

@@ -10,6 +10,7 @@ import { createHttpServerCloser } from "./http-server-lifecycle";
 import { BackupError, type BackupOperations, type RestoreOperations, type UserSchedules } from "./modules/backups";
 import { KnowledgeError, knowledgeFailure } from "./modules/knowledge";
 import { knowledgeRequestLimit } from "@/shared/contracts/knowledge";
+import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
@@ -122,11 +123,18 @@ function parseTestQueueSettings(value: unknown): { limit: number } {
   return { limit: record.limit as number };
 }
 
-function parseTestRun(value: unknown): { worktreePath: string; presetId: string } {
-  const record = strictRecord(value, ["worktreePath", "presetId"]);
+function parseTestRun(value: unknown): { worktreePath: string; presetId: string; args?: string[] } {
+  const record = strictRecord(value, ["worktreePath", "presetId", "args"]);
+  let args: string[] | undefined;
+  if (record.args !== undefined) {
+    const parsed = testPresetArgsSchema.safeParse(record.args);
+    if (!parsed.success) throw new Error("Nieprawidłowe pole args.");
+    args = parsed.data;
+  }
   return {
     worktreePath: requiredString(record, "worktreePath", 4096),
     presetId: requiredString(record, "presetId", 160),
+    ...(args ? { args } : {}),
   };
 }
 
@@ -749,7 +757,7 @@ export function createControllerServer(options: {
         if (request.method === "POST" && projectTestsMatch) {
           const input = parseTestRun(await readJson(request));
           const run = await options.service.enqueueTest(
-            decodeURIComponent(projectTestsMatch[1]), input.worktreePath, input.presetId,
+            decodeURIComponent(projectTestsMatch[1]), input.worktreePath, input.presetId, undefined, undefined, input.args,
           );
           options.events.publish({ kinds: ["tests"], projectIds: [run.projectId] });
           json(response, 202, { run });
