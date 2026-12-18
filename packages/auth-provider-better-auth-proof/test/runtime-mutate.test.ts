@@ -139,7 +139,7 @@ describe("real provider human runtime mutations", () => {
       pending=client.call(route,{body:body("restart",f,id)});await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
       if(reason==="revoke"||reason==="regrant") {await f.revoke(f.human);if(reason==="regrant")await assign(f,f.human,all,2);}
-      if(reason==="disable")await f.run(["human","disable","--principal-id",f.human]);
+      if(reason==="disable")await f.disable(f.human);
       if(reason==="logout")await f.http.human.call("/api/auth/sign-out",{body:{}});
       if(reason==="recovery")await f.run(["recover","--principal-id",EXISTING_HUMAN,...f.input({newPassword:"replacement-runtime-password-1"})]);
       if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);

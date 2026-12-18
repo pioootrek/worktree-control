@@ -19,8 +19,9 @@ describe("real shared provider human runtime reader", () => {
   it("uses protected offline CLI and private IPC for explicit membership without loading any provider", async () => {
     const f = cliFixture();
     try {
-      // Offline workflow owns its ordinary singleton store. No provider configuration exists.
-      const human = (await f.run(["human", "create"])).principal as { id: string };
+      // Offline workflow owns its ordinary singleton store. No provider configuration exists. The human comes from the
+      // account.create writer under the controller lock (the retired provider human writer is refused since D3-1a).
+      const human = { id: await f.create() };
       const { SqliteStateStore } = await import("@/server/sqlite-store");
       const store = new SqliteStateStore(f.paths.databasePath);
       const p = store.addProject({ name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }); store.close();
@@ -123,7 +124,7 @@ describe("real shared provider human runtime reader", () => {
       await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
       if (reason === "revoke") await f.revoke(f.human);
-      if (reason === "disable") await f.run(["human", "disable", "--principal-id", f.human]);
+      if (reason === "disable") await f.disable(f.human);
       if (reason === "logout") expect((await http.human.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
       if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_HUMAN, ...f.input({ newPassword: "replacement-human-password-1" })]);
       if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);

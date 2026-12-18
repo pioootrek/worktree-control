@@ -54,7 +54,7 @@ function safe(value:unknown) {
 }
 async function invalidate(f:F, reason:string) {
   if(reason==="revoke"||reason==="regrant") {await f.revoke(f.human);if(reason==="regrant")await assign(f,["tests:run"],2);}
-  if(reason==="disable")await f.run(["human","disable","--principal-id",f.human]);
+  if(reason==="disable")await f.disable(f.human);
   if(reason==="logout")await f.http.human.call("/api/auth/sign-out",{body:{}});
   if(reason==="expiry")await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?',[new Date(Date.now()-60_000).toISOString()]);
   if(reason==="generation")await f.sql("UPDATE authentication_account_policies SET generation=generation+1");

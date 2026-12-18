@@ -4,7 +4,7 @@ import type { ProjectTestCommandResolver } from "@/server/test-command";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { ControlService } from "@/server/control-service";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
 import { listenAdminSocket } from "@/server/admin-socket";
@@ -19,7 +19,7 @@ import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY } from "./fixture";
-import { seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
+import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
 
 /** An existing human account with a Knowledge membership, predating provider enrollment. */
 export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
@@ -104,6 +104,18 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const set = (principalId: string, projectId = a.id, expectedRevision = 0) => files.run(["runtime-access", "set", ...files.input({ principalId, scope: { kind: "runtime-project", id: projectId }, role: "reader", permissions: ["projects:read"], expectedRevision })]);
   const revoke = (principalId: string, expectedRevision = 1) => files.run(["runtime-access", "revoke", ...files.input({ principalId, scope: { kind: "runtime-project", id: a.id }, expectedRevision })]);
   const core = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
+  /**
+   * Disables one enrolled, signed-in human through the account.disable writer in an admitted core phase, as the
+   * trusted operator would (D3-1a). The retired `auth provider human disable` writer is refused, and the live
+   * operator's account operations are not enabled in this fixture's token mode. The writer revokes the account,
+   * its tokens and every provider session of its subjects; this asserts it actually did.
+   */
+  const disable = async (principalId: string) => {
+    const outcome = await core(() => disableSeededAccount(store, principalId));
+    expect(outcome).toMatchObject({ kind: "human", changed: true, revokedTokens: 0, sessionsRemaining: false });
+    expect(outcome.reclaimedSessions).toBeGreaterThan(0);
+    return outcome;
+  };
   const actor = async (client: BrowserClient): Promise<ProviderSessionActor> => {
     const result = await runtime!.authenticate(new Headers({ cookie: client.cookie })); if (!result) throw new Error("Missing fixture actor"); return result;
   };
@@ -120,5 +132,5 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   };
   const close = async () => { await detach(); files.remove(); };
   return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, legacyBearer, agentActor,
-    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, enroll, listen, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
+    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, listen, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }
