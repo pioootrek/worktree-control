@@ -351,11 +351,11 @@ async function main() {
     const listed = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: runtimeEnv })).stdout);
     check(listed.length === 1 && listed[0].repositoryPath === fixture && listed[0].port === fixturePort, "Offline CLI registration mismatch.");
   });
-  // A fresh installation is created at schema 57 with a complete upgrade marker and no plan hash: nothing to upgrade.
-  await step("fresh-schema-57-marker-complete", async () => {
+  // A fresh installation is created at schema 58 with a complete upgrade marker and no plan hash: nothing to upgrade.
+  await step("fresh-schema-58-marker-complete", async () => {
     const inspection = JSON.parse((await run(cliCommand, ["upgrade", "inspect", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 57 && inspection.marker === "complete"
-      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 57 with a complete marker and no plan hash.");
+    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 58 && inspection.marker === "complete"
+      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 58 with a complete marker and no plan hash.");
   });
   const project = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: runtimeEnv })).stdout)[0];
   // New installations run in token mode; the installation token authorizes every transport.
@@ -467,12 +467,18 @@ async function main() {
     const operations = new Client({ name: "portable-operations", version: "1" });
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-      // The installation is a full-authority caller: it also lists the four account tools (D3-1a), which answer
-      // accounts_not_enabled outside better-auth mode.
-      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,knowledge_create_thread,project_list,project_status,project_worktrees,session_describe", "Installed operations descriptors differ.");
+      // The installation is a full-authority caller: it also lists the four account tools (D3-1a) and the five role
+      // tools (D3-1b), fourteen in all, which answer accounts_not_enabled outside better-auth mode.
+      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,admin_role_grant,admin_role_revoke,knowledge_create_thread,project_list,project_status,project_worktrees,role_grant,role_list,role_revoke,session_describe", "Installed operations descriptors differ.");
+      const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
-      check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect: null } }),
+      check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
         "Installed account operations are not gated outside better-auth mode.");
+      // A valid role read and mutation on a missing project and account: no refusal can be mistaken for an effect.
+      const roles = await operations.callTool({ name: "role_list", arguments: { projectId: "missing-project" } });
+      check(roles.isError === true && JSON.stringify(roles.structuredContent) === notEnabled(null), "Installed role reads are not gated outside better-auth mode.");
+      const grant = await operations.callTool({ name: "role_grant", arguments: { projectId: "missing-project", accountId: "missing-account", role: "reader", expectedRevision: "0" } });
+      check(grant.isError === true && JSON.stringify(grant.structuredContent) === notEnabled("not_started"), "Installed role mutations are not gated outside better-auth mode.");
       const result = await operations.callTool({ name: "session_describe", arguments: {} });
       check(!result.isError && result.structuredContent.actor.kind === "installation" && result.structuredContent.listener === "mcp" && result.structuredContent.mode === "token", "Installed MCP operations actor differs.");
       const projects = await operations.callTool({ name: "project_list", arguments: {} });

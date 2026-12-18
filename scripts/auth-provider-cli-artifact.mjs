@@ -57,6 +57,12 @@ async function createHuman(directory) {
   assert.deepEqual(created, { account: { accountId: created.account.accountId, kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false } });
   return created.account.accountId;
 }
+/** A role mutation's refusal as the emitted CLI prints it: effect not_started, nothing to retry. */
+const mutationRefusal = (reason, category, status) => ({ error: { category, status, reason, retry: "none", effect: "not_started" } });
+const revisionConflict = mutationRefusal("role_revision_conflict", "conflict", 409);
+/** A role change as every role mutation releases it. */
+const roleChange = (projectId, accountId, role, granted, changed, revision) => ({ projectId, accountId, role, granted, changed, revision });
+const REVISION_HEX = /^[0-9a-f]{32}$/;
 /** Every credential variable the emitted CLI reads, under the current and the deprecated product prefix. */
 const CREDENTIAL_VARIABLE = /^WORKTREE_(CONTROL|SWITCHER)_(OWNER_|KNOWLEDGE_)?TOKEN$/;
 /**
@@ -115,23 +121,50 @@ try {
   assert(!existsSync(join(installation, "state/admin.sock")));
   assert(!existsSync(join(installation, "state/controller.lock")));
   assert(!existsSync(join(installation, "data/state.sqlite3.owner.lock")));
-  // Real emitted account commands and atomic membership persistence, offline under both owners (the controller and database locks).
+  // Real emitted account and role commands, offline under both owners (the controller and database locks). D3-1b
+  // retired the provider knowledge-access and runtime-access administration: project roles come only from role.grant,
+  // a compare-and-set on the project's role revision (0 while its set never changed since schema step 58).
   const human = { id: await createHuman(installation) }; assert.notEqual(human.id, principalId);
-  assert.deepEqual((await control(installation, ["account", "get", human.id])).account.roles, { installation: [], projects: [] }, "No implicit admin.");
-  const access = { principalId: human.id, scope: { kind: "knowledge-project", id: knowledgeProject.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
-  assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access)).revision, 1);
-  assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access, 1)).code, "membership_revision_conflict");
-  assert.equal((await cli(installation, ["knowledge-access", "list", "--principal-id", human.id])).items[0].revision, 1);
+  const fresh = (await control(installation, ["account", "get", human.id])).account;
+  assert.deepEqual([fresh.roles, fresh.adminRevision], [{ installation: [], projects: [] }, "0"], "No implicit admin.");
+  const projectId = knowledgeProject.id, emptyRoles = { projectId, revision: "0", items: [], nextCursor: null };
+  assert.deepEqual(await control(installation, ["role", "list", projectId]), emptyRoles, "A project whose roles never changed reads revision 0.");
+  // The retired provider access commands are refused as unknown actions before any input or data is read; nothing is written.
+  const access = { principalId: human.id, scope: { kind: "knowledge-project", id: projectId }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
+  for (const [args, input] of [[["knowledge-access", "list", "--principal-id", human.id]], [["knowledge-access", "set", "--input-stdin"], access],
+    [["knowledge-access", "revoke", "--input-stdin"], { principalId: human.id, scope: access.scope, expectedRevision: 0 }],
+    [["runtime-access", "list", "--principal-id", human.id]], [["runtime-access", "set", "--input-stdin"], {}], [["runtime-access", "revoke", "--input-stdin"], {}]]) {
+    assert.equal((await cli(installation, args, input, 1)).code, "invalid_input", `provider ${args.slice(0, 2).join(" ")} is retired`);
+  }
+  assert.deepEqual(await control(installation, ["role", "list", projectId]), emptyRoles, "The retired access commands wrote no role.");
+  assert.deepEqual((await control(installation, ["account", "get", human.id])).account.roles, { installation: [], projects: [] });
+  const granted = await control(installation, ["role", "grant", projectId, human.id, "reader", "--expected-revision", "0"]);
+  assert.match(granted.revision, REVISION_HEX); assert.deepEqual(granted, roleChange(projectId, human.id, "reader", true, true, granted.revision));
+  assert.deepEqual(await control(installation, ["role", "grant", projectId, human.id, "reader", "--expected-revision", "0"], 1), revisionConflict, "A grant decided on a stale revision is refused.");
+  const member = { accountId: human.id, kind: "human", status: "active", roles: ["reader"] };
+  assert.deepEqual(await control(installation, ["role", "list", projectId]), { projectId, revision: granted.revision, items: [member], nextCursor: null });
   assert.deepEqual((await control(installation, ["account", "list"])).items.map(item => item.accountId), [principalId, human.id].sort());
   await cli(installation, ["enroll", "--principal-id", human.id, "--input-stdin"], { ...enroll, email: "human@fixture.invalid" });
-  assert.equal((await control(installation, ["account", "get", human.id])).account.enrollment, "active");
+  const enrolled = (await control(installation, ["account", "get", human.id])).account;
+  assert.deepEqual([enrolled.enrollment, enrolled.roles, enrolled.adminRevision], ["active", { installation: [], projects: [{ projectId, roles: ["reader"] }] }, "0"]);
   // Every active enrolled human recovers locally; owner sessions and their special recovery are retired.
   assert.deepEqual(await cli(installation, ["recover", "--principal-id", human.id, "--input-stdin"], { newPassword: sentinel }), { principalId: human.id, recovered: true });
-  assert.equal((await cli(installation, ["knowledge-access", "revoke", "--input-stdin"], { principalId: human.id, scope: access.scope, expectedRevision: 1 })).revision, 2);
+  const revoked = await control(installation, ["role", "revoke", projectId, human.id, "reader", "--expected-revision", granted.revision]);
+  assert.match(revoked.revision, REVISION_HEX); assert.notEqual(revoked.revision, granted.revision);
+  assert.deepEqual(revoked, roleChange(projectId, human.id, "reader", false, true, revoked.revision));
+  // The set is empty again, but neither 0 nor the grant's revision is current (ABA).
+  for (const stale of ["0", granted.revision]) {
+    assert.deepEqual(await control(installation, ["role", "grant", projectId, human.id, "reader", "--expected-revision", stale], 1), revisionConflict, "A stale revision of an equal set is refused.");
+  }
+  assert.deepEqual(await control(installation, ["role", "list", projectId]), { projectId, revision: revoked.revision, items: [], nextCursor: null });
+  assert.deepEqual((await control(installation, ["account", "get", human.id])).account.roles, { installation: [], projects: [] });
   const disabled = await control(installation, ["account", "disable", human.id]);
   assert.deepEqual({ account: disabled.account, changed: disabled.changed, revokedTokens: disabled.revokedTokens },
     { account: { accountId: human.id, kind: "human", status: "disabled" }, changed: true, revokedTokens: 0 });
   assert.equal((await control(installation, ["account", "disable", human.id])).changed, false);
+  assert.deepEqual(await control(installation, ["role", "grant", projectId, human.id, "reader", "--expected-revision", revoked.revision], 1),
+    mutationRefusal("account_disabled", "conflict", 409), "No role is granted to a disabled account.");
+  assert.deepEqual(await control(installation, ["role", "list", projectId]), { projectId, revision: revoked.revision, items: [], nextCursor: null });
   assert.equal((await cli(installation, ["recover", "--principal-id", human.id, "--input-stdin"], { newPassword: sentinel }, 1)).code, "principal_unavailable", "A disabled human cannot recover.");
   const safeHumanStatus = await cli(installation, ["status", "--principal-id", human.id]);
   assert.equal(safeHumanStatus.principal.status, "revoked");
@@ -183,7 +216,7 @@ export const authenticationProvider = { ...provider, async create(host, options)
   console.log(JSON.stringify({ result: "passed", emittedModuleSha256: createHash("sha256").update(readFileSync(entry)).digest("hex"),
     verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "token-mode-installation-token-knowledge-project",
       "offline-configure-better-auth-zero-accounts-operator-create-enroll-recover",
-      "account-membership-CAS-recover-disable", "strict-global-path-flags", "stable-material", "real-fatal-database-owner-process-retention"] }));
+      "retired-provider-knowledge-and-runtime-access", "account-role-grant-list-revoke-CAS-ABA-recover-disable", "strict-global-path-flags", "stable-material", "real-fatal-database-owner-process-retention"] }));
 } finally {
   for (const child of children) child.kill("SIGKILL");
   rmSync(emitted, { recursive: true, force: true }); rmSync(temporary, { recursive: true, force: true });

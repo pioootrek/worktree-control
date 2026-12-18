@@ -44,17 +44,25 @@ assert.equal(issued.status.mode, "token");
 assert.match(issued.token, /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/);
 const installationToken = issued.token;
 writeFileSync(join(root, "installation-token"), installationToken, { mode: 0o600 });
-// A read-only legacy identity command that only the installation authority may run. The agent
-// administration commands (create-agent, list-agents) were retired with owner sessions (D3-1a).
-const identityProbe = ["identity", "list-knowledge-roles", "--principal-id", "pilot-credential-probe"];
+// A legacy identity command that only the installation authority may run, aimed at a principal that does not exist,
+// so the accepted credential is refused at the target lookup and nothing is written. The agent administration
+// (create-agent, list-agents) was retired with owner sessions (D3-1a), and the Knowledge role commands such as
+// list-knowledge-roles with the legacy grants (D3-1b). The three outcomes are distinct: a missing credential, an
+// invalid credential, and an authenticated installation refused only because the probe principal is absent.
+const identityProbe = ["identity", "issue-agent-token", "--principal-id", "pilot-credential-probe", "--label", "Pilot credential probe"];
 const refused = cli(identityProbe);
 assert.equal(refused.status, 1);
 assert.match(refused.stderr, /requires a credential/);
 const wrongCredential = cli(identityProbe, `wsi_${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}_${"0".repeat(64)}`);
 assert.equal(wrongCredential.status, 1);
 assert.match(wrongCredential.stderr, /Nieprawidłowe lub nieaktywne poświadczenie/); // IdentityError invalid_credential
-assert.equal(cli(identityProbe, installationToken).status, 0);
-const checks: string[] = ["CLI initializes token mode; offline identity CLI rejects missing and wrong credentials and accepts the installation token"];
+const accepted = cli(identityProbe, installationToken);
+assert.equal(accepted.status, 1);
+assert.match(accepted.stderr, /Token można wydać wyłącznie aktywnemu agentowi/); // IdentityError principal_forbidden, after authentication
+assert.doesNotMatch(accepted.stderr, /requires a credential|Nieprawidłowe lub nieaktywne poświadczenie|wymaga uprawnień instalacji/);
+assert.equal(accepted.stdout, "");
+for (const run of [refused, wrongCredential, accepted]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
+const checks: string[] = ["CLI initializes token mode; offline identity CLI rejects missing and wrong credentials and authenticates the installation token without a write"];
 const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);
 /** Resolves the installation token under the persisted mode, as every transport does. */
@@ -67,6 +75,7 @@ function installationActor(current: SqliteStateStore) {
 }
 try {
   assert.equal(new AuthenticationService(store).status().mode, "token");
+  assert.equal(store.getPrincipal("pilot-credential-probe"), null); // The credential probe created nothing.
   await store.backup(join(root, "identity-baseline.sqlite3"));
   const input = { plan, targetProjectId: projectId, targetProjectName: "Worktree Switcher — PILOT COPY", chunkSize: 32, attachmentDirectory: attachments };
   let batch;
