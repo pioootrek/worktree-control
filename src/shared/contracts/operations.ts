@@ -348,7 +348,11 @@ export interface AccountRoles {
   /** Sorted by project ID. */
   projects: AccountProjectRoles[];
 }
-export interface AccountDetail extends AccountSummary { roles: AccountRoles }
+export interface AccountDetail extends AccountSummary {
+  roles: AccountRoles;
+  /** Revision of the account's installation `admin` role: the `expectedRevision` of `admin_role.grant` and `admin_role.revoke`. */
+  adminRevision: RoleRevision;
+}
 export interface AccountGetResult { account: AccountDetail }
 
 /** A created account holds no token, role or enrollment. */
@@ -364,4 +368,69 @@ export interface AccountDisableResult {
   reclaimedSessions: number;
   /** More provider sessions are stored than one call removes; repeating the disable removes them. They carry no authority. */
   sessionsRemaining: boolean;
+}
+
+/**
+ * Role administration (D3-1b; dispositions 3.11 and 4.8). Like account
+ * administration it acts on better-auth accounts only; in open and token mode
+ * it answers `unavailable`/`accounts_not_enabled`. Project roles are granted
+ * and revoked per project (`role.*`, `roles:manage` on the project); the
+ * installation `admin` role only through `admin_role.*` (`accounts:manage`).
+ */
+export type ProjectRole = Exclude<Role, "admin">;
+/** The five project roles, in the contract's role order. */
+export const projectRoles: readonly ProjectRole[] = Object.freeze(roles.filter((role): role is ProjectRole => role !== "admin"));
+export function isProjectRole(value: unknown): value is ProjectRole {
+  return typeof value === "string" && (projectRoles as readonly string[]).includes(value);
+}
+
+/**
+ * An opaque role revision: exactly `0` (nothing was ever granted in that
+ * scope) or 32 lowercase hexadecimal digits. Every role mutation names the
+ * revision it was decided on (`expectedRevision`); a different current
+ * revision is `conflict`/`role_revision_conflict`, also when the write would
+ * change nothing.
+ */
+export type RoleRevision = string;
+export function isRoleRevision(value: unknown): value is RoleRevision {
+  return typeof value === "string" && /^(?:0|[0-9a-f]{32})$/.test(value);
+}
+
+/** Most accounts one `role.list` page releases. */
+export const ROLE_LIST_LIMIT = 20;
+
+/** One account holding at least one role on the project, also while it is disabled. */
+export interface RoleListItem {
+  accountId: AccountId;
+  kind: AccountKind;
+  status: AccountStatus;
+  /** Distinct, in the contract's role order; never empty. */
+  roles: ProjectRole[];
+}
+export interface RoleListResult {
+  projectId: ProjectId;
+  /** The project's role revision: the `expectedRevision` of `role.grant` and `role.revoke` on it. */
+  revision: RoleRevision;
+  /** Sorted by account ID. */
+  items: RoleListItem[];
+  nextCursor: string | null;
+}
+
+/** Input of `role.grant` and `role.revoke`. */
+export interface RoleChangeInput { projectId: ProjectId; accountId: AccountId; role: ProjectRole; expectedRevision: RoleRevision }
+/** Input of `admin_role.grant` and `admin_role.revoke`. */
+export interface AdminRoleChangeInput { accountId: AccountId; expectedRevision: RoleRevision }
+
+/**
+ * Result of every role mutation. `projectId` is null and `role` is `admin`
+ * for the installation role. `granted` is the resulting state; `changed` is
+ * false for a redundant write, which leaves `revision` as it was.
+ */
+export interface RoleChangeResult {
+  projectId: ProjectId | null;
+  accountId: AccountId;
+  role: Role;
+  granted: boolean;
+  changed: boolean;
+  revision: RoleRevision;
 }
