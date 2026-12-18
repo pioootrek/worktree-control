@@ -29,6 +29,11 @@ import { rewindOperatorPrincipal } from "./fixtures/schema-rewind";
  * direct writer, validation and recognition, the store writers, and the
  * synthetic rewind. The explicit upgrade, the fence and the quarantine are in
  * `operator-principal-upgrade.test.ts`.
+ *
+ * Pinned at step 56 (its own target), since step 57 (D3-1a) retired owner
+ * principals and owner sessions: these tests seed owners as the history this
+ * step rebuilds, which a step-57 database refuses. Step 57 keeps everything
+ * pinned here and is covered in `owner-continuity-migration.test.ts`.
  */
 const databases: Database.Database[] = [];
 afterEach(() => { for (const database of databases.splice(0)) database.close(); });
@@ -37,8 +42,8 @@ const RECOGNITION = /Unsupported or unrecognized database schema/;
 const OPERATOR_ROW = { id: "operator", kind: "operator", status: "active" };
 /** Every installation holds this principal from its historical steps; step 56 leaves it as it is. */
 const INSTALLATION_ROW = { id: "installation", kind: "installation", status: "active" };
-/** A database at `target` (default: the supported version), with stand-ins for the fence's functions so covered rows can be written outside an owner. */
-const at = (target?: number) => {
+/** A database at `target` (default: step 56), with stand-ins for the fence's functions so covered rows can be written outside an owner. */
+const at = (target: number = OPERATOR_PRINCIPAL_VERSION) => {
   const database = unmanagedFixtureDatabase(":memory:");
   databases.push(database);
   initializeSchema(database, true, current => { inspectSchema(current, target); }, { target });
@@ -73,16 +78,16 @@ const applyStep = (database: Database.Database, fresh = false) => {
 };
 
 describe("schema step 56: the reserved operator author", () => {
-  it("is the supported version: the default target, ceiling and upgrade target, with its name, checksum and structural step", () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
+  it("is step 56, an explicit target and upgrade target below the supported 57, with its name, checksum and structural step", () => {
+    // Step 57 is the supported version; it is pinned in owner-continuity-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
     expect(OPERATOR_PRINCIPAL_VERSION).toBe(56);
-    expect(schemaTarget()).toBe(56);
-    expect(upgradeTarget()).toBe(56);
+    expect(schemaTarget(56)).toBe(56);
+    expect(upgradeTarget(56)).toBe(56);
     expect(operatorPrincipalMigration.name).toBe("reserved-operator-principal");
     expect(operatorPrincipalChecksum).toBe(createHash("sha256").update(`56\0reserved-operator-principal\0${operatorPrincipalMigration.sql}`).digest("hex"));
     expect(structuralSteps(55, 56)).toEqual([{ version: 56, name: operatorPrincipalMigration.name, checksum: operatorPrincipalChecksum }]);
     expect(structuralSteps(49, 56).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56]);
-    expect(() => schemaTarget(57)).toThrow("Unsupported schema target.");
     // The one canonical identity: the ID, the kind and the two provenance methods.
     expect([OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND]).toEqual(["operator", "operator"]);
     expect(OPERATOR_PROVENANCE_METHODS).toEqual(["local_socket", "local_lock"]);
@@ -91,7 +96,7 @@ describe("schema step 56: the reserved operator author", () => {
   });
 
   it("adds only its guards, as a step's other triggers, and leaves the fence coverage and every trigger below 56 as they were", () => {
-    expect(STEP_TRIGGERS.at(-1)).toEqual({ version: 56, triggers: operatorPrincipalTriggers });
+    expect(STEP_TRIGGERS.find(step => step.version === 56)).toEqual({ version: 56, triggers: operatorPrincipalTriggers });
     expect(SECURITY_COVERAGE.map(step => step.version)).not.toContain(56);
     expect(securityTriggersAt(56)).toEqual(securityTriggersAt(55));
     expect(schemaTriggersAt(56)).toEqual([...schemaTriggersAt(55), ...operatorPrincipalTriggers.map(trigger => ({ ...trigger, step: 56 }))]);
@@ -135,7 +140,7 @@ describe("schema step 56: the reserved operator author", () => {
     const before = { principals: principals(database), history: history(database), watermark: watermark(database), triggers: triggers(database),
       indexes: database.prepare("SELECT name,sql FROM sqlite_master WHERE type='index' ORDER BY name").all() };
     expect(before.watermark).toBe(40);
-    initializeSchema(database, false, current => { inspectSchema(current); });
+    initializeSchema(database, false, current => { inspectSchema(current, 56); }, { target: 56 });
     expect(inspectSchema(database)).toEqual({ version: 56, fresh: false });
     expect(principals(database)).toEqual(before.principals);
     expect(history(database)).toEqual(before.history);
@@ -214,7 +219,7 @@ describe("schema step 56: the reserved operator author", () => {
     const database = at(55);
     seed55(database);
     const before = { schema: schema(database), principals: principals(database), history: history(database) };
-    expect(refusal(() => initializeSchema(database, false, current => { inspectSchema(current); }))).toBe("SQLite application invariant failed (operator principal); startup stopped.");
+    expect(refusal(() => initializeSchema(database, false, current => { inspectSchema(current, 56); }, { target: 56 }))).toBe("SQLite application invariant failed (operator principal); startup stopped.");
     expect(inspectSchema(database)).toEqual({ version: 55, fresh: false });
     expect({ schema: schema(database), principals: principals(database), history: history(database) }).toEqual(before);
   });
@@ -228,7 +233,7 @@ describe("schema step 56: the reserved operator author", () => {
     const before = { schema: schema(database), principals: principals(database), history: history(database), watermark: watermark(database) };
     expect(operatorCollision(database)).toEqual({ kind, status });
     let thrown: unknown;
-    try { initializeSchema(database, false, current => { inspectSchema(current); }); } catch (error) { thrown = error; }
+    try { initializeSchema(database, false, current => { inspectSchema(current, 56); }, { target: 56 }); } catch (error) { thrown = error; }
     expect(thrown).toBeInstanceOf(OperatorCollisionError);
     expect(thrown).toMatchObject({ code: "operator_principal_collision", message: expect.stringMatching(/^operator_principal_collision: .*nothing was changed\.$/) });
     expect((thrown as Error).message).not.toContain(kind);

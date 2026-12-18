@@ -19,6 +19,7 @@ import { confirmedFromPrepared, hash, preparedDigest, witnessPayloadSchema, type
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 import { recordHash } from "./restore-handoff-record";
 import { getOwnedRestoreStatus } from "./restore-recovery";
+import { createFencedDatabase, openStoreAt } from "./fixtures/released-schema";
 import { runSecurityFenceCommand } from "../../../cli/security-fence";
 import { runUpgradeCommand, upgradeErrorBody } from "../../../cli/upgrade";
 
@@ -44,10 +45,12 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function installation() {
+/** A new installation at the supported version, or at an explicit historical `target` (created fenced at it, opened at it). */
+function installation(target?: number) {
   const root = mkdtempSync(join(tmpdir(), "prepared-recovery-")); roots.push(root);
   const paths = resolveAppPaths(join(root, "data"));
-  const store = new SqliteStateStore(paths.databasePath);
+  if (target !== undefined) createFencedDatabase(paths.databasePath, target);
+  const store = target === undefined ? new SqliteStateStore(paths.databasePath) : openStoreAt(paths.databasePath, target);
   let open = true;
   const close = () => { if (open) { open = false; store.close(); } };
   closers.push(close);
@@ -84,9 +87,16 @@ function opening(paths: AppPaths): unknown {
   catch (error) { return error; }
   finally { lock.release(); }
 }
-/** The start's outcome: "admitted", or the refusal's public code and bounded diagnostic. */
-function start(paths: AppPaths): Opened {
-  const outcome = opening(paths);
+/** The ordinary start at an explicit historical `target`: the controller lock, then the store on an ordinary owner with recovery at that target. */
+function openingAt(paths: AppPaths, target: number): unknown {
+  const lock = acquireControllerLock(paths.controllerLockPath);
+  try { new SqliteStateStore(paths.databasePath, new OwnedSqliteDatabase(paths.databasePath, true, target, { ordinary: true, recovery: { controllerLock: lock } })).close(); return "admitted"; }
+  catch (error) { return error; }
+  finally { lock.release(); }
+}
+/** The start's outcome: "admitted", or the refusal's public code and bounded diagnostic. `target` names a historical schema. */
+function start(paths: AppPaths, target?: number): Opened {
+  const outcome = target === undefined ? opening(paths) : openingAt(paths, target);
   if (outcome === "admitted") return outcome;
   const { code, diagnostic } = failure(outcome);
   return { code, diagnostic };
@@ -316,8 +326,9 @@ describe("startup recovery of a prepared E1", () => {
     expect(rows(f.path, "tx-a")).toBe(1);
   });
 
-  it("recovers a prepared E1 that changed the policy and the owner, with its final tuple", () => {
-    const f = installation(), base = payloadOf(f.path);
+  // Historical: from step 57 no ordinary write can change the owner identity (no owner principal can be written); pinned at 56.
+  it("recovers a prepared E1 that changed the policy and the owner, with its final tuple, at 56", () => {
+    const f = installation(56), base = payloadOf(f.path);
     const prepared = commitUnconfirmed(f, () => {
       f.db.prepare("UPDATE controller_settings SET value_json=json_set(value_json,'$.generation',json_extract(value_json,'$.generation')+1) WHERE key='authentication'").run();
       f.db.prepare("INSERT INTO remote_principals(id,kind,status) VALUES('tx-owner','owner','active')").run();
@@ -325,7 +336,7 @@ describe("startup recovery of a prepared E1", () => {
     expect(prepared.base).toMatchObject({ policy: base.policy, owner: base.owner });
     expect(prepared.policy).toEqual({ ...base.policy!, generation: base.policy!.generation + 1 });
     expect(prepared.owner).not.toBe(base.owner);
-    expect(start(f.paths)).toBe("admitted");
+    expect(start(f.paths, 56)).toBe("admitted");
     expect(payloadOf(f.path)).toMatchObject({ state: "confirmed", epoch: prepared.nextEpoch, policy: prepared.policy, owner: prepared.owner });
   });
 

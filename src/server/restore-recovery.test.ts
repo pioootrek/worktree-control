@@ -18,6 +18,7 @@ import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledg
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
 import { executeControllerRestoreRequest, getControllerRestoreRequestStatus, requestControllerRestore } from "./restore-requests";
+import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const roots: string[] = [];
@@ -27,7 +28,9 @@ const bytes = Buffer.from("new attachment bytes"), sha = createHash("sha256").up
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), ".restore-crash-")); roots.push(root);
   const source = join(root, "source.sqlite3"), database = join(root, "state.sqlite3"), attachments = join(root, "attachments"), backup = join(root, "backup");
-  const store = new SqliteStateStore(source);
+  // The source's owner session writes its Knowledge: the source is at 56, the last schema with owners; restored, resumed and upgraded, its owner becomes a human account.
+  createFencedDatabase(source, 56);
+  const store = openStoreAt(source, 56);
   try {
     const identity = new IdentityService(store), owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
     const project = identity.createKnowledgeProject({ name: "New knowledge" }, owner);

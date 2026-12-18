@@ -16,6 +16,13 @@ export interface FixtureMaintenanceOptions {
   attachmentDirectory?: string;
   /** Where the upgrade writes its pre-upgrade backup (default: `<database>.fixture-backups`). */
   backupDirectory?: string;
+  /**
+   * The explicit schema target of the resume and the upgrade (default: the
+   * supported version). A historical test whose fixture keeps a live owner
+   * after the upgrade names 56, the last target before owners became human
+   * accounts (step 57), and opens its store with `openStoreAt(path, 56)`.
+   */
+  target?: number;
 }
 function paths(databasePath: string, options: FixtureMaintenanceOptions = {}): AppPaths {
   const resolved = { ...resolveAppPaths(dirname(databasePath)), databasePath };
@@ -41,12 +48,12 @@ export function establishFixtureSecurity(databasePath: string, target: number = 
  * inspect reports without a plan). Returns the plan hash (null when current).
  */
 export async function upgradeFixture(databasePath: string, options: FixtureMaintenanceOptions = {}): Promise<string | null> {
-  const p = paths(databasePath, options), inspection = inspectUpgrade(p);
+  const p = paths(databasePath, options), inspection = inspectUpgrade(p, undefined, options.target);
   if (inspection.state === "current") return null;
   if (inspection.state !== "upgrade_needed" || !inspection.planHash) throw new Error(`Fixture ${basename(databasePath)} is in state ${inspection.state}, not upgrade needed.`);
   const directory = options.backupDirectory ?? `${databasePath}.fixture-backups`;
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  await applyUpgrade(p, { expect: inspection.planHash }, { directory, applicationVersion: "fixture" });
+  await applyUpgrade(p, { expect: inspection.planHash }, { directory, applicationVersion: "fixture" }, options.target);
   return inspection.planHash;
 }
 
@@ -58,8 +65,8 @@ export async function upgradeFixture(databasePath: string, options: FixtureMaint
  * authority; projects, Knowledge and history stay.
  */
 export async function resumeFixtureSecurity(databasePath: string, mode: "token" | "open" | "better-auth" = "token", options: FixtureMaintenanceOptions & { upgrade?: boolean } = {}): Promise<void> {
-  const p = paths(databasePath, options), status = maintainSecurityFence(p, { action: "inspect" });
-  maintainSecurityFence(p, { action: "resume", expect: status.preflight, mode });
+  const p = paths(databasePath, options), status = maintainSecurityFence(p, { action: "inspect" }, options.target);
+  maintainSecurityFence(p, { action: "resume", expect: status.preflight, mode }, options.target);
   if (options.upgrade !== false) await upgradeFixture(databasePath, options);
 }
 
