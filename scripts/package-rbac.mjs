@@ -77,18 +77,47 @@ const data = join(root, "data"), state = join(root, "state"), origin = "https://
 let directoryArgs = ["--data-dir", data, "--state-dir", state];
 const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" };
 const bounded = (file, args, options = {}) => exec(file, args, { cwd: root, env, timeout: 120_000, maxBuffer: 2 * 1024 * 1024, ...options });
+/**
+ * Where a failure happened, without its message: at most four line numbers of this script, innermost first, read
+ * from the error's stack frames that name this script's own URL. Only the integers leave this function: never the
+ * message, a frame's text, a path, an argument or a value.
+ */
+const SCRIPT_URL_PATTERN = import.meta.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const SCRIPT_FRAME = new RegExp(`${SCRIPT_URL_PATTERN}:(\\d{1,6}):\\d{1,6}\\)?$`);
+function scriptLines(error) {
+  let stack = "";
+  try { if (typeof error?.stack === "string") stack = error.stack; } catch { /* no location */ }
+  const lines = [];
+  for (const frame of stack.split("\n")) {
+    if (lines.length === 4) break;
+    if (!/^\s+at /.test(frame)) continue;
+    const match = SCRIPT_FRAME.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
+    if (Number.isSafeInteger(line) && line > 0 && lines.at(-1) !== line) lines.push(line);
+  }
+  return lines;
+}
+/** The stage markers a step may report (see {@link mark}): fixed names, never data. */
+const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "token-refusals-revoke", "token-refusals-input", "token-refusals-agent-and-worker",
+  "token-refusals-wrote-nothing", "token-issue-replaces-connected", "token-issue-replay-and-conflict", "token-repair-by-operator", "token-repair-replays",
+  "token-new-authenticates", "token-new-replays-earlier-write", "token-revoke-connected", "token-revoke-replays", "token-late-replays", "token-audit",
+  "token-records", "token-no-leak", "token-no-use-or-history"]);
+/** The last stage the running step reached; each step starts without one. */
+let stage = null;
+const mark = name => { assert(STAGES.has(name), "Unknown stage marker."); stage = name; };
+const located = (lines, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}; stage ${reached ?? "none"})`;
 // Each step records its duration: the hosted runner is about twice as slow as a workstation and
-// the job has a 25-minute limit, so the report shows where the time goes.
+// the job has a 25-minute limit, so the report shows where the time goes. A failed step also records
+// where it failed (script line numbers and its last stage marker), never the error's text.
 const step = async (name, action) => {
   process.stderr.write(`rbac acceptance: ${name}\n`);
-  const started = performance.now();
+  const started = performance.now(), outer = stage; stage = null;
   try {
-    const value = await action(), ms = Math.round(performance.now() - started);
+    const value = await action(), ms = Math.round(performance.now() - started); stage = outer;
     steps.push({ name, ok: true, ms }); process.stderr.write(`rbac acceptance: ${name} done in ${ms} ms\n`); return value;
   } catch (error) {
-    const safe = acceptanceError(error);
-    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe });
-    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}\n`);
+    const safe = acceptanceError(error), at = scriptLines(error), reached = stage; stage = outer;
+    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, stage: reached });
+    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, reached)}\n`);
     throw error;
   }
 };
@@ -1685,6 +1714,7 @@ async function tokenLifecycle(admin, humanId) {
   const conflict = { status: 409, body: mutationRefusal("idempotency_conflict", "conflict", 409) }, denied = { status: 401, body: operationRefusal("invalid_credential") };
   const issueKey = `installed-token-issue-${baseline}`, rotateKey = `installed-token-rotate-${baseline}`, revokeKey = `installed-token-revoke-${baseline}`;
   const T0 = { id: agent.credentialId, token: agent.token };
+  mark("token-preconditions");
   const auditMark = tokenAudit(agent.id).length, threads = threadsBy(agent.id), history = historyWatermark(), usage = credentialUsage(agent.id);
   assert.deepEqual(activeCredentials(agent.id), [T0.id], "The role agent holds exactly its one token from the operator.");
   // 1. Refusals before any effect: no account, a human, a disabled agent, tokens the account does not hold, malformed
@@ -1698,6 +1728,7 @@ async function tokenLifecycle(admin, humanId) {
   const otherToken = observe(db => db.prepare("SELECT id FROM principal_credentials WHERE principal_id=? AND kind='agent_token' ORDER BY id LIMIT 1").get(otherAgentId))?.id;
   assert(disabledAgent && workerPrincipal && workerCredential && otherToken, "The fixture holds a disabled agent, a worker with its credential, and another agent's token.");
   assert.equal(Boolean(ownerCredential), !fresh, "Only the upgraded lane holds a former owner session.");
+  mark("token-refusals-recipient");
   for (const [accountId, expected, what] of [[MISSING_ACCOUNT, accountNotFound, "a missing account"], [OPERATOR, accountNotFound, "the reserved operator"],
     [workerPrincipal, accountNotFound, "a worker principal"], [humanId, invalidTokenRecipient, "a human"], [disabledAgent, accountDisabled, "a disabled agent"]]) {
     assert.deepEqual(await call("account.token_issue", { accountId }), { status: expected.error.status, body: expected }, `No token is issued to ${what}.`);
@@ -1706,6 +1737,7 @@ async function tokenLifecycle(admin, humanId) {
     [otherAgentId, T0.id, "the token under another account"], [agent.id, workerCredential, "a worker credential"], [workerPrincipal, workerCredential, "a worker credential under its worker"],
     [humanId, ownerCredential ?? MISSING_TOKEN, "a human account"]];
   if (ownerCredential) revokeRefusals.push([agent.id, ownerCredential, "a former owner session"]);
+  mark("token-refusals-revoke");
   for (const [accountId, tokenId, what] of revokeRefusals) {
     assert.deepEqual(await call("account.token_revoke", { accountId, tokenId }), { status: 404, body: tokenNotFound }, `token_not_found: ${what}`);
   }
@@ -1714,24 +1746,32 @@ async function tokenLifecycle(admin, humanId) {
     { expiresAt: "2099-01-01T00:00:00Z" }, { expiresAt: "2099-01-01T00:00:00.000+00:00" }, { expiresAt: Date.now() + 60_000 },
     { expiresAt: new Date(Date.now() - 60_000).toISOString() }, { token: "chosen by the caller" }, { tokenId: MISSING_TOKEN }];
   const issueInputReasons = [];
+  mark("token-refusals-input");
   for (const extra of issueInputs) issueInputReasons.push(assertInvalidTokenInput(await call("account.token_issue", { accountId: agent.id, ...extra }), `account.token_issue with ${Object.keys(extra)[0]}`));
   const revokeInputReasons = [];
   for (const input of [{ accountId: agent.id }, { accountId: agent.id, tokenId: "not-a-token" }, { accountId: agent.id, tokenId: UPPERCASE_TOKEN }, { accountId: agent.id, tokenId: T0.id, label: "x" }]) {
     revokeInputReasons.push(assertInvalidTokenInput(await call("account.token_revoke", input), `account.token_revoke ${Object.keys(input).join(",")}`));
   }
   // Agents never administer tokens, not even their own; a worker credential authenticates no token operation anywhere.
-  const asAgent = bearerCall(T0.token);
+  // On the worker listener an excluded operation is operation_not_found before any credential is read
+  // (operations-http.ts: the path names no operation of that listener), for a worker credential, an agent token
+  // and no credential alike; the worker credential itself is refused there as invalid_credential in better-auth mode.
+  mark("token-refusals-agent-and-worker");
+  const asAgent = bearerCall(T0.token), notServed = { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") };
+  assert.deepEqual(await workerOperation(storedWorker, "session.describe"), denied, "The worker credential does not authenticate on the worker listener.");
   for (const [id, input] of [["account.token_issue", { accountId: agent.id }], ["account.token_revoke", { accountId: agent.id, tokenId: T0.id }]]) {
     assert.deepEqual(await asAgent(id, input, `${issueKey}-agent`), { status: 403, body: mutationRefusal("human_only", "forbidden", 403) }, `An agent cannot call ${id}, even on its own account.`);
     const viaApi = await bearerCall(storedWorker)(id, input, `${issueKey}-worker`);
     assert.deepEqual([viaApi.status, viaApi.body.error.category, viaApi.body.error.effect], [401, "unauthenticated", null], `A worker credential does not authenticate ${id} on the API.`);
-    assert.deepEqual(await workerOperation(storedWorker, id, input, { "Idempotency-Key": `${issueKey}-worker` }), denied, `A worker credential does not authenticate ${id} on the worker listener.`);
-    assert.deepEqual(await workerOperation(T0.token, id, input, { "Idempotency-Key": `${issueKey}-worker` }), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") },
-      `The worker listener never serves ${id}.`);
+    for (const secret of [storedWorker, T0.token, undefined]) {
+      assert.deepEqual(await workerOperation(secret, id, input, { "Idempotency-Key": `${issueKey}-worker` }), notServed, `The worker listener never serves ${id}.`);
+    }
   }
+  mark("token-refusals-wrote-nothing");
   assert.deepEqual(tokenState(), before, "No refused token request wrote, retained or audited anything.");
   for (const key of [`${issueKey}-agent`, `${issueKey}-worker`]) assert.deepEqual(idempotencyRecords(key), [], "A refused request reserved no key.");
   assert.deepEqual(activeCredentials(agent.id), [T0.id]);
+  mark("token-issue-replaces-connected");
   // 2. The fresh human admin issues a token with a key, while the old token's client is connected: the old token ends at once.
   const connected = await operationsClient("installed-token-replaced", T0.token);
   assert(!(await connected.callTool({ name: "session_describe", arguments: {} })).isError);
@@ -1743,18 +1783,21 @@ async function tokenLifecycle(admin, humanId) {
   await assert.rejects(connected.callTool({ name: "session_describe", arguments: {} }), "The replaced token's connected client loses its authority at once.");
   await closeClient(connected);
   await tokenRefused(T0.token, "the replaced token");
+  mark("token-issue-replay-and-conflict");
   const replayed = await call("account.token_issue", issueInput, issueKey);
   assert.equal(replayed.status, 200); assertReceipt(replayed.body, lost, "The replay of the lost answer");
   assert.deepEqual(await call("account.token_issue", { ...issueInput, label: "Another label" }, issueKey), conflict, "Another payload under the key conflicts.");
   assert.deepEqual(activeCredentials(agent.id), [lost.id], "The issue replaced the one active token.");
   assert.deepEqual(await tokenSummaries(agent.id), byToken([tokenSummary(T0.id, "Agent token", "revoked"), tokenSummary(lost.id, longest, "active", future)]),
     "The label is trimmed, 120 UTF-16 units, and the expiry kept.");
+  mark("token-repair-by-operator");
   // 3. The repair: a deliberate new issue under a new key, by the operator through the connected CLI.
   const rotateArgs = ["account", "token-issue", agent.id, "--label", "Operator rotation", "--idempotency-key", rotateKey];
   const rotation = await command(currentCli, rotateArgs);
   assert.equal(rotation.code, 0, "The operator issues a new token through the connected CLI.");
   const current = delivered(JSON.parse(rotation.stdout), agent.id);
   assert(!rotation.stderr.includes(current.token.slice(-64)), "The CLI writes the token to standard output only.");
+  mark("token-repair-replays");
   const cliReplay = await command(currentCli, rotateArgs);
   assert.equal(cliReplay.code, 0); assertReceipt(JSON.parse(cliReplay.stdout), current, "The connected CLI's replay");
   assert(!cliReplay.stdout.includes(current.token.slice(-64)) && !cliReplay.stderr.includes(current.token.slice(-64)), "The CLI's replay prints no token.");
@@ -1768,11 +1811,13 @@ async function tokenLifecycle(admin, humanId) {
   assert.deepEqual(activeCredentials(agent.id), [current.id]);
   assert.deepEqual(await tokenSummaries(agent.id), byToken([tokenSummary(T0.id, "Agent token", "revoked"), tokenSummary(lost.id, longest, "revoked", future),
     tokenSummary(current.id, "Operator rotation", "active")]));
+  mark("token-new-authenticates");
   // 4. The new token authenticates; with a role again the same account replays its earlier write, and no replaced token does.
   const api = bearerCall(current.token), notFound = { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) };
   const described = await api("session.describe", {});
   assert.equal(described.status, 200); assert.deepEqual([described.body.actor, described.body.projects], [{ kind: "agent", accountId: agent.id }, []]);
   assert.deepEqual(await api("knowledge.create_thread", prior.input, prior.key), notFound, "Without a role the new token is denied the earlier write's replay.");
+  mark("token-new-replays-earlier-write");
   const { revision } = await json(currentCli, ["role", "list", projectId]);
   const granted = await json(currentCli, ["role", "grant", projectId, agent.id, "operator", "--expected-revision", revision]);
   assert.deepEqual([granted.granted, granted.changed], [true, true]);
@@ -1783,6 +1828,7 @@ async function tokenLifecycle(admin, humanId) {
   const ungranted = await json(currentCli, ["role", "revoke", projectId, agent.id, "operator", "--expected-revision", granted.revision]);
   assert.deepEqual([ungranted.granted, ungranted.changed], [false, true]);
   assert.equal(threadsBy(agent.id), threads, "No second thread."); assert.deepEqual(idempotencyRecords(prior.key), prior.record, "The earlier write's record is unchanged.");
+  mark("token-revoke-connected");
   // 5. The fresh human admin revokes the new token with a key, while its client is connected: every path ends at once.
   const live = await operationsClient("installed-token-revoked", current.token);
   assert(!(await live.callTool({ name: "session_describe", arguments: {} })).isError);
@@ -1791,6 +1837,7 @@ async function tokenLifecycle(admin, humanId) {
   await assert.rejects(live.callTool({ name: "session_describe", arguments: {} }), "The revoked token's connected client loses its authority at once.");
   await closeClient(live);
   await tokenRefused(current.token, "the revoked token");
+  mark("token-revoke-replays");
   assert.deepEqual(await call("account.token_revoke", revokeInput, revokeKey), revoked, "The keyed revoke replays.");
   assert.deepEqual(await call("account.token_revoke", { ...revokeInput, tokenId: lost.id }, revokeKey), conflict, "Another token under the key conflicts.");
   assert.deepEqual(await call("account.token_revoke", revokeInput, `${revokeKey}-again`), { status: 200, body: { ...revoked.body, changed: false } }, "A redundant revoke changes nothing.");
@@ -1798,19 +1845,24 @@ async function tokenLifecycle(admin, humanId) {
     "A replaced token is already revoked.");
   assert.deepEqual(activeCredentials(agent.id), [], "No active token remains.");
   assert.deepEqual((await tokenSummaries(agent.id)).map(entry => entry.status), ["revoked", "revoked", "revoked"]);
+  mark("token-late-replays");
   // Late replays: each key answers its original result, the issues their receipts only; no token authenticates again.
   const lateIssue = await call("account.token_issue", issueInput, issueKey);
   assert.equal(lateIssue.status, 200); assertReceipt(lateIssue.body, lost, "The first key's replay after the revoke");
   const lateRotation = await command(currentCli, rotateArgs);
   assert.equal(lateRotation.code, 0); assertReceipt(JSON.parse(lateRotation.stdout), current, "The CLI key's replay after the revoke");
   for (const issued of [T0, lost, current]) assert.deepEqual(await bearerCall(issued.token)("session.describe", {}), denied, "No replay revives a token.");
+  mark("token-audit");
   // 6. One audit row per change, records under their authors, nothing leaked, no use recorded, no history added.
   assert.deepEqual(tokenAudit(agent.id).slice(auditMark), [tokenIssued(cookie, lost.id, 1, future), tokenIssued(socket, current.id, 1), tokenRevoked(cookie, current.id)],
     "Each issue names its new token and counts the one token it replaced; replays, refusals and redundant revokes write no row.");
+  mark("token-records");
   assert.deepEqual(accountRecords().filter(record => [issueKey, rotateKey, revokeKey, `${revokeKey}-again`].includes(record.key)), [
     { key: issueKey, principal: `account:${humanId}`, state: "completed" }, { key: revokeKey, principal: `account:${humanId}`, state: "completed" },
     { key: `${revokeKey}-again`, principal: `account:${humanId}`, state: "completed" }, { key: rotateKey, principal: OPERATOR, state: "completed" }]);
+  mark("token-no-leak");
   await assertNoTokenLeak("token lifecycle");
+  mark("token-no-use-or-history");
   for (const row of credentialUsage(agent.id)) {
     assert.equal(row.last_used_at, usage.find(entry => entry.id === row.id)?.last_used_at ?? null, "No operations-surface call recorded a credential use.");
   }
@@ -1819,7 +1871,8 @@ async function tokenLifecycle(admin, humanId) {
     by: { issue: "human admin/provider_session (fresh login)", repair: "operator/local_socket (connected CLI)", revoke: "human admin/provider_session" },
     refusals: { issue: { missingAccount: "account_not_found", operator: "account_not_found", worker: "account_not_found", human: "invalid_token_recipient", disabled: "account_disabled",
       input: issueInputReasons }, revoke: { reason: "token_not_found", cases: revokeRefusals.map(entry => entry[2]), input: revokeInputReasons },
-      agentCaller: "human_only", workerCredential: { api: "unauthenticated", workerListener: "invalid_credential" }, workerListener: "operation_not_found", written: false },
+      agentCaller: "human_only", workerCredential: { api: "unauthenticated", workerListener: "invalid_credential (session.describe)" },
+      workerListener: "operation_not_found before any credential (worker credential, agent token, none)", written: false },
     first: "receipt and token, once", lost: "discarded; the keyed replay is the receipt without the token", conflict: "idempotency_conflict",
     replaced: { connectedClient: "rejected", api: "invalid_credential", mcp: "invalid_credential", legacyMcp: 401, knowledge: "invalid_credential", earlierWriteReplay: "invalid_credential" },
     repair: { key: "new", replayed: ["cli", "socket"], lostTokenRefused: true, firstKeyReplay: "original receipt only; the lost token stays revoked" },
@@ -3359,6 +3412,8 @@ try {
     baseline: { kind: baseline, artifact: baselineArtifact, cliSha256: oldCliSha256 }, evidence: snapshot };
 } catch (error) {
   report = failureReport(baseline, steps, error);
+  // Also for a failure outside any step: script line numbers and the stage marker only.
+  report.failureAt = { lines: scriptLines(error), stage };
   process.exitCode = 1;
 } finally {
   let forced = false, graceful = true;
