@@ -1,4 +1,3 @@
-import Database from "better-sqlite3";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,8 +13,8 @@ const temporary = mkdtempSync(join(tmpdir(), "provider-emitted-cli-"));
 const emitted = join(temporary, `emitted-${randomUUID()}`);
 const children = new Set();
 const sentinel = "fixture-sensitive-cli-password-123";
-function start(args, input) {
-  const child = spawn(process.execPath, args, { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+function start(args, input, env = process.env) {
+  const child = spawn(process.execPath, args, { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
   children.add(child);
   let stdout = "", stderr = "";
   child.stdout.on("data", bytes => { stdout += bytes; if (stdout.length > 65536) child.kill("SIGKILL"); });
@@ -58,6 +57,24 @@ async function createHuman(directory) {
   assert.deepEqual(created, { account: { accountId: created.account.accountId, kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false } });
   return created.account.accountId;
 }
+/** Every credential variable the emitted CLI reads, under the current and the deprecated product prefix. */
+const CREDENTIAL_VARIABLE = /^WORKTREE_(CONTROL|SWITCHER)_(OWNER_|KNOWLEDGE_)?TOKEN$/;
+/**
+ * One emitted legacy `identity` command of the same installation in token mode, offline under the controller lock. Its
+ * administrator is the installation token, passed only in the child's environment (never an argument, never printed),
+ * with every inherited credential variable removed so no other credential is presented first.
+ */
+async function identity(directory, args, installationToken) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !CREDENTIAL_VARIABLE.test(name)));
+  const run = start(["dist/cli/index.js", "identity", ...args, "--data-dir", join(directory, "data"), "--state-dir", join(directory, "state")],
+    undefined, { ...env, WORKTREE_CONTROL_TOKEN: installationToken });
+  assert(!run.child.spawnargs.some(value => value.includes(installationToken)));
+  const result = await finish(run);
+  assert(!`${result.stdout}${result.stderr}`.includes(installationToken));
+  assert(!`${result.stdout}${result.stderr}`.includes(sentinel));
+  assert.equal(result.code, 0, `emitted CLI result: identity ${args[0]}: ${result.stderr}`);
+  return JSON.parse(result.stdout);
+}
 try {
   mkdirSync(emitted, { recursive: true, mode: 0o700 });
   symlinkSync(join(root, "packages/auth-provider-better-auth-proof/node_modules"), join(emitted, "node_modules"), "dir");
@@ -76,6 +93,15 @@ try {
     assert.equal((await cli(installation, args, undefined, 1)).code, "invalid_input", `provider ${args.slice(0, 2).join(" ")} is retired`);
   }
   assert.equal((await control(installation, ["account", "list"], 1)).error.reason, "accounts_not_enabled");
+  // A fresh installation starts in token mode. Its supported Knowledge project writer there is the installation
+  // token through the emitted `identity` command (the security fence refuses raw SQLite writes). The project is
+  // created before better-auth is selected; the token is held only in memory for this one child.
+  const installationToken = (await control(installation, ["auth", "token", "generate"])).token;
+  assert(typeof installationToken === "string" && installationToken.length > 0);
+  const { project: knowledgeProject } = await identity(installation, ["create-knowledge-project", "--name", "Human knowledge"], installationToken);
+  assert(typeof knowledgeProject.id === "string" && knowledgeProject.id.length > 0);
+  assert.deepEqual(knowledgeProject, { id: knowledgeProject.id, name: "Human knowledge", status: "active", revision: 1,
+    createdAt: knowledgeProject.createdAt, updatedAt: knowledgeProject.createdAt });
   await control(installation, ["auth", "mode", "set", "better-auth"]);
   assert.deepEqual(await control(installation, ["account", "list"]), { items: [], nextCursor: null }, "better-auth is selected with zero accounts.");
   const principalId = await createHuman(installation);
@@ -92,11 +118,7 @@ try {
   // Real emitted account commands and atomic membership persistence, offline under both owners (the controller and database locks).
   const human = { id: await createHuman(installation) }; assert.notEqual(human.id, principalId);
   assert.deepEqual((await control(installation, ["account", "get", human.id])).account.roles, { installation: [], projects: [] }, "No implicit admin.");
-  const db = new Database(join(installation, "data/state.sqlite3"));
-  try {
-    db.prepare("INSERT INTO knowledge_projects VALUES('human-k','Human knowledge','active',1,?,?)").run(new Date().toISOString(), new Date().toISOString());
-  } finally { db.close(); }
-  const access = { principalId: human.id, scope: { kind: "knowledge-project", id: "human-k" }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
+  const access = { principalId: human.id, scope: { kind: "knowledge-project", id: knowledgeProject.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
   assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access)).revision, 1);
   assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access, 1)).code, "membership_revision_conflict");
   assert.equal((await cli(installation, ["knowledge-access", "list", "--principal-id", human.id])).items[0].revision, 1);
@@ -159,7 +181,8 @@ export const authenticationProvider = { ...provider, async create(host, options)
   assert.equal((await cli(fatal, ["status"], undefined, 1)).code, "admin_outcome_unknown");
   retained.child.kill("SIGKILL"); await retained.done; // Only our finite fixture process. Production never forces this exit.
   console.log(JSON.stringify({ result: "passed", emittedModuleSha256: createHash("sha256").update(readFileSync(entry)).digest("hex"),
-    verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "offline-configure-better-auth-zero-accounts-operator-create-enroll-recover",
+    verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "token-mode-installation-token-knowledge-project",
+      "offline-configure-better-auth-zero-accounts-operator-create-enroll-recover",
       "account-membership-CAS-recover-disable", "strict-global-path-flags", "stable-material", "real-fatal-database-owner-process-retention"] }));
 } finally {
   for (const child of children) child.kill("SIGKILL");
