@@ -426,15 +426,15 @@ export async function startAuthenticationProvider(loaded: unknown, input: LoadAu
       find: (subject: string) => controller(() => subjects.find(subject)),
       findByPrincipal: (principalId: string) => controller(() => subjects.findByPrincipal(principalId)),
       record: (...[event, value]: Parameters<ProviderSubjectRegistry["record"]>) => controller(() => {
-        // Declared, so `refuse(): never` narrows: past the checks the subject is the linked one, never null.
         const local: LocalAdministration | undefined = administration();
         // Only the IDs the registry names: a provider can never supply a revision or method.
         if (!local) return subjects.record(event, { subject: value.subject, principalId: value.principalId, actor: value.actor });
         // Each expected event once, for this change only, with the trusted revision and method.
         local.write();
-        if (!local.events.has(event) || local.recorded.has(event) || local.subject === null || value.subject !== local.subject
-          || value.principalId !== local.principalId || value.actor !== local.actor) local.refuse();
-        subjects.record(event, { subject: local.subject, principalId: local.principalId, actor: local.actor,
+        const subject = local.subject;
+        if (subject === null || !local.events.has(event) || local.recorded.has(event) || value.subject !== subject
+          || value.principalId !== local.principalId || value.actor !== local.actor) return local.refuse();
+        subjects.record(event, { subject, principalId: local.principalId, actor: local.actor,
           revision: local.revision, authenticationMethod: local.authenticationMethod });
         local.recorded.add(event);
       }),
