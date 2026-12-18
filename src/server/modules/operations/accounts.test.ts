@@ -1,10 +1,13 @@
 // test-tier: heavy (durable SQLite stores)
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication-provider-lifetime";
 import { ACCOUNT_ADMINISTRATION_GRANTS_LIMIT } from "@/server/infrastructure/sqlite/account-administration-queries";
 import { ACCOUNT_GRANTS_READ_LIMIT } from "@/server/infrastructure/sqlite/account-grants-queries";
+import { securityFenceRoot } from "@/server/infrastructure/sqlite/security-fence";
 import { OPERATIONS_HTTP_LIMITS } from "@/server/transports/operations-http";
 import { ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, FRESH_LOGIN_WINDOW_MS } from "@/shared/contracts/operations";
 import { hash, iso, none, NOW, presentedBearer, token } from "./adapters/credential-verifier-fixture";
@@ -568,6 +571,157 @@ describe("account.disable", () => {
     expect((await principals()).find(row => row.id === "bot-2")).toMatchObject({ status: "active" });
     expect(reasonOf(await run("account.disable", unix, { accountId: "bot-2" }, "d-2"))).toMatchObject({ category: "outcome_unknown" });
     expect(await run("account.disable", unix, { accountId: "bot-2" }, "d-3")).toMatchObject({ ok: true, value: { changed: true } });
+  });
+});
+
+describe("account operations: the final audit insert fails inside the account transaction", () => {
+  type World = Awaited<ReturnType<typeof world>>;
+  /**
+   * The fault: a TEMP trigger on the owned connection aborts the audit insert
+   * of one event, the last statement of the store's account transaction. It is
+   * connection-local test data (no production hook) and is dropped before the
+   * positive controls; a reopened owner never sees it.
+   */
+  const arm = (w: World, event: "account.created" | "account.disabled") => w.f.admitted(() => {
+    w.f.database.exec(`CREATE TEMP TRIGGER account_audit_fault BEFORE INSERT ON main.controller_audit_events WHEN NEW.event_type='${event}'
+      BEGIN SELECT RAISE(ABORT,'fixture audit fault /secret/path'); END;`);
+  });
+  const disarm = (w: World) => w.f.admitted(() => { w.f.database.exec("DROP TRIGGER temp.account_audit_fault;"); });
+  /** Every row an account write could touch, as stored. */
+  const snapshot = (w: World) => w.f.admitted(() => {
+    const rows = (statement: string) => w.f.database.prepare(statement).all() as Row[];
+    return {
+      principals: rows("SELECT id,kind,status FROM remote_principals ORDER BY id"),
+      credentials: rows("SELECT * FROM principal_credentials ORDER BY id"),
+      grants: rows("SELECT * FROM account_grants ORDER BY rowid"),
+      mappings: rows("SELECT * FROM authentication_provider_subjects ORDER BY provider_id,subject"),
+      sessions: rows(`SELECT * FROM "authentication_ba_session" ORDER BY "id"`),
+      evidence: rows("SELECT * FROM authentication_session_evidence ORDER BY session_id"),
+      issuance: rows("SELECT * FROM authentication_session_issuance ORDER BY session_id"),
+      audits: rows("SELECT * FROM controller_audit_events WHERE event_type LIKE 'account.%' ORDER BY id"),
+    };
+  });
+  /** What a reopened owner must find unchanged (its startup may sweep native session rows past their real-time expiry). */
+  const durable = ({ principals, credentials, grants, mappings, audits }: Awaited<ReturnType<typeof snapshot>>) => ({ principals, credentials, grants, mappings, audits });
+  /** The fence proved every transaction's end: its witness is confirmed at the live checkpoint. */
+  const fenceConfirmed = async (w: World) => {
+    const witness = (JSON.parse(readFileSync(join(securityFenceRoot(w.f.store.canonicalDatabasePath), "witness.json"), "utf8")) as { payload: Row }).payload;
+    const [checkpoint] = await w.all("SELECT epoch FROM security_checkpoint WHERE singleton=1");
+    expect(witness).toMatchObject({ state: "confirmed", epoch: checkpoint.epoch });
+  };
+  const interrupted = refusal("outcome_unknown", 409, "effect_interrupted", "inspect_first", "unknown");
+  const previousUnknown = refusal("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown");
+
+  it("account.create of a human and of an agent: the account insert rolls back with its audit, the key keeps the attempt unknown, a new key creates once", async () => {
+    const w = await world();
+    const { f, mint, run } = w;
+    const ada = await (await w.person("ada", { admin: true })).context();
+    const unix = await mint("unix");
+    const before = await snapshot(w);
+    await arm(w, "account.created");
+    const attempts = [["fault-human", ada, "human"], ["fault-agent", unix, "agent"]] as const;
+    for (const [key, context, kind] of attempts) {
+      const result = await run("account.create", context, { kind }, key);
+      expect(result, key).toEqual(interrupted);
+      expect(JSON.stringify(result), key).not.toMatch(/fixture|secret/);
+    }
+    // Past the commit point, yet nothing of either attempt is durable: no account, credential, grant, mapping or audit row.
+    expect(await snapshot(w)).toEqual(before);
+    expect(await f.records()).toEqual(["fault-agent operator unknown", "fault-human account:ada unknown"]);
+    await disarm(w);
+    // The same key never runs the effect again, also with the fault removed.
+    for (const [key, context, kind] of attempts) expect(await run("account.create", context, { kind }, key), key).toEqual(previousUnknown);
+    expect(await snapshot(w)).toEqual(before);
+    await fenceConfirmed(w);
+    // Positive control: a different key creates each account once, with its one audit row.
+    const created: string[] = [];
+    for (const [key, context, kind] of [["fresh-human", ada, "human"], ["fresh-agent", unix, "agent"]] as const) {
+      const result = await run("account.create", context, { kind }, key);
+      if (!result.ok) throw new Error(JSON.stringify(result.error));
+      created.push((result.value as { account: { accountId: string } }).account.accountId);
+    }
+    const after = await snapshot(w);
+    expect(after.principals).toEqual([...before.principals, { id: created[0], kind: "human", status: "active" }, { id: created[1], kind: "agent", status: "active" }]
+      .sort((a, b) => String(a.id) < String(b.id) ? -1 : 1));
+    expect({ ...after, principals: before.principals, audits: before.audits }).toEqual(before);
+    expect(after.audits.map(row => [row.event_type, row.actor, JSON.parse(String(row.details_json))])).toEqual([
+      ["account.created", "ada", { accountId: created[0], kind: "human", authenticationMethod: "provider_session" }],
+      ["account.created", "operator", { accountId: created[1], kind: "agent", authenticationMethod: "local_socket" }],
+    ]);
+    const records = ["fault-agent operator unknown", "fault-human account:ada unknown", "fresh-agent operator completed", "fresh-human account:ada completed"];
+    expect(await f.records()).toEqual(records);
+    await fenceConfirmed(w);
+    // The next owner admits the file (fence inspection and retention repair) and finds the same state.
+    await f.reopen();
+    expect(durable(await snapshot(w))).toEqual(durable(after));
+    expect(await f.records()).toEqual(records);
+    await fenceConfirmed(w);
+  });
+
+  it("account.disable of a human and of an agent: status, active tokens, provider sessions and their evidence roll back with the audit; grants and mappings are untouched", async () => {
+    const w = await world();
+    const { f, mint, run, sql, agentWithTokens } = w;
+    const ada = await (await w.person("ada", { admin: true })).context();
+    const unix = await mint("unix");
+    // An agent with two active tokens and one revoked, and a project role.
+    await agentWithTokens("bot", 3);
+    await f.grant("bot", "executor", "project-a");
+    // A human with a project role, a revoked and an active mapping, three sessions with evidence and issuance; another human's session beside them.
+    await sql("INSERT INTO remote_principals(id,kind,status) VALUES('hana','human','active'),('ivo','human','active')");
+    await f.grant("hana", "reader", "project-b");
+    const deadline = iso(NOW + 3_600_000);
+    for (const [subject, principal, revokedAt] of [["sub-old", "hana", iso(NOW - 1000)], ["sub-new", "hana", null], ["sub-ivo", "ivo", null]] as const) {
+      await sql(`INSERT INTO "authentication_ba_user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES(?,?,?,1,?,?)`, subject, subject, `${subject}@fixture.invalid`, iso(NOW), iso(NOW));
+      await sql("INSERT INTO authentication_provider_subjects(provider_id,subject,principal_id,status,linked_at,revoked_at) VALUES('better-auth',?,?,?,?,?)",
+        subject, principal, revokedAt ? "revoked" : "active", iso(NOW - 2000), revokedAt);
+    }
+    for (const [session, subject] of [["s-1", "sub-old"], ["s-2", "sub-new"], ["s-3", "sub-new"], ["s-4", "sub-ivo"]] as const) {
+      await sql(`INSERT INTO "authentication_ba_session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES(?,?,?,?,?,?)`, session, deadline, `token-${session}`, iso(NOW), iso(NOW), subject);
+      await sql("INSERT INTO authentication_session_evidence VALUES(?,'better-auth',?,'password',?,?,1,1,NULL,NULL,?)", session, subject, iso(NOW), deadline, `attempt-${session}`);
+      await sql("INSERT INTO authentication_session_issuance(session_id,state,original_deadline) VALUES(?,'may_publish',?)", session, deadline);
+    }
+    const before = await snapshot(w);
+    expect([before.sessions, before.evidence, before.issuance].map(rows => rows.length)).toEqual([4, 4, 4]);
+    expect(before.credentials.filter(row => row.principal_id === "bot" && row.status === "active")).toHaveLength(2);
+    await arm(w, "account.disabled");
+    const attempts = [["fault-hana", ada, "hana"], ["fault-bot", unix, "bot"]] as const;
+    for (const [key, context, accountId] of attempts) {
+      const result = await run("account.disable", context, { accountId }, key);
+      expect(result, key).toEqual(interrupted);
+      expect(JSON.stringify(result), key).not.toMatch(/fixture|secret/);
+    }
+    // Every write of the transaction rolled back: both accounts active, tokens active, sessions, evidence and issuance present, no audit.
+    expect(await snapshot(w)).toEqual(before);
+    expect(await f.records()).toEqual(["fault-bot operator unknown", "fault-hana account:ada unknown"]);
+    await disarm(w);
+    for (const [key, context, accountId] of attempts) expect(await run("account.disable", context, { accountId }, key), key).toEqual(previousUnknown);
+    expect(await snapshot(w)).toEqual(before);
+    await fenceConfirmed(w);
+    // Positive control: a different key disables each account once, with its one audit row.
+    expect(await run("account.disable", ada, { accountId: "hana" }, "fresh-hana")).toEqual({ ok: true, replayed: false, value: {
+      account: { accountId: "hana", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 3, sessionsRemaining: false } });
+    expect(await run("account.disable", unix, { accountId: "bot" }, "fresh-bot")).toEqual({ ok: true, replayed: false, value: {
+      account: { accountId: "bot", kind: "agent", status: "disabled" }, changed: true, revokedTokens: 2, reclaimedSessions: 0, sessionsRemaining: false } });
+    const after = await snapshot(w);
+    expect(after.principals).toEqual(before.principals.map(row => row.id === "hana" || row.id === "bot" ? { ...row, status: "revoked" } : row));
+    expect(after.credentials).toEqual(before.credentials.map(row => row.principal_id === "bot" && row.status === "active" ? { ...row, status: "revoked", revoked_at: iso(NOW) } : row));
+    expect(after.grants).toEqual(before.grants);
+    expect(after.mappings).toEqual(before.mappings);
+    const kept = (rows: Row[], column: string) => rows.filter(row => row[column] === "s-4");
+    // Only the other human's session is left; the native cascades removed the disabled human's evidence and issuance.
+    expect({ sessions: after.sessions, evidence: after.evidence, issuance: after.issuance })
+      .toEqual({ sessions: kept(before.sessions, "id"), evidence: kept(before.evidence, "session_id"), issuance: kept(before.issuance, "session_id") });
+    expect(after.audits.map(row => [row.event_type, row.actor, JSON.parse(String(row.details_json))])).toEqual([
+      ["account.disabled", "ada", { accountId: "hana", kind: "human", changed: true, revokedTokens: 0, reclaimedSessions: 3, authenticationMethod: "provider_session" }],
+      ["account.disabled", "operator", { accountId: "bot", kind: "agent", changed: true, revokedTokens: 2, reclaimedSessions: 0, authenticationMethod: "local_socket" }],
+    ]);
+    const records = ["fault-bot operator unknown", "fault-hana account:ada unknown", "fresh-bot operator completed", "fresh-hana account:ada completed"];
+    expect(await f.records()).toEqual(records);
+    await fenceConfirmed(w);
+    await f.reopen();
+    expect(durable(await snapshot(w))).toEqual(durable(after));
+    expect(await f.records()).toEqual(records);
+    await fenceConfirmed(w);
   });
 });
 
