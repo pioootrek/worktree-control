@@ -8,7 +8,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, LogOut, RefreshCw, Settings2 } from "lucide-react";
 import {
-  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, mayHaveTakenEffect,
+  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, mayHaveTakenEffect, recipientAccepts,
   type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type ProjectId,
 } from "./account-admin-client";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
@@ -89,6 +89,18 @@ export function AdminRefusal(props: (
       </AlertDescription>
     </Alert>
   );
+}
+
+/**
+ * Whether focus can land on this element now: still in the document, enabled,
+ * outside any inert subtree and rendered (a control of a hidden layout column
+ * is not). Used to return focus after a dialog closed without sending it to a
+ * control that disappeared or was disabled with the authority that showed it.
+ */
+export function focusable(element: Element | null | undefined): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.matches(":disabled") || element.closest("[inert]") !== null) return false;
+  return typeof element.checkVisibility === "function" ? element.checkVisibility() : true;
 }
 
 /** Guidance for a stale login: the change needs a sign-in from the last ten minutes. */
@@ -197,12 +209,27 @@ export const AccountList = forwardRef<HTMLHeadingElement, {
   );
 });
 
+/**
+ * A stored role that this account's kind cannot hold (an agent's `admin` or
+ * `maintainer`, a human's `executor`) gives it no permissions. It is shown so
+ * it can be revoked, marked in words, never as authority.
+ */
+export function IneffectiveRole({ data }: { data: string }) {
+  const { t } = useI18n();
+  return <span className="text-xs text-muted-foreground" data-role-ineffective={data}>{t("accountRoles.ineffective")}</span>;
+}
+
 function Roles({ account, onManageProject }: { account: AccountDetail; onManageProject?: (projectId: ProjectId) => void }) {
   const { t } = useI18n();
   return (
     <>
       <dt className="text-muted-foreground">{t("accountAdmin.detail.installationRole")}</dt>
-      <dd>{account.roles.installation.includes("admin") ? <span className="font-medium">{t("accountAdmin.detail.installationAdmin")}</span> : t("accountAdmin.detail.none")}</dd>
+      <dd>{account.roles.installation.includes("admin") ? (
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="font-medium">{t("accountAdmin.detail.installationAdmin")}</span>
+          {!recipientAccepts("admin", account.kind) && <IneffectiveRole data="admin" />}
+        </span>
+      ) : t("accountAdmin.detail.none")}</dd>
       <dt className="text-muted-foreground">{t("accountAdmin.detail.projectRoles")}</dt>
       <dd className="min-w-0">
         {account.roles.projects.length === 0 ? t("accountAdmin.detail.none") : (
@@ -210,7 +237,12 @@ function Roles({ account, onManageProject }: { account: AccountDetail; onManageP
             {account.roles.projects.map(entry => (
               <li key={entry.projectId} className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <span className="break-all font-mono text-xs">{entry.projectId}</span>
-                {entry.roles.map(role => <Badge key={role} variant="outline" className="font-mono">{role}</Badge>)}
+                {entry.roles.map(role => (
+                  <span key={role} className="flex items-center gap-1">
+                    <Badge variant="outline" className="font-mono">{role}</Badge>
+                    {!recipientAccepts(role, account.kind) && <IneffectiveRole data={`${entry.projectId}:${role}`} />}
+                  </span>
+                ))}
                 {onManageProject && (
                   <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={() => onManageProject(entry.projectId)}
                     aria-label={t("accountAdmin.detail.manageRoles", { id: entry.projectId })}>

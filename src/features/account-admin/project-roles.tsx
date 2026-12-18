@@ -15,11 +15,12 @@ import { cn } from "@/lib/utils";
 import { AlertTriangle, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
 import {
   isAccountNotFound, isForbidden, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, mayHaveTakenEffect, newIntentKey, projectRoles,
-  roleRecipient, toAccountId, toProjectId, tookEffect,
+  recipientAccepts, roleRecipient, toAccountId, toProjectId, tookEffect,
   type AccountAdminCredential, type AccountId, type AccountOperationError, type ProjectId, type ProjectRole, type RoleChangeResult,
   type RoleListItem, type RoleRevision,
 } from "./account-admin-client";
-import { AdminRefusal, AttemptError, describeAdminError, describeRoleChangeError } from "./account-admin-views";
+import { AdminRefusal, AttemptError, IneffectiveRole, describeAdminError, describeRoleChangeError, focusable } from "./account-admin-views";
+import type { AccountMutationResult } from "./use-account-administration";
 import { useProjectRoles, type ProjectRoles as Roles } from "./use-project-roles";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -118,6 +119,9 @@ function ProjectChooser({ initial, recent, onOpen }: { initial: string; recent: 
 }
 
 const roleName = (t: T, role: ProjectRole) => t(`accountRoles.role.${role}`);
+/** This attempt's own refusal (403, or 404 once the project is hidden) states that its change committed before the release was refused. */
+const committedBeforeRefusal = (result: AccountMutationResult<unknown>) =>
+  result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error);
 
 /** The roles of one project, keyed by it: a project change remounts this and discards everything it held. */
 function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReauthenticate }: {
@@ -129,25 +133,28 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   const { t } = useI18n();
   const [notice, setNotice] = useState<string | null>(null);
   /**
-   * This session's own `maintainer` revocation is proven to have taken
-   * effect: by a released result that changed it, or by a refusal of its
-   * release that states the effect committed. It names no other account and
-   * explains only the refusal that follows it. A restart clears it, and so
-   * does any page released after it: access proven since then (an
-   * installation administrator keeps it) means a later refusal has another
-   * cause.
+   * What this panel's own mutation proved before the refusal of its release
+   * ended the epoch: `selfDemoted` for this session's own `maintainer`
+   * revocation, `saved` for any other change, each only when that refusal
+   * states the effect committed. Neither names an account, so it outlives the
+   * refusal it explains. A restart clears it, and so does any page released
+   * after it. A released result is never one: it proves access at that
+   * moment, and a later refusal has its own cause.
    */
-  const [demoted, setDemoted] = useState(false);
-  const accessProven = useCallback(() => setDemoted(false), []);
+  const [lostAfterSave, setLostAfterSave] = useState<"selfDemoted" | "saved" | null>(null);
+  const accessProven = useCallback(() => setLostAfterSave(null), []);
   /** The open grant dialog, by a number unique to each opening. */
   const [granting, setGranting] = useState<number | null>(null);
   const openings = useRef(0);
   const [revoking, setRevoking] = useState<RevokeRequest | null>(null);
+  /** The panel's persistent heading: focus lands here when a dialog or its control did not survive. */
   const heading = useRef<HTMLHeadingElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const grantTrigger = useRef<HTMLButtonElement>(null);
+  /** The session ended: the sign-in screen owns focus from now on. */
+  const signInOwnsFocus = useRef(false);
   const reset = useCallback(() => { setNotice(null); setGranting(null); setRevoking(null); }, []);
-  const lost = useCallback(() => onSessionLost(), [onSessionLost]);
+  const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
   const { access, list } = roles;
   const allowed = access === "allowed";
@@ -157,8 +164,26 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
 
   // Opening a project moves focus to its heading once.
   useEffect(() => { heading.current?.focus(); }, []);
+  /**
+   * Return focus after a dialog closed: to the candidate when it is still
+   * present, visible and enabled, else to the panel heading. Never while the
+   * sign-in screen owns focus.
+   */
+  const restoreFocus = useCallback((candidate: HTMLElement | null) => {
+    if (signInOwnsFocus.current) return;
+    (focusable(candidate) ? candidate : heading.current)?.focus();
+  }, []);
+  // Losing authority removes the rows and controls; focus that went with them lands on the heading, never on the page body.
+  const previousAccess = useRef(access);
+  useEffect(() => {
+    const before = previousAccess.current;
+    previousAccess.current = access;
+    if (before !== "allowed" || !refusal || refusal === "unauthenticated" || signInOwnsFocus.current) return;
+    const active = document.activeElement;
+    if (active === document.body || !focusable(active)) heading.current?.focus();
+  }, [access, refusal]);
 
-  const reload = () => { setDemoted(false); roles.reload(); };
+  const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; roles.reload(); };
   const changed = (result: RoleChangeResult, expectedRevision: RoleRevision) => {
     const role = roleName(t, result.role as ProjectRole);
     const key = result.granted
@@ -171,7 +196,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   return (
     <section aria-labelledby="roles-project-heading" className="grid gap-4" data-roles-project={projectId}>
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <h3 id="roles-project-heading" ref={heading} tabIndex={-1} className="min-w-0 break-all text-base font-semibold outline-none">
+        <h3 id="roles-project-heading" ref={heading} tabIndex={-1} className="min-w-0 break-all text-base font-semibold outline-none" data-roles-focus>
           {t("accountRoles.project.heading", { id: projectId })}
         </h3>
         <div className="flex flex-wrap gap-2">
@@ -190,7 +215,11 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
       </div>
       {refusal ? (
         <AdminRefusal access={refusal} onRetry={reload} scope="accountRoles">
-          {demoted && <span className="max-w-prose font-medium">{t("accountRoles.selfDemoted")}</span>}
+          {lostAfterSave && (
+            <span className="max-w-prose font-medium" data-saved-before-loss={lostAfterSave}>
+              {t(lostAfterSave === "selfDemoted" ? "accountRoles.selfDemoted" : "accountRoles.savedBeforeLoss")}
+            </span>
+          )}
         </AdminRefusal>
       ) : (
         <RoleList
@@ -213,8 +242,12 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
           revision={page.revision}
           roles={roles}
           onClose={() => { const opening = granting; setGranting(current => (current === opening ? null : current)); }}
-          returnFocus={() => grantTrigger.current?.focus()}
+          returnFocus={() => {
+            // The trigger stays, but it is disabled while the page is re-read and after a refusal.
+            restoreFocus(grantTrigger.current);
+          }}
           onGranted={changed}
+          onSavedBeforeLoss={() => setLostAfterSave("saved")}
           onConflictRefresh={() => { setGranting(null); roles.refresh(); }}
           onReauthenticate={onReauthenticate}
         />
@@ -228,15 +261,13 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
           roles={roles}
           onClose={() => { const opening = revoking.opening; setRevoking(current => (current?.opening === opening ? null : current)); }}
           returnFocus={completed => {
-            // A completed revocation removes its control once the page is re-read; the list heading is the stable target.
-            const button = completed ? null : document.querySelector<HTMLButtonElement>(`[data-revoke-role="${revoking.accountId}:${revoking.role}"]`);
-            (button ?? listHeading.current)?.focus();
+            // A completed revocation removes its control once the page is re-read, and a refusal removes every control
+            // and the list heading with them.
+            const control = `[data-revoke-role="${revoking.accountId}:${revoking.role}"]`;
+            restoreFocus(completed ? listHeading.current : document.querySelector<HTMLButtonElement>(control));
           }}
-          onRevoked={(result, expectedRevision) => {
-            if (result.changed && result.accountId === currentAccountId && result.role === "maintainer") setDemoted(true);
-            changed(result, expectedRevision);
-          }}
-          onSelfDemoted={() => setDemoted(true)}
+          onRevoked={changed}
+          onSavedBeforeLoss={self => setLostAfterSave(self ? "selfDemoted" : "saved")}
           onConflictRefresh={() => { setRevoking(null); roles.refresh(); }}
           onReauthenticate={onReauthenticate}
         />
@@ -247,7 +278,11 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
 
 interface RevokeRequest { accountId: AccountId; role: ProjectRole; expectedRevision: RoleRevision; key: string; opening: number }
 
-/** The current page of accounts holding roles. Each held role carries its own labelled revoke control. */
+/**
+ * The current page of accounts holding roles. Each held role carries its own
+ * labelled revoke control; a stored role the holder's kind cannot hold is
+ * marked as giving no permissions and can still be revoked.
+ */
 const RoleList = forwardRef<HTMLHeadingElement, {
   roles: Roles;
   currentAccountId: string;
@@ -309,6 +344,7 @@ const RoleList = forwardRef<HTMLHeadingElement, {
                   <li key={role} className="flex items-center gap-0.5 rounded-full border border-border py-0.5 pr-0.5 pl-2.5 text-xs">
                     <span className="font-medium">{roleName(t, role)}</span>
                     {isSensitiveProjectRole(role) && <><ShieldAlert className="size-3 text-muted-foreground" aria-hidden /><span className="sr-only">{t("accountRoles.sensitive")}</span></>}
+                    {!recipientAccepts(role, item.kind) && <span className="pl-1"><IneffectiveRole data={`${item.accountId}:${role}`} /></span>}
                     <Button
                       type="button"
                       variant="ghost"
@@ -368,7 +404,7 @@ function Target({ label, children, data }: { label: string; children: string; da
  * and only an explicit retry of the same request after an unknown outcome
  * reuses it. A sensitive role needs the account ID typed again.
  */
-function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onGranted, onConflictRefresh, onReauthenticate }: {
+function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onGranted, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
   projectId: ProjectId;
   /** The revision of the page shown when the dialog opened; later reads never change this request. */
   revision: RoleRevision;
@@ -376,6 +412,8 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
   onClose: () => void;
   returnFocus: () => void;
   onGranted: (result: RoleChangeResult, expectedRevision: RoleRevision) => void;
+  /** This dialog's own grant committed and its release was refused; the refusal already closed the dialog. */
+  onSavedBeforeLoss: () => void;
   onConflictRefresh: () => void;
   onReauthenticate: () => void;
 }) {
@@ -408,6 +446,8 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
     setPending(true); setError(null);
     const input = { projectId, accountId, role, expectedRevision };
     const result = await roles.mutate((operations, signal) => operations.grantRole(input, key, signal));
+    // The refusal unmounted this dialog with the rows; the panel keeps the generic confirmation.
+    if (committedBeforeRefusal(result)) onSavedBeforeLoss();
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") { onClose(); onGranted(result.value, expectedRevision); return; }
@@ -495,17 +535,22 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
  * refusal that states the effect committed confirms the demotion, never one
  * that did not start, an unknown outcome or a refusal of another request.
  */
-function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFocus, onRevoked, onSelfDemoted, onConflictRefresh, onReauthenticate }: {
+function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFocus, onRevoked, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
   projectId: ProjectId;
   request: RevokeRequest;
   isSelf: boolean;
   roles: Roles;
   onClose: () => void;
-  /** `completed` when the revocation succeeded and its control is about to disappear. */
+  /** `completed` when the revocation succeeded or a conflict refresh started: its control is about to disappear or be disabled. */
   returnFocus: (completed: boolean) => void;
+  /** A released result, reported as saved: it proves the caller still had access when it was released. */
   onRevoked: (result: RoleChangeResult, expectedRevision: RoleRevision) => void;
-  /** This dialog's own demotion committed and its release was refused; the refusal already closed the dialog. */
-  onSelfDemoted: () => void;
+  /**
+   * This dialog's own revocation committed and its release was refused; the
+   * refusal already closed the dialog. `self` when it was this session's own
+   * `maintainer` role.
+   */
+  onSavedBeforeLoss: (self: boolean) => void;
   onConflictRefresh: () => void;
   onReauthenticate: () => void;
 }) {
@@ -527,8 +572,9 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
     setPending(true); setError(null);
     const input = { projectId, accountId: request.accountId, role: request.role, expectedRevision: request.expectedRevision };
     const result = await roles.mutate((operations, signal) => operations.revokeRole(input, request.key, signal));
-    // The refusal unmounted this dialog with the rows; the panel keeps the confirmation.
-    if (result.outcome === "refused" && demotion && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) onSelfDemoted();
+    // The refusal unmounted this dialog with the rows; the panel keeps the confirmation. Only this attempt's own refusal
+    // stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
+    if (committedBeforeRefusal(result)) onSavedBeforeLoss(demotion);
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") { completed.current = true; onClose(); onRevoked(result.value, request.expectedRevision); return; }
@@ -537,6 +583,7 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
     setError(result.error);
   };
   const uncertain = attempted && mayHaveTakenEffect(error);
+  const conflictRefresh = () => { completed.current = true; onConflictRefresh(); };
 
   return (
     <AlertDialog open onOpenChange={open => { if (!open && !pending) onClose(); }}>
@@ -558,7 +605,7 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
               </div>
             </>
           )}
-          {error && <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={onConflictRefresh} />}
+          {error && <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={conflictRefresh} />}
           <AlertDialogFooter>
             <AlertDialogCancel type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>
             <Button type="submit" variant="destructive" disabled={pending || !confirmed || conflict}>

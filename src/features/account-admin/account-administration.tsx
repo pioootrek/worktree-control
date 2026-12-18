@@ -16,7 +16,7 @@ import {
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
   type ProjectId, type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
-import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError } from "./account-admin-views";
+import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, focusable } from "./account-admin-views";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -59,13 +59,20 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const [creating, setCreating] = useState<number | null>(null);
   const openings = useRef(0);
   /**
-   * This session's own administrator role is proven revoked: by a released
-   * result that changed it, or by a refusal of its release that states the
-   * effect committed. It names no other account, so it outlives the refusal
-   * that follows and explains it; a restart clears it.
+   * What this view's own mutation proved before the refusal of its release
+   * ended the epoch: `selfRevoked` when it was this session's own
+   * administrator revocation and the refusal states the effect committed,
+   * `saved` for any other change whose refusal states that. Neither names an
+   * account, so it outlives the refusal it explains; a restart clears it. A
+   * released result is never one: it proves access at that moment, and a
+   * later refusal has its own cause.
    */
-  const [demoted, setDemoted] = useState(false);
-  const lost = useCallback(() => onSessionLost(), [onSessionLost]);
+  const [lostAfterSave, setLostAfterSave] = useState<"selfRevoked" | "saved" | null>(null);
+  /** The persistent heading of this view: focus lands here when a dialog or its control did not survive. */
+  const heading = useRef<HTMLHeadingElement>(null);
+  /** The session ended: the sign-in screen owns focus from now on. */
+  const signInOwnsFocus = useRef(false);
+  const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   // Called synchronously with every refusal and restart: private transient state goes with the rows.
   const reset = useCallback(() => {
     setNotice(null);
@@ -78,8 +85,27 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
 
   const { access, list, detail } = admin;
   const allowed = access === "allowed";
-  const reload = () => { setDemoted(false); admin.reload(); };
+  const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; admin.reload(); };
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
+
+  /**
+   * Return focus after a dialog closed: to the first candidate that is still
+   * present, visible and enabled, else to this view's heading. Never while
+   * the sign-in screen owns focus.
+   */
+  const restoreFocus = useCallback((...candidates: Array<HTMLElement | null | undefined>) => {
+    if (signInOwnsFocus.current) return;
+    (candidates.find(focusable) ?? heading.current)?.focus();
+  }, []);
+  // Losing authority removes the rows and controls; focus that went with them lands on the heading, never on the page body.
+  const previousAccess = useRef(access);
+  useEffect(() => {
+    const before = previousAccess.current;
+    previousAccess.current = access;
+    if (before !== "allowed" || !refusal || refusal === "unauthenticated" || signInOwnsFocus.current) return;
+    const active = document.activeElement;
+    if (active === document.body || !focusable(active)) heading.current?.focus();
+  }, [access, refusal]);
 
   // Explicit selection moves focus to the detail heading once it renders; refreshes never move focus.
   useEffect(() => {
@@ -124,17 +150,12 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setNotice(t(key, { id: result.accountId }));
     admin.settle(result.accountId);
   };
-  /** A released result is settled by the next read, which proves whether any authority is left; a refused release already ended it. */
-  const selfRevoked = (result: RoleChangeResult | null) => {
-    setDemoted(true);
-    if (result) admin.settle(result.accountId);
-  };
 
   return (
     <section aria-labelledby="accounts-heading" className="grid gap-5" data-account-administration>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="grid gap-1">
-          <h2 id="accounts-heading" className="text-lg font-semibold">{t("accountAdmin.title")}</h2>
+          <h2 id="accounts-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold outline-none" data-accounts-focus>{t("accountAdmin.title")}</h2>
           <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.intro")}</p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -150,11 +171,14 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
       </div>
       <div role="status" aria-live="polite" aria-atomic="true" className="empty:hidden">
         {allowed && notice && <Alert variant="success" role="presentation" data-account-notice><AlertDescription className="break-words">{notice}</AlertDescription></Alert>}
-        {allowed && demoted && <Alert role="presentation" data-account-notice><AlertDescription>{t("accountAdmin.admin.selfRevoked")}</AlertDescription></Alert>}
       </div>
       {refusal ? (
         <AdminRefusal access={refusal} onRetry={reload}>
-          {demoted && <span className="max-w-prose font-medium">{t("accountAdmin.admin.selfRevoked")}</span>}
+          {lostAfterSave && (
+            <span className="max-w-prose font-medium" data-saved-before-loss={lostAfterSave}>
+              {t(lostAfterSave === "selfRevoked" ? "accountAdmin.admin.selfRevoked" : "accountRoles.savedBeforeLoss")}
+            </span>
+          )}
         </AdminRefusal>
       ) : (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
@@ -184,9 +208,9 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
                     account={detail.account}
                     isSelf={detail.account.accountId === currentAccountId}
                     admin={admin}
-                    focusFallback={() => detailHeading.current?.focus()}
+                    returnFocus={trigger => restoreFocus(trigger, detailHeading.current)}
                     onChanged={adminChanged}
-                    onSelfRevoked={selfRevoked}
+                    onSavedBeforeLoss={self => setLostAfterSave(self ? "selfRevoked" : "saved")}
                     onReauthenticate={onReauthenticate}
                   />
                   {(detail.account.status === "active" || remaining.has(detail.account.accountId)) && (
@@ -195,9 +219,12 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
                       account={detail.account}
                       isSelf={detail.account.accountId === currentAccountId}
                       admin={admin}
-                      focusFallback={() => detailHeading.current?.focus()}
+                      returnFocus={trigger => restoreFocus(trigger, detailHeading.current)}
                       onDisabled={disabled}
-                      onSelfDisabled={confirmed => onSessionLost(confirmed ? "accountAdmin.selfDisabled" : "accountAdmin.selfDisableUncertain")}
+                      onSelfDisabled={confirmed => {
+                        signInOwnsFocus.current = true;
+                        onSessionLost(confirmed ? "accountAdmin.selfDisabled" : "accountAdmin.selfDisableUncertain");
+                      }}
                       onReauthenticate={onReauthenticate}
                     />
                   )}
@@ -214,7 +241,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           key={creating}
           admin={admin}
           onClose={() => { const opening = creating; setCreating(current => (current === opening ? null : current)); }}
-          returnFocus={() => createTrigger.current?.focus()}
+          returnFocus={() => restoreFocus(createTrigger.current)}
           onCreated={created}
           onReauthenticate={onReauthenticate}
         />
@@ -303,11 +330,12 @@ function CreateAccountDialog({ admin, onClose, returnFocus, onCreated, onReauthe
  * never to a later selection. One key per opened dialog; an explicit retry of
  * an uncertain attempt reuses it, and a further cleanup uses a new one.
  */
-function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onSelfDisabled, onReauthenticate }: {
+function DisableAccount({ account, isSelf, admin, returnFocus, onDisabled, onSelfDisabled, onReauthenticate }: {
   account: AccountDetail;
   isSelf: boolean;
   admin: Administration;
-  focusFallback: () => void;
+  /** Focus the trigger when given and still usable, else the nearest surviving heading. */
+  returnFocus: (trigger: HTMLElement | null) => void;
   onDisabled: (result: AccountDisableResult) => void;
   /** This session's own account: `confirmed` only when the answer proves the disable took effect. */
   onSelfDisabled: (confirmed: boolean) => void;
@@ -369,8 +397,8 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
       <AlertDialog open={open} onOpenChange={next => { if (!next && !pending) setOpen(false); }}>
         <AlertDialogContent onCloseAutoFocus={event => {
           event.preventDefault();
-          // The trigger disappears once the account is disabled; the detail heading is the stable target.
-          if (!completed.current && trigger.current?.isConnected) trigger.current.focus(); else focusFallback();
+          // The trigger disappears once the account is disabled, and with the detail after a refusal.
+          returnFocus(completed.current ? null : trigger.current);
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("accountAdmin.disable.title")}</AlertDialogTitle>
@@ -417,16 +445,24 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
  * cannot lose the role here (only the local operator can). Revoking one's own
  * role with another administrator left commits, and the server then refuses
  * to release the answer: only that refusal, when it states the effect
- * committed, or a released change confirms the self-revocation.
+ * committed, confirms the self-revocation. Such a refusal of any other change
+ * says only that it was saved. A released change is reported like any other:
+ * it proves the caller still had access when it was released.
  */
-function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, onSelfRevoked, onReauthenticate }: {
+function AdminRoleControl({ account, isSelf, admin, returnFocus, onChanged, onSavedBeforeLoss, onReauthenticate }: {
   account: AccountDetail;
   isSelf: boolean;
   admin: Administration;
-  focusFallback: () => void;
+  /** Focus the trigger when given and still usable, else the nearest surviving heading. */
+  returnFocus: (trigger: HTMLElement | null) => void;
+  /** A released result, reported as saved: it proves the caller still had access when it was released. */
   onChanged: (result: RoleChangeResult) => void;
-  /** This session's own account lost the role: a released result to settle, or null when the refused release proved it. */
-  onSelfRevoked: (result: RoleChangeResult | null) => void;
+  /**
+   * This control's own change committed and the release of its answer was
+   * refused (403 or 404 stating the effect committed); `self` when it revoked
+   * this session's own role. The refusal already unmounted this control.
+   */
+  onSavedBeforeLoss: (self: boolean) => void;
   onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
@@ -463,17 +499,17 @@ function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, on
     const result = await admin.mutate((operations, signal) => (request.grant
       ? operations.grantAdmin(input, request.key, signal)
       : operations.revokeAdmin(input, request.key, signal)));
-    const selfRevocation = isSelf && !request.grant;
-    // The refusal cleared the detail and unmounted this control; the surface keeps the confirmation.
-    if (result.outcome === "refused" && selfRevocation && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) {
-      onSelfRevoked(null);
+    // The refusal cleared the detail and unmounted this control; the surface keeps the confirmation. Only this attempt's
+    // own refusal stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
+    if (result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) {
+      onSavedBeforeLoss(isSelf && !request.grant);
     }
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") {
       completed.current = true;
       close();
-      if (selfRevocation && result.value.changed) onSelfRevoked(result.value); else onChanged(result.value);
+      onChanged(result.value);
       return;
     }
     if (result.outcome === "refused" || result.outcome === "discarded") { close(); return; }
@@ -494,7 +530,7 @@ function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, on
       <AlertDialog open={request !== null} onOpenChange={next => { if (!next && !pending) close(); }}>
         <AlertDialogContent onCloseAutoFocus={event => {
           event.preventDefault();
-          if (!completed.current && trigger.current?.isConnected) trigger.current.focus(); else focusFallback();
+          returnFocus(completed.current ? null : trigger.current);
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>{t(grant ? "accountAdmin.admin.grantTitle" : "accountAdmin.admin.revokeTitle")}</AlertDialogTitle>
