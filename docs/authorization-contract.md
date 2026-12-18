@@ -1569,9 +1569,11 @@ Buffered (`stage`, for MCP):
   first-release value (also for a secret-bearing operation and for a call
   without a key). For a replay it keeps the validated record evidence (the
   stored resources, result and transitions).
-- `stage(value)` is called once, outside admission, and awaited until it
-  settles or the caller's `signal` aborts, whichever comes first. It may
-  prepare bytes only. There is no restaging and no retry of the effect.
+- If the caller's `signal` has already aborted when staging would begin,
+  the runner skips `stage` and returns `request_cancelled` with the current
+  effect. Otherwise it calls `stage(value)` once outside admission and waits
+  until it settles or the signal aborts, whichever comes first. The callback
+  may prepare bytes only. There is no restaging or retry of the effect.
 - The final phase is a reserved admission without side effects and without
   any store lookup. It repeats the applicable release logic: for an ordinary
   first release the current decision and the comparison of the current
@@ -1587,17 +1589,21 @@ Buffered (`stage`, for MCP):
 - A rejected `stage` discards the bytes and returns
   `internal`/`release_stage_failed`, classified with this invocation's effect.
   A cancellation during staging returns `request_cancelled` with that effect.
-  When the signal aborts while `stage` is still pending, the call returns
-  without waiting for `stage`, without a final phase and without a write; a
-  late settlement of that `stage` is absorbed and admits and writes nothing.
-  This holds for a call made outside admission, which is how a transport calls
-  `mutationRelease`. A call made from inside an admitted operation suspends
-  that admission while it stages, and after the abort it first waits to be
-  admitted again, for at most the gate's admission timeout. The release
-  deadline does not interrupt a pending `stage`: the runtime clock is read
-  inside admitted phases and no timer is added, so the final phase applies the
-  deadline after `stage` settles. A call without a signal waits for `stage` to
-  settle.
+  When the signal aborts while `stage` is pending, the runner returns
+  without waiting for it, entering a final phase or writing a response.
+  Late settlement causes no admission or write. A completed record remains
+  available for an authorized replay.
+- Transports call `mutationRelease` outside admission. A caller already
+  inside an admitted operation keeps admission if staging is skipped and
+  suspends it while staging runs. The SQLite gate checks cancellation before
+  immediate re-admission and during a queued wait (D3-1a, C7). A cancelled
+  waiter returns without acquiring admission, even while a provider still
+  holds the connection. Other waiters sharing its ticket keep their place.
+  The last cancellation withdraws the ticket. An abort after the gate grants
+  admission does not withdraw that grant.
+- The runtime clock is read inside admitted phases. The release deadline
+  adds no timer to a pending `stage`, so the final phase applies the deadline
+  after `stage` settles. A call without a signal waits for `stage` to settle.
 - A replay answered in phase 1 with `stage` projects there; the final phase
   commits it. A record that expires or is replaced during staging cannot cause
   a second reservation or effect, because the final phase reads no record.
@@ -1635,6 +1641,10 @@ delivery of a buffered replay, a secret-bearing staged release whose caller
 loses access during staging, option accessors that throw or change their
 answer, an `OperationError` whose fields were redefined as accessors, and the
 deadline crossed immediately before a final staged refusal.
+The C7 tests in `exclusive-connection.test.ts` and
+`runner.real-admission.test.ts` use the real gate. They check cancellation
+before staging, immediate and queued re-admission, independent cancellation
+of shared waiters, and replay after a committed effect with no response.
 
 ### Project reads (D2a)
 
