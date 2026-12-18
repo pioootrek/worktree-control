@@ -160,8 +160,8 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees fourteen operations
-tools on MCP. The four account and five role tools return `accounts_not_enabled`.
+before a write. In token and open modes the installation sees sixteen operations
+tools on MCP. The six account and five role tools return `accounts_not_enabled`.
 In account mode the agent sees five tools. Calling a hidden account or role tool
 must give the same answer as calling an unknown one.
 
@@ -169,8 +169,13 @@ Check `evidence.roles` for the first admin grant, protection of the last
 admin and two concurrent grants at the same revision. Exactly one grant
 must succeed. The other must return `role_revision_conflict`.
 
-The harness creates an agent in account mode, switches to token mode for
-the installation to issue its credential, then returns to account mode.
+The harness creates an agent and issues its credential in account mode.
+Check the [agent token contract](authorization-contract.md#agent-tokens-d3-1c)
+in both installed baselines. Only the original issue can deliver the secret.
+An authorized replay with the same key returns the original receipt, including
+after a replacement. Verify that the old token loses access, the replacement
+works until revoked and the report contains no bearer secret.
+
 A signed-in administrator grants `operator` on one project. The same agent
 token must authorize `knowledge.create_thread` and its replay. After the
 local operator revokes the role, both a new write and the replay must

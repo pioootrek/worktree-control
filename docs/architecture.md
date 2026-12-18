@@ -1724,6 +1724,30 @@ recipient, scope and last-admin rule there. A failed audit insert rolls
 back both the grant change and the new revision. The separate idempotency
 record can still report an unknown outcome after the declared commit point.
 
+### Agent token replacement (integration branch only)
+
+The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
+reuse `principal_credentials` at schema 58. The operation generates a
+fresh credential ID and 32 random bytes. It passes only the SHA-256
+verifier of the complete bearer string to the account writer. The public
+prefix derives from the ID. The plaintext is needed only for the first
+delivery. A retained issue result contains the account ID, token ID and
+expiry. The audit entry omits both the verifier and the label.
+
+The immediate transaction on the controller's owned connection checks
+the active agent again, revokes every active agent token of that account,
+inserts its replacement and writes the audit event. Failure rolls back
+all four steps together. Two independent successful issues leave only
+the last credential active. An explicit revocation matches the account,
+credential ID and credential kind together, so a delayed request for an
+old ID cannot revoke a replacement.
+
+Revalidation checks the original credential ID and generation against
+the stored credential and principal. A new credential for the same
+principal cannot revive a context bound to the old one. Shared operations
+leave `last_used_at` untouched. Historical principal and credential rows
+remain available for attribution.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The
