@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { AuthenticationProviderError, ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
-import { readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError } from "../server/infrastructure/sqlite";
+import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, readBoundedJson, UPGRADE_PLAN_LIMITS, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
 import { applyUpgrade, inspectUpgrade, type UpgradeInspection } from "../server/bootstrap/upgrade-maintenance";
 
 /*
@@ -114,18 +114,31 @@ export const UPGRADE_FAILED = Object.freeze({
 } as const);
 
 /**
+ * The fixed body when step 57's `owner continuity` invariant refuses the
+ * upgrade's own opening of the database ({@link UpgradeOwnerContinuityOpeningError}),
+ * before anything is written: the same code as {@link UPGRADE_FAILED}, with
+ * the reviewed-migration guidance and next step in place of another `upgrade
+ * inspect`, which would open the database and be refused the same way.
+ */
+export const UPGRADE_OWNER_CONTINUITY_OPENING_FAILED = Object.freeze({
+  code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: OWNER_CONTINUITY_NEXT_STEP,
+} as const);
+
+/**
  * The JSON error body of a thrown error. An `UpgradeError` gives its code,
  * message and next step, with its state, `committed: true` and bounded row
- * details when it has them; fence and provider errors give the fixed body of
- * `providerAdminErrorBody`; anything else is {@link UPGRADE_FAILED}. No body
- * carries a library message, path, secret or file content: every message is
- * fixed text and details hold IDs only.
+ * details when it has them; the owner continuity refusal of the opening gives
+ * {@link UPGRADE_OWNER_CONTINUITY_OPENING_FAILED}; fence and provider errors
+ * give the fixed body of `providerAdminErrorBody`; anything else is
+ * {@link UPGRADE_FAILED}. No body carries a library message, path, secret or
+ * file content: every message is fixed text and details hold IDs only.
  */
 export function upgradeErrorBody(error: unknown): Record<string, unknown> {
   if (error instanceof UpgradeError) {
     return { code: error.code, error: error.message, nextStep: error.nextStep, ...(error.state ? { state: error.state } : {}),
       ...(error.committed ? { committed: true as const } : {}), ...(error.details ? { details: error.details } : {}) };
   }
+  if (error instanceof UpgradeOwnerContinuityOpeningError) return { ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED };
   if (error instanceof AuthenticationProviderError || error instanceof ProviderAdminError) return providerAdminErrorBody(error);
   return { ...UPGRADE_FAILED };
 }

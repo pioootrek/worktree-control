@@ -11,21 +11,22 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceError, SecurityFenceOwnerContinuityError, securityFenceRoot } from "./security-fence";
+import { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceError, SecurityFenceOwnerContinuityError, SecurityFenceOwnerContinuityOpeningError, securityFenceRoot } from "./security-fence";
 import { OwnedSqliteDatabase } from "./owned-database";
-import { validateDatabase } from "./database-validation";
+import { OwnerContinuityInvariantError, validateDatabase } from "./database-validation";
 import { inspectSchema } from "./schema-inspection";
 import { establishSqliteSecurityFence, maintainSqliteSecurityFence } from "./security-maintenance";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeInspection } from "./upgrade-maintenance";
 import { upgradePlanHash, upgradePlanPath, type UpgradePlan } from "./upgrade-plan";
 import { ACCOUNT_RECORD_GRANTS_NOTHING, CONVERT_OWNERS } from "./account-upgrade-acts";
 import { GRANT_ADMIN, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER } from "./authority-upgrade-acts";
-import { OWNER_CONTINUITY_NEXT_STEP, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP } from "./upgrade-contract";
+import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, UpgradeOwnerContinuityOpeningError } from "./upgrade-contract";
 import { hash } from "./security-fence-record";
 import { ownerContinuityFailure, ownerContinuityTriggers, readOwnerIdentity } from "./owner-continuity-migration";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { runSecurityFenceCommand } from "../../../cli/security-fence";
+import { runUpgradeCommand, UPGRADE_FAILED, upgradeErrorBody } from "../../../cli/upgrade";
 import { providerAdminErrorBody } from "../../modules/authentication";
 
 /**
@@ -670,10 +671,20 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
 describe("a converted 57 whose continuity members no longer match the record", () => {
   /** The refusal of the opening's own validation (`validateDatabase`), not a classification by either inspection. */
   const INVARIANT = "SQLite application invariant failed (owner continuity); startup stopped.";
+  /** What the CLI prints for the upgrade when that invariant refuses its opening: the generic code, the reviewed-migration guidance. */
+  const UPGRADE_OPENING = { code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" };
+  /** What the CLI prints for every fence command when that invariant refuses its opening. */
+  const FENCE_OPENING = { code: "security_fence_pending", error: OWNER_CONTINUITY_OPENING_GUIDANCE };
+  /** The generic pending body, which sends the operator to `auth fence inspect`. */
+  const FENCE_PENDING = { code: "security_fence_pending", error: "Security checkpoint publication is unconfirmed; use protected offline auth fence inspect." };
   const triggers = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").all());
   const thrown = (operation: () => unknown): unknown => { try { operation(); } catch (error) { return error; } return "admitted"; };
+  /** The public body of a refused `upgrade <args>` through the command, as the CLI prints it. */
+  async function upgradeRefusal(paths: AppPaths, ...args: string[]) {
+    return upgradeErrorBody(await failure<unknown>(() => runUpgradeCommand(["upgrade", ...args], paths, () => undefined, { applicationVersion: "test" })));
+  }
 
-  it("stops at the opening's application invariant before upgrade inspect or auth fence inspect classifies anything, and changes nothing", async () => {
+  it("names the opening's owner continuity invariant with reviewed-migration guidance in every offline command, and changes nothing", async () => {
     const paths = installation(), calls = { count: 0 };
     createFencedAt49(paths.databasePath);
     write(paths, seed([{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }]));
@@ -698,35 +709,66 @@ describe("a converted 57 whose continuity members no longer match the record", (
     expect(raw(paths, database => inspectSchema(database).version)).toBe(57);
     expect(raw(paths, database => database.pragma("integrity_check", { simple: true }))).toBe("ok");
     expect(raw(paths, database => database.prepare("PRAGMA foreign_key_check").all())).toEqual([]);
-    // The reader's classification would be `record`; validation refuses first, with the exact invariant.
+    // The reader's classification would be `record`; validation refuses first, with the exact invariant, now typed.
     expect(raw(paths, ownerContinuityFailure)).toBe("record");
     const validated = raw(paths, database => thrown(() => validateDatabase(database, 57))) as Error;
-    expect(validated.constructor).toBe(Error);
+    expect(validated).toBeInstanceOf(OwnerContinuityInvariantError);
+    expect(validated.name).toBe("Error");
     expect(validated.message).toBe(INVARIANT);
     // Both openings refuse with it: the upgrade's (inspection-only) and the fence maintenance's.
     for (const options of [{ inspectOnly: true }, undefined]) {
       const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 57, options));
-      expect(opened.constructor).toBe(Error);
+      expect(opened).toBeInstanceOf(OwnerContinuityInvariantError);
       expect(opened.message).toBe(INVARIANT);
     }
     // Taken after those read-only openings, which may leave an empty WAL.
     const before = { evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), triggers: triggers(paths) };
 
-    // upgrade inspect: the opening's error as it is, with no state, next step, plan or `resolve the owner continuity failure`.
+    // upgrade inspect: the opening's refusal, typed, with the invariant's exact text and the invariant as its cause; no state, plan or code.
     const inspected = await failure<Error>(() => inspectSqliteUpgrade(paths));
-    expect(inspected.constructor).toBe(Error);
+    expect(inspected).toBeInstanceOf(UpgradeOwnerContinuityOpeningError);
     expect(inspected.message).toBe(INVARIANT);
+    expect((inspected as { cause?: unknown }).cause).toBeInstanceOf(OwnerContinuityInvariantError);
     for (const key of ["code", "state", "nextStep", "committed", "plan", "planHash"]) expect(inspected).not.toHaveProperty(key);
-    // auth fence inspect: its maintenance reports any failure of its opening that is not the fence's own as
-    // `security_fence_pending`, so no status, witness phase or `ownerContinuity` category is reached.
+    expect(upgradeErrorBody(inspected)).toEqual(UPGRADE_OPENING);
+    // auth fence inspect: still `security_fence_pending`, uncommitted, with the opening's guidance; no status, witness phase or category.
     const fenced = await failure<SecurityFenceError>(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF));
-    expect(fenced).toBeInstanceOf(SecurityFenceError);
+    expect(fenced).toBeInstanceOf(SecurityFenceOwnerContinuityOpeningError);
     expect(fenced).not.toBeInstanceOf(SecurityFenceOwnerContinuityError);
-    expect(fenced).toMatchObject({ name: "SecurityFenceError", code: "security_fence_pending", committed: false });
+    expect(fenced).toMatchObject({ name: "SecurityFenceOwnerContinuityOpeningError", code: "security_fence_pending", committed: false,
+      message: `security_fence_pending: ${OWNER_CONTINUITY_OPENING_GUIDANCE}` });
+    expect((fenced as { cause?: unknown }).cause).toBeInstanceOf(OwnerContinuityInvariantError);
     for (const key of ["ownerContinuity", "trusted", "preflight", "witness"]) expect(fenced).not.toHaveProperty(key);
+
+    // The bodies the CLI prints, through the real runners: inspect, apply, establish and resume alike.
+    const directory = join(paths.dataDirectory, "..", "cli-backups");
+    expect(await upgradeRefusal(paths, "inspect")).toEqual(UPGRADE_OPENING);
+    expect(await upgradeRefusal(paths, "apply", "--expect", "a".repeat(64), "--backup-dir", directory)).toEqual(UPGRADE_OPENING);
+    expect(await fenceRefusal(paths, "inspect")).toEqual(FENCE_OPENING);
+    expect(await fenceRefusal(paths, "establish", "--expect", "a".repeat(64), "--backup-dir", directory)).toEqual(FENCE_OPENING);
+    expect(await fenceRefusal(paths, "resume", "--expect", "a".repeat(64), "--mode", "token")).toEqual(FENCE_OPENING);
+    // The guidance keeps the evidence and names no command to run again: each opens the database and is refused the same way.
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("Keep the database, its witness and backups");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("reviewed migration");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).not.toMatch(/inspect|establish|resume|apply|owner-[12]/);
+
+    // Controls. An error with the invariant's text that no opening typed, and the invariant itself outside an opening, keep the generic bodies.
+    expect(upgradeErrorBody(new Error(INVARIANT))).toEqual(UPGRADE_FAILED);
+    expect(upgradeErrorBody(new OwnerContinuityInvariantError())).toEqual(UPGRADE_FAILED);
+    expect(providerAdminErrorBody(new Error(INVARIANT))).toEqual({ code: "provider_failed", error: expect.any(String) });
+    expect(providerAdminErrorBody(new SecurityFenceError("security_fence_pending"))).toEqual(FENCE_PENDING);
+    expect(providerAdminErrorBody(new SecurityFenceError("security_fence_pending", true))).toEqual({ ...FENCE_PENDING, committed: true });
+    // An unrelated refusal of the same openings (a target below the database's schema, refused by recognition) stays generic.
+    const lower = await failure<Error>(() => inspectSqliteUpgrade(paths, 56));
+    expect(lower).not.toBeInstanceOf(UpgradeOwnerContinuityOpeningError);
+    expect(upgradeErrorBody(lower)).toEqual(UPGRADE_FAILED);
+    const lowerFence = await failure<SecurityFenceError>(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 56));
+    expect(lowerFence).not.toBeInstanceOf(SecurityFenceOwnerContinuityOpeningError);
+    expect(providerAdminErrorBody(lowerFence)).toEqual(FENCE_PENDING);
 
     // Nothing written: the database, its WAL, the witness, the plan file's absence, the rows and the triggers as they were, no backup.
     expect(calls.count).toBe(0);
+    expect(existsSync(directory)).toBe(false);
     expect({ evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), triggers: triggers(paths) }).toEqual(before);
   }, CYCLE);
 });

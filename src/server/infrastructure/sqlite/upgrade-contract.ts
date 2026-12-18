@@ -26,10 +26,11 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * database (an owner ID it cannot read exactly, more than 64 owners, or a
  * continuity record that does not match); a reviewed migration comes first,
  * and inspecting, establishing or resuming again changes nothing. A database
- * already at schema 57 whose record does not match may never reach that
+ * already at schema 57 whose record does not match never reaches that
  * classification: opening it runs `validateDatabase`, whose `owner continuity`
- * invariant refuses it first, so `upgrade inspect` fails with that error and
- * `auth fence inspect` with `security_fence_pending`, neither naming this step.
+ * invariant refuses it first. The upgrade reports that opening refusal as
+ * `upgrade_failed` with this step, the fence as `security_fence_pending`, both
+ * with {@link OWNER_CONTINUITY_OPENING_GUIDANCE}.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
   | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure";
@@ -45,11 +46,39 @@ export const UNSUPPORTED_ACCOUNT_ID_NEXT_STEP: UpgradeNextStep = "resolve the un
 /**
  * The next step, from target 57, of a pre-fence or fenced database whose
  * owner identity the versioned owner reader refuses (`upgrade inspect` and
- * `apply`, `auth fence inspect`), after a reserved-operator collision. Only a
- * database that opens is classified: at schema 57 a mismatched continuity
- * record can stop the opening's validation before any of them runs.
+ * `apply`, `auth fence inspect`), after a reserved-operator collision, and of
+ * {@link UpgradeOwnerContinuityOpeningError}. Only a database that opens is
+ * classified: at schema 57 a mismatched continuity record stops the opening's
+ * validation before any of them runs.
  */
 export const OWNER_CONTINUITY_NEXT_STEP: UpgradeNextStep = "resolve the owner continuity failure";
+/**
+ * The public guidance, fixed text with no stored value, when the opening of an
+ * explicit offline command (`upgrade inspect` and `apply`, `auth fence
+ * inspect`, `establish` and `resume`) is refused by step 57's `owner
+ * continuity` invariant, before anything is published or committed. The
+ * upgrade prints it as `upgrade_failed` with {@link OWNER_CONTINUITY_NEXT_STEP},
+ * the fence as `security_fence_pending`. It names no command to run again:
+ * every one of them opens the database the same way and is refused the same way.
+ */
+export const OWNER_CONTINUITY_OPENING_GUIDANCE = "The database fails its owner continuity invariant when it is opened: the owner continuity record "
+  + "is missing or does not match the converted owner accounts, and no offline command can read the database past it. Nothing was changed. "
+  + "Keep the database, its witness and backups; resolve the owner continuity failure through a reviewed migration.";
+/**
+ * The upgrade's ownership (`upgrade inspect` and `apply`) refused because its
+ * inspection-only opening, from target 57, threw step 57's typed `owner
+ * continuity` invariant (`OwnerContinuityInvariantError`): before any plan,
+ * backup, witness or write. The message is that invariant's exact text, and
+ * the invariant stays the `cause`; the CLI prints `upgrade_failed` with
+ * {@link OWNER_CONTINUITY_OPENING_GUIDANCE}. Nothing else throws it.
+ */
+export class UpgradeOwnerContinuityOpeningError extends Error {
+  constructor(cause: Error) {
+    super(cause.message);
+    this.name = "UpgradeOwnerContinuityOpeningError";
+    Object.defineProperty(this, "cause", { value: cause, enumerable: false, writable: true, configurable: true });
+  }
+}
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"

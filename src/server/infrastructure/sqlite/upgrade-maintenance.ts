@@ -6,7 +6,7 @@ import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../../controller-lock";
 import { ownerContinuityRefusal, SecurityFence, securityFenceBinding } from "./security-fence";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError, UnfinishedRestoreError } from "./owned-database";
-import { assertDurability, configureDurability, validateDatabase } from "./database-validation";
+import { assertDurability, configureDurability, OwnerContinuityInvariantError, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { BACKUP_LIMITS, hashFile } from "./backup-validation";
@@ -16,7 +16,7 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
-import { OWNER_CONTINUITY_NEXT_STEP } from "./upgrade-contract";
+import { OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
@@ -165,7 +165,9 @@ function checkpoint(database: Database.Database): { installation: string; epoch:
  * on the database: nothing is recovered or normalised. An unfinished restore is
  * refused as `fenced`; `auth fence inspect` completes it (its ordinary ownership
  * recovers the restore) and reports the preflight for the resume that follows.
- * The caller releases.
+ * From target 57, step 57's `owner continuity` invariant refusing this opening
+ * is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
+ * opening, and every later one, is as it was. The caller releases.
  */
 function ownership(paths: AppPaths, target: number): { lock: ControllerLock; owner: OwnedSqliteDatabase } {
   let lock: ControllerLock;
@@ -177,6 +179,7 @@ function ownership(paths: AppPaths, target: number): { lock: ControllerLock; own
     lock.release();
     if (error instanceof ControllerAlreadyRunningError) throw new UpgradeError("upgrade_owner_running", "stop the controller");
     if (error instanceof UnfinishedRestoreError) throw new UpgradeError("upgrade_restore_unfinished", "auth fence inspect", false, "fenced");
+    if (target >= OWNER_CONTINUITY_VERSION && error instanceof OwnerContinuityInvariantError) throw new UpgradeOwnerContinuityOpeningError(error);
     throw error;
   }
 }

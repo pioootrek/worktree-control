@@ -3,7 +3,8 @@ import packageJson from "../../package.json";
 import { ProviderAdminError } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
 import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityMaintenanceCommand } from "../server/bootstrap/security-maintenance";
-import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, SecurityFenceOwnerContinuityError } from "../server/infrastructure/sqlite";
+import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, SecurityFenceOwnerContinuityError,
+  SecurityFenceOwnerContinuityOpeningError } from "../server/infrastructure/sqlite";
 
 /**
  * What the operator runs after a fence command. A trusted fence (after a
@@ -31,13 +32,20 @@ function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; wit
  * the database: the public code (`security_fence_recovery_required`) and
  * shape are unchanged, with the owner continuity guidance in place of the
  * generic "use auth fence inspect", which would lead back to the same
- * refusal. Every other error is as it was.
+ * refusal. Likewise, when step 57's `owner continuity` invariant refuses the
+ * opening of any fence command (inspect included), the public code stays
+ * `security_fence_pending` with the opening's guidance. Every other error is
+ * as it was.
  */
 function fenceFailure(error: unknown): unknown {
-  if (!(error instanceof SecurityFenceOwnerContinuityError)) return error;
-  const refusal = new ProviderAdminError("security_fence_recovery_required");
-  refusal.message = OWNER_CONTINUITY_GUIDANCE;
-  return refusal;
+  const guided = (code: "security_fence_recovery_required" | "security_fence_pending", guidance: string) => {
+    const refusal = new ProviderAdminError(code);
+    refusal.message = guidance;
+    return refusal;
+  };
+  if (error instanceof SecurityFenceOwnerContinuityOpeningError) return guided("security_fence_pending", OWNER_CONTINUITY_OPENING_GUIDANCE);
+  if (error instanceof SecurityFenceOwnerContinuityError) return guided("security_fence_recovery_required", OWNER_CONTINUITY_GUIDANCE);
+  return error;
 }
 
 /**

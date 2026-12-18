@@ -1,4 +1,4 @@
-import { assertDurability } from "./database-validation";
+import { assertDurability, OwnerContinuityInvariantError } from "./database-validation";
 import { hashFile, BACKUP_LIMITS } from "./backup-validation";
 import { AuthenticationProviderError, parseStrictProviderJson } from "../../modules/authentication";
 import { createHash, randomBytes } from "node:crypto";
@@ -16,6 +16,7 @@ import { classifyFenceWitness, type FenceObservation, type FenceRefusal } from "
 import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
 import { OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerContinuityFailure, readOwnerIdentity, type OwnerContinuityReason } from "./owner-continuity-migration";
+import { OWNER_CONTINUITY_OPENING_GUIDANCE } from "./upgrade-contract";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
@@ -110,6 +111,33 @@ export class SecurityFenceOwnerContinuityError extends SecurityFenceError {
     this.message = `security_fence_recovery_required: ${OWNER_CONTINUITY_GUIDANCE}`;
     this.name = "SecurityFenceOwnerContinuityError";
   }
+}
+/**
+ * From target 57, `auth fence inspect`, `establish` or `resume` refused
+ * because the maintenance's own opening of the database threw step 57's typed
+ * `owner continuity` invariant (`OwnerContinuityInvariantError`), before any
+ * status, backup, witness or write: nothing of this run is published or
+ * committed. The public code stays `security_fence_pending`, with
+ * {@link OWNER_CONTINUITY_OPENING_GUIDANCE} in place of the generic text that
+ * sends the operator to `auth fence inspect`, which opens the database the
+ * same way. The invariant stays the `cause`. Nothing else throws it.
+ */
+export class SecurityFenceOwnerContinuityOpeningError extends SecurityFenceError {
+  constructor(cause: Error) {
+    super("security_fence_pending", undefined, undefined, cause);
+    this.message = `security_fence_pending: ${OWNER_CONTINUITY_OPENING_GUIDANCE}`;
+    this.name = "SecurityFenceOwnerContinuityOpeningError";
+  }
+}
+/**
+ * The error the fence maintenance throws when its own opening of the database
+ * failed with `error`: from target 57, step 57's typed `owner continuity`
+ * invariant becomes {@link SecurityFenceOwnerContinuityOpeningError}; any
+ * other error, and any error below 57, is returned unchanged. Only the
+ * maintenance's opening calls it, so no later failure is classified here.
+ */
+export function ownerContinuityOpeningFailure(error: unknown, target: number): unknown {
+  return target >= OWNER_CONTINUITY_VERSION && error instanceof OwnerContinuityInvariantError ? new SecurityFenceOwnerContinuityOpeningError(error) : error;
 }
 /**
  * The shared, bounded owner continuity classification of the explicit offline

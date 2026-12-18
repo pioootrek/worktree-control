@@ -3,7 +3,7 @@ import { ProviderAdminError } from "../../modules/authentication";
 import { randomUUID } from "node:crypto";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "../../controller-lock";
-import { ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "./security-fence";
+import { ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "./security-fence";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { configureDurability, assertDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
@@ -195,7 +195,10 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
   let committed = false;
   let receipt: string | undefined;
   try {
-    owner = new OwnedSqliteDatabase(paths.databasePath, false, version);
+    // From target 57, step 57's `owner continuity` invariant refusing this opening (and only that, only
+    // here, before anything of this run is published or committed) names its own guidance; every other
+    // failure of the opening, and every later one, is reported as before.
+    try { owner = new OwnedSqliteDatabase(paths.databasePath, false, version); } catch (error) { throw ownerContinuityOpeningFailure(error, version); }
     const databasePath = owner.canonicalPath;
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
     // The operator's inspection also names the witness's phase, the refusal and the recovery it needs, as

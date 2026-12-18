@@ -9,11 +9,25 @@ import { accountGrantsViolation } from "./account-grants-migration";
 import { operatorPrincipalViolation } from "./operator-principal-migration";
 import { ownerContinuityViolation } from "./owner-continuity-migration";
 
+/** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
+const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
+/**
+ * The refusal of step 57's `owner continuity` invariant (and only of that
+ * rule): the same text and behaviour as every other invariant refusal, typed
+ * so that the explicit offline commands can recognise it when their own
+ * opening of the database throws it, before anything is published or
+ * committed (`upgrade-maintenance.ts`, `security-maintenance.ts`). Every other
+ * caller of {@link validateDatabase} receives it as the plain refusal it was.
+ */
+export class OwnerContinuityInvariantError extends Error {
+  constructor() { super(invariantMessage("owner continuity")); }
+}
+
 export function validateDatabase(database: Database.Database, version: number): void {
   const integrity = database.pragma("integrity_check(1)") as Array<{ integrity_check: string }>;
   if (integrity.length !== 1 || integrity[0].integrity_check !== "ok") throw new Error("SQLite integrity check failed; startup stopped.");
   if (database.prepare("PRAGMA foreign_key_check").get()) throw new Error("SQLite foreign key check failed; startup stopped.");
-  const fail = (rule: string) => { throw new Error(`SQLite application invariant failed (${rule}); startup stopped.`); };
+  const fail = (rule: string) => { throw new Error(invariantMessage(rule)); };
   if (version >= 49) {
     const rows = database.prepare("SELECT singleton,installation,epoch FROM security_checkpoint LIMIT 2").all() as Array<{singleton:number;installation:string;epoch:string}>;
     if (rows.length !== 1 || rows[0].singleton !== 1 || !/^[0-9a-f]{64}$/.test(rows[0].installation) || !/^[0-9a-f]{64}$/.test(rows[0].epoch)) fail("security checkpoint");
@@ -59,6 +73,7 @@ export function validateDatabase(database: Database.Database, version: number): 
   if (version >= 57) {
     const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
     const rule = ownerContinuityViolation(database, marker);
+    if (rule === "owner continuity") throw new OwnerContinuityInvariantError();
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (
