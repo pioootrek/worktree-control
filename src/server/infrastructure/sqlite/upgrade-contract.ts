@@ -29,7 +29,8 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * already at schema 57 whose record does not match never reaches that
  * classification: opening it runs `validateDatabase`, whose `owner continuity`
  * invariant refuses it first, as its `owner session` invariant refuses a
- * converted database whose retired owner session is usable again (that rule
+ * converted database where the stored revocation of a retired owner session is
+ * missing (status not `revoked`) or incomplete (no `revoked_at`) (that rule
  * comes first when both are broken). The upgrade reports either opening refusal as
  * `upgrade_failed` with this step, the fence as `security_fence_pending`, both
  * with {@link OWNER_CONTINUITY_OPENING_GUIDANCE}.
@@ -68,8 +69,8 @@ export const OWNER_CONTINUITY_NEXT_STEP: UpgradeNextStep = "resolve the owner co
  * same way and is refused the same way.
  */
 export const OWNER_CONTINUITY_OPENING_GUIDANCE = "The database fails an owner continuity invariant when it is opened: the owner continuity record "
-  + "is missing or does not match the converted owner accounts, or a retired owner session is usable again, and no offline command can read "
-  + "the database past that refusal. The requested upgrade or fence action did not proceed. "
+  + "is missing or does not match the converted owner accounts, or the stored revocation of a retired owner session is missing or incomplete, "
+  + "and no offline command can read the database past that refusal. The requested upgrade or fence action did not proceed. "
   + "Keep the database, its witness and backups; resolve the owner continuity failure through a reviewed migration.";
 /**
  * The upgrade's ownership (`upgrade inspect` and `apply`) refused because its

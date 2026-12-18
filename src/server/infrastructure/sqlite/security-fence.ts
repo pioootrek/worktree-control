@@ -89,11 +89,15 @@ export class SecurityFenceBackupError extends SecurityFenceError {
 }
 /**
  * The public guidance of an owner continuity refusal (see
- * {@link SecurityFenceOwnerContinuityError}): fixed text, no stored value.
+ * {@link SecurityFenceOwnerContinuityError}): fixed text, no stored value. It
+ * says only that the requested establishment or resume was refused before a
+ * backup, witness or write of its own: the maintenance's ordinary ownership
+ * opened the database first and may already have completed an interrupted
+ * restore or adjusted file modes.
  */
-export const OWNER_CONTINUITY_GUIDANCE = "The owner identity the security fence binds cannot be read exactly from the database; establish and resume refuse it, "
-  + "and nothing was changed. Keep the database, its witness and backups; resolve the owner continuity failure through a reviewed migration before "
-  + "establishing or resuming. auth fence inspect names its bounded category.";
+export const OWNER_CONTINUITY_GUIDANCE = "The owner identity the security fence binds cannot be read exactly from the database; establish and resume refuse it. "
+  + "The requested establish or resume was refused before any backup, witness or write of its own. Keep the database, its witness and backups; "
+  + "resolve the owner continuity failure through a reviewed migration before establishing or resuming. auth fence inspect names its bounded category.";
 /**
  * From target 57 (step 57's versioned owner reader), `auth fence establish`
  * or `resume` refused because that reader refuses the database

@@ -628,6 +628,9 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     expect(resumed.outcome).toMatchObject({ code: "security_fence_recovery_required", ownerContinuity: reason, message: `security_fence_recovery_required: ${OWNER_CONTINUITY_GUIDANCE}` });
     expect((resumed.outcome as { committed?: boolean }).committed).toBeFalsy();
     expect(await fenceRefusal(paths, "resume", "--expect", preflight, "--mode", "token")).toEqual({ code: "security_fence_recovery_required", error: OWNER_CONTINUITY_GUIDANCE });
+    // The guidance names the refused action only: the ordinary ownership that opened the database first may have finished an earlier restore.
+    expect(OWNER_CONTINUITY_GUIDANCE).toContain("The requested establish or resume was refused before any backup, witness or write of its own.");
+    expect(OWNER_CONTINUITY_GUIDANCE).not.toMatch(/nothing was changed|nothing changed/i);
     for (const outcome of [inspected.outcome, applied.outcome, fence.outcome, command, resumed.outcome, (resumed.outcome as Error).message]) noIds(outcome);
     // Bounded: nothing near the megabyte ID reaches JavaScript (the largest values read are the schema's own text).
     for (const measured of [inspected, applied, fence, resumed]) expect(measured.largest).toBeLessThan(100_000);
@@ -668,10 +671,10 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
   }, CYCLE);
 });
 
-describe("a converted 57 whose continuity members no longer match the record, or whose retired owner session is usable again", () => {
+describe("a converted 57 whose continuity members no longer match the record, or whose retired owner session's stored revocation is missing or incomplete", () => {
   /** The refusal of the opening's own validation (`validateDatabase`), not a classification by either inspection. */
   const INVARIANT = "SQLite application invariant failed (owner continuity); startup stopped.";
-  /** The same refusal for a usable owner session, which validation checks before the members, so it also names a combined fault. */
+  /** The same refusal for an owner session whose stored revocation is missing or incomplete, which validation checks before the members, so it also names a combined fault. */
   const SESSION_INVARIANT = "SQLite application invariant failed (owner session); startup stopped.";
   /** What the CLI prints for the upgrade when that invariant refuses its opening: the generic code, the reviewed-migration guidance. */
   const UPGRADE_OPENING = { code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" };
@@ -779,10 +782,12 @@ describe("a converted 57 whose continuity members no longer match the record, or
     const guard = ownerContinuityTriggers.find(trigger => trigger.name === name)!;
     rawWrite(paths, `DROP TRIGGER ${guard.name}; ${sql}; ${guard.sql};`);
   };
+  /** [name, the rewrite of the retired session past its guard, its stored status afterwards, whether a member is also removed, the reader's category] */
   it.each([
-    ["alone", false, null],
-    ["beside continuity members that no longer match the record", true, "record"],
-  ] as const)("a usable retired owner session %s: every offline command gives the reviewed-migration guidance, with no backup or write", async (_name, mismatch, reader) => {
+    ["with its revocation missing (active, no time)", "status='active',revoked_at=NULL", "active", false, null],
+    ["with its revocation incomplete (revoked, no time)", "revoked_at=NULL", "revoked", false, null],
+    ["with its revocation missing, beside continuity members that no longer match the record", "status='active',revoked_at=NULL", "active", true, "record"],
+  ] as const)("a retired owner session %s: every offline command gives the reviewed-migration guidance, with no backup or write", async (_name, rewrite, status, mismatch, reader) => {
     const paths = installation(), calls = { count: 0 };
     createFencedAt49(paths.databasePath);
     write(paths, seed([{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }]));
@@ -797,10 +802,11 @@ describe("a converted 57 whose continuity members no longer match the record, or
     expect(raw(paths, database => thrown(() => validateDatabase(database, 57)))).toBe("admitted");
     const schema = triggers(paths);
 
-    // The retired session made usable again past its guard; for the combined fault, one member removed past its own.
-    pastGuard(paths, "owner_continuity_credential_update", "UPDATE principal_credentials SET status='active',revoked_at=NULL WHERE id='session-active'");
+    // The retired session's stored revocation removed or left without its time, past its guard; for the combined fault, one
+    // member removed past its own. D3-1a authenticates neither: the rule refuses the opening, it promises no login.
+    pastGuard(paths, "owner_continuity_credential_update", `UPDATE principal_credentials SET ${rewrite} WHERE id='session-active'`);
     if (mismatch) pastGuard(paths, "owner_continuity_member_delete", "DELETE FROM owner_continuity_members WHERE principal_id='owner-2'");
-    expect(sessions(paths)[0]).toEqual({ id: "session-active", principal_id: "owner-1", status: "active", revoked: 0 });
+    expect(sessions(paths)[0]).toEqual({ id: "session-active", principal_id: "owner-1", status, revoked: 0 });
     expect(continuity(paths).members).toEqual(mismatch ? [{ principal_id: "owner-1", source_status: "active" }]
       : [{ principal_id: "owner-1", source_status: "active" }, { principal_id: "owner-2", source_status: "revoked" }]);
     expect(triggers(paths)).toEqual(schema);
@@ -839,6 +845,9 @@ describe("a converted 57 whose continuity members no longer match the record, or
     expect(await fenceRefusal(paths, "establish", "--expect", "a".repeat(64), "--backup-dir", directory)).toEqual(FENCE_OPENING);
     expect(await fenceRefusal(paths, "resume", "--expect", "a".repeat(64), "--mode", "token")).toEqual(FENCE_OPENING);
     for (const body of [UPGRADE_OPENING, FENCE_OPENING]) expect(JSON.stringify(body)).not.toMatch(/session-active|owner-[12]|wts_|SQLite/);
+    // The guidance names the stored revocation as missing or incomplete, and never suggests that the session could sign in or be used.
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("the stored revocation of a retired owner session is missing or incomplete");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).not.toMatch(/usable|reus|log ?in|sign in|authenticat/i);
 
     // Controls: the text untyped, the typed invariant outside an opening, and a lower target's refusal stay generic.
     expect(upgradeErrorBody(new Error(SESSION_INVARIANT))).toEqual(UPGRADE_FAILED);
