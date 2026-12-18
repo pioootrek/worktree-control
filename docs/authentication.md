@@ -530,6 +530,12 @@ by typing the account ID again. To remove a role, use the revoke button
 beside it. Removing your own `maintainer` role can end your access to this
 view immediately.
 
+When choosing maintainers, consider what they can learn about other
+accounts. A grant request for an exact ID can tell a maintainer that
+the account is missing, is disabled or has the wrong kind for the role.
+For example, only humans can hold `maintainer` and only agents can hold
+`executor`. These checks also apply to accounts outside the project.
+
 An installation administrator can also open **Accounts**, select a human
 account and grant or revoke the administrator role by confirming the ID.
 For project roles already shown in the account details, **Manage** opens
