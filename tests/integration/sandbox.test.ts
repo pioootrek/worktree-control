@@ -50,7 +50,11 @@ function expectNoLeftovers(parent: string) {
 /** Starts the built CLI the way an external suite does: stdin is a pipe it holds open. */
 function spawnSandbox(environment: Record<string, string> = {}) {
   // Each sandbox gets its own temporary parent, so a test sees exactly what that sandbox leaves.
-  const parent = mkdtempSync(join(tmpdir(), "worktree-control-sandbox-integration-"));
+  // The prefix stays short: the controller's admin socket lives at
+  // <parent>/worktree-control-sandbox-XXXXXX/state/admin.sock, and a Unix socket path
+  // longer than 107 bytes fails to listen (EINVAL) when tmpdir() is itself nested,
+  // as it is under the managed test queue.
+  const parent = mkdtempSync(join(tmpdir(), "sb-"));
   parents.push(parent);
   const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", LANG: "C.UTF-8", NODE_ENV: "production", TMPDIR: parent, ...environment } as NodeJS.ProcessEnv;
   const child: ChildProcess = spawn(process.execPath, [cli, "sandbox", "--project-name", "Integration"], {
