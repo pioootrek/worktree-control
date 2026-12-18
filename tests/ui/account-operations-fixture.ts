@@ -19,7 +19,9 @@ import {
  * decided again before its answer is released: a caller that lost the
  * authority by its own change (a self-demotion or self-revocation) gets the
  * refusal with the effect `committed`, and a replay of its key is refused
- * before replay. The shapes are typed against the
+ * before replay. A stored role its holder's kind may not be granted (an
+ * agent's `maintainer` or `admin`) is still released so it can be revoked,
+ * and it gives no authority. The shapes are typed against the
  * contract through the browser client's re-exports, so a drift fails the
  * typecheck. Real authority, freshness and transport checks are proven by
  * the installed transport tests, not here.
@@ -66,6 +68,12 @@ export interface AccountOperationsFixture {
    * next read is refused: a control for the released-result path.
    */
   releaseChecks: boolean;
+  /**
+   * Runs after a mutation committed and before its answer is released: the
+   * moment another administrator can change this account's authority, so
+   * the release decides on it. Not called for a dropped answer.
+   */
+  beforeRelease: ((call: AccountOperationCall) => void) | null;
 }
 
 export const SELF_ID = "acct-1";
@@ -107,7 +115,7 @@ export function accountOperationsFixture(): AccountOperationsFixture {
   for (let index = 1; index <= 19; index += 1) add(account(`user-${String(index).padStart(2, "0")}`, { kind: "human" }));
   return {
     accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(),
-    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true,
+    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true, beforeRelease: null,
   };
 }
 
@@ -163,6 +171,7 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   const answer = run(f, operation, body);
   if (key !== null && answer.status === 200) f.retained.set(`${operation}:${key}`, { fingerprint, answer });
   if (f.dropAnswers.delete(operation)) return "abort";
+  if (answer.status === 200 && isMutation(operation)) f.beforeRelease?.(call);
   // The release decides again: the change committed, but a caller it took the authority from never receives the answer.
   if (f.releaseChecks && answer.status === 200 && (operation.startsWith("role.") || operation.startsWith("admin_role.")) && isMutation(operation)) {
     const released = refusal(f, operation, body, "committed");
@@ -185,6 +194,9 @@ function refusal(f: AccountOperationsFixture, operation: string, body: Record<st
   return managesAccounts(f) ? null : publicError("forbidden", 403, "permission_denied", "none", effect);
 }
 
+/** Whether an account of this kind may hold the role: granting checks it, and a stored role of another kind gives no authority. */
+const recipientAccepts = (role: string, kind: string) => (role === "maintainer" || role === "admin" ? kind === "human" : role === "executor" ? kind === "agent" : true);
+
 /** A project is visible to an admin and to an account holding any role on it. */
 function seesProject(f: AccountOperationsFixture, projectId: string): boolean {
   const self = f.accounts.get(SELF_ID);
@@ -192,20 +204,19 @@ function seesProject(f: AccountOperationsFixture, projectId: string): boolean {
   return managesAccounts(f) || self.roles.projects.some(entry => entry.projectId === projectId);
 }
 
-/** `accounts:manage`: the signed-in account is an active admin and the mode does not deny it. */
+/** `accounts:manage`: the signed-in account is an active human admin and the mode does not deny it. */
 function managesAccounts(f: AccountOperationsFixture): boolean {
   const self = f.accounts.get(SELF_ID);
-  return f.mode === "allowed" && self?.status === "active" && self.roles.installation.includes("admin");
+  return f.mode === "allowed" && self?.status === "active" && self.roles.installation.includes("admin") && recipientAccepts("admin", self.kind);
 }
 
 /** `roles:manage` on one project: an admin, or that project's maintainer. */
 function managesRoles(f: AccountOperationsFixture, projectId: string): boolean {
   const self = f.accounts.get(SELF_ID);
   if (!self || self.status !== "active") return false;
-  return managesAccounts(f) || self.roles.projects.some(entry => entry.projectId === projectId && entry.roles.includes("maintainer"));
+  return managesAccounts(f) || (recipientAccepts("maintainer", self.kind) && self.roles.projects.some(entry => entry.projectId === projectId && entry.roles.includes("maintainer")));
 }
 
-const recipientAccepts = (role: string, kind: string) => (role === "maintainer" || role === "admin" ? kind === "human" : role === "executor" ? kind === "agent" : true);
 
 function run(f: AccountOperationsFixture, operation: string, body: Record<string, unknown>): { status: number; json: unknown } {
   const sorted = [...f.accounts.values()].sort((left, right) => (left.accountId < right.accountId ? -1 : 1));
