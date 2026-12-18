@@ -18,6 +18,14 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **Accounts on the authorization integration branch.** Schema 57 converts
+  owners to human accounts during the explicit upgrade. Only a sole, active
+  owner receives an installation admin grant. Owner sessions and the old
+  owner and agent management commands are retired. In `better-auth`, use
+  [account list, get, create and disable](docs/authentication.md#manage-accounts-integration-branch).
+  A fresh account has no privileges. Only the local operator can disable
+  the last active human admin.
+
 - **Local authorship on the authorization integration branch.** A Knowledge
   thread created through the private socket or the offline CLI now names
   `operator` as its author. History records `local_socket` or `local_lock`.
@@ -70,12 +78,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   repairs the records; a recovery (`auth fence resume`, also after a restore)
   turns every surviving record into an unknown outcome. The new `knowledge.create_thread`
   operation uses this store. `upgrade inspect` and `upgrade apply` refuse a
-  database an earlier integration build completed at schema 50 through 55 as
+  database an earlier integration build completed at schema 50 through 56 as
   `upgrade_intermediate_schema`; such databases are disposable. See
   [authentication](docs/authentication.md#operation-idempotency-records-and-their-key-integration-branch).
 
-- **Explicit offline upgrade to schema 56 (integration branch, not
-  released).** This build runs schema 56 and no longer migrates an existing
+- **Explicit offline upgrade to schema 57 (unreleased integration branch).**
+  This build runs schema 57 and no longer migrates an existing
   database at start. Every ordinary opening of the store (the controller, the
   service and `service install`, and the offline `auth`, `identity`,
   `knowledge`, `project`, `doctor`, `config mcp`, `remote-verification` and
@@ -91,12 +99,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   `upgrade inspect`. The upgrade revokes every old grant, agent token, worker
   token and owner session, releases claims and interrupts pending work; it
   keeps the installation token, the mode, accounts, passwords, factors,
-  projects and history. Issue credentials and grant access again afterwards.
+  projects and history. See the [retired commands and available replacements](docs/authentication.md#retire-owner-sessions-integration-branch).
   `--backup-before-migration` is deprecated: still accepted, takes no copy and
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-56).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-57).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

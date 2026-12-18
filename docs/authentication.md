@@ -2229,16 +2229,14 @@ Release-candidate evidence, Linux x64 only:
   refused, and explicitly reissued credentials and grants work. The `fresh`
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
-  On the integration branch the same harness follows the reset: the
-  `public-0.1.1` baseline is refused at an ordinary start as needing
-  establishment, `auth fence establish --backup-dir` brings it to schema 56 with
-  the marker pending, ordinary openings are refused with `upgrade_required`,
-  `upgrade inspect` and `upgrade apply` complete it, every pre-upgrade owner and
-  agent credential is rejected, a new credential without a new grant is denied,
-  and the existing acceptance continues with an explicitly recovered owner and
-  new, explicitly granted credentials. Every resume (raw rollback and both
-  restore destinations) is followed by inspect and apply before credentials.
-  The `fresh` lane checks schema 56 with a complete marker and no upgrade.
+  On the integration branch the `public-0.1.1` fixture needs fence establishment
+  first. At schema 57 with a pending marker, ordinary openings fail with
+  `upgrade_required`. The explicit upgrade converts its sole active owner to
+  a human admin. The harness checks refusal of the old credentials and uses
+  provider enrollment for that human. After quarantine of the converted
+  database, the next upgrade must leave the admin grant absent. The `fresh`
+  fixture starts at schema 57 with a complete marker and checks that the
+  first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real
   controller and provider behind the HTTPS proxy fixture) passed during the
