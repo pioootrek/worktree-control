@@ -397,6 +397,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
         // The client error always declares both fields; a refusal leaves them undefined.
         const result = await requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000, 16 * 1024).catch(error => error);
         expect(result).toBeInstanceOf(AdminRequestError);
+        if (!(result instanceof AdminRequestError)) throw new Error(`expected AdminRequestError for ${action}`);
         expect(result).toMatchObject({ code: "invalid_input", message: refusal });
         expect(result.committed).toBeUndefined(); expect(result.cleanupConfirmed).toBeUndefined();
       }
