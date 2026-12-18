@@ -7,6 +7,7 @@ import type {
   CredentialAuthenticationRecord,
   AuthenticatedPrincipal,
   IdentityStore,
+  InstallationAuthenticationMode,
   InstallationAuthority,
   KnowledgeProject,
   KnowledgeProjectGrant,
@@ -443,5 +444,123 @@ describe("IdentityService", () => {
     const { service } = fixture(null);
     expectCode(() => service.createKnowledgeProject({ name: "unwired" }, INSTALLATION), "invalid_credential");
     expectCode(() => service.revokeWorkerToken(AGENT_CREDENTIAL_ID, INSTALLATION), "invalid_credential");
+  });
+});
+
+/**
+ * An installation authority that reports a mode, as the authentication service
+ * does: its controller boot mode or, offline, the persisted one. The mode is
+ * the only input that selects the agent verifier.
+ */
+function modeAuthority(mode: InstallationAuthenticationMode): InstallationAuthority {
+  return { isCurrentInstallationActor: () => true, mode: () => mode };
+}
+/** The token-mode synthetic verifier, computed here independently of the service: SHA-256 of the domain, one NUL, then the token. */
+function syntheticHash(token: string): string {
+  return createHash("sha256").update(`wtc-sandbox-agent-v1\u0000${token}`, "utf8").digest("hex");
+}
+function withVerifier(credentials: Map<string, CredentialAuthenticationRecord>, verifierHash: string, expiresAt: string | null = "2999-01-01T00:00:00.000Z") {
+  seedAgentToken(credentials, "Codex", expiresAt);
+  credentials.set(AGENT_CREDENTIAL_ID, { ...credentials.get(AGENT_CREDENTIAL_ID)!, verifierHash });
+  return AGENT_TOKEN;
+}
+
+describe("agent token verifiers by installation mode (OPEN-19)", () => {
+  it("refuses in token mode an unexpired agent token stored with the account verifier, before recording any use, with no plain fallback", () => {
+    const { service, credentials, grants } = fixture(modeAuthority("token"));
+    seedGrant(grants, "agent-1", "project-a", ["knowledge:read"]);
+    // Exactly the verifier account.token_issue stores: SHA-256 of the whole token.
+    const token = withVerifier(credentials, hash(AGENT_TOKEN));
+    expectCode(() => service.authenticateBearer(token), "invalid_credential");
+    expect(credentials.get(AGENT_CREDENTIAL_ID)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
+    // The synthetic verifier of a different token never makes this one match.
+    credentials.set(AGENT_CREDENTIAL_ID, { ...credentials.get(AGENT_CREDENTIAL_ID)!, verifierHash: syntheticHash(`${token}0`) });
+    expectCode(() => service.authenticateBearer(token), "invalid_credential");
+    expect(credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBeNull();
+  });
+
+  it("accepts in token mode the synthetic agent verifier and a worker token with the plain one", () => {
+    const { service, credentials, grants } = fixture(modeAuthority("token"));
+    seedGrant(grants, "agent-1", "project-a", ["knowledge:read"]);
+    const agent = service.authenticateBearer(withVerifier(credentials, syntheticHash(AGENT_TOKEN)));
+    expect(agent).toEqual({ principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
+    expect(credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBe(NOW);
+    expect(() => service.authorizeKnowledge(agent, "project-a", "knowledge:read")).not.toThrow();
+    // Workers keep the verifier every release wrote, in token mode too.
+    const worker = service.createWorker(INSTALLATION);
+    credentials.delete(AGENT_CREDENTIAL_ID);
+    const issued = service.issueWorkerToken({ principalId: worker.id, label: "worker" }, INSTALLATION);
+    expect(credentials.get(issued.credential.id)?.verifierHash).toBe(hash(issued.token));
+    expect(service.authenticateBearer(issued.token)).toMatchObject({ principalId: worker.id, principalKind: "worker", authenticationMethod: "worker_token" });
+  });
+
+  it.each(["better-auth", "legacy", null] as const)("keeps the account verifier valid and refuses the synthetic one under %s", mode => {
+    const account = fixture(mode ? modeAuthority(mode) : undefined);
+    expect(account.service.authenticateBearer(withVerifier(account.credentials, hash(AGENT_TOKEN))))
+      .toMatchObject({ principalId: "agent-1", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
+    const synthetic = fixture(mode ? modeAuthority(mode) : undefined);
+    expectCode(() => synthetic.service.authenticateBearer(withVerifier(synthetic.credentials, syntheticHash(AGENT_TOKEN))), "invalid_credential");
+    expect(synthetic.credentials.get(AGENT_CREDENTIAL_ID)?.lastUsedAt).toBeNull();
+  });
+
+  it("reads the mode from the authority on every call and from nothing the caller sends", () => {
+    let mode: InstallationAuthenticationMode = "better-auth";
+    const { service, credentials } = fixture({ isCurrentInstallationActor: () => true, mode: () => mode });
+    const token = withVerifier(credentials, hash(AGENT_TOKEN));
+    expect(service.syntheticAgentTokenVerifier(token)).toBe(hash(token));
+    const actor = service.authenticateBearer(token);
+    expect(() => service.describeIdentity(actor)).not.toThrow();
+    // The offline authority reports the persisted mode; once it reports token mode the same credential is refused.
+    mode = "token";
+    expect(service.syntheticAgentTokenVerifier(token)).toBe(syntheticHash(token));
+    expectCode(() => service.authenticateBearer(token), "invalid_credential");
+    expectCode(() => service.describeIdentity(actor), "invalid_credential");
+    // A label naming the sandbox selects nothing.
+    credentials.set(AGENT_CREDENTIAL_ID, { ...credentials.get(AGENT_CREDENTIAL_ID)!, label: "sandbox" });
+    expectCode(() => service.authenticateBearer(token), "invalid_credential");
+  });
+
+  it("lets no context retained by credential ID survive a restart into token mode", () => {
+    // Before the restart: better-auth, where the account token authenticates and a run is queued for it.
+    const before = fixture(modeAuthority("better-auth"));
+    seedGrant(before.grants, "agent-1", "project-a", ["knowledge:read"]);
+    const token = withVerifier(before.credentials, hash(AGENT_TOKEN));
+    const retained = before.service.authenticateBearer(token);
+    expect(() => before.service.authorizeKnowledge(retained, "project-a", "knowledge:read")).not.toThrow();
+    // After the restart: a new service over the same rows, booted in token mode. The retained actor and one
+    // rebuilt from stored IDs (a queued test run, a pending vault request) confer nothing.
+    const after = new IdentityService(before.store, () => NOW, undefined, undefined, modeAuthority("token"));
+    const rebuilt = { principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" } as const;
+    for (const actor of [retained, rebuilt]) {
+      expectCode(() => after.describeIdentity(actor), "invalid_credential");
+      expectCode(() => after.authorizeKnowledge(actor, "project-a", "knowledge:read"), "invalid_credential");
+      expectCode(() => after.runtimeAccessFor(actor), "invalid_credential");
+    }
+    expectCode(() => after.authenticateBearer(token), "invalid_credential");
+  });
+
+  it("revalidates a synthetic agent only while this process verified its unchanged verifier", () => {
+    const first = fixture(modeAuthority("token"));
+    seedGrant(first.grants, "agent-1", "project-a", ["knowledge:read"]);
+    const token = withVerifier(first.credentials, syntheticHash(AGENT_TOKEN));
+    const actor = first.service.authenticateBearer(token);
+    expect(() => first.service.authorizeKnowledge(actor, "project-a", "knowledge:read")).not.toThrow();
+    // A restarted service has verified nothing yet: the retained actor is refused until the token is presented again.
+    const restarted = new IdentityService(first.store, () => NOW, undefined, undefined, modeAuthority("token"));
+    expectCode(() => restarted.authorizeKnowledge(actor, "project-a", "knowledge:read"), "invalid_credential");
+    expect(restarted.authenticateBearer(token)).toEqual(actor);
+    expect(() => restarted.authorizeKnowledge(actor, "project-a", "knowledge:read")).not.toThrow();
+    // A changed stored verifier under the same credential ID ends the recorded authority at once.
+    first.credentials.set(AGENT_CREDENTIAL_ID, { ...first.credentials.get(AGENT_CREDENTIAL_ID)!, verifierHash: hash(AGENT_TOKEN) });
+    expectCode(() => restarted.authorizeKnowledge(actor, "project-a", "knowledge:read"), "invalid_credential");
+  });
+
+  it("gives an account agent no installation right on an inspection identity without an authority", () => {
+    // The remote recovery inspection composes the identity service with no authority: the historical verifier applies.
+    const { service, credentials } = fixture(null);
+    const actor = service.authenticateBearer(withVerifier(credentials, hash(AGENT_TOKEN)));
+    expectCode(() => service.requireOwnerSession(actor), "owner_authentication_required");
+    expectCode(() => service.createWorker(actor), "owner_authentication_required");
+    expectCode(() => service.authorizeKnowledgeRuntimeLink(actor), "knowledge_forbidden");
   });
 });

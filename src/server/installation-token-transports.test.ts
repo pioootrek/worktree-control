@@ -1,4 +1,5 @@
 import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
 import { KnowledgeService } from "./modules/knowledge";
+import { AgentTokenVerifier } from "./modules/operations";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
@@ -195,6 +197,36 @@ describe("installation token mode across transports", () => {
     expect(legacy.status).toBe(401);
     const scoped = await f.mcpClient(f.agentToken);
     expect((await scoped.listTools()).tools.map(({ name }) => name)).not.toContain("list_projects");
+  });
+
+  it("refuses an unexpired account token over HTTP and MCP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
+    const f = await setup();
+    // An agent holding a token exactly as account.token_issue stores it: the `wts_` wire format, the plain SHA-256
+    // of the whole token, the same store writer, active and unexpired, with a read grant on the project.
+    const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+    f.store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
+    f.store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
+    f.store.accountAdministration().issueToken({
+      accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
+      expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
+    });
+    expect((await f.knowledgeCall(accountToken, "projects", {})).status).toBe(401);
+    expect((await fetch(`${f.base}/api/identity`, { headers: { Authorization: `Bearer ${accountToken}` } })).status).toBe(401);
+    const initialize = await fetch(f.endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "account", version: "1" } } }),
+    });
+    expect(initialize.status).toBe(401);
+    // Refused before usage: the credential is untouched, still active and never marked used.
+    expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
+    // Positive controls in the same token-mode controller: the synthetic agent over HTTP and MCP.
+    expect((await f.knowledgeCall(f.agentToken, "projects", {})).status).toBe(200);
+    expect((await (await f.mcpClient(f.agentToken)).listTools()).tools.length).toBeGreaterThan(0);
+    // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
+    const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
+    expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
+    expect(betterAuth.verify("agent_token", f.agentToken)).toBeNull();
   });
 
   it("invalidates the previous installation token immediately after rotation", async () => {

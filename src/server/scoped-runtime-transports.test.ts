@@ -65,7 +65,8 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   authentication.setMode("token", "test");
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
   const installation = authentication.authenticateInstallation(installationToken)!;
-  const authority = syntheticRuntimeAuthority(store);
+  // Token mode: both writers store the verifier this identity service expects for an agent token.
+  const authority = syntheticRuntimeAuthority(store, undefined, identity);
   const agentTokens = legacyAgentTokens(store, identity, installation);
   const projects = ["Alpha", "Beta"].map((name, index) => store.addProject({ name, repositoryPath: `/code/${name}`, port: 3620 + index,
     ...(verificationOnly && index === 0 ? { launchPreset: "none" as const, executable: "", args: [] } : { executable: "pnpm", args: ["run", "dev"] }),

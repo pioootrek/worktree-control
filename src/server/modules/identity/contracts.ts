@@ -118,10 +118,24 @@ export type ControllerAuthentication =
   | { kind: "installation"; actor: CredentialAuthenticatedPrincipal }
   | { kind: "principal"; actor: CredentialAuthenticatedPrincipal };
 
+/** The installation-wide authentication modes, as the installation authority reports them. */
+export type InstallationAuthenticationMode = "legacy" | "open" | "token" | "better-auth";
+
 /** Confirms that an installation actor still matches the active authentication policy. */
 export interface InstallationAuthority {
   isCurrentInstallationActor(actor: AuthenticatedPrincipal): boolean;
   permitsCredential?(actor: AuthenticatedPrincipal): boolean;
+  /**
+   * The mode credentials are verified under: the immutable boot mode of a
+   * controller, or the persisted mode of an offline invocation under the
+   * controller lock. Never a request header, a label or another per-request
+   * value. In `token` mode an agent token authenticates only with the
+   * domain-separated synthetic verifier (OPEN-19, see
+   * `IdentityService.authenticateBearer`). An authority that reports no mode
+   * (the historical test authorities; no production authority) keeps the
+   * verifier every release stored.
+   */
+  mode?(): InstallationAuthenticationMode;
 }
 
 export type { KnowledgePermission } from "@/shared/contracts/authorization";

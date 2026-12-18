@@ -31,6 +31,7 @@ export type {
   IdentityStatus,
   IdentityStore,
   InstallationAuthority,
+  InstallationAuthenticationMode,
   KnowledgePermission,
   KnowledgeProject,
   KnowledgeProjectGrant,

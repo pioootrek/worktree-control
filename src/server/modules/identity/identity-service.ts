@@ -67,9 +67,26 @@ function hashToken(token: string): Buffer {
   return createHash("sha256").update(token, "utf8").digest();
 }
 
-function parseToken(token: string): { id: string; hash: Buffer } | null {
+/**
+ * The domain of the synthetic agent verifier (OPEN-19). In token mode an agent
+ * token authenticates only if its stored verifier is the SHA-256 of this
+ * domain followed by the whole wire token. Only the fresh sandbox and the
+ * test-only legacy agent writer store such a verifier; `account.token_issue`
+ * stores the SHA-256 of the token alone, so an account token, which only
+ * better-auth issues and revokes, never authenticates in token mode, where no
+ * operation could revoke it. The wire format is the same `wts_` token.
+ */
+const SYNTHETIC_AGENT_DOMAIN = "wtc-sandbox-agent-v1\0";
+/** Bounds the per-process record of agent credentials verified under the synthetic domain. */
+const SYNTHETIC_AGENT_RECORD_LIMIT = 4096;
+
+function syntheticAgentHash(token: string): Buffer {
+  return createHash("sha256").update(`${SYNTHETIC_AGENT_DOMAIN}${token}`, "utf8").digest();
+}
+
+function parseToken(token: string): { id: string } | null {
   const match = /^wts_([0-9a-f-]{36})_([0-9a-f]{64})$/.exec(token);
-  return match ? { id: match[1]!, hash: hashToken(token) } : null;
+  return match ? { id: match[1]! } : null;
 }
 
 function publicCredential(record: CredentialAuthenticationRecord): PrincipalCredential {
@@ -112,13 +129,52 @@ export class IdentityService {
     private readonly runtimeMemberships?: RuntimeMembershipStore,
   ) {}
 
+  /**
+   * Agent credentials this service verified under the synthetic domain, each
+   * with the stored verifier it matched. In token mode an agent actor passes a
+   * current check only while its credential is recorded here with an unchanged
+   * verifier, so a context retained by credential ID alone (a queued test
+   * run, a pending vault request) authorizes nothing until the same token is
+   * presented again in this process. The record lives only in memory: it
+   * starts empty after every restart.
+   */
+  private readonly syntheticAgents = new Map<string, string>();
+
+  /**
+   * Whether agent tokens use the synthetic verifier: exactly when the
+   * installation authority reports token mode, a controller's boot mode or
+   * the persisted mode offline. No per-request value selects it.
+   */
+  private separatesAgentTokens(): boolean {
+    return this.installationAuthority?.mode?.() === "token";
+  }
+
+  /**
+   * The verifier `authenticateBearer` of this service expects for an agent
+   * token: the synthetic one in token mode, the SHA-256 of the token
+   * otherwise. Only the fresh sandbox and the test-only legacy agent writer
+   * store it; `account.token_issue` never uses it.
+   */
+  syntheticAgentTokenVerifier(token: string): string {
+    return (this.separatesAgentTokens() ? syntheticAgentHash(token) : hashToken(token)).toString("hex");
+  }
+
+  /**
+   * Authenticates an agent or worker token. A worker token, and an agent token
+   * outside token mode, matches the SHA-256 of the whole token. In token mode
+   * an agent token matches only the synthetic verifier, with no second try
+   * against the plain one: an account token is refused there before any usage
+   * is recorded (OPEN-19).
+   */
   authenticateBearer(token: string): CredentialAuthenticatedPrincipal {
+    const separated = this.separatesAgentTokens();
     const parsed = parseToken(token);
     const record = parsed ? this.store.getCredentialForAuthentication(parsed.id) : null;
     const expected = record && /^[0-9a-f]{64}$/.test(record.verifierHash)
       ? Buffer.from(record.verifierHash, "hex")
       : DUMMY_HASH;
-    const supplied = parsed?.hash ?? hashToken(token);
+    const synthetic = separated && record?.kind === "agent_token";
+    const supplied = synthetic ? syntheticAgentHash(token) : hashToken(token);
     const matches = timingSafeEqual(expected, supplied);
     const principal = record ? this.store.getPrincipal(record.principalId) : null;
     const now = this.clock();
@@ -138,6 +194,7 @@ export class IdentityService {
     }
 
     this.store.recordCredentialUsed(record.id, now);
+    if (synthetic) this.recordSyntheticAgent(record);
     return {
       principalId: principal.id,
       principalKind: principal.kind,
@@ -417,8 +474,19 @@ export class IdentityService {
       || credential.status !== "active"
       || credential.revokedAt !== null
       || (credential.expiresAt !== null && credential.expiresAt <= now)
+      || (credential.kind === "agent_token" && this.separatesAgentTokens()
+        && this.syntheticAgents.get(credential.id) !== credential.verifierHash)
     ) {
       throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+    }
+  }
+
+  /** Records a credential that has just matched the synthetic verifier, most recent last, within the bound. */
+  private recordSyntheticAgent(record: CredentialAuthenticationRecord): void {
+    this.syntheticAgents.delete(record.id);
+    this.syntheticAgents.set(record.id, record.verifierHash);
+    if (this.syntheticAgents.size > SYNTHETIC_AGENT_RECORD_LIMIT) {
+      this.syntheticAgents.delete(this.syntheticAgents.keys().next().value!);
     }
   }
 

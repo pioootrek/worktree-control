@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { IdentityError, type AuthenticatedPrincipal, type IdentityService, type IdentityStore, type PrincipalCredential } from "./modules/identity";
 
 /**
@@ -17,8 +17,13 @@ import { IdentityError, type AuthenticatedPrincipal, type IdentityService, type 
  * token goes only to an active agent, with a label of 1 to 120 characters and
  * an expiry, if any, that parses and lies after the clock; a revocation names
  * an agent token of an agent and nothing else. The token has the stored shape
- * `wts_<credential id>_<64 hex secret>` with its SHA-256 verifier, so the
- * identity service authenticates it unchanged. The clock is read once per
+ * `wts_<credential id>_<64 hex secret>`. Its verifier is the one the identity
+ * service expects for an agent token under its own mode
+ * (`syntheticAgentTokenVerifier`): the domain-separated synthetic verifier in
+ * token mode, where the plain SHA-256 an account token stores is refused
+ * (OPEN-19), and the plain SHA-256 of the whole token under a historical
+ * authority or in legacy or better-auth mode, exactly as earlier releases
+ * stored it. The test never chooses it. The clock is read once per
  * call, then the credential ID, then the secret, in the removed writer's
  * order, and the actor's principal is the recorded author, as it was. It
  * proves nothing about how an account token is issued.
@@ -37,7 +42,7 @@ type LegacyAgentTokenStore = Pick<IdentityStore, "getPrincipal" | "getCredential
 
 export function legacyAgentTokens(
   store: LegacyAgentTokenStore,
-  identity: Pick<IdentityService, "requireOwnerSession">,
+  identity: Pick<IdentityService, "requireOwnerSession" | "syntheticAgentTokenVerifier">,
   actor: AuthenticatedPrincipal,
   clock: () => string = () => new Date().toISOString(),
   id: () => string = randomUUID,
@@ -73,7 +78,7 @@ export function legacyAgentTokens(
         revokedAt: null,
         lastUsedAt: null,
       };
-      store.saveCredential({ ...credential, verifierHash: createHash("sha256").update(token, "utf8").digest("hex") }, actor.principalId);
+      store.saveCredential({ ...credential, verifierHash: identity.syntheticAgentTokenVerifier(token) }, actor.principalId);
       return { credential, token };
     },
     revoke(credentialId) {

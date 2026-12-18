@@ -1,6 +1,6 @@
 // test-tier: heavy (child processes, real clocks)
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -253,15 +253,20 @@ describe("sandbox installation", () => {
     } finally {
       store.close();
     }
-    // The one credential, in the wire format and with the verifier of account.token_issue, audited to the installation actor.
+    // The one credential, in the wire format of account.token_issue but with the token-mode synthetic verifier
+    // (OPEN-19), computed here independently: SHA-256 of the domain, one NUL byte, then the whole token. The
+    // plain SHA-256 an account token stores is not what the sandbox stores. Audited to the installation actor.
     const match = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})_([0-9a-f]{64})$/.exec(installation.agent.token);
     expect(match).not.toBeNull();
+    const synthetic = createHash("sha256").update(`wtc-sandbox-agent-v1\u0000${installation.agent.token}`, "utf8").digest("hex");
+    const plain = createHash("sha256").update(installation.agent.token, "utf8").digest("hex");
+    expect(synthetic).not.toBe(plain);
     const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
     try {
       const credentials = database.prepare("SELECT * FROM principal_credentials").all() as Record<string, unknown>[];
       expect(credentials).toEqual([expect.objectContaining({
         id: match![1], principal_id: installation.agent.principalId, kind: "agent_token", label: "sandbox", token_prefix: `wts_${match![1]}`,
-        verifier_hash: createHash("sha256").update(installation.agent.token, "utf8").digest("hex"), status: "active", expires_at: null, revoked_at: null,
+        verifier_hash: synthetic, status: "active", expires_at: null, revoked_at: null,
       })]);
       const audits = database.prepare("SELECT event_type, actor, details_json FROM controller_audit_events WHERE event_type LIKE 'account.token_%'").all() as Array<{ event_type: string; actor: string; details_json: string }>;
       expect(audits.map(row => [row.event_type, row.actor])).toEqual([["account.token_issued", installationActorId]]);
@@ -275,6 +280,37 @@ describe("sandbox installation", () => {
       }
     } finally {
       database.close();
+    }
+  });
+
+  it("refuses an account token in the token-mode sandbox before recording any use, while the sandbox token works", () => {
+    const root = temporary("worktree-control-sandbox-account-token-");
+    mkdirSync(join(root, "data"), { mode: 0o700 });
+    mkdirSync(join(root, "state"), { mode: 0o700 });
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
+    const installation = prepareSandboxInstallation(paths, { projectName: "Prepared", permissions: ["knowledge:read"] });
+    const store = new SqliteStateStore(paths.databasePath);
+    try {
+      // A second agent holding a token exactly as account.token_issue stores it: the same wire format and
+      // the plain SHA-256 of the whole token, through the same store writer, unexpired and active.
+      const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+      store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
+      store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: installation.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
+      store.accountAdministration().issueToken({
+        accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
+        expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
+      });
+      expect(() => authenticateOfflineActor(store, accountToken)).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
+      expect(store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", lastUsedAt: null });
+      // The sandbox credential of the same installation, through the same offline resolver, is the positive control.
+      const agent = authenticateOfflineActor(store, installation.agent.token);
+      expect(agent.actor).toMatchObject({ principalId: installation.agent.principalId, authenticationMethod: "agent_token" });
+      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:read")).not.toThrow();
+      // An actor naming the account credential, as a retained context would, confers nothing either.
+      const retained = { principalId: accountAgent, principalKind: "agent", credentialId: tokenId, authenticationMethod: "agent_token" } as const;
+      expect(() => agent.identity.authorizeKnowledge(retained, installation.project.id, "knowledge:read")).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
+    } finally {
+      store.close();
     }
   });
 
