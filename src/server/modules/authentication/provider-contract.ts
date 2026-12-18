@@ -231,12 +231,34 @@ export interface VerifiedProviderSession {
   authentication: ProviderAuthenticationEvidence;
 }
 
-export interface LocalProvisionInput { principalId: string; email: string; name: string; password: string; actor: string }
+/**
+ * Controller decision points of one local administration change, present only
+ * when the controller requested them from a provider whose readiness declares
+ * `localAdministration: "v1"`. Each is synchronous, throws to refuse and must be
+ * called exactly once, in this order, inside the operation's own call. The
+ * controller refuses every provider BEGIN, write and COMMIT on the borrowed
+ * connection that does not follow them, so a provider that ignores, reorders
+ * or delays a call cannot commit anything.
+ */
+export interface LocalAdministrationControl {
+  /** After hashing and every other slow step, outside any transaction, immediately before BEGIN. */
+  commit(): void;
+  /** First call inside the transaction, before any write. */
+  recheck(): void;
+  /** Last call inside the transaction, after every write and immediately before COMMIT. */
+  beforeCommit(): void;
+}
+
+export interface LocalProvisionInput {
+  principalId: string; email: string; name: string; password: string; actor: string;
+  administration?: LocalAdministrationControl;
+}
 export interface LocalRecoveryInput {
   principalId: string; newPassword: string; actor: string;
   factors?: "preserve" | "reset";
   /** Trusted controller callback, rechecked after hashing and inside the native transaction. */
   assertCurrent?: (phase?: "commit") => void;
+  administration?: LocalAdministrationControl;
 }
 export interface LocalFactorResetSummary { totp: boolean; passkeys: number }
 
@@ -249,6 +271,12 @@ export interface AuthenticationProviderReadiness {
   schema: "verified";
   /** Additive contract-5 capability; older password-only providers remain compatible. */
   localFactorReset?: "v1";
+  /**
+   * Additive contract-5 capability: the provider calls `LocalAdministrationControl`
+   * in provisioning and recovery. Without it the controller refuses every
+   * administration operation that needs those decision points before any write.
+   */
+  localAdministration?: "v1";
 }
 
 export interface AuthenticationProviderInstance {

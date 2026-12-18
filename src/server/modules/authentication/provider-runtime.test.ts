@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { AuthenticationProviderRuntime } from "./provider-runtime";
-import { AUTHENTICATION_PROVIDER_CONTRACT_VERSION, type AuthenticationProviderInstance, type AuthenticationProviderModule, type VerifiedProviderSession } from "./provider-contract";
+import type { AuthenticationProviderQueries } from "@/server/infrastructure/sqlite/authentication-provider-queries";
+import { AuthenticationProviderRuntime, startAuthenticationProvider, type LocalAdministrationHooks } from "./provider-runtime";
+import {
+  AUTHENTICATION_PROVIDER_CONTRACT_VERSION, type AuthenticationProviderHost, type AuthenticationProviderInstance, type AuthenticationProviderModule,
+  type AuthenticationProviderReadiness, type LocalAdministrationControl, type LocalProvisionInput, type LocalRecoveryInput, type ProviderSubjectMapping, type VerifiedProviderSession,
+} from "./provider-contract";
 import type { ProviderSessionState } from "./account-protection";
 import { SessionIssuance } from "./session-issuance";
 
@@ -221,5 +225,276 @@ describe("request-scoped provider session resolution", () => {
     expect(borrow).not.toHaveBeenCalled();
     expect(resolveSession).not.toHaveBeenCalled();
     await expect(runtime.resolve(new Headers())).resolves.toMatchObject({ principalId: state.principalId, session: { authentication: { method: "password", factors: 1 } } });
+  });
+});
+
+const PRINCIPAL = "fixture-person";
+const SUBJECT = "fixture-subject";
+const ACTOR = "fixture-operator";
+const EMAIL = "Person@Fixture.Invalid";
+const PASSWORD = "fixture-password-0123";
+const REVISION = "0123456789abcdef0123456789abcdef";
+const LINKED_AT = "2026-12-18T00:00:00.000Z";
+/** A provider-connection write the tests can count. Never a real audit event. */
+const MARK = "INSERT INTO controller_audit_events(event_type, actor, details_json, created_at) VALUES ('fixture.provider_write', 'fixture', '{}', '2026-12-18T00:00:00.000Z')";
+type Step = "commit" | "recheck" | "beforeCommit" | "begin" | "write" | "link" | "record" | "sqlCommit" | "session" | "relink";
+const PROVISION: Step[] = ["commit", "begin", "recheck", "write", "link", "record", "beforeCommit", "sqlCommit"];
+const RECOVERY: Step[] = ["commit", "begin", "recheck", "write", "record", "beforeCommit", "sqlCommit"];
+type Script = (input: LocalProvisionInput | LocalRecoveryInput) => Promise<unknown>;
+
+/**
+ * A provider started through the real load path after import, on a real store,
+ * so the runtime's gated connection and host apply. Principal and mapping reads
+ * are controlled; transaction state, sessions and audit rows are real.
+ */
+async function administration(options: { readiness?: Partial<Record<keyof AuthenticationProviderReadiness, unknown>>; linked?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "provider-administration-"));
+  const store = new SqliteStateStore(join(root, "state.sqlite3"));
+  let runtime: AuthenticationProviderRuntime | undefined;
+  cleanups.push(async () => { try { await runtime?.dispose(); } finally { store.close(); rmSync(root, { recursive: true, force: true }); } });
+  const storage = store.authenticationProviderStorage();
+  const subjects = storage.subjects("better-auth") as AuthenticationProviderQueries;
+  vi.spyOn(storage, "subjects").mockReturnValue(subjects);
+  const linked = (): ProviderSubjectMapping => ({ providerId: "better-auth", subject: SUBJECT, principalId: PRINCIPAL, status: "active", linkedAt: LINKED_AT, revokedAt: null });
+  const world: { mapping: ProviderSubjectMapping | null; kind: "human" | null; emailInUse: boolean } = { mapping: options.linked ? linked() : null, kind: "human", emailInUse: false };
+  vi.spyOn(subjects, "activeAccountKind").mockImplementation(() => world.kind);
+  vi.spyOn(subjects, "hasSubjectHistory").mockImplementation(() => world.mapping !== null);
+  vi.spyOn(subjects, "findByPrincipal").mockImplementation(() => world.mapping);
+  vi.spyOn(subjects, "resolveActivePrincipal").mockImplementation(subject => (world.mapping?.subject === subject ? world.mapping.principalId : null));
+  vi.spyOn(subjects, "emailInUse").mockImplementation(() => world.emailInUse);
+  vi.spyOn(subjects, "link").mockImplementation(value => (world.mapping = { ...linked(), subject: value.subject, principalId: value.principalId }));
+  let host!: AuthenticationProviderHost;
+  const exec = (sql: string) => host.connection.prepare(sql).run([]);
+  const act = (input: LocalProvisionInput | LocalRecoveryInput, step: Step) => {
+    const control = input.administration as LocalAdministrationControl;
+    const event = "newPassword" in input ? "authentication.provider.password_recovered" : "authentication.provider.account_provisioned";
+    switch (step) {
+      case "commit": case "recheck": case "beforeCommit": control[step](); break;
+      case "begin": exec("begin"); break;
+      case "write": exec(MARK); break;
+      case "sqlCommit": exec("commit"); break;
+      case "link": host.subjects.link({ subject: SUBJECT, principalId: input.principalId, actor: input.actor }); break;
+      case "record": host.subjects.record(event, { subject: SUBJECT, principalId: input.principalId, actor: input.actor }); break;
+      case "session": host.protection.recordPasswordSession({ sessionId: "fixture-session", subject: SUBJECT, attemptId: "fixture-attempt", now: Date.now() }); break;
+      case "relink": world.mapping = { ...linked(), linkedAt: "2026-12-18T00:00:01.000Z" }; break;
+    }
+  };
+  /** Runs steps like a provider would, rolling back what it opened when one throws. */
+  const scripted = async (input: LocalProvisionInput | LocalRecoveryInput, steps: Step[]) => {
+    try { for (const step of steps) act(input, step); } catch (error) {
+      try { exec("rollback"); } catch { /* Nothing was open. */ }
+      throw error;
+    }
+    return { subject: SUBJECT };
+  };
+  const script: { run: Script } = { run: async () => ({ subject: SUBJECT }) };
+  const readiness = { providerId: "better-auth", implementationVersion: "0.0.0-proof.5", library: { name: "better-auth", version: "1.7.14" }, schema: "verified",
+    localFactorReset: "v1", localAdministration: "v1", ...options.readiness } as AuthenticationProviderReadiness;
+  const instance = {
+    initialize: vi.fn(async () => readiness), handle: vi.fn(), signOut: vi.fn(), resolveSession: vi.fn(), revokeSession: vi.fn(), revokeSubjectSessions: vi.fn(), dispose: vi.fn(async () => {}),
+    provisionLocal: vi.fn((input: LocalProvisionInput) => script.run(input) as Promise<{ subject: string }>),
+    recoverLocal: vi.fn(async (input: LocalRecoveryInput) => { await script.run(input); }),
+    recoverLocalWithFactorReset: vi.fn(async (input: LocalRecoveryInput) => { await script.run(input); return { totp: false, passkeys: 0 }; }),
+  } satisfies AuthenticationProviderInstance;
+  const provider: AuthenticationProviderModule = { providerId: "better-auth", contractVersion: AUTHENTICATION_PROVIDER_CONTRACT_VERSION,
+    storageRevision: storage.storageRevision, implementationVersion: "0.0.0-proof.5", create: value => { host = value; return instance; } };
+  runtime = await startAuthenticationProvider({ authenticationProvider: provider }, { entry: "unused", providerId: "better-auth", storage,
+    options: { baseURL: "https://fixture.invalid/api/auth", secret: "fixture-only-signing-secret-unused", clientIpHeader: "x-fixture-ip" } });
+  const calls: string[] = [];
+  const hooks = (overrides: Partial<LocalAdministrationHooks> = {}): LocalAdministrationHooks => ({
+    revision: REVISION, authenticationMethod: "provider_session",
+    commit: vi.fn(() => { calls.push(`commit:${subjects.inTransaction()}`); }),
+    recheck: vi.fn(() => { calls.push(`recheck:${subjects.inTransaction()}`); }),
+    ...overrides,
+  });
+  /** Committed rows only, read in a borrow of their own. */
+  const rows = async (where: string) => {
+    const reader = storage.createProviderConnection();
+    try { return await storage.borrow(async () => reader.prepare(`SELECT event_type, actor, details_json FROM controller_audit_events WHERE ${where} ORDER BY id`).all([]) as Array<{ event_type: string; actor: string; details_json: string }>); }
+    finally { reader.close(); }
+  };
+  const marks = async () => (await rows("event_type = 'fixture.provider_write'")).length;
+  const audits = async () => rows("event_type LIKE 'authentication.provider.%'");
+  return { runtime: runtime!, storage, subjects, world, instance, script, scripted, hooks, calls, marks, audits };
+}
+
+const provision = { principalId: PRINCIPAL, email: EMAIL, name: "Person", password: PASSWORD, actor: ACTOR };
+const recovery = { principalId: PRINCIPAL, newPassword: PASSWORD, actor: ACTOR };
+
+describe("hooked local administration", () => {
+  it("crosses outside the transaction, rechecks at entry and audits the revision and method with the change", async () => {
+    const f = await administration();
+    f.script.run = input => f.scripted(input, PROVISION);
+    await expect(f.runtime.provisionLocal(provision, f.hooks())).resolves.toEqual({ subject: SUBJECT });
+    expect(f.calls).toEqual(["commit:false", "recheck:true"]);
+    expect(await f.marks()).toBe(1);
+    const audits = await f.audits();
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ event_type: "authentication.provider.account_provisioned", actor: ACTOR });
+    // IDs, revision and method only: never the email, name or password.
+    expect(JSON.parse(audits[0]!.details_json)).toEqual({ providerId: "better-auth", subject: SUBJECT, principalId: PRINCIPAL, revision: REVISION, authenticationMethod: "provider_session" });
+    expect(f.instance.provisionLocal.mock.calls[0]![0]).toMatchObject({ ...provision, administration: expect.any(Object) });
+  });
+
+  it("recovers through the same decision points and records the revision on each event", async () => {
+    const f = await administration({ linked: true });
+    f.script.run = input => f.scripted(input, RECOVERY);
+    await expect(f.runtime.recoverLocal(recovery, f.hooks())).resolves.toBeUndefined();
+    expect(f.calls).toEqual(["commit:false", "recheck:true"]);
+    expect((await f.audits()).map(row => [row.event_type, JSON.parse(row.details_json).revision])).toEqual([["authentication.provider.password_recovered", REVISION]]);
+    f.script.run = input => f.scripted(input, ["commit", "begin", "recheck", "record", "beforeCommit", "sqlCommit"]);
+    await expect(f.runtime.recoverLocal({ ...recovery, factors: "reset" }, f.hooks())).rejects.toMatchObject({ code: "provider_failed" });
+  });
+
+  it.each<[string, Step[]]>([
+    ["opens its transaction before commit", ["begin", "commit", "recheck", "write", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["writes before commit", ["write", "commit", "begin", "recheck", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["skips recheck", ["commit", "begin", "write", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["rechecks before commit", ["recheck", "commit", "begin", "write", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["rechecks outside its transaction", ["commit", "recheck", "begin", "write", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["links before recheck", ["commit", "begin", "link", "recheck", "write", "record", "beforeCommit", "sqlCommit"]],
+    ["commits twice", ["commit", "commit", "begin", "recheck", "write", "link", "record", "beforeCommit", "sqlCommit"]],
+    ["records before it links", ["commit", "begin", "recheck", "write", "record", "link", "beforeCommit", "sqlCommit"]],
+    ["skips its audit", ["commit", "begin", "recheck", "write", "link", "beforeCommit", "sqlCommit"]],
+    ["issues a session", ["commit", "begin", "recheck", "write", "link", "session", "record", "beforeCommit", "sqlCommit"]],
+    ["commits without beforeCommit", ["commit", "begin", "recheck", "write", "link", "record", "sqlCommit"]],
+    ["writes after beforeCommit", ["commit", "begin", "recheck", "link", "record", "beforeCommit", "write", "sqlCommit"]],
+    ["ignores every decision point", []],
+  ])("fails closed and commits nothing when the provider %s", async (_name, steps) => {
+    const f = await administration();
+    f.script.run = input => f.scripted(input, steps);
+    const hooks = f.hooks();
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toMatchObject({ name: "AuthenticationProviderError", code: "provider_failed", committed: false });
+    expect(await f.marks()).toBe(0);
+    expect(await f.audits()).toEqual([]);
+    expect((hooks.commit as ReturnType<typeof vi.fn>).mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("returns the caller's own refusal from recheck and rolls back", async () => {
+    const f = await administration();
+    f.script.run = input => f.scripted(input, PROVISION);
+    const refusal = new Error("fixture caller refusal");
+    const hooks = f.hooks({ recheck: vi.fn(() => { throw refusal; }) });
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toBe(refusal);
+    expect(hooks.commit).toHaveBeenCalledOnce();
+    expect(await f.marks()).toBe(0);
+    expect(await f.audits()).toEqual([]);
+  });
+
+  it("returns the caller's own refusal from commit before the provider opens anything", async () => {
+    const f = await administration();
+    f.script.run = input => f.scripted(input, PROVISION);
+    const refusal = new Error("fixture caller refusal");
+    const hooks = f.hooks({ commit: vi.fn(() => { throw refusal; }) });
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toBe(refusal);
+    expect(hooks.recheck).not.toHaveBeenCalled();
+    expect(f.subjects.link).not.toHaveBeenCalled();
+    expect(await f.marks()).toBe(0);
+  });
+
+  it("refuses an asynchronous caller hook", async () => {
+    const f = await administration();
+    f.script.run = input => f.scripted(input, PROVISION);
+    const hooks = f.hooks({ commit: vi.fn(() => Promise.resolve() as unknown as void) });
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toMatchObject({ code: "provider_failed" });
+    expect(await f.marks()).toBe(0);
+  });
+
+  it("refuses a decision point called after the provider returned", async () => {
+    const f = await administration();
+    let late: LocalAdministrationControl | undefined;
+    f.script.run = async input => { late = input.administration; return { subject: SUBJECT }; };
+    const hooks = f.hooks();
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toMatchObject({ code: "provider_failed" });
+    expect(() => late!.commit()).toThrow();
+    expect(hooks.commit).not.toHaveBeenCalled();
+  });
+
+  it("never reports a failure after COMMIT as a refusal", async () => {
+    const f = await administration();
+    f.script.run = async input => { await f.scripted(input, PROVISION); throw new Error("fixture failure after commit"); };
+    await expect(f.runtime.provisionLocal(provision, f.hooks())).rejects.toMatchObject({ code: "outcome_committed", committed: true });
+    expect(await f.marks()).toBe(1);
+  });
+
+  it("refuses a recovery whose mapping changed after crossing, before any write", async () => {
+    const f = await administration({ linked: true });
+    f.script.run = input => f.scripted(input, ["commit", "begin", "relink", "recheck", "write", "record", "beforeCommit", "sqlCommit"]);
+    const hooks = f.hooks();
+    await expect(f.runtime.recoverLocal(recovery, hooks)).rejects.toMatchObject({ code: "subject_conflict" });
+    expect(hooks.commit).toHaveBeenCalledOnce();
+    expect(hooks.recheck).not.toHaveBeenCalled();
+    expect(await f.marks()).toBe(0);
+  });
+
+  it.each<[string, (world: Awaited<ReturnType<typeof administration>>["world"]) => void]>([
+    ["email_in_use", world => { world.emailInUse = true; }],
+    ["subject_conflict", world => { world.mapping = { providerId: "better-auth", subject: "other", principalId: PRINCIPAL, status: "revoked", linkedAt: LINKED_AT, revokedAt: LINKED_AT }; }],
+    ["principal_unavailable", world => { world.kind = null; }],
+  ])("refuses enrollment with %s before any decision point", async (code, arrange) => {
+    const f = await administration();
+    arrange(f.world);
+    f.script.run = input => f.scripted(input, PROVISION);
+    const hooks = f.hooks();
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toMatchObject({ code });
+    expect(f.instance.provisionLocal).not.toHaveBeenCalled();
+    expect(hooks.commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses unlinked recovery and an unsupported factor reset before any decision point", async () => {
+    const f = await administration();
+    const hooks = f.hooks();
+    await expect(f.runtime.recoverLocal(recovery, hooks)).rejects.toMatchObject({ code: "not_linked" });
+    const old = await administration({ linked: true, readiness: { localFactorReset: undefined } });
+    await expect(old.runtime.recoverLocal({ ...recovery, factors: "reset" }, old.hooks())).rejects.toMatchObject({ code: "recovery_unavailable" });
+    expect(f.instance.recoverLocal).not.toHaveBeenCalled();
+    expect(old.instance.recoverLocalWithFactorReset).not.toHaveBeenCalled();
+    expect(hooks.commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses a provider without the capability before any borrow, and keeps its low-level calls", async () => {
+    const f = await administration({ linked: false, readiness: { localAdministration: undefined } });
+    const borrow = vi.spyOn(f.storage, "borrow");
+    const hooks = f.hooks();
+    expect(f.runtime.supportsLocalAdministration).toBe(false);
+    await expect(f.runtime.provisionLocal(provision, hooks)).rejects.toMatchObject({ code: "provider_unavailable" });
+    await expect(f.runtime.recoverLocal(recovery, hooks)).rejects.toMatchObject({ code: "provider_unavailable" });
+    expect(borrow).not.toHaveBeenCalled();
+    expect(hooks.commit).not.toHaveBeenCalled();
+    // The original call shape still reaches the provider, without decision points even if a caller passes some.
+    const injected = { ...provision, administration: { commit() {}, recheck() {}, beforeCommit() {} } };
+    await expect(f.runtime.provisionLocal(injected)).resolves.toEqual({ subject: SUBJECT });
+    expect(f.instance.provisionLocal).toHaveBeenCalledWith(provision);
+  });
+
+  it("refuses an unknown capability value at load", async () => {
+    await expect(administration({ readiness: { localAdministration: "v2" } })).rejects.toMatchObject({ code: "provider_unavailable" });
+  });
+
+  it.each<[string, Partial<LocalAdministrationHooks>, Partial<typeof provision>]>([
+    ["a malformed revision", { revision: "0123456789ABCDEF0123456789ABCDEF" }, {}],
+    ["a malformed method", { authenticationMethod: "Provider Session" }, {}],
+    ["a short password", {}, { password: "short-pass" }],
+    ["an invalid email", {}, { email: "not an email" }],
+  ])("refuses %s as invalid input", async (_name, hooks, input) => {
+    const f = await administration();
+    await expect(f.runtime.provisionLocal({ ...provision, ...input }, f.hooks(hooks))).rejects.toMatchObject({ code: "invalid_input" });
+    expect(f.instance.provisionLocal).not.toHaveBeenCalled();
+  });
+
+  it("honours cancellation until the change crosses", async () => {
+    const f = await administration();
+    const aborted = new AbortController(); aborted.abort();
+    await expect(f.runtime.provisionLocal(provision, f.hooks({ signal: aborted.signal }))).rejects.toMatchObject({ code: "cancelled" });
+    const entered = gate(), resume = gate(), abort = new AbortController();
+    f.script.run = async input => { entered.open(); await resume.opened; return f.scripted(input, PROVISION); };
+    const hooks = f.hooks({ signal: abort.signal });
+    const pending = f.runtime.provisionLocal(provision, hooks);
+    await entered.opened;
+    abort.abort();
+    resume.open();
+    await expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    expect(hooks.commit).not.toHaveBeenCalled();
+    expect(await f.marks()).toBe(0);
   });
 });

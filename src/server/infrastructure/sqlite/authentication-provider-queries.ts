@@ -2,6 +2,8 @@ import type Database from "better-sqlite3";
 import { AuthenticationProviderError, type ProviderAuditEvent, type ProviderSubjectMapping, type ProviderSubjectStore } from "@/server/modules/authentication";
 import { AuthenticationProtectionQueries } from "./authentication-protection-queries";
 
+const REVISION = /^[0-9a-f]{32}$/;
+const AUTHENTICATION_METHOD = /^[a-z][a-z0-9_]{0,63}$/;
 type SubjectRow = { provider_id: string; subject: string; principal_id: string; status: "active" | "revoked"; linked_at: string; revoked_at: string | null };
 const map = (row: SubjectRow): ProviderSubjectMapping => ({
   providerId: row.provider_id, subject: row.subject, principalId: row.principal_id,
@@ -90,8 +92,31 @@ export class AuthenticationProviderQueries implements ProviderSubjectStore {
     })();
   }
 
-  record(event: ProviderAuditEvent, input: { subject: string; principalId: string; actor: string }): void {
+  /**
+   * A hooked administration change adds its random revision and the author's
+   * trusted authentication method. Both are validated labels, never secrets.
+   */
+  record(event: ProviderAuditEvent, input: { subject: string; principalId: string; actor: string; revision?: string; authenticationMethod?: string }): void {
+    const administration = input.revision !== undefined || input.authenticationMethod !== undefined;
+    if (administration && (typeof input.revision !== "string" || !REVISION.test(input.revision)
+      || typeof input.authenticationMethod !== "string" || !AUTHENTICATION_METHOD.test(input.authenticationMethod))) {
+      throw new AuthenticationProviderError("invalid_input", "The audit record is invalid.");
+    }
+    const details = { providerId: this.providerId, subject: input.subject, principalId: input.principalId,
+      ...(administration ? { revision: input.revision, authenticationMethod: input.authenticationMethod } : {}) };
     this.database.prepare("INSERT INTO controller_audit_events(event_type, actor, details_json, created_at) VALUES (?, ?, ?, ?)")
-      .run(event, input.actor, JSON.stringify({ providerId: this.providerId, subject: input.subject, principalId: input.principalId }), new Date().toISOString());
+      .run(event, input.actor, JSON.stringify(details), new Date().toISOString());
+  }
+
+  /** The guarded handle reports the shared connection's real state. */
+  inTransaction(): boolean { return this.database.inTransaction; }
+
+  /** The pinned adapter stores the trimmed, lowercased address; both forms are compared. */
+  emailInUse(email: string): boolean {
+    return Boolean(this.database.prepare('SELECT 1 FROM "authentication_ba_user" WHERE "email" = ? OR lower("email") = ? LIMIT 1').get(email, email));
+  }
+
+  hasNativeSessions(subject: string): boolean {
+    return Boolean(this.database.prepare('SELECT 1 FROM "authentication_ba_session" WHERE "userId" = ? LIMIT 1').get(subject));
   }
 }

@@ -31,6 +31,7 @@ export {
   type AuthenticationProviderErrorCode,
   type AuthenticationProviderStorage,
   type LoadAuthenticationProviderInput,
+  type LocalAdministrationHooks,
   type ProviderPrincipalResolution,
   type ProviderSubjectStore,
 } from "./provider-runtime";
@@ -56,6 +57,7 @@ export type {
   AuthenticationProviderModule,
   AuthenticationProviderOptions,
   AuthenticationProviderReadiness,
+  LocalAdministrationControl,
   LocalProvisionInput,
   LocalRecoveryInput,
   LocalFactorResetSummary,
