@@ -12,6 +12,7 @@ import {
   type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type ProjectId,
 } from "./account-admin-client";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
+import type { RolesAccess } from "./use-project-roles";
 
 type T = ReturnType<typeof useI18n>["t"];
 
@@ -30,6 +31,23 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
   return t("accountAdmin.error.failed", { reason: error.reason });
 }
 
+/**
+ * A refused role change in words, or undefined for the shared descriptions:
+ * a recipient whose kind cannot hold the role, a disabled recipient, an
+ * archived project, the grant limit, or another invalid request. Each of
+ * these was refused before any effect.
+ */
+export function describeRoleChangeError(t: T, error: AccountOperationError | null): string | undefined {
+  switch (error?.reason) {
+    case "invalid_role_recipient": return t("accountRoles.error.recipient");
+    case "account_disabled": return t("accountRoles.error.accountDisabled");
+    case "project_archived": return t("accountRoles.error.projectArchived");
+    case "role_limit_reached": return t("accountRoles.error.limit");
+  }
+  if (error?.category === "invalid_request") return t("accountRoles.error.invalid", { reason: error.reason });
+  return undefined;
+}
+
 export function formatInstant(locale: string, value: string): string {
   return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
@@ -46,24 +64,27 @@ function StatusBadge({ status }: { status: AccountSummary["status"] }) {
 
 /**
  * A refusal that cleared the rows: administration disabled by mode, denied by
- * authority, or a rejected credential. `scope` picks the account or the
- * project-role wording; `children` adds context that names no other account.
+ * authority, a rejected credential or, for project roles, a project that is
+ * missing or not visible. `scope` picks the account or the project-role
+ * wording; `children` adds context that names no other account.
  */
-export function AdminRefusal({ access, onRetry, scope = "accountAdmin", children }: {
-  access: Exclude<AdminAccess, "pending" | "allowed">;
-  onRetry: () => void;
-  scope?: "accountAdmin" | "accountRoles";
-  children?: ReactNode;
-}) {
+export function AdminRefusal(props: (
+  | { scope?: "accountAdmin"; access: Exclude<AdminAccess, "pending" | "allowed"> }
+  | { scope: "accountRoles"; access: Exclude<RolesAccess, "pending" | "allowed"> }
+) & { onRetry: () => void; children?: ReactNode }) {
   const { t } = useI18n();
+  const { access, onRetry, children } = props;
+  const [title, message] = props.scope === "accountRoles"
+    ? [t(`accountRoles.refusal.${props.access}.title`), t(`accountRoles.refusal.${props.access}`)]
+    : [t(`accountAdmin.refusal.${props.access}.title`), t(`accountAdmin.refusal.${props.access}`)];
   const disabled = access === "disabled";
   return (
     <Alert variant={disabled ? "default" : "destructive"} data-account-refusal={access}>
       <AlertTriangle aria-hidden />
-      <AlertTitle>{t(`${scope}.refusal.${access}.title`)}</AlertTitle>
+      <AlertTitle>{title}</AlertTitle>
       <AlertDescription className="grid gap-2">
         {children}
-        <span className="max-w-prose">{t(`${scope}.refusal.${access}`)}</span>
+        <span className="max-w-prose">{message}</span>
         <span><Button type="button" variant="outline" size="sm" onClick={onRetry}><RefreshCw aria-hidden />{t("accountAdmin.refusal.retry")}</Button></span>
       </AlertDescription>
     </Alert>

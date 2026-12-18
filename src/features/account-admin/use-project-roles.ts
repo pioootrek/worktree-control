@@ -2,10 +2,18 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  accountOperations, isAbort, isAccountsDisabled, isForbidden, isOperationError, isUnauthenticated,
+  accountOperations, isAbort, isAccountsDisabled, isForbidden, isOperationError, isResourceHidden, isUnauthenticated,
   type AccountAdminCredential, type AccountOperationError, type AccountOperations, type ProjectId, type RoleListResult,
 } from "./account-admin-client";
 import type { AccountMutationResult, AdminAccess } from "./use-account-administration";
+
+/**
+ * What the last answer proved about this project's roles: the account
+ * administration states plus `hidden`, a project that is missing or not
+ * visible to the caller (`not_found`, never told apart). A maintainer whose
+ * only role on the project is gone gets `hidden`, not `denied`.
+ */
+export type RolesAccess = AdminAccess | "hidden";
 
 export interface RoleListView {
   phase: "loading" | "ready" | "failed";
@@ -38,9 +46,14 @@ const unexpected = (cause: unknown): AccountOperationError | null => (isOperatio
  *
  * As in account administration, a refusal from any request ends the epoch:
  * rows go, pending reads and mutations are aborted and their answers are
- * discarded. A mutation is refused before it is sent unless the epoch holds a
- * released answer. Reads run on mount and on explicit user actions only;
- * nothing retries and nothing polls.
+ * discarded, even after a later re-admission. A project that stopped being
+ * visible is such a refusal: a 404 from a read, from a mutation or from the
+ * release of a committed mutation fails closed like a 403. Only an unknown
+ * recipient (`account_not_found`) stays with the grant that named it. A
+ * mutation is refused before it is sent unless the epoch holds a released
+ * answer, so writes stay blocked until a read proves access again. Reads run
+ * on mount and on explicit user actions only; nothing retries and nothing
+ * polls.
  */
 export function useProjectRoles({ credential, projectId, onUnauthenticated, onAuthorityReset }: {
   credential: AccountAdminCredential;
@@ -50,7 +63,7 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
   onAuthorityReset?: () => void;
 }) {
   const operations = useMemo<AccountOperations>(() => accountOperations(credential), [credential]);
-  const [access, setAccess] = useState<AdminAccess>("pending");
+  const [access, setAccess] = useState<RolesAccess>("pending");
   const [refusal, setRefusal] = useState<AccountOperationError | null>(null);
   const [list, setList] = useState<RoleListView>({ phase: "loading", page: null, error: null, index: 0, stale: false, drifted: false });
   /** `cursors[i]` opens page i; page 0 has none. */
@@ -77,10 +90,11 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
   }, []);
 
   const refuse = useCallback((cause: unknown): boolean => {
-    let next: AdminAccess | null = null;
+    let next: RolesAccess | null = null;
     if (isUnauthenticated(cause)) next = "unauthenticated";
     else if (isAccountsDisabled(cause)) next = "disabled";
     else if (isForbidden(cause)) next = "denied";
+    else if (isResourceHidden(cause)) next = "hidden";
     if (!next) return false;
     endEpoch();
     allowedRef.current = false;
@@ -176,7 +190,7 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
       return { outcome: "done", value };
     } catch (cause) {
       if (isAbort(cause) || controller.signal.aborted || epoch.current !== started) return { outcome: "discarded" };
-      if (refuse(cause)) return { outcome: "refused" };
+      if (refuse(cause)) return { outcome: "refused", error: unexpected(cause) };
       return { outcome: "failed", error: unexpected(cause) };
     } finally {
       mutationAbort.current.delete(controller);

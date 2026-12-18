@@ -14,12 +14,12 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
 import {
-  isAccountNotFound, isRevisionConflict, isSensitiveProjectRole, mayHaveTakenEffect, newIntentKey, projectRoles, roleRecipient, toAccountId,
-  toProjectId,
+  isAccountNotFound, isForbidden, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, mayHaveTakenEffect, newIntentKey, projectRoles,
+  roleRecipient, toAccountId, toProjectId, tookEffect,
   type AccountAdminCredential, type AccountId, type AccountOperationError, type ProjectId, type ProjectRole, type RoleChangeResult,
   type RoleListItem, type RoleRevision,
 } from "./account-admin-client";
-import { AdminRefusal, AttemptError, describeAdminError } from "./account-admin-views";
+import { AdminRefusal, AttemptError, describeAdminError, describeRoleChangeError } from "./account-admin-views";
 import { useProjectRoles, type ProjectRoles as Roles } from "./use-project-roles";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -128,7 +128,12 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
 }) {
   const { t } = useI18n();
   const [notice, setNotice] = useState<string | null>(null);
-  /** This session took its own `maintainer` role away; it names no other account and explains a refusal that follows. */
+  /**
+   * This session's own `maintainer` revocation is proven to have taken
+   * effect: by a released result that changed it, or by a refusal of its
+   * release that states the effect committed. It names no other account and
+   * explains the refusal that follows; a restart clears it.
+   */
   const [demoted, setDemoted] = useState(false);
   /** The open grant dialog, by a number unique to each opening. */
   const [granting, setGranting] = useState<number | null>(null);
@@ -142,7 +147,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset });
   const { access, list } = roles;
   const allowed = access === "allowed";
-  const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
+  const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" || access === "hidden" ? access : null;
   const page = list.page;
   const ready = allowed && page !== null && list.phase !== "loading";
 
@@ -227,6 +232,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
             if (result.changed && result.accountId === currentAccountId && result.role === "maintainer") setDemoted(true);
             changed(result, expectedRevision);
           }}
+          onSelfDemoted={() => setDemoted(true)}
           onConflictRefresh={() => { setRevoking(null); roles.refresh(); }}
           onReauthenticate={onReauthenticate}
         />
@@ -264,7 +270,7 @@ const RoleList = forwardRef<HTMLHeadingElement, {
         <Alert variant="destructive">
           <AlertTriangle aria-hidden />
           <AlertDescription className="grid gap-1">
-            <span>{describeRolesError(t, list.error)}</span>
+            <span>{describeAdminError(t, list.error)}</span>
             {list.stale && <span>{t("accountAdmin.stale")}</span>}
           </AlertDescription>
         </Alert>
@@ -332,18 +338,14 @@ const RoleList = forwardRef<HTMLHeadingElement, {
   );
 });
 
-/** A read failure in words; a missing project gets its own message. */
-function describeRolesError(t: T, error: AccountOperationError | null): string {
-  if (error?.category === "not_found" && !isAccountNotFound(error)) return t("accountRoles.error.projectNotFound");
-  return describeAdminError(t, error);
-}
-
-/** A grant failure in words: an unknown account, a kind that cannot hold the role, or the shared descriptions. */
+/**
+ * A grant failure in words: an unknown recipient account, which concerns only
+ * this request and keeps the dialog open, or a refused change. A missing or
+ * hidden project never gets here: it ends the epoch and closes the dialog.
+ */
 function describeGrantError(t: T, error: AccountOperationError | null): string | undefined {
   if (isAccountNotFound(error)) return t("accountRoles.error.noAccount");
-  if (error?.category === "invalid_request") return t("accountRoles.error.invalid", { reason: error.reason });
-  if (error?.category === "not_found") return t("accountRoles.error.projectNotFound");
-  return undefined;
+  return describeRoleChangeError(t, error);
 }
 
 function Target({ label, children, data }: { label: string; children: string; data?: string }) {
@@ -483,9 +485,13 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
  * Revoke one held role after an explicit confirmation of the exact project,
  * account and role, decided on the revision of the page that showed it. One
  * key per opened dialog. Taking one's own `maintainer` role needs the account
- * ID typed: it may end this session's access to the project's roles.
+ * ID typed: it may end this session's access to the project's roles. The
+ * server then commits the revocation and refuses to release its answer (403
+ * while the project stays visible, 404 once it is hidden); only such a
+ * refusal that states the effect committed confirms the demotion, never one
+ * that did not start, an unknown outcome or a refusal of another request.
  */
-function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFocus, onRevoked, onConflictRefresh, onReauthenticate }: {
+function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFocus, onRevoked, onSelfDemoted, onConflictRefresh, onReauthenticate }: {
   projectId: ProjectId;
   request: RevokeRequest;
   isSelf: boolean;
@@ -494,6 +500,8 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
   /** `completed` when the revocation succeeded and its control is about to disappear. */
   returnFocus: (completed: boolean) => void;
   onRevoked: (result: RoleChangeResult, expectedRevision: RoleRevision) => void;
+  /** This dialog's own demotion committed and its release was refused; the refusal already closed the dialog. */
+  onSelfDemoted: () => void;
   onConflictRefresh: () => void;
   onReauthenticate: () => void;
 }) {
@@ -515,6 +523,8 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
     setPending(true); setError(null);
     const input = { projectId, accountId: request.accountId, role: request.role, expectedRevision: request.expectedRevision };
     const result = await roles.mutate((operations, signal) => operations.revokeRole(input, request.key, signal));
+    // The refusal unmounted this dialog with the rows; the panel keeps the confirmation.
+    if (result.outcome === "refused" && demotion && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) onSelfDemoted();
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") { completed.current = true; onClose(); onRevoked(result.value, request.expectedRevision); return; }

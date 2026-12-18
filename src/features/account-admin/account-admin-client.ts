@@ -369,11 +369,19 @@ export function accountOperations(credential: AccountAdminCredential) {
 const checkedProject = (value: unknown): ProjectId => { try { return parseProjectId(value); } catch { throw new TypeError("Invalid project ID."); } };
 const checkedAccount = (value: unknown): AccountId => { try { return parseAccountId(value); } catch { throw new TypeError("Invalid account ID."); } };
 const checkedRevision = (value: unknown): RoleRevision => { if (!isRoleRevision(value)) throw new TypeError("Invalid role revision."); return value; };
+/**
+ * A change result agrees with the revision it was decided on: `changed: false`
+ * leaves that revision as it was, `changed: true` moves it to a different,
+ * nonzero one. Anything else contradicts itself, so its effect is unknown.
+ */
+const revisionAgrees = (result: RoleChangeResult, expected: RoleRevision) =>
+  (result.changed ? result.revision !== expected && result.revision !== "0" : result.revision === expected);
 
 /**
  * A project role grant or revocation. Only the four named fields are sent; the
  * answer must describe exactly this project, account and role in the state
- * the request asked for, else its effect is unknown.
+ * the request asked for, with a revision that agrees with `changed`, else its
+ * effect is unknown.
  */
 async function changeProjectRole(credential: AccountAdminCredential, operation: "role.grant" | "role.revoke", input: RoleChangeInput, key: string, signal?: AbortSignal) {
   const body: RoleChangeInput = {
@@ -384,17 +392,19 @@ async function changeProjectRole(credential: AccountAdminCredential, operation: 
   const granted = operation === "role.grant";
   return send<RoleChangeResult>(credential, operation, body, {
     key, signal,
-    matches: result => result.projectId === body.projectId && result.accountId === body.accountId && result.role === body.role && result.granted === granted,
+    matches: result => result.projectId === body.projectId && result.accountId === body.accountId && result.role === body.role && result.granted === granted
+      && revisionAgrees(result, body.expectedRevision),
   });
 }
 
-/** The installation `admin` role of one account; the answer must name no project and that account. */
+/** The installation `admin` role of one account; the answer must name no project and that account, with a revision that agrees with `changed`. */
 async function changeAdminRole(credential: AccountAdminCredential, operation: "admin_role.grant" | "admin_role.revoke", input: AdminRoleChangeInput, key: string, signal?: AbortSignal) {
   const body: AdminRoleChangeInput = { accountId: checkedAccount(input.accountId), expectedRevision: checkedRevision(input.expectedRevision) };
   const granted = operation === "admin_role.grant";
   return send<RoleChangeResult>(credential, operation, body, {
     key, signal,
-    matches: result => result.projectId === null && result.accountId === body.accountId && result.role === "admin" && result.granted === granted,
+    matches: result => result.projectId === null && result.accountId === body.accountId && result.role === "admin" && result.granted === granted
+      && revisionAgrees(result, body.expectedRevision),
   });
 }
 export type AccountOperations = ReturnType<typeof accountOperations>;
@@ -410,6 +420,13 @@ export const isForbidden = (cause: unknown) => isOperationError(cause) && cause.
 export const isLoginStale = (cause: unknown) => isOperationError(cause) && cause.category === "login_stale";
 export const isLastAdmin = (cause: unknown) => isOperationError(cause) && cause.reason === "last_admin";
 export const isAccountNotFound = (cause: unknown) => isOperationError(cause) && cause.category === "not_found" && cause.reason === "account_not_found";
+/**
+ * The named resource is missing or not visible to the caller; the server
+ * answers both alike and so does the browser. An account named as the
+ * recipient of a change (`account_not_found`) is not this: it concerns only
+ * that request, not what the caller may see.
+ */
+export const isResourceHidden = (cause: unknown) => isOperationError(cause) && cause.category === "not_found" && cause.reason !== "account_not_found";
 /** The role revision the request was decided on is no longer current: nothing changed, the user refreshes and decides again. */
 export const isRevisionConflict = (cause: unknown) => isOperationError(cause) && cause.reason === "role_revision_conflict";
 /** The effect may have happened: never retried blindly; the user inspects first, and an explicit retry reuses the intent key. */

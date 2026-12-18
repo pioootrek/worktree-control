@@ -13,7 +13,13 @@ import {
  * `role_revision_conflict`, and the last-admin rule. Authority follows the
  * stored roles of the signed-in account: `accounts:manage` while it is an
  * active admin, `roles:manage` on a project while it is an admin or that
- * project's maintainer. The shapes are typed against the
+ * project's maintainer. A project is visible to an admin and to any holder of
+ * a role on it; an invisible one answers `not_found`/`resource_not_found`
+ * before any permission check, as the controller masks it. A role mutation is
+ * decided again before its answer is released: a caller that lost the
+ * authority by its own change (a self-demotion or self-revocation) gets the
+ * refusal with the effect `committed`, and a replay of its key is refused
+ * before replay. The shapes are typed against the
  * contract through the browser client's re-exports, so a drift fails the
  * typecheck. Real authority, freshness and transport checks are proven by
  * the installed transport tests, not here.
@@ -54,6 +60,12 @@ export interface AccountOperationsFixture {
   /** Admin-role revision per account; absent is `0`. */
   adminRevisions: Map<string, string>;
   revisions: number;
+  /**
+   * Decide again before releasing a role mutation's answer, as the controller
+   * does (default). Off, a committed self-revocation answers 200 and only the
+   * next read is refused: a control for the released-result path.
+   */
+  releaseChecks: boolean;
 }
 
 export const SELF_ID = "acct-1";
@@ -95,7 +107,7 @@ export function accountOperationsFixture(): AccountOperationsFixture {
   for (let index = 1; index <= 19; index += 1) add(account(`user-${String(index).padStart(2, "0")}`, { kind: "human" }));
   return {
     accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(),
-    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0,
+    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true,
   };
 }
 
@@ -126,8 +138,8 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   const { operation, body, key } = call;
   if (!OPERATIONS.includes(operation)) return publicError("not_found", 404, "operation_not_found", "none", null);
   if (f.mode === "disabled") return publicError("unavailable", 503, "accounts_not_enabled", "none", isMutation(operation) ? "not_started" : null);
-  const permitted = operation.startsWith("role.") ? managesRoles(f, String(body.projectId)) : managesAccounts(f);
-  if (!permitted) return publicError("forbidden", 403, "permission_denied", "none", isMutation(operation) ? "not_started" : null);
+  const denied = refusal(f, operation, body, isMutation(operation) ? "not_started" : null);
+  if (denied) return denied;
   if (key !== null && !isMutation(operation)) return publicError("invalid_request", 400, "idempotency_not_supported", "none", null);
   if (isMutation(operation) && f.loginStale) return publicError("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started");
   const fingerprint = JSON.stringify([operation, body]);
@@ -138,7 +150,33 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   const answer = run(f, operation, body);
   if (key !== null && answer.status === 200) f.retained.set(`${operation}:${key}`, { fingerprint, answer });
   if (f.dropAnswers.delete(operation)) return "abort";
+  // The release decides again: the change committed, but a caller it took the authority from never receives the answer.
+  if (f.releaseChecks && answer.status === 200 && (operation.startsWith("role.") || operation.startsWith("admin_role.")) && isMutation(operation)) {
+    const released = refusal(f, operation, body, "committed");
+    if (released) return released;
+  }
   return answer;
+}
+
+/**
+ * The refusal of the current authority, or null when it permits the call. A
+ * project role operation is masked as `not_found` when the project is not
+ * visible, then refused as `forbidden` without `roles:manage`.
+ */
+function refusal(f: AccountOperationsFixture, operation: string, body: Record<string, unknown>, effect: string | null): { status: number; json: unknown } | null {
+  if (operation.startsWith("role.")) {
+    const projectId = String(body.projectId);
+    if (!seesProject(f, projectId)) return publicError("not_found", 404, "resource_not_found", "none", effect);
+    return managesRoles(f, projectId) ? null : publicError("forbidden", 403, "permission_denied", "none", effect);
+  }
+  return managesAccounts(f) ? null : publicError("forbidden", 403, "permission_denied", "none", effect);
+}
+
+/** A project is visible to an admin and to an account holding any role on it. */
+function seesProject(f: AccountOperationsFixture, projectId: string): boolean {
+  const self = f.accounts.get(SELF_ID);
+  if (!self || self.status !== "active") return false;
+  return managesAccounts(f) || self.roles.projects.some(entry => entry.projectId === projectId);
 }
 
 /** `accounts:manage`: the signed-in account is an active admin and the mode does not deny it. */
@@ -220,7 +258,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
       if (!projectRoles.includes(role)) return publicError("invalid_request", 400, "invalid_role", "none", "not_started");
       const granted = operation === "role.grant";
-      if (granted && !recipientAccepts(role, target.kind)) return publicError("invalid_request", 400, "role_recipient_kind", "none", "not_started");
+      if (granted && !recipientAccepts(role, target.kind)) return publicError("invalid_request", 400, "invalid_role_recipient", "none", "not_started");
       const held = target.roles.projects.find(entry => entry.projectId === projectId)?.roles ?? [];
       const changed = held.includes(role) !== granted;
       if (changed) {
@@ -237,7 +275,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
       if ((f.adminRevisions.get(target.accountId) ?? "0") !== body.expectedRevision) return publicError("conflict", 409, "role_revision_conflict", "none", "not_started");
       const granted = operation === "admin_role.grant";
-      if (granted && target.kind !== "human") return publicError("invalid_request", 400, "role_recipient_kind", "none", "not_started");
+      if (granted && target.kind !== "human") return publicError("invalid_request", 400, "invalid_role_recipient", "none", "not_started");
       const admins = sorted.filter(entry => entry.kind === "human" && entry.status === "active" && entry.roles.installation.includes("admin"));
       if (!granted && target.status === "active" && admins.length === 1 && admins[0]!.accountId === target.accountId) {
         return publicError("conflict", 409, "last_admin", "none", "not_started");

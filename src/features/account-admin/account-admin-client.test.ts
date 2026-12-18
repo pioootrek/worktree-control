@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, ROLE_LIST_LIMIT, accountOperations, installationCredential, isAccountsDisabled,
-  isForbidden, isLastAdmin, isLoginStale, isRevisionConflict, isSensitiveProjectRole, isUnauthenticated, mayHaveTakenEffect, newIntentKey, projectRoles,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, ROLE_LIST_LIMIT, accountOperations, installationCredential, isAccountNotFound,
+  isAccountsDisabled, isForbidden, isLastAdmin, isLoginStale, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, isUnauthenticated,
+  mayHaveTakenEffect, newIntentKey, projectRoles,
   roleRecipient, toAccountId, toProjectId, tookEffect, type AccountId, type ProjectId,
 } from "./account-admin-client";
 
@@ -399,6 +400,61 @@ describe("role administration client", () => {
       expect(cause, JSON.stringify(body)).toMatchObject({ category: "outcome_unknown", retry: "inspect_first", effect: "unknown" });
       expect(mayHaveTakenEffect(cause)).toBe(true);
     }
+  });
+
+  it("a change result whose revision contradicts `changed` is an unknown outcome, for project and admin roles alike", async () => {
+    const calls = [
+      { name: "grantRole", granted: true, projectId: "web", role: "reader", send: (expectedRevision: string) => session().grantRole({ projectId: project("web"), accountId: id("ada"), role: "reader", expectedRevision }, "k") },
+      { name: "revokeRole", granted: false, projectId: "web", role: "reader", send: (expectedRevision: string) => session().revokeRole({ projectId: project("web"), accountId: id("ada"), role: "reader", expectedRevision }, "k") },
+      { name: "grantAdmin", granted: true, projectId: null, role: "admin", send: (expectedRevision: string) => session().grantAdmin({ accountId: id("ada"), expectedRevision }, "k") },
+      { name: "revokeAdmin", granted: false, projectId: null, role: "admin", send: (expectedRevision: string) => session().revokeAdmin({ accountId: id("ada"), expectedRevision }, "k") },
+    ];
+    for (const { name, granted, projectId, role, send } of calls) {
+      const answer = (changed: boolean, revision: string) => change({ projectId, role, granted, changed, revision });
+      // Consistent answers: unchanged keeps the decided revision, a change moves it to a new nonzero one.
+      for (const [expected, body] of [
+        [REVISION, answer(false, REVISION)], ["0", answer(false, "0")], [REVISION, answer(true, NEXT_REVISION)], ["0", answer(true, NEXT_REVISION)],
+      ] as const) {
+        stub(json(200, body));
+        await expect(send(expected), `${name} ${JSON.stringify(body)}`).resolves.toEqual(body);
+      }
+      // Contradictions: unchanged at another revision, changed at the same revision, or changed back to zero.
+      for (const [expected, body] of [
+        [REVISION, answer(false, NEXT_REVISION)], [REVISION, answer(false, "0")], ["0", answer(false, NEXT_REVISION)],
+        [REVISION, answer(true, REVISION)], ["0", answer(true, "0")], [REVISION, answer(true, "0")],
+      ] as const) {
+        stub(json(200, body));
+        const cause = await failure(send(expected));
+        expect(cause, `${name} ${expected} ${JSON.stringify(body)}`).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
+        expect(tookEffect(cause)).toBe(false);
+      }
+    }
+  });
+
+  it("a missing or hidden resource is one refusal; an unknown recipient account is not", async () => {
+    const input = { projectId: project("web"), accountId: id("ada"), role: "reader" as const, expectedRevision: REVISION };
+    stub(json(404, error("not_found", 404, "resource_not_found", "none", null)));
+    const read = await failure(session().roles({ projectId: project("web") }));
+    expect(isResourceHidden(read)).toBe(true);
+    expect(isForbidden(read)).toBe(false);
+    stub(json(404, error("not_found", 404, "resource_not_found", "none", "not_started")));
+    const refused = await failure(session().grantRole(input, "k"));
+    expect(isResourceHidden(refused)).toBe(true);
+    expect(tookEffect(refused)).toBe(false);
+    // A self-demotion that committed and whose release was then refused: hidden or forbidden, with the effect stated.
+    stub(json(404, error("not_found", 404, "resource_not_found", "none", "committed")));
+    const hidden = await failure(session().revokeRole({ ...input, role: "maintainer" }, "k"));
+    expect(isResourceHidden(hidden) && tookEffect(hidden)).toBe(true);
+    stub(json(403, error("forbidden", 403, "permission_denied", "none", "committed")));
+    const forbidden = await failure(session().revokeAdmin({ accountId: id("ada"), expectedRevision: REVISION }, "k"));
+    expect(isForbidden(forbidden) && tookEffect(forbidden)).toBe(true);
+    expect(isResourceHidden(forbidden)).toBe(false);
+    stub(json(404, error("not_found", 404, "account_not_found", "none", "not_started")));
+    const recipient = await failure(session().grantRole(input, "k"));
+    expect(isAccountNotFound(recipient)).toBe(true);
+    expect(isResourceHidden(recipient)).toBe(false);
+    stub(json(400, error("invalid_request", 400, "invalid_role_recipient", "none", "not_started")));
+    expect(await failure(session().grantRole({ ...input, role: "maintainer" }, "k"))).toMatchObject({ category: "invalid_request", reason: "invalid_role_recipient", effect: "not_started" });
   });
 
   it("classifies a revision conflict, a last-admin refusal and disabled mode", async () => {

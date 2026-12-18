@@ -12,11 +12,11 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, Ban, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
 import {
-  isForbidden, isLastAdmin, isRevisionConflict, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
+  isForbidden, isLastAdmin, isResourceHidden, isRevisionConflict, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
   type ProjectId, type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
-import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError } from "./account-admin-views";
+import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError } from "./account-admin-views";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -59,9 +59,10 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const [creating, setCreating] = useState<number | null>(null);
   const openings = useRef(0);
   /**
-   * This session revoked its own administrator role. It names no other
-   * account, so it outlives the refusal that follows and explains it; a
-   * restart clears it.
+   * This session's own administrator role is proven revoked: by a released
+   * result that changed it, or by a refusal of its release that states the
+   * effect committed. It names no other account, so it outlives the refusal
+   * that follows and explains it; a restart clears it.
    */
   const [demoted, setDemoted] = useState(false);
   const lost = useCallback(() => onSessionLost(), [onSessionLost]);
@@ -123,10 +124,10 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setNotice(t(key, { id: result.accountId }));
     admin.settle(result.accountId);
   };
-  const selfRevoked = (result: RoleChangeResult) => {
-    // The next read proves whether any authority is left; the notice names only this session's own account.
+  /** A released result is settled by the next read, which proves whether any authority is left; a refused release already ended it. */
+  const selfRevoked = (result: RoleChangeResult | null) => {
     setDemoted(true);
-    admin.settle(result.accountId);
+    if (result) admin.settle(result.accountId);
   };
 
   return (
@@ -413,7 +414,10 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
  * a later read. One key per opened dialog; only an explicit retry of that same
  * request reuses it. A revision conflict changes nothing: the user refreshes
  * the detail and decides again in a new dialog. The last active administrator
- * cannot lose the role here (only the local operator can).
+ * cannot lose the role here (only the local operator can). Revoking one's own
+ * role with another administrator left commits, and the server then refuses
+ * to release the answer: only that refusal, when it states the effect
+ * committed, or a released change confirms the self-revocation.
  */
 function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, onSelfRevoked, onReauthenticate }: {
   account: AccountDetail;
@@ -421,8 +425,8 @@ function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, on
   admin: Administration;
   focusFallback: () => void;
   onChanged: (result: RoleChangeResult) => void;
-  /** This session's own account lost the role: its authority is re-proven by the next read. */
-  onSelfRevoked: (result: RoleChangeResult) => void;
+  /** This session's own account lost the role: a released result to settle, or null when the refused release proved it. */
+  onSelfRevoked: (result: RoleChangeResult | null) => void;
   onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
@@ -459,12 +463,17 @@ function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, on
     const result = await admin.mutate((operations, signal) => (request.grant
       ? operations.grantAdmin(input, request.key, signal)
       : operations.revokeAdmin(input, request.key, signal)));
+    const selfRevocation = isSelf && !request.grant;
+    // The refusal cleared the detail and unmounted this control; the surface keeps the confirmation.
+    if (result.outcome === "refused" && selfRevocation && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) {
+      onSelfRevoked(null);
+    }
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") {
       completed.current = true;
       close();
-      if (isSelf && !request.grant) onSelfRevoked(result.value); else onChanged(result.value);
+      if (selfRevocation && result.value.changed) onSelfRevoked(result.value); else onChanged(result.value);
       return;
     }
     if (result.outcome === "refused" || result.outcome === "discarded") { close(); return; }
@@ -507,7 +516,8 @@ function AdminRoleControl({ account, isSelf, admin, focusFallback, onChanged, on
               </div>
               {error && (
                 <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={conflictRefresh}
-                  message={isLastAdmin(error) ? t("accountAdmin.admin.lastAdmin") : undefined} />
+                  message={isLastAdmin(error) ? t("accountAdmin.admin.lastAdmin")
+                    : error?.reason === "invalid_role_recipient" ? t("accountAdmin.admin.humanOnly") : describeRoleChangeError(t, error)} />
               )}
               <AlertDialogFooter>
                 <AlertDialogCancel type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>

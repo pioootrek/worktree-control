@@ -68,12 +68,12 @@ test("a maintainer without account.list pages through every grantee, Back and Fo
   await page.getByRole("button", { name: en("accountAdmin.previousPage"), exact: true }).click();
   await expect(rows(page)).toHaveCount(20);
 
-  // A project this account does not manage is refused, and its refusal shows no rows.
+  // A project this account holds no role on is not visible: the same neutral refusal as a missing one, and no rows.
   const projectInput = page.getByLabel(en("accountRoles.project.label"), { exact: true });
   await projectInput.fill(OTHER_PROJECT);
   await page.getByRole("button", { name: en("accountRoles.project.open"), exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`\\?view=roles&rolesProject=${OTHER_PROJECT}$`));
-  await expect(page.locator('[data-account-refusal="denied"]')).toContainText(en("accountRoles.refusal.denied"));
+  await expect(page.locator('[data-account-refusal="hidden"]')).toContainText(en("accountRoles.refusal.hidden"));
   await expect(rows(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("accountRoles.grant.open"), exact: true })).toBeDisabled();
 
@@ -83,7 +83,7 @@ test("a maintainer without account.list pages through every grantee, Back and Fo
   await expect(rows(page)).toHaveCount(20);
   await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
   await page.goForward();
-  await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+  await expect(page.locator('[data-account-refusal="hidden"]')).toBeVisible();
   await expect(rows(page)).toHaveCount(0);
 
   // The Accounts view needs accounts:manage, which a maintainer does not hold.
@@ -157,7 +157,7 @@ test("grant: exact account ID, a sensitive role needs the typed ID, one key per 
   await expect(dialog).toContainText(en("accountRoles.grant.sensitive.maintainer"));
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("agent-ci");
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.invalid", { reason: "role_recipient_kind" }));
+  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.recipient"));
   const refused = calls(ops, "role.grant");
   expect(refused.map(call => call.body)).toEqual([
     { projectId: PROJECT, accountId: "nobody", role: "reader", expectedRevision: "0" },
@@ -258,7 +258,7 @@ test("revoke: a revision conflict changes nothing, an explicit refresh shows the
   expect(fixture.errors).toEqual([]);
 });
 
-test("self-demotion: taking one's own maintainer role needs the typed ID, then the refusal clears every row and explains it", async ({ page }) => {
+test("self-demotion of the only role: the release is refused as hidden with the effect committed, which confirms it and clears every row", async ({ page }) => {
   const ops = maintainerFixture();
   const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
   await expect(rows(page)).toHaveCount(3);
@@ -270,19 +270,200 @@ test("self-demotion: taking one's own maintainer role needs the typed ID, then t
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
   await submit.click();
   await expect(dialog).toHaveCount(0);
-  const refusal = page.locator('[data-account-refusal="denied"]');
+  const refusal = page.locator('[data-account-refusal="hidden"]');
   await expect(refusal).toContainText(en("accountRoles.selfDemoted"));
-  await expect(refusal).toContainText(en("accountRoles.refusal.denied"));
+  await expect(refusal).toContainText(en("accountRoles.refusal.hidden"));
   await expect(rows(page)).toHaveCount(0);
-  // The success notice named another account's row set; it went with the authority.
   await expect(notice(page)).toHaveCount(0);
   await expect(page.getByText("agent-ci")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: en("accountRoles.grant.open"), exact: true })).toBeDisabled();
+  // The change committed; the release, not the next read, refused it.
+  expect(ops.accounts.get(SELF_ID)!.roles.projects).toEqual([]);
   expect(calls(ops, "role.revoke").map(call => call.body)).toEqual([{ projectId: PROJECT, accountId: SELF_ID, role: "maintainer", expectedRevision: "0" }]);
+  expect(calls(ops, "role.list")).toHaveLength(1);
   // Checking again re-proves access from scratch; the demotion note belongs to the earlier attempt.
   await refusal.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
-  await expect.poll(() => calls(ops, "role.list").length).toBe(3);
-  await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+  await expect.poll(() => calls(ops, "role.list").length).toBe(2);
+  await expect(page.locator('[data-account-refusal="hidden"]')).toBeVisible();
   await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+  expect(calls(ops, "account.list")).toHaveLength(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("self-demotion while still a reader: a committed 403 confirms it; a refusal that never started or an unknown outcome does not", async ({ page }) => {
+  const ops = maintainerFixture();
+  setProjectRoles(ops, SELF_ID, PROJECT, ["reader", "maintainer"]);
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
+  const denied = page.locator('[data-account-refusal="denied"]');
+  const demote = async () => {
+    await revokeButton(page, "maintainer", SELF_ID).click();
+    const dialog = page.getByRole("alertdialog");
+    await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
+    return dialog;
+  };
+  const readmit = async () => {
+    setProjectRoles(ops, SELF_ID, PROJECT, ["reader", "maintainer"]);
+    await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(revokeButton(page, "maintainer", SELF_ID)).toBeEnabled();
+  };
+  await expect(rows(page)).toHaveCount(3);
+
+  // The project stays visible through the reader role, so the refused release is a 403 with the effect committed.
+  let dialog = await demote();
+  await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(denied).toContainText(en("accountRoles.selfDemoted"));
+  await expect(denied).toContainText(en("accountRoles.refusal.denied"));
+  await expect(rows(page)).toHaveCount(0);
+  expect(ops.accounts.get(SELF_ID)!.roles.projects).toEqual([{ projectId: PROJECT, roles: ["reader"] }]);
+
+  // Another administrator took the role first: the refusal never started, so nothing confirms a demotion.
+  await readmit();
+  dialog = await demote();
+  setProjectRoles(ops, SELF_ID, PROJECT, ["reader"]);
+  await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(denied).toContainText(en("accountRoles.refusal.denied"));
+  await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+
+  // The answer is lost after the commit: the outcome is unknown and the dialog stays; the explicit retry is refused before replay.
+  await readmit();
+  ops.dropAnswers.add("role.revoke");
+  dialog = await demote();
+  await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+  await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(denied).toContainText(en("accountRoles.refusal.denied"));
+  await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+  const retried = calls(ops, "role.revoke").slice(-2);
+  expect(retried[1]!.key).toBe(retried[0]!.key);
+  expect(calls(ops, "account.list")).toHaveLength(0);
+  expectCookieOnly(ops.calls);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("control: a released self-demotion result confirms it, and the next read's 404 hides the project", async ({ page }) => {
+  const ops = maintainerFixture();
+  ops.releaseChecks = false;
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
+  await expect(rows(page)).toHaveCount(3);
+  await revokeButton(page, "maintainer", SELF_ID).click();
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
+  await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const refusal = page.locator('[data-account-refusal="hidden"]');
+  await expect(refusal).toContainText(en("accountRoles.selfDemoted"));
+  await expect(rows(page)).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  expect(calls(ops, "role.list")).toHaveLength(2);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a refresh answered 404 hides the project: rows, notice and writes go, and no late answer returns even after re-admission", async ({ page }) => {
+  const ops = maintainerFixture();
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
+  try {
+    await expect(rows(page)).toHaveCount(3);
+    const grant = page.getByRole("button", { name: en("accountRoles.grant.open"), exact: true });
+    const dialog = await openGrant(page);
+    await dialog.getByLabel(en("accountRoles.grant.account"), { exact: true }).fill("user-05");
+    await dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(notice(page)).toHaveText(en("accountRoles.grant.done", { id: "user-05", role: en("accountRoles.role.reader") }));
+    await expect(rows(page)).toHaveCount(4);
+
+    // A refresh is held; meanwhile another administrator removes this account's only role on the project.
+    let held = false;
+    ops.override = call => {
+      if (call.operation !== "role.list" || held) return null;
+      held = true;
+      return "hold";
+    };
+    const listed = calls(ops, "role.list").length;
+    const refresh = page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true });
+    await refresh.click();
+    await expect.poll(() => calls(ops, "role.list").length).toBe(listed + 1);
+    await expect(grant).toBeDisabled();
+    setProjectRoles(ops, SELF_ID, PROJECT, []);
+    // The next refresh supersedes the held one and is answered 404: the project is no longer visible.
+    await refresh.click();
+    const hidden = page.locator('[data-account-refusal="hidden"]');
+    await expect(hidden).toContainText(en("accountRoles.refusal.hidden"));
+    await expect(rows(page)).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.locator("[data-revoke-role]")).toHaveCount(0);
+    await expect(page.getByText("user-05")).toHaveCount(0);
+    await expect(grant).toBeDisabled();
+    await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+
+    // Checking again while still hidden stays closed; once the role is back, a fresh read re-admits the view.
+    await hidden.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect.poll(() => calls(ops, "role.list").length).toBe(listed + 3);
+    await expect(hidden).toBeVisible();
+    setProjectRoles(ops, SELF_ID, PROJECT, ["maintainer"]);
+    await hidden.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(4);
+    await expect(grant).toBeEnabled();
+
+    // The superseded refresh answers late with rows of its own: it has nowhere to go.
+    await fixture.releaseHeld("/api/operations/role.list", {
+      status: 200,
+      json: { projectId: PROJECT, revision: "0", items: [{ accountId: "intruder", kind: "human", status: "active", roles: ["secrets"] }], nextCursor: null },
+    });
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+    await expect(roleRow(page, "intruder")).toHaveCount(0);
+    await expect(rows(page)).toHaveCount(4);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(calls(ops, "role.grant")).toHaveLength(1);
+    expect(calls(ops, "account.list")).toHaveLength(0);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+test("a grant answered 404 for the project fails closed; an unknown recipient stays in its dialog", async ({ page }) => {
+  const ops = maintainerFixture();
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
+  await expect(rows(page)).toHaveCount(3);
+  const grant = page.getByRole("button", { name: en("accountRoles.grant.open"), exact: true });
+
+  // An unknown recipient concerns only this request: the dialog, the rows and the right to write stay.
+  const dialog = await openGrant(page);
+  const account = dialog.getByLabel(en("accountRoles.grant.account"), { exact: true });
+  const submit = dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true });
+  await account.fill("nobody");
+  await submit.click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.noAccount"));
+  await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(3);
+
+  // The project stops being visible before the next attempt: the 404 closes the dialog and drops every row.
+  setProjectRoles(ops, SELF_ID, PROJECT, []);
+  await account.fill("user-05");
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  const hidden = page.locator('[data-account-refusal="hidden"]');
+  await expect(hidden).toContainText(en("accountRoles.refusal.hidden"));
+  await expect(rows(page)).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  await expect(grant).toBeDisabled();
+  expect(ops.accounts.get("user-05")!.roles.projects).toEqual([]);
+
+  // Re-admission starts clean: no dialog, no notice, and the refused grant is not sent again.
+  setProjectRoles(ops, SELF_ID, PROJECT, ["maintainer"]);
+  await hidden.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+  await expect(rows(page)).toHaveCount(3);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  expect(calls(ops, "role.grant").map(call => call.body.accountId)).toEqual(["nobody", "user-05"]);
+  expect(calls(ops, "account.list")).toHaveLength(0);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -341,7 +522,7 @@ test("administrator role from the account detail: typed confirmation, last-admin
   ]);
   expect(grants[1]!.key).not.toBe(grants[0]!.key);
 
-  // With a second administrator, revoking one's own role succeeds and the next read proves the lost authority.
+  // With a second administrator, revoking one's own role commits and its release is refused (403, effect committed): that refusal confirms it.
   await openDetail(SELF_ID);
   await page.getByRole("button", { name: en("accountAdmin.admin.revoke"), exact: true }).click();
   dialog = page.getByRole("alertdialog");
@@ -353,6 +534,46 @@ test("administrator role from the account detail: typed confirmation, last-admin
   await expect(page.locator("[data-account-row]")).toHaveCount(0);
   await expect(page.locator("[data-account-detail]")).toHaveCount(0);
   await expect(page.locator("[data-account-notice]")).toHaveCount(0);
+  expect(ops.accounts.get(SELF_ID)!.roles.installation).toEqual([]);
+  expectCookieOnly(ops.calls);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("administrator self-revocation is confirmed only by its effect: a refusal that never started claims nothing; a released change does", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  const second = ops.accounts.get("user-01")!;
+  ops.accounts.set("user-01", { ...second, roles: { ...second.roles, installation: ["admin"] } });
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: "?view=accounts" });
+  const denied = page.locator('[data-account-refusal="denied"]');
+  const revokeOwn = async () => {
+    await page.locator(`[data-account-row="${SELF_ID}"]`).click();
+    await page.getByRole("button", { name: en("accountAdmin.admin.revoke"), exact: true }).click();
+    const dialog = page.getByRole("alertdialog");
+    await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
+    return dialog;
+  };
+  await expect(page.locator("[data-account-row]")).toHaveCount(20);
+
+  // Another administrator revoked this account's role first: the refusal never started, so no demotion is claimed.
+  let dialog = await revokeOwn();
+  const self = ops.accounts.get(SELF_ID)!;
+  ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } });
+  await dialog.getByRole("button", { name: en("accountAdmin.admin.revokeSubmit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(denied).toContainText(en("accountAdmin.refusal.denied"));
+  await expect(page.getByText(en("accountAdmin.admin.selfRevoked"))).toHaveCount(0);
+  await expect(page.locator("[data-account-row]")).toHaveCount(0);
+
+  // Control: a controller that releases the change confirms it, and the next read ends account administration.
+  ops.accounts.set(SELF_ID, self);
+  ops.releaseChecks = false;
+  await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+  await expect(page.locator("[data-account-row]")).toHaveCount(20);
+  dialog = await revokeOwn();
+  await dialog.getByRole("button", { name: en("accountAdmin.admin.revokeSubmit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(denied).toContainText(en("accountAdmin.admin.selfRevoked"));
+  await expect(page.locator("[data-account-row]")).toHaveCount(0);
   expect(ops.accounts.get(SELF_ID)!.roles.installation).toEqual([]);
   expectCookieOnly(ops.calls);
   expect(fixture.errors).toEqual([]);
