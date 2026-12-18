@@ -4,7 +4,7 @@ import type { SqliteStateStore } from "../sqlite-store";
 import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
-  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createKnowledgeWrites, createListenerBoundary, createProjectReads, InstallationVerifier,
+  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, mintOfflineContext, publicError, resolveAcceptance,
   type AuthenticationContext, type ListenerBoundary, type OperationRuntime, type PresentedCredentials, type RegistrationPlacementReader,
@@ -166,6 +166,13 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     id: randomUUID,
   });
   registry.register(knowledgeWrites.createThread);
+  // Account administration (D3-1a) over the store's own account port. It administers
+  // better-auth accounts only; open and token mode answer accounts_not_enabled.
+  const accounts = createAccountOperations({ store: store.accountAdministration(), id: randomUUID });
+  registry.register(accounts.list);
+  registry.register(accounts.get);
+  registry.register(accounts.create);
+  registry.register(accounts.disable);
   const registryView = Object.freeze({
     get: registry.get.bind(registry),
     ids: registry.ids.bind(registry),

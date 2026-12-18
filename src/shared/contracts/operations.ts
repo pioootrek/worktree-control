@@ -294,3 +294,74 @@ export interface KnowledgeThreadDto {
   updatedAt: string;
 }
 export interface KnowledgeCreateThreadResult { thread: KnowledgeThreadDto }
+
+/**
+ * Account administration (D3-1a; dispositions 3.11 and 4.8). Every account
+ * operation acts on better-auth accounts; in open and token mode it answers
+ * `unavailable`/`accounts_not_enabled`. The DTOs below are the complete
+ * release: never a credential, verifier, provider subject, session, secret or
+ * usage time.
+ */
+export type AccountKind = "human" | "agent";
+/** `disabled` is a stored `revoked` principal: it holds no authority, and its history and grants are kept. */
+export type AccountStatus = "active" | "disabled";
+/**
+ * Provider enrollment of a human (an active, only revoked, or no provider
+ * subject mapping); `null` for an agent. Never the subject itself.
+ */
+export type AccountEnrollment = "absent" | "active" | "revoked";
+
+/** Most accounts one `account.list` page releases. */
+export const ACCOUNT_LIST_LIMIT = 20;
+/** Most agent tokens released per account, active ones first, then newest. */
+export const ACCOUNT_TOKENS_LIMIT = 8;
+
+/** Metadata of one agent token. The token, its verifier and its last use are never released. */
+export interface AccountTokenSummary {
+  tokenId: string;
+  label: string;
+  status: "active" | "revoked";
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+export interface AccountSummary {
+  accountId: AccountId;
+  kind: AccountKind;
+  status: AccountStatus;
+  enrollment: AccountEnrollment | null;
+  /** At most `ACCOUNT_TOKENS_LIMIT`; always empty for a human. */
+  tokens: AccountTokenSummary[];
+  tokensTruncated: boolean;
+}
+export interface AccountListResult { items: AccountSummary[]; nextCursor: string | null }
+
+/** Project roles of one project, in the contract's role order. */
+export interface AccountProjectRoles { projectId: ProjectId; roles: Role[] }
+/**
+ * Every role the account holds as stored, also while it is disabled (the
+ * stored grants, not the effective permissions of a decision). Never
+ * truncated: a read that cannot release them all refuses.
+ */
+export interface AccountRoles {
+  installation: Array<Extract<Role, "admin">>;
+  /** Sorted by project ID. */
+  projects: AccountProjectRoles[];
+}
+export interface AccountDetail extends AccountSummary { roles: AccountRoles }
+export interface AccountGetResult { account: AccountDetail }
+
+/** A created account holds no token, role or enrollment. */
+export interface AccountCreateResult { account: AccountSummary }
+
+export interface AccountDisableResult {
+  account: { accountId: AccountId; kind: AccountKind; status: "disabled" };
+  /** False when the account was already disabled; the cleanup still ran. */
+  changed: boolean;
+  /** Active credentials this call revoked. */
+  revokedTokens: number;
+  /** Provider sessions this call removed. */
+  reclaimedSessions: number;
+  /** More provider sessions are stored than one call removes; repeating the disable removes them. They carry no authority. */
+  sessionsRemaining: boolean;
+}

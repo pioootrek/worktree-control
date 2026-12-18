@@ -11,7 +11,7 @@ import { OperationError } from "./errors";
  *
  * | Live authority | Principal | Method | Stored kinds accepted |
  * | --- | --- | --- | --- |
- * | human account | account ID | `provider_session` | `owner`, `human` |
+ * | human account | account ID | `provider_session` | `human` |
  * | agent account | account ID | `agent_token` | `agent` |
  * | installation, token mode | `installation` | `installation_token` | `installation` |
  * | installation, open mode | `installation` | `none` | `installation` |
@@ -32,7 +32,7 @@ import { OperationError } from "./errors";
  * through the release.
  */
 export type AuthorMethod = "provider_session" | "agent_token" | "installation_token" | "none" | OperatorProvenanceMethod;
-export type AuthorKind = "owner" | "human" | "agent" | "installation" | typeof OPERATOR_PRINCIPAL_KIND;
+export type AuthorKind = "human" | "agent" | "installation" | typeof OPERATOR_PRINCIPAL_KIND;
 
 export interface TrustedAuthor {
   readonly principalId: string;
@@ -54,7 +54,8 @@ export function trustedAuthor(authority: CurrentAuthority): TrustedAuthor {
       // No account holds the reserved ID (step 56 refuses the row); an account claiming it is unverified, never the operator.
       if (actor.accountId === OPERATOR_PRINCIPAL_ID) throw corrupt("author_unverified");
       return actor.kind === "human"
-        ? author(actor.accountId, "provider_session", ["owner", "human"])
+        // A stored `owner` (retired at schema 57) never verifies: it fails closed.
+        ? author(actor.accountId, "provider_session", ["human"])
         : author(actor.accountId, "agent_token", ["agent"]);
     case "installation":
       if (authority.mode === "token") return author("installation", "installation_token", ["installation"]);

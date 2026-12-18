@@ -263,12 +263,19 @@ interface MutationDelivery<P> {
 /** The release policy of one admitted phase; `passed` once it allowed this phase. */
 interface PhaseGuard { passed: boolean; check(now: number): void }
 
-/** What every decision point of one operation checks besides its resources. */
-interface Gate { requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined }
+/**
+ * What every decision point of one operation checks besides its resources.
+ * `accounts`: the operation administers better-auth accounts (OPEN-19).
+ */
+interface Gate { requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined; accounts: boolean }
 
-function gateOf(operation: { requirement: OperationRequirement; excludedListeners?: readonly ListenerKind[] }): Gate {
-  return { requirement: operation.requirement, excluded: operation.excludedListeners };
+function gateOf(operation: { requirement: OperationRequirement; excludedListeners?: readonly ListenerKind[]; requiresAccounts?: true }): Gate {
+  // Anything but the literal `true` (which `sealed` alone lets through) is no account operation.
+  return { requirement: operation.requirement, excluded: operation.excludedListeners, accounts: operation.requiresAccounts === true };
 }
+
+/** OPEN-19: an account operation outside better-auth mode. */
+const accountsNotEnabled = () => new OperationError("unavailable", "accounts_not_enabled");
 
 /** A read's or query's parsed input and references: everything before its first admitted phase. */
 interface Planned<I> { input: I; refs: Readonly<Record<string, ResourceRef>>; gate: Gate }
@@ -559,13 +566,17 @@ export class OperationRunner {
   /**
    * Must run inside an admitted phase. Decision Y: everything that can fail
    * independently of the referenced resources runs first: authority
-   * revalidation (and the listener exclusion), the clock, the grants snapshot,
+   * revalidation (and the listener exclusion and the account-mode gate), the clock, the grants snapshot,
    * the effective permissions (every `GrantsSnapshot` call) and, for an
    * `any_project` requirement, the current project list.
    */
   private prepare(context: AuthenticationContext, gate: Gate, check?: (now: number) => void): Prepared {
     const { authority, credential } = currentAuthorityWithCredential(context);
     if (!listenerAllowed({ excludedListeners: gate.excluded }, authority.listener)) throw notRegistered();
+    // OPEN-19 on the live, revalidated authority of this phase: before the release policy, the
+    // grants, any resolution, decision, record lookup, reservation or replay. Every actor, the
+    // operator and the installation included, gets the same answer outside better-auth mode.
+    if (gate.accounts && authority.mode !== "better-auth") throw accountsNotEnabled();
     const now = synchronous(this.runtime.now(), "runtime_not_synchronous");
     check?.(now);
     const grants: GrantsSnapshot = synchronous(this.runtime.grants(), "runtime_not_synchronous");

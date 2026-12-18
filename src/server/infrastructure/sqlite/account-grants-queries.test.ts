@@ -32,10 +32,10 @@ describe("account grants reader", () => {
     const database = fresh();
     try {
       project(database, "project-a"); project(database, "project-b");
-      principal(database, "owner", "owner"); principal(database, "bare", "agent", "revoked");
-      grant(database, "owner", "admin", null); grant(database, "owner", "reader", "project-b"); grant(database, "owner", "operator", "project-a");
+      principal(database, "admin-h", "human"); principal(database, "bare", "agent", "revoked");
+      grant(database, "admin-h", "admin", null); grant(database, "admin-h", "reader", "project-b"); grant(database, "admin-h", "operator", "project-a");
       const reader = new AccountGrantsQueries(database);
-      expect(reader.accountGrants("owner")).toEqual({ kind: "owner", status: "active", grants: [
+      expect(reader.accountGrants("admin-h")).toEqual({ kind: "human", status: "active", grants: [
         { role: "admin", scopeKind: "installation", projectId: null },
         { role: "reader", scopeKind: "project", projectId: "project-b" },
         { role: "operator", scopeKind: "project", projectId: "project-a" },
@@ -44,8 +44,11 @@ describe("account grants reader", () => {
       expect(reader.accountGrants("nobody")).toBeNull();
       // Each namespace is its own: a project ID is not an account.
       expect(reader.accountGrants("project-a")).toBeNull();
-      database.prepare("DELETE FROM account_grants WHERE account_id='owner' AND role='reader'").run();
-      expect(reader.accountGrants("owner")?.grants.map(row => row.role)).toEqual(["admin", "operator"]);
+      database.prepare("DELETE FROM account_grants WHERE account_id='admin-h' AND role='reader'").run();
+      expect(reader.accountGrants("admin-h")?.grants.map(row => row.role)).toEqual(["admin", "operator"]);
+      // Owner principals are retired at schema 57: no owner row can be stored for a reader to answer.
+      expect(() => principal(database, "legacy-owner", "owner")).toThrow(/owner principals are retired/);
+      expect(reader.accountGrants("legacy-owner")).toBeNull();
       expect(() => reader.accountGrants(1 as unknown as string)).toThrow("Malformed account ID.");
     } finally { database.close(); }
   });

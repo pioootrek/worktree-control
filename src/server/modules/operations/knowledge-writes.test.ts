@@ -501,12 +501,10 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
       .toEqual({ createdBy: "alice", created_by: "alice", principal_id: "alice", authentication_method: "provider_session" });
   });
 
-  it("human whose principal row has kind owner: the account ID and provider_session", async () => {
-    const { f, c, mint } = await world("better-auth", { humans: true });
-    const h = await f.human("olive", [["operator", "project-a"]], "owner");
-    expect(await f.admitted(() => f.store.knowledgeThreadWriter().principal("olive"))).toEqual({ kind: "owner", status: "active" });
-    expect(await authored(f, c.runner, await mint("api", h.presented, h.session)))
-      .toEqual({ createdBy: "olive", created_by: "olive", principal_id: "olive", authentication_method: "provider_session" });
+  it("an owner principal row cannot be written at the current schema, so no author can carry it", async () => {
+    const { f } = await world("better-auth", { humans: true });
+    await expect(f.human("olive", [["operator", "project-a"]], "owner")).rejects.toThrow(/owner principals are retired/);
+    expect(await f.admitted(() => f.store.knowledgeThreadWriter().principal("olive"))).toBeNull();
   });
 
   it("agent: the account ID and agent_token", async () => {

@@ -124,11 +124,14 @@ describe("slice 2 gate 1: three login methods", () => {
     expect((await run(context)).result).toMatchObject({ ok: true });
   });
 
-  it("an owner principal is a human actor too", () => {
-    const { provider, world, mint } = setup();
+  it("a stored owner principal (retired at schema 57) fails closed; a human with the same evidence passes", () => {
+    const { provider, world, mintFailure } = setup();
     const subject = provider.account("root", "owner");
     world.grants.account(A("root"), "human");
-    expect(mint(provider.passwordLogin(subject)).revalidate().actor).toEqual({ kind: "human", accountId: "root" });
+    expect(mintFailure(provider.passwordLogin(subject))).toBe("unauthenticated:invalid_credential");
+    const human = provider.account("rita", "human");
+    world.grants.account(A("rita"), "human");
+    expect(mintFailure(provider.passwordLogin(human))).toBe("minted");
   });
 });
 

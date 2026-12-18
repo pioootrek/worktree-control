@@ -28,7 +28,8 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *
  * 1. Step modules: imports of the step modules (STEP_MODULES) are confined to
  *    the importer and module pairs of STEP_IMPORTS. Only the store imports
- *    the project directory and grants reader, exposing structural ports for
+ *    the project directory, the grants reader and the account administration
+ *    port, exposing structural ports for
  *    the still-unmounted operations adapters; the authority reset is
  *    imported only by the quarantine and the authority acts; the recovery's
  *    predictor only by the authority acts; the exact-text check only by the
@@ -62,14 +63,14 @@ const MARKER_STEP = `${SQLITE}/upgrade-marker-migration.ts`, COVERAGE = `${SQLIT
 const MAPPING_STEP = `${SQLITE}/mapping-structure-migration.ts`, DIRECTORY = `${SQLITE}/project-directory-queries.ts`;
 const MAPPING_ACTS = `${SQLITE}/mapping-upgrade-acts.ts`;
 const GRANTS_STEP = `${SQLITE}/account-grants-migration.ts`, AUTHORITY_ACTS = `${SQLITE}/authority-upgrade-acts.ts`;
-const GRANTS_READER = `${SQLITE}/account-grants-queries.ts`;
+const GRANTS_READER = `${SQLITE}/account-grants-queries.ts`, ACCOUNT_ADMIN = `${SQLITE}/account-administration-queries.ts`;
 const STORE = `${SQLITE}/sqlite-state-store.ts`;
 const FENCE_EPOCH_STEP = `${SQLITE}/fence-epoch-migration.ts`, IDEMPOTENCY_FENCE_STEP = `${SQLITE}/idempotency-fence-migration.ts`;
 const OPERATOR_STEP = `${SQLITE}/operator-principal-migration.ts`, OPERATOR_ACTS = `${SQLITE}/operator-upgrade-acts.ts`;
 const OWNER_STEP = `${SQLITE}/owner-continuity-migration.ts`, ACCOUNT_ACTS = `${SQLITE}/account-upgrade-acts.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
-  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS]);
+  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, ACCOUNT_ADMIN]);
 /**
  * The only non-test importers of the step modules, each with the modules it may
  * import and why. The store exposes the directory and grants readers on its
@@ -77,7 +78,8 @@ const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTO
  */
 const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
   [STORE]: { [DIRECTORY]: "exposes synchronous project directory reads on the owned core connection",
-    [GRANTS_READER]: "exposes synchronous account grants reads on the owned core connection" },
+    [GRANTS_READER]: "exposes synchronous account grants reads on the owned core connection",
+    [ACCOUNT_ADMIN]: "exposes the account administration port (reads and the create and disable writes) on the owned core connection" },
   [COVERAGE]: { [MARKER_STEP]: "lists step 50's fence coverage", [MAPPING_STEP]: "lists step 51's fence coverage and its other triggers",
     [GRANTS_STEP]: "lists step 52's fence coverage and its other triggers", [FENCE_EPOCH_STEP]: "replaces the fence triggers by name at step 54",
     [IDEMPOTENCY_FENCE_STEP]: "lists step 55's fence coverage of the idempotency records", [OPERATOR_STEP]: "lists step 56's reserved-operator guard triggers",
@@ -132,6 +134,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OPERATOR_ACTS]: "names a reserved-operator collision in auth fence inspect with the upgrade's bounded finding" },
   [DIRECTORY]: { [MAPPING_STEP]: "passes the step-51 gate with the step's version" },
   [GRANTS_READER]: { [GRANTS_STEP]: "passes the step-52 gate with the step's version before reading the grants table" },
+  [ACCOUNT_ADMIN]: { [OWNER_STEP]: "passes the step-57 gate with the step's version, where no owner principal can be written" },
 });
 
 const MARKER_TEXT = "account_grants";
@@ -147,6 +150,8 @@ const GRANTS_TEXT_FILES: Readonly<Record<string, string>> = Object.freeze({
   [ACCOUNT_ACTS]: "compares the stored grants with the plan's admin decision before converting the owners",
   // The read side of the operations module's unmounted grants adapter. Rule 1 confines its importer to the store.
   [GRANTS_READER]: "reads one account and its stored grants through the store's structural read port",
+  // The storage side of the account administration operations; rule 1 confines its importer to the store.
+  [ACCOUNT_ADMIN]: "reads an account's stored grants for account.get and whether it or another active human holds installation admin for account.disable",
 });
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const TEST_FILE = /\.test\.[cm]?[jt]sx?$/;
@@ -509,17 +514,17 @@ describe("schema entry points", () => {
     } finally { memory.close(); }
   });
 
-  it("finds no step-module import outside its listed pairs; only the store imports the directory and grants reader", () => {
+  it("finds no step-module import outside its listed pairs; only the store imports the directory, the grants reader and the account administration port", () => {
     const scanned = scan();
     expect(scanned.length).toBeGreaterThan(100);
     expect(scanned.flatMap(({ file, text, steps }) => stepFindings(file, text, steps).map(finding => `${file}: ${finding}`))).toEqual([]);
-    for (const stepModule of [DIRECTORY, GRANTS_READER]) {
+    for (const stepModule of [DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN]) {
       expect(Object.keys(STEP_IMPORTS).filter(file => Object.hasOwn(STEP_IMPORTS[file], stepModule))).toEqual([STORE]);
       expect(scanned.filter(({ steps }) => steps.some(entry => entry.module === stepModule)).map(({ file }) => file)).toEqual([STORE]);
     }
   }, 30_000); // One parse of every source file under src/: about a second here, growing with the tree.
 
-  it("keeps the new grants table out of every file but its step, the authority acts, the schema recognition, the rewind fixture, the operator guard and the unmounted reader", () => {
+  it("keeps the new grants table out of every file but its step, the authority acts, the schema recognition, the rewind fixture, the operator guard and the unmounted reader, and the account administration port", () => {
     const found = scan().filter(({ text }) => text.includes(MARKER_TEXT)).map(({ file }) => file).sort();
     expect(found).toEqual(Object.keys(GRANTS_TEXT_FILES).sort());
     for (const reason of Object.values(GRANTS_TEXT_FILES)) expect(reason.length).toBeGreaterThan(10);
@@ -721,7 +726,7 @@ describe("schema entry points", () => {
 
   it("allows only the store-reader pairs, refusing either reader elsewhere and every other step module from the store", () => {
     const strip = (findings: string[]) => findings.map(entry => entry.replace(/ at line \d+$/, ""));
-    for (const stepModule of [DIRECTORY, GRANTS_READER]) {
+    for (const stepModule of [DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN]) {
       const specifier = `@/${stepModule.slice(4, -3)}`;
       const source = `import * as reader from "${specifier}";`;
       expect(stepFindings(STORE, source)).toEqual([]);
@@ -730,7 +735,7 @@ describe("schema entry points", () => {
         expect(strip(stepFindings(file, source)), file).toEqual([`import of ${specifier} (${stepModule})`]);
       }
     }
-    for (const stepModule of STEP_MODULES.filter(module => module !== DIRECTORY && module !== GRANTS_READER)) {
+    for (const stepModule of STEP_MODULES.filter(module => module !== DIRECTORY && module !== GRANTS_READER && module !== ACCOUNT_ADMIN)) {
       const specifier = `@/${stepModule.slice(4, -3)}`;
       expect(strip(stepFindings(STORE, `import * as step from "${specifier}";`))).toEqual([`import of ${specifier} (${stepModule})`]);
     }

@@ -91,6 +91,18 @@ interface OperationBase<Input> {
    * and `runtime.force_stop` exclude `mcp` (owner decision `fb1567d5`).
    */
   excludedListeners?: readonly ListenerKind[];
+  /**
+   * The operation administers better-auth accounts (dispositions 4.8,
+   * OPEN-19). In open and token mode every caller, full authority included,
+   * gets `unavailable`/`accounts_not_enabled`. The runner decides it on the
+   * live authority of each admitted phase, right after revalidation and the
+   * listener exclusion, so a forged or revoked context is still
+   * `unauthenticated` and nothing (no grant read, resolution, record lookup,
+   * reservation or replay) happens before it. Input and key refusals found
+   * before the first admission (`invalid_request`, and a key without a store,
+   * `unavailable`/`idempotency_unavailable`) keep their usual precedence.
+   */
+  requiresAccounts?: true;
   /** One schema for every transport. Throw anything for `invalid_request`. */
   parse(raw: unknown): Input;
   /** Named typed references; each resolves to exactly one project or not-found. */
@@ -264,6 +276,10 @@ function sealed<T extends AnyOperation>(operation: T): T {
   const fields: Record<string, unknown> = { requirement: frozenOperationRequirement(operation.requirement), publicKeys: Object.freeze([...keys]) };
   const excluded = frozenListeners(operation.excludedListeners);
   if (excluded) fields.excludedListeners = excluded;
+  const accounts: unknown = operation.requiresAccounts;
+  if (accounts !== undefined && accounts !== true) throw new TypeError("`requiresAccounts` is either absent or true.");
+  // The value read and checked here is the one registered, whatever an accessor would answer later.
+  if (accounts === true) fields.requiresAccounts = true;
   if (operation.kind === "query") {
     if (typeof operation.plan !== "function" || typeof operation.work !== "function") throw new TypeError("A query needs plan and work.");
     const timeout: unknown = operation.timeoutMs;
