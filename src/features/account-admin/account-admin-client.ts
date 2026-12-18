@@ -3,17 +3,20 @@ import {
   isProjectRole, isRole, isRoleRevision, projectId as parseProjectId, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
   type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId, type ProjectRole,
-  type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem,
-  type RoleListResult, type RoleRevision,
+  type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt, type AccountTokenRevokeInput,
+  type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId,
+  type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult,
+  type RoleListItem, type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 
 /**
  * The one typed browser client of the account and role administration
  * operations: `account.list`, `account.get`, `account.create`,
- * `account.disable` (D3-1a) and `role.list`, `role.grant`, `role.revoke`,
- * `admin_role.grant`, `admin_role.revoke` (D3-1b; dispositions 3.11 and 4.8).
+ * `account.disable` (D3-1a), `role.list`, `role.grant`, `role.revoke`,
+ * `admin_role.grant`, `admin_role.revoke` (D3-1b; dispositions 3.11 and 4.8)
+ * and `account.token_issue`, `account.token_revoke` (D3-1c; dispositions
+ * 3.11 and 4.3).
  * Both the account-mode dashboard and the installation dashboard use it; it
  * is the only browser module that imports the operations contract.
  *
@@ -24,15 +27,20 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * There is no owner token, product header, Knowledge credential or fallback.
  * Nothing here retries: a mutation is sent once per call, and an explicit
  * retry of the same intent passes the same idempotency key.
+ *
+ * An issued agent token is the only secret this client receives. It is
+ * returned to the caller once, field-copied from a validated answer, and is
+ * never placed in an error, a URL, a header or any storage here.
  */
 
 export {
   ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT, projectRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
   type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId, type ProjectRole,
-  type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem,
-  type RoleListResult, type RoleRevision,
+  type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt, type AccountTokenRevokeInput,
+  type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId,
+  type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult,
+  type RoleListItem, type RoleListResult, type RoleRevision,
 };
 
 export type AccountAdminCredential =
@@ -41,11 +49,57 @@ export type AccountAdminCredential =
   | { kind: "open" };
 
 export type AccountOperationId = "account.list" | "account.get" | "account.create" | "account.disable"
-  | "role.list" | "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke";
+  | "role.list" | "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke"
+  | "account.token_issue" | "account.token_revoke";
 
 const INSTALLATION_TOKEN = /^wsi_[A-Za-z0-9._~+/=-]{1,4096}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const REASON = /^[a-z0-9_]{1,80}$/;
+/** A token ID as input and as released: a lowercase UUID, the middle part of the token itself. */
+const TOKEN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** An agent token: `wts_<token ID>_<64 lowercase hexadecimal digits>`. */
+const AGENT_TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
+const CANONICAL_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const LOCAL_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/;
+// eslint-disable-next-line no-control-regex -- the label grammar refuses exactly these characters
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+/** The label the server gives a token issued without one. */
+export const DEFAULT_TOKEN_LABEL = "Agent token";
+/** Most UTF-16 code units of a token label, after trimming. */
+export const TOKEN_LABEL_MAX = 120;
+
+/**
+ * Why a label the user typed cannot label a token, or null when it can. It is
+ * judged after trimming, as it is sent; an empty label is valid and means the
+ * server's default.
+ */
+export function tokenLabelProblem(value: string): "length" | "control" | null {
+  const label = value.trim();
+  if (label.length > TOKEN_LABEL_MAX) return "length";
+  return CONTROL_CHARACTER.test(label) || LONE_SURROGATE.test(label) ? "control" : null;
+}
+/** A canonical UTC instant, `YYYY-MM-DDTHH:mm:ss.sssZ`, naming a real time. */
+export function isCanonicalInstant(value: unknown): value is string {
+  if (typeof value !== "string" || !CANONICAL_INSTANT.test(value)) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+/**
+ * The canonical UTC instant of a `datetime-local` value (the user's local
+ * time), or null when it names none or one outside the canonical range.
+ */
+export function localInstant(value: string): string | null {
+  if (!LOCAL_DATE_TIME.test(value)) return null;
+  // A date-time without an offset is local time.
+  const time = new Date(value).getTime();
+  if (!Number.isFinite(time)) return null;
+  const instant = new Date(time).toISOString();
+  return isCanonicalInstant(instant) ? instant : null;
+}
+/** An issue result that delivers the token; a replayed receipt has no `token` key. */
+export const deliversToken = (result: AccountTokenIssueResult): result is AccountTokenReceipt & { token: string } => "token" in result;
 
 /**
  * The credential the installation dashboard may use, or null when it holds
@@ -164,6 +218,11 @@ const brandedAccountId = (value: unknown): AccountId => {
   if (value === OPERATOR_PRINCIPAL_ID) fail();
   try { return parseAccountId(value); } catch { return fail(); }
 };
+/** An answer object with exactly these keys: every required one, at most the optional ones, nothing else. */
+const exactKeys = (body: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []) => {
+  const keys = Object.keys(body);
+  if (!required.every(key => keys.includes(key)) || keys.some(key => !required.includes(key) && !optional.includes(key))) fail();
+};
 const array = (value: unknown, max: number): unknown[] => (Array.isArray(value) && value.length <= max ? value : fail());
 const kindOf = (value: unknown): AccountKind => (value === "human" || value === "agent" ? value : fail());
 const statusOf = (value: unknown): AccountStatus => (value === "active" || value === "disabled" ? value : fail());
@@ -269,6 +328,23 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
     }
     case "role.grant": case "role.revoke": case "admin_role.grant": case "admin_role.revoke":
       return parseRoleChange(body);
+    case "account.token_issue": {
+      // The receipt, plus the token only when this answer delivers it; nothing else is released.
+      exactKeys(body, ["accountId", "tokenId", "expiresAt"], ["token"]);
+      const tokenId = typeof body.tokenId === "string" && TOKEN_ID.test(body.tokenId) ? body.tokenId : fail();
+      const expiresAt = body.expiresAt === null ? null : isCanonicalInstant(body.expiresAt) ? body.expiresAt : fail();
+      const receipt: AccountTokenReceipt = { accountId: brandedAccountId(body.accountId), tokenId, expiresAt };
+      if (!Object.keys(body).includes("token")) return receipt satisfies AccountTokenIssueResult;
+      // The token names the token ID it was issued under; any other one is not this token.
+      const token = typeof body.token === "string" ? body.token : fail();
+      if (AGENT_TOKEN.exec(token)?.[1] !== tokenId) fail();
+      return { ...receipt, token } satisfies AccountTokenIssueResult;
+    }
+    case "account.token_revoke": {
+      exactKeys(body, ["accountId", "tokenId", "changed"]);
+      const tokenId = typeof body.tokenId === "string" && TOKEN_ID.test(body.tokenId) ? body.tokenId : fail();
+      return { accountId: brandedAccountId(body.accountId), tokenId, changed: bool(body.changed) } satisfies AccountTokenRevokeResult;
+    }
   }
 }
 
@@ -375,6 +451,8 @@ export function accountOperations(credential: AccountAdminCredential) {
     revokeRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.revoke", input, key, signal),
     grantAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.grant", input, key, signal),
     revokeAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.revoke", input, key, signal),
+    issueToken: (input: AccountTokenIssueInput, key: string, signal?: AbortSignal) => issueToken(credential, input, key, signal),
+    revokeToken: (input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) => revokeToken(credential, input, key, signal),
   };
 }
 
@@ -430,6 +508,53 @@ async function changeAdminRole(credential: AccountAdminCredential, operation: "a
       && revisionAgrees(result, body.expectedRevision),
   });
 }
+
+/**
+ * Issue the agent's token, replacing its active one. Only the given fields
+ * are sent: a label already trimmed, 1 to `TOKEN_LABEL_MAX` code units without
+ * control characters, and an expiry that is null or a future canonical UTC
+ * instant; anything else rejects with a TypeError before anything is sent.
+ * The answer must name this account and the requested expiry (null when none
+ * was given), and a delivered token must carry its own token ID, else its
+ * effect is unknown. A replay of the same key resolves with the receipt only:
+ * the token is never delivered twice, and the receipt may describe a token a
+ * later issue already replaced.
+ */
+async function issueToken(credential: AccountAdminCredential, input: AccountTokenIssueInput, key: string, signal?: AbortSignal) {
+  const accountId = checkedAccount(input.accountId);
+  let label: string | undefined;
+  if (input.label !== undefined) {
+    if (typeof input.label !== "string" || !input.label || input.label !== input.label.trim() || tokenLabelProblem(input.label)) throw new TypeError("Invalid token label.");
+    label = input.label;
+  }
+  let expiresAt: string | null | undefined;
+  if (input.expiresAt !== undefined) {
+    if (input.expiresAt !== null && (!isCanonicalInstant(input.expiresAt) || Date.parse(input.expiresAt) <= Date.now())) throw new TypeError("Invalid token expiry.");
+    expiresAt = input.expiresAt;
+  }
+  const body: AccountTokenIssueInput = {
+    accountId, ...(label !== undefined ? { label } : {}), ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+  const expected = expiresAt ?? null;
+  return send<AccountTokenIssueResult>(credential, "account.token_issue", body, {
+    key, signal, matches: result => result.accountId === accountId && result.expiresAt === expected,
+  });
+}
+
+/**
+ * Revoke exactly the named token (a lowercase UUID, as `account.get` released
+ * it) of the named account, never "the active one"; the answer must name both,
+ * else its effect is unknown. `changed: false` means it was already revoked.
+ */
+async function revokeToken(credential: AccountAdminCredential, input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) {
+  const accountId = checkedAccount(input.accountId);
+  const tokenId = input.tokenId;
+  if (typeof tokenId !== "string" || !TOKEN_ID.test(tokenId)) throw new TypeError("Invalid token ID.");
+  const body: AccountTokenRevokeInput = { accountId, tokenId };
+  return send<AccountTokenRevokeResult>(credential, "account.token_revoke", body, {
+    key, signal, matches: result => result.accountId === accountId && result.tokenId === tokenId,
+  });
+}
 export type AccountOperations = ReturnType<typeof accountOperations>;
 
 export const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
@@ -457,5 +582,9 @@ export const mayHaveTakenEffect = (cause: unknown) => isOperationError(cause)
   && (cause.category === "outcome_unknown" || cause.effect === "committed" || cause.effect === "unknown" || cause.effect === "cleanup_unconfirmed");
 /** The server states that the effect happened (its cleanup may still be unconfirmed); an unknown effect is not confirmation. */
 export const tookEffect = (cause: unknown) => isOperationError(cause) && (cause.effect === "committed" || cause.effect === "cleanup_unconfirmed");
+/** Whether this token ID can be named in `account.token_revoke`. */
+export const isRevocableTokenId = (value: string) => TOKEN_ID.test(value);
+/** The named token is not one of this account's tokens (unknown, another account's, or not an agent token). */
+export const isTokenNotFound = (cause: unknown) => isOperationError(cause) && cause.reason === "token_not_found";
 /** The same key is still running or its first attempt ended without a known outcome. */
 export const isRequestInProgress = (cause: unknown) => isOperationError(cause) && cause.reason === "request_in_progress";

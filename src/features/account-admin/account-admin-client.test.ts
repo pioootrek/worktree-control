@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, ROLE_LIST_LIMIT, accountOperations, installationCredential, isAccountNotFound,
-  isAccountsDisabled, isForbidden, isLastAdmin, isLoginStale, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, isUnauthenticated,
-  mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts,
-  roleRecipient, toAccountId, toProjectId, tookEffect, type AccountId, type ProjectId,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations,
+  deliversToken, installationCredential, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
+  isResourceHidden, isRevisionConflict, isRevocableTokenId, isSensitiveProjectRole, isTokenNotFound, isUnauthenticated, localInstant,
+  mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
+  type AccountId, type ProjectId,
 } from "./account-admin-client";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -600,5 +601,159 @@ describe("role administration client", () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
     expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k"))).toMatchObject({ category: "outcome_unknown" });
     expect(await failure(session().roles({ projectId: project("web") }))).toMatchObject({ category: "unavailable", retry: "retry", effect: null });
+  });
+});
+
+describe("agent token client", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+  const TOKEN_ID = "0f1e2d3c-4b5a-4678-9abc-def012345678";
+  const SECRET = `wts_${TOKEN_ID}_${"ab".repeat(32)}`;
+  const FUTURE = "2999-01-01T00:00:00.000Z";
+  const delivered = { accountId: "bot", tokenId: TOKEN_ID, expiresAt: null, token: SECRET };
+  const receipt = { accountId: "bot", tokenId: TOKEN_ID, expiresAt: null };
+
+  it("validates a label as sent (trimmed, 1 to 120 code units, no control or lone surrogate) and an expiry as a canonical future instant", () => {
+    expect(DEFAULT_TOKEN_LABEL).toBe("Agent token");
+    expect(TOKEN_LABEL_MAX).toBe(120);
+    expect(tokenLabelProblem("")).toBeNull();
+    expect(tokenLabelProblem("  CI runner  ")).toBeNull();
+    expect(tokenLabelProblem("x".repeat(120))).toBeNull();
+    // Surrounding whitespace is trimmed before the length is judged; an emoji is two code units.
+    expect(tokenLabelProblem(` ${"x".repeat(120)} `)).toBeNull();
+    expect(tokenLabelProblem("x".repeat(121))).toBe("length");
+    expect(tokenLabelProblem("😀".repeat(61))).toBe("length");
+    expect(tokenLabelProblem("a\u0007b")).toBe("control");
+    expect(tokenLabelProblem("a\u0085b")).toBe("control");
+    expect(tokenLabelProblem("a\ud800b")).toBe("control");
+    expect(isCanonicalInstant(FUTURE)).toBe(true);
+    for (const value of ["2999-01-01T00:00:00Z", "2999-01-01T00:00:00.000+00:00", "2999-02-30T00:00:00.000Z", "2999-01-01", 4_102_444_800_000, null]) {
+      expect(isCanonicalInstant(value), String(value)).toBe(false);
+    }
+    // A datetime-local value is the user's local time; the result is canonical UTC.
+    const local = localInstant("2999-06-01T12:30");
+    expect(local).not.toBeNull();
+    expect(isCanonicalInstant(local)).toBe(true);
+    expect(Date.parse(local!)).toBe(new Date(2999, 5, 1, 12, 30).getTime());
+    for (const value of ["", "2999-06-01", "2999-06-01T25:00", "next week", "+275760-09-13T00:00"]) expect(localInstant(value), value).toBeNull();
+    expect(isRevocableTokenId(TOKEN_ID)).toBe(true);
+    for (const value of ["tok-1", TOKEN_ID.toUpperCase(), `${TOKEN_ID} `, ""]) expect(isRevocableTokenId(value), value).toBe(false);
+  });
+
+  it("issue sends only the given fields with the caller's key, once, over the session cookie, and delivers the token", async () => {
+    const fetch = stub(json(200, delivered));
+    const key = newIntentKey();
+    const result = await session().issueToken({ accountId: id("bot") }, key);
+    expect(result).toEqual(delivered);
+    expect(deliversToken(result)).toBe(true);
+    const { path, init, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/account.token_issue");
+    expect(init.credentials).toBe("same-origin");
+    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("idempotency-key")).toBe(key);
+    expect(body).toEqual({ accountId: "bot" });
+    // Nothing secret is in the request, its URL or its headers.
+    expect(JSON.stringify([path, [...headers], init.body])).not.toContain("wts_");
+
+    const withFields = stub(json(200, { ...delivered, expiresAt: FUTURE }));
+    await session().issueToken({ accountId: id("bot"), label: "CI runner", expiresAt: FUTURE }, "k-2");
+    expect(sent(withFields).body).toEqual({ accountId: "bot", label: "CI runner", expiresAt: FUTURE });
+    const explicitNull = stub(json(200, delivered));
+    await session().issueToken({ accountId: id("bot"), expiresAt: null }, "k-3");
+    expect(sent(explicitNull).body).toEqual({ accountId: "bot", expiresAt: null });
+  });
+
+  it("refuses an invalid issue input before anything is sent", async () => {
+    const fetch = stub(json(200, delivered));
+    const past = new Date(Date.now() - 60_000).toISOString();
+    for (const input of [
+      { accountId: id("bot"), label: "" }, { accountId: id("bot"), label: " padded " }, { accountId: id("bot"), label: "x".repeat(121) },
+      { accountId: id("bot"), label: "a\nb" }, { accountId: id("bot"), expiresAt: past }, { accountId: id("bot"), expiresAt: "2999-01-01T00:00:00Z" },
+      { accountId: id("bad id") },
+    ]) {
+      await expect(session().issueToken(input, "k"), JSON.stringify(input)).rejects.toThrow(TypeError);
+    }
+    await expect(session().issueToken({ accountId: id("bot") }, "bad key")).rejects.toThrow(TypeError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("a replay answers the receipt alone, without a token key, and stays a valid result", async () => {
+    stub(json(200, receipt));
+    const result = await session().issueToken({ accountId: id("bot") }, "k");
+    expect(result).toEqual(receipt);
+    expect(Object.keys(result)).toEqual(["accountId", "tokenId", "expiresAt"]);
+    expect(deliversToken(result)).toBe(false);
+  });
+
+  it("an issue answer outside the contract or about another request is an unknown outcome, and its token is never surfaced", async () => {
+    const answers: unknown[] = [
+      { ...delivered, extra: 1 },
+      { ...delivered, token: null },
+      { ...delivered, token: "" },
+      { ...delivered, token: `wts_${"1".repeat(8)}-1111-4111-8111-${"1".repeat(12)}_${"ab".repeat(32)}` },
+      { ...delivered, token: `wts_${TOKEN_ID}_${"AB".repeat(32)}` },
+      { ...delivered, token: SECRET.slice(0, -1) },
+      { ...delivered, tokenId: TOKEN_ID.toUpperCase(), token: `wts_${TOKEN_ID.toUpperCase()}_${"ab".repeat(32)}` },
+      { ...delivered, tokenId: "tok-1" },
+      { ...delivered, expiresAt: "2999-01-01T00:00:00Z" },
+      { accountId: "bot", tokenId: TOKEN_ID },
+      { ...delivered, accountId: "operator" },
+    ];
+    for (const answer of answers) {
+      stub(json(200, answer));
+      const cause = await failure(session().issueToken({ accountId: id("bot") }, "k"));
+      expect(cause, JSON.stringify(answer)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", effect: "unknown" });
+      expect(JSON.stringify(cause) + String(cause)).not.toContain("wts_");
+    }
+    // Another account, or another expiry than requested.
+    stub(json(200, { ...delivered, accountId: "other" }));
+    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    stub(json(200, { ...delivered, expiresAt: FUTURE }));
+    expect(await failure(session().issueToken({ accountId: id("bot") }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    stub(json(200, delivered));
+    expect(await failure(session().issueToken({ accountId: id("bot"), expiresAt: FUTURE }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+  });
+
+  it("revoke names exactly one token ID and checks the answer names the same account and token", async () => {
+    const fetch = stub(json(200, { accountId: "bot", tokenId: TOKEN_ID, changed: true }));
+    await expect(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k")).resolves.toEqual({ accountId: "bot", tokenId: TOKEN_ID, changed: true });
+    const { path, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/account.token_revoke");
+    expect(headers.get("idempotency-key")).toBe("k");
+    expect(body).toEqual({ accountId: "bot", tokenId: TOKEN_ID });
+    for (const tokenId of ["tok-1", TOKEN_ID.toUpperCase(), ""]) {
+      await expect(session().revokeToken({ accountId: id("bot"), tokenId }, "k"), tokenId).rejects.toThrow(TypeError);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    for (const answer of [
+      { accountId: "bot", tokenId: "0f1e2d3c-4b5a-4678-9abc-def012345679", changed: true },
+      { accountId: "other", tokenId: TOKEN_ID, changed: true },
+    ]) {
+      stub(json(200, answer));
+      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    }
+    for (const answer of [{ accountId: "bot", tokenId: TOKEN_ID }, { accountId: "bot", tokenId: TOKEN_ID, changed: "yes" }, { accountId: "bot", tokenId: TOKEN_ID, changed: false, token: SECRET }]) {
+      stub(json(200, answer));
+      expect(await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "malformed_response" });
+    }
+  });
+
+  it("keeps the released refusals of token operations and classifies an unknown token", async () => {
+    stub(json(404, error("not_found", 404, "token_not_found", "none", "not_started")));
+    const missing = await failure(session().revokeToken({ accountId: id("bot"), tokenId: TOKEN_ID }, "k"));
+    expect(isTokenNotFound(missing)).toBe(true);
+    expect(isAccountNotFound(missing)).toBe(false);
+    expect(mayHaveTakenEffect(missing)).toBe(false);
+    stub(json(400, error("invalid_request", 400, "invalid_token_recipient", "none", "not_started")));
+    expect(await failure(session().issueToken({ accountId: id("ada") }, "k"))).toMatchObject({ reason: "invalid_token_recipient", effect: "not_started" });
+    stub(json(403, error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started")));
+    expect(isLoginStale(await failure(session().issueToken({ accountId: id("bot") }, "k")))).toBe(true);
+    stub(json(503, error("unavailable", 503, "accounts_not_enabled", "none", "not_started")));
+    expect(isAccountsDisabled(await failure(accountOperations({ kind: "open" }).issueToken({ accountId: id("bot") }, "k")))).toBe(true);
+    // A transport failure of an issue is an unknown outcome to inspect: the token may exist and was not received.
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
+    const lost = await failure(session().issueToken({ accountId: id("bot") }, "k"));
+    expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
+    expect(mayHaveTakenEffect(lost)).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -10,17 +11,31 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
-import { AlertTriangle, Ban, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
+import { AlertTriangle, Ban, Copy, KeyRound, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
 import {
-  isForbidden, isLastAdmin, isResourceHidden, isRevisionConflict, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
+  DEFAULT_TOKEN_LABEL, TOKEN_LABEL_MAX, deliversToken, isForbidden, isLastAdmin, isLoginStale, isRequestInProgress, isResourceHidden,
+  isRevisionConflict, isTokenNotFound, isUnauthenticated, localInstant, mayHaveTakenEffect, newIntentKey, tokenLabelProblem, tookEffect,
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
-  type ProjectId, type RoleChangeResult, type RoleRevision,
+  type AccountTokenIssueInput, type AccountTokenReceipt, type AccountTokenRevokeResult, type AccountTokenSummary, type ProjectId,
+  type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
-import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, focusable } from "./account-admin-views";
+import {
+  AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, describeTokenError, focusable, formatInstant,
+} from "./account-admin-views";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
 const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "session" });
+
+/**
+ * The open token dialog of the open agent account, by a number unique to each
+ * opening: an issue (which replaces any active token) or the revocation of one
+ * exact token captured from the detail when the dialog opened.
+ */
+type TokenDialog =
+  | { opening: number; action: "issue"; accountId: AccountId; replacing: boolean }
+  | { opening: number; action: "revoke"; accountId: AccountId; token: AccountTokenSummary };
+type TokenDialogRequest = TokenDialog extends infer D ? D extends TokenDialog ? Omit<D, "opening"> : never : never;
 
 /**
  * The Accounts view of the account-mode dashboard: a paged list, an explicit
@@ -31,6 +46,9 @@ const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "sessio
  * refusal from any answer, or a restart after one, also drops the notices
  * naming accounts, closes the create dialog and cancels pending mutations, so
  * nothing private or privileged outlives the authority that showed it.
+ * The same applies to the token dialogs: a refusal, a restart, another
+ * selection, Back or leaving the view closes them, and with them any issued
+ * token still on screen.
  */
 export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate, onManageProject }: {
   /** The signed-in account; disabling it ends this session. */
@@ -58,6 +76,9 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   /** The open create dialog, by a number unique to each opening; a late close of an earlier one never closes a later one. */
   const [creating, setCreating] = useState<number | null>(null);
   const openings = useRef(0);
+  const [tokenDialog, setTokenDialog] = useState<TokenDialog | null>(null);
+  /** The control that opened the token dialog: the issue button or one token's revoke button. */
+  const tokenTrigger = useRef<HTMLElement | null>(null);
   /**
    * What this view's own mutation proved before the refusal of its release
    * ended the epoch: `selfRevoked` when it was this session's own
@@ -78,6 +99,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setNotice(null);
     setRemaining(new Set());
     setCreating(null);
+    setTokenDialog(null);
+    tokenTrigger.current = null;
     focusDetail.current = null;
     returnTo.current = null;
   }, []);
@@ -123,8 +146,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     (row ?? listHeading.current)?.focus();
   }, [detail]);
 
-  const select = (accountId: AccountId) => { setNotice(null); focusDetail.current = accountId; admin.select(accountId); };
-  const back = () => { returnTo.current = detail?.accountId ?? null; admin.closeDetail(); };
+  const select = (accountId: AccountId) => { setNotice(null); setTokenDialog(null); focusDetail.current = accountId; admin.select(accountId); };
+  const back = () => { setTokenDialog(null); returnTo.current = detail?.accountId ?? null; admin.closeDetail(); };
 
   const created = (accountId: AccountId) => {
     setNotice(t("accountAdmin.create.done", { id: accountId }));
@@ -142,6 +165,22 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
       return next;
     });
     admin.settle(result.account.accountId);
+  };
+  const openToken = (dialog: TokenDialogRequest, trigger: HTMLElement) => {
+    setNotice(null);
+    openings.current += 1;
+    tokenTrigger.current = trigger;
+    setTokenDialog({ ...dialog, opening: openings.current } as TokenDialog);
+  };
+  const closeToken = (opening: number) => setTokenDialog(current => (current?.opening === opening ? null : current));
+  // The notice names only the account and token IDs, never the token.
+  const tokenIssued = (receipt: AccountTokenReceipt, delivered: boolean) => {
+    setNotice(t(delivered ? "accountAdmin.tokenIssue.issued" : "accountAdmin.tokenIssue.receiptNotice", { id: receipt.accountId, tokenId: receipt.tokenId }));
+    admin.settle(receipt.accountId);
+  };
+  const tokenRevoked = (result: AccountTokenRevokeResult) => {
+    setNotice(t(result.changed ? "accountAdmin.tokenRevoke.done" : "accountAdmin.tokenRevoke.unchanged", { id: result.accountId, tokenId: result.tokenId }));
+    admin.settle(result.accountId);
   };
   const adminChanged = (result: RoleChangeResult) => {
     const key = result.granted
@@ -201,8 +240,13 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
               onBack={back}
               backClassName="lg:hidden"
               onManageProject={onManageProject}
+              onRevokeToken={detail.account?.kind === "agent" ? (token, trigger) => openToken({ action: "revoke", accountId: detail.accountId, token }, trigger) : undefined}
               actions={detail.account ? (
                 <>
+                  {detail.account.kind === "agent" && (
+                    <AgentTokenActions account={detail.account}
+                      onIssue={(replacing, trigger) => openToken({ action: "issue", accountId: detail.accountId, replacing }, trigger)} />
+                  )}
                   <AdminRoleControl
                     key={`admin:${detail.account.accountId}`}
                     account={detail.account}
@@ -246,6 +290,31 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           onReauthenticate={onReauthenticate}
         />
       )}
+      {/* Only while authority holds and the same account is open: anything else unmounts it, and its token with it. */}
+      {allowed && tokenDialog && detail?.accountId === tokenDialog.accountId && (tokenDialog.action === "issue" ? (
+        <IssueTokenDialog
+          key={tokenDialog.opening}
+          accountId={tokenDialog.accountId}
+          replacing={tokenDialog.replacing}
+          admin={admin}
+          onClose={() => closeToken(tokenDialog.opening)}
+          returnFocus={() => restoreFocus(tokenTrigger.current, detailHeading.current)}
+          onIssued={tokenIssued}
+          onReauthenticate={onReauthenticate}
+        />
+      ) : (
+        <RevokeTokenDialog
+          key={tokenDialog.opening}
+          accountId={tokenDialog.accountId}
+          token={tokenDialog.token}
+          admin={admin}
+          onClose={() => closeToken(tokenDialog.opening)}
+          // A completed revocation re-reads the detail, which removes the token's revoke button.
+          returnFocus={completed => restoreFocus(completed ? null : tokenTrigger.current, detailHeading.current)}
+          onRevoked={tokenRevoked}
+          onReauthenticate={onReauthenticate}
+        />
+      ))}
     </section>
   );
 }
@@ -567,5 +636,320 @@ function AdminRoleControl({ account, isSelf, admin, returnFocus, onChanged, onSa
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+/** The token section of an agent's detail: the issue (or replacement) trigger, or why an account cannot be given one. */
+function AgentTokenActions({ account, onIssue }: {
+  account: AccountDetail;
+  /** `replacing` when the detail shows an active token; the dialog says either way that any active token is replaced. */
+  onIssue: (replacing: boolean, trigger: HTMLButtonElement) => void;
+}) {
+  const { t } = useI18n();
+  const replacing = account.tokens.some(token => token.status === "active");
+  return (
+    <div className="grid gap-2 border-t border-border pt-4" data-token-issue>
+      <h4 className="text-sm font-semibold">{t("accountAdmin.tokenIssue.heading")}</h4>
+      <p className="max-w-prose text-xs text-muted-foreground">{t("accountAdmin.tokenIssue.help")}</p>
+      {account.status === "active" ? (
+        <Button type="button" variant="secondary" className="w-fit" onClick={event => onIssue(replacing, event.currentTarget)}>
+          <KeyRound aria-hidden />{t(replacing ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
+        </Button>
+      ) : (
+        <p className="max-w-prose text-xs text-muted-foreground" data-token-issue-note>{t("accountAdmin.tokenIssue.disabled")}</p>
+      )}
+    </div>
+  );
+}
+
+/** What one issue answer delivered: the token, once, or only the receipt of an earlier delivery (`token: null`). */
+interface IssueOutcome { receipt: AccountTokenReceipt; token: string | null }
+
+/**
+ * Issue the agent token of one account, replacing its active one, after an
+ * explicit confirmation. The request is bound to the account captured when
+ * the dialog opened. One intent key per opened dialog and set of fields:
+ * changing the label or the expiry is a different intent with a new key, and
+ * only an explicit retry of an uncertain attempt reuses the key. Such a retry
+ * can at most return the receipt, never the token, so the dialog also offers a
+ * deliberate new replacement (a new key) as the recovery of a lost answer.
+ *
+ * The delivered token lives only in this component's state, shown in one
+ * transient success view: never in a URL, storage, a notice, a log or the
+ * clipboard unless the user copies it. Closing the dialog, a refusal or
+ * restart, another selection, leaving the view and hiding the page (so a
+ * restored history entry cannot show it again) unmount it with the token. An
+ * answer that arrives after that is discarded.
+ */
+function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, onIssued, onReauthenticate }: {
+  accountId: AccountId;
+  replacing: boolean;
+  admin: Administration;
+  onClose: () => void;
+  returnFocus: () => void;
+  /** A released answer: `delivered` when it carried the token. Never given the token. */
+  onIssued: (receipt: AccountTokenReceipt, delivered: boolean) => void;
+  onReauthenticate: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const [label, setLabel] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const [expiryInvalid, setExpiryInvalid] = useState(false);
+  const [key, setKey] = useState(newIntentKey);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [attempted, setAttempted] = useState(false);
+  const [outcome, setOutcome] = useState<IssueOutcome | null>(null);
+  const [copy, setCopy] = useState<"copied" | "failed" | null>(null);
+  const ids = useId();
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const labelInput = useRef<HTMLInputElement>(null);
+  const expiryInput = useRef<HTMLInputElement>(null);
+  /** Focus the form's first field once the form is back after a result or an uncertain attempt. */
+  const focusForm = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; }, [onClose]);
+
+  // A hidden page may be kept for Back and Forward: drop the token (and the dialog) before it is stored.
+  useEffect(() => {
+    const hide = () => flushSync(() => { setOutcome(null); closeRef.current(); });
+    window.addEventListener("pagehide", hide);
+    return () => window.removeEventListener("pagehide", hide);
+  }, []);
+  useEffect(() => {
+    if (outcome) { resultHeading.current?.focus(); return; }
+    if (focusForm.current) { focusForm.current = false; labelInput.current?.focus(); }
+  }, [outcome, attempted]);
+
+  const labelProblem = tokenLabelProblem(label);
+  const uncertain = attempted && mayHaveTakenEffect(error);
+  /** Any change of a field is a new intent: a new key, and no earlier attempt to retry. */
+  const edit = (apply: () => void) => {
+    if (pending) return;
+    apply();
+    setKey(newIntentKey()); setError(null); setAttempted(false); setExpiryInvalid(false);
+  };
+  /** A deliberate new replacement: a new key, the same fields, sent only when the user submits again. */
+  const newReplacement = () => {
+    if (pending) return;
+    focusForm.current = true;
+    setOutcome(null); setCopy(null); setKey(newIntentKey()); setError(null); setAttempted(false);
+  };
+  const close = () => { setOutcome(null); onClose(); };
+
+  const submit = async () => {
+    if (pending || outcome || labelProblem) return;
+    const trimmed = label.trim();
+    let expiresAt: string | undefined;
+    // A partly typed date reads as an empty value: it is never taken for "no expiry".
+    if (expiryInput.current?.validity.badInput) { setExpiryInvalid(true); expiryInput.current.focus(); return; }
+    if (expiry) {
+      const instant = localInstant(expiry);
+      if (!instant || Date.parse(instant) <= Date.now()) { setExpiryInvalid(true); expiryInput.current?.focus(); return; }
+      expiresAt = instant;
+    }
+    const input: AccountTokenIssueInput = { accountId, ...(trimmed ? { label: trimmed } : {}), ...(expiresAt ? { expiresAt } : {}) };
+    setPending(true); setError(null);
+    const result = await admin.mutate((operations, signal) => operations.issueToken(input, key, signal));
+    if (!alive.current) return;
+    setPending(false);
+    if (result.outcome === "done") {
+      const receipt: AccountTokenReceipt = { accountId: result.value.accountId, tokenId: result.value.tokenId, expiresAt: result.value.expiresAt };
+      const token = deliversToken(result.value) ? result.value.token : null;
+      setOutcome({ receipt, token });
+      onIssued(receipt, token !== null);
+      return;
+    }
+    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
+    setAttempted(true);
+    setError(result.error);
+  };
+  const copyToken = async () => {
+    const token = outcome?.token;
+    if (!token) return;
+    try {
+      if (typeof navigator.clipboard?.writeText !== "function") throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(token);
+      if (alive.current) setCopy("copied");
+    } catch {
+      if (alive.current) setCopy("failed");
+    }
+  };
+  const message = !error || isLoginStale(error) || isRequestInProgress(error) || error.reason === "idempotency_conflict" ? undefined
+    : uncertain ? t("accountAdmin.tokenIssue.uncertain") : describeTokenError(t, error);
+  const expiryText = (receipt: AccountTokenReceipt) => (receipt.expiresAt
+    ? t("accountAdmin.token.expires", { at: formatInstant(locale, receipt.expiresAt) }) : t("accountAdmin.token.noExpiry"));
+  const metadata = (receipt: AccountTokenReceipt) => (
+    <p className="grid gap-0.5 text-xs text-muted-foreground">
+      <span className="break-all font-mono" data-token-result-id>{t("accountAdmin.token.id", { id: receipt.tokenId })}</span>
+      <span>{expiryText(receipt)}</span>
+    </p>
+  );
+
+  return (
+    <Dialog open onOpenChange={open => { if (!open && !pending) close(); }}>
+      <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg" data-token-issue-dialog
+        onCloseAutoFocus={event => { event.preventDefault(); returnFocus(); }}
+        // A click beside the dialog must not throw away a token shown once; Escape, Close and Done still close it.
+        onInteractOutside={event => { if (outcome?.token) event.preventDefault(); }}>
+        <DialogHeader>
+          <DialogTitle>{t("accountAdmin.tokenIssue.title")}</DialogTitle>
+          <DialogDescription>{t("accountAdmin.tokenIssue.description")}</DialogDescription>
+        </DialogHeader>
+        {outcome?.token ? (
+          <div className="grid gap-3" data-token-secret-view>
+            <h3 ref={resultHeading} tabIndex={-1} className="text-base font-semibold outline-none">{t("accountAdmin.tokenIssue.secretHeading")}</h3>
+            <Alert variant="warning" role="note">
+              <AlertTriangle aria-hidden />
+              <AlertDescription className="max-w-prose">{t("accountAdmin.tokenIssue.secretHelp")}</AlertDescription>
+            </Alert>
+            <div className="grid gap-1.5">
+              <Label htmlFor={`${ids}-secret`}>{t("accountAdmin.tokenIssue.secretLabel", { id: outcome.receipt.accountId })}</Label>
+              {/* Read-only text the user selects and copies; nothing selects or copies it on its own. */}
+              <textarea id={`${ids}-secret`} readOnly rows={3} value={outcome.token} data-token-secret
+                autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                className="w-full min-w-0 resize-none break-all rounded-lg border border-input bg-muted px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
+            </div>
+            {metadata(outcome.receipt)}
+            <p role="status" aria-live="polite" className="text-xs empty:hidden" data-token-copy={copy ?? undefined}>
+              {copy && t(copy === "copied" ? "accountAdmin.tokenIssue.copied" : "accountAdmin.tokenIssue.copyFailed")}
+            </p>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => { void copyToken(); }}><Copy aria-hidden />{t("accountAdmin.tokenIssue.copy")}</Button>
+              <Button type="button" onClick={close}>{t("accountAdmin.tokenIssue.finish")}</Button>
+            </DialogFooter>
+          </div>
+        ) : outcome ? (
+          <div className="grid gap-3" data-token-receipt-view>
+            <h3 ref={resultHeading} tabIndex={-1} className="text-base font-semibold outline-none">{t("accountAdmin.tokenIssue.receiptTitle")}</h3>
+            <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.tokenIssue.receiptHelp")}</p>
+            {metadata(outcome.receipt)}
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={close}>{t("common.close")}</Button>
+              <Button type="button" onClick={newReplacement}><KeyRound aria-hidden />{t("accountAdmin.tokenIssue.newReplacement")}</Button>
+            </DialogFooter>
+          </div>
+        ) : (
+          <form className="grid gap-4 text-sm" onSubmit={event => { event.preventDefault(); void submit(); }} noValidate>
+            <div className="grid gap-1">
+              <span className="text-muted-foreground">{t("accountAdmin.tokenIssue.target")}</span>
+              <code className="break-all rounded-md bg-muted px-2 py-1 font-mono text-xs" data-token-issue-target>{accountId}</code>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor={`${ids}-label`}>{t("accountAdmin.tokenIssue.label")}</Label>
+              <Input ref={labelInput} id={`${ids}-label`} value={label} placeholder={DEFAULT_TOKEN_LABEL} autoComplete="off" spellCheck={false} disabled={pending}
+                aria-invalid={labelProblem ? true : undefined}
+                aria-describedby={`${ids}-label-help${labelProblem ? ` ${ids}-label-problem` : ""}`}
+                onChange={event => { const value = event.target.value; edit(() => setLabel(value)); }} />
+              <p id={`${ids}-label-help`} className="text-xs text-muted-foreground">
+                {t("accountAdmin.tokenIssue.labelHelp", { max: TOKEN_LABEL_MAX, fallback: DEFAULT_TOKEN_LABEL })}
+              </p>
+              {labelProblem && (
+                <p id={`${ids}-label-problem`} className="text-xs text-destructive" data-token-label-problem={labelProblem}>
+                  {t(labelProblem === "length" ? "accountAdmin.tokenIssue.labelLength" : "accountAdmin.tokenIssue.labelControl", { max: TOKEN_LABEL_MAX })}
+                </p>
+              )}
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor={`${ids}-expiry`}>{t("accountAdmin.tokenIssue.expiry")}</Label>
+              <Input ref={expiryInput} id={`${ids}-expiry`} type="datetime-local" value={expiry} disabled={pending} className="w-fit max-w-full"
+                aria-invalid={expiryInvalid ? true : undefined}
+                aria-describedby={`${ids}-expiry-help${expiryInvalid ? ` ${ids}-expiry-problem` : ""}`}
+                onChange={event => { const value = event.target.value; edit(() => setExpiry(value)); }} />
+              <p id={`${ids}-expiry-help`} className="text-xs text-muted-foreground">{t("accountAdmin.tokenIssue.expiryHelp")}</p>
+              {expiryInvalid && <p id={`${ids}-expiry-problem`} className="text-xs text-destructive" data-token-expiry-problem>{t("accountAdmin.tokenIssue.expiryInvalid")}</p>}
+            </div>
+            {error && <AttemptError error={error} onReauthenticate={onReauthenticate} message={message} />}
+            <DialogFooter>
+              <DialogClose asChild><Button type="button" variant="outline" disabled={pending}>{t("common.cancel")}</Button></DialogClose>
+              {uncertain && (
+                <Button type="button" variant="outline" disabled={pending} onClick={newReplacement}>
+                  <KeyRound aria-hidden />{t("accountAdmin.tokenIssue.newReplacement")}
+                </Button>
+              )}
+              <Button type="submit" disabled={pending || labelProblem !== null}>
+                {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <KeyRound aria-hidden />}
+                {t(uncertain ? "accountAdmin.retrySame" : replacing ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Revoke one exact token of the open agent account after an explicit
+ * confirmation naming its ID and label, as captured when the dialog opened:
+ * never "the active token" at the time of sending. One key per opened dialog;
+ * only an explicit retry of an uncertain attempt reuses it. `changed: false`
+ * reports a token that was already revoked.
+ */
+function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRevoked, onReauthenticate }: {
+  accountId: AccountId;
+  token: AccountTokenSummary;
+  admin: Administration;
+  onClose: () => void;
+  /** `completed` when the revocation was released: its button is about to disappear with the re-read. */
+  returnFocus: (completed: boolean) => void;
+  onRevoked: (result: AccountTokenRevokeResult) => void;
+  onReauthenticate: () => void;
+}) {
+  const { t } = useI18n();
+  const [key] = useState(newIntentKey);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [attempted, setAttempted] = useState(false);
+  const completed = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  const submit = async () => {
+    if (pending || isTokenNotFound(error)) return;
+    setPending(true); setError(null);
+    const result = await admin.mutate((operations, signal) => operations.revokeToken({ accountId, tokenId: token.tokenId }, key, signal));
+    if (!alive.current) return;
+    setPending(false);
+    if (result.outcome === "done") { completed.current = true; onClose(); onRevoked(result.value); return; }
+    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
+    setAttempted(true);
+    setError(result.error);
+  };
+  const uncertain = attempted && mayHaveTakenEffect(error);
+
+  return (
+    <AlertDialog open onOpenChange={next => { if (!next && !pending) onClose(); }}>
+      <AlertDialogContent data-token-revoke-dialog onCloseAutoFocus={event => { event.preventDefault(); returnFocus(completed.current); }}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("accountAdmin.tokenRevoke.title")}</AlertDialogTitle>
+          <AlertDialogDescription>{t("accountAdmin.tokenRevoke.description")}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <form className="grid gap-3 text-sm" onSubmit={event => { event.preventDefault(); void submit(); }}>
+          <div className="grid gap-1">
+            <span className="text-muted-foreground">{t("accountAdmin.tokenRevoke.target")}</span>
+            <span className="min-w-0 break-words font-medium">{token.label || t("accountAdmin.token.noLabel")}</span>
+            <code className="break-all rounded-md bg-muted px-2 py-1 font-mono text-xs" data-token-revoke-target>{token.tokenId}</code>
+          </div>
+          <div className="grid gap-1">
+            <span className="text-muted-foreground">{t("accountRoles.target.account")}</span>
+            <code className="break-all rounded-md bg-muted px-2 py-1 font-mono text-xs">{accountId}</code>
+          </div>
+          {error && (
+            <AttemptError error={error} onReauthenticate={onReauthenticate}
+              message={isLoginStale(error) || isRequestInProgress(error) ? undefined : describeTokenError(t, error)} />
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>
+            <Button type="submit" variant="destructive" disabled={pending || isTokenNotFound(error)}>
+              {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Ban aria-hidden />}
+              {t(uncertain ? "accountAdmin.retrySame" : "accountAdmin.tokenRevoke.submit")}
+            </Button>
+          </AlertDialogFooter>
+        </form>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

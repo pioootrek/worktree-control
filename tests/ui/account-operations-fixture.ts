@@ -1,7 +1,8 @@
 import {
   projectRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountGetResult, type AccountId, type AccountListResult,
-  type AccountProjectRoles, type AccountSummary, type AccountTokenSummary, type ProjectRole, type RoleChangeResult, type RoleListResult,
+  type AccountProjectRoles, type AccountSummary, type AccountTokenIssueResult, type AccountTokenReceipt, type AccountTokenRevokeResult,
+  type AccountTokenSummary, type ProjectRole, type RoleChangeResult, type RoleListResult,
 } from "../../src/features/account-admin/account-admin-client";
 
 /**
@@ -21,7 +22,10 @@ import {
  * refusal with the effect `committed`, and a replay of its key is refused
  * before replay. A stored role its holder's kind may not be granted (an
  * agent's `maintainer` or `admin`) is still released so it can be revoked,
- * and it gives no authority. The shapes are typed against the
+ * and it gives no authority. An agent token issue revokes every active token
+ * of an active agent and delivers the new token once: like the controller's
+ * secret-safe retention, a replay of its key answers the receipt alone,
+ * without a `token` key. The shapes are typed against the
  * contract through the browser client's re-exports, so a drift fails the
  * typecheck. Real authority, freshness and transport checks are proven by
  * the installed transport tests, not here.
@@ -74,6 +78,8 @@ export interface AccountOperationsFixture {
    * the release decides on it. Not called for a dropped answer.
    */
   beforeRelease: ((call: AccountOperationCall) => void) | null;
+  /** Every token this fixture issued, in order: the secret is kept here only so a test can look for it where it must not be. */
+  issued: Array<{ accountId: string; tokenId: string; token: string }>;
 }
 
 export const SELF_ID = "acct-1";
@@ -85,11 +91,17 @@ const NOW = "2030-01-01T00:00:00.000Z";
 export const LONG_LABEL = `Deployment runner for the nightly release pipeline ${"x".repeat(80)} end`;
 
 export const publicError = (category: string, status: number, reason: string, retry: string, effect: string | null) => ({ status, json: { error: { category, status, reason, retry, effect } } });
-const OPERATIONS = ["account.list", "account.get", "account.create", "account.disable", "role.list", "role.grant", "role.revoke", "admin_role.grant", "admin_role.revoke"];
+const OPERATIONS = [
+  "account.list", "account.get", "account.create", "account.disable", "role.list", "role.grant", "role.revoke", "admin_role.grant", "admin_role.revoke",
+  "account.token_issue", "account.token_revoke",
+];
 const isMutation = (operation: string) => !["account.list", "account.get", "role.list"].includes(operation);
 
+/** A token ID as released: a lowercase UUID; `index` keeps it readable in a test. */
+export const tokenIdOf = (index: number) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
+
 function token(index: number, overrides: Partial<AccountTokenSummary> = {}): AccountTokenSummary {
-  return { tokenId: `tok-${String(index).padStart(2, "0")}`, label: `token ${index}`, status: "active", createdAt: NOW, expiresAt: null, revokedAt: null, ...overrides };
+  return { tokenId: tokenIdOf(index), label: `token ${index}`, status: "active", createdAt: NOW, expiresAt: null, revokedAt: null, ...overrides };
 }
 
 function account(accountId: string, values: Partial<StoredAccount> & Pick<StoredAccount, "kind">): StoredAccount {
@@ -115,7 +127,7 @@ export function accountOperationsFixture(): AccountOperationsFixture {
   for (let index = 1; index <= 19; index += 1) add(account(`user-${String(index).padStart(2, "0")}`, { kind: "human" }));
   return {
     accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(),
-    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true, beforeRelease: null,
+    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true, beforeRelease: null, issued: [],
   };
 }
 
@@ -169,7 +181,8 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
     if (retained) return retained.fingerprint === fingerprint ? retained.answer : publicError("conflict", 409, "idempotency_conflict", "none", "not_started");
   }
   const answer = run(f, operation, body);
-  if (key !== null && answer.status === 200) f.retained.set(`${operation}:${key}`, { fingerprint, answer });
+  // A token issue retains its receipt only: the token is never stored for a replay.
+  if (key !== null && answer.status === 200) f.retained.set(`${operation}:${key}`, { fingerprint, answer: operation === "account.token_issue" ? receiptOnly(answer) : answer });
   if (f.dropAnswers.delete(operation)) return "abort";
   if (answer.status === 200 && isMutation(operation)) f.beforeRelease?.(call);
   // The release decides again: the change committed, but a caller it took the authority from never receives the answer.
@@ -192,6 +205,12 @@ function refusal(f: AccountOperationsFixture, operation: string, body: Record<st
     return managesRoles(f, projectId) ? null : publicError("forbidden", 403, "permission_denied", "none", effect);
   }
   return managesAccounts(f) ? null : publicError("forbidden", 403, "permission_denied", "none", effect);
+}
+
+function receiptOnly(answer: { status: number; json: unknown }): { status: number; json: unknown } {
+  const { accountId, tokenId, expiresAt } = answer.json as AccountTokenReceipt;
+  const json: AccountTokenReceipt = { accountId, tokenId, expiresAt };
+  return { status: answer.status, json };
 }
 
 /** Whether an account of this kind may hold the role: granting checks it, and a stored role of another kind gives no authority. */
@@ -312,6 +331,38 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       const json: RoleChangeResult = {
         projectId: null, accountId: target.accountId, role: "admin", granted, changed, revision: f.adminRevisions.get(target.accountId) ?? "0",
       };
+      return { status: 200, json };
+    }
+    case "account.token_issue": {
+      const target = f.accounts.get(String(body.accountId));
+      if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
+      if (target.kind !== "agent") return publicError("invalid_request", 400, "invalid_token_recipient", "none", "not_started");
+      if (target.status !== "active") return publicError("invalid_request", 400, "account_disabled", "none", "not_started");
+      const expiresAt = typeof body.expiresAt === "string" ? body.expiresAt : null;
+      if (expiresAt !== null && Date.parse(expiresAt) <= Date.now()) return publicError("invalid_request", 400, "invalid_token_expiry", "none", "not_started");
+      const index = 0x100 + f.issued.length;
+      const tokenId = tokenIdOf(index);
+      const secret = `wts_${tokenId}_${index.toString(16).padStart(64, "a")}`;
+      f.issued.push({ accountId: target.accountId, tokenId, token: secret });
+      const label = typeof body.label === "string" ? body.label : "Agent token";
+      const now = new Date().toISOString();
+      const revokedOld = target.tokens.map(entry => (entry.status === "active" ? { ...entry, status: "revoked" as const, revokedAt: now } : entry));
+      const tokens = [{ tokenId, label, status: "active" as const, createdAt: now, expiresAt, revokedAt: null }, ...revokedOld];
+      f.accounts.set(target.accountId, { ...target, tokens: tokens.slice(0, 8), tokensTruncated: target.tokensTruncated || tokens.length > 8 });
+      const json: AccountTokenIssueResult = { accountId: target.accountId, tokenId, expiresAt, token: secret };
+      return { status: 200, json };
+    }
+    case "account.token_revoke": {
+      const target = f.accounts.get(String(body.accountId));
+      if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
+      const known = target.kind === "agent" ? target.tokens.find(entry => entry.tokenId === body.tokenId) : undefined;
+      if (!known) return publicError("not_found", 404, "token_not_found", "none", "not_started");
+      const changed = known.status === "active";
+      if (changed) {
+        const now = new Date().toISOString();
+        f.accounts.set(target.accountId, { ...target, tokens: target.tokens.map(entry => (entry === known ? { ...entry, status: "revoked", revokedAt: now } : entry)) });
+      }
+      const json: AccountTokenRevokeResult = { accountId: target.accountId, tokenId: known.tokenId, changed };
       return { status: 200, json };
     }
   }

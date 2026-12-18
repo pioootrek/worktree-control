@@ -6,10 +6,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, LogOut, RefreshCw, Settings2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, KeyRound, LoaderCircle, LogOut, RefreshCw, Settings2 } from "lucide-react";
 import {
-  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, mayHaveTakenEffect, recipientAccepts,
-  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type ProjectId,
+  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, isRevocableTokenId, isTokenNotFound,
+  mayHaveTakenEffect, recipientAccepts,
+  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type AccountTokenSummary, type ProjectId,
 } from "./account-admin-client";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
 import type { RolesAccess } from "./use-project-roles";
@@ -43,6 +44,22 @@ export function describeRoleChangeError(t: T, error: AccountOperationError | nul
     case "account_disabled": return t("accountRoles.error.accountDisabled");
     case "project_archived": return t("accountRoles.error.projectArchived");
     case "role_limit_reached": return t("accountRoles.error.limit");
+  }
+  if (error?.category === "invalid_request") return t("accountRoles.error.invalid", { reason: error.reason });
+  return undefined;
+}
+
+/**
+ * A refused token issue or revocation in words, or undefined for the shared
+ * descriptions. Each of these was refused before any effect.
+ */
+export function describeTokenError(t: T, error: AccountOperationError | null): string | undefined {
+  if (isTokenNotFound(error)) return t("accountAdmin.tokenRevoke.error.notFound");
+  switch (error?.reason) {
+    case "invalid_token_recipient": return t("accountAdmin.tokenIssue.error.recipient");
+    case "account_disabled": return t("accountAdmin.tokenIssue.error.disabled");
+    case "invalid_token_expiry": return t("accountAdmin.tokenIssue.error.expiry");
+    case "invalid_token_label": return t("accountAdmin.tokenIssue.error.label");
   }
   if (error?.category === "invalid_request") return t("accountRoles.error.invalid", { reason: error.reason });
   return undefined;
@@ -258,7 +275,12 @@ function Roles({ account, onManageProject }: { account: AccountDetail; onManageP
   );
 }
 
-function Tokens({ account }: { account: AccountDetail }) {
+/**
+ * The released token metadata. With `onRevoke` (account-mode administration
+ * only) each active token offers its own revocation, bound to its exact ID;
+ * without it the list is read-only.
+ */
+function Tokens({ account, onRevoke }: { account: AccountDetail; onRevoke?: (token: AccountTokenSummary, trigger: HTMLButtonElement) => void }) {
   const { t, locale } = useI18n();
   if (account.kind === "human") return <p className="text-sm text-muted-foreground">{t("accountAdmin.tokens.human")}</p>;
   return (
@@ -277,6 +299,15 @@ function Tokens({ account }: { account: AccountDetail }) {
                 <span>{token.expiresAt ? t("accountAdmin.token.expires", { at: formatInstant(locale, token.expiresAt) }) : t("accountAdmin.token.noExpiry")}</span>
                 {token.revokedAt && <span>{t("accountAdmin.token.revoked", { at: formatInstant(locale, token.revokedAt) })}</span>}
               </span>
+              {onRevoke && token.status === "active" && isRevocableTokenId(token.tokenId) && (
+                <span>
+                  <Button type="button" variant="outline" size="sm" data-token-revoke={token.tokenId}
+                    aria-label={t("accountAdmin.tokenRevoke.openNamed", { id: token.tokenId })}
+                    onClick={event => onRevoke(token, event.currentTarget)}>
+                    <KeyRound aria-hidden />{t("accountAdmin.tokenRevoke.open")}
+                  </Button>
+                </span>
+              )}
             </li>
           ))}
         </ul>
@@ -296,8 +327,10 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
   actions?: ReactNode;
   /** Opens the project's role management; absent where roles are read-only. */
   onManageProject?: (projectId: ProjectId) => void;
+  /** Opens the revocation of one active token; absent where tokens are read-only. */
+  onRevokeToken?: (token: AccountTokenSummary, trigger: HTMLButtonElement) => void;
   className?: string;
-}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, onManageProject, className }, heading) {
+}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, onManageProject, onRevokeToken, className }, heading) {
   const { t } = useI18n();
   const account = detail.account;
   return (
@@ -332,7 +365,7 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
           {account.status === "disabled" && <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.detail.retained")}</p>}
           <section aria-labelledby="account-tokens-heading" className="grid gap-2">
             <h4 id="account-tokens-heading" className="text-sm font-semibold">{t("accountAdmin.tokens.heading")}</h4>
-            <Tokens account={account} />
+            <Tokens account={account} onRevoke={onRevokeToken} />
           </section>
           {actions}
         </>
