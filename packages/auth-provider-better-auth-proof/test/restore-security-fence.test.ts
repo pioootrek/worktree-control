@@ -9,6 +9,9 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { maintainSecurityFence } from "@/server/bootstrap/security-maintenance";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication-provider-lifetime";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { buildOfflineOperationsRuntime } from "@/server/bootstrap/offline-operations-runtime";
+import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
 import { disableSeededAccount, revokeAgentKnowledgeGrant, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedKnowledgeProject } from "./account-seeds";
@@ -20,13 +23,36 @@ const ip=()=>`203.0.113.${address++}`;
 const cleanup:Array<()=>void>=[];
 afterEach(()=>{vi.useRealTimers();cleanupStrictRoots();for(const remove of cleanup.splice(0))remove();});
 async function fixture() {
-  const f=cliFixture();cleanup.push(f.remove);await f.configure();const principalId=await f.create();
-  await f.run(["enroll","--principal-id",principalId,...f.input({email:HUMAN_EMAIL,name:"Human",password:HUMAN_PASSWORD})]);
+  // Configure, select better-auth with nothing enrolled, then the operator's offline `account enroll` (D3-1d).
+  const f=cliFixture();cleanup.push(f.remove);await f.configure();const principalId=await f.create();await f.enableAccounts();
+  expect(await f.account(["enroll",principalId,...f.input({email:HUMAN_EMAIL,name:"Human",password:HUMAN_PASSWORD})])).toMatchObject({accountId:principalId});
   const open=()=>{
     const store=new SqliteStateStore(f.paths.databasePath);let runtime:AuthenticationProviderRuntime|undefined;
-    const administration=createControllerAuthentication({store,dataDirectory:f.paths.dataDirectory,authentication:new AuthenticationService(store),actor:"local-cli",
+    const authentication=new AuthenticationService(store);
+    const administration=createControllerAuthentication({store,dataDirectory:f.paths.dataDirectory,authentication,actor:"local-cli",
       loadProvider:async input=>{runtime=await loadAuthenticationProvider(input);return runtime;}});
-    const recover=async(password="fixture-restored-password-2")=>{await administration.execute({command:"auth-provider",action:"recover",principalId,input:{newPassword:password}});return runtime!;};
+    /**
+     * The operator's account.recover on THIS lifetime, as `account recover` runs it under the held controller lock:
+     * the offline operations runtime over this administration's accountProviderPort(), then the shared runner.
+     * The provider it loads is this lifetime's one runtime, returned for the sign-in checks.
+     */
+    const recover=async(password="fixture-restored-password-2",factors?:"reset")=>{
+      const lock=acquireControllerLock(f.paths.controllerLockPath);
+      try{
+        const operations=buildOfflineOperationsRuntime({store,controllerLock:lock,activeMode:authentication.mode(),now:Date.now,logs:{controller(){}},
+          requestBudget:new AuthenticationRequestBudget(16,4),
+          projectReads:{placement:{statusSummary:()=>({phase:"stopped",worktreePath:null,startedAt:null})},git:{listTrees:async()=>[],worktreeDirty:async()=>false}},
+          eligibility:{controllerEligible:()=>true,providerSessionEligible:()=>false},accountProvider:administration.accountProviderPort()});
+        if(!operations.supported)throw new Error("The operator needs a supported authentication mode.");
+        const minted=await operations.mintOffline({});
+        if(!minted.ok)throw new Error(`Offline mint refused: ${JSON.stringify(minted.error)}`);
+        const registered=operations.registry.get("account.recover");
+        if(registered?.kind!=="mutation")throw new Error("account.recover is not a registered mutation.");
+        expect(await operations.runner.run(registered,minted.context,{accountId:principalId,newPassword:password,...(factors?{factors}:{})}))
+          .toMatchObject({ok:true,value:{accountId:principalId,revision:expect.stringMatching(/^[0-9a-f]{32}$/)}});
+      }finally{lock.release();}
+      return runtime!;
+    };
     return {store,administration,recover,runtime:()=>runtime!,close:async()=>{await administration.dispose();await store.closeAfterDrain();}};
   };
   return {...f,principalId,open};
@@ -70,7 +96,7 @@ describe("real protected provider restore quarantine",()=>{
     const project=seedKnowledgeProject(current.store,"Restore fixture");
     seedAgentKnowledgeGrant(current.store,agent.id,project.id,["knowledge:read"]);
     await current.store.backup(snapshot);
-    if(edge==="password")await current.administration.execute({command:"auth-provider",action:"recover",principalId:f.principalId,input:{newPassword:"fixture-revoked-password-3",factors:"reset"}});
+    if(edge==="password")await current.recover("fixture-revoked-password-3","reset");
     if(edge==="logout")expect((await browser.call("/sign-out",{body:{}})).status).toBe(200);
     if(edge==="disable")await current.store.admission.run(()=>disableSeededAccount(current.store,human.id));
     if(edge==="grant")revokeAgentKnowledgeGrant(current.store,agent.id,project.id);
@@ -79,9 +105,11 @@ describe("real protected provider restore quarantine",()=>{
     await current.close();copyFileSync(snapshot,f.paths.databasePath);
     expect(()=>f.open()).toThrow(/security_fence/);
     const preflight=maintainSecurityFence(f.paths,{action:"inspect"});
-    const result=maintainSecurityFence(f.paths,{action:"resume",expect:preflight.preflight,mode:"token"});expect(result).toMatchObject({trusted:true,quarantined:true});
+    // The protected resume selects better-auth explicitly: the same-human recovery below is account.recover, which acts only in that mode.
+    const result=maintainSecurityFence(f.paths,{action:"resume",expect:preflight.preflight,mode:"better-auth"});expect(result).toMatchObject({trusted:true,quarantined:true});
     expect(readCommitted(f.paths.databasePath,db=>db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=? OR kind='owner'").all(f.principalId))).toEqual([{id:f.principalId,kind:"human",status:"active"}]);
     expect(readCommitted(f.paths.databasePath,db=>db.prepare("SELECT password FROM authentication_ba_account").all())).toEqual([{password:null}]);
+    expect(readCommitted(f.paths.databasePath,db=>db.prepare("SELECT json_extract(value_json,'$.mode') mode FROM controller_settings WHERE key='authentication'").get())).toEqual({mode:"better-auth"});
     // A resumed database needs the explicit upgrade before an ordinary opening.
     await upgradeFixture(f.paths.databasePath);
     current=f.open();try{
