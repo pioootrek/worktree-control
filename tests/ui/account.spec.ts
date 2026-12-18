@@ -2964,15 +2964,25 @@ test("provider passwords stay out of the serialized page while typing, after a r
   expect(await pageText(page)).not.toContain(secret);
   expect(await persistedText(page)).not.toContain(secret);
 
-  // A new dialog starts empty; closing it with typed passwords empties them as well.
-  await enrollButton(page).click();
-  await expect(password).toHaveValue("");
-  await password.fill(PASSWORD);
-  const closed = await password.elementHandle();
-  await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
-  await expect(dialog).toHaveCount(0);
-  expect(await closed!.evaluate(element => (element as HTMLInputElement).value)).toBe("");
-  await expect(enrollButton(page)).toBeFocused();
+  // A new dialog starts empty; closing it with typed passwords, by Cancel or by Escape, empties both detached inputs as well.
+  for (const closeDialog of [
+    () => dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click(),
+    () => page.keyboard.press("Escape"),
+  ]) {
+    await enrollButton(page).click();
+    await expect(password).toHaveValue("");
+    await expect(repeat).toHaveValue("");
+    await password.fill(PASSWORD);
+    await repeat.fill(PASSWORD);
+    await expect(repeat).toBeFocused();
+    const closed = [await password.elementHandle(), await repeat.elementHandle()];
+    await closeDialog();
+    await expect(dialog).toHaveCount(0);
+    for (const node of closed) {
+      expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
+    }
+    await expect(enrollButton(page)).toBeFocused();
+  }
   expect(await pageText(page)).not.toContain(secret);
   expect(providerCalls(ops, "account.enroll")).toHaveLength(0);
   expect(fixture.errors).toEqual([]);

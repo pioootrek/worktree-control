@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type Ref, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -111,6 +111,21 @@ const PASSWORD_PROBLEMS: Readonly<Record<PasswordProblem, TranslationKey>> = {
   long: "accountAdmin.provider.problem.passwordLong",
   surrogate: "accountAdmin.provider.problem.passwordSurrogate",
 };
+/**
+ * The callback ref of one password input: it follows whichever node React attaches and, as React detaches that node (the
+ * dialog closing, or the portal replacing its content), empties the node's live value in the same commit. A ref captured
+ * once by the dialog would not do: its content renders in a portal that mounts a render later, so at the dialog's own
+ * mount the inputs do not exist yet. Kept stable by the caller, so React does not detach the node on an ordinary render.
+ */
+function secretInputRef(target: RefObject<HTMLInputElement | null>, node: HTMLInputElement | null): (() => void) | undefined {
+  target.current = node;
+  if (!node) return undefined;
+  return () => {
+    node.value = "";
+    if (target.current === node) target.current = null;
+  };
+}
+
 /** A server refusal that concerns one field: that field is marked invalid together with the attempt's error. */
 const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" | "password">>> = {
   invalid_email: "email", email_in_use: "email", invalid_name: "name", invalid_password: "password",
@@ -199,14 +214,12 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   const repeatInput = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
 
+  // Detaching a password input empties it during the unmount commit itself, whichever way the dialog closes.
+  const passwordNode = useCallback((node: HTMLInputElement | null) => secretInputRef(passwordInput, node), []);
+  const repeatNode = useCallback((node: HTMLInputElement | null) => secretInputRef(repeatInput, node), []);
+
   /** Empty the live values of the uncontrolled password inputs, which React never resets itself. */
   const emptySecretInputs = () => { for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = ""; };
-  // Empty the nodes captured while mounted, during the unmount commit itself: refs may already be detached by then, and a
-  // passive cleanup could run after something else has read the closed dialog's inputs.
-  useLayoutEffect(() => {
-    const inputs = [passwordInput.current, repeatInput.current];
-    return () => { for (const input of inputs) if (input) input.value = ""; };
-  }, []);
   // A hidden page may be kept for Back and Forward: drop the password (and the dialog) before it is stored.
   useEffect(() => {
     const hide = () => flushSync(() => {
@@ -328,7 +341,8 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
     /** The value of a controlled field, or a secret field's typed text, which is never rendered back into it. */
     value: string;
     onChange: (value: string) => void;
-    inputRef: RefObject<HTMLInputElement | null>;
+    /** A secret field's is a stable callback ref that empties the node it detaches. */
+    inputRef: Ref<HTMLInputElement>;
     help?: string;
     secret?: boolean;
   }) => {
@@ -391,12 +405,12 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
             onChange: value => edit(() => setName(value)),
           })}
           {field({
-            id: "password", label: enrolling ? "accountAdmin.provider.password" : "accountAdmin.provider.newPassword", value: password, inputRef: passwordInput,
+            id: "password", label: enrolling ? "accountAdmin.provider.password" : "accountAdmin.provider.newPassword", value: password, inputRef: passwordNode,
             help: t("accountAdmin.provider.passwordHelp", { min: PASSWORD_MIN, max: PASSWORD_MAX }), secret: true,
             onChange: value => edit(() => setPassword(value)),
           })}
           {/* Repeating is checked here only; it is not part of the request, so it never changes the key. */}
-          {field({ id: "repeat", label: "accountAdmin.provider.repeat", value: repeat, inputRef: repeatInput, secret: true, onChange: setRepeat })}
+          {field({ id: "repeat", label: "accountAdmin.provider.repeat", value: repeat, inputRef: repeatNode, secret: true, onChange: setRepeat })}
           <Button type="button" variant="ghost" size="sm" className="w-fit" aria-pressed={reveal} disabled={pending}
             aria-controls={`${ids}-password ${ids}-repeat`} onClick={() => setReveal(current => !current)} data-provider-reveal>
             <Eye aria-hidden />{t("accountAdmin.provider.reveal")}
