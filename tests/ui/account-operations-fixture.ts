@@ -17,13 +17,17 @@ import {
  * project's maintainer. A project is visible to an admin and to any holder of
  * a role on it; an invisible one answers `not_found`/`resource_not_found`
  * before any permission check, as the controller masks it. A role mutation is
- * decided again before its answer is released: a caller that lost the
- * authority by its own change (a self-demotion or self-revocation) gets the
+ * decided again before its answer is released, and so is a token issue or
+ * revocation, as the controller's release admits every mutation again: a
+ * caller that lost the authority, by its own change (a self-demotion or
+ * self-revocation) or another administrator's before the release, gets the
  * refusal with the effect `committed`, and a replay of its key is refused
  * before replay. A stored role its holder's kind may not be granted (an
  * agent's `maintainer` or `admin`) is still released so it can be revoked,
  * and it gives no authority. An agent token issue revokes every active token
- * of an active agent and delivers the new token once: like the controller's
+ * of an active agent (a disabled one is `conflict`/`account_disabled`, 409,
+ * before any effect, as `account-tokens.ts` refuses it) and delivers the new
+ * token once: like the controller's
  * secret-safe retention, a replay of its key answers the receipt alone,
  * without a `token` key. The shapes are typed against the
  * contract through the browser client's re-exports, so a drift fails the
@@ -61,15 +65,23 @@ export interface AccountOperationsFixture {
   created: number;
   /** Operations whose next answer is committed and retained, then lost: the connection drops before the reply. */
   dropAnswers: Set<string>;
+  /**
+   * Operations whose next keyed call meets an earlier delivery of the same key
+   * still running at the controller: that delivery commits and retains its
+   * result (as `dropAnswers` does, its own answer reaching no one), and this
+   * call answers `conflict`/`request_in_progress`, 409, effect `not_started`,
+   * as the runner reports a `started` record.
+   */
+  inProgressAnswers: Set<string>;
   /** Role revision per project; absent is `0`. */
   projectRevisions: Map<string, string>;
   /** Admin-role revision per account; absent is `0`. */
   adminRevisions: Map<string, string>;
   revisions: number;
   /**
-   * Decide again before releasing a role mutation's answer, as the controller
-   * does (default). Off, a committed self-revocation answers 200 and only the
-   * next read is refused: a control for the released-result path.
+   * Decide again before releasing a role or token mutation's answer, as the
+   * controller does (default). Off, a committed self-revocation answers 200
+   * and only the next read is refused: a control for the released-result path.
    */
   releaseChecks: boolean;
   /**
@@ -96,6 +108,8 @@ const OPERATIONS = [
   "account.token_issue", "account.token_revoke",
 ];
 const isMutation = (operation: string) => !["account.list", "account.get", "role.list"].includes(operation);
+/** Mutations whose release this fixture decides again: role, administrator-role and token changes. */
+const rechecksRelease = (operation: string) => isMutation(operation) && /^(role|admin_role)\.|^account\.token_/.test(operation);
 
 /** A token ID as released: a lowercase UUID; `index` keeps it readable in a test. */
 export const tokenIdOf = (index: number) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
@@ -126,7 +140,7 @@ export function accountOperationsFixture(): AccountOperationsFixture {
   add(account("human-reader", { kind: "human", enrollment: "absent", roles: { installation: [], projects: [{ projectId: project, roles: ["reader"] }] } }));
   for (let index = 1; index <= 19; index += 1) add(account(`user-${String(index).padStart(2, "0")}`, { kind: "human" }));
   return {
-    accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(),
+    accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(), inProgressAnswers: new Set(),
     projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0, releaseChecks: true, beforeRelease: null, issued: [],
   };
 }
@@ -184,9 +198,10 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   // A token issue retains its receipt only: the token is never stored for a replay.
   if (key !== null && answer.status === 200) f.retained.set(`${operation}:${key}`, { fingerprint, answer: operation === "account.token_issue" ? receiptOnly(answer) : answer });
   if (f.dropAnswers.delete(operation)) return "abort";
+  if (key !== null && f.inProgressAnswers.delete(operation)) return publicError("conflict", 409, "request_in_progress", "none", "not_started");
   if (answer.status === 200 && isMutation(operation)) f.beforeRelease?.(call);
   // The release decides again: the change committed, but a caller it took the authority from never receives the answer.
-  if (f.releaseChecks && answer.status === 200 && (operation.startsWith("role.") || operation.startsWith("admin_role.")) && isMutation(operation)) {
+  if (f.releaseChecks && answer.status === 200 && rechecksRelease(operation)) {
     const released = refusal(f, operation, body, "committed");
     if (released) return released;
   }
@@ -337,7 +352,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       const target = f.accounts.get(String(body.accountId));
       if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
       if (target.kind !== "agent") return publicError("invalid_request", 400, "invalid_token_recipient", "none", "not_started");
-      if (target.status !== "active") return publicError("invalid_request", 400, "account_disabled", "none", "not_started");
+      if (target.status !== "active") return publicError("conflict", 409, "account_disabled", "none", "not_started");
       const expiresAt = typeof body.expiresAt === "string" ? body.expiresAt : null;
       if (expiresAt !== null && Date.parse(expiresAt) <= Date.now()) return publicError("invalid_request", 400, "invalid_token_expiry", "none", "not_started");
       const index = 0x100 + f.issued.length;
