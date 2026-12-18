@@ -1,7 +1,6 @@
 import type { DatabaseAdmission } from "../../database-admission";
 import type { Principal } from "../identity";
 import type { AuthenticationService } from "./authentication-service";
-import type { AuthenticationProviderRuntime } from "./provider-runtime";
 import { parseProviderAdminCommand, ProviderAdminError, providerAdminFailure, type ProviderConfigurationInput } from "./provider-admin-commands";
 
 /** Private persisted material. Never serialize through a transport. */
@@ -17,7 +16,6 @@ export interface ProviderAdministrationRuntime {
   state(): ProviderMaintenanceState;
   factorResetSupport?(): "not_loaded" | "supported" | "unsupported";
   configurationRestartRequired(current: ProviderConfiguration | null): boolean;
-  get(current: ProviderConfiguration): Promise<AuthenticationProviderRuntime>;
 }
 /**
  * Per-principal reads only. Accounts are created, listed and disabled by the
@@ -30,7 +28,11 @@ export interface ProviderAdministrationIdentity {
   hasProviderData(): boolean;
 }
 
-/** Shared local-operator workflow. Only short synchronous phases hold core admission. */
+/**
+ * Shared local-operator workflow: status and configuration only. Only short
+ * synchronous phases hold core admission, and nothing here loads the provider:
+ * account enrollment and recovery are account.enroll and account.recover (D3-1d).
+ */
 export class ProviderAdminApplication {
   constructor(private readonly deps: {
     admission: DatabaseAdmission; authentication: AuthenticationService;
@@ -59,24 +61,10 @@ export class ProviderAdminApplication {
           recovery: { password: "protected-local", factors: "preserve-by-default", reset: d.runtime.factorResetSupport?.() ?? "not_loaded" },
           productionAccountModeAvailable: d.productionAccountModeAvailable?.() ?? false, ...(principal ? { principal } : {}) };
       });
-      if (request.action === "configure") return await phase(() => {
+      return await phase(() => {
         d.configuration.configure(request.input, d.identity.hasProviderData());
         return { configured: true, configurationRestartRequired: d.runtime.configurationRestartRequired(d.configuration.read()) };
       });
-      const material = await phase(() => {
-        const current = d.configuration.read();
-        if (!current) throw new ProviderAdminError("configuration_missing");
-        if (d.runtime.configurationRestartRequired(current)) throw new ProviderAdminError("provider_configuration_restart_required");
-        return current;
-      });
-      // Import, readiness and account effects must never upgrade a core participant.
-      const runtime = await d.runtime.get(material);
-      if (request.action === "enroll") await runtime.provisionLocal({ principalId: request.principalId, ...request.input, actor: d.actor });
-      else {
-        const reset = await runtime.recoverLocal({ principalId: request.principalId, ...request.input, actor: d.actor });
-        return { principalId: request.principalId, recovered: true, ...(reset ? { factors: "reset", removed: reset } : {}) };
-      }
-      return { principalId: request.principalId, enrolled: true };
     } catch (error) { throw providerAdminFailure(error); }
   }
 }

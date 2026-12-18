@@ -1,12 +1,16 @@
+import * as fs from "node:fs";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { isProviderCommandArgs, parseProviderArguments, providerCommandFromArgs, readProviderStdin } from "./auth-provider-input";
 import { FileProviderConfiguration, decodeProviderJson } from "../server/authentication-provider-configuration";
 import { parseProviderAdminCommand } from "../server/modules/authentication";
 import { readPrivateBoundedFile } from "../server/private-storage";
+
+// A spyable namespace, so a refusal can prove it never touched a private input file.
+vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
 const roots: string[] = [];
 const fixture = () => {
@@ -16,7 +20,8 @@ const fixture = () => {
   const input = { module: entry, origin: "https://controller.test", signingSecret: { kind: "generate" as const } };
   return { root, entry, path, file, input };
 };
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const configuration = { module: "/opt/provider/better-auth.mjs", origin: "https://controller.test", signingSecret: { kind: "generate" } };
+afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe("protected provider input", () => {
   it.each([
@@ -44,14 +49,18 @@ describe("protected provider input", () => {
   });
 
   it("reads one bounded strict UTF-8 JSON value and rejects injected IPC authority", async () => {
-    const input = { email: "owner@fixture.invalid", name: "Owner", password: "password-sentinel-123" };
-    expect(await providerCommandFromArgs(["provider", "enroll", "--principal-id", "opaque-owner", "--input-stdin"],
-      Readable.from([Buffer.from(JSON.stringify(input))]))).toEqual({ command: "auth-provider", action: "enroll", principalId: "opaque-owner", input });
+    const input = configuration;
+    expect(await providerCommandFromArgs(["provider", "configure", "--input-stdin"],
+      Readable.from([Buffer.from(JSON.stringify(input))]))).toEqual({ command: "auth-provider", action: "configure", input });
+    await expect(providerCommandFromArgs(["provider", "configure", "--principal-id", "p", "--input-stdin"],
+      Readable.from([Buffer.from(JSON.stringify(input))]))).rejects.toMatchObject({ code: "invalid_input" });
     for (const bytes of [Buffer.from("{}{}"), Buffer.from([0xff]), Buffer.alloc(8193, 32)]) {
       expect(() => decodeProviderJson(bytes)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
     }
-    for (const extra of ["actor", "role", "subject", "faultInjection", "credentialId", "mode"]) {
-      expect(() => parseProviderAdminCommand({ command: "auth-provider", action: "enroll", principalId: "owner", input, [extra]: "sentinel" }))
+    for (const extra of ["actor", "role", "subject", "faultInjection", "credentialId", "mode", "principalId"]) {
+      expect(() => parseProviderAdminCommand({ command: "auth-provider", action: "configure", input, [extra]: "sentinel" }))
+        .toThrowError(expect.objectContaining({ code: "invalid_input" }));
+      expect(() => parseProviderAdminCommand({ command: "auth-provider", action: "configure", input: { ...input, [extra]: "sentinel" } }))
         .toThrowError(expect.objectContaining({ code: "invalid_input" }));
     }
     const held = new PassThrough();
@@ -63,7 +72,7 @@ describe("protected provider input", () => {
     let reads = 0;
     const terminal = Object.assign(new Readable({ read() { reads++; } }), { isTTY: true });
     try {
-      await expect(providerCommandFromArgs(["provider", "enroll", "--principal-id", "owner", "--input-stdin"], terminal))
+      await expect(providerCommandFromArgs(["provider", "configure", "--input-stdin"], terminal))
         .rejects.toMatchObject({ code: "invalid_input" });
       expect(reads).toBe(0);
       expect(terminal.listenerCount("data")).toBe(0);
@@ -77,12 +86,13 @@ describe("protected provider input", () => {
     mkdirSync(privateRoot, { mode: 0o700 }); mkdirSync(otherRoot, { mode: 0o700 });
     mkdirSync(join(otherRoot, "dir"), { mode: 0o700 }); mkdirSync(join(otherRoot, ".git"));
     writeFileSync(join(privateRoot, "input.json"), "{}", { mode: 0o600 });
-    writeFileSync(join(otherRoot, "input.json"), '{"newPassword":"sentinel-hidden-by-alias"}', { mode: 0o600 });
+    // A valid configuration body, so only the private-file check can refuse it.
+    writeFileSync(join(otherRoot, "input.json"), JSON.stringify({ ...configuration, module: "/opt/sentinel-hidden-by-alias.mjs" }), { mode: 0o600 });
     symlinkSync(join(otherRoot, "dir"), join(privateRoot, "link"));
     const path = `${privateRoot}/link/../input.json`;
     expect(readFileSync(path, "utf8")).toContain("sentinel-hidden-by-alias");
     expect(() => readPrivateBoundedFile(path, 8192)).toThrow();
-    await expect(providerCommandFromArgs(["provider", "recover", "--principal-id", "owner", "--input-file", path]))
+    await expect(providerCommandFromArgs(["provider", "configure", "--input-file", path]))
       .rejects.toMatchObject({ code: "invalid_input" });
   });
 
@@ -192,12 +202,85 @@ describe("retired provider access actions (D3-1b, dispositions 11.29 to 11.34)",
   });
 });
 
-describe("protected recovery factor choice", () => {
-  it.each([undefined, "preserve", "reset"])("accepts only an explicit private factor choice %s", factors => {
-    const input = { newPassword: "fixture-private-recovery-password", ...(factors ? { factors } : {}) };
-    expect(parseProviderAdminCommand({ command: "auth-provider", action: "recover", principalId: "human", input })).toMatchObject({ input });
+describe("retired provider enrollment and recovery (D3-1d)", () => {
+  const enrollment = { email: "owner@fixture.invalid", name: "Owner", password: "password-sentinel-123" };
+  const recovery = { newPassword: "fixture-private-recovery-password" };
+  /** The former CLI forms, each with input its retired action accepted, and the aliases that must not exist. */
+  const cases: Array<{ args: string[]; body: unknown }> = [
+    { args: ["provider", "enroll", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "--principal-id", "p", "--input-stdin"], body: recovery },
+    { args: ["provider", "recover", "--principal-id", "p", "--input-stdin"], body: { ...recovery, factors: "preserve" } },
+    { args: ["provider", "recover", "--principal-id", "p", "--input-stdin"], body: { ...recovery, factors: "reset" } },
+    { args: ["--data-dir", "/private/data", "provider", "enroll", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "--input-stdin", "--principal-id", "p", "--state-dir", "/private/state"], body: recovery },
+    { args: ["provider", "enroll", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "--input-stdin"], body: recovery },
+    { args: ["provider", "enroll", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "p", "--input-stdin"], body: recovery },
+    { args: ["provider", "account", "enroll", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "account", "recover", "p", "--input-stdin"], body: recovery },
+    { args: ["provider", "enrollment", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recovery", "--principal-id", "p", "--input-stdin"], body: recovery },
+    { args: ["provider", "enrol", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "account.enroll", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "account.recover", "--principal-id", "p", "--input-stdin"], body: recovery },
+  ];
+  it.each(cases)("refuses $args as an unknown action before reading stdin", async ({ args, body }) => {
+    expect(isProviderCommandArgs(args)).toBe(true);
+    expect(() => parseProviderArguments(args)).toThrowError(expect.objectContaining({ name: "ProviderAdminError", code: "invalid_input" }));
+    let reads = 0;
+    const input = new Readable({ read() { reads++; this.push(JSON.stringify(body)); this.push(null); } });
+    try {
+      await expect(providerCommandFromArgs(args, input)).rejects.toMatchObject({ name: "ProviderAdminError", code: "invalid_input" });
+      expect(reads).toBe(0);
+      expect(input.listenerCount("data")).toBe(0);
+      expect(input.readableFlowing).toBeNull();
+    } finally { input.destroy(); }
   });
-  it.each([true, false, 1, null, "true", "all", {}, []])("rejects a freeform reset choice %s", factors => {
-    expect(() => parseProviderAdminCommand({ command: "auth-provider", action: "recover", principalId: "human", input: { newPassword: "fixture-private-password", factors } })).toThrow();
+
+  it.each([
+    { action: "enroll", body: enrollment, principal: true }, { action: "recover", body: recovery, principal: true },
+    { action: "recover", body: { ...recovery, factors: "reset" }, principal: true },
+    { action: "enroll", body: enrollment, principal: false }, { action: "recover", body: recovery, principal: false },
+  ])("refuses $action --input-file before touching the private file (principal $principal)", async ({ action, body, principal }) => {
+    const { root } = fixture(), path = join(root, "input.json");
+    writeFileSync(path, JSON.stringify(body), { mode: 0o600 });
+    // The file itself is readable: only the action refuses it.
+    expect(decodeProviderJson(readPrivateBoundedFile(path, 8192))).toEqual(body);
+    const lstat = vi.spyOn(fs, "lstatSync"), open = vi.spyOn(fs, "openSync");
+    const touched = () => [...lstat.mock.calls, ...open.mock.calls].filter(([target]) => target === path).length;
+    await expect(providerCommandFromArgs(["provider", action, ...(principal ? ["--principal-id", "p"] : []), "--input-file", path]))
+      .rejects.toMatchObject({ name: "ProviderAdminError", code: "invalid_input" });
+    expect(touched()).toBe(0);
+    // Positive control: the same spies observe the retained configure reading its private file.
+    writeFileSync(path, JSON.stringify(configuration), { mode: 0o600 });
+    expect(await providerCommandFromArgs(["provider", "configure", "--input-file", path])).toEqual({ command: "auth-provider", action: "configure", input: configuration });
+    expect(touched()).toBeGreaterThan(0);
+  });
+
+  it("still reads stdin for configure and keeps status free of input (positive controls)", async () => {
+    let reads = 0;
+    const input = new Readable({ read() { reads++; this.push(JSON.stringify(configuration)); this.push(null); } });
+    expect(await providerCommandFromArgs(["provider", "configure", "--input-stdin"], input)).toEqual({ command: "auth-provider", action: "configure", input: configuration });
+    expect(reads).toBeGreaterThan(0);
+    expect(await providerCommandFromArgs(["provider", "status", "--principal-id", "p"])).toEqual({ command: "auth-provider", action: "status", principalId: "p" });
+    expect(() => parseProviderArguments(["provider", "status", "--input-stdin"])).toThrowError(expect.objectContaining({ code: "invalid_input" }));
+  });
+
+  it.each([
+    { command: "auth-provider", action: "enroll", principalId: "p", input: enrollment },
+    { command: "auth-provider", action: "recover", principalId: "p", input: recovery },
+    { command: "auth-provider", action: "recover", principalId: "p", input: { ...recovery, factors: "preserve" } },
+    { command: "auth-provider", action: "recover", principalId: "p", input: { ...recovery, factors: "reset" } },
+    { command: "auth-provider", action: "enroll", principalId: "p" },
+    { command: "auth-provider", action: "recover", principalId: "p" },
+    { command: "auth-provider", action: "enroll", input: { accountId: "p", ...enrollment } },
+    { command: "auth-provider", action: "recover", input: { accountId: "p", ...recovery } },
+    { command: "auth-provider", action: "account.enroll", input: { accountId: "p", ...enrollment } },
+    { command: "auth-provider", action: "account.recover", input: { accountId: "p", ...recovery } },
+    { command: "auth-provider", action: "account-enroll", principalId: "p", input: enrollment },
+    { command: "auth-provider", action: "account-recover", principalId: "p", input: recovery },
+  ])("refuses the retired or alias body %j at the shared parser (CLI, admin socket and offline alike)", body => {
+    expect(() => parseProviderAdminCommand(body)).toThrowError(expect.objectContaining({ name: "ProviderAdminError", code: "invalid_input" }));
   });
 });

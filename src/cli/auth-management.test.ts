@@ -1,8 +1,8 @@
 import { unmanagedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
+import { Readable } from "node:stream";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -105,6 +105,81 @@ describe("auth administration CLI", () => {
       expect(() => authenticateOfflineActor(store, "pairing")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("retired auth provider enroll and recover (D3-1d)", () => {
+  const enrollment = { email: "owner@fixture.invalid", name: "Owner", password: "password-sentinel-123" };
+  const recovery = { newPassword: "fixture-private-recovery-password", factors: "reset" };
+  const configuration = { module: "/opt/provider/better-auth.mjs", origin: "https://controller.test", signingSecret: { kind: "generate" } };
+  const forms: Array<{ args: string[]; body: unknown }> = [
+    { args: ["provider", "enroll", "--principal-id", "p", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "--principal-id", "p", "--input-stdin"], body: recovery },
+    { args: ["provider", "enroll", "--input-stdin"], body: enrollment },
+    { args: ["provider", "recover", "p", "--input-stdin"], body: recovery },
+  ];
+  const stdin = (body: unknown) => {
+    const counter = { reads: 0 };
+    const input = new Readable({ read() { counter.reads++; this.push(JSON.stringify(body)); this.push(null); } });
+    return { input, counter };
+  };
+  const refuses = async (args: string[], body: unknown, appPaths: ReturnType<typeof paths>) => {
+    const { input, counter } = stdin(body), output: string[] = [];
+    try {
+      await expect(runAuthCommand(args, appPaths, { input, write: line => output.push(line) }))
+        .rejects.toMatchObject({ name: "ProviderAdminError", code: "invalid_input" });
+      expect(counter.reads).toBe(0);
+      expect(input.listenerCount("data")).toBe(0);
+      expect(output).toEqual([]);
+    } finally { input.destroy(); }
+  };
+
+  it.each(forms)("refuses $args offline before reading input, taking the lock or opening the database", async ({ args, body }) => {
+    const appPaths = paths();
+    await refuses(args, body, appPaths);
+    expect(existsSync(appPaths.controllerLockPath)).toBe(false);
+    expect(existsSync(appPaths.databasePath)).toBe(false);
+  });
+
+  it("refuses --input-file forms before touching the file or the database", async () => {
+    const appPaths = paths(), root = directories.at(-1)!, file = join(root, "input.json");
+    writeFileSync(file, JSON.stringify(enrollment), { mode: 0o600 });
+    for (const action of ["enroll", "recover"]) await refuses(["provider", action, "--principal-id", "p", "--input-file", file], {}, appPaths);
+    expect(existsSync(appPaths.controllerLockPath)).toBe(false);
+    expect(existsSync(appPaths.databasePath)).toBe(false);
+  });
+
+  it("serves the retained status offline (positive control: it takes ownership and opens the database)", async () => {
+    const appPaths = paths();
+    expect(await run(["provider", "status"], appPaths)).toMatchObject({ configuration: "missing", maintenance: "not_loaded" });
+    expect(existsSync(appPaths.databasePath)).toBe(true);
+  });
+
+  it("never reaches a running controller's admin socket, while status and configure still do", async () => {
+    const appPaths = paths();
+    const lock = acquireControllerLock(appPaths.controllerLockPath);
+    try {
+      const requests: unknown[] = [];
+      const admin = await listenAdminSocket(appPaths.adminSocketPath, (body) => { requests.push(body); return { ok: true }; });
+      try {
+        for (const { args, body } of forms) await refuses(args, body, appPaths);
+        expect(requests).toEqual([]);
+        // Positive controls through the same lock, socket and input reader.
+        expect(await run(["provider", "status", "--principal-id", "p"], appPaths)).toEqual({ ok: true });
+        const { input, counter } = stdin(configuration), output: string[] = [];
+        await runAuthCommand(["provider", "configure", "--input-stdin"], appPaths, { input, write: line => output.push(line) });
+        expect(counter.reads).toBeGreaterThan(0);
+        expect(output.map(line => JSON.parse(line))).toEqual([{ ok: true }]);
+        expect(requests).toEqual([
+          { command: "auth-provider", action: "status", principalId: "p" },
+          { command: "auth-provider", action: "configure", input: configuration },
+        ]);
+      } finally {
+        await admin.close();
+      }
+    } finally {
+      lock.release();
     }
   });
 });

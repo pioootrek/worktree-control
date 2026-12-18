@@ -12,8 +12,6 @@ export const providerConfigurationInputSchema = z.object({
   ]),
 }).strict();
 export type ProviderConfigurationInput = z.infer<typeof providerConfigurationInputSchema>;
-export const providerEnrollmentInputSchema = z.object({ email: text, name: text, password: text }).strict();
-export const providerRecoveryInputSchema = z.object({ newPassword: text, factors: z.enum(["preserve", "reset"]).optional() }).strict();
 const command = z.literal("auth-provider");
 /**
  * The protected provider maintenance actions. Owner creation and the human
@@ -21,14 +19,14 @@ const command = z.literal("auth-provider");
  * only by the shared account operations. The Knowledge and runtime access
  * list, set and revoke actions are retired (D3-1b, dispositions 11.29 to
  * 11.34): project roles are administered only by role.list, role.grant and
- * role.revoke. A body naming a retired action is invalid input like any other
- * unknown action, with no alias to its replacement.
+ * role.revoke. The enroll and recover actions are retired (D3-1d): a human
+ * account is enrolled and recovered only by account.enroll and
+ * account.recover. A body naming a retired action is invalid input like any
+ * other unknown action, with no alias to its replacement.
  */
 const commandSchema = z.discriminatedUnion("action", [
   z.object({ command, action: z.literal("status"), principalId: text.optional() }).strict(),
   z.object({ command, action: z.literal("configure"), input: providerConfigurationInputSchema }).strict(),
-  z.object({ command, action: z.literal("enroll"), principalId: text, input: providerEnrollmentInputSchema }).strict(),
-  z.object({ command, action: z.literal("recover"), principalId: text, input: providerRecoveryInputSchema }).strict(),
 ]);
 export type ProviderAdminCommand = z.infer<typeof commandSchema>;
 
