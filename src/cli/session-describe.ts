@@ -528,8 +528,12 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
  *   offline `AuthenticationService` and the CLI audit actor on this store),
  *   built only for these operations, and its account provider port is the
  *   runtime's. The runner keeps its decision, the key refusal without
- *   retention, its timeout and its refusals; the provider work runs inside the
- *   runner's admitted effect.
+ *   retention, its timeout and its refusals. The work is the runner's provider
+ *   effect, not an admitted one: it runs outside core admission, and the
+ *   provider writes on its exclusive connection borrow, where its `commit()`
+ *   and `recheck()` decide through the runtime's provider decision seam (the
+ *   borrow excludes core admission). Only the runner's delivery, after the
+ *   effect, runs in an admitted phase.
  * - Nothing is written while the administration and the store are still open.
  *   The runner's one delivery (`commit` or `refuse`) records the answer; the
  *   administration is disposed, then the store closed and both owner locks

@@ -139,9 +139,12 @@ describe("CLI help and version", () => {
     const start = lines.findIndex((text) => text.startsWith("  account "));
     const account = lines.slice(start, lines.findIndex((text) => text.startsWith("  role "))).join(" ");
     for (const text of ["enroll|recover ACCOUNT_ID (--input-stdin | --input-file ABSOLUTE_PATH) [--idempotency-key KEY]", "never arguments or a terminal",
-      "enroll {email, name, password}", "recover {newPassword, factors?:", "preserve|reset", "no accountId", "prints {accountId, revision}"]) {
+      "enroll {email, name, password}", "recover {newPassword, factors?:", "preserve|reset", "no accountId", "prints {accountId, revision}",
+      "password 12 to 256 UTF-16 code units (never trimmed)"]) {
       expect(account).toContain(text);
     }
+    // The length is counted the way the operation's input parse counts it, never as characters or bytes.
+    expect(account).not.toMatch(/256 (characters|bytes)/);
     // Parsed forms only: a help-listed verb that the parser refuses would be a broken promise.
     expect(parseAccountCommand(["enroll", "a", "--input-stdin"])).toEqual({ operation: "account.enroll", input: { accountId: "a" }, source: { kind: "stdin" } });
     expect(parseAccountCommand(["recover", "a", "--input-file", "/p", "--idempotency-key", "k"]))
