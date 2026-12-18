@@ -2,6 +2,7 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { LEGACY_INSTALLATION_ACTOR, LEGACY_OWNER_CEILING, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,11 +75,14 @@ describe("Knowledge role migration and persistence", () => {
     const target = { principalId: f.owner, projectId: f.project.id };
     const backup = join(f.root, "backup");
     try {
-      // The owner's role as the owner session wrote it (the identity service gives roles to agents only now); its revocation through the service.
+      // The owner's role as the owner session wrote it; its revocation by the installation actor through the store writer (the
+      // identity service's role administration was removed in D3-1b, and the legacy row stays the one the upgrade then resets).
       const reader = { ...target, role: "reader" as const, revision: 1, updatedAt: new Date().toISOString(), revokedAt: null };
       expect(f.store.saveKnowledgeRoleBinding(reader, 0, f.owner)).toBe(true);
       expect(f.store.saveKnowledgeRoleBinding({ ...reader, role: "manager", revision: 1 }, 0, f.owner)).toBe(false);
-      new IdentityService(f.store, undefined, undefined, undefined, TRUSTED_INSTALLATION).revokeKnowledgeRole({ ...target, expectedRevision: 1 }, LEGACY_INSTALLATION_ACTOR);
+      const installation = legacyKnowledgeAccess(f.store, new IdentityService(f.store, undefined, undefined, undefined, TRUSTED_INSTALLATION), LEGACY_INSTALLATION_ACTOR);
+      expect(() => installation.revokeRole(target.principalId, target.projectId, 0)).toThrow("Stale");
+      expect(installation.revokeRole(target.principalId, target.projectId, 1)).toMatchObject({ role: "reader", revision: 2, revokedAt: expect.any(String) });
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");

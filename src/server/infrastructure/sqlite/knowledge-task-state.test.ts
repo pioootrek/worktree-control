@@ -42,7 +42,7 @@ function setup() {
   const current = () => call<KnowledgeTask>("task", { taskId: task.id });
   const write = (state: TaskStateInput, extra: Record<string, unknown> = {}, who = agent) =>
     call<KnowledgeMutationResult<{ task: KnowledgeTask; state: TaskCurrentState }>>("update_task_state", { taskId: task.id, expectedRevision: current().revision, idempotencyKey: `state-${current().revision}`, state, ...extra }, who);
-  return { path, store, identity, authentication: accounts.authentication, installation, agent, readOnly, project, service, changed, call, task, read, current, write };
+  return { path, store, identity, authentication: accounts.authentication, installation, legacy: accounts.legacy, agent, readOnly, project, service, changed, call, task, read, current, write };
 }
 
 function mergedNotDeployed(evidence: string[] = []): TaskStateInput & { blockers: Extract<TaskStateInput["blockers"], unknown[]> } {
@@ -113,7 +113,7 @@ describe("task current state", () => {
     f.write({ ...mergedNotDeployed(), outcome: { known: true, text: "Result", sources: [{ kind: "reply", id: reply.id, revision: reply.revision }] } });
     expect(f.read(f.readOnly).replyThreadIds).toEqual({ [reply.id]: thread.id });
     const otherProject = f.identity.createKnowledgeProject({ name: "Other project" }, f.installation);
-    f.identity.setKnowledgeGrant({ principalId: f.readOnly.principalId, projectId: otherProject.id, permissions: ["knowledge:read"] }, f.installation);
+    f.legacy.grant(f.readOnly.principalId, otherProject.id, ["knowledge:read"]);
     expect(() => f.service.execute({ operation: "task_state", input: { projectId: otherProject.id, taskId: f.task.id } }, f.readOnly))
       .toThrowError(expect.objectContaining({ code: "not_found" }));
   });

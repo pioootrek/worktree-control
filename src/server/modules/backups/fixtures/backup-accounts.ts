@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { legacyKnowledgeAccess, type LegacyKnowledgeAccess } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgePermission } from "@/server/modules/identity";
 
@@ -13,8 +14,11 @@ import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPri
  *   its installation token, generated once and authenticated by the
  *   authentication service;
  * - agent accounts from the `account.create` store writer, attributed to the
- *   reserved local operator as the account operation records it, with grants
- *   and tokens set by the installation actor through the identity service;
+ *   reserved local operator as the account operation records it, with tokens
+ *   issued by the installation actor through the identity service and legacy
+ *   Knowledge grants written by the same actor through the store writer
+ *   ({@link legacyKnowledgeAccess}: the grant administration was removed in
+ *   D3-1b);
  * - account disable through the `account.disable` store writer, which revokes
  *   every active token of the account.
  *
@@ -32,6 +36,8 @@ export interface TokenModeInstallation {
   token: string;
   /** The current installation actor (`installation_token`). */
   actor: CredentialAuthenticatedPrincipal;
+  /** The legacy Knowledge grant rows, written by {@link actor} through the store writers. */
+  legacy: LegacyKnowledgeAccess;
 }
 
 /** Generates the installation token of a fresh token-mode store and authenticates it. */
@@ -40,7 +46,8 @@ export function tokenModeInstallation(store: SqliteStateStore, clock?: () => str
   const token = authentication.generateToken("fixture").token;
   const actor = authentication.authenticateInstallation(token);
   if (!actor) throw new Error("The fixture database is not in token mode.");
-  return { authentication, identity: new IdentityService(store, clock, undefined, undefined, authentication), token, actor };
+  const identity = new IdentityService(store, clock, undefined, undefined, authentication);
+  return { authentication, identity, token, actor, legacy: legacyKnowledgeAccess(store, identity, actor, clock) };
 }
 
 /** A new active agent account through the `account.create` writer; it holds no grant and no token. */
@@ -63,7 +70,7 @@ export interface ScopedAgent extends IssuedAgent { id: string }
 export function scopedAgent(store: SqliteStateStore, identity: IdentityService, installation: CredentialAuthenticatedPrincipal,
   input: { projectId?: string; permissions?: KnowledgePermission[]; label?: string } = {}): ScopedAgent {
   const id = createAgentAccount(store);
-  if (input.projectId !== undefined) identity.setKnowledgeGrant({ principalId: id, projectId: input.projectId, permissions: input.permissions ?? ["knowledge:read"] }, installation);
+  if (input.projectId !== undefined) legacyKnowledgeAccess(store, identity, installation).grant(id, input.projectId, input.permissions ?? ["knowledge:read"]);
   return { id, ...issueAgent(identity, installation, id, input.label) };
 }
 
