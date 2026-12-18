@@ -85,7 +85,7 @@
     "test:scoped-status": "vitest run src/server/modules/status/status-service.test.ts src/server/control-service-scoped-runtime.test.ts src/server/scoped-runtime-transports.test.ts src/server/mcp-http-server.test.ts",
     "test:knowledge": "vitest run src/server/infrastructure/sqlite/hub-import-execution.test.ts src/server/infrastructure/sqlite/knowledge-memory.test.ts src/server/infrastructure/sqlite/knowledge-project-transfer.test.ts src/server/knowledge-transports.test.ts src/server/infrastructure/sqlite/knowledge-task-state.test.ts",
     "test:ui": "playwright test",
-    "test:ui:accounts": "playwright test tests/ui/account.spec.ts",
+    "test:ui:accounts": "playwright test tests/ui/account.spec.ts tests/ui/account-roles.spec.ts",
     "test:knowledge-client": "vitest run src/features/knowledge/knowledge-client.test.ts",
     "test:ui:knowledge": "playwright test tests/ui/knowledge.spec.ts tests/ui/knowledge-navigation.spec.ts tests/ui/knowledge-reading.spec.ts tests/ui/knowledge-documents.spec.ts",
     "test:ui:detail-focus": "playwright test tests/ui/detail-focus.spec.ts",

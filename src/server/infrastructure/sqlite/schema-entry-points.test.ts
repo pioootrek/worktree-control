@@ -29,16 +29,15 @@ import { schemaAt49 } from "./fixtures/released-schema";
  * 1. Step modules: imports of the step modules (STEP_MODULES) are confined to
  *    the importer and module pairs of STEP_IMPORTS. Only the store imports
  *    the project directory, the grants reader, the account administration
- *    port and the role administration port (STORE_PORTS), and a port only
- *    another port, exposing structural ports for
- *    the still-unmounted operations adapters; the authority reset is
- *    imported only by the quarantine and the authority acts; the recovery's
- *    predictor only by the authority acts; the exact-text check only by the
- *    predictor and both act domains.
+ *    port and the role administration port (STORE_PORTS), exposing structural
+ *    ports for the operations adapters; no port imports another. The
+ *    authority reset is imported only by the quarantine and the authority
+ *    acts; the recovery's predictor only by the authority acts; the
+ *    exact-text check only by the predictor and both act domains.
  * 2. Grants: the text `account_grants` appears only in GRANTS_TEXT_FILES, so
  *    the store's port reads it only through the listed reader (rule 1). The
  *    text `role_revisions` appears only in ROLE_REVISIONS_TEXT_FILES: the
- *    step's triggers write it, the role administration alone reads it.
+ *    step's triggers write it, the role administration port alone reads it.
  * 3. Mounted entry points: the upgrade composition is imported only by its
  *    command runner (and the test-side fixture), the runner only by the CLI
  *    entry; each entry point of ENTRY_OCCURRENCES is written only in the file
@@ -75,7 +74,7 @@ const ROLE_STEP = `${SQLITE}/role-revision-migration.ts`, ROLE_ADMIN = `${SQLITE
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
   STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN]);
-/** The step modules the store exposes as structural ports on its owned core connection: only the store and another port import one. */
+/** The step modules the store exposes as structural ports on its owned core connection: only the store imports one. */
 const STORE_PORTS = Object.freeze([DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN, ROLE_ADMIN]);
 /**
  * The only non-test importers of the step modules, each with the modules it may
@@ -149,10 +148,8 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OPERATOR_ACTS]: "names a reserved-operator collision in auth fence inspect with the upgrade's bounded finding" },
   [DIRECTORY]: { [MAPPING_STEP]: "passes the step-51 gate with the step's version" },
   [GRANTS_READER]: { [GRANTS_STEP]: "passes the step-52 gate with the step's version before reading the grants table" },
-  [ACCOUNT_ADMIN]: { [ROLE_ADMIN]: "passes the step-58 gate and reads the installation role revision account.get reports through the role administration port" },
-  [ROLE_ADMIN]: { [ROLE_STEP]: "passes the step-58 gate with the step's version and reads an absent role-set revision as the step defines it",
-    [GRANTS_STEP]: "validates a requested role and its scope kind against step 52's role table",
-    [GRANTS_READER]: "caps the grants of one account at the account read bound, so every account stays readable" },
+  [ACCOUNT_ADMIN]: { [OWNER_STEP]: "passes the step-57 gate with the owner continuity step's version before reading accounts or writing one" },
+  [ROLE_ADMIN]: { [ROLE_STEP]: "passes the step-58 gate with the step's version and reads an absent role-set revision as the step defines it" },
 });
 
 const MARKER_TEXT = "account_grants";
@@ -182,8 +179,6 @@ const ROLE_REVISIONS_TEXT_FILES: Readonly<Record<string, string>> = Object.freez
   [`${SQLITE}/schema-inspection.ts`]: "recognises the table's structure from the catalogue, never its rows",
   [`${SQLITE}/fixtures/schema-rewind.ts`]: "rewinds synthetic step-58 test fixtures",
   [ROLE_ADMIN]: "reads a role set's revision for the compare-and-set of grant and revoke",
-  // Names the table only in its description of the installation revision it reads through the role administration port.
-  [ACCOUNT_ADMIN]: "describes the installation role revision account.get reports, read through the role administration port",
 });
 /** The listed non-test importers of a step module. */
 const importersOf = (stepModule: string) => Object.keys(STEP_IMPORTS).filter(file => Object.hasOwn(STEP_IMPORTS[file], stepModule)).sort();
@@ -553,10 +548,9 @@ describe("schema entry points", () => {
     expect(scanned.length).toBeGreaterThan(100);
     expect(scanned.flatMap(({ file, text, steps }) => stepFindings(file, text, steps).map(finding => `${file}: ${finding}`))).toEqual([]);
     for (const stepModule of STORE_PORTS) {
-      // The store, and at most another port, imports each port; nothing else does.
+      // The store imports each port; nothing else does, another port included.
       const importers = importersOf(stepModule);
-      expect(importers, stepModule).toContain(STORE);
-      for (const importer of importers) expect([STORE, ...STORE_PORTS], `${importer} → ${stepModule}`).toContain(importer);
+      expect(importers, stepModule).toEqual([STORE]);
       expect(scanned.filter(({ steps }) => steps.some(entry => entry.module === stepModule)).map(({ file }) => file).sort(), stepModule).toEqual(importers);
     }
   }, 30_000); // One parse of every source file under src/: about a second here, growing with the tree.
@@ -773,10 +767,9 @@ describe("schema entry points", () => {
       const specifier = `@/${stepModule.slice(4, -3)}`;
       const source = `import * as reader from "${specifier}";`;
       expect(stepFindings(STORE, source)).toEqual([]);
-      // Every current production file except its listed importers (the store and at most another port), plus an unlisted file.
-      const importers = importersOf(stepModule);
-      for (const importer of importers) expect(stepFindings(importer, source), importer).toEqual([]);
-      for (const file of [...scan().map(entry => entry.file).filter(file => !importers.includes(file)), "src/server/example.ts"]) {
+      // Every current production file but the store, the other ports included, plus an unlisted file.
+      expect(importersOf(stepModule), stepModule).toEqual([STORE]);
+      for (const file of [...scan().map(entry => entry.file).filter(file => file !== STORE), "src/server/example.ts"]) {
         expect(strip(stepFindings(file, source)), file).toEqual([`import of ${specifier} (${stepModule})`]);
       }
     }
