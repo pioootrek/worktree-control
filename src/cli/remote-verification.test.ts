@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token
 import { WorkerRecoveryService, type WorkerReceipt } from "@/server/modules/remote-verification";
 import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort } from "@/server/modules/remote-verification/fixtures/recovery-authority";
 import { resolveAppPaths } from "@/server/paths";
+import { authenticateOfflineActor } from "./offline-actor";
 import { loadRemoteVerificationConfig, readRemoteWorkerToken, remoteVerificationConfigSchema, runRemoteVerificationCommand } from "./remote-verification";
 
 const roots: string[] = [];
@@ -24,13 +25,16 @@ function stubCredential(token: string) { vi.stubEnv("WORKTREE_CONTROL_OWNER_TOKE
  * Test setup only: an active agent and its token written through the store's
  * principal and credential writers, as an earlier release left them. No
  * identity command or service method issues agent tokens any more (D3-1c):
- * `account.token_issue` does, in better-auth.
+ * `account.token_issue` does, in better-auth. The stored verifier is the one
+ * the given token-mode identity service expects for an agent token (the
+ * synthetic agent verifier, OPEN-19), so the token is one the controller's
+ * real token mode accepts; the test never picks the verifier itself.
  */
-function seedAgentToken(store: SqliteStateStore, principalId: string): { id: string; token: string } {
+function seedAgentToken(store: SqliteStateStore, principalId: string, identity: Pick<IdentityService, "syntheticAgentTokenVerifier">): { id: string; token: string } {
   store.savePrincipal({ id: principalId, kind: "agent", status: "active" }, "fixture");
   const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
   store.saveCredential({ id, principalId, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`,
-    verifierHash: createHash("sha256").update(token).digest("hex"), status: "active", expiresAt: null,
+    verifierHash: identity.syntheticAgentTokenVerifier(token), status: "active", expiresAt: null,
     createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
   return { id, token };
 }
@@ -41,7 +45,7 @@ function seedAgentToken(store: SqliteStateStore, principalId: string): { id: str
  */
 function currentCredentials(store: SqliteStateStore) {
   const fixture = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "remote-caller");
+  const agent = seedAgentToken(store, "remote-caller", fixture.identity);
   const worker = fixture.identity.createWorker(fixture.installation);
   const workerToken = fixture.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, fixture.installation).token;
   return { installation: fixture.installationToken, agent: agent.token, worker: workerToken };
@@ -109,7 +113,7 @@ it("revokes only a known worker token: an agent token, an unknown or a non-worke
   const root = directory(), paths = resolveAppPaths(root);
   const store = new SqliteStateStore(paths.databasePath);
   const fixture = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "agent-holder");
+  const agent = seedAgentToken(store, "agent-holder", fixture.identity);
   const worker = fixture.identity.createWorker(fixture.installation);
   const workerToken = fixture.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, fixture.installation);
   store.close();
@@ -127,14 +131,20 @@ it("revokes only a known worker token: an agent token, an unknown or a non-worke
   }
   expect(lines).toEqual([]);
   expect(stored()).toEqual(before);
-  // The agent token still authenticates: nothing was revoked or rewritten.
-  const reopened = new SqliteStateStore(paths.databasePath);
-  try { expect(new IdentityService(reopened).authenticateBearer(agent.token)).toMatchObject({ principalId: "agent-holder", authenticationMethod: "agent_token" }); }
-  finally { reopened.close(); }
-  // An agent credential cannot revoke even a worker token: it holds no installation authority.
+  expect(before.agent[0]!.lastUsedAt).toBeNull();
+  // An agent credential cannot revoke even a worker token: it holds no installation authority. The CLI accepts the
+  // token under the persisted token mode (it records the use) and refuses only for the missing installation
+  // authority, not as an invalid credential; the worker token stays exactly as it was.
   stubCredential(agent.token);
-  await expect(runRemoteVerificationCommand(["revoke-token", "--credential-id", workerToken.credential.id], paths, line => lines.push(line))).rejects.toThrow();
+  await expect(runRemoteVerificationCommand(["revoke-token", "--credential-id", workerToken.credential.id], paths, line => lines.push(line)))
+    .rejects.toThrowError(expect.objectContaining({ code: "owner_authentication_required" }));
+  expect(lines).toEqual([]);
   expect(stored().worker).toEqual(before.worker);
+  expect(stored().agent).toEqual([{ ...before.agent[0]!, lastUsedAt: expect.any(String) }]);
+  // The agent token still authenticates offline under the persisted token mode: nothing was revoked or rewritten.
+  const reopened = new SqliteStateStore(paths.databasePath);
+  try { expect(authenticateOfflineActor(reopened, agent.token).actor).toMatchObject({ principalId: "agent-holder", authenticationMethod: "agent_token" }); }
+  finally { reopened.close(); }
   // Positive control: the installation token revokes the worker token.
   stubCredential(fixture.installationToken);
   await runRemoteVerificationCommand(["revoke-token", "--credential-id", workerToken.credential.id], paths, line => lines.push(line));
@@ -147,8 +157,8 @@ it("revokes only a known worker token: an agent token, an unknown or a non-worke
 it("revokes the new worker token, and only it, when the provisioned token file cannot be created", async () => {
   const root = directory(), paths = resolveAppPaths(root), tokenFile = join(root, "worker-token");
   const store = new SqliteStateStore(paths.databasePath);
-  const { installationToken } = tokenModeIdentity(store);
-  const agent = seedAgentToken(store, "remote-caller");
+  const { installationToken, identity } = tokenModeIdentity(store);
+  const agent = seedAgentToken(store, "remote-caller", identity);
   const local = store.addProject({ name: "Fixture", repositoryPath: root, port: 3199, executable: "", args: [], launchPreset: "none" });
   store.close();
   // An existing file: the exclusive create fails after the token was issued.
