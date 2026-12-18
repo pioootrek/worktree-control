@@ -292,7 +292,9 @@ describe("an interrupted conversion", () => {
     expect(witness(paths)).toMatchObject({ format: 2, state: "pending", owner: "owner-1", upgrade: { plan: inspection.planHash } });
     expect(identity(paths)).toBe("owner-1");
     expect(principals(paths)).toEqual(committed ? converted(before) : before);
-    expect(continuity(paths).record).toHaveLength(committed ? 1 : 0);
+    // Rolled back, the database is still the released 49, without the step-57 tables; committed, it holds the record.
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(committed ? 57 : 49);
+    if (committed) expect(continuity(paths).record).toHaveLength(1);
     expect(code(() => new SqliteStateStore(paths.databasePath))).toBe("security_fence_recovery_required");
     // The resume accepts the pending witness against the database and quarantines.
     const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
