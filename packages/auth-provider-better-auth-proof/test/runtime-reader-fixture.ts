@@ -30,8 +30,14 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const files = cliFixture(), lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const repoA = options.verification ? join(files.root,"a") : "/code/a", repoB = options.verification ? join(files.root,"b") : "/code/b";
   if (options.verification) { mkdirSync(repoA); mkdirSync(repoB); }
-  // Synthetic schema-58 accounts (no owner exists): the existing human, a second human and machine callers.
-  const oldIdentity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
+  // The installation token and the token mode the controller boots in, selected offline under the controller lock first.
+  const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+  const installationToken = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
+  // Synthetic schema-58 accounts (no owner exists): the existing human, a second human and machine callers. The offline
+  // identity reads the persisted token mode from that authority, as an offline invocation under the lock does, so the
+  // agent seeds name it as their verifier (account-seeds.ts `SeedVerifier`): token mode refuses an agent token with
+  // the plain verifier an account token carries (OPEN-19).
+  const oldIdentity = new IdentityService(store, undefined, undefined, undefined, setup, store);
   seedHuman(store, EXISTING_HUMAN);
   const principal = { id: seedHuman(store) };
   const a = store.addProject({ name: "Runtime A", repositoryPath: repoA, port: 3721, executable: "node", args: [SECRET] });
@@ -41,22 +47,30 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   store.saveKnowledgeProject({ id: a.id, name: "Knowledge A", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
   seedHumanKnowledge(store, EXISTING_HUMAN, a.id, ["knowledge:read", "knowledge:write"]);
   // Prior authored history comes from an agent bearer with a legacy Knowledge grant: the unscoped legacy bearer caller.
-  const author = seedAgentWithToken(store, "history author");
+  const author = seedAgentWithToken(store, "history author", null, oldIdentity);
   seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
-  const legacyBearer = oldIdentity.authenticateBearer(author.token);
-  new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, legacyBearer);
+  const oldBearer = oldIdentity.authenticateBearer(author.token);
+  new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, oldBearer);
   // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
   // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
-  const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent");
-  const agent = { id: scoped.agentId }, agentActor = oldIdentity.authenticateBearer(scoped.token);
+  const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent", null, oldIdentity);
+  const agent = { id: scoped.agentId }, oldAgentActor = oldIdentity.authenticateBearer(scoped.token);
   store.acquireReservation({ projectId: a.id, worktreePath: repoA, kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET, ttlSeconds: 600,
-    maximumLifetimeSeconds: 3600, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-lease", binding: { principalId: agent.id, credentialId: agentActor.credentialId! } });
-  const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
-  const installationToken = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
+    maximumLifetimeSeconds: 3600, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-lease", binding: { principalId: agent.id, credentialId: oldAgentActor.credentialId! } });
   const authentication = new AuthenticationService(store); store.requireAdmission();
   let runtime: AuthenticationProviderRuntime | undefined;
   const load = vi.fn(async (input: Parameters<typeof loadAuthenticationProvider>[0]) => { runtime = await loadAuthenticationProvider(input); return runtime; });
   const composition = createControllerAuthentication({ store, dataDirectory: files.paths.dataDirectory, authentication, actor: "local-admin", loadProvider: load });
+  // The controller identity rechecks an agent only after it verified that token itself: the actors the offline identity
+  // verified confer nothing here. Each token is then presented once to the controller identity under admission; the
+  // actors keep the same principal and credential, so the bound lease, grant and history are unchanged.
+  const { legacyBearer, agentActor } = await store.admission.run(() => {
+    for (const retained of [oldBearer, oldAgentActor]) {
+      expect(() => composition.identity.describeIdentity(retained)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    }
+    return { legacyBearer: composition.identity.authenticateBearer(author.token), agentActor: composition.identity.authenticateBearer(scoped.token) };
+  });
+  expect([legacyBearer, agentActor]).toEqual([oldBearer, oldAgentActor]);
   const knowledge = new KnowledgeService(store, composition.identity);
   const hooks: { observe?(stage: string): Promise<void>; resolve?(): void; git?(): Promise<void>; beforeSpawn?(): Promise<void>; afterSpawn?(): Promise<void>; stop?(): Promise<void> } = {};
   const discovered: Worktree = { path: "/code/a", head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false, statusError: SECRET };
