@@ -1,4 +1,5 @@
-import { requestAdminSocket } from "@/server/admin-socket";
+import { AdminRequestError, requestAdminSocket } from "@/server/admin-socket";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeIsolatedBrowserAuthentication } from "@/server/bootstrap/authentication";
@@ -8,6 +9,7 @@ import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { ProviderAdminError } from "@/server/modules/authentication";
 import { HumanAccountService, type ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { knowledgePermissions } from "@/shared/contracts/authorization";
@@ -67,6 +69,23 @@ const task = (projectId: string, key = "write") => ({ projectId, title: "visible
 async function sql(f: Awaited<ReturnType<typeof onlineCliFixture>>, sql: string, values: Array<string | number | null> = []) {
   const storage = f.store.authenticationProviderStorage(), connection = storage.createProviderConnection();
   try { await storage.borrow(async () => { connection.prepare(sql).run(values); }); } finally { connection.close(); }
+}
+
+/** The exact status and JSON body the legacy admin channel writes, bounded by a deadline. */
+function rawAdmin(socketPath: string, body: unknown, timeoutMs: number) {
+  return new Promise<{ status: number | undefined; body: unknown }>((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const call = httpRequest({ socketPath, path: "/auth", method: "POST", timeout: timeoutMs,
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk)); response.on("error", reject);
+      response.on("end", () => {
+        try { resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }); } catch (error) { reject(error); }
+      });
+    });
+    call.on("timeout", () => call.destroy(Error("raw admin request timed out")));
+    call.on("error", reject); call.end(payload);
+  });
 }
 
 describe("protected ordinary humans and real isolated Knowledge cookies", () => {
@@ -370,9 +389,16 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const before = principals();
       holding = storage.borrow(async () => { entered.open(); await release.opened; });
       await entered.opened;
+      const refusal = new ProviderAdminError("invalid_input").message;
       for (const action of ["human-create", "owner-create", "human-list", "human-disable"]) {
+        // The trusted wire reply is exactly code and message: it asserts neither a commit nor unconfirmed cleanup.
+        expect(await rawAdmin(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000))
+          .toEqual({ status: 400, body: { code: "invalid_input", error: refusal } });
+        // The client error always declares both fields; a refusal leaves them undefined.
         const result = await requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000, 16 * 1024).catch(error => error);
-        expect(result).toMatchObject({ code: "invalid_input" }); expect(result).not.toHaveProperty("committed");
+        expect(result).toBeInstanceOf(AdminRequestError);
+        expect(result).toMatchObject({ code: "invalid_input", message: refusal });
+        expect(result.committed).toBeUndefined(); expect(result.cleanupConfirmed).toBeUndefined();
       }
       release.open(); await holding;
       expect(principals()).toEqual(before);

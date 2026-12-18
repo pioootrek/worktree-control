@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserOperation } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { browserFixture, type BrowserFixture } from "./browser-authentication-fixture";
+import { browserFixture, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
+import { disableSeededAccount } from "./account-seeds";
 import { betweenResultAndRelease, enrollPasskey, enrollTotp, live, options, passkeyLogin, post, strength } from "./browser-factor-helpers";
 import { Client, cleanupRoots, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { advance, factorOptions, select, STEP } from "./integrated-fixture";
@@ -20,22 +21,38 @@ afterEach(async () => {
   cleanupStrictRoots(); cleanupRoots();
 });
 
-/** Saturates ordinary admission only after a real successful provider transaction. */
-function saturate(f: BrowserFixture, operation: BrowserOperation, revoke = false) {
+/**
+ * Saturates ordinary admission only after a real successful provider transaction.
+ * `during` runs as a controller operation while provider storage is held, before
+ * the queue fills. A setup failure rejects `ready` at once; the provider lifetime
+ * is still returned so it settles, and `release` joins every owned promise.
+ */
+function saturate(f: BrowserFixture, operation: BrowserOperation, during?: () => void) {
   const ready = gate(), release = gate();
-  let held: Promise<unknown> | undefined, queued: Promise<unknown> | undefined;
+  let held: Promise<unknown> | undefined, queued: Promise<unknown> | undefined, setupFailed = false, fail!: (error: unknown) => void;
+  const failure = new Promise<never>((_, reject) => { fail = reject; }); failure.catch(() => undefined);
   betweenResultAndRelease(f, operation, async () => {
-    const entered = gate();
-    held = f.storage.borrow(async () => {
-      if (revoke) f.storage.runControllerOperation(() => f.store.savePrincipal({ id: f.human.principalId, kind: "human", status: "revoked" }, "fixture"));
-      entered.open(); await release.opened;
-    });
-    await entered.opened;
-    queued = f.store.admission.detached(() => undefined).catch(error => error);
-    await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
-    ready.open();
+    try {
+      const entered = gate();
+      held = f.storage.borrow(async () => {
+        if (during) f.storage.runControllerOperation(during);
+        entered.open(); await release.opened;
+      });
+      await Promise.race([entered.opened, held]);
+      queued = f.store.admission.detached(() => undefined).catch(error => error);
+      await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
+      ready.open();
+    } catch (error) { setupFailed = true; fail(error); }
   });
-  return { ready: ready.opened, release: async () => { release.open(); await held; await queued; } };
+  const settled = Promise.race([ready.opened, failure]); settled.catch(() => undefined); // Awaited by the test; never an unhandled rejection.
+  return {
+    ready: settled,
+    release: async () => {
+      release.open();
+      const [hold] = await Promise.allSettled([held, queued]);
+      if (hold.status === "rejected" && !setupFailed) throw hold.reason;
+    },
+  };
 }
 
 describe("PR117 accepted browser completion", () => {
@@ -81,32 +98,40 @@ describe("PR117 accepted browser completion", () => {
       perform = () => post(client, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD });
     } else perform = () => client.login();
     const fence = saturate(f, operation);
+    let pending: ReturnType<typeof perform> | undefined;
     try {
-      const pending = perform(); await fence.ready; await sleep(10); await fence.release();
+      pending = perform(); await fence.ready; await sleep(10); await fence.release();
       expect(await pending).toMatchObject({ status: 200 });
       await strength(client, method);
       expect(await select(f, "SELECT state FROM authentication_session_issuance")).toEqual([{ state: "may_publish" }]);
-    } finally { await fence.release(); }
+    } finally { await fence.release(); await pending?.catch(() => undefined); }
   });
 
   it("retries an admission timeout for accepted completion without replaying the effect", async () => {
     const f = await create({}, { admissionTimeoutMs: 25 }), client = f.client(), fence = saturate(f, "sign-in");
+    let pending: ReturnType<typeof client.login> | undefined;
     try {
-      const pending = client.login(); await fence.ready; await sleep(110); await fence.release();
+      pending = client.login(); await fence.ready; await sleep(110); await fence.release();
       expect(await pending).toMatchObject({ status: 200 });
       await strength(client, "password");
       expect(await select(f, 'SELECT "id" FROM "authentication_ba_session"')).toHaveLength(1);
       expect(await select(f, "SELECT state FROM authentication_session_issuance")).toEqual([{ state: "may_publish" }]);
-    } finally { await fence.release(); }
+    } finally { await fence.release(); await pending?.catch(() => undefined); }
   });
 
   it("still denies authority revoked during final admission", async () => {
-    const f = await create(), fence = saturate(f, "sign-in", true);
+    // The real account.disable writer, as a controller operation while the provider storage is held.
+    let disabled: ReturnType<typeof disableSeededAccount> | undefined;
+    const f = await create(), fence = saturate(f, "sign-in", () => { disabled = disableSeededAccount(f.store, f.human.principalId); });
+    let pending: ReturnType<BrowserClient["login"]> | undefined;
     try {
-      const pending = f.client().login(); await fence.ready; await sleep(10); await fence.release();
+      pending = f.client().login(); await fence.ready;
+      expect(disabled).toMatchObject({ kind: "human", changed: true, sessionsRemaining: false });
+      await sleep(10); await fence.release();
       const result = await pending; expect(result.status).toBeGreaterThanOrEqual(400); expect(live(result)).toEqual([]);
       expect(await select(f, 'SELECT "id" FROM "authentication_ba_session"')).toEqual([]);
-    } finally { await fence.release(); }
+      expect(await f.run(() => f.store.getPrincipal(f.human.principalId))).toMatchObject({ status: "revoked" });
+    } finally { await fence.release(); await pending?.catch(() => undefined); }
   });
 
   it("cancels a disconnected final admission and removes its pending session", async () => {
