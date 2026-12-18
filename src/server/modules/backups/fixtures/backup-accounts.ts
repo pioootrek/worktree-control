@@ -22,7 +22,8 @@ import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPri
  * directly, widens a permission or authenticates anything the product would
  * refuse.
  */
-const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+/** Synthetic stored audit author: the reserved operator with the offline provenance `local_lock`. It is a label in the written rows, not a live authorization. */
+const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 
 export interface TokenModeInstallation {
   authentication: AuthenticationService;

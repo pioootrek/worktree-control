@@ -115,8 +115,9 @@ describe("ordinary human principal migration 42", () => {
     const root = mkdtempSync(join(tmpdir(), "human-migration-")); roots.push(root);
     const path = join(root, "data", "state.sqlite3"), store = new SqliteStateStore(path);
     // The account.create writer; provider administration no longer creates accounts (D3-1a).
+    // The stored author is a synthetic label with the offline operator provenance, not a live authorization.
     const human = { id: "fresh-human", kind: "human" as const, status: "active" as const };
-    store.accountAdministration().create(human.id, "human", "2026-11-01T00:00:00.000Z", { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+    store.accountAdministration().create(human.id, "human", "2026-11-01T00:00:00.000Z", { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
     expect(store.schemaVersion()).toBe(57); expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     const storage = store.authenticationProviderStorage(), connection = storage.createProviderConnection();
     await storage.borrow(async () => {

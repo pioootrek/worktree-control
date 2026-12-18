@@ -15,7 +15,12 @@ import type { RuntimeAction } from "@/shared/contracts/runtime-access";
  * synthetic rows in the product's token format. Call them inside an admitted
  * core phase when the store requires admission.
  */
-export const SEED_AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+/**
+ * The stored audit author of the seeds: the reserved operator with the exact
+ * provenance `local_lock` an offline operation records while holding the
+ * database lock. A synthetic stored label only; it authorizes nothing.
+ */
+export const SEED_AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 const now = () => new Date().toISOString();
 
 /** An active human account with no credential, grant, enrollment or role. */

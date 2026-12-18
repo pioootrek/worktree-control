@@ -16,8 +16,8 @@ import { PROJECT_LIST_LIMIT } from "./project-directory-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 const AT = "2026-11-18T00:00:00.000Z";
-/** The trusted operator as the account.disable writer's author, as `account disable` records it offline. */
-const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+/** The trusted operator as the account.disable writer's stored author, with the provenance `local_lock` that `account disable` records offline. A synthetic label, not a live authorization. */
+const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 /** Product variables that would otherwise choose directories or credentials from the caller's environment. */
 const PRODUCT_VARIABLES = ["DATA_DIR", "STATE_DIR", "TOKEN", "OWNER_TOKEN", "KNOWLEDGE_TOKEN"]
   .flatMap(name => [`WORKTREE_CONTROL_${name}`, `WORKTREE_SWITCHER_${name}`]);

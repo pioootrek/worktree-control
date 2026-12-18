@@ -9,8 +9,11 @@ import { IdentityQueries } from "./identity-queries";
 import { initializeSchema } from "./migrations";
 
 const NOW = "2026-11-02T12:00:00.000Z";
-/** Synthetic schema-57 seeds: the human comes from the account.create writer, never an owner session. */
-const OPERATOR = { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" };
+/**
+ * Synthetic schema-57 seeds: the human comes from the account.create writer, never an owner session.
+ * The stored author is the reserved operator with the offline provenance `local_lock`; a label, not a live authorization.
+ */
+const OPERATOR = { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" };
 const INSTALLATION = { principalId: INSTALLATION_PRINCIPAL_ID, principalKind: "installation" as const, credentialId: "fixture", authenticationMethod: "installation_token" as const };
 function fixture(path = ":memory:") {
   const db = unmanagedFixtureDatabase(path); initializeSchema(db); db.pragma("foreign_keys = ON");

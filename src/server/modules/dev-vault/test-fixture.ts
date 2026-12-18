@@ -14,8 +14,11 @@ import type { DevVaultCommand } from "@/shared/contracts/dev-vault";
 /** Synthetic, fixture-only DEV values. No real credential, key or secret is used anywhere in this fixture. */
 export const FAKE_DOTENV = "FAKE_DEV_KEY_NAME=FAKE_DEV_ONLY_VALUE_987654321";
 
-/** The reserved local operator, as the account.create writer records the trusted operator as author. */
-const ACCOUNT_AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+/**
+ * The reserved local operator as the account.create writer's stored author, with the provenance
+ * `local_lock` an offline operation records. A synthetic label in the written rows, not a live authorization.
+ */
+const ACCOUNT_AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 
 /** The identity port the Vault service consults (and nothing else). */
 export type VaultIdentity = Pick<IdentityService, "describeIdentity">;

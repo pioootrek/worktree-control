@@ -32,7 +32,8 @@ import type { SqliteStateStore } from "./sqlite-store";
  * such delegation and credential on a real installation; this fixture is
  * used only on fresh temporary stores.
  */
-const AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+/** Synthetic stored audit author: the reserved operator with the offline provenance `local_lock`. It is a label in the written rows, not a live authorization. */
+const AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 const FIXTURE_ACTOR = "scoped-runtime-fixture";
 
 export interface SyntheticScopedCredential {
