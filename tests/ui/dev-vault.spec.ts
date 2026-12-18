@@ -37,10 +37,8 @@ async function mount(page: Page, origin = ORIGIN) {
     try { actor = f.identity.authenticateBearer((request.headers().authorization ?? "").replace(/^Bearer /, "")); }
     catch { return route.fulfill(json(401, { error: "fixture invalid credential" })); }
     if (path === "/api/identity") return route.fulfill(json(200, f.identity.describeIdentity(actor)));
-    if (path === "/api/identity/admin") {
-      try { return route.fulfill(json(200, { credentials: f.identity.listAgentCredentials(JSON.parse(body).principalId, actor) })); }
-      catch { return route.fulfill(json(403, { error: "fixture forbidden" })); }
-    }
+    // The vault reads no account administration (D3-1a); a call here is recorded and refused, and the tests assert none happens.
+    if (path === "/api/identity/admin") return route.fulfill(json(404, { error: "not a vault route" }));
     if (expireNextProof && JSON.parse(body).command.operation === "list") {
       expireNextProof = false; f.advance(61_000);
       await page.clock.setFixedTime(new Date(f.now));
@@ -152,7 +150,7 @@ test("expired refresh proof keeps signing unlocked and retries without reconnect
 });
 
 test("import, explicit reveal, write inspection and approval, rejection, stale revision and revocation", async ({ page }) => {
-  const { f, pem, errors } = await mount(page);
+  const { f, pem, errors, calls } = await mount(page);
   const write = f.request("write", { dotenv: `FAKE_DEV_PATCH_NAME=${PATCH_VALUE}`, source: "inline-dotenv" });
   const read = f.request("read");
   const later = f.request("read", {}, f.second.actor);
@@ -184,7 +182,9 @@ test("import, explicit reveal, write inspection and approval, rejection, stale r
   // The write patch is hidden in the list; approval requires a signed inspection first.
   const writeRow = page.locator(`[data-vault-request="${write.id}"]`);
   await expect(writeRow).toContainText(f.first.actor.credentialId);
-  await expect(writeRow).toContainText("Fake fixture token");
+  // No credential label is looked up: the owner session has no account administration read.
+  await expect(writeRow).not.toContainText("Fake fixture token");
+  expect(calls.filter(call => call.path === "/api/identity/admin")).toEqual([]);
   await expect(page.locator("body")).not.toContainText(PATCH_VALUE);
   await writeRow.getByRole("button", { name: translate("en", "vault.review") }).click();
   const approve = page.getByRole("dialog");

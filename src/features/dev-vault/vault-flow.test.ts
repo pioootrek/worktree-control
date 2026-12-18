@@ -6,7 +6,6 @@ import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { ProcessManager } from "@/server/process-manager";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { OwnerVaultSession } from "./owner-session";
-import { listAgentCredentials } from "./vault-client";
 import {
   grantState, requestState, VaultClientError, vaultGrantSchema, vaultInspectSchema, vaultListSchema, vaultProfileSchema, vaultReadSchema, vaultRequestSchema, vaultRequestsSchema,
 } from "./vault-model";
@@ -33,7 +32,8 @@ function controllerFetch(f: ReturnType<typeof vaultFixture>) {
     let actor: AuthenticatedPrincipal;
     try { actor = f.identity.authenticateBearer(authorization.replace(/^Bearer /, "")); } catch { return json(401, { error: "invalid" }); }
     if (path === "/api/identity") return json(200, f.identity.describeIdentity(actor));
-    if (path === "/api/identity/admin") return json(200, { credentials: f.identity.listAgentCredentials(JSON.parse(body).principalId, actor) });
+    // The vault never reads account administration (D3-1a removed its label lookup); any such call is a defect.
+    if (path.startsWith("/api/identity/admin") || path.startsWith("/api/operations/")) return json(404, { error: "not a vault route" });
     let response: Response;
     try {
       let release!: () => void;
@@ -167,9 +167,8 @@ describe("owner GUI vault flow against the controller service", () => {
     f.advance(16 * 60_000);
     expect(requestState(expiring, [{ ...f.imported, createdAt: f.now, updatedAt: f.now }], Date.parse(f.now))).toBe("expired");
     expect(await code(run("approve-expired", { operation: "approve", requestId: expiring.id, revision: 1, lifetime: "once" }))).toBe("vault_denied");
-    // Agent identity labels are read-only owner context.
-    expect((await listAgentCredentials(f.ownerToken, f.first.actor.principalId, controller.send))?.map(item => item.label)).toEqual(["Fake fixture token"]);
-    expect(await listAgentCredentials(f.first.token, f.first.actor.principalId, controller.send)).toBeNull();
+    // The owner session reads no account or token metadata: no identity administration or account operation was called.
+    expect(controller.calls.filter(call => call.path.startsWith("/api/identity/admin") || call.path.startsWith("/api/operations/"))).toEqual([]);
     session.lock();
     expect(session.ownerToken()).toBeNull();
     expect(await code(run("list", { operation: "list" }))).toBe("locked");

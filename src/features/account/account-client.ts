@@ -53,14 +53,15 @@ export function parseBrowserSession(value: unknown): BrowserSession {
   const principal = session.principal as Record<string, unknown> | null | undefined;
   const authentication = session.authentication as Record<string, unknown> | null | undefined;
   if (typeof principal !== "object" || principal === null || typeof principal.id !== "string" || principal.id === ""
-    || (principal.kind !== "owner" && principal.kind !== "human")) throw malformed;
+    || principal.kind !== "human") throw malformed;
   if (!canonicalInstant(session.expiresAt)) throw malformed;
   if (typeof authentication !== "object" || authentication === null || typeof authentication.method !== "string"
     || !Object.hasOwn(SESSION_FACTORS, authentication.method)
     || authentication.factors !== SESSION_FACTORS[authentication.method as keyof typeof SESSION_FACTORS]) throw malformed;
   return {
     authenticated: true,
-    principal: { id: principal.id, kind: principal.kind },
+    // Only an enrolled human holds a browser session; a former owner kind is not an answer.
+    principal: { id: principal.id, kind: "human" },
     expiresAt: session.expiresAt,
     authentication: { method: authentication.method, factors: authentication.factors } as Extract<BrowserSession, { authenticated: true }>["authentication"],
   };

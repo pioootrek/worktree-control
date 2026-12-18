@@ -53,7 +53,7 @@ describe("account client", () => {
 
   it("accepts only the literal false as anonymous and the full contract DTO as a session", () => {
     const live = {
-      authenticated: true, principal: { id: "acct-1", kind: "owner" }, expiresAt: "2030-01-01T00:00:00.000Z",
+      authenticated: true, principal: { id: "acct-1", kind: "human" }, expiresAt: "2030-01-01T00:00:00.000Z",
       authentication: { method: "password_totp", factors: 2 },
     };
     expect(parseBrowserSession({ authenticated: false })).toEqual({ authenticated: false });
@@ -62,7 +62,9 @@ describe("account client", () => {
     expect(parseBrowserSession({ ...live, token: "x" })).toEqual(live);
     for (const malformed of [
       null, "<html>", {}, { authenticated: "false" }, { authenticated: 0 }, { authenticated: true },
-      { ...live, principal: { id: "", kind: "owner" } },
+      { ...live, principal: { id: "", kind: "human" } },
+      // The former owner kind is no browser session (D3-1a): owners became humans and their sessions were revoked.
+      { ...live, principal: { id: "acct-1", kind: "owner" } },
       { ...live, principal: { id: "acct-1", kind: "agent" } },
       { ...live, principal: null },
       { ...live, expiresAt: 1893456000000 },

@@ -48,22 +48,3 @@ export async function readOwnerIdentity(ownerToken: string, send: Fetch = fetch,
   return { principalId: principal.id, credentialId: credential.id, label: credential.label, expiresAt: credential.expiresAt,
     skewMs: clockSkew(response.headers.get("Date"), clock()) };
 }
-
-const agentCredentialsSchema = z.object({ credentials: z.array(z.object({
-  id: z.string(), label: z.string().max(200), status: z.enum(["active", "revoked"]), expiresAt: z.string().nullable(),
-})).max(512) });
-export type AgentCredentialSummary = z.infer<typeof agentCredentialsSchema>["credentials"][number];
-
-/** Read-only identity context for a requesting agent; failure only hides the owner-assigned label. */
-export async function listAgentCredentials(ownerToken: string, principalId: string, send: Fetch = fetch): Promise<AgentCredentialSummary[] | null> {
-  try {
-    const response = await send("/api/identity/admin", {
-      method: "POST", cache: "no-store", credentials: "omit", redirect: "error",
-      headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "list-agent-tokens", principalId }),
-    });
-    if (!response.ok) return null;
-    const parsed = agentCredentialsSchema.safeParse(await response.json());
-    return parsed.success ? parsed.data.credentials : null;
-  } catch { return null; }
-}

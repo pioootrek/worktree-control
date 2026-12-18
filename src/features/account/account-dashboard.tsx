@@ -10,6 +10,7 @@ import { useI18n } from "@/i18n/provider";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { ACCOUNT_SESSION } from "@/features/knowledge/knowledge-client";
+import { AccountAdministration } from "@/features/account-admin/account-administration";
 import type { ScopedProjectStatus, ScopedProjectSummary, ScopedWorktree } from "@/shared/contracts/runtime-access";
 import type { ScopedEnvironmentProfiles, ScopedProjectConfiguration } from "@/shared/contracts/scoped-configuration";
 import { AlertTriangle, Languages, LoaderCircle, LogOut, Moon, RefreshCw, Sun } from "lucide-react";
@@ -20,17 +21,17 @@ import {
 } from "./runtime-client";
 import type { AccountSession } from "./use-account-session";
 
-type AccountTab = "projects" | "knowledge" | "security";
+type AccountTab = "projects" | "knowledge" | "accounts" | "security";
 const subscribeLocation = (listener: () => void) => { window.addEventListener("popstate", listener); return () => window.removeEventListener("popstate", listener); };
 const accountTabSnapshot = (): AccountTab => {
   const view = new URLSearchParams(window.location.search).get("view");
-  return view === "knowledge" || view === "security" ? view : "projects";
+  return view === "knowledge" || view === "accounts" || view === "security" ? view : "projects";
 };
 // Wait for the browser URL before mounting a privileged panel during hydration.
 const serverAccountTabSnapshot = () => null;
 
-/** Notice shown on the sign-in screen after the session ends: an enrollment that ended every session, or a plain session loss. */
-export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" | "account.passkeyEnrolled";
+/** Notice shown on the sign-in screen after the session ends: an enrollment or a self-disable that ended every session, or a plain session loss. */
+export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" | "account.passkeyEnrolled" | "accountAdmin.selfDisabled";
 
 /**
  * The account-mode work area. Every right comes from the backend: project
@@ -65,13 +66,14 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
           <TabsList aria-label={t("account.navigation")} className="h-auto min-h-10 flex-wrap">
             <TabsTrigger className="min-h-9" value="projects">{t("account.tab.projects")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="knowledge">{t("knowledge.title")}</TabsTrigger>
+            <TabsTrigger className="min-h-9" value="accounts">{t("account.tab.accounts")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="security">{t("account.tab.security")}</TabsTrigger>
           </TabsList>
         </Tabs>
         <div className="ml-auto flex items-center gap-1 sm:gap-2">
           <span className="hidden text-xs text-muted-foreground md:inline">
             {t("account.sessionInfo", {
-              kind: t(session.principal.kind === "owner" ? "account.role.owner" : "account.role.human"),
+              kind: t("account.role.human"),
               method: t(`account.method.${session.authentication.method}`),
               expires: new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(session.expiresAt)),
             })}
@@ -93,6 +95,7 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
             change={{ version: 0, projectIds: [] }}
           />
         )}
+        {tab === "accounts" && <AccountAdministration currentAccountId={session.principal.id} onSessionLost={onSessionLost} onReauthenticate={onSignOut} />}
         {tab === "security" && <AccountSecurity onEnrollmentComplete={message => onSignOutAfterEnrollment(message)} onSessionLost={onSessionLost} />}
       </main>
     </div>

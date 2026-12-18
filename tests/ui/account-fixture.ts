@@ -7,6 +7,7 @@ import { humanConfigurationSchema } from "../../src/shared/contracts/human-confi
 import { humanVerificationSchema } from "../../src/shared/contracts/human-verification";
 import { runtimeMutateSchema } from "../../src/shared/contracts/runtime-mutate";
 import { runtimeReadSchema } from "../../src/shared/contracts/runtime-read";
+import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -57,6 +58,8 @@ export interface AccountFixtureOptions {
   runtimeTests?: (body: Record<string, unknown>) => { status?: number; json: unknown };
   runtimeConfiguration?: (body: Record<string, unknown>) => { status?: number; json: unknown };
   knowledge?: (body: Record<string, unknown>) => { status?: number; json: unknown };
+  /** State of `/api/operations/account.*`; a fresh default store when omitted. */
+  accountOperations?: AccountOperationsFixture;
 }
 
 export interface AccountFixture {
@@ -64,7 +67,7 @@ export interface AccountFixture {
   errors: string[];
   /** Simulated session; set null to model expiry or revocation mid-test. */
   session: null | {
-    principal: { id: string; kind: "owner" | "human" };
+    principal: { id: string; kind: "human" };
     expiresAt: string;
     authentication: { method: "password"; factors: 1 } | { method: "password_totp"; factors: 2 } | { method: "passkey_uv"; factors: 2 };
   };
@@ -80,6 +83,8 @@ export interface AccountFixture {
   signOutAnswer: FixtureRawAnswer | null;
   /** API paths (or `/api/knowledge:operation`) recorded and held unanswered. */
   holds: Set<string>;
+  /** Account administration state and every call it received (headers included). */
+  accountOperations: AccountOperationsFixture;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -241,6 +246,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     getSessionAnswer: options.getSessionAnswer ?? null,
     signOutAnswer: null,
     holds: new Set(),
+    accountOperations: options.accountOperations ?? accountOperationsFixture(),
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -376,8 +382,28 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           const answer = (options.knowledge ?? defaultKnowledge)(body ?? {});
           return route.fulfill({ status: answer.status ?? 200, json: answer.json });
         }
-        default:
+        default: {
+          if (url.pathname.startsWith("/api/operations/")) {
+            const headers = request.headers();
+            const operation = url.pathname.slice("/api/operations/".length);
+            if (!fixture.session) {
+              fixture.accountOperations.calls.push({ operation, body: body ?? {}, key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null,
+                productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
+              const refused = publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null);
+              return route.fulfill({ status: refused.status, json: refused.json });
+            }
+            const answer = answerAccountOperation(fixture.accountOperations, {
+              operation, body: body ?? {}, key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null,
+              productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null,
+            });
+            if (answer === "hold") { held.push({ path: url.pathname, route }); return; }
+            if (answer === "abort") return route.abort("connectionreset");
+            // Disabling one's own account ends its sessions server-side.
+            if (operation === "account.disable" && answer.status === 200 && body?.accountId === fixture.session?.principal.id) fixture.session = null;
+            return route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+          }
           return fail(404, "invalid_request");
+        }
       }
     }
     const file = resolve(webRoot, "." + (url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname)));
