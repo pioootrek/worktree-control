@@ -2107,7 +2107,7 @@ async function accountsOverSocket(mode) {
    * account_disabled for enrollment and for recovery alike (a recovery never re-enables). Nothing is written, no key is
    * retained, and the disabled human stays unenrolled.
    */
-  const provider = providerState(), records = accountRecords();
+  const targetProvider = providerState(), records = accountRecords();
   const targetKey = "installed-unix-provider-target";
   for (const [target, expected] of [[MISSING_ACCOUNT, accountNotFound], [OPERATOR, accountNotFound], [accountId, accountDisabled]]) {
     for (const id of ["account.enroll", "account.recover"]) {
@@ -2119,7 +2119,7 @@ async function accountsOverSocket(mode) {
       assert.deepEqual(await refusal(currentCli, ["account", ...args], {}, body), expected, `cli-socket/better-auth account ${args.slice(0, 1).join(" ")}`);
     }
   }
-  assert.deepEqual(providerState(), provider, "unix/better-auth: the refused enrollments and recoveries wrote nothing.");
+  assert.deepEqual(providerState(), targetProvider, "unix/better-auth: the refused enrollments and recoveries wrote nothing.");
   assert.deepEqual(accountRecords(), records, "unix/better-auth: a refusal before the commit point retains no key.");
   assert.equal((await json(currentCli, ["account", "get", accountId])).account.enrollment, "absent", "The disabled human was not enrolled.");
   providerEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, actor: "operator", targets: { missing: "account_not_found", operator: "account_not_found", disabledHuman: "account_disabled" },
@@ -3845,9 +3845,12 @@ try {
   for (const mode of ["open", "token"]) for (const surface of ["worker-tls", "mcp", "api-bearer", "unix", "cli-socket", "cli-offline"]) {
     assert(providerEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} enroll and recover refusals`);
   }
-  for (const surface of ["worker-tls", "mcp", "api-bearer", "api-cookie", "unix", "cli-socket", "cli-offline"]) {
+  // The cookie refusal is the no-role human's, who exists in the fresh lane only (accountEvidence.human); the upgraded
+  // lane's human is an admin, whose cookie path is providerEvidence.admin, required below in both lanes.
+  for (const surface of ["worker-tls", "mcp", "api-bearer", ...(fresh ? ["api-cookie"] : []), "unix", "cli-socket", "cli-offline"]) {
     assert(providerEvidence.refusals.some(entry => entry.mode === "better-auth" && entry.surfaces.includes(surface)), `${surface}/better-auth enroll and recover refusals`);
   }
+  assert.equal(providerEvidence.refusals.some(entry => entry.surfaces.includes("api-cookie")), fresh, "Only the fresh lane's no-role human records a cookie refusal.");
   for (const key of ["retired", "operatorFirst", "admin", "selfRecovery", "lastAdmin", "factors", "quarantine"]) assert(providerEvidence[key], `provider evidence: ${key}`);
   assert.equal(providerEvidence.operatorFirst.lane, fresh ? "fresh" : "upgraded");
   assert.equal(providerEvidence.selfRecovery.refusal.effect, "committed", "The self-recovery refusal states that the change committed.");
