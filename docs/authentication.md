@@ -423,6 +423,32 @@ route are unchanged.
 
 ## Manage accounts (integration branch)
 
+### Set up the first account
+
+On a fresh integration installation, configure the provider and its HTTPS
+origin before creating any accounts. Follow the [provider configuration
+instructions](#turn-on-account-mode) for the private input and the matching
+`--public-url`. Skip the release candidate's owner bootstrap and enrollment
+steps. The integration build checks the configured provider, its storage and
+its ability to serve production accounts even when the account list is empty.
+
+1. As the local operator, run `worktree-control auth mode set better-auth`
+   and restart the controller with the configured HTTPS origin. Check that
+   `worktree-control auth status` reports `activeMode: better-auth`.
+2. Run `worktree-control account create human` and save the returned
+   `account.accountId`.
+3. Use that ID with `worktree-control auth provider enroll --principal-id ID --input-file /private/enroll.json`.
+   Keep the private enrollment file outside the repository and delete it
+   after use. Sign in at the configured origin.
+
+Enrollment enables sign-in. A fresh installation has **no administrator**.
+The first grant command is still pending, so the local operator manages
+accounts until an administrator can be appointed. On an upgraded installation
+check the [one-time admin decision](#owner-accounts-at-upgrade) before creating
+another account for someone who already has one.
+
+### Use the CLI
+
 Use the local CLI in `better-auth` mode. It takes no credential. With a
 running controller it uses the private socket. Otherwise it holds the
 controller lock for the entire command. Use the same `--data-dir` and
@@ -434,11 +460,9 @@ worktree-control account create human
 worktree-control account create agent
 ```
 
-Save the returned `account.accountId`. Creating a human leaves enrollment
+Each create returns an `account.accountId`. Creating a human leaves enrollment
 to a separate step. Creating an agent issues no token. Both accounts start
-without roles. In this build a fresh installation has **no administrator**.
-The local operator can manage accounts. The first grant command is still
-pending, so creating the first person does not make them an administrator.
+without roles.
 
 Use `account list --cursor ID` with the previous page's `nextCursor`
 until it is `null`. Use `account get ID` to see the account's stored roles.
@@ -460,6 +484,22 @@ refuses a key with `idempotency_unavailable` before writing. If the socket
 fails after submission, the CLI reports `admin_outcome_unknown` and never
 retries offline. Inspect the accounts before repeating an uncertain create.
 An unkeyed repeat can create a second account.
+
+### Use the dashboard
+
+In account mode, open **Accounts** to select a person or agent and inspect
+their roles, enrollment and token metadata. A person without permission to
+manage accounts can still use their other views. In `open` and `token`,
+**System → Accounts** explains why account administration is unavailable.
+
+To disable an account, select it and type its full ID in the confirmation
+dialog. Disabling your own account ends your session. If a change requires
+a fresh login, sign in again. If the result is uncertain, check the account
+list before submitting another request. **Retry the same request** reuses
+the current dialog's key. Closing the dialog and opening a new one starts a
+new request.
+
+### Use HTTP and MCP
 
 The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 `account.create` and `account.disable` under the same prefix. A signed-in
@@ -491,10 +531,13 @@ The following changes apply to scripts using the release candidate.
 
 | Former entry point | Action on the integration branch |
 | --- | --- |
+| `auth provider owner create` and `auth provider human create`, `list` or `disable` | Use the shared `account` commands. Provider maintenance still handles enrollment and recovery for active humans. |
 | `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Token issue and revocation for existing agents, Knowledge projects and grants | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
 
+The upgrade revokes the old runtime delegations and the credentials they
+depended on, even if the former sponsor retains an active human account.
 Operations that required a live owner session for runtime delegation,
 Vault owner proof or worker recovery remain unavailable until their respective
 authorization changes land. Creating a human or holding the controller lock
