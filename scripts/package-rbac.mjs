@@ -25,7 +25,7 @@ const legacyInput = process.argv[2] && !process.argv[2].startsWith("--") ? proce
 const input = legacyInput ? JSON.parse(await readFile(legacyInput, "utf8")) : {};
 const baseline = legacyInput ? "historical-installed" : argument("--baseline") ?? `public-${PUBLIC_BASELINE.version}`;
 assert(["historical-installed", `public-${PUBLIC_BASELINE.version}`, "fresh"].includes(baseline), "Unsupported baseline.");
-const CURRENT_SCHEMA = 57;
+const CURRENT_SCHEMA = 58;
 const reportPath = resolve(argument("--report") ?? join(repository, "dist/rbac-artifacts", `acceptance-${baseline}.json`));
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 let oldRoot, oldCli;
@@ -364,6 +364,7 @@ async function operationSocket(mode) {
     assertThreadAuthor(`cli-socket/${mode} replayed by the CLI and the socket`, cliWritten.thread, OPERATOR, "local_socket");
     await repositoryReads(`cli-socket/${mode}`, cliRead, true);
     await accountsOverSocket(mode);
+    await rolesOverSocket(mode);
     for (const closedStderr of [false, true]) await step(`session-describe-unix-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
       () => closedSessionOutput("socket", closedStderr));
     const socket = join(directoryArgs[3], "admin.sock"), hidden = socket + ".hidden";
@@ -406,6 +407,7 @@ async function operationOffline(mode) {
     assert.deepEqual(idempotencyRecords(offlineKey), [], "The keyed offline refusal retained no idempotency record.");
     operatorProvenance.offlineKeyedRefusals.push({ mode, refusal: "idempotency_unavailable", threads: 1, historyUnchanged: true, records: 0 });
     await accountsOffline(mode);
+    await rolesOffline(mode);
     for (const closedStderr of [false, true]) await step(`session-describe-offline-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
       () => closedSessionOutput("offline", closedStderr));
     matrixCell("cli-offline", mode, "operator", "offline", "not applicable: no credential input; mode-independent upgrade-required-offline-session-describe step covers the released-baseline refusal once", `operations-offline-${mode}`);
@@ -439,6 +441,15 @@ async function operationWorker(mode, secret) {
     }
     assert.deepEqual(accountState(), before, `worker/${mode}: no account request was served`);
     accountEvidence.refusals.push({ surfaces: ["worker-tls"], mode, reason: "operation_not_found", written: false });
+    // D3-1b: nor a role operation.
+    const roles = roleState();
+    for (const id of ROLE_OPERATIONS) {
+      for (const headers of isRoleMutation(id) ? [{}, { "Idempotency-Key": `installed-worker-role-${mode}` }] : [{}]) {
+        assert.deepEqual(await call(secret, headers, id, MISSING_ROLE_INPUTS[id]), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+      }
+    }
+    assert.deepEqual(roleState(), roles, `worker/${mode}: no role request was served`);
+    roleEvidence.refusals.push({ surfaces: ["worker-tls"], mode, reason: "operation_not_found", written: false });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
   });
 }
@@ -534,18 +545,31 @@ async function accountsOverMcp(mode, secret) {
     assert.deepEqual(mcpError((await rpc("account_create", { kind: "robot" })).body), invalidAccountKind, `mcp/${mode}: the input refusal precedes the mode gate`);
     assert.deepEqual(accountState(), before, `mcp/${mode}: the refused account calls wrote nothing`);
     accountEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "installation", reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_account_kind", written: false });
+    // D3-1b: the five role tools answer the same, after the input refusal.
+    const roles = roleState();
+    for (const id of ROLE_OPERATIONS) {
+      const input = MISSING_ROLE_INPUTS[id], reply = await rpc(MCP_TOOL(id), input);
+      assert.equal(reply.status, 200); assert.deepEqual(mcpError(reply.body), rolesNotEnabled(id), `mcp/${mode} ${id}`);
+      if (isRoleMutation(id)) assert.deepEqual(mcpError((await rpc(MCP_TOOL(id), { ...input, idempotencyKey: `installed-mcp-role-${mode}` })).body), rolesNotEnabled(id), `mcp/${mode} keyed ${id}`);
+    }
+    const notProjectRole = mcpError((await rpc("role_grant", { ...MISSING_ROLE_INPUTS["role.grant"], role: "admin" })).body);
+    assert.deepEqual([notProjectRole.error.category, notProjectRole.error.status, notProjectRole.error.effect], ["invalid_request", 400, "not_started"], `mcp/${mode}: the role input refusal precedes the mode gate`);
+    assert.deepEqual(roleState(), roles, `mcp/${mode}: the refused role calls wrote nothing`);
+    roleEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "installation", reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_request", written: false });
     return;
   }
   const unknown = await rpc("no_such_tool", {});
   assert.equal(unknown.status, 200); assert.deepEqual(mcpError(unknown.body), operationRefusal("operation_not_found", "not_found", 404, "none"));
-  for (const id of ACCOUNT_OPERATIONS) {
-    const input = accountInputs(MISSING_ACCOUNT)[id];
+  const roles = roleState();
+  for (const [id, input] of [...ACCOUNT_OPERATIONS.map(id => [id, accountInputs(MISSING_ACCOUNT)[id]]), ...ROLE_OPERATIONS.map(id => [id, MISSING_ROLE_INPUTS[id]])]) {
     for (const args of [input, { ...input, idempotencyKey: "installed-mcp-account-agent" }, { invalid: true }]) {
       assert.deepEqual(await rpc(MCP_TOOL(id), args), unknown, `mcp/better-auth: a direct agent call of ${MCP_TOOL(id)} is answered like an unknown tool`);
     }
   }
-  assert.deepEqual(accountState(), before, "mcp/better-auth: the hidden account tools wrote nothing");
-  accountEvidence.agent.push({ surface: "mcp", catalogue: OPERATION_TOOLS.length, hiddenCalls: ACCOUNT_OPERATIONS.length * 3, answer: "operation_not_found (identical to an unknown tool)", written: false });
+  assert.deepEqual(accountState(), before, "mcp/better-auth: the hidden account and role tools wrote nothing");
+  assert.deepEqual(roleState(), roles, "mcp/better-auth: the hidden role tools wrote nothing");
+  accountEvidence.agent.push({ surface: "mcp", catalogue: OPERATION_TOOLS.length, hiddenCalls: (ACCOUNT_OPERATIONS.length + ROLE_OPERATIONS.length) * 3, answer: "operation_not_found (identical to an unknown tool)", written: false });
+  roleEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "agent", hiddenTools: ROLE_TOOLS, answer: "operation_not_found (identical to an unknown tool)", written: false });
 }
 async function operationApi(mode, secret) {
   await operationWorker(mode, secret);
@@ -577,6 +601,19 @@ async function operationApi(mode, secret) {
     }
     if (mode !== "better-auth") assert.deepEqual(await account("account.create", { kind: "robot" }), { status: 400, body: invalidAccountKind });
     assert.deepEqual(accountState(), before, `api-bearer/${mode}: the refused account requests wrote nothing`);
+    // D3-1b over the API bearer: the installation gets accounts_not_enabled outside better-auth mode (the input refusal
+    // first); a zero-role better-auth agent is human_only on the installation role and cannot find a project to manage.
+    const roles = roleState();
+    for (const id of ROLE_OPERATIONS) {
+      const expected = mode !== "better-auth" ? { status: 503, body: rolesNotEnabled(id) }
+        : id.startsWith("admin_role.") ? { status: 403, body: roleRefusal(id, "human_only", "forbidden", 403) } : { status: 404, body: roleRefusal(id, "resource_not_found", "not_found", 404) };
+      assert.deepEqual(await account(id, MISSING_ROLE_INPUTS[id]), expected, `api-bearer/${mode} ${id}`);
+      if (isRoleMutation(id)) assert.deepEqual(await account(id, MISSING_ROLE_INPUTS[id], `installed-api-role-${mode}`), expected, `api-bearer/${mode} keyed ${id}`);
+    }
+    if (mode !== "better-auth") assert.deepEqual(await account("role.grant", { ...MISSING_ROLE_INPUTS["role.grant"], role: "admin" }), { status: 400, body: invalidRole });
+    assert.deepEqual(roleState(), roles, `api-bearer/${mode}: the refused role requests wrote nothing`);
+    roleEvidence.refusals.push({ surfaces: ["api-bearer"], mode, actor: mode === "better-auth" ? "agent" : "installation",
+      reason: mode === "better-auth" ? "human_only (admin_role.*), resource_not_found (role.*)" : "accounts_not_enabled", written: false });
     accountEvidence.refusals.push({ surfaces: ["api-bearer"], mode, actor: mode === "better-auth" ? "agent" : "installation",
       reason: mode === "better-auth" ? "human_only" : "accounts_not_enabled", written: false });
     matrixCell("api-bearer", mode, mode === "better-auth" ? "agent" : "installation", "api", reason, `operations-api-${mode}`);
@@ -715,15 +752,17 @@ async function accountsAsHuman(browser, accountId) {
   assert.deepEqual(await socketOperation("account.list", {}), listed, "The admin and the operator list the same accounts.");
   const self = await call("account.get", { accountId });
   assert.equal(self.status, 200);
+  // D3-1b: the revision of the converted human's admin set; the conversion's grant gave it its first revision.
+  assert.match(self.body.account.adminRevision, REVISION_HEX, "A held admin role has a 32-hex revision.");
   assert.deepEqual({ ...self.body.account, tokens: undefined }, { accountId, kind: "human", status: "active", enrollment: "active", tokens: undefined, tokensTruncated: false,
-    roles: { installation: ["admin"], projects: [] } }, "The converted human is an enrolled installation admin.");
+    roles: { installation: ["admin"], projects: [] }, adminRevision: self.body.account.adminRevision }, "The converted human is an enrolled installation admin.");
   assert.deepEqual(await call("account.get", { accountId: MISSING_ACCOUNT }), { status: 404, body: operationRefusal("account_not_found", "not_found", 404, "none") });
   const key = "installed-cookie-account-create", created = await call("account.create", { kind: "agent" }, key);
   assert.equal(created.status, 200); const agentId = created.body.account.accountId;
   assert.deepEqual(created.body, { account: newAccount(agentId, "agent") });
   assert.deepEqual(await call("account.create", { kind: "agent" }, key), created, "The keyed cookie create replays.");
   assert.deepEqual(await call("account.create", { kind: "human" }, key), { status: 409, body: mutationRefusal("idempotency_conflict", "conflict", 409) });
-  assert.deepEqual(await call("account.get", { accountId: agentId }), { status: 200, body: { account: { ...newAccount(agentId, "agent"), roles: NO_ROLES } } });
+  assert.deepEqual(await call("account.get", { accountId: agentId }), { status: 200, body: { account: accountDetail(agentId, "agent") } });
   const disableKey = "installed-cookie-account-disable", disabled = await call("account.disable", { accountId: agentId }, disableKey);
   assert.deepEqual(disabled, { status: 200, body: disabledResult(agentId, "agent") });
   assert.deepEqual(await call("account.disable", { accountId: agentId }, disableKey), disabled, "The keyed cookie disable replays.");
@@ -973,8 +1012,14 @@ const installationMethod = mode => mode === "token" ? "installation_token" : "no
 const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "account.disable"];
 const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list"];
 const OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
-/** The operations catalogue of one MCP caller in `mode`: 9 tools for the installation, 5 for a better-auth agent. */
-const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : [...ACCOUNT_TOOLS, ...OPERATION_TOOLS];
+/** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
+const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
+/** The full-authority catalogue: every operations tool in operation-ID order (14 tools). */
+const FULL_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke", "knowledge_create_thread",
+  "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
+assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...OPERATION_TOOLS].sort(), FULL_TOOLS);
+/** The operations catalogue of one MCP caller in `mode`: 14 tools for the installation, 5 for a better-auth agent. */
+const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
 /** One valid input of each account operation; `accountId` names the account of get and disable. */
@@ -1009,6 +1054,11 @@ const accountState = () => observe(db => ({
 /** The summary of a newly created account: active, no token, and for a human no enrollment yet. */
 const newAccount = (accountId, kind) => ({ accountId, kind, status: "active", enrollment: kind === "human" ? "absent" : null, tokens: [], tokensTruncated: false });
 const NO_ROLES = { installation: [], projects: [] };
+/**
+ * account.get of a new account: no role, and the revision of its installation `admin` role (D3-1b), `0` while that
+ * set has never held a grant since schema step 58.
+ */
+const accountDetail = (accountId, kind, roles = NO_ROLES, adminRevision = "0") => ({ ...newAccount(accountId, kind), roles, adminRevision });
 /** D3-1a installed evidence for the report: what each surface observed. Never a credential or a secret. */
 const accountEvidence = { fresh: null, conversions: [], refusals: [], operator: [], human: [], agent: [], invalidation: null, catalogues: {} };
 /** The owner-continuity record of the database (schema step 57): how its owners were converted, or that it never had one. */
@@ -1042,6 +1092,431 @@ const createdThenDisabled = (kind, creator, disabler, { revokedTokens = 0, recla
 ];
 const disabledResult = (accountId, kind, changed = true, revokedTokens = 0, reclaimedSessions = 0) =>
   ({ account: { accountId, kind, status: "disabled" }, changed, revokedTokens, reclaimedSessions, sessionsRemaining: false });
+/**
+ * D3-1b role administration on the installed package (dispositions 3.11 and 4.8; rows 11.12 to 11.20 and 11.29 to
+ * 11.34). role.list, role.grant and role.revoke need roles:manage on the project; admin_role.grant and
+ * admin_role.revoke need installation accounts:manage, which no project role yields. Every one is human-only, never
+ * on the worker listener, retains its mutations and, outside better-auth mode, answers accounts_not_enabled after the
+ * input and key refusals. Each mutation is a compare-and-set on a role revision: `0` for a set that has never held a
+ * grant since schema step 58, otherwise 32 opaque hex digits that every change of the set replaces.
+ */
+const ROLE_OPERATIONS = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
+const REVISION_HEX = /^[0-9a-f]{32}$/;
+const isRoleMutation = id => id !== "role.list";
+/** One valid input of each role operation on `projectId` for `accountId`, decided on revision `0`. */
+const roleInputs = (projectId, accountId) => ({
+  "role.list": { projectId }, "role.grant": { projectId, accountId, role: "reader", expectedRevision: "0" },
+  "role.revoke": { projectId, accountId, role: "reader", expectedRevision: "0" },
+  "admin_role.grant": { accountId, expectedRevision: "0" }, "admin_role.revoke": { accountId, expectedRevision: "0" },
+});
+/** The denial matrices name a missing project and account: no refusal there can be mistaken for an effect. */
+const MISSING_ROLE_INPUTS = roleInputs("missing-project", MISSING_ACCOUNT);
+/** A refusal of a role operation: a mutation's with effect not_started, the read's with effect null. */
+const roleRefusal = (id, reason, category, status, retry = "none") =>
+  isRoleMutation(id) ? mutationRefusal(reason, category, status, retry) : operationRefusal(reason, category, status, retry);
+const rolesNotEnabled = id => roleRefusal(id, "accounts_not_enabled", "unavailable", 503);
+/** The input refusal that precedes every gate: `admin` is never a project role. */
+const invalidRole = mutationRefusal("invalid_role", "invalid_request", 400);
+const invalidRecipient = mutationRefusal("invalid_role_recipient", "invalid_request", 400);
+const revisionConflict = mutationRefusal("role_revision_conflict", "conflict", 409);
+const permissionDenied = id => roleRefusal(id, "permission_denied", "forbidden", 403);
+/** The installed CLI arguments of one role operation: `role list|grant|revoke` or `admin-role grant|revoke`. */
+function roleArgs(id, input, key) {
+  const [family, verb] = id.split(".");
+  const args = family === "admin_role" ? ["admin-role", verb, input.accountId]
+    : verb === "list" ? ["role", "list", input.projectId] : ["role", verb, input.projectId, input.accountId, input.role];
+  if (isRoleMutation(id)) args.push("--expected-revision", input.expectedRevision);
+  if (key) args.push("--idempotency-key", key);
+  return args;
+}
+/** A role change as every role mutation releases it; `projectId` null and role `admin` for the installation role. */
+const roleChange = (projectId, accountId, role, granted, changed, revision) => ({ projectId, accountId, role, granted, changed, revision });
+const ROLE_EVENTS = "('role.granted','role.revoked','admin_role.granted','admin_role.revoked')";
+const ROLE_MUTATIONS_SQL = "('role.grant','role.revoke','admin_role.grant','admin_role.revoke')";
+/** What only a role write changes: every account grant, every role revision, the role audit rows and the retained role records. */
+const roleState = () => observe(db => ({
+  grants: db.prepare("SELECT account_id, role, scope_kind, project_id FROM account_grants ORDER BY account_id, role, scope_kind, project_id").all(),
+  revisions: db.prepare("SELECT scope_kind, subject_id, revision FROM role_revisions ORDER BY scope_kind, subject_id").all(),
+  audit: db.prepare(`SELECT count(*) n FROM controller_audit_events WHERE event_type IN ${ROLE_EVENTS}`).get().n,
+  records: db.prepare(`SELECT count(*) n FROM operation_idempotency WHERE operation_id IN ${ROLE_MUTATIONS_SQL}`).get().n,
+}));
+/** The role audit rows naming `accountId`: event, author, method, kind, role and project, never a credential. */
+const roleAudit = accountId => observe(db => db.prepare(`SELECT event_type AS event, actor, json_extract(details_json,'$.kind') AS kind,
+  json_extract(details_json,'$.role') AS role, json_extract(details_json,'$.projectId') AS projectId, json_extract(details_json,'$.authenticationMethod') AS method
+  FROM controller_audit_events WHERE event_type IN ${ROLE_EVENTS} AND json_extract(details_json,'$.accountId')=? ORDER BY id`).all(accountId));
+const roleEvent = (event, author, kind, role, projectId = null) => ({ event, actor: author.actor, kind, role, projectId, method: author.method });
+/** The retained role records of the caller keys `keys`: key, principal and state. */
+const roleRecords = keys => observe(db => db.prepare(`SELECT idempotency_key AS key, principal, state FROM operation_idempotency
+  WHERE operation_id IN ${ROLE_MUTATIONS_SQL} ORDER BY idempotency_key, principal`).all()).filter(row => keys.includes(row.key));
+/** The credentials of one principal with their use times: no operations-surface call records a use (D3-1 addendum). */
+const credentialUsage = principalId => observe(db => db.prepare("SELECT id, status, last_used_at FROM principal_credentials WHERE principal_id=? ORDER BY id").all(principalId));
+/** The project permissions of the reader and operator roles, sorted (contract v1 role table). */
+const READER_PERMISSIONS = ["attachments:read", "config:read", "knowledge:read", "logs:read", "project:read", "storage:read", "tests:read"];
+const OPERATOR_PERMISSIONS = [...READER_PERMISSIONS, "attachments:write", "claims:manage", "knowledge:write", "profiles:select", "runtime:control", "tests:run"].sort();
+/** D3-1b installed evidence for the report: what each step observed. Never a credential or a secret. */
+const roleEvidence = { refusals: [], offline: null, firstAdmin: null, lastAdmin: null, agent: null, scopedReads: [], concurrent: null, removed: null, reprovisioned: null };
+/**
+ * The role case: the project the operator-created agent is granted on, its hidden neighbour, that agent (its ID, its
+ * normally issued token and the credential's use record at issuance) and a second, zero-role agent. Set once the agent exists.
+ */
+let roleFixture = null;
+/** CLI usage errors of the role commands: exit 1, nothing on stdout, the usage on stderr, before any store is opened. */
+async function roleUsage(label) {
+  for (const args of [["role", "grant", "missing-project", MISSING_ACCOUNT, "reader"], ["admin-role", "revoke", MISSING_ACCOUNT], ["role", "list"],
+    ["role", "list", "missing-project", "--idempotency-key", "read-key"], ["role", "set", "missing-project"]]) {
+    const result = await command(currentCli, args);
+    assert.equal(result.code, 1, `${label}: ${args.join(" ")} is refused`); assert.equal(result.stdout, "");
+    assert(result.stderr.includes("Usage: role list PROJECT_ID"), `${label}: ${args.join(" ")} is a usage error`);
+  }
+}
+/**
+ * D3-1b on the private socket, raw and through the connected CLI (the reserved operator, by local_socket). Outside
+ * better-auth mode every valid request is accounts_not_enabled, keyed or not, after the input refusal; in it the
+ * operator still cannot tell a missing project or account from a hidden one, and a read agrees on both paths.
+ */
+async function rolesOverSocket(mode) {
+  const before = roleState();
+  if (mode !== "better-auth") {
+    for (const id of ROLE_OPERATIONS) {
+      const input = MISSING_ROLE_INPUTS[id];
+      assert.deepEqual(await socketOperation(id, input), { status: 503, body: rolesNotEnabled(id) }, `unix/${mode} ${id}`);
+      assert.deepEqual(await refusal(currentCli, roleArgs(id, input)), rolesNotEnabled(id), `cli-socket/${mode} ${id}`);
+      if (!isRoleMutation(id)) continue;
+      assert.deepEqual(await socketOperation(id, input, { "Idempotency-Key": `installed-unix-role-${mode}` }), { status: 503, body: rolesNotEnabled(id) }, `unix/${mode} keyed ${id}`);
+      assert.deepEqual(await refusal(currentCli, roleArgs(id, input, `installed-cli-role-${mode}`)), rolesNotEnabled(id), `cli-socket/${mode} keyed ${id}`);
+    }
+    // The input refusal precedes the mode gate on both paths.
+    const notProjectRole = { ...MISSING_ROLE_INPUTS["role.grant"], role: "admin" };
+    assert.deepEqual(await socketOperation("role.grant", notProjectRole), { status: 400, body: invalidRole });
+    assert.deepEqual(await refusal(currentCli, roleArgs("role.grant", notProjectRole)), invalidRole);
+    await roleUsage(`cli-socket/${mode}`);
+    assert.deepEqual(roleState(), before, `unix/${mode}: the refused role requests wrote nothing`);
+    roleEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_role", usage: "refused", written: false });
+    return;
+  }
+  for (const id of ["role.list", "role.grant", "role.revoke"]) {
+    assert.deepEqual(await socketOperation(id, MISSING_ROLE_INPUTS[id]), { status: 404, body: roleRefusal(id, "resource_not_found", "not_found", 404) }, `unix/better-auth ${id} on a missing project`);
+  }
+  assert.deepEqual(await socketOperation("admin_role.grant", MISSING_ROLE_INPUTS["admin_role.grant"]), { status: 404, body: mutationRefusal("account_not_found", "not_found", 404) });
+  const projectId = firstProjectId(), listed = await json(currentCli, ["role", "list", projectId]);
+  assert.equal(listed.projectId, projectId); assert.match(listed.revision, /^(?:0|[0-9a-f]{32})$/);
+  assert.deepEqual(await socketOperation("role.list", { projectId }), { status: 200, body: listed }, "The socket lists what the CLI lists.");
+  await roleUsage("cli-socket/better-auth");
+  assert.deepEqual(roleState(), before, "unix/better-auth: the refused role requests and the reads wrote nothing");
+  roleEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, actor: "operator", missing: ["resource_not_found", "account_not_found"], read: "role.list agrees on both paths", written: false });
+}
+/**
+ * D3-1b under the offline controller lock (the reserved operator, by local_lock). A keyed mutation is
+ * idempotency_unavailable before the mode gate in every mode, and the input refusal precedes the gate. Outside
+ * better-auth mode every valid request is accounts_not_enabled. In it the operator reads the role case's project at
+ * revision 0 (no set change since step 58), is refused an agent admin and a maintainer agent, grants the operator-created
+ * agent `reader` and revokes it: the set is empty again, but 0 and the grant's revision are both stale (ABA).
+ */
+async function rolesOffline(mode) {
+  const before = roleState(), project = firstProjectId(), inputs = roleInputs(project, MISSING_ACCOUNT);
+  for (const id of ROLE_OPERATIONS.filter(isRoleMutation)) {
+    const keyed = await command(currentCli, roleArgs(id, inputs[id], `installed-offline-role-${mode}`));
+    assert.equal(keyed.code, 1); assert.equal(keyed.stdout, "");
+    assert.equal(keyed.stderr, `${JSON.stringify(mutationRefusal("idempotency_unavailable", "unavailable", 503))}\n`, `cli-offline/${mode}: keyed ${id}`);
+  }
+  assert.deepEqual(await refusal(currentCli, roleArgs("role.grant", { ...inputs["role.grant"], role: "admin" })), invalidRole);
+  if (mode !== "better-auth") {
+    for (const id of ROLE_OPERATIONS) assert.deepEqual(await refusal(currentCli, roleArgs(id, inputs[id])), rolesNotEnabled(id), `cli-offline/${mode} ${id}`);
+    assert.deepEqual(roleState(), before, `cli-offline/${mode}: the refused role requests wrote nothing`);
+    roleEvidence.refusals.push({ surfaces: ["cli-offline"], mode, reason: "accounts_not_enabled", keyed: "idempotency_unavailable", inputFirst: "invalid_role", written: false });
+    return;
+  }
+  const { projectId, agent } = roleFixture, lock = { actor: OPERATOR, method: "local_lock" };
+  assert.deepEqual(await json(currentCli, ["role", "list", projectId]), { projectId, revision: "0", items: [], nextCursor: null }, "A project whose roles never changed reads revision 0.");
+  assert.deepEqual(await refusal(currentCli, ["admin-role", "grant", agent.id, "--expected-revision", "0"]), invalidRecipient, "admin is a human role");
+  assert.deepEqual(await refusal(currentCli, ["role", "grant", projectId, agent.id, "maintainer", "--expected-revision", "0"]), invalidRecipient, "maintainer is a human role");
+  assert.deepEqual(await refusal(currentCli, ["admin-role", "grant", MISSING_ACCOUNT, "--expected-revision", "0"]), mutationRefusal("account_not_found", "not_found", 404));
+  assert.deepEqual(roleState(), before, "cli-offline/better-auth: the refused role requests wrote nothing");
+  const granted = await json(currentCli, ["role", "grant", projectId, agent.id, "reader", "--expected-revision", "0"]);
+  assert.match(granted.revision, REVISION_HEX); assert.deepEqual(granted, roleChange(projectId, agent.id, "reader", true, true, granted.revision));
+  assert.deepEqual(await json(currentCli, ["role", "list", projectId]),
+    { projectId, revision: granted.revision, items: [{ accountId: agent.id, kind: "agent", status: "active", roles: ["reader"] }], nextCursor: null });
+  const revoked = await json(currentCli, ["role", "revoke", projectId, agent.id, "reader", "--expected-revision", granted.revision]);
+  assert.match(revoked.revision, REVISION_HEX); assert.notEqual(revoked.revision, granted.revision);
+  assert.deepEqual(revoked, roleChange(projectId, agent.id, "reader", false, true, revoked.revision));
+  for (const stale of ["0", granted.revision]) {
+    assert.deepEqual(await refusal(currentCli, ["role", "grant", projectId, agent.id, "reader", "--expected-revision", stale]), revisionConflict, `revision ${stale === "0" ? "0" : "of the grant"} is stale (ABA)`);
+  }
+  assert.deepEqual(await json(currentCli, ["role", "revoke", projectId, agent.id, "reader", "--expected-revision", revoked.revision]),
+    roleChange(projectId, agent.id, "reader", false, false, revoked.revision), "A redundant revoke changes nothing and keeps the revision.");
+  assert.deepEqual(await json(currentCli, ["role", "list", projectId]), { projectId, revision: revoked.revision, items: [], nextCursor: null });
+  assert.deepEqual(roleAudit(agent.id), [roleEvent("role.granted", lock, "agent", "reader", projectId), roleEvent("role.revoked", lock, "agent", "reader", projectId)],
+    "One audit row per change, by the operator under the lock; the refusals and the redundant revoke are not audited.");
+  const after = roleState();
+  assert.equal(after.records, before.records, "Offline role writes retain no record."); assert.deepEqual(after.grants, before.grants);
+  roleFixture.offlineRevision = revoked.revision;
+  roleEvidence.offline = { actor: "operator/local_lock", start: "0", recipients: ["admin to an agent: invalid_role_recipient", "maintainer to an agent: invalid_role_recipient"],
+    missingAccount: "account_not_found", granted: "reader", revoked: true, aba: ["0", "grant revision"], redundantRevoke: "changed false, revision kept", audit: 2, records: 0 };
+}
+/** HTTP operations with a bearer credential and an optional Idempotency-Key. */
+const bearerCall = secret => async (operation, input, key) => {
+  const reply = await fetch(endpoint + `/api/operations/${operation}`, { method: "POST", headers: { "Content-Type": "application/json",
+    ...(key ? { "Idempotency-Key": key } : {}), Authorization: `Bearer ${secret}` }, body: JSON.stringify(input) });
+  return { status: reply.status, body: await reply.json() };
+};
+/** knowledge.create_thread over the operations MCP endpoint as one JSON-RPC request with the reserved key argument. */
+const mcpThreadCall = async (secret, input, key, id = 41) => (await fetch(mcpURL + "/operations", { method: "POST",
+  headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${secret}` },
+  body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "knowledge_create_thread", arguments: { ...input, idempotencyKey: key } } }) })).json();
+/** The threads one account created. */
+const threadsBy = accountId => observe(db => db.prepare("SELECT count(*) n FROM knowledge_threads WHERE created_by=?").get(accountId).n);
+/**
+ * Project reads of an agent holding one project role. It sees exactly that project: in the linked lane its registration
+ * with the real worktrees (path, branch, head, dirty state), in the fresh lane (parentless registrations) no registration.
+ * The neighbouring project answers exactly like a missing one, and nothing it answers names a neighbouring path.
+ */
+async function scopedRepositoryReads(label, read, projectId, neighbourId) {
+  const linked = repositories.projectId === projectId;
+  roleEvidence.scopedReads.push({ label, lane: linked ? "linked" : "parentless", visible: 1, neighbour: "hidden" });
+  const listed = await read("project.list", { limit: 50 });
+  assert.equal(listed.status, 200, `${label}: project.list`);
+  assert.deepEqual(listed.body.items.map(item => item.projectId), [projectId], `${label}: exactly the granted project is listed`);
+  assert.equal(listed.body.nextCursor, null);
+  const item = listed.body.items[0];
+  assert.deepEqual(item.registrations.map(entry => [entry.registrationId, entry.worktreePath]), linked ? [[repositories.linked, repositories.main]] : []);
+  const missing = { worktrees: await read("project.worktrees", { projectId: "missing-project" }), status: await read("project.status", { projectId: "missing-project" }) };
+  for (const value of Object.values(missing)) { assert.equal(value.status, 404); assert.deepEqual(value.body, operationRefusal("resource_not_found", "not_found", 404, "none")); }
+  for (const [operation, expected] of [["project.worktrees", missing.worktrees], ["project.status", missing.status]]) {
+    assert.deepEqual(await read(operation, { projectId: neighbourId }), expected, `${label}: the neighbour's ${operation} is refused like a missing project`);
+  }
+  const worktrees = await read("project.worktrees", { projectId }), status = await read("project.status", { projectId });
+  assert.equal(worktrees.status, 200, `${label}: project.worktrees`); assert.equal(status.status, 200, `${label}: project.status`);
+  assert.deepEqual(worktrees.body, { projectId, registrationsTruncated: false, registrations: linked
+    ? [{ registrationId: repositories.linked, discovery: "complete", worktreesTruncated: false,
+      worktrees: [tree(repositories.main, "main", repositories.head, false), tree(repositories.feature, "feature", repositories.head, true)] }] : [] });
+  assert.equal(status.body.projectId, projectId);
+  assert.deepEqual(status.body.registrations.map(entry => [entry.registrationId, entry.selectedWorktreePath ?? entry.worktreePath]), linked ? [[repositories.linked, repositories.main]] : []);
+  assertWithoutPaths([listed.body, worktrees.body, status.body], linked ? [repositories.neighbour] : fixturePaths(), `${label} granted project`);
+  assertWithoutPaths(Object.values(missing), fixturePaths(), `${label} refusals`);
+  return status.body;
+}
+/**
+ * D3-1b, the installation admin role on the installed package, with a fresh provider session `admin` of the one human.
+ * In the fresh lane nobody ever held admin: the human's zero-role requests are refused, and the local operator grants
+ * the first admin through the connected CLI at revision 0 (replayed by the CLI and the raw socket); the live grant is
+ * the human's authority at once. In both lanes the admin cannot revoke itself as the last admin, a stale revision is
+ * refused before that rule, an agent can neither be nor make an admin, the operator alone revokes the last admin
+ * (section 4.8), and its re-grant carries a revision nobody read before: the revision of the earlier identical set is
+ * stale (ABA). A redundant grant changes nothing and keeps the revision.
+ */
+async function rolesAdmin(admin, humanId) {
+  const call = (id, input, key) => admin.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
+  const socket = { actor: OPERATOR, method: "local_socket" };
+  const adminRevision = async () => (await json(currentCli, ["account", "get", humanId])).account.adminRevision;
+  const holdsAdmin = () => accountGrantRows(humanId).some(grant => grant.role === "admin" && grant.scope_kind === "installation" && grant.project_id === null);
+  if (!holdsAdmin()) {
+    const before = roleState();
+    assert.deepEqual(await call("account.list", {}), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") });
+    assert.deepEqual(await call("role.list", { projectId: roleFixture.projectId }), { status: 404, body: operationRefusal("resource_not_found", "not_found", 404, "none") });
+    assert.deepEqual(await call("admin_role.grant", { accountId: humanId, expectedRevision: "0" }, "installed-cookie-self-admin"), { status: 403, body: permissionDenied("admin_role.grant") },
+      "A human without a role cannot make itself admin.");
+    assert.deepEqual(roleState(), before, "The zero-role human's requests wrote nothing and reserved no key.");
+    const detail = (await json(currentCli, ["account", "get", humanId])).account;
+    assert.deepEqual([detail.roles, detail.adminRevision], [NO_ROLES, "0"], "Nobody ever held admin on this installation.");
+    const key = "installed-first-admin", args = ["admin-role", "grant", humanId, "--expected-revision", "0", "--idempotency-key", key];
+    const first = await json(currentCli, args);
+    assert.match(first.revision, REVISION_HEX); assert.deepEqual(first, roleChange(null, humanId, "admin", true, true, first.revision));
+    assert.deepEqual(await json(currentCli, args), first, "The connected CLI replays the first admin grant.");
+    assert.deepEqual(await socketOperation("admin_role.grant", { accountId: humanId, expectedRevision: "0" }, { "Idempotency-Key": key }), { status: 200, body: first }, "The socket replays it.");
+    assert.deepEqual(roleRecords([key]), [{ key, principal: OPERATOR, state: "completed" }]);
+    assert.deepEqual(roleAudit(humanId), [roleEvent("admin_role.granted", socket, "human", "admin")], "One audit row, by the operator on the socket.");
+    assert.equal(await adminRevision(), first.revision);
+    const listed = await call("account.list", {});
+    assert.equal(listed.status, 200, "The live grant is the human's authority, without a new login."); assertAccountList("api-cookie/better-auth first admin", listed.body);
+    roleEvidence.firstAdmin = { lane: "fresh", zeroRoleDenied: { "account.list": "permission_denied", "role.list": "resource_not_found", "admin_role.grant (self)": "permission_denied" },
+      by: "operator/local_socket (connected CLI)", from: "revision 0", replayed: ["cli", "socket"], record: "operator, completed", audit: "admin_role.granted operator/local_socket" };
+  } else roleEvidence.firstAdmin = { lane: "upgraded", by: "the upgrade's grant_admin act for the sole active owner", revision: "32 hex digits" };
+  const mark = roleAudit(humanId).length, r1 = await adminRevision();
+  assert.match(r1, REVISION_HEX);
+  const before = roleState();
+  assert.deepEqual(await call("admin_role.revoke", { accountId: humanId, expectedRevision: r1 }), { status: 409, body: mutationRefusal("last_admin", "conflict", 409) }, "The last active admin cannot revoke itself.");
+  assert.deepEqual(await call("admin_role.revoke", { accountId: humanId, expectedRevision: "0" }), { status: 409, body: revisionConflict }, "A stale revision is refused before the last-admin rule.");
+  assert.deepEqual(await call("admin_role.grant", { accountId: roleFixture.agent.id, expectedRevision: "0" }), { status: 400, body: invalidRecipient }, "admin is never an agent's role.");
+  assert.deepEqual(await bearerCall(roleFixture.agent.token)("admin_role.grant", { accountId: roleFixture.agent.id, expectedRevision: "0" }, "installed-agent-self-admin"),
+    { status: 403, body: mutationRefusal("human_only", "forbidden", 403) }, "An agent cannot grant itself admin.");
+  assert.deepEqual(roleState(), before, "The refused revocations and grants wrote nothing.");
+  const revoked = await json(currentCli, ["admin-role", "revoke", humanId, "--expected-revision", r1]);
+  assert.match(revoked.revision, REVISION_HEX); assert.deepEqual(revoked, roleChange(null, humanId, "admin", false, true, revoked.revision));
+  assert.deepEqual(accountGrantRows(humanId), [], "The operator revoked the last admin.");
+  assert.deepEqual(await call("account.list", {}), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, "The revoked human loses account authority at once.");
+  assert.deepEqual(await call("admin_role.grant", { accountId: humanId, expectedRevision: revoked.revision }), { status: 403, body: permissionDenied("admin_role.grant") }, "No self-restoration.");
+  const regranted = await json(currentCli, ["admin-role", "grant", humanId, "--expected-revision", revoked.revision]);
+  assert.match(regranted.revision, REVISION_HEX); assert.deepEqual(regranted, roleChange(null, humanId, "admin", true, true, regranted.revision));
+  assert(![r1, revoked.revision, "0"].includes(regranted.revision), "The re-granted set has a revision nobody read before.");
+  assert.deepEqual(await call("admin_role.revoke", { accountId: humanId, expectedRevision: r1 }), { status: 409, body: revisionConflict }, "The revision of the earlier identical set is stale (ABA).");
+  assert.deepEqual(await call("admin_role.grant", { accountId: humanId, expectedRevision: regranted.revision }), { status: 200, body: roleChange(null, humanId, "admin", true, false, regranted.revision) },
+    "A redundant grant changes nothing and keeps the revision.");
+  assert.equal(await adminRevision(), regranted.revision);
+  const listed = await call("account.list", {}); assert.equal(listed.status, 200); assertAccountList("api-cookie/better-auth admin after the re-grant", listed.body);
+  assert.deepEqual(roleAudit(humanId).slice(mark), [roleEvent("admin_role.revoked", socket, "human", "admin"), roleEvent("admin_role.granted", socket, "human", "admin")],
+    "Only the two changes are audited, each by the operator on the socket.");
+  roleEvidence.lastAdmin = { selfRevoke: "last_admin", staleFirst: "role_revision_conflict", agentRecipient: "invalid_role_recipient", agentCaller: "human_only",
+    operatorRevoke: "changed (operator exempt)", afterRevoke: { "account.list": "permission_denied", "admin_role.grant (self)": "permission_denied" },
+    regrant: "new revision", aba: "earlier identical set's revision refused", redundant: "changed false, revision kept", audit: 2,
+    concurrent: "two admins revoking each other: role-transports.test.ts (the installed fixture enrolls one human)" };
+}
+/**
+ * D3-1b, the decisive installed case: an agent created by account.create, holding only the token identity
+ * issue-agent-token issued it, is denied, gains `operator` on one project through the real role.grant (by the human
+ * admin's provider session), writes a Knowledge thread there with that same token (replayed over the API and MCP),
+ * and after role.revoke (by the operator) is denied a new write and the replay of its earlier one, while that record
+ * stays as it was. Under `reader` it reads exactly its project (the real worktrees in the linked lane) and never the
+ * neighbour, and cannot write. Every role change is a compare-and-set: stale and ABA revisions are refused, two
+ * concurrent grants on one revision give exactly one change. The agent never reaches the neighbour, writes nothing more,
+ * and none of its operations-surface calls records a credential use.
+ */
+async function rolesAgent(admin, humanId) {
+  const { projectId, neighbourId, agent, otherAgentId } = roleFixture;
+  const call = (id, input, key) => admin.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
+  const api = bearerCall(agent.token), cookie = { actor: humanId, method: "provider_session" }, socket = { actor: OPERATOR, method: "local_socket" };
+  const notFound = mutationRefusal("resource_not_found", "not_found", 404), watermark = historyWatermark(), auditMark = roleAudit(agent.id).length;
+  const input = { projectId, title: `Installed role agent thread ${baseline}`, body: "Written with a project role granted through role.grant." }, key = `installed-role-agent-${baseline}`;
+  const describe = async () => { const reply = await api("session.describe", {}); assert.equal(reply.status, 200); return reply.body; };
+  const projects = async () => (await describe()).projects.map(entry => [entry.projectId, [...entry.permissions].sort()]);
+  const neighbourHidden = async label => {
+    for (const id of ["project.status", "project.worktrees"]) assert.deepEqual(await api(id, { projectId: neighbourId }), await api(id, { projectId: "missing-project" }), `${label}: the neighbour's ${id}`);
+    const title = `Installed role agent neighbour ${baseline}`;
+    assert.deepEqual(await api("knowledge.create_thread", { projectId: neighbourId, title, body: "Never written." }, `${key}-neighbour`), { status: 404, body: notFound }, `${label}: no write to the neighbour`);
+    assertNoThread(`${label} neighbour`, title); assert.deepEqual(idempotencyRecords(`${key}-neighbour`), []);
+  };
+  // 1. Zero roles: the normally issued token authenticates, sees no project and writes nothing; the refusal reserves no key.
+  const zero = await describe();
+  assert.deepEqual([zero.actor, zero.fullAuthority, zero.projects], [{ kind: "agent", accountId: agent.id }, false, []]);
+  assert.deepEqual(await api("knowledge.create_thread", input, key), { status: 404, body: notFound }, "The zero-role agent cannot write.");
+  assertNoThread("api-bearer/better-auth role agent before the grant", input.title); assert.deepEqual(idempotencyRecords(key), [], "The refusal reserved no key.");
+  assert.deepEqual(await api("role.grant", { projectId, accountId: agent.id, role: "operator", expectedRevision: roleFixture.offlineRevision }, `${key}-self`), { status: 404, body: notFound },
+    "The agent cannot find a project to grant itself a role on.");
+  await neighbourHidden("zero roles");
+  // 2. The human admin grants `operator` at the revision the offline revoke left: the set is empty, its revision is not 0.
+  const empty = await call("role.list", { projectId });
+  assert.deepEqual(empty, { status: 200, body: { projectId, revision: roleFixture.offlineRevision, items: [], nextCursor: null } }, "role.list releases the revision the offline change left.");
+  assert.deepEqual(await json(currentCli, ["role", "list", projectId]), empty.body, "The operator lists what the admin lists.");
+  const grantKey = `installed-cookie-role-grant-${baseline}`, grantInput = { projectId, accountId: agent.id, role: "operator", expectedRevision: roleFixture.offlineRevision };
+  const granted = await call("role.grant", grantInput, grantKey);
+  assert.equal(granted.status, 200); const r1 = granted.body.revision;
+  assert.match(r1, REVISION_HEX); assert.deepEqual(granted.body, roleChange(projectId, agent.id, "operator", true, true, r1));
+  assert.deepEqual(await call("role.grant", grantInput, grantKey), granted, "The keyed cookie grant replays.");
+  assert.deepEqual(await call("role.grant", { ...grantInput, role: "reader" }, grantKey), { status: 409, body: mutationRefusal("idempotency_conflict", "conflict", 409) });
+  let unchanged = roleState();
+  assert.deepEqual(await call("role.grant", { ...grantInput, role: "reader" }), { status: 409, body: revisionConflict }, "The revision the grant replaced is stale.");
+  assert.deepEqual(await call("role.grant", { ...grantInput, role: "maintainer", expectedRevision: r1 }), { status: 400, body: invalidRecipient }, "maintainer is a human role.");
+  assert.deepEqual(await call("role.grant", { ...grantInput, expectedRevision: r1 }), { status: 200, body: roleChange(projectId, agent.id, "operator", true, false, r1) }, "A redundant grant keeps the revision.");
+  assert.deepEqual(roleState(), unchanged, "The refusals and the redundant grant wrote nothing.");
+  const listed = await json(currentCli, ["role", "list", projectId]);
+  assert.deepEqual(listed, { projectId, revision: r1, items: [{ accountId: agent.id, kind: "agent", status: "active", roles: ["operator"] }], nextCursor: null });
+  assert.deepEqual((await call("role.list", { projectId })).body, listed);
+  const detail = (await json(currentCli, ["account", "get", agent.id])).account;
+  assert.deepEqual([detail.roles, detail.adminRevision], [{ installation: [], projects: [{ projectId, roles: ["operator"] }] }, "0"]);
+  assert.deepEqual(roleRecords([grantKey]), [{ key: grantKey, principal: `account:${humanId}`, state: "completed" }]);
+  // 3. The same token writes on its project, and the write replays over the API and MCP; the neighbour stays hidden.
+  assert.deepEqual(await projects(), [[projectId, OPERATOR_PERMISSIONS]], "The agent sees exactly its project with the operator permissions.");
+  const written = await api("knowledge.create_thread", input, key);
+  assert.equal(written.status, 200, "The granted agent writes with its normally issued token.");
+  assert.equal(written.body.thread.projectId, projectId);
+  assertThreadAuthor("api-bearer/better-auth role-granted agent", written.body.thread, agent.id, "agent_token");
+  assert.deepEqual(await api("knowledge.create_thread", input, key), written, "The keyed write replays.");
+  const viaMcp = await mcpThreadCall(agent.token, input, key);
+  assert.equal(viaMcp.error, undefined); assert.notEqual(viaMcp.result.isError, true);
+  assert.deepEqual(viaMcp.result.structuredContent, written.body, "MCP replays the API write of the same principal and key.");
+  assertThreadAuthor("api-bearer/better-auth role-granted agent replayed by the API and MCP", written.body.thread, agent.id, "agent_token");
+  assert.equal(threadsBy(agent.id), 1);
+  const record = idempotencyRecords(key);
+  assert.deepEqual(record.map(row => row.state), ["completed"]);
+  const status = await api("project.status", { projectId });
+  assert.equal(status.status, 200); assert.equal(status.body.writable, true, "Its project is writable under operator.");
+  unchanged = roleState();
+  assert.deepEqual(await api("role.list", { projectId }), { status: 403, body: operationRefusal("human_only", "forbidden", 403, "none") }, "Its visible project still refuses an agent role read.");
+  assert.deepEqual(await api("role.grant", { projectId, accountId: agent.id, role: "maintainer", expectedRevision: r1 }, `${key}-escalate`), { status: 403, body: mutationRefusal("human_only", "forbidden", 403) },
+    "The agent cannot widen its own role.");
+  assert.deepEqual(roleState(), unchanged, "The agent's role requests wrote nothing.");
+  await neighbourHidden("operator role");
+  // 4. The operator revokes the role (connected CLI, replayed by the CLI and the socket).
+  const revokeKey = `installed-cli-role-revoke-${baseline}`, revokeArgs = ["role", "revoke", projectId, agent.id, "operator", "--expected-revision", r1, "--idempotency-key", revokeKey];
+  const revoked = await json(currentCli, revokeArgs), r2 = revoked.revision;
+  assert.match(r2, REVISION_HEX); assert.deepEqual(revoked, roleChange(projectId, agent.id, "operator", false, true, r2));
+  assert.deepEqual(await json(currentCli, revokeArgs), revoked, "The connected CLI replays the revoke.");
+  assert.deepEqual(await socketOperation("role.revoke", { projectId, accountId: agent.id, role: "operator", expectedRevision: r1 }, { "Idempotency-Key": revokeKey }), { status: 200, body: revoked });
+  assert.deepEqual(roleRecords([revokeKey]), [{ key: revokeKey, principal: OPERATOR, state: "completed" }]);
+  // 5. Denied again: a new key, and the replay of the earlier write on every transport; the retained record stays as it was.
+  assert.deepEqual(await projects(), []);
+  assert.deepEqual(await api("knowledge.create_thread", { ...input, title: `${input.title} after the revoke` }, `${key}-after`), { status: 404, body: notFound }, "A new write is denied.");
+  assertNoThread("api-bearer/better-auth role agent after the revoke", `${input.title} after the revoke`); assert.deepEqual(idempotencyRecords(`${key}-after`), []);
+  assert.deepEqual(await api("knowledge.create_thread", input, key), { status: 404, body: notFound }, "The replay of the earlier write is denied.");
+  assert.deepEqual(await mcpThreadCall(agent.token, input, key), { jsonrpc: "2.0", id: 41, error: { code: -32000, message: "resource_not_found", data: notFound.error } }, "The MCP replay is denied.");
+  assert.deepEqual(idempotencyRecords(key), record, "The denials left the retained record as it was."); assert.equal(threadsBy(agent.id), 1);
+  // 6. `reader`: exactly its project, the real worktrees in the linked lane, the neighbour hidden, no write; then revoked.
+  const readerGrant = await call("role.grant", { projectId, accountId: agent.id, role: "reader", expectedRevision: r2 }), r3 = readerGrant.body.revision;
+  assert.equal(readerGrant.status, 200); assert.deepEqual(readerGrant.body, roleChange(projectId, agent.id, "reader", true, true, r3));
+  assert.deepEqual(await projects(), [[projectId, READER_PERMISSIONS]], "The agent sees exactly its project with the reader permissions.");
+  const readerStatus = await scopedRepositoryReads("api-bearer/better-auth reader", api, projectId, neighbourId);
+  assert.equal(readerStatus.writable, false, "Its project is not writable under reader.");
+  const tools = new operationsSdk.Client({ name: "installed-role-agent", version: "1" }); clients.push(tools);
+  try {
+    await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
+    assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account or role tool.");
+    await scopedRepositoryReads("mcp/better-auth reader", toolRead(tools), projectId, neighbourId);
+  } finally { await tools.close(); clients.splice(clients.indexOf(tools), 1); }
+  assert.deepEqual(await api("knowledge.create_thread", { ...input, title: `${input.title} as reader` }, `${key}-reader`), { status: 403, body: mutationRefusal("permission_denied", "forbidden", 403) },
+    "reader holds no knowledge:write.");
+  assertNoThread("api-bearer/better-auth reader", `${input.title} as reader`); assert.deepEqual(idempotencyRecords(`${key}-reader`), []);
+  await neighbourHidden("reader role");
+  const readerRevoke = await call("role.revoke", { projectId, accountId: agent.id, role: "reader", expectedRevision: r3 }), r4 = readerRevoke.body.revision;
+  assert.equal(readerRevoke.status, 200); assert.deepEqual(readerRevoke.body, roleChange(projectId, agent.id, "reader", false, true, r4));
+  // ABA: the set is empty again, as at every earlier empty revision, but each of them is stale.
+  unchanged = roleState();
+  for (const stale of ["0", roleFixture.offlineRevision, r2]) {
+    assert.deepEqual(await refusal(currentCli, ["role", "grant", projectId, agent.id, "operator", "--expected-revision", stale]), revisionConflict, "An earlier empty set's revision is stale (ABA).");
+  }
+  assert.deepEqual(roleState(), unchanged);
+  assert.equal(new Set(["0", roleFixture.offlineRevision, r1, r2, r3, r4]).size, 6, "Every change gave the set a new revision.");
+  // 7. Positive control: with the role back, the same key replays the original answer, never a second thread; revoked again.
+  const regrant = await json(currentCli, ["role", "grant", projectId, agent.id, "operator", "--expected-revision", r4]), r5 = regrant.revision;
+  assert.deepEqual(regrant, roleChange(projectId, agent.id, "operator", true, true, r5));
+  assert.deepEqual(await api("knowledge.create_thread", input, key), written, "The retained record answers its owner again.");
+  assert.equal(threadsBy(agent.id), 1); assert.deepEqual(idempotencyRecords(key), record);
+  const rerevoke = await json(currentCli, ["role", "revoke", projectId, agent.id, "operator", "--expected-revision", r5]), r6 = rerevoke.revision;
+  assert.deepEqual(rerevoke, roleChange(projectId, agent.id, "operator", false, true, r6));
+  assert.deepEqual(await api("knowledge.create_thread", input, key), { status: 404, body: notFound });
+  // 8. Two concurrent grants decided on one revision: exactly one changes the set, the other is a revision conflict.
+  const contenders = [agent.id, otherAgentId];
+  const race = await Promise.all(contenders.map(accountId => call("role.grant", { projectId, accountId, role: "reader", expectedRevision: r6 })));
+  const winners = race.flatMap((reply, index) => reply.status === 200 ? [index] : []);
+  assert.equal(winners.length, 1, "Exactly one of two concurrent grants on one revision changes the set.");
+  const winner = contenders[winners[0]], loser = race[1 - winners[0]], won = race[winners[0]].body;
+  assert.deepEqual(loser, { status: 409, body: revisionConflict }, "The other is refused before its write.");
+  assert.deepEqual(won, roleChange(projectId, winner, "reader", true, true, won.revision));
+  assert.deepEqual(accountGrantRows(contenders.find(id => id !== winner)), [], "The refused grant wrote nothing.");
+  assert.deepEqual(await json(currentCli, ["role", "revoke", projectId, winner, "reader", "--expected-revision", won.revision]).then(value => [value.granted, value.changed]), [false, true]);
+  // 9. Nothing else: no role left, one thread and one created history entry, the neighbour untouched, no credential use recorded.
+  for (const id of contenders) assert.deepEqual(accountGrantRows(id), []);
+  assert.deepEqual((await json(currentCli, ["role", "list", projectId])).items, []);
+  const after = historyWatermark();
+  assert.equal(after.rows, watermark.rows + 1, "The one write added exactly one history entry.");
+  assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_threads WHERE project_id=? AND created_by=?").get(neighbourId, agent.id).n), 0);
+  assert.deepEqual(credentialUsage(agent.id), roleFixture.usage, "No operations-surface call recorded a credential use.");
+  const changes = roleAudit(agent.id).slice(auditMark);
+  const expected = [roleEvent("role.granted", cookie, "agent", "operator", projectId), roleEvent("role.revoked", socket, "agent", "operator", projectId),
+    roleEvent("role.granted", cookie, "agent", "reader", projectId), roleEvent("role.revoked", cookie, "agent", "reader", projectId),
+    roleEvent("role.granted", socket, "agent", "operator", projectId), roleEvent("role.revoked", socket, "agent", "operator", projectId)];
+  if (winner === agent.id) expected.push(roleEvent("role.granted", cookie, "agent", "reader", projectId), roleEvent("role.revoked", socket, "agent", "reader", projectId));
+  assert.deepEqual(changes, expected, "One audit row per change, each naming its author and method; no refusal or redundant write is audited.");
+  roleEvidence.agent = { created: "account.create (operator/local_lock)", token: "identity issue-agent-token by the installation in token mode, while stopped",
+    beforeGrant: { write: "resource_not_found", keyReserved: false, selfGrant: "resource_not_found" },
+    grant: { by: "human admin/provider_session", role: "operator", from: "offline revision (empty set, not 0)", replayed: true, keyConflict: "idempotency_conflict",
+      stale: "role_revision_conflict", recipient: "invalid_role_recipient", redundant: "changed false" },
+    write: { operation: "knowledge.create_thread", status: 200, author: "agent/agent_token", replays: ["api", "mcp"], threads: 1 },
+    agentRoleRequests: "human_only", revoke: { by: "operator/local_socket", replayed: ["cli", "socket"] },
+    afterRevoke: { newKey: "resource_not_found", replay: ["api: resource_not_found", "mcp: resource_not_found"], recordUnchanged: true, threads: 1 },
+    reader: { permissions: READER_PERMISSIONS.length, write: "permission_denied", writable: false }, aba: 3, distinctRevisions: 6,
+    positiveControl: "re-granted operator: the retained record answers the original thread; revoked again",
+    neighbour: { reads: "like a missing project", writes: 0 }, historyEntries: 1, credentialUseRecorded: false, holder: "no claim exists in the fixture: holder identity gating stays covered by project-reads-transports.test.ts" };
+  roleEvidence.concurrent = { grants: 2, revision: "one", changed: 1, refused: "role_revision_conflict", winner: winner === agent.id ? "role agent" : "other agent", cleanedUp: true };
+}
 /**
  * D3-1a on the private socket, raw and through the connected CLI (the reserved operator, by local_socket). Outside
  * better-auth mode every valid request is accounts_not_enabled, keyed or not, after the input refusal, and nothing is
@@ -1078,7 +1553,7 @@ async function accountsOverSocket(mode) {
   assert.deepEqual(await socketOperation("account.create", { kind: "agent" }, { "Idempotency-Key": key }), { status: 409, body: conflict });
   assert.deepEqual(await refusal(currentCli, ["account", "create", "agent", "--idempotency-key", key]), conflict);
   const detail = await json(currentCli, ["account", "get", accountId]);
-  assert.deepEqual(detail, { account: { ...newAccount(accountId, "human"), roles: NO_ROLES } });
+  assert.deepEqual(detail, { account: accountDetail(accountId, "human") });
   assert.deepEqual(await socketOperation("account.get", { accountId }), { status: 200, body: detail });
   assert.deepEqual(accountGrantRows(accountId), [], "An operator-created human holds no grant: no implicit admin.");
   assert.deepEqual(await refusal(currentCli, ["account", "get", MISSING_ACCOUNT]), operationRefusal("account_not_found", "not_found", 404, "none"));
@@ -1124,7 +1599,7 @@ async function accountsOffline(mode) {
   assert.deepEqual(accountState(), before, "cli-offline/better-auth: the refused account requests wrote nothing");
   const created = await json(currentCli, ["account", "create", "agent"]), accountId = created.account.accountId;
   assert.deepEqual(created, { account: newAccount(accountId, "agent") });
-  assert.deepEqual(await json(currentCli, ["account", "get", accountId]), { account: { ...newAccount(accountId, "agent"), roles: NO_ROLES } });
+  assert.deepEqual(await json(currentCli, ["account", "get", accountId]), { account: accountDetail(accountId, "agent") });
   assertAccountList("cli-offline/better-auth", await json(currentCli, ["account", "list"]));
   assert.deepEqual(await refusal(currentCli, ["account", "get", MISSING_ACCOUNT]), operationRefusal("account_not_found", "not_found", 404, "none"));
   assert.deepEqual(await refusal(currentCli, ["account", "disable", MISSING_ACCOUNT]), mutationRefusal("account_not_found", "not_found", 404));
@@ -1270,6 +1745,90 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   return { controlKey, controlTitle, key, body, threads };
 }
 /**
+ * D2b-2 carryover (delivery plan, release blockers): an orderly owner shutdown between the content transaction of a
+ * retained knowledge.create_thread and its completion, on the installed package. The controller runs with the trusted
+ * fixture preload (fault "shutdown-after-content"): after the thread and its created history row commit, with no
+ * transaction open on the owning connection and the key's record still `started`, it emits SIGTERM in-process to the
+ * owner's own registered handler and writes nothing. The parent sends no signal; the controller must drain and exit 0
+ * by itself. The stored outcome is one thread with one created entry by the operator, and a record that is `completed`
+ * with the original result or is not, and then reads unknown after the restart. The same key and payload on an
+ * uninstrumented restart replay the original result with the stored thread's identity, or answer outcome_unknown
+ * without a second run; never a second thread, history entry or record. The S1-3 lost confirmation is a later window.
+ */
+async function shutdownBeforeCompletionAcceptance() {
+  const projectId = firstProjectId();
+  const key = `d2b-2-shutdown-${baseline}`, body = { projectId, title: `D2b-2 shutdown thread ${baseline}`, body: "Committed before an orderly owner shutdown." };
+  const evidence = join(root, "d2b-2-shutdown.jsonl"), fault = "shutdown-after-content";
+  const write = () => socketOperation("knowledge.create_thread", body, { "Idempotency-Key": key });
+  const threads = () => observe(db => db.prepare("SELECT id FROM knowledge_threads WHERE title=? ORDER BY id").all(body.title).map(row => row.id));
+  const counts = () => observe(db => ({ threads: db.prepare("SELECT count(*) n FROM knowledge_threads").get().n, records: db.prepare("SELECT count(*) n FROM operation_idempotency").get().n }));
+  const storedThread = id => observe(db => { const row = db.prepare("SELECT * FROM knowledge_threads WHERE id=?").get(id);
+    return { id: row.id, projectId: row.project_id, title: row.title, body: row.body, revision: row.revision, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at }; });
+  let answer, stored, settled, authored;
+  await step("d2b-2-orderly-shutdown-between-content-and-completion", async () => {
+    assert.deepEqual(threads(), []); assert.deepEqual(idempotencyRecords(key), []);
+    const authority = authorityState(), history = historyWatermark(), before = counts();
+    await start(currentCli, currentRoot, { fault, idempotencyKey: key, title: body.title, evidence });
+    const child = controller;
+    answer = await write().then(reply => ({ reply }), error => ({ transport: typeof error?.code === "string" ? error.code : "failed" }));
+    const lines = await faultEvidence(evidence);
+    assert.equal(lines.length, 2, "One observation after the content COMMIT and one emitted SIGTERM.");
+    const [{ sigterm, sigint, ...observed }, { sigterm: sigtermAfter, sigint: sigintAfter, ...emitted }] = lines;
+    assert.deepEqual(observed, { fault, committed: true, record: ["started"], threads: 1, created: 1 },
+      "The thread and its created entry had committed on the owning connection while the key's record was still started.");
+    assert.deepEqual(emitted, { fault, emitted: "SIGTERM" });
+    assert(Number.isInteger(sigterm) && sigterm >= 1 && Number.isInteger(sigint) && sigint >= 1, "The owner had registered its signal handlers.");
+    assert.deepEqual({ sigterm: sigtermAfter, sigint: sigintAfter }, { sigterm: sigterm - 1, sigint: sigint - 1 },
+      "The owner's once-registered handler ran and its shutdown removed both signal handlers before the effect phase returned.");
+    await wait(() => child.exitCode !== null || child.signalCode !== null, 30_000);
+    controller = undefined; children.delete(child);
+    assert.deepEqual({ code: child.exitCode, signal: child.signalCode }, { code: 0, signal: null }, "The owner's own shutdown drained and exited cleanly; the parent sent no signal.");
+    stored = threads(); assert.equal(stored.length, 1, "Exactly the committed thread.");
+    authored = [{ id: stored[0], created_by: OPERATOR, operation: "created", principal_id: OPERATOR, authentication_method: "local_socket" }];
+    assert.deepEqual(threadProvenance(body.title), authored, "The committed thread and its single created entry are the operator's, by local_socket.");
+    assert.equal(counts().threads, before.threads + 1, "One thread in all."); assert.equal(historyWatermark().rows, history.rows + 1, "One history entry in all.");
+    settled = idempotencyRecords(key); assert.equal(settled.length, 1, "One record for the key.");
+    const [{ state, retained }] = settled;
+    assert(["completed", "unknown", "started"].includes(state), "The record is final or left for the restart repair.");
+    assert.equal(retained, state === "completed" ? 1 : 0, "Only a completed record retains a result.");
+    if (answer.reply?.status === 200) {
+      assert.equal(state, "completed", "A delivered success implies its completed record.");
+      assert.deepEqual(answer.reply.body, { thread: storedThread(stored[0]) }, "The delivered result is the stored thread.");
+    } else if (answer.reply) {
+      assert(["committed", "cleanup_unconfirmed", "unknown"].includes(answer.reply.body?.error?.effect), "A refusal after the commit never says that nothing happened.");
+    }
+    assert.deepEqual(authorityState(), authority, "The fixture and the shutdown changed no settings row, principal, credential or grant.");
+    assert.equal((await witnessPayload()).state, "confirmed", "The orderly shutdown left the confirmed witness.");
+  });
+  await step("d2b-2-restart-replays-the-original-result-or-unknown-without-a-second-run", async () => {
+    await start();
+    let recovered, replay;
+    try {
+      recovered = idempotencyRecords(key);
+      if (settled[0].state === "completed") assert.deepEqual(recovered, settled, "The restart kept the completed record: attempt, times, expiry and result.");
+      else assert.deepEqual(recovered.map(({ state, retained }) => ({ state, retained })), [{ state: "unknown", retained: 0 }], "The restart left the unfinished record unknown.");
+      const history = historyWatermark(), before = counts();
+      replay = await write();
+      if (recovered[0].state === "completed") {
+        assert.deepEqual(replay, { status: 200, body: { thread: storedThread(stored[0]) } }, "The replay is the original result with the stored thread's identity.");
+        if (answer.reply?.status === 200) assert.deepEqual(replay, answer.reply, "The replay equals the answer delivered during the shutdown.");
+      } else {
+        assert.deepEqual(replay, { status: 409, body: mutationRefusal("previous_attempt_outcome_unknown", "outcome_unknown", 409, "inspect_first", "unknown") },
+          "An unfinished record answers outcome_unknown and never runs again.");
+      }
+      assert.deepEqual(await write(), replay, "The answer repeats unchanged.");
+      assert.deepEqual(threads(), stored, "No second thread."); assert.deepEqual(threadProvenance(body.title), authored, "No new history entry or author.");
+      assert.deepEqual(counts(), before, "No thread or record anywhere."); assert.deepEqual(historyWatermark(), history, "No history anywhere.");
+      assert.deepEqual(idempotencyRecords(key), recovered, "The replays rewrote no record.");
+    } finally { await stop(); }
+    const delivered = answer.reply ? { status: answer.reply.status, error: answer.reply.body?.error ?? null } : { transport: answer.transport };
+    fenceRecovery.shutdownBeforeCompletion = { window: "thread and history committed, record started, completion not run", signal: "SIGTERM to the owner's registered handler, in-process",
+      parentSignal: false, exit: 0, delivered, recordAtExit: settled[0].state, recordAfterRestart: recovered[0].state,
+      replay: { status: replay.status, error: replay.body.error ?? null, sameThread: replay.status === 200 }, threads: 1, createdEntries: 1, duplicates: 0,
+      author: { createdBy: OPERATOR, method: "local_socket" }, witness: "confirmed" };
+  });
+}
+/**
  * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
  * right after the rename that publishes its first announced witness, before that directory's fsync. Which
  * statement the command had reached is not inferred; the database proves that nothing committed. The witness
@@ -1412,7 +1971,7 @@ try {
       const human = (await json(seedCli, ["account", "create", "human"])).account, agent = (await json(seedCli, ["account", "create", "agent"])).account;
       assert.deepEqual(human, newAccount(human.accountId, "human")); assert.deepEqual(agent, newAccount(agent.accountId, "agent"));
       for (const account of [human, agent]) {
-        assert.deepEqual(await json(seedCli, ["account", "get", account.accountId]), { account: { ...account, roles: NO_ROLES } }, "No implicit admin on a fresh installation.");
+        assert.deepEqual(await json(seedCli, ["account", "get", account.accountId]), { account: { ...account, roles: NO_ROLES, adminRevision: "0" } }, "No implicit admin on a fresh installation.");
         assert.deepEqual(accountAudit(account.accountId), [{ event: "account.created", actor: OPERATOR, kind: account.kind, method: "local_lock", changed: null, revokedTokens: null, reclaimedSessions: null }]);
       }
       assert.equal(observe(db => db.prepare("SELECT count(*) n FROM account_grants").get().n), 0, "No account grant exists on a fresh installation.");
@@ -1430,10 +1989,12 @@ try {
   const oldAgent = fresh ? { id: freshAccounts.agent } : (await json(seedCli, ["identity", "create-agent"], seedEnv)).principal;
   /** The one human of the fixture: the converted former owner, or the fresh lane's operator-created human. */
   const humanId = fresh ? freshAccounts.human : oldOwner.principalId;
-  await json(seedCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", knowledge.id, "--permissions", "knowledge:read,knowledge:write"], seedEnv);
+  // Legacy Knowledge grants are seeded by the released package only: the candidate has no legacy grant writer (D3-1b,
+  // rows 11.12 to 11.17), so the fresh lane's agent holds nothing until role.grant gives it a project role.
+  if (!fresh) await json(seedCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", knowledge.id, "--permissions", "knowledge:read,knowledge:write"], seedEnv);
   // The neighbouring project of the real-repository reads; the agent links its registration as released versions allowed.
   const neighbourKnowledge = (await json(seedCli, ["identity", "create-knowledge-project", "--name", "Neighbour knowledge"], seedEnv)).project;
-  await json(seedCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", neighbourKnowledge.id, "--permissions", "knowledge:read,knowledge:write"], seedEnv);
+  if (!fresh) await json(seedCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", neighbourKnowledge.id, "--permissions", "knowledge:read,knowledge:write"], seedEnv);
   const oldAgentCredential = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "old narrow client"], seedEnv);
   const revokedBefore = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "revoked before upgrade"], seedEnv);
   const revokedAfter = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "revoked after backup"], seedEnv);
@@ -1444,7 +2005,10 @@ try {
   // A stored identity credential refused on every operations listener: the old owner session, or a revoked agent token.
   storedCredential = fresh ? revokedBefore.token : oldOwner.token;
   await start(seedCli, seedRoot);
-  const task = await json(seedCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "Old history", description: "Preserved", idempotencyKey: "seed" })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: oldAgentCredential.token });
+  // The seeded history: the released package's agent writes it with its legacy grant; the fresh lane's installation token
+  // (full authority on the legacy Knowledge endpoint in token mode) writes it, since no legacy grant can be made there.
+  const task = await json(seedCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "Old history", description: "Preserved", idempotencyKey: "seed" })],
+    fresh ? { WORKTREE_CONTROL_TOKEN: installation.token } : { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: oldAgentCredential.token });
   repositories = await step(fresh ? "fresh-real-git-registrations" : "old-release-real-git-registrations-and-runtime-links", async () => {
     const value = await gitRepositories();
     const register = async (name, repositoryPath) => {
@@ -1494,7 +2058,7 @@ try {
   let currentAgentCredential = oldAgentCredential;
   if (fresh) {
     await step("fresh-install-fence-current", async () => { const status = await json(currentCli, ["auth", "fence", "inspect"]); assert.equal(status.code, "security_fence_current"); assert.equal(status.establishmentAllowed, false); assert.equal(status.nextStep, "upgrade inspect"); });
-    await step("fresh-install-schema-57-marker-complete-and-upgrade-current", async () => {
+    await step(`fresh-install-schema-${CURRENT_SCHEMA}-marker-complete-and-upgrade-current`, async () => {
       assert.deepEqual(marker(), { state: "complete", plan_hash: null }, "A fresh installation starts with a complete marker and no plan hash.");
       const files = await sourceFiles();
       const inspection = await json(currentCli, ["upgrade", "inspect"]);
@@ -1520,20 +2084,23 @@ try {
       assert.equal(established.nextStep, "upgrade inspect", "An established fence points to the upgrade, not to an ordinary start.");
       assert.match(established.backup, new RegExp(`/pre-establishment-v${before.schema}-[0-9a-f-]{36}$`));
       assert.equal(JSON.parse(await readFile(join(established.backup, "manifest.json"), "utf8")).database.schemaVersion, before.schema);
-      assert.deepEqual(marker(), { state: "pending", plan_hash: null }, "Establishment brings the structure to 57 with the marker pending.");
+      assert.deepEqual(marker(), { state: "pending", plan_hash: null }, `Establishment brings the structure to ${CURRENT_SCHEMA} with the marker pending.`);
       // S2: the structure is current but only the explicit upgrade act creates the reserved author.
       assert.deepEqual(before.history.filter(row => row.principal_id === OPERATOR), [], "The released history names no reserved author.");
       assert.deepEqual(reservedRows(), [], "Establishment does not create the reserved author.");
     });
     await step("upgrade-required-refusal-preserves-database", async () => {
       const files = await sourceFiles(), copies = (await readdir(maintenanceBackups)).sort(), port = await freePort();
+      // A retained identity command (row 11.8 stays until D3-1c) opens the same store; list-knowledge-grants is removed (D3-1b).
       for (const args of [["start", "--service-mode", "--no-open", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(await freePort())], ["auth", "status"],
-        ["identity", "list-knowledge-grants", "--principal-id", oldAgent.id]]) {
+        ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "refused before the upgrade"]]) {
         assert.deepEqual(await refusal(currentCli, args, ownerEnv), UPGRADE_REQUIRED, `${args[0]} must refuse with upgrade_required`);
       }
-      // D3-1a: the account commands open the same store and get the same refusal before any account is read.
-      const accounts = await refusal(currentCli, ["account", "list"]);
-      assert.equal(accounts.code ?? accounts.error?.reason, "upgrade_required", "account list must refuse with upgrade_required");
+      // D3-1a and D3-1b: the account and role commands open the same store and get the same refusal before anything is read.
+      for (const args of [["account", "list"], ["role", "list", knowledge.id], ["admin-role", "grant", oldOwner.principalId, "--expected-revision", "0"]]) {
+        const refused = await refusal(currentCli, args);
+        assert.equal(refused.code ?? refused.error?.reason, "upgrade_required", `${args.join(" ")} must refuse with upgrade_required`);
+      }
       assert.equal(await accepting(port), false, "A refused start opens no listener.");
       assert.deepEqual(await sourceFiles(), files, "A refused opening writes nothing.");
       assert.deepEqual((await readdir(maintenanceBackups)).sort(), copies, "A refused opening takes no backup.");
@@ -1628,8 +2195,10 @@ try {
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
     for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
     if (fresh) {
+      // No legacy grant exists in the candidate: the seeded agent token authenticates, and Knowledge authorization refuses it.
       const agent = await connect(oldAgentCredential.token);
-      assert(!(await agent.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } })).isError, "Without an upgrade the agent token keeps its Knowledge grant.");
+      const result = await agent.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+      assert.equal(result.isError, true); assert.equal(JSON.parse(result.content[0].text).code, "knowledge_forbidden", "A token without a grant reads no Knowledge.");
     }
     await stop();
   });
@@ -1666,10 +2235,9 @@ try {
           return result.isError ? JSON.parse(result.content[0].text).code : "read";
         } finally { await stop(); }
       };
-      // The token reset and the grant reset are separate: a new credential alone confers nothing.
+      // The token reset and the grant reset are separate: a new credential alone confers nothing. The legacy re-grant
+      // (identity grant-knowledge) is removed in D3-1b; authority comes back only through role.grant (the role steps).
       assert.equal(await read(), "knowledge_forbidden", "A new credential without a new grant must be refused by Knowledge authorization.");
-      await json(currentCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", knowledge.id, "--permissions", "knowledge:read,knowledge:write"], installationEnv);
-      assert.equal(await read(), "read", "The explicitly granted new credential reads the old project.");
       currentAgentCredential = issued;
     });
   }
@@ -1712,7 +2280,8 @@ try {
   const gitEnv = { ...env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@invalid.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@invalid.test" };
   for (const args of [["init", "-b", "main"], ["add", "."], ["commit", "-m", "finite fixture"]]) await bounded("git", args, { cwd: repo, env: gitEnv });
   await start();
-  const postUpgradeTask = await json(currentCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "After upgrade", description: "Not in the old backup", idempotencyKey: "post-upgrade" })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: currentAgentCredential.token });
+  // Permitted legacy content seeding: the installation token writes it (no agent holds a legacy grant in the candidate).
+  const postUpgradeTask = await json(currentCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "After upgrade", description: "Not in the old backup", idempotencyKey: "post-upgrade" })], installationEnv);
   const added = await fetch(endpoint + "/api/projects", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${installation.token}` },
     body: JSON.stringify({ name: "Finite verification", repositoryPath: repo, port: await freePort(), launchPreset: "none" }) });
   assert.equal(added.status, 201); const project = (await added.json()).project;
@@ -1725,14 +2294,55 @@ try {
    */
   await step("retired-runtime-sponsorship-refused-to-the-installation", async () => {
     const unchanged = authorityState(), delegations = () => observe(db => db.prepare("SELECT count(*) n FROM runtime_delegations").get().n), rows = delegations();
-    for (const args of [["identity", "set-runtime-delegation", "--principal-id", oldAgent.id, "--project-id", project.id, "--actions", actions.join(","), "--expected-revision", "0"],
-      ["identity", "issue-runtime-credential", "--principal-id", oldAgent.id, "--label", "explicit diagnostics", "--projects-json", JSON.stringify([{ projectId: project.id, actions }])]]) {
+    // issue-runtime-credential stays until D3-1c (row 11.21); set-runtime-delegation is removed in D3-1b (the next step).
+    for (const args of [["identity", "issue-runtime-credential", "--principal-id", oldAgent.id, "--label", "explicit diagnostics", "--projects-json", JSON.stringify([{ projectId: project.id, actions }])]]) {
       const denied = await command(currentCli, args, installationEnv);
       assert.equal(denied.code, 1, `${args[1]} is refused`); assert.equal(denied.stdout, "");
       assert(denied.stderr.includes("the installation token cannot sponsor agents"), `${args[1]} names the retired sponsorship`);
     }
     assert.deepEqual(authorityState(), unchanged, "The refused sponsorship wrote no credential or grant."); assert.equal(delegations(), rows, "No runtime delegation was written.");
-    accountEvidence.runtimeSponsorship = { refused: ["set-runtime-delegation", "issue-runtime-credential"], actor: "installation", reason: "owner_authentication_required", written: false };
+    accountEvidence.runtimeSponsorship = { refused: ["issue-runtime-credential"], removed: ["set-runtime-delegation (D3-1b, removed-legacy-role-writers-refused)"],
+      actor: "installation", reason: "owner_authentication_required", written: false };
+  });
+  /**
+   * D3-1b removes the old role writers and readers (rows 11.12 to 11.20 and 11.29 to 11.34): the identity Knowledge
+   * grant, role, delegation and runtime-access commands and the provider knowledge-access and runtime-access commands.
+   * Each is refused before any store is read, by the installation token in token mode, and none is still advertised;
+   * nothing is written. No bridge turns a legacy privilege into a role: project roles come only from role.grant.
+   */
+  await step("removed-legacy-role-writers-refused", async () => {
+    const unchanged = { authority: authorityState(), accounts: accountState(), roles: roleState(), delegations: observe(db => db.prepare("SELECT count(*) n FROM runtime_delegations").get().n) };
+    const removedIdentity = {
+      "grant-knowledge": ["--principal-id", oldAgent.id, "--project-id", knowledge.id, "--permissions", "knowledge:read"],
+      "list-knowledge-grants": ["--principal-id", oldAgent.id],
+      "revoke-knowledge-grant": ["--principal-id", oldAgent.id, "--project-id", knowledge.id],
+      "set-knowledge-role": ["--principal-id", oldAgent.id, "--project-id", knowledge.id, "--role", "reader", "--expected-revision", "0"],
+      "list-knowledge-roles": ["--principal-id", oldAgent.id],
+      "revoke-knowledge-role": ["--principal-id", oldAgent.id, "--project-id", knowledge.id, "--expected-revision", "0"],
+      "set-runtime-delegation": ["--principal-id", oldAgent.id, "--project-id", project.id, "--actions", actions.join(","), "--expected-revision", "0"],
+      "revoke-runtime-delegation": ["--principal-id", oldAgent.id, "--project-id", project.id, "--expected-revision", "0"],
+      "list-runtime-access": ["--principal-id", oldAgent.id],
+    };
+    let available;
+    for (const [name, args] of Object.entries(removedIdentity)) {
+      const removed = await command(currentCli, ["identity", name, ...args], installationEnv);
+      assert.equal(removed.code, 1, `identity ${name} is removed`); assert.equal(removed.stdout, "");
+      const line = removed.stderr.trim().split("\n").at(-1), prefix = "Available identity commands: ";
+      assert(line.startsWith(prefix), `identity ${name} is refused as an unknown identity command`);
+      available = line.slice(prefix.length).split(", ");
+      for (const gone of Object.keys(removedIdentity)) assert(!available.includes(gone), `identity ${gone} is no longer advertised`);
+    }
+    const removedProvider = [["knowledge-access", "list", "--principal-id", humanId], ["knowledge-access", "set", "--input-stdin"], ["knowledge-access", "revoke", "--input-stdin"],
+      ["runtime-access", "list", "--principal-id", humanId], ["runtime-access", "set", "--input-stdin"], ["runtime-access", "revoke", "--input-stdin"]];
+    for (const args of removedProvider) assert.equal((await refusal(currentCli, ["auth", "provider", ...args])).code, "invalid_input", `auth provider ${args.slice(0, 2).join(" ")} is removed`);
+    const help = await command(currentCli, ["help"]), text = help.stdout + help.stderr;
+    assert.equal(help.code, 0);
+    for (const gone of ["knowledge-access list --principal-id", "runtime-access list --principal-id"]) assert(!text.includes(gone), `help no longer advertises ${gone}`);
+    for (const present of ["  role ", "  admin-role "]) assert(text.includes(present), `help lists the${present}command`);
+    assert.deepEqual({ authority: authorityState(), accounts: accountState(), roles: roleState(), delegations: observe(db => db.prepare("SELECT count(*) n FROM runtime_delegations").get().n) },
+      unchanged, "The removed commands wrote nothing.");
+    roleEvidence.removed = { identity: Object.keys(removedIdentity), provider: removedProvider.map(args => args.slice(0, 2).join(" ")), refusal: { identity: "unknown identity command", provider: "invalid_input" },
+      remainingIdentity: available, help: "no removed command advertised; role and admin-role listed", actor: "installation token (token mode)", written: false, bridge: "none" };
   });
   /**
    * The runtime diagnostics over the legacy MCP endpoint. They ran with an agent's scoped runtime credential, which no
@@ -1761,22 +2371,33 @@ try {
     accountEvidence.runtimeDiagnostics = { actor: "installation", mode: "token", previously: "agent scoped runtime credential (retired with owner sponsorship)",
       scopedOnlyToolsNotExercised: ["get_project_configuration", "get_test_run_logs"] };
   });
-  await json(currentCli, ["auth", "provider", "runtime-access", "set", "--input-stdin"], {}, { principalId: humanId,
-    scope: { kind: "runtime-project", id: project.id }, role: "operator", permissions: ["projects:read", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 });
   /**
-   * A disposable agent for the invalidation step: the operator creates it with account.create (better-auth only), and
-   * the installation token, back in token mode, issues its legacy Knowledge token and grant.
+   * Two agents made the supported way while the controller is stopped: the operator creates each with account.create
+   * (better-auth only, local_lock), and the installation token, back in token mode, issues each one its ordinary agent
+   * token (identity issue-agent-token, row 11.8, which stays until D3-1c). Neither gets a grant of any kind: no raw
+   * insert, no legacy grant (removed in D3-1b) and no token-mode role exception. The disposable agent serves the
+   * invalidation step; the role agent serves the role case, where only role.grant gives it authority.
    */
-  const disposable = await step("operator-created-disposable-agent-with-legacy-knowledge-token", async () => {
+  const { disposable, roleAgent } = await step("operator-created-disposable-and-role-agents-with-ordinary-tokens", async () => {
     await json(currentCli, ["auth", "mode", "set", "better-auth"]);
-    const agent = (await json(currentCli, ["account", "create", "agent"])).account;
-    assert.deepEqual(agent, newAccount(agent.accountId, "agent"));
+    const created = {};
+    for (const name of ["disposable", "role"]) {
+      const agent = (await json(currentCli, ["account", "create", "agent"])).account;
+      assert.deepEqual(agent, newAccount(agent.accountId, "agent"));
+      assert.deepEqual(accountAudit(agent.accountId), [{ event: "account.created", actor: OPERATOR, kind: "agent", method: "local_lock", changed: null, revokedTokens: null, reclaimedSessions: null }]);
+      created[name] = agent.accountId;
+    }
     await json(currentCli, ["auth", "mode", "set", "token"]);
-    const token = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", agent.accountId, "--label", "disposable"], installationEnv);
-    await json(currentCli, ["identity", "grant-knowledge", "--principal-id", agent.accountId, "--project-id", knowledge.id, "--permissions", "knowledge:read"], installationEnv);
-    assert.deepEqual(accountGrantRows(agent.accountId), [], "A legacy Knowledge grant is not an account grant.");
-    return { id: agent.accountId, token };
+    const token = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", created.disposable, "--label", "disposable"], installationEnv);
+    const roleToken = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", created.role, "--label", "role agent"], installationEnv);
+    for (const id of Object.values(created)) {
+      assert.deepEqual(accountGrantRows(id), [], "A new agent holds no account grant.");
+      assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_project_grants WHERE principal_id=?").get(id).n), 0, "A new agent holds no legacy grant.");
+    }
+    return { disposable: { id: created.disposable, token }, roleAgent: { id: created.role, token: roleToken.token, credentialId: roleToken.credential.id } };
   });
+  roleFixture = { projectId: knowledge.id, neighbourId: neighbourKnowledge.id, agent: roleAgent, otherAgentId: oldAgent.id, usage: credentialUsage(roleAgent.id), offlineRevision: null };
+  assert.deepEqual(roleFixture.usage.map(row => [row.id, row.status]), [[roleAgent.credentialId, "active"]], "The role agent holds exactly its one ordinary token.");
   await step("protected-rbac-selection-and-real-restart", async () => {
     await json(currentCli, ["auth", "mode", "set", "better-auth"]); await operationOffline("better-auth"); await start();
     assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "better-auth");
@@ -1803,6 +2424,19 @@ try {
     for (const path of ["/api/dashboard", "/api/events", "/api/backups", "/api/identity/bootstrap", "/api/dev-vault", "/api/auth/sign-up/email", "/api/auth/revoke-sessions"]) assert.equal((await browser.call(path, {})).status, 401);
     assert.equal((await browser.call("/api/auth/get-session", undefined, { Authorization: `Bearer ${installation.token}`, "X-Worktree-Switcher-Token": installation.token })).status, 401);
   });
+  /**
+   * D3-1b with the real role operations. A new provider session of the one human (a fresh login for the role mutations)
+   * administers the admin role and then the project role of the operator-created agent; the operator acts through the
+   * connected CLI. Only public operations change a role here: no grant row is written by the fixture.
+   */
+  const roleAdmin = cookieJar();
+  await step("roles-first-admin-last-admin-and-aba", async () => {
+    const login = await roleAdmin.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password }); assert.equal(login.status, 200);
+    const described = await roleAdmin.call("/api/operations/session.describe", {});
+    assert.deepEqual([described.body.actor, described.body.freshLogin.state], [{ kind: "human", accountId: humanId }, "satisfied"]);
+    await rolesAdmin(roleAdmin, humanId);
+  });
+  await step("roles-agent-grant-authorized-write-replay-revoke-and-scoped-reads", () => rolesAgent(roleAdmin, humanId));
   // The knowledge-only agent credential in use (the seeded one in the fresh lane, the new one after an upgrade).
   await step("knowledge-credential-ceiling-does-not-gain-new-delegation", async () => {
     const old = await connect(currentAgentCredential.token);
@@ -1851,7 +2485,6 @@ try {
     const described = await connected.callTool({ name: "session_describe", arguments: {} });
     assert(!described.isError); assert.equal(described.structuredContent.actor.kind, "agent"); assert.equal(described.structuredContent.actor.accountId, disposable.id);
     assert.deepEqual((await connected.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A better-auth agent lists no account tool.");
-    await json(currentCli, ["knowledge", "tasks", "--json", JSON.stringify({ projectId: knowledge.id })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: secret });
     const detail = await json(currentCli, ["account", "get", disposable.id]);
     assert.deepEqual(detail.account.tokens.map(token => ({ tokenId: token.tokenId, label: token.label, status: token.status })),
       [{ tokenId: disposable.token.credential.id, label: "disposable", status: "active" }]);
@@ -1916,6 +2549,7 @@ try {
     await stop();
   });
   const retained = await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
+  await shutdownBeforeCompletionAcceptance();
   await step("raw-database-rollback-fence-and-protected-recovery", async () => {
     const backup = join(root, "rollback.sqlite3"); const db = new native.Database(join(data, "state.sqlite3"), { readonly: true }); try { await db.backup(backup); } finally { db.close(); }
     // S2: both S1-3 threads (the control and the committed uncertain write) with their history, as the operator wrote them.
@@ -1949,6 +2583,8 @@ try {
     // D3-1a: the quarantine deleted every account grant; the owner conversion is already recorded (or the installation
     // never had an owner), so neither the authority domain nor the account domain derives an admin again.
     assert.deepEqual(upgrade.review.authority.admin, { decision: "none", reason: "no_owner" });
+    // D3-1b: from schema 58 the operator grants admin (admin-role grant), so the review no longer says that nothing can.
+    assert(!JSON.stringify(upgrade).includes("No operation of this release grants admin"), "The upgrade review no longer says that no operation grants admin.");
     assertAccountReview("rollback quarantine", upgrade, fresh
       ? { conversion: "fresh", owners: [], admin: { decision: "none", reason: "no_owner" } }
       : { conversion: "recorded", owners: [{ id: humanId, status: "active" }], admin: { decision: "none", reason: "already_converted" } });
@@ -1981,6 +2617,27 @@ try {
       "A surviving key answers outcome_unknown after the explicit recovery.");
     assert.deepEqual(retained.threads(retained.body.title), [threadId], "No second thread after the quarantine.");
     assert.deepEqual(operatorThreads(), original, "The unknown outcome reattributes nothing and adds no history.");
+    /**
+     * D3-1b, admin re-provisioning after the quarantine: it deleted every role (the admin and every project role) and
+     * moved each set's revision, and the repeated upgrade re-derived none. The recovered human cannot restore itself; the
+     * local operator grants admin again at the revision account.get releases, and the human's session regains it.
+     */
+    assert.deepEqual(accountGrantRows(roleFixture.agent.id), [], "No project role survives the quarantine.");
+    assert.deepEqual(roleState().grants, [], "No role of any kind survives the quarantine.");
+    const zero = (await json(currentCli, ["account", "get", humanId])).account;
+    assert.deepEqual(zero.roles, NO_ROLES);
+    assert.match(zero.adminRevision, REVISION_HEX, "The quarantine's deletion gave the admin set a new revision: it never reads 0 again.");
+    assert.deepEqual(await recovered.call("/api/operations/admin_role.grant", { accountId: humanId, expectedRevision: zero.adminRevision }),
+      { status: 403, body: permissionDenied("admin_role.grant") }, "The recovered human cannot grant itself admin.");
+    const reprovisionKey = "installed-admin-reprovisioning", reprovisionArgs = ["admin-role", "grant", humanId, "--expected-revision", zero.adminRevision, "--idempotency-key", reprovisionKey];
+    const reprovisioned = await json(currentCli, reprovisionArgs);
+    assert.match(reprovisioned.revision, REVISION_HEX); assert.deepEqual(reprovisioned, roleChange(null, humanId, "admin", true, true, reprovisioned.revision));
+    assert.deepEqual(await json(currentCli, reprovisionArgs), reprovisioned, "The connected CLI replays the re-provisioning.");
+    assert.deepEqual(roleAudit(humanId).at(-1), roleEvent("admin_role.granted", { actor: OPERATOR, method: "local_socket" }, "human", "admin"));
+    const readmitted = await recovered.call("/api/operations/account.list", {});
+    assert.equal(readmitted.status, 200, "The re-provisioned admin manages accounts again."); assertAccountList("api-cookie/better-auth re-provisioned admin", readmitted.body);
+    roleEvidence.reprovisioned = { quarantine: "every account grant deleted, revisions moved", upgrade: "derives no admin (already_converted or fresh)", selfGrant: "permission_denied",
+      by: "operator/local_socket at account.get's adminRevision", replayed: true, sessionRegains: "account.list 200" };
     await stop();
     fenceRecovery.quarantine = { path: "restored earlier image, auth fence resume, upgrade inspect, upgrade apply", survivingKeys: 2, before: "completed",
       afterResume: "unknown without result", replayableRecords: 0, retry: afterQuarantine.body.error, threads: 1,
@@ -2040,11 +2697,12 @@ try {
         });
         const freshToken = await json(currentCli, ["auth", "token", "generate"]);
         const renewedEnv = { WORKTREE_CONTROL_TOKEN: freshToken.token };
-        await json(currentCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", knowledge.id, "--permissions", "knowledge:read,knowledge:write"], renewedEnv);
+        // D3-1b removed the legacy grant writer: a renewed agent credential stays without Knowledge access here, and the
+        // restored task is read with the new installation token.
         const renewedAgent = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "after protected restore"], renewedEnv);
         await start();
         for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
-          currentAgentCredential.token])) {
+          currentAgentCredential.token, roleFixture.agent.token])) {
           for (const url of [endpoint + "/api/dashboard", mcpURL]) {
             const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
             await denied.arrayBuffer(); assert.equal(denied.status, 401, "Restoring old data must never revive any prior authority.");
@@ -2053,8 +2711,12 @@ try {
         const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
         const renewed = await connect(renewedAgent.token);
-        const restoredTask = await renewed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-        assert(!restoredTask.isError, "An explicitly regranted new credential must read the restored task.");
+        const renewedTask = await renewed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+        assert.equal(renewedTask.isError, true); assert.equal(JSON.parse(renewedTask.content[0].text).code, "knowledge_forbidden",
+          "A renewed agent credential gains no Knowledge access from the restore.");
+        const installed = await connect(freshToken.token);
+        const restoredTask = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+        assert(!restoredTask.isError, "The new installation token must read the restored task.");
         // The restored registrations read their real worktrees under the new installation token, over HTTP and MCP.
         await repositoryReads(`${label}-restore/api-bearer/token`, bearerRead(freshToken.token), true);
         const operations = new operationsSdk.Client({ name: "restored-operations", version: "1" }); clients.push(operations);
@@ -2071,11 +2733,13 @@ try {
   }
   await interruptedWriteAcceptance({ maintenanceBackups });
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
-  const authority = fresh ? { upgrade: "none: fresh installation at schema 57 with a complete marker", seededGrantsAndTokensKeepWorking: true }
-    : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, explicitGrantRestoresAccess: true, installationTokenKept: true,
+  const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`, seededCredentialsKeepWorking: true,
+      legacyKnowledgeGrants: "none: the candidate has no legacy grant writer (D3-1b); Knowledge content is seeded with the installation token" }
+    : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, installationTokenKept: true,
+      legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the installation token issues and grants the new agent credential" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 9, accountTools: true }, token: { caller: "installation", tools: 9, accountTools: true },
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 14, accountTools: true }, token: { caller: "installation", tools: 14, accountTools: true },
     "better-auth": { caller: "agent", tools: 5, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
@@ -2090,15 +2754,28 @@ try {
   for (const mode of ["open", "token", "better-auth"]) for (const surface of ["unix", "cli-socket", "cli-offline"]) assert(checkedSurfaces.has(`${surface}/${mode}`), `${surface}/${mode} provenance`);
   for (const mode of ["open", "token"]) for (const surface of ["api-bearer", "mcp"]) assert(checkedSurfaces.has(`${surface}/${mode}`), `${surface}/${mode} provenance`);
   assert.deepEqual(operatorProvenance.offlineKeyedRefusals.map(entry => entry.mode).sort(), ["better-auth", "open", "token"]);
+  // D3-1b: every surface in every mode answered the role operations as the contract requires, and the real role flows ran.
+  for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "mcp", "api-bearer", "worker-tls"]) {
+    assert(roleEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} role refusals`);
+  }
+  for (const surface of ["unix", "cli-socket", "mcp", "api-bearer", "worker-tls"]) {
+    assert(roleEvidence.refusals.some(entry => entry.mode === "better-auth" && entry.surfaces.includes(surface)), `${surface}/better-auth role refusals`);
+  }
+  for (const key of ["offline", "firstAdmin", "lastAdmin", "agent", "concurrent", "removed", "reprovisioned"]) assert(roleEvidence[key], `role evidence: ${key}`);
+  assert.equal(roleEvidence.firstAdmin.lane, fresh ? "fresh" : "upgraded");
+  assert(roleEvidence.scopedReads.length >= 2, "The scoped reader read the real repositories over HTTP and MCP.");
+  assert(fenceRecovery.shutdownBeforeCompletion, "D2b-2: the orderly shutdown between the content transaction and completion ran.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
       worktrees: { linked: 2, neighbour: 1 }, reads: repositoryEvidence,
-      scopedReader: "not provisionable in an installed package: no supported interface writes a project-scoped account grant; covered by src/server/modules/operations/project-reads-transports.test.ts" },
+      scopedReader: { by: "role.grant reader to an ordinary agent token, then role.revoke", surfaces: ["api-bearer", "mcp"], reads: roleEvidence.scopedReads,
+        holderRestrictions: "not exercised: the fixture holds no claim, so holder gating stays covered by unit tests" } },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },
     accounts: { ...accountEvidence, continuity: ownerContinuity().record.map(({ origin, owners }) => ({ origin, owners })),
-      projectGrants: "none through the new operations: project grants arrive with D3-1b, so a scoped reader and holder gating stay covered by unit tests" },
+      projectGrants: "through role.grant and role.revoke only (evidence.roles); the legacy grant writers are refused" },
+    roles: roleEvidence,
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),

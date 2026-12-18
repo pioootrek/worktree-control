@@ -463,7 +463,8 @@ describe("real API and unix acceptance", () => {
     }
     const worker = await w.driver.send({ headers: auth(secret) }).reply;
     expect(worker.status).toBe(401); expect(worker.body).toEqual(refusal("invalid_credential"));
-    for (const body of [mcpCall, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "account_list", arguments: {} } }]) {
+    for (const body of [mcpCall, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "account_list", arguments: {} } },
+      { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "role_list", arguments: { projectId: "project-a" } } }]) {
       const reply = await m.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(body) }).reply;
       expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_credential"));
     }
@@ -1718,9 +1719,11 @@ describe("MCP listener boundary conformance", () => {
 
   it.each(["open", "token", "better-auth"])("%s SDK sequential initialize/list/call has no session authority", async mode => {
     const f = await mcpFixture(mode), client = await f.client(false, mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
-    // M†: account tools for the full-authority installation of open and token mode only.
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual([...(mode === "better-auth" ? [] : ["account_create", "account_disable", "account_get", "account_list"]),
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    // M†: account and role tools for the full-authority installation of open and token mode only.
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
+      ? ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]
+      : ["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke",
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     expect(f.authenticate).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
   });

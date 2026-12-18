@@ -309,7 +309,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     await expect(f.clients[0].readResource({ uri: `worktree-switcher://projects/${projectId}/worktrees` })).rejects.toThrow("project_access_denied");
   });
 
-  it("refuses retired runtime administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
+  it("refuses removed and retired runtime administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const worker = f.identity.createWorker(f.installation);
@@ -319,26 +319,31 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
     // Observes the only usage writer without replacing it: the store write still happens.
     const usage = vi.spyOn(f.store, "recordCredentialUsed");
-    const bodies = [
+    // The delegation actions were removed (D3-1b): an unsupported action, 400 before any read or write.
+    const removed = [
       { action: "set-runtime-delegation", ...target, actions: configurationActions, expectedRevision: 1 },
       { action: "set-runtime-delegation", ...target, actions: all, expectedRevision: 1, expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
       { action: "set-runtime-delegation", ...target, actions: all, expectedRevision: 1, expiresAt: null },
       { action: "revoke-runtime-delegation", ...target, expectedRevision: 1 },
       { action: "list-runtime-access", principalId: target.principalId },
+    ];
+    // The credential actions remain until D3-1c, refused after authentication.
+    const retained = [
       { action: "issue-runtime-credential", principalId: target.principalId, label: "http", projects: [{ projectId: target.projectId, actions: all }] },
       { action: "rotate-runtime-credential", credentialId: f.issued[0].credential.id },
     ];
+    const bodies = [...removed, ...retained];
     for (const body of bodies) {
       // Installation authority, the scoped agent itself and a worker are all refused after authentication.
       for (const token of [f.installationToken, f.issued[0].token, workerToken]) {
         const response = await f.admin(body, token);
-        expect(response.status).toBe(403);
+        expect(response.status, body.action).toBe((removed as unknown[]).includes(body) ? 400 : 403);
         expect(await response.text()).not.toContain("wts_");
       }
       expect((await f.admin(body, null)).status).toBe(401);
     }
     // A request naming its own sponsor is refused structurally, whoever sends it.
-    expect((await f.admin({ ...bodies[0], sponsorId: f.authority.sponsor.id })).status).toBe(400);
+    expect((await f.admin({ ...retained[0], sponsorId: f.authority.sponsor.id })).status).toBe(400);
     expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
     // The documented D3-1 exception (docs/auth-phase-p-delivery-plan.md, credential usage): the legacy
     // IdentityService.authenticateBearer records each successful bearer check, and the scoped agent's
@@ -359,7 +364,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.call(f.clients[0], "get_identity")).value.runtimeAccess).toEqual([{ projectId: target.projectId, actions: all, expiresAt: null }]);
   });
 
-  it("refuses retired runtime commands on the online CLI without opening SQLite, and still routes supported ones", async () => {
+  it("refuses removed and retired runtime commands on the online CLI without opening SQLite, and still routes supported ones", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
@@ -371,13 +376,17 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const lines: string[] = [];
     const cli = { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: (line: string) => lines.push(line) };
     try {
+      // Removed (D3-1b): unknown commands, refused before any request.
       for (const command of [
         ["list-runtime-access", "--principal-id", target.principalId],
-        ["issue-runtime-credential", "--principal-id", target.principalId, "--label", "online", "--projects-json", JSON.stringify([{ projectId: target.projectId, actions: configurationActions }])],
-        ["rotate-runtime-credential", "--credential-id", f.issued[0].credential.id],
         ["set-runtime-delegation", "--principal-id", target.principalId, "--project-id", target.projectId, "--actions", "projects:read", "--expected-revision", "1", "--expires-at", "none"],
         ["revoke-runtime-delegation", "--principal-id", target.principalId, "--project-id", target.projectId, "--expected-revision", "1"],
-      ]) await expect(runIdentityCommand(command, onlinePaths, cli)).rejects.toThrow();
+      ]) await expect(runIdentityCommand(command, onlinePaths, cli)).rejects.toThrow("Available identity commands");
+      // Retired until D3-1c: refused by the controller.
+      for (const command of [
+        ["issue-runtime-credential", "--principal-id", target.principalId, "--label", "online", "--projects-json", JSON.stringify([{ projectId: target.projectId, actions: configurationActions }])],
+        ["rotate-runtime-credential", "--credential-id", f.issued[0].credential.id],
+      ]) await expect(runIdentityCommand(command, onlinePaths, cli)).rejects.toThrow("owner session");
       expect(lines).toEqual([]);
       expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
       expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);

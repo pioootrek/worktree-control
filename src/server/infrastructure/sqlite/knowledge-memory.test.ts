@@ -36,7 +36,7 @@ function setup() {
   const input = { title: "Decision", body: "Use SQLite", category: "decision" as KnowledgeMemory["category"], tags: ["żółć"], legacyId: "NOTE-42", sources: [{ kind: "task" as const, id: task.id, revision: task.revision }], idempotencyKey: "memory" };
   const create = (patch: Partial<typeof input> = {}) => call<KnowledgeMutationResult<KnowledgeMemory>>("create_memory", { ...input, ...patch }).value;
   const change = (operation: KnowledgeOperation, memory: KnowledgeMemory, extra: Record<string, unknown> = {}, who = installation) => call<KnowledgeMutationResult<KnowledgeMemory>>(operation, { memoryId: memory.id, expectedRevision: memory.revision, idempotencyKey: `${operation}-${memory.id}-${memory.revision}`, ...extra }, who).value;
-  return { path, store, identity, installation, actor, agent, project, privateProject, service, changed, call, task, input, create, change };
+  return { path, store, identity, installation, legacy: accounts.legacy, actor, agent, project, privateProject, service, changed, call, task, input, create, change };
 }
 
 describe("K4 memory and session context", () => {
@@ -126,7 +126,7 @@ describe("K4 memory and session context", () => {
     const approved = f.change("approve_memory", memory);
     f.change("update_memory", approved, { ...f.input, body: "Changed" });
     expect(f.change("approve_memory", memory)).toEqual(approved);
-    f.identity.revokeKnowledgeGrant(f.agent.id, f.project.id, f.installation);
+    f.legacy.revokeGrant(f.agent.id, f.project.id);
     expect(() => f.create()).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => f.call("search", { query: "SQLite" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => f.call("export_context", { taskId: f.task.id, format: "json" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
@@ -145,7 +145,7 @@ describe("K4 memory and session context", () => {
     const result = f.call<KnowledgeMutationResult<KnowledgeMemory>>(operation, request);
     const history = f.store.listHistory(f.project.id, "memory", result.value.id, 100, 0);
     const events = f.changed.mock.calls.length;
-    f.identity.setKnowledgeGrant({ principalId: f.agent.id, projectId: f.project.id, permissions: ["knowledge:write"] }, f.installation);
+    f.legacy.grant(f.agent.id, f.project.id, ["knowledge:write"]);
     expect(() => f.call("memory", { memoryId: result.value.id })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     for (const idempotencyKey of ["permitted", "fresh-denied"]) {
       expect(() => f.call(operation, { ...request, idempotencyKey })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
@@ -231,7 +231,7 @@ describe("K4 memory and session context", () => {
     expect(context.nextOffset).toBe(25); expect(context.proposals).toHaveLength(25);
     expect(context.proposals.every(item => item.bodyTruncated)).toBe(true);
     expect(Buffer.byteLength(JSON.stringify(context))).toBeLessThanOrEqual(262144);
-    f.identity.setKnowledgeGrant({ principalId: f.agent.id, projectId: f.project.id, permissions: ["knowledge:read"] }, f.installation);
+    f.legacy.grant(f.agent.id, f.project.id, ["knowledge:read"]);
     expect(() => f.call("export_context", { taskId: f.task.id, format: "json" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(f.call<KnowledgeTaskContext>("task_context", { taskId: f.task.id, offset: 25 }).proposals).toHaveLength(2);
   });
@@ -378,9 +378,9 @@ describe("K4 memory and session context", () => {
     const input = { taskId: f.task.id, includeSuperseded: true };
     expect(f.call<KnowledgeTaskContext>("task_context", input).supersessionHistory?.chains[0]).toMatchObject({ predecessors: [], truncated: false });
     expect(() => f.call("task_context", { ...input, projectId: f.privateProject.id })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.identity.setKnowledgeGrant({ principalId: f.agent.id, projectId: f.project.id, permissions: ["knowledge:read"] }, f.installation);
+    f.legacy.grant(f.agent.id, f.project.id, ["knowledge:read"]);
     expect(() => f.call("export_context", { ...input, format: "json" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.identity.setKnowledgeGrant({ principalId: f.agent.id, projectId: f.project.id, permissions: ["knowledge:export"] }, f.installation);
+    f.legacy.grant(f.agent.id, f.project.id, ["knowledge:export"]);
     expect(() => f.call("export_context", { ...input, format: "json" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => f.call("task_context", input)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
   });

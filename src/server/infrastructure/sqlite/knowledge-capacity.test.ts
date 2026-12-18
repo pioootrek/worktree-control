@@ -27,7 +27,7 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const task = api.createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
   const upload = (key: string, size: number) => attachments.upload(project.id, "task", task.id, { filename: `${key}.bin`, mediaType: "application/octet-stream", data: Buffer.alloc(size, 1), idempotencyKey: key }, writer);
   const entry = (key: string, size: number) => ({ filename: `${key}.bin`, size, sha256: sha(Buffer.alloc(size, 1)), mediaType: "application/octet-stream", idempotencyKey: key });
-  return { root, store, identity, installation, writer, project, task, directory, attachments, api, upload, entry };
+  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, api, upload, entry };
 }
 
 describe("Knowledge logical capacity and evidence preflight", () => {
@@ -103,7 +103,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(() => check([f.entry("a", 9)])).toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
     expect(f.store.listAttachments(f.project.id, "task", f.task.id, 25, 0).items).toEqual(expect.arrayContaining([first, second]));
     expect(lower.policy(f.project.id, f.writer).used).toEqual({ bytes: 20, files: 2 });
-    f.identity.revokeKnowledgeGrant(f.writer.principalId, f.project.id, f.installation);
+    f.legacy.revokeGrant(f.writer.principalId, f.project.id);
     expect(() => check([f.entry("a", 10)])).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => lower.upload(f.project.id, "task", f.task.id, { filename: "a.bin", mediaType: "application/octet-stream", data: Buffer.alloc(10, 1), idempotencyKey: "a" }, f.writer)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
   });
@@ -135,7 +135,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     f.api.archiveProject(f.project.id, 1, { idempotencyKey: "archive" }, f.installation);
     expect(f.attachments.policy(f.project.id, actor).used).toEqual({ bytes: 10, files: 1 });
     expect(() => f.attachments.checkBatch(f.project.id, "task", f.task.id, [f.entry("a", 1)], f.writer)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.identity.revokeKnowledgeGrant(agentId, f.project.id, f.installation);
+    f.legacy.revokeGrant(agentId, f.project.id);
     expect(() => f.attachments.policy(f.project.id, actor)).toThrow();
   });
 
@@ -173,7 +173,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.identity, f.project.id, source, f.directory, f.writer, { applicationVersion: "test" });
     const target = fixture(DEFAULT_ATTACHMENT_LIMITS);
     importKnowledgeProject(target.store, target.identity, source, target.directory, target.installation);
-    target.identity.setKnowledgeGrant({ principalId: target.writer.principalId, projectId: f.project.id, permissions: ["attachments:read", "attachments:write", "knowledge:export"] }, target.installation);
+    target.legacy.grant(target.writer.principalId, f.project.id, ["attachments:read", "attachments:write", "knowledge:export"]);
     const service = new KnowledgeAttachmentService(target.store, target.identity, target.directory);
     expect(service.policy(f.project.id, target.writer).used).toEqual({ bytes: 183705590, files: 1300 });
     service.upload(f.project.id, "task", f.task.id, { filename: "new-proof.txt", mediaType: "text/plain", data: Buffer.from("new evidence"), idempotencyKey: "new-proof" }, target.writer);

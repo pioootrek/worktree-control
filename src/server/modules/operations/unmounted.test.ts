@@ -57,7 +57,7 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
  * imports the module. Each entry covers both the module and the contract, so
- * the narrower D3-1a entries are also held to {@link NARROW_IMPORTERS}.
+ * the narrower D3-1a and D3-1b entries are also held to {@link NARROW_IMPORTERS}.
  */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
@@ -77,9 +77,11 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/features/account-admin/account-admin-client.ts": "D3-1a browser account client validates requests and replies against the shared account contract only; never the module or a server path",
   "src/server/infrastructure/sqlite/account-upgrade-acts.ts": "D3-1a upgrade refuses account IDs outside the shared contract's accountId grammar, so the SQL rule cannot drift from the operations",
   "src/server/infrastructure/sqlite/account-id-grammar.test.ts": "pins the upgrade's account ID rule against the shared contract's accountId validator; not a production importer",
+  "src/server/infrastructure/sqlite/role-administration-queries.test.ts": "D3-1b pins the role administration port's role and scope rules against the shared contract's role definitions; not a production importer",
+  "src/cli/help.test.ts": "D3-1b checks that CLI help names every role a project grant accepts, read from the shared contract's projectRoles; not a production importer",
 });
 /**
- * The D3-1a entries of {@link APPROVED_IMPORTERS}, each limited to exactly
+ * The D3-1a and D3-1b entries of {@link APPROVED_IMPORTERS}, each limited to exactly
  * the files listed here: the shared contract and, for the provider proof,
  * the test-only boundary driver. None may reach the module's implementation
  * (runner, operations, adapters), and the browser client may reach no server
@@ -90,6 +92,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/features/account-admin/account-admin-client.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/account-upgrade-acts.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/account-id-grammar.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/infrastructure/sqlite/role-administration-queries.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/cli/help.test.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 

@@ -16,9 +16,12 @@ first. Implementation history and internal contracts are kept in the
 
 Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
-for people and agents. The [upgrade](#owner-accounts-at-upgrade) converts old
-owners to human accounts. Instructions for creating or using an owner session
-in the release candidate do not apply after conversion.
+for people and agents and [role administration](#manage-roles-integration-branch)
+for access. The [upgrade](#owner-accounts-at-upgrade) converts old
+owners to human accounts. The release candidate's instructions for owner
+sessions, Knowledge grants and roles, runtime delegations and provider
+membership commands no longer apply on the integration branch. See the
+[list of retired commands](#retire-owner-sessions-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -298,19 +301,17 @@ cookie. Callers without a role get, for both existing projects, the same
 refusal as for a missing project, and no answer contains a fixture path. In the
 fresh lane nothing gives a registration a parent: only an accepted upgrade link
 does. Both registrations therefore stay parentless. Only full authority lists
-them, as `projectId: null` items, and the owner cookie without a role reads
-nothing.
+them as `projectId: null` items. Before the first admin grant, the human
+account sees no projects.
 
-The installed build cannot show a reader scoped to one project. Only the
-upgrade's `grant_admin` act writes `account_grants`, and no release command,
-endpoint or tool grants a project role. A direct database write is not an
-option: it would bypass the security fence, and `auth fence resume` discards
-grants written after the upgrade. The source test
-`project-reads-transports.test.ts` covers the scoped reader with real Git
-worktrees and a hidden neighbouring project over the API and MCP. The private
-unix socket is the local operator, with full authority, so it reads the same
-worktrees there but is no scoped reader. The installed admin and the zero-role
-agent do not replace that check.
+To give an account read access to a single project, [grant the project
+role](#manage-roles-integration-branch) `reader`. Check the result using that
+account's session or agent token. The private unix socket always acts as
+the local operator and can read all projects. The installed package test
+grants an agent `reader` and checks over the API and MCP that it sees just
+that project. The upgraded installation shows the linked worktrees. On a
+fresh installation the project has no registrations. In both cases the
+neighbouring project gives the same response as a missing project.
 
 Over MCP, `tools/list` includes `project_list`, `project_status` and
 `project_worktrees`. Call a project tool with the same
@@ -442,8 +443,8 @@ its ability to serve production accounts even when the account list is empty.
    after use. Sign in at the configured origin.
 
 Enrollment enables sign-in. A fresh installation has **no administrator**.
-The first grant command is still pending, so the local operator manages
-accounts until an administrator can be appointed. On an upgraded installation
+The local operator can [appoint the first administrator](#manage-roles-integration-branch)
+after checking the account ID and enrollment. On an upgraded installation
 check the [one-time admin decision](#owner-accounts-at-upgrade) before creating
 another account for someone who already has one.
 
@@ -513,6 +514,105 @@ and `account_disable` in those modes and gets the same refusal. In
 `better-auth`, MCP accepts agents only. Agents cannot see or call the
 account tools. The worker listener has no account routes.
 
+## Manage roles (integration branch)
+
+Select `better-auth` first. The local operator can manage roles through the
+private socket or offline under the controller lock. Use the same data and
+state directories as for [account administration](#manage-accounts-integration-branch).
+
+### Manage roles in the dashboard
+
+If you maintain a project, open **Roles**, enter its durable project ID
+and select **Open**. You can manage this project without access to the
+installation's account list. To add a role, select **Grant role**, enter
+the exact account ID and choose a role. Confirm `maintainer` or `secrets`
+by typing the account ID again. To remove a role, use the revoke button
+beside it. Removing your own `maintainer` role can end your access to this
+view immediately.
+
+When choosing maintainers, consider what they can learn about other
+accounts. A grant request for an exact ID can tell a maintainer that
+the account is missing, is disabled or has the wrong kind for the role.
+For example, only humans can hold `maintainer` and only agents can hold
+`executor`. These checks also apply to accounts outside the project.
+
+An installation administrator can also open **Accounts**, select a human
+account and grant or revoke the administrator role by confirming the ID.
+For project roles already shown in the account details, **Manage** opens
+the corresponding project in **Roles**.
+
+If a stored role is incompatible with the account type, the dashboard
+marks it as ineffective. It grants no permissions. You can still revoke
+it. The limit of 5,001 stored roles applies to each account across the
+installation and all projects. Removing a role from another account
+will not free space for this one.
+
+If someone changed the roles while you had the dialog open, select
+**Refresh roles** and review the current assignments before trying again.
+If the dashboard says your change was saved before you lost access, avoid
+submitting it again. If the outcome is uncertain, ask another administrator
+or the local operator to check the current roles first.
+
+### Appoint an installation administrator
+
+Run `worktree-control account get HUMAN_ID`. Check the ID, active status,
+enrollment and stored roles. Copy `account.adminRevision` from that response
+into the grant command, replacing `REV`. Only a human can hold `admin`.
+
+```bash
+worktree-control admin-role grant HUMAN_ID --expected-revision REV
+worktree-control account get HUMAN_ID
+```
+
+Check that `account.roles.installation` contains `admin`. If the last
+administrator loses access, the local operator can use the same procedure
+with another enrolled human. To remove an administrator, read the current
+revision again and run `worktree-control admin-role revoke HUMAN_ID
+--expected-revision REV`. Only the local operator can remove the last active
+administrator. Confirm that another administrator can sign in first.
+
+### Change access to a project
+
+Use the durable project ID, even when the project has several registrations.
+Read the current grants before each change. Copy the top-level `revision`
+from `role list` into the next command. Use the updated revision after a
+change. A grant or revocation for **any** account on that project can change it.
+
+```bash
+worktree-control role list PROJECT_ID
+worktree-control role grant PROJECT_ID ACCOUNT_ID operator --expected-revision REV
+worktree-control role list PROJECT_ID
+worktree-control role revoke PROJECT_ID ACCOUNT_ID operator --expected-revision NEW_REV
+```
+
+Each page lists up to 20 accounts. Pass `--cursor ID` with the previous
+page's `nextCursor` until it is `null`. If the revision changes between
+pages, start again to review the current set.
+
+| Project role | Who can hold it | What it adds |
+| --- | --- | --- |
+| `reader` | Human or agent | Read the project, Knowledge, attachments, logs, storage, configuration and test results |
+| `operator` | Human or agent | Reader access plus writes to Knowledge and attachments, claims, runtime control, tests and profile selection |
+| `maintainer` | Human | Operator access plus project administration, including the ability to assign all five project roles |
+| `secrets` | Human or agent | Read and write secrets |
+| `executor` | Agent | Execute assigned work |
+
+Roles combine. Removing `reader` from an account that also has `operator`
+leaves its read access intact. Installation administrators have maintainer
+permissions on every project. Access to secrets always requires a separate
+`secrets` grant. Check the [permission table](authorization-contract.md#permissions-and-roles)
+when deciding which roles to assign. The shared operations, including
+`knowledge.create_thread`, apply these grants. Assigning a role creates
+no legacy Knowledge grant, provider membership or runtime delegation.
+Commands that still check those older permissions may therefore deny
+the same account.
+
+If a change returns `role_revision_conflict`, read the roles again and
+review the difference before submitting a new request with a new key.
+For a lost reply, check the current roles first. A connected retry with the
+original key and identical input can return the original result, even if a
+later change has superseded it. An offline command cannot use a key.
+
 ## Retire owner sessions (integration branch)
 
 After the [account upgrade](#owner-accounts-at-upgrade), sign in as a human
@@ -529,14 +629,15 @@ ends the request without trying another variable. In `open`, legacy identity
 commands run as the anonymous installation even if a credential is present.
 The shared operations reject credentials in that mode.
 
-The following changes apply to scripts using the release candidate.
+Update scripts when moving from the release candidate to the integration branch.
 
 | Former entry point | Action on the integration branch |
 | --- | --- |
 | `auth provider owner create` and `auth provider human create`, `list` or `disable` | Use the shared `account` commands. Provider maintenance still handles enrollment and recovery for active humans. |
 | `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
-| Token issue and revocation for existing agents, Knowledge projects and grants | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
+| Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
+| Token issue and revocation for existing agents, Knowledge project creation | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
@@ -744,7 +845,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 57 is described in
+unreleased integration build's explicit upgrade to schema 58 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -801,15 +902,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 57. An
+The unreleased `integration/auth-unification` build runs schema 58. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 57, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 57 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 57 with a pending marker. Continue with the upgrade. |
+| Current | trusted fence, schema 58, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 58 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 58 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
@@ -823,10 +924,10 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 57 with the marker `complete`. A
-schema-57 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 58 with the marker `complete`. A
+schema-58 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 56 is upgrade needed, but
+integration build completed at schema 50 through 57 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
@@ -846,13 +947,13 @@ can sign in through the configured provider if the account is active.
 **After quarantine of an already converted database, no admin grant
 returns automatically.** Look for `conversion: "recorded"` and the reason
 `already_converted`. The statuses listed there describe the accounts at
-conversion. If the installation started at schema 57, the review instead
+conversion. If the installation started at schema 57 or later, the review instead
 shows `conversion: "fresh"` and `no_owner`. Neither case creates a grant.
 The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
 lets the controller verify the database even after a former owner has
 been disabled. The local operator retains access through the private
-socket or offline under the controller lock. Grant administration is
-scheduled for D3-1b.
+socket or offline under the controller lock. Review the surviving accounts
+before [granting roles again](#manage-roles-integration-branch).
 
 ### Unsupported account IDs
 
@@ -2075,7 +2176,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 57 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 58 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -2270,12 +2371,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 57 with a pending marker, ordinary openings fail with
+  first. At schema 58 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 57 with a complete marker and checks that the
+  fixture starts at schema 58 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real

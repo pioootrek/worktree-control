@@ -1106,18 +1106,18 @@ migration remain release gates. The five historical factor negatives remain visi
 
 ### Upgrade marker, schema step 50 (integration branch only)
 
-On `integration/auth-unification`, steps 50 through 57 apply by default.
+On `integration/auth-unification`, steps 50 through 58 apply by default.
 They may change until the release candidate. Treat any database migrated by
 an unreleased build as disposable.
 
-`SUPPORTED_SCHEMA_VERSION` is 57. It sets the default schema target and
+`SUPPORTED_SCHEMA_VERSION` is 58. It sets the default schema target and
 recognition ceiling.
 `initializeSchema`, `inspectSchema`, the owned database, offline fence
 maintenance, the quarantine, the upgrade and backup manifest validation take an
 optional target or ceiling that defaults to it. Each target and ceiling passes
-through `schemaTarget`, which accepts 49 to 57 and refuses 58 and above,
+through `schemaTarget`, which accepts 49 to 58 and refuses 59 and above,
 whichever alias, re-export or wrapper passes the value. The provisional switch
-of earlier integration builds is gone. Explicit lower targets (49 to 56)
+of earlier integration builds is gone. Explicit lower targets (49 to 57)
 remain for the steps themselves and for versioned test fixtures and snapshots.
 
 `schemaTarget` also refuses any value below `SECURITY_FENCE_SCHEMA_VERSION`
@@ -1132,9 +1132,9 @@ step modules to listed importer and module pairs: no non-test file imports the
 project directory of step 51, the authority reset is imported only by the
 quarantine and the authority acts, the recovery's predictor only by the
 authority acts, and the exact-text check only by the predictor and both act
-domains. The text `account_grants` appears only in step 52's module, the
-authority acts, the schema recognition and a test fixture, so no mounted code
-reads the new grants. It confines the mounted entry points to their places (see
+domains. It restricts direct access to `account_grants` to an enumerated set
+of SQLite modules and fixtures. The operations use the store's read and
+administration ports. It confines the mounted entry points to their places (see
 [Ordinary admission](#ordinary-admission)) and classifies every opening of the
 database. It recognises static imports (type-only and side-effect imports
 included), `export ... from`, `import x = require()`, `import()` types, and
@@ -1315,7 +1315,7 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 57, so a default resume also runs this mapping quarantine,
+supported schema 58, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52) and invalidates every idempotency record
 (step 53). The explicit offline upgrade lists step
 51 among its structural steps, and at target 51 and above its plan carries the
@@ -1359,10 +1359,10 @@ the authorization contract (`StoredGrant`). A row names an account
 (`remote_principals.id`), one of the six roles, a scope kind (`project` or
 `installation`), the Knowledge project when the scope is a project, and the time
 it was granted. There is no expiry column: a grant holds until it is deleted,
-and revocation is deletion. The step carries structure only and writes no
-grant; only the upgrade's authority acts write one (below). Nothing outside
-the SQLite adapter directory reads the table yet; the adapter that reads grants
-comes with a later change.
+and revocation is deletion. The step carries structure only. The upgrade's
+authority acts can write a single admin grant. During ordinary use,
+[role administration](authorization-contract.md#role-administration-d3-1b)
+changes assignments on the controller's owned connection.
 
 The table enforces:
 
@@ -1446,9 +1446,9 @@ records are deleted and every other record that is not `unknown` becomes
 Recognition at ceiling 53 compares the table's and its two indexes' `CREATE`
 text byte for byte, with the step's name and checksum. The step is DDL only.
 
-The explicit upgrade supports the released 49 as its source at a target of 57.
+The explicit upgrade supports the released 49 as its source at a target of 58.
 A trusted database whose marker is `complete` at an intermediate schema (50 to
-56) was built only by an unreleased integration build. `upgrade inspect` and
+57) was built only by an unreleased integration build. `upgrade inspect` and
 `upgrade apply` refuse it as `upgrade_intermediate_schema` (next step `none`)
 after recognition and before any proposal, plan file or backup, because the
 mapping and authority acts depend on the target alone and must not run twice.
@@ -1650,7 +1650,7 @@ original single ID or hashes the complete IDs in SQLite order. It refuses
 an unreadable value without guessing an identity from a prefix or replacing
 invalid bytes. A null identity represents an empty owner set.
 
-At target 57, inspection distinguishes a failure to read that identity
+From target 57, inspection distinguishes a failure to read that identity
 from a witness that needs explicit recovery. The database stays in its
 original pre-fence or fenced state. The operator must resolve the continuity
 failure before establishment or resume can proceed. Both commands use the
@@ -1668,7 +1668,7 @@ stops the requested operation before it can classify the witness. The
 to preserve the evidence for review. A failure during validation after a
 commit retains the operation's existing commit and uncertainty reporting.
 
-For target 57, in the `upgrade_needed` state, inspection and application
+From target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.
 Revoked accounts are included because they still appear in management
 reads. An [unsupported account ID](authentication.md#unsupported-account-ids)
@@ -1704,6 +1704,26 @@ the record nor its members can restore a revoked grant. After quarantine of
 an installation created at step 57, the review reports `fresh` and `no_owner`.
 Both cases leave the conversion record untouched.
 
+### Role revisions, schema step 58 (integration branch only)
+
+The grant table holds current assignments. A deletion removes the row and
+its timestamp, so reading that table alone cannot distinguish a project
+that never had a role from one whose last grant was revoked.
+
+`role_revisions` keeps a separate revision for each project's role list
+and for each human's installation admin membership. A project ID and an
+account ID with identical text belong to different scopes. An absent
+revision reads as `"0"`. Each insertion or deletion of a grant changes
+the corresponding revision to a fresh random value in the same transaction.
+This includes changes made by the upgrade and quarantine. Revisions confer
+no rights and contain no history of earlier grantees.
+
+The role writer checks the supplied revision before the declared commit
+point and repeats the check in an immediate transaction. It rechecks the
+recipient, scope and last-admin rule there. A failed audit insert rolls
+back both the grant change and the new revision. The separate idempotency
+record can still report an unknown outcome after the declared commit point.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The
@@ -1712,7 +1732,7 @@ machinery is in `upgrade-plan.ts` and `upgrade-maintenance.ts` under
 `upgrade inspect [--decisions <file>]` and `upgrade apply --expect <plan hash>
 --backup-dir <dir>` (see [Composition and commands](#composition-and-commands)).
 Every entry point needs a schema target of at least 50 and at most the
-supported 57, and refuses others as unsupported before any lock or file. A
+supported 58, and refuses others as unsupported before any lock or file. A
 format-2 witness once written is read, verified and carried forward by ordinary
 fenced writes. The project mapping acts and the authority acts are described
 below.
@@ -1942,7 +1962,7 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 57. The commands use this default, and a step-57
+is the supported schema 58. The commands use this default, and a step-58
 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
@@ -1986,9 +2006,9 @@ The admission check then reads the following in order.
 1. The fence. Fence refusals (`security_fence_establishment_required`,
    `security_fence_recovery_required`) take precedence over the upgrade.
    A fresh, initialising database the fence accepts is admitted.
-2. The schema version must equal the target (the supported 57) and the upgrade
+2. The schema version must equal the target (the supported 58) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-57 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-58 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2425,7 +2445,7 @@ per displayed name.
 
 This section describes `integration/auth-unification`, not a release. The acts
 run through the mounted `upgrade` commands. The authority domain needs target
-52 or more. The supported version is 57. The code is in `authority-upgrade-acts.ts` (the pass, the review and
+52 or more. The supported version is 58. The code is in `authority-upgrade-acts.ts` (the pass, the review and
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
@@ -2461,10 +2481,10 @@ as `upgrade_decisions_invalid`. Its acts, in this order:
    only when exactly one principal of kind `owner` exists and it is active.
    The act checks this rule again when it runs and verifies that no grant
    is stored yet. If no owner qualifies, the plan omits this act and the
-   installation has no admin. At target 57 the accounts domain converts
+   installation has no admin. From target 57 the accounts domain converts
    every owner to a human with the same ID regardless of the grant decision.
-   The local operator can manage accounts in `better-auth`. This build has
-   no command for assigning the first admin grant.
+   In `better-auth`, the local operator can explicitly assign the first
+   admin grant with [`admin-role grant`](authentication.md#appoint-an-installation-administrator).
 
 Kept: the installation token and the authentication mode in
 `controller_settings`, accounts, passwords, factors, every table of the
@@ -2647,7 +2667,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 57 with the upgrade marker `pending`. Every fence result carries
+reaches schema 58 with the upgrade marker `pending`. Every fence result carries
 `nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
 ID collision requires a reviewed migration first, even on a trusted source.
 Establishment follows this order:

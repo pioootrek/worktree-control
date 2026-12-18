@@ -125,7 +125,7 @@ describe("schema step 50: upgrade marker", () => {
   it("does not apply or recognise step 50 at target 49, and refuses a step-50 database there like an unknown newer schema", () => {
     const current = fresh49();
     try {
-      expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
+      expect(SUPPORTED_SCHEMA_VERSION).toBe(58);
       expect(inspectSchema(current, 49)).toEqual({ version: 49, fresh: false });
       expect(current.prepare("SELECT 1 FROM sqlite_master WHERE name='upgrade_marker'").get()).toBeUndefined();
       expect(triggers(current)).toEqual(byName(securityTriggers));
@@ -372,7 +372,7 @@ describe("schema step 50: upgrade marker", () => {
     const parsed = parseManifest(provisional.manifest, TARGET);
     expect(parsed.database.schemaVersion).toBe(50);
     expect(() => validateBackup(provisional.root, parsed, false, TARGET)).not.toThrow();
-    // At ceiling 49 the snapshot itself is refused as the unknown newer one is; the default (57) accepts it.
+    // At ceiling 49 the snapshot itself is refused as the unknown newer one is; the default (58) accepts it.
     const refusal = message(() => validateSnapshot(unknown.path, parseManifest(unknown.manifest, 49), 49));
     expect(refusal).toMatch(SCHEMA_REFUSAL);
     expect(message(() => validateSnapshot(provisional.path, parsed, 49))).toBe(refusal);
@@ -383,6 +383,6 @@ describe("schema step 50: upgrade marker", () => {
     expect(() => validateBackup(current.root, parseManifest(current.manifest, 49), false, 49)).not.toThrow();
     expect(() => validateBackup(current.root, parseManifest(current.manifest, TARGET), false, TARGET)).not.toThrow();
     // The first target above the supported version.
-    expect(() => parseManifest(current.manifest, 58)).toThrow("Unsupported schema target.");
+    expect(() => parseManifest(current.manifest, 59)).toThrow("Unsupported schema target.");
   });
 });

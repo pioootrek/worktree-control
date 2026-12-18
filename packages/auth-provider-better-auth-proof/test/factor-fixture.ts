@@ -25,7 +25,7 @@ export async function factorStore(connectionOptions: ExclusiveConnectionOptions 
   const root = mkdtempSync(join(tmpdir(), "auth-provider-factor-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path, undefined, connectionOptions);
-  // A synthetic human account from the account.create writer (no owner exists at schema 57).
+  // A synthetic human account from the account.create writer (no owner exists at schema 58).
   const human = { principalId: await store.admission.run(() => seedHuman(store)) };
   store.requireAdmission();
   try {

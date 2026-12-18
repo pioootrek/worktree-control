@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { LegacyKnowledgeGrant, LegacyKnowledgeGrantInput } from "./legacy-knowledge-grants";
 
 const exec = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -31,6 +32,16 @@ export interface ControllerFixture {
   userBackupProjectId?: string;
   /** Active agents seeded before the first start when `agents` is set; they hold no credential or grant. */
   agentPrincipalIds: readonly string[];
+  /**
+   * Test-only legacy Knowledge grant rows of the seeded agents, which the legacy
+   * Knowledge consumers read until D3-2 while their administration is removed
+   * (D3-1b). Written by the current installation actor through the store
+   * writers (`legacy-knowledge-grants.ts`), only while this controller is
+   * stopped; the caller restarts it. Tokens are still issued over HTTP.
+   */
+  writeLegacyKnowledgeGrants(grants: readonly LegacyKnowledgeGrantInput[]): Promise<LegacyKnowledgeGrant[]>;
+  revokeLegacyKnowledgeGrant(principalId: string, projectId: string): Promise<LegacyKnowledgeGrant>;
+  legacyKnowledgeGrants(principalId: string): Promise<LegacyKnowledgeGrant[]>;
   request<T>(path: string, init?: RequestInit): Promise<T>;
   requestResult<T>(path: string, init?: RequestInit): Promise<HttpResult<T>>;
   mcp(token?: string): Promise<FixtureMcpClient>;
@@ -180,6 +191,13 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
     const response = await fetch(`${endpoint}${path}`, { ...init, headers: { "content-type": "application/json", origin: endpoint, "x-worktree-control-token": token, ...init.headers } });
     return { status: response.status, ok: response.ok, body: await response.json() as T & { error?: string } };
   };
+  // Legacy grant rows are edited offline only: no controller of this fixture runs, and the helper holds the controller lock.
+  const legacyGrants = async (principalIds: readonly string[]) => {
+    if (child) throw new Error("Stop the fixture controller before editing its legacy grants.");
+    if (options.restoredInstallation || options.artifact) throw new Error("Legacy grants need a fresh installation of the built tree.");
+    if (principalIds.some(id => !agentPrincipalIds.includes(id))) throw new Error("Legacy grants go only to this fixture's seeded agents.");
+    return import("./legacy-knowledge-grants");
+  };
   const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => { const result = await requestResult<T>(path, init); if (!result.ok) throw new Error(result.body.error ?? `HTTP ${result.status}`); return result.body; };
   try {
     await start(); const projects: FixtureProject[] = [];
@@ -265,6 +283,15 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
         const evidence = await readFile(join(worktreePath, "process-evidence.log"), "utf8").catch(() => "");
         return evidence.split("\n").flatMap((line) => { const pid = Number(line.split(" ")[1]); return Number.isInteger(pid) && pid > 0 ? [pid] : []; });
       },
+      async writeLegacyKnowledgeGrants(grants) {
+        const legacy = await legacyGrants(grants.map(grant => grant.principalId));
+        return legacy.writeLegacyKnowledgeGrants({ data, state }, token, grants);
+      },
+      async revokeLegacyKnowledgeGrant(principalId, projectId) {
+        const legacy = await legacyGrants([principalId]);
+        return legacy.revokeLegacyKnowledgeGrant({ data, state }, token, principalId, projectId);
+      },
+      async legacyKnowledgeGrants(principalId) { return (await legacyGrants([principalId])).readLegacyKnowledgeGrants({ data, state }, principalId); },
       async restart(extraArguments: string[] = []) { await stop(); await start(extraArguments); fixture.endpoint = endpoint; fixture.accessUrl = accessUrl; },
       async recoverRestore() {
         if(child) {

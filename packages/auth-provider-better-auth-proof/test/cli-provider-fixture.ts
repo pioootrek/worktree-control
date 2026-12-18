@@ -34,14 +34,15 @@ export function cliFixture() {
   };
   // The first human comes from the account.create writer under the controller lock, as the
   // offline operator would create it; provider administration has no account writer (D3-1a).
-  const offline = async <T>(write: (store: SqliteStateStore) => T) => {
+  // Also the holder of the legacy membership helpers outside a running controller (legacy-memberships.ts).
+  const offline = async <T>(write: (store: SqliteStateStore) => T | Promise<T>) => {
     const lock = acquireControllerLock(paths.controllerLockPath), store = new SqliteStateStore(paths.databasePath);
-    try { return write(store); } finally { await store.closeAfterDrain(); lock.release(); }
+    try { return await write(store); } finally { await store.closeAfterDrain(); lock.release(); }
   };
   const create = () => offline(store => seedHuman(store));
   /** account.disable's writer, as the trusted operator runs it. */
   const disable = (id: string) => offline(store => disableSeededAccount(store, id));
-  return { root, paths, input, run, configure, create, disable, remove: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, paths, input, run, configure, offline, create, disable, remove: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 export async function onlineCliFixture(options: { faults?: ProofFaultInjection; mode?: "open" | "token"; onInvalidation?: () => void;

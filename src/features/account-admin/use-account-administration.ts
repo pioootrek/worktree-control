@@ -37,12 +37,14 @@ export interface AccountDetailView {
 /**
  * The settled outcome of one mutation attempt. Each outcome is its own member,
  * so a comparison on `outcome` narrows to exactly the fields it carries:
- * `refused` and `discarded` carry nothing; `failed` and `intercepted` carry
- * the typed operation error when the cause was one.
+ * `discarded` carries nothing; `refused`, `failed` and `intercepted` carry the
+ * typed operation error when the cause was one. A `refused` attempt is the
+ * one whose own answer ended the epoch: its error may state that the effect
+ * committed before the release was refused (a self-revocation).
  */
 export type AccountMutationResult<T> =
   | { outcome: "done"; value: T }
-  | { outcome: "refused" }
+  | { outcome: "refused"; error: AccountOperationError | null }
   | { outcome: "discarded" }
   | { outcome: "failed"; error: AccountOperationError | null }
   | { outcome: "intercepted"; error: AccountOperationError | null };
@@ -254,7 +256,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
         endEpoch();
         return { outcome: "intercepted", error: unexpected(cause) };
       }
-      if (refuse(cause)) return { outcome: "refused" };
+      if (refuse(cause)) return { outcome: "refused", error: unexpected(cause) };
       return { outcome: "failed", error: unexpected(cause) };
     } finally {
       mutationAbort.current.delete(controller);

@@ -54,6 +54,10 @@ export {
   ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, ACCOUNT_OPERATION_IDS, createAccountOperations, isReleasedAccountResult,
   type AccountAdministrationStore, type AccountOperationId, type AccountOperationPorts,
 } from "./accounts";
+export {
+  createRoleOperations, isReleasedRoleResult, ROLE_GRANTS_LIMIT, ROLE_OPERATION_IDS,
+  type RoleAdministrationStore, type RoleChangeRequest, type RoleOperationId, type RoleOperationPorts,
+} from "./role-administration";
 export { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeDiscoveryLimits, type WorktreeGit } from "./adapters/worktree-discovery";
 export { InstallationVerifier, type InstallationPolicy, type InstallationPolicyReader, type InstallationVerifierOptions } from "./adapters/installation-verifier";
 export { AgentTokenVerifier, type AgentCredentialReader, type AgentCredentialRecord, type AgentTokenVerifierOptions } from "./adapters/agent-token-verifier";

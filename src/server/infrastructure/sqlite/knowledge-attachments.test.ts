@@ -16,7 +16,7 @@ function setup() {
   const project = identity.createKnowledgeProject({ name: "Files" }, installation);
   store.createTask({id:"task-1",projectId:project.id,title:"Task",description:"Target",status:"open",priority:"later",revision:1,createdBy:installation.principalId,createdAt:"2026-09-14T00:00:00.000Z",updatedAt:"2026-09-14T00:00:00.000Z"},{actor:installation,projectId:project.id,idempotencyKey:"task",requestHash:"0".repeat(64)});
   const reader = scopedAgent(store, accounts, { id: "attachment-reader", projectId: project.id, permissions: ["knowledge:read", "attachments:read"] }).actor;
-  const attachmentDirectory=join(root,"attachments"); return { store, identity, installation, reader, project, attachmentDirectory, service: new KnowledgeAttachmentService(store, identity, attachmentDirectory, { fileBytes: 12, projectBytes: 20 }, () => "2026-09-14T00:00:00.000Z", (() => { let id=0; return () => `id-${++id}`; })()) };
+  const attachmentDirectory=join(root,"attachments"); return { store, identity, installation, legacy: accounts.legacy, reader, project, attachmentDirectory, service: new KnowledgeAttachmentService(store, identity, attachmentDirectory, { fileBytes: 12, projectBytes: 20 }, () => "2026-09-14T00:00:00.000Z", (() => { let id=0; return () => `id-${++id}`; })()) };
 }
 describe("knowledge attachments", () => {
   it("uploads, lists and downloads an immutable attachment through the authorized service", () => {
@@ -39,7 +39,7 @@ describe("knowledge attachments", () => {
     expect(f.service.list(f.project.id, "task", "task-1", f.reader).items).toEqual([saved]);
     expect(f.service.download(f.project.id, saved.id, f.reader).data).toEqual(data);
     expect(() => f.service.upload(f.project.id, "task", "task-1", { ...input, idempotencyKey: "reader-upload" }, f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.identity.revokeKnowledgeGrant(f.reader.principalId, f.project.id, f.installation);
+    f.legacy.revokeGrant(f.reader.principalId, f.project.id);
     expect(() => f.service.list(f.project.id, "task", "task-1", f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => f.service.download(f.project.id, saved.id, f.reader)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
   });

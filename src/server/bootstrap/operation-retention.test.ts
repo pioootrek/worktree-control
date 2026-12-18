@@ -255,13 +255,14 @@ describe("composition", () => {
     requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, listeners: { unix: () => true } });
 
-  it("gives the store and key to the runner only, and keeps the registry at the nine production operations", async () => {
+  it("gives the store and key to the runner only, and keeps the registry at the fourteen production operations", async () => {
     const paths = installation();
     const { store, retention } = await start(paths, T0);
     const built = buildOperationsRuntime({ ...options(store), retention });
     if (!built.supported) throw new Error("expected supported mode");
     expect([...built.registry.ids()].sort()).toEqual(["account.create", "account.disable", "account.get", "account.list",
-      "knowledge.create_thread", "project.list", "project.status", "project.worktrees", "session.describe"]);
+      "admin_role.grant", "admin_role.revoke", "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
+      "role.grant", "role.list", "role.revoke", "session.describe"]);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);
     const key = Buffer.from(retention!.fingerprintKey).toString("hex");

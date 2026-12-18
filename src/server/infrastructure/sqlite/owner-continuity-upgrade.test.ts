@@ -18,7 +18,11 @@ import { inspectSchema } from "./schema-inspection";
 import { establishSqliteSecurityFence, maintainSqliteSecurityFence } from "./security-maintenance";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeInspection } from "./upgrade-maintenance";
 import { upgradePlanHash, upgradePlanPath, type UpgradePlan } from "./upgrade-plan";
-import { ACCOUNT_RECORD_GRANTS_NOTHING, CONVERT_OWNERS } from "./account-upgrade-acts";
+import {
+  ACCOUNT_FIRST_ADMIN_BY_OPERATOR, ACCOUNT_FRESH_RECORD, ACCOUNT_FRESH_RECORD_FROM_57, ACCOUNT_RECORD_GRANTS_NOTHING, ACCOUNT_RECORD_GRANTS_NOTHING_OPERATOR_ADMIN, ACCOUNT_ROLE_GRANTS_TARGET,
+  CONVERT_OWNERS, describeAccounts, type AccountReview,
+} from "./account-upgrade-acts";
+import { ROLE_REVISION_VERSION } from "./role-revision-migration";
 import { GRANT_ADMIN, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER } from "./authority-upgrade-acts";
 import { OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, UpgradeOwnerContinuityOpeningError } from "./upgrade-contract";
 import { hash } from "./security-fence-record";
@@ -83,7 +87,7 @@ function resumeAt(paths: AppPaths, target?: number) {
 }
 async function upgrade(paths: AppPaths, calls = { count: 0 }) {
   const inspection = inspectSqliteUpgrade(paths);
-  expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+  expect(inspection).toMatchObject({ state: "upgrade_needed", target: 58 });
   return { inspection, result: await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls)) };
 }
 
@@ -145,6 +149,16 @@ const sorted = (owners: Owner[]) => [...owners].sort((a, b) => a.id < b.id ? -1 
 const NO_ADMIN_REASON: Readonly<Record<string, string>> = {
   no_owner: "no owner principal exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one owner principal exists",
 };
+/** The account lines' guidance without an admin, written out: at 57 (and without a target), and from 58, where the role administration exists. */
+const HISTORICAL_NO_ADMIN = "No operation of this release grants admin: in better-auth mode the local operator can list, create and disable accounts, "
+  + "and an installation without an admin keeps none until a later release adds admin grants.";
+const FIRST_ADMIN = "In better-auth mode the local operator can list, create and disable accounts and appoints the first admin: "
+  + "read the human account with worktree-control account get HUMAN_ID, then run worktree-control admin-role grant HUMAN_ID --expected-revision REV "
+  + "with that response's account.adminRevision as REV.";
+const HISTORICAL_RECORD = `No admin grant is derived from that record. ${HISTORICAL_NO_ADMIN}`;
+const RECORD = `No admin grant is derived from that record, now or by any later upgrade or quarantine. ${FIRST_ADMIN}`;
+const HISTORICAL_FRESH = "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.";
+const FRESH = "This installation was created at schema 57 or later with an empty owner-continuity record: it never had an owner account, and nothing is converted.";
 
 describe("owner conversion through the explicit upgrade from the released 49", () => {
   it.each(CASES)("%s: converts every owner once, keeps the fence's identity and grants admin only to a single active owner", async (_name, owners, expected, admin) => {
@@ -158,13 +172,14 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(inspection.review).toMatchObject({ accounts: { conversion: "convert", owners: sorted(owners), admin, ownerSessions: owners.length ? { active: 1, revoked: 1 } : { active: 0, revoked: 0 } } });
     expect(inspection.plan!.acts.at(-1)).toEqual({ kind: CONVERT_OWNERS, payload: { owners: sorted(owners), admin: admin.decision === "grant" ? admin.accountId : null } });
     expect(inspection.plan!.acts.filter(act => act.kind === GRANT_ADMIN)).toEqual(admin.decision === "grant" ? [{ kind: GRANT_ADMIN, payload: { accountId: admin.accountId } }] : []);
-    // Without a single active owner the review promises no first admin: no operation of this release grants one.
+    // Without a single active owner nothing is granted: the review names the local operator's explicit grant, never an automatic one.
     if (admin.decision === "none") {
-      expect(inspection.acts).toContain(`No former owner holds admin after the upgrade (${NO_ADMIN_REASON[admin.reason]}). No operation of this release grants admin: in better-auth mode `
-        + "the local operator can list, create and disable accounts, and an installation without an admin keeps none until a later release adds admin grants.");
-      expect(requireActs(inspection).join("\n")).not.toContain("the local operator creates the first admin");
+      expect(inspection.acts).toContain(`No former owner holds admin after the upgrade (${NO_ADMIN_REASON[admin.reason]}). ${FIRST_ADMIN}`);
+      expect(requireActs(inspection).join("\n")).not.toMatch(/later release adds admin grants|the local operator creates the first admin|admin grant this plan writes/);
+    } else {
+      expect(requireActs(inspection).join("\n")).not.toMatch(/admin-role|adminRevision|appoints the first admin/);
     }
-    expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
     expect(calls.count).toBe(1);
     // IDs, rowids, statuses, mappings and history kept; only the kind changed.
     expect(principals(paths)).toEqual(converted(before.principals));
@@ -206,7 +221,7 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(grants(paths)).toEqual([{ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null }]);
     const recorded = continuity(paths);
     // The resume quarantines: grants deleted, marker pending, nothing converted or decided.
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 58 });
     expect(markerState(paths)).toBe("pending");
     expect(grants(paths)).toEqual([]);
     expect(continuity(paths)).toEqual(recorded);
@@ -218,9 +233,9 @@ describe("owner conversion through the explicit upgrade from the released 49", (
       expect(inspection.review).toMatchObject({ accounts: { conversion: "recorded", owners: [{ id: "owner-1", status: "active" }], admin: { decision: "none", reason: "already_converted" } } });
       expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CONVERT_OWNERS);
       expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
-      expect(inspection.acts).toContain("No admin grant is derived from that record. No operation of this release grants admin: in better-auth mode the local operator can list, create and "
-        + "disable accounts, and an installation without an admin keeps none until a later release adds admin grants.");
-      expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+      expect(inspection.acts).toContain(RECORD);
+      expect(requireActs(inspection).join("\n")).not.toMatch(/later release adds admin grants|admin grant this plan writes|Grant admin on the installation/);
+      expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
       expect(grants(paths)).toEqual([]);
       expect(continuity(paths)).toEqual(recorded);
       expect(principals(paths).find(row => row.id === "owner-1")).toMatchObject({ kind: "human", status: "active" });
@@ -273,7 +288,7 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     createFencedDatabase(paths.databasePath, 56);
     write(paths, seed([{ id: "owner-1", status: "active" }]));
     const before = principals(paths);
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 58 });
     expect(markerState(paths)).toBe("pending");
     expect(principals(paths)).toEqual(before);
     expect(continuity(paths)).toEqual({ record: [], members: [] });
@@ -281,12 +296,12 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(witness(paths).owner).toBe("owner-1");
     expect(identity(paths)).toBe("owner-1");
     // A second resume of the structure-current, pending database changes nothing about owners either.
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 58 });
     expect(principals(paths)).toEqual(before);
     const { inspection, result } = await upgrade(paths);
     expect(inspection.plan!.steps).toEqual([]);
     expect(inspection.review).toMatchObject({ accounts: { conversion: "convert", admin: { decision: "grant", accountId: "owner-1" } } });
-    expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
     expect(principals(paths)).toEqual(converted(before));
     expect(witness(paths).owner).toBe("owner-1");
   }, CYCLE);
@@ -330,7 +345,7 @@ describe("an interrupted conversion", () => {
     expect(identity(paths)).toBe("owner-1");
     expect(principals(paths)).toEqual(committed ? converted(before) : before);
     // Rolled back, the database is still the released 49, without the step-57 tables; committed, it holds the record.
-    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(committed ? 57 : 49);
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(committed ? 58 : 49);
     if (committed) expect(continuity(paths).record).toHaveLength(1);
     expect(code(() => new SqliteStateStore(paths.databasePath))).toBe("security_fence_recovery_required");
     // The resume accepts the pending witness against the database and quarantines.
@@ -342,7 +357,7 @@ describe("an interrupted conversion", () => {
     expect(next.review).toMatchObject({ accounts: committed
       ? { conversion: "recorded", admin: { decision: "none", reason: "already_converted" } }
       : { conversion: "convert", admin: { decision: "grant", accountId: "owner-1" } } });
-    expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
     expect(principals(paths)).toEqual(converted(before));
     // Rolled back: the retry is the first conversion and grants; committed: the recorded conversion is never granted again.
     expect(grants(paths)).toEqual(committed ? [] : [{ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null }]);
@@ -587,7 +602,7 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     rawWrite(paths, "INSERT INTO remote_principals(id,kind,status) VALUES('agent-2','agent','active')");
     rewitness(paths, raw(paths, database => historicalIdentity(historicalOwners(database))));
     const genuine = inspectSqliteUpgrade(paths);
-    expect(genuine).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(genuine).toMatchObject({ state: "upgrade_needed", target: 58 });
     expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).not.toHaveProperty("ownerContinuity");
     const planFile = upgradePlanPath(canonical(paths)), plan = readFileSync(planFile, "utf8");
 
@@ -606,7 +621,7 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     // Inspect: the fence's verdict comes first and the state stays `fenced`. The owner identity cannot be read exactly, so no
     // resume can succeed: the next step is the owner continuity failure, and no account check, plan or review follows.
     const inspected = await largestRead(() => inspectSqliteUpgrade(paths));
-    expect(inspected.outcome).toMatchObject({ state: "fenced", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 49, target: 57 });
+    expect(inspected.outcome).toMatchObject({ state: "fenced", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 49, target: 58 });
     for (const key of ["plan", "planHash", "acts", "review", "decisions", "projectIds"]) expect(inspected.outcome).not.toHaveProperty(key);
     // Apply with the genuine plan: refused at recognition, before the plan is read or a backup is taken.
     const applied = await largestRead(() => applySqliteUpgrade(paths, { expect: genuine.planHash! }, backups(paths, calls)));
@@ -697,7 +712,7 @@ describe("a converted 57 whose continuity members no longer match the record, or
     // The valid control: the converted database is current, its fence trusted, with no owner continuity category.
     expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "current" });
     const trusted = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
-    expect(trusted).toMatchObject({ trusted: true, schemaVersion: 57 });
+    expect(trusted).toMatchObject({ trusted: true, schemaVersion: 58 });
     expect(trusted).not.toHaveProperty("ownerContinuity");
     expect(identity(paths)).toBe(hash(["owner-1", "owner-2"]));
     const schema = triggers(paths);
@@ -711,18 +726,18 @@ describe("a converted 57 whose continuity members no longer match the record, or
     });
     // Only the application invariant breaks: the triggers as the schema has them, the step recognised, the file intact, every foreign key valid.
     expect(triggers(paths)).toEqual(schema);
-    expect(raw(paths, database => inspectSchema(database).version)).toBe(57);
+    expect(raw(paths, database => inspectSchema(database).version)).toBe(58);
     expect(raw(paths, database => database.pragma("integrity_check", { simple: true }))).toBe("ok");
     expect(raw(paths, database => database.prepare("PRAGMA foreign_key_check").all())).toEqual([]);
     // The reader's classification would be `record`; validation refuses first, with the exact invariant, now typed.
     expect(raw(paths, ownerContinuityFailure)).toBe("record");
-    const validated = raw(paths, database => thrown(() => validateDatabase(database, 57))) as Error;
+    const validated = raw(paths, database => thrown(() => validateDatabase(database, 58))) as Error;
     expect(validated).toBeInstanceOf(OwnerContinuityInvariantError);
     expect(validated.name).toBe("Error");
     expect(validated.message).toBe(INVARIANT);
     // Both openings refuse with it: the upgrade's (inspection-only) and the fence maintenance's.
     for (const options of [{ inspectOnly: true }, undefined]) {
-      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 57, options));
+      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 58, options));
       expect(opened).toBeInstanceOf(OwnerContinuityInvariantError);
       expect(opened.message).toBe(INVARIANT);
     }
@@ -794,12 +809,12 @@ describe("a converted 57 whose continuity members no longer match the record, or
     await upgrade(paths);
     // The valid control: current, trusted, every converted owner session revoked with a time.
     expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "current" });
-    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 57 });
+    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 58 });
     expect(sessions(paths)).toEqual([
       { id: "session-active", principal_id: "owner-1", status: "revoked", revoked: 1 },
       { id: "session-revoked", principal_id: "owner-1", status: "revoked", revoked: 1 },
     ]);
-    expect(raw(paths, database => thrown(() => validateDatabase(database, 57)))).toBe("admitted");
+    expect(raw(paths, database => thrown(() => validateDatabase(database, 58)))).toBe("admitted");
     const schema = triggers(paths);
 
     // The retired session's stored revocation removed or left without its time, past its guard; for the combined fault, one
@@ -810,17 +825,17 @@ describe("a converted 57 whose continuity members no longer match the record, or
     expect(continuity(paths).members).toEqual(mismatch ? [{ principal_id: "owner-1", source_status: "active" }]
       : [{ principal_id: "owner-1", source_status: "active" }, { principal_id: "owner-2", source_status: "revoked" }]);
     expect(triggers(paths)).toEqual(schema);
-    expect(raw(paths, database => inspectSchema(database).version)).toBe(57);
+    expect(raw(paths, database => inspectSchema(database).version)).toBe(58);
     expect(raw(paths, database => database.pragma("integrity_check", { simple: true }))).toBe("ok");
     expect(raw(paths, database => database.prepare("PRAGMA foreign_key_check").all())).toEqual([]);
     // The reader sees only the members; validation names the owner session first, with its exact text, typed.
     expect(raw(paths, ownerContinuityFailure)).toBe(reader);
-    const validated = raw(paths, database => thrown(() => validateDatabase(database, 57))) as Error;
+    const validated = raw(paths, database => thrown(() => validateDatabase(database, 58))) as Error;
     expect(validated).toBeInstanceOf(OwnerContinuityInvariantError);
     expect(validated.name).toBe("Error");
     expect(validated.message).toBe(SESSION_INVARIANT);
     for (const options of [{ inspectOnly: true }, undefined]) {
-      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 57, options));
+      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 58, options));
       expect(opened).toBeInstanceOf(OwnerContinuityInvariantError);
       expect(opened.message).toBe(SESSION_INVARIANT);
     }
@@ -887,32 +902,108 @@ describe("the upgrade review's wording about owners", () => {
     expect(recorded.acts).toEqual(expect.arrayContaining([
       "Owner accounts were converted to human accounts by an earlier upgrade: owner-1 (active). Nothing is converted again.",
       "Owner-session credentials: 2 stored, every one revoked and kept as history; none is accepted or issued again.",
-      ACCOUNT_RECORD_GRANTS_NOTHING,
+      RECORD,
     ]));
     expect(requireActs(recorded).join("\n")).not.toMatch(/^Convert every owner|admin grant this plan writes|owner sessions must be issued/im);
   }, CYCLE);
 
-  it("calls a quarantined installation created at 57 fresh: it never had an owner, nothing is converted or granted", async () => {
+  it("calls a quarantined installation created at 58 fresh, as one created at 57 or later: it never had an owner, nothing is converted or granted", async () => {
     const paths = installation();
     mkdirSync(paths.dataDirectory, { recursive: true, mode: 0o700 });
     new SqliteStateStore(paths.databasePath).close();
     const recorded = continuity(paths);
     expect(recorded).toEqual({ record: [expect.objectContaining({ origin: "fresh", owners: 0 })], members: [] });
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 58 });
     expect(markerState(paths)).toBe("pending");
     const { inspection, result } = await upgrade(paths);
     expect(inspection.review).toMatchObject({ accounts: { conversion: "fresh", owners: [], admin: { decision: "none", reason: "no_owner" }, ownerSessions: { active: 0, revoked: 0 } } });
-    expect(inspection.acts).toEqual(expect.arrayContaining([
-      "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.",
-      ACCOUNT_RECORD_GRANTS_NOTHING,
-    ]));
+    expect(inspection.acts).toEqual(expect.arrayContaining([FRESH, RECORD]));
+    expect(requireActs(inspection).join("\n")).not.toMatch(/created at schema 57 with|later release adds admin grants/);
     expect(requireActs(inspection).join("\n")).not.toMatch(/converted to human accounts by an earlier upgrade|^Convert every owner/m);
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CONVERT_OWNERS);
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
-    expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
     expect(grants(paths)).toEqual([]);
     expect(continuity(paths)).toEqual(recorded);
     expect(witness(paths)).toMatchObject({ state: "confirmed", owner: null });
+  }, CYCLE);
+});
+
+describe("the account lines at each target", () => {
+  const review = (patch: Partial<AccountReview>): AccountReview => ({
+    conversion: "convert", owners: [], admin: { decision: "none", reason: "no_owner" }, ownerSessions: { active: 0, revoked: 0 }, ...patch,
+  });
+  const CONVERT = (owners: string, sessions: string, admin: string) => [
+    `Convert every owner principal to an ordinary human account, keeping its ID, status, history, provider mapping, password and factors: ${owners}.`,
+    `Owner-session credentials: ${sessions} before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again: `
+      + "a former owner signs in as a human account through the authentication provider. No principal of kind owner remains.",
+    admin,
+    "The security fence's owner identity is recorded once from these IDs. The record never grants a right, and no later upgrade or quarantine grants one from it.",
+  ];
+  const RECORDED = (record: string) => [
+    "Owner accounts were converted to human accounts by an earlier upgrade: owner-1 (active), owner-2 (revoked). Nothing is converted again.",
+    "Owner-session credentials: 1 active and 2 revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again.",
+    record,
+  ];
+  const recorded = review({ conversion: "recorded", owners: [{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }], admin: { decision: "none", reason: "already_converted" },
+    ownerSessions: { active: 1, revoked: 2 } });
+  const fresh = review({ conversion: "fresh" });
+  const granted = review({ owners: [{ id: "owner-1", status: "active" }], admin: { decision: "grant", accountId: "owner-1" }, ownerSessions: { active: 1, revoked: 1 } });
+  const GRANTED = CONVERT("owner-1 (active)", "1 active and 1 revoked", "The single active former owner owner-1 holds the installation admin grant this plan writes.");
+  const NONE_CASES = [
+    ["no_owner", [], "no owner principal exists"],
+    ["owner_not_active", [{ id: "owner-1", status: "revoked" }], "the only owner principal is not active"],
+    ["several_owners", [{ id: "owner-1", status: "revoked" }, { id: "owner-2", status: "active" }], "more than one owner principal exists"],
+  ] as const;
+  const shown = (owners: ReadonlyArray<{ id: string; status: string }>) => owners.length === 0 ? "none" : owners.map(owner => `${owner.id} (${owner.status})`).join(", ");
+
+  it.each([[57], [undefined]] as const)("at target %s keeps the historical lines exactly", target => {
+    const lines = (value: AccountReview) => target === undefined ? describeAccounts([], value) : describeAccounts([], value, target);
+    expect(lines(fresh)).toEqual([HISTORICAL_FRESH, HISTORICAL_RECORD]);
+    expect(lines(recorded)).toEqual(RECORDED(HISTORICAL_RECORD));
+    expect(lines(granted)).toEqual(GRANTED);
+    for (const [reason, owners, text] of NONE_CASES) {
+      expect(lines(review({ owners: [...owners], admin: { decision: "none", reason } }))).toEqual(
+        CONVERT(shown(owners), "0 active and 0 revoked", `No former owner holds admin after the upgrade (${text}). ${HISTORICAL_NO_ADMIN}`));
+    }
+  });
+
+  it.each([[58]] as const)("at target %s names the local operator's explicit first admin grant and never a grant from the record", target => {
+    expect(describeAccounts([], fresh, target)).toEqual([FRESH, RECORD]);
+    expect(describeAccounts([], recorded, target)).toEqual(RECORDED(RECORD));
+    // A single active owner: the plan's own grant, with no operator step.
+    expect(describeAccounts([], granted, target)).toEqual(GRANTED);
+    for (const [reason, owners, text] of NONE_CASES) {
+      expect(describeAccounts([], review({ owners: [...owners], admin: { decision: "none", reason } }), target)).toEqual(
+        CONVERT(shown(owners), "0 active and 0 revoked", `No former owner holds admin after the upgrade (${text}). ${FIRST_ADMIN}`));
+    }
+    for (const value of [fresh, recorded]) expect(describeAccounts([], value, target).join("\n")).not.toMatch(/later release|grants admin to|holds the installation admin grant/);
+  });
+
+  it("keeps the exported constants equal to the written-out lines and the role-grants target at step 58", () => {
+    expect([ACCOUNT_RECORD_GRANTS_NOTHING, ACCOUNT_RECORD_GRANTS_NOTHING_OPERATOR_ADMIN, ACCOUNT_FIRST_ADMIN_BY_OPERATOR, ACCOUNT_FRESH_RECORD, ACCOUNT_FRESH_RECORD_FROM_57])
+      .toEqual([HISTORICAL_RECORD, RECORD, FIRST_ADMIN, HISTORICAL_FRESH, FRESH]);
+    expect(ACCOUNT_ROLE_GRANTS_TARGET).toBe(ROLE_REVISION_VERSION);
+  });
+
+  it("passes the plan's target to the account lines: an inspect at 57 keeps the historical guidance, one at 58 the operator's grant", () => {
+    const paths = installation();
+    createFencedAt49(paths.databasePath);
+    write(paths, seed([{ id: "owner-1", status: "revoked" }]));
+    const line = (guidance: string) => `No former owner holds admin after the upgrade (the only owner principal is not active). ${guidance}`;
+    const lower = inspectSqliteUpgrade(paths, 57);
+    expect(lower).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(lower.acts).toContain(line(HISTORICAL_NO_ADMIN));
+    expect(requireActs(lower).join("\n")).not.toMatch(/admin-role|adminRevision/);
+    const current = inspectSqliteUpgrade(paths, 58);
+    expect(current).toMatchObject({ state: "upgrade_needed", target: 58 });
+    expect(current.acts).toContain(line(FIRST_ADMIN));
+    expect(requireActs(current).join("\n")).not.toMatch(/later release adds admin grants/);
+    // The wording is not part of the plan: the same database gives the same account review and conversion at both targets, and no admin grant.
+    const accountActs = (inspection: UpgradeInspection) => inspection.plan!.acts.filter(act => act.kind === CONVERT_OWNERS || act.kind === GRANT_ADMIN);
+    expect(current.review!.accounts).toEqual(lower.review!.accounts);
+    expect(accountActs(current)).toEqual(accountActs(lower));
+    expect(accountActs(current)).toEqual([{ kind: CONVERT_OWNERS, payload: { owners: [{ id: "owner-1", status: "revoked" }], admin: null } }]);
   }, CYCLE);
 });
 
@@ -932,7 +1023,7 @@ describe("a pre-fence installation with owners", () => {
     const before = principals(paths);
     const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
     expect(status).toMatchObject({ trusted: false, establishmentAllowed: true });
-    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 57 });
+    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 58 });
     expect(markerState(paths)).toBe("pending");
     // Establishment converts nothing: the owner rows give the identity, in the witness and from the database.
     expect(principals(paths)).toEqual(before);
@@ -941,7 +1032,7 @@ describe("a pre-fence installation with owners", () => {
     expect(identity(paths)).toBe("owner-1");
     const { inspection, result } = await upgrade(paths, calls);
     expect(inspection.review).toMatchObject({ accounts: { conversion: "convert", owners: [{ id: "owner-1", status: "active" }], admin: { decision: "grant", accountId: "owner-1" }, ownerSessions: { active: 1, revoked: 0 } } });
-    expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", schemaVersion: 58 });
     expect(calls.count).toBe(1);
     expect(principals(paths)).toEqual(converted(before));
     expect(sessions(paths)).toEqual([{ id: "session-active", principal_id: "owner-1", status: "revoked", revoked: 1 }]);
@@ -971,7 +1062,7 @@ describe("a pre-fence installation with owners", () => {
     });
     const before = { image: image(), principals: principals(paths) };
 
-    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "pre_fence", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 40, target: 57 });
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "pre_fence", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 40, target: 58 });
     const applied = await failure<Error>(() => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls)));
     expect(applied).toMatchObject({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: OWNER_CONTINUITY_NEXT_STEP, state: "pre_fence", committed: false });
     expect(applied.message).toBe(WRONG_STATE_OWNER_CONTINUITY);

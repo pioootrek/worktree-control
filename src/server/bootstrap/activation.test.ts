@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
 import { AuthenticationService } from "../modules/authentication";
-import { IdentityService, type CredentialAuthenticationRecord } from "../modules/identity";
+import { IdentityService, type CredentialAuthenticatedPrincipal, type CredentialAuthenticationRecord, type KnowledgePermission } from "../modules/identity";
 import { leaseTokenHash } from "../modules/lifecycle";
 import { SqliteStateStore } from "../infrastructure/sqlite";
 import { createFencedAt49, openStoreAt, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
@@ -39,7 +39,7 @@ const code = (operation: () => unknown) => { try { operation(); } catch (error) 
 const open = (paths: AppPaths) => code(() => new SqliteStateStore(paths.databasePath).close());
 
 describe("a schema-49 backup restored at the default ceilings", () => {
-  it.each(["existing", "empty"])("is restored into an %s installation as 49, resumed to 57 pending, refused until the upgrade, then current", async destination => {
+  it.each(["existing", "empty"])("is restored into an %s installation as 49, resumed to 58 pending, refused until the upgrade, then current", async destination => {
     const source = installation(), backup = join(source.dataDirectory, "..", "backup");
     const store = openStoreAt49(source.databasePath);
     try {
@@ -55,14 +55,14 @@ describe("a schema-49 backup restored at the default ceilings", () => {
     expect(open(target)).toBe("security_fence_recovery_required");
     const status = maintainSecurityFence(target, { action: "inspect" });
     expect(status).toMatchObject({ trusted: false, establishmentAllowed: false, schemaVersion: 49 });
-    expect(maintainSecurityFence(target, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
-    expect(version(target)).toBe(57);
+    expect(maintainSecurityFence(target, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 58 });
+    expect(version(target)).toBe(58);
     expect(marker(target)).toEqual({ state: "pending", plan_hash: null });
     expect(open(target)).toBe("upgrade_required");
     const inspection = inspectUpgrade(target);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 57, target: 57, marker: "pending" });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 58, target: 58, marker: "pending" });
     const result = await applyUpgrade(target, { expect: inspection.planHash! }, { directory: join(target.dataDirectory, "..", "maintenance"), applicationVersion: "test" });
-    expect(result).toMatchObject({ state: "current", planHash: inspection.planHash, schemaVersion: 57 });
+    expect(result).toMatchObject({ state: "current", planHash: inspection.planHash, schemaVersion: 58 });
     expect(marker(target)).toEqual({ state: "complete", plan_hash: inspection.planHash });
     const restored = new SqliteStateStore(target.databasePath);
     try { expect(restored.listProjects().map(project => project.name)).toEqual(["Restored runtime"]); } finally { restored.close(); }
@@ -81,8 +81,31 @@ describe("a schema-49 backup restored at the default ceilings", () => {
  * own runtime writers, with the owner as their sponsor and author as the old
  * builds wrote them. Everything still issued through the identity service is
  * issued by the real token-mode installation actor, before and after.
+ *
+ * The agent's Knowledge grants, before the reset and after it, are legacy
+ * rows too: the installation's grant administration was removed (D3-1b,
+ * `role.grant` replaced it), so {@link legacyKnowledgeGrant} writes them
+ * through the store's own writer with the removed method's checks and its
+ * author, the real installation actor.
  */
 const OWNER_TARGET = 56;
+/**
+ * Test-only: an agent's Knowledge grant as the removed installation
+ * `setKnowledgeGrant` wrote it, on the store's own writer, with the same
+ * refusals (an active agent and project, at least one permission, never
+ * `knowledge:approve`; the type admits only known permissions), the same
+ * sorted unique permission list and the same audit author, the authenticated
+ * installation actor's principal. It proves nothing about how a grant is
+ * issued today.
+ */
+function legacyKnowledgeGrant(store: SqliteStateStore, actor: CredentialAuthenticatedPrincipal, principalId: string, projectId: string, permissions: KnowledgePermission[]): void {
+  expect(actor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
+  expect(store.getPrincipal(principalId)).toMatchObject({ kind: "agent", status: "active" });
+  expect(store.getKnowledgeProject(projectId)).toMatchObject({ status: "active" });
+  expect(permissions.length).toBeGreaterThan(0);
+  expect(permissions).not.toContain("knowledge:approve");
+  store.saveKnowledgeProjectGrant({ principalId, projectId, permissions: [...new Set(permissions)].sort(), revokedAt: null }, actor.principalId);
+}
 describe("the authority reset as the product sees it, at the last schema with owners", () => {
   it("rejects every old credential, leaves old grants and scopes conferring nothing, releases claims, and keeps the installation token, policy, accounts, passwords and factors", async () => {
     const paths = installation(), store = openStoreAt49(paths.databasePath);
@@ -95,7 +118,7 @@ describe("the authority reset as the product sees it, at the last schema with ow
       const owner = seedLegacyOwner(ownedFixtureDatabase(store)), ownerToken = owner.token;
       const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, installationActor);
       const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
-      identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, installationActor);
+      legacyKnowledgeGrant(store, installationActor, agent.id, project.id, ["knowledge:read"]);
       const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, installationActor).token;
       const runtime = store.addProject({ name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
       // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
@@ -154,7 +177,7 @@ describe("the authority reset as the product sees it, at the last schema with ow
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).toThrow();
       expect(() => identity.authorizeRuntime(fresh, seeded.runtimeId, "projects:read")).toThrow();
       // An explicit new grant gives access again.
-      identity.setKnowledgeGrant({ principalId: seeded.agentId, projectId: seeded.projectId, permissions: ["knowledge:read"] }, installationActor);
+      legacyKnowledgeGrant(store2, installationActor, seeded.agentId, seeded.projectId, ["knowledge:read"]);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).not.toThrow();
     } finally { store2.close(); }
   }, CYCLE);

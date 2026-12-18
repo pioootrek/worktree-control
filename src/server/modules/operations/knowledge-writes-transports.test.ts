@@ -518,9 +518,9 @@ describe("knowledge.create_thread on MCP", () => {
   it("carries the reserved idempotencyKey argument; the buffered success and the replay are the same tool result", async () => {
     const t = await transports("token");
     const c = await t.client(t.f.installationSecret);
-    // The installation has full authority in token mode, so the M† account tools are listed too (D3-1a).
-    expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_get", "account_list",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    // The installation has full authority in token mode, so the M† account (D3-1a) and role (D3-1b) tools are listed too.
+    expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke",
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
@@ -617,7 +617,10 @@ describe("knowledge.create_thread on MCP", () => {
     const t = await transports("open");
     if (!t.built.supported) throw new Error("unsupported");
     // A valid input of every mounted mutation; the table must cover them all.
-    const valid: Record<string, unknown> = { "account.create": { kind: "agent" }, "account.disable": { accountId: "acc-1" }, "knowledge.create_thread": input() };
+    const valid: Record<string, unknown> = { "account.create": { kind: "agent" }, "account.disable": { accountId: "acc-1" },
+      "admin_role.grant": { accountId: "acc-1", expectedRevision: "0" }, "admin_role.revoke": { accountId: "acc-1", expectedRevision: "0" }, "knowledge.create_thread": input(),
+      "role.grant": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" },
+      "role.revoke": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" } };
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
     expect(Object.keys(valid).sort()).toEqual(mutations);
     for (const id of mutations) {

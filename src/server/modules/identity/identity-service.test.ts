@@ -93,15 +93,7 @@ function fixture(installationAuthority: InstallationAuthority | null = { isCurre
     saveKnowledgeProject: (project) => { projects.set(project.id, project); },
     getKnowledgeProjectGrant: (principalId, projectId) => grants.get(`${principalId}:${projectId}`) ?? null,
     listKnowledgeProjectGrants: (principalId) => [...grants.values()].filter((grant) => grant.principalId === principalId),
-    saveKnowledgeProjectGrant: (grant) => { grants.set(`${grant.principalId}:${grant.projectId}`, grant); },
     getKnowledgeRoleBinding: (principalId, projectId) => roles.get(`${principalId}:${projectId}`) ?? null,
-    listKnowledgeRoleBindings: principalId => [...roles.values()].filter(binding => binding.principalId === principalId),
-    saveKnowledgeRoleBinding: (binding, expectedRevision) => {
-      const key = `${binding.principalId}:${binding.projectId}`;
-      if ((roles.get(key)?.revision ?? 0) !== expectedRevision) return false;
-      roles.set(key, binding);
-      return true;
-    },
     getKnowledgeProjectRuntimeLink: (projectId) => links.get(projectId) ?? null,
   };
   const service = new IdentityService(store, () => NOW, () => AGENT_CREDENTIAL_ID, () => "b".repeat(64),
@@ -117,16 +109,38 @@ const FORGED_OWNER = {
   principalId: "owner-1", principalKind: "owner", credentialId: OWNER_CREDENTIAL_ID, authenticationMethod: "owner_session",
 } as const satisfies AuthenticatedPrincipal;
 
+/**
+ * Test-only writers for the legacy Knowledge grant and role rows, which the
+ * remaining Knowledge consumers still read. No service method writes them any
+ * more (D3-1b): `role.grant` replaced the legacy administration.
+ */
+function seedGrant(grants: Map<string, KnowledgeProjectGrant>, principalId: string, projectId: string,
+  permissions: KnowledgeProjectGrant["permissions"], revokedAt: string | null = null): void {
+  grants.set(`${principalId}:${projectId}`, { principalId, projectId, permissions, revokedAt });
+}
+function seedRole(roles: Map<string, KnowledgeRoleBinding>, principalId: string, projectId: string,
+  role: KnowledgeRoleBinding["role"], revision: number, revokedAt: string | null = null): void {
+  roles.set(`${principalId}:${projectId}`, { principalId, projectId, role, revision, updatedAt: NOW, revokedAt });
+}
+
+/** The legacy grant, role and runtime delegation administration removed by D3-1b (rows 11.12 to 11.20). */
+const REMOVED_ROLE_ADMINISTRATION = [
+  "setKnowledgeGrant", "listKnowledgeGrants", "revokeKnowledgeGrant",
+  "setKnowledgeRole", "listKnowledgeRoles", "revokeKnowledgeRole",
+  "setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess",
+];
+
 function expectCode(operation: () => unknown, code: IdentityError["code"]): void {
   expect(operation).toThrowError(expect.objectContaining<Partial<IdentityError>>({ code }));
 }
 
 describe("IdentityService", () => {
-  it("has no owner bootstrap, recovery, renewal or old agent administration left", () => {
+  it("has no owner bootstrap, recovery, renewal, old agent administration or legacy grant and role administration left", () => {
     const { service } = fixture();
     for (const removed of [
       "bootstrapOwnerSession", "recoverOwnerSession", "renewOwnerSession", "createFirstOwnerPrincipal", "ownerPrincipalStatus",
       "createAgent", "listAgents", "revokeAgent", "listAgentCredentials",
+      ...REMOVED_ROLE_ADMINISTRATION,
     ]) expect(removed in service, removed).toBe(false);
   });
 
@@ -172,27 +186,24 @@ describe("IdentityService", () => {
     expectCode(() => service.describeIdentity(human), "invalid_credential");
   });
 
-  it("restricts a current actor immediately, rejects forged actors and stale or injected role changes", () => {
-    const { service, credentials } = fixture();
-    service.setKnowledgeGrant({ principalId: "agent-1", projectId: "project-a", permissions: ["knowledge:read", "knowledge:write"] }, INSTALLATION);
+  it("restricts a current actor immediately by its stored role and rejects forged actors", () => {
+    const { service, credentials, grants, roles } = fixture();
+    seedGrant(grants, "agent-1", "project-a", ["knowledge:read", "knowledge:write"]);
     const issued = service.issueAgentToken({ principalId: "agent-1", label: "test" }, INSTALLATION);
     const agent = service.authenticateBearer(issued.token);
-    const input = { principalId: agent.principalId, projectId: "project-a", role: "reader", expectedRevision: 0 };
-    expectCode(() => service.setKnowledgeRole(input, agent), "owner_authentication_required");
-    expectCode(() => service.setKnowledgeRole({ ...input, role: "manager" }, INSTALLATION), "invalid_request");
-    for (const field of ["permissions", "actor", "revokedAt", "revision"]) {
-      expectCode(() => service.setKnowledgeRole({ ...input, [field]: "injected" }, INSTALLATION), "invalid_request");
-    }
-    service.setKnowledgeRole(input, INSTALLATION);
-    expectCode(() => service.setKnowledgeRole(input, INSTALLATION), "role_revision_conflict");
+    // Positive control: the grant alone allows both permissions.
+    service.authorizeKnowledge(agent, "project-a", "knowledge:write");
+    seedRole(roles, agent.principalId, "project-a", "reader", 1);
     expect(service.describeIdentity(agent).knowledgeGrants).toEqual([{ projectId: "project-a", permissions: ["knowledge:read"] }]);
     service.authorizeKnowledge(agent, "project-a", "knowledge:read");
     expectCode(() => service.authorizeKnowledge(agent, "project-a", "knowledge:write"), "knowledge_forbidden");
     expectCode(() => service.authorizeKnowledge({ ...agent, principalId: "owner-1", principalKind: "owner" }, "project-a", "knowledge:read"), "invalid_credential");
-    service.revokeKnowledgeRole({ principalId: agent.principalId, projectId: "project-a", expectedRevision: 1 }, INSTALLATION);
+    // A revoked binding is a tombstone: it denies rather than falling back to the grant.
+    seedRole(roles, agent.principalId, "project-a", "reader", 2, NOW);
     expect(service.describeIdentity(agent).knowledgeGrants).toEqual([]);
     expectCode(() => service.authorizeKnowledge(agent, "project-a", "knowledge:read"), "knowledge_forbidden");
-    service.setKnowledgeRole({ ...input, expectedRevision: 2 }, INSTALLATION);
+    seedRole(roles, agent.principalId, "project-a", "reader", 3);
+    service.authorizeKnowledge(agent, "project-a", "knowledge:read");
     credentials.set(issued.credential.id, { ...credentials.get(issued.credential.id)!, expiresAt: NOW });
     expectCode(() => service.authorizeKnowledge(agent, "project-a", "knowledge:read"), "invalid_credential");
   });
@@ -296,40 +307,26 @@ describe("IdentityService", () => {
     expectCode(() => service.authorizeKnowledge(agent, "project-a", "knowledge:approve"), "knowledge_forbidden");
   });
 
-  it("lets only the installation manage credentials and grants, and grants nothing to a former owner", () => {
-    const { service, grants, principals } = fixture();
+  it("lets only the installation manage credentials and projects, writes no grant, and issues nothing to a former owner", () => {
+    const { service, grants, roles, principals } = fixture();
     const project = service.createKnowledgeProject({ name: "Shared knowledge" }, INSTALLATION);
-    const grant = service.setKnowledgeGrant({
-      principalId: "agent-1",
-      projectId: project.id,
-      permissions: ["knowledge:write", "knowledge:read", "knowledge:read"],
-    }, INSTALLATION);
-    expect(grant.permissions).toEqual(["knowledge:read", "knowledge:write"]);
-    expect(service.listKnowledgeGrants("agent-1", INSTALLATION)).toEqual([grant]);
+    seedGrant(grants, "agent-1", project.id, ["knowledge:read", "knowledge:write"]);
+    const before = { grants: [...grants.entries()], roles: [...roles.entries()] };
 
     const issued = service.issueAgentToken({ principalId: "agent-1", label: "Codex" }, INSTALLATION);
     const agentActor = service.authenticateBearer(issued.token);
+    service.authorizeKnowledge(agentActor, project.id, "knowledge:write");
     expectCode(() => service.issueAgentToken({ principalId: "agent-1", label: "self" }, agentActor), "owner_authentication_required");
     expectCode(() => service.createKnowledgeProject({ name: "agent" }, agentActor), "owner_authentication_required");
-    expectCode(() => service.setKnowledgeGrant({
-      principalId: "agent-1", projectId: project.id, permissions: ["knowledge:approve"],
-    }, INSTALLATION), "invalid_request");
-    expectCode(() => service.setKnowledgeGrant({
-      principalId: "agent-1", projectId: project.id, permissions: ["runtime:start" as never],
-    }, INSTALLATION), "invalid_request");
-    // A historical owner row, before or after conversion, receives no grant, approval or token.
+    // A historical owner row, before or after conversion, receives no token, and no remaining method writes it a grant.
     for (const kind of ["owner", "human"] as const) {
       principals.set("owner-1", { id: "owner-1", kind, status: "active" });
-      expectCode(() => service.setKnowledgeGrant({
-        principalId: "owner-1", projectId: project.id, permissions: ["knowledge:read"],
-      }, INSTALLATION), "invalid_request");
       expectCode(() => service.issueAgentToken({ principalId: "owner-1", label: "owner" }, INSTALLATION), "principal_forbidden");
     }
-    expect(grants.has(`owner-1:${project.id}`)).toBe(false);
+    for (const removed of REMOVED_ROLE_ADMINISTRATION) expect(removed in service, removed).toBe(false);
+    expect({ grants: [...grants.entries()], roles: [...roles.entries()] }).toEqual(before);
     service.revokeCredential(issued.credential.id, INSTALLATION);
     expectCode(() => service.authenticateBearer(issued.token), "invalid_credential");
-    expect(service.revokeKnowledgeGrant("agent-1", project.id, INSTALLATION).revokedAt).toBe(NOW);
-    expect(grants.get(`agent-1:${project.id}`)?.revokedAt).toBe(NOW);
   });
 
   it("gives the current installation authority installation-level access and nothing that needed an owner session", () => {
@@ -342,9 +339,6 @@ describe("IdentityService", () => {
     expectCode(() => service.authorizeKnowledge(INSTALLATION, "missing", "knowledge:read"), "knowledge_forbidden");
     projects.set(project.id, { ...projects.get(project.id)!, status: "archived" });
     expectCode(() => service.authorizeKnowledge(INSTALLATION, project.id, "knowledge:write"), "knowledge_forbidden");
-    expectCode(() => service.setKnowledgeGrant({
-      principalId: "installation", projectId: project.id, permissions: ["knowledge:read"],
-    }, INSTALLATION), "invalid_request");
     expect(service.describeIdentity(INSTALLATION)).toEqual({
       principal: { id: "installation", kind: "installation", status: "active" },
       credential: null,
@@ -357,19 +351,17 @@ describe("IdentityService", () => {
     expectCode(() => service.authorizeKnowledge(INSTALLATION, project.id, "knowledge:read"), "invalid_credential");
   });
 
-  it("refuses runtime delegation administration to every actor without reading or writing delegations", () => {
+  it("refuses runtime credential administration to every actor without reading or writing runtime rows", () => {
     const untouched = new Proxy({} as RuntimeAccessStore, { get: (_target, name) => () => { throw new Error(`runtime store touched: ${String(name)}`); } });
     const { service } = fixture(undefined, undefined, untouched);
     const agent = service.authenticateBearer(service.issueAgentToken({ principalId: "agent-1", label: "agent" }, INSTALLATION).token);
-    const delegation = { principalId: "agent-1", projectId: "runtime-1", actions: ["runtime:read"], expectedRevision: 0 };
     for (const actor of [INSTALLATION, agent]) {
-      expectCode(() => service.setRuntimeDelegation(delegation, actor), "owner_authentication_required");
-      expectCode(() => service.revokeRuntimeDelegation({ ...delegation, actions: undefined }, actor), "owner_authentication_required");
-      expectCode(() => service.listRuntimeAccess({ principalId: "agent-1" }, actor), "owner_authentication_required");
       expectCode(() => service.issueRuntimeCredential({ principalId: "agent-1", label: "x", projects: [] }, actor), "owner_authentication_required");
       expectCode(() => service.rotateRuntimeCredential({ credentialId: AGENT_CREDENTIAL_ID }, actor), "owner_authentication_required");
     }
-    expectCode(() => service.setRuntimeDelegation(delegation, FORGED_OWNER), "invalid_credential");
+    expectCode(() => service.issueRuntimeCredential({ principalId: "agent-1", label: "x", projects: [] }, FORGED_OWNER), "invalid_credential");
+    // The delegation administration is gone, not merely refused.
+    for (const removed of ["setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess"]) expect(removed in service, removed).toBe(false);
   });
 
   it("lets only the current installation change a runtime link", () => {

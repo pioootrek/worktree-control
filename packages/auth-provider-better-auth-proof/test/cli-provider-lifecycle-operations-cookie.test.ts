@@ -32,7 +32,7 @@ const gate = () => { let open!: () => void; const promise = new Promise<void>(r 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "operations-provider-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   let store = new SqliteStateStore(join(root, "state.sqlite3"));
-  // A synthetic human account from the account.create writer (schema 57 has no owner).
+  // A synthetic human account from the account.create writer (schema 58 has no owner).
   const human = { principalId: seedHuman(store) };
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
   const installation = setup.generateToken("fixture").token; setup.setMode("token", "fixture");

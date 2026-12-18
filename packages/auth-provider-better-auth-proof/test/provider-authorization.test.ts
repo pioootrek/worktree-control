@@ -133,9 +133,11 @@ describe("runtime-issued provider-session Knowledge application", () => {
         for (const operation of [
           () => f.identity.issueAgentToken({ principalId: "missing", label: "forbidden" }, f.actor),
           () => f.identity.createWorker(f.actor),
-          () => f.identity.setRuntimeDelegation({}, f.actor),
           () => f.identity.issueRuntimeCredential({}, f.actor),
         ]) expect(operation).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+        // The legacy grant, role and runtime delegation administration is removed (D3-1b): roles change only through role.grant and role.revoke.
+        for (const retired of ["setKnowledgeGrant", "listKnowledgeGrants", "revokeKnowledgeGrant", "setKnowledgeRole", "listKnowledgeRoles", "revokeKnowledgeRole",
+          "setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess"]) expect(retired in f.identity, retired).toBe(false);
         expect(() => f.identity.authorizeRuntime(f.actor, "any", "runtime:control")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
       });
       expect(f.changed).not.toHaveBeenCalled();

@@ -10,6 +10,7 @@ import { resolveAppPaths, type AppPaths } from "@/server/paths";
 import { createControllerBackup } from "@/server/controller-backup";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { AccountGrantsQueries } from "@/server/infrastructure/sqlite/account-grants-queries";
+import { RoleAdministrationQueries } from "@/server/infrastructure/sqlite/role-administration-queries";
 import { ProjectDirectoryQueries } from "@/server/infrastructure/sqlite/project-directory-queries";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "@/server/infrastructure/sqlite/upgrade-maintenance";
 import { initializeSchema } from "@/server/infrastructure/sqlite/migrations";
@@ -34,6 +35,14 @@ import { SqliteResourceResolver } from "./sqlite-resolver";
  * Credentials are the fixture verifier's (slice 2 covers real ones); grants,
  * accounts and resources come only from SQLite. Covered rows are written on
  * the store's own guarded handle, so every fence and table trigger runs.
+ *
+ * A grant the product can issue goes through the role administration port,
+ * the grants table's one writer (D3-1b), with its revision compare-and-set
+ * and audit row; so does a revocation. A grant no writer issues (a role the
+ * recipient's kind cannot hold, a recipient that is not an account or is
+ * disabled) is a synthetic stored row written with `storedGrant`, because the
+ * adapters must withhold what such a row names; the step-58 triggers advance
+ * its revision as for any writer.
  */
 const roots: string[] = [];
 const closers: Array<() => void> = [];
@@ -45,6 +54,8 @@ const temporary = () => { const root = mkdtempSync(join(tmpdir(), "sqlite-adapte
 const PAST = "2025-03-01T10:00:00.000Z";
 const AT = "2026-11-16T00:00:00.000Z";
 const TARGET = SUPPORTED_SCHEMA_VERSION;
+/** The audit author of the fixture's role changes. */
+const FIXTURE_AUTHOR = { principalId: "fixture", authenticationMethod: "fixture" };
 let ports = 5600;
 
 const backups = (paths: AppPaths): UpgradeBackup => async source => {
@@ -76,10 +87,20 @@ function open(paths: AppPaths) {
       { session: { id: `session-${credentials}`, generation: 1, credentialId: `agent-${credentials}` } });
     return world.boundary("better-auth", "mcp").mint(presented({ bearers: [{ class: "agent_token", secret }] }));
   };
-  const grant = (account: string, role: string, projectId: string | null) => database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
+  const roles = new RoleAdministrationQueries(database);
+  /** One role change through the port, at the revision it reads; it must change the set. */
+  const change = (account: string, role: string, projectId: string | null, grant: boolean) => {
+    const { revision } = roles.facts(account, projectId, role);
+    expect(roles.change({ accountId: account, projectId, role, grant, expectedRevision: revision, protectLastAdmin: true, at: AT, author: FIXTURE_AUTHOR }))
+      .toMatchObject({ changed: true });
+  };
+  const grant = (account: string, role: string, projectId: string | null) => change(account, role, projectId, true);
+  const revoke = (account: string, role: string, projectId: string | null) => change(account, role, projectId, false);
+  /** A synthetic stored grant that the port refuses to issue; only for rows the adapters must withhold. */
+  const storedGrant = (account: string, role: string, projectId: string | null) => database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
     .run(account, role, projectId === null ? "installation" : "project", projectId, AT);
   const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
-  return { store, database, grants, resolver, world, idempotency, runner, human, agent, grant, register };
+  return { store, database, grants, resolver, world, idempotency, runner, human, agent, grant, revoke, storedGrant, register };
 }
 /** A parent change as the mapping acts make it: advance the clock, then stamp the new parent with the clock's value. */
 function reparent(database: Database.Database, registration: string, parent: string | null): void {
@@ -197,11 +218,11 @@ describe.each(["fresh", "upgraded"] as const)("C4 SQLite runner gates (%s instal
 
   describe("C4 gate 2: grants and recipient isolation", () => {
     it("withholds deleted grants and invalid recipients without borrowing another account's or project's permissions", async () => {
-      const { ids, database, grants, runner, world, human, agent, grant } = await install(kind);
+      const { ids, database, grants, runner, world, human, agent, grant, revoke, storedGrant } = await install(kind);
       const p1 = parentOf(database, ids.registrationA)!, p2 = parentOf(database, ids.registrationB)!;
       grant(ids.human, "operator", p1);
-      grant(ids.agent, "maintainer", p1); // Stored, but human-only: this row grants the agent nothing.
-      grant(ids.worker, "operator", p1); grant("installation", "operator", p1);
+      storedGrant(ids.agent, "maintainer", p1); // Stored, but human-only: this row grants the agent nothing.
+      storedGrant(ids.worker, "operator", p1); storedGrant("installation", "operator", p1);
       const run = (context: AuthenticationContext, registrationId = ids.registrationA) =>
         runner.run(fakeStart(world, { requirement: runtimeControl }).operation, context, { registrationId });
       const context = human(ids.human);
@@ -214,7 +235,7 @@ describe.each(["fresh", "upgraded"] as const)("C4 SQLite runner gates (%s instal
       expect(grants().grantsFor(A(ids.agent)).map(row => row.role)).toEqual(["maintainer"]);
       expect(effectivePermissions({ kind: "agent", accountId: A(ids.agent) }, grants()).project(P(p1)).size).toBe(0);
       for (const id of [ids.worker, "installation", "unknown"]) expect(answer(grants(), id)).toEqual({ kind: null, grants: [] });
-      database.prepare("DELETE FROM account_grants WHERE account_id=? AND role='operator' AND project_id=?").run(ids.human, p1);
+      revoke(ids.human, "operator", p1);
       expect(answer(grants(), ids.human)).toEqual({ kind: "human", grants: [] });
       expect(await run(context)).toEqual(notFound("not_started"));
       grant(ids.human, "operator", p2);
@@ -281,12 +302,12 @@ describe.each(["fresh", "upgraded"] as const)("C4 SQLite runner gates (%s instal
     });
 
     it("lets the installation and the operator act, and answers every account exactly as for a missing registration, admin included", async () => {
-      const { ids, store, database, runner, world, human, agent, grant, register } = await install(kind);
+      const { ids, store, database, runner, world, human, agent, grant, storedGrant, register } = await install(kind);
       const project = parentOf(database, ids.registrationA)!;
       grant(ids.human, "maintainer", project); grant(ids.human, "secrets", project);
       grant(ids.agent, "operator", project); grant(ids.agent, "executor", project); grant(ids.agent, "secrets", project);
       store.saveRemotePrincipal({ id: "revoked", kind: "agent", status: "revoked" }, "fixture");
-      grant("revoked", "operator", project);
+      storedGrant("revoked", "operator", project); // A disabled account: no writer grants it a role.
       const loose = register("loose");
       expect(new ProjectDirectoryQueries(ownedFixtureDatabase(store)).registration(loose as never)?.projectId).toBeNull();
 
@@ -341,7 +362,7 @@ describe("C4 gate 6: fresh and upgraded installs answer alike", () => {
     const { ids } = upgraded;
     const p1 = parentOf(upgraded.database, ids.registrationA)!;
     // After the upgrade: a grant of each kind, a new parentless registration, an archived project.
-    upgraded.grant(ids.human, "operator", p1); upgraded.grant(ids.agent, "executor", ids.knowledge); upgraded.grant(ids.worker, "reader", p1);
+    upgraded.grant(ids.human, "operator", p1); upgraded.grant(ids.agent, "executor", ids.knowledge); upgraded.storedGrant(ids.worker, "reader", p1);
     const loose = upgraded.register("loose");
     const archived = upgraded.store.getKnowledgeProject(ids.knowledge)!;
     upgraded.store.saveKnowledgeProject({ ...archived, status: "archived", revision: archived.revision + 1, updatedAt: AT }, "fixture");
@@ -363,8 +384,9 @@ describe("C4 gate 6: fresh and upgraded installs answer alike", () => {
       fresh.database.prepare(`INSERT INTO projects(id,name,repository_path,port,executable,args_json,healthcheck_path,startup_timeout_ms,created_at,updated_at,parent_project_id)
         VALUES(@id,@name,@repository_path,@port,@executable,@args_json,@healthcheck_path,@startup_timeout_ms,@created_at,@updated_at,@parent_project_id)`).run(row);
     }
+    // The same stored grants, replicated as rows like the projects above: one names a worker and one an archived project, which no writer issues.
     for (const row of upgraded.database.prepare("SELECT account_id,role,project_id FROM account_grants ORDER BY rowid").all() as Array<{ account_id: string; role: string; project_id: string | null }>) {
-      fresh.grant(row.account_id, row.role, row.project_id);
+      fresh.storedGrant(row.account_id, row.role, row.project_id);
     }
 
     const accounts = [...principals.map(principal => principal.id), "nobody"];

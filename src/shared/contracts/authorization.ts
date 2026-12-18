@@ -24,6 +24,11 @@ export type AuthorizationResource =
   | { kind: "dev-vault"; id: string };
 export type AuthorizationAction = KnowledgePermission | RuntimeAction | "env:read" | "env:write" | "env:use";
 
+/**
+ * The shape of a legacy Knowledge role binding request. Its administration was
+ * removed (D3-1b); this stays only for the test-only legacy writer that seeds
+ * historical role rows for the upgrade tests.
+ */
 const bindingTarget = {
   principalId: z.string().min(1).max(160),
   projectId: z.string().min(1).max(160),
@@ -32,5 +37,3 @@ const bindingTarget = {
 export const setKnowledgeRoleSchema = z.object({
   ...bindingTarget, role: z.enum(["reader", "operator", "manager"]),
 }).strict();
-export const revokeKnowledgeRoleSchema = z.object(bindingTarget).strict();
-export const listKnowledgeRolesSchema = z.object({ principalId: bindingTarget.principalId }).strict();

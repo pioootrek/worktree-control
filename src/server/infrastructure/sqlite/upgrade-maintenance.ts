@@ -145,7 +145,7 @@ function collisionPossible(database: Database.Database, target: number): boolean
  * and a database whose marker a quarantine or establishment set to pending. A
  * trusted database completed at an intermediate schema (from 50 to the one
  * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
- * target 55, 50 to 55 at target 56, 50 to 56 at target 57) was built
+ * target 55, 50 to 55 at target 56, 50 to 56 at target 57, 50 to 57 at target 58) was built
  * by an unreleased integration build: it is disposable, and the target-only
  * mapping and authority acts must not run on it a second time. It is refused
  * here, after recognition and before any proposal, plan file or backup. An

@@ -10,6 +10,8 @@ import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
 import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
+import type { SqliteStateStore } from "./sqlite-state-store";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SecurityFence, SecurityFenceError, securityFenceRoot } from "./security-fence";
 import { maintainSqliteSecurityFence, quarantineAuthority } from "./security-maintenance";
@@ -22,8 +24,11 @@ import { TestRunQueries } from "./test-run-queries";
 import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { canonicalJson, normaliseUpgradeDecisions, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan } from "./upgrade-plan";
+import { ROLE_REVISION_VERSION } from "./role-revision-migration";
+import { ACCOUNT_FIRST_ADMIN_BY_OPERATOR, ACCOUNT_ROLE_GRANTS_TARGET } from "./account-upgrade-acts";
 import {
-  AUTHORITY_ACT_DOMAIN, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
+  AUTHORITY_ACT_DOMAIN, AUTHORITY_FIRST_ADMIN_BY_OPERATOR, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_ROLE_GRANTS_TARGET,
+  AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
   normaliseAuthorityDecisions, proposeAuthority, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER, RELEASE_RUNNING_WORK, RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
 } from "./authority-upgrade-acts";
 import { CREDENTIAL_KINDS, INSTANT_CHARACTERS, OLD_GRANT_TABLES, resetInstant, REVISED_GRANT_TABLES } from "./authority-reset";
@@ -34,6 +39,7 @@ import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
 import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
+import { setKnowledgeRoleSchema, type KnowledgeRole, type KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -137,6 +143,32 @@ const PROVIDER_TABLES = ["authentication_account_policies", "authentication_ba_a
   "authentication_passkey_trust", "authentication_provider_subjects", "authentication_session_evidence", "authentication_session_issuance"];
 /** A provider session's keys and deadline, for the human lease and the human test requester. */
 const humanSession = () => ({ principalId: "human-a", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1, deadline: new Date(Date.now() + 86_400_000).toISOString() });
+/**
+ * A legacy Knowledge role binding as the removed `IdentityService.setKnowledgeRole`
+ * wrote it (D3-1b retired that writer; `role.grant` replaces it). Test-only,
+ * through the store's own compare-and-swap writer (its transaction and audit
+ * event, no raw SQL), with the removed writer's checks: the actor must be the
+ * current installation actor, decided by the identity service on every call;
+ * the input has the contract's shape; the role goes only to an active agent
+ * holding an active grant on an active project, and never `manager`; a stale
+ * revision writes nothing. The actor is the recorded author and the binding's
+ * time is the given clock's, as the identity service's clock was.
+ */
+function legacyKnowledgeRole(store: SqliteStateStore, identity: Pick<IdentityService, "requireOwnerSession">, actor: AuthenticatedPrincipal, clock: () => string,
+  input: { principalId: string; projectId: string; role: KnowledgeRole; expectedRevision: number }): KnowledgeRoleBinding {
+  identity.requireOwnerSession(actor);
+  const parsed = setKnowledgeRoleSchema.parse(input);
+  const principal = store.getPrincipal(parsed.principalId), project = store.getKnowledgeProject(parsed.projectId);
+  const grant = store.getKnowledgeProjectGrant(parsed.principalId, parsed.projectId);
+  if (parsed.role === "manager") throw new Error("A synthetic role is never manager.");
+  if (principal?.kind !== "agent" || principal.status !== "active" || project?.status !== "active" || !grant || grant.revokedAt !== null) {
+    throw new Error("A synthetic role needs an active agent with an active grant on an active project.");
+  }
+  const binding: KnowledgeRoleBinding = { principalId: parsed.principalId, projectId: parsed.projectId, role: parsed.role, revision: parsed.expectedRevision + 1, updatedAt: clock(), revokedAt: null };
+  if (!store.saveKnowledgeRoleBinding(binding, parsed.expectedRevision, actor.principalId)) throw new Error("Stale synthetic role revision.");
+  return binding;
+}
+
 /** Finished runs the store writes with their requesters and summaries: the oldest two are trimmed, the newest two kept. */
 const REQUESTED = { "history-00": "agent", "history-01": "human", "history-49": "human", "history-50": "agent" } as const;
 
@@ -148,13 +180,16 @@ interface Ids {
 /**
  * A schema-49 installation with authority of every old kind, built through
  * the product's write paths (agent and worker tokens, a worker, a human
- * account; agent Knowledge grants and role bindings; a runtime membership;
- * remote principal and worker grants; reservations; remote requests), some
- * already revoked or released, all with historical times. What only the
- * retired owner session wrote comes from the test-only legacy seed (the owner,
- * its session, agents) or the store's own writers with the owner as author
- * (its Knowledge grant and manager role; the owner-sponsored runtime
- * delegations and the scoped credential). Raw rows only where no product path
+ * account; a runtime membership; remote principal and worker grants;
+ * reservations; remote requests), some already revoked or released, all with
+ * historical times. What only the retired owner session wrote comes from the
+ * test-only legacy seed (the owner, its session, agents) or the store's own
+ * writers with the owner as author (its Knowledge grant and manager role; the
+ * owner-sponsored runtime delegations and the scoped credential). The agents'
+ * Knowledge grants and role bindings, whose administration D3-1b retired, are
+ * the store's own writers through the test-only {@link legacyKnowledgeAccess}
+ * and {@link legacyKnowledgeRole}, with the installation actor as author and
+ * the removed writers' checks. Raw rows only where no product path
  * writes them: remote attempts in arbitrary phases, test runs with their
  * requesters, and the authentication provider's tables.
  */
@@ -182,13 +217,22 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     store.saveRemoteWorker({ id: "worker-a", principalId: workerPrincipal, name: "Worker A", status: "active", lastContactAt: null }, "fixture");
     store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
     // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked). The owner's grant and
-    // manager role are written as the owner-session administration wrote them (the service grants to agents only now).
+    // manager role are written as the owner-session administration wrote them. The agents' grants and role, whose
+    // administration D3-1b retired, go through the store's writers by the installation actor, at the historical time.
     const knowledge = seedLegacyOwnerKnowledge(store, bootstrapped.principalId, { name: "Knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id;
-    for (const principalId of [agent, agentB]) identity.setKnowledgeGrant({ principalId, projectId: knowledge, permissions: ["knowledge:read", "knowledge:write"] }, owner);
+    const legacy = legacyKnowledgeAccess(store, identity, owner, () => PAST);
+    const role = (input: Parameters<typeof legacyKnowledgeRole>[4]) => legacyKnowledgeRole(store, identity, owner, () => PAST, input);
+    for (const principalId of [agent, agentB]) legacy.grant(principalId, knowledge, ["knowledge:read", "knowledge:write"]);
     expect(store.saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
-    identity.setKnowledgeRole({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 }, owner);
-    identity.revokeKnowledgeRole({ principalId: agentB, projectId: knowledge, expectedRevision: 1 }, owner);
-    identity.revokeKnowledgeGrant(agentB, knowledge, owner);
+    // The removed writers' refusals, before any write: manager for an agent, a stale revision, a role without an active grant.
+    expect(() => role({ principalId: agentB, projectId: knowledge, role: "manager", expectedRevision: 0 })).toThrow("A synthetic role is never manager.");
+    role({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 });
+    expect(() => role({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 })).toThrow("Stale synthetic role revision.");
+    expect(() => legacy.revokeRole(agentB, knowledge, 0)).toThrow("Stale synthetic role revision.");
+    legacy.revokeRole(agentB, knowledge, 1);
+    legacy.revokeGrant(agentB, knowledge);
+    expect(() => legacy.revokeGrant(agentB, knowledge)).toThrow("No active synthetic grant.");
+    expect(() => role({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 2 })).toThrow("A synthetic role needs an active agent with an active grant on an active project.");
     // Runtime: delegations (one revoked), a scoped credential naming registration A, a human membership. The owner session
     // sponsored and wrote the delegations and the scoped credential; no product path issues them since D3-1a (the runtime
     // administration refuses every caller, the installation included), so they are the store's own compare-and-swap and
@@ -581,6 +625,9 @@ describe("authority acts: the operator's lines by target", () => {
   const CONVERTED_KEPT = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
     + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
   const NO_GRANT = "No operation of this release grants admin: an installation without an admin keeps none until a later release adds admin grants.";
+  const FIRST_ADMIN = "In better-auth mode the local operator can list, create and disable accounts and appoints the first admin: "
+    + "read the human account with worktree-control account get HUMAN_ID, then run worktree-control admin-role grant HUMAN_ID --expected-revision REV "
+    + "with that response's account.adminRevision as REV.";
 
   it.each([52, 53, 54, 55, 56])("prints exactly the historical lines at target %s", target => {
     expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(HISTORICAL_GRANTED);
@@ -592,24 +639,47 @@ describe("authority acts: the operator's lines by target", () => {
     expect(describeAuthority(resetActs, NONE)).toEqual(HISTORICAL_NONE);
   });
 
-  it.each([57, 58])("at target %s names the admin as the converted human account, promises no first admin and no longer keeps accounts unchanged", target => {
-    expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: owner-a (active).",
-      "Grant admin on the installation to account owner-a, the single active owner principal, which this upgrade converts to a human account.", CONVERTED_KEPT));
-    expect(describeAuthority(resetActs, NONE, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: none.",
+  const OTHER_NONE: ReadonlyArray<readonly [AuthorityReview["owners"], string]> = [
+    [[{ id: "owner-a", status: "revoked" }], "the only owner principal is not active"],
+    [[{ id: "owner-a", status: "active" }, { id: "owner-b", status: "revoked" }], "more than one principal of kind owner exists"],
+  ];
+  const noneOf = (owners: AuthorityReview["owners"]) => fixedReview(owners, { decision: "none", reason: owners.length === 1 ? "owner_not_active" : "several_owners" });
+  const GRANTED_CONVERTED = lines(CONVERTED_REISSUE, "Owner principals: owner-a (active).",
+    "Grant admin on the installation to account owner-a, the single active owner principal, which this upgrade converts to a human account.", CONVERTED_KEPT);
+
+  it("at target 57 names the admin as the converted human account, promises no first admin and no longer keeps accounts unchanged", () => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 57)).toEqual(GRANTED_CONVERTED);
+    expect(describeAuthority(resetActs, NONE, 57)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: none.",
       `No account will hold admin after the upgrade: no principal of kind owner exists. ${NO_GRANT}`, CONVERTED_KEPT));
-    for (const [owners, reason] of [
-      [[{ id: "owner-a", status: "revoked" }], "the only owner principal is not active"],
-      [[{ id: "owner-a", status: "active" }, { id: "owner-b", status: "revoked" }], "more than one principal of kind owner exists"],
-    ] as const) {
-      const text = describeAuthority(resetActs, fixedReview([...owners], { decision: "none", reason: owners.length === 1 ? "owner_not_active" : "several_owners" }), target);
+    for (const [owners, reason] of OTHER_NONE) {
+      const text = describeAuthority(resetActs, noneOf(owners), 57);
       expect(text).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
-      expect(text.join("\n")).not.toMatch(/first admin|local operator|Grant admin/);
+      expect(text.join("\n")).not.toMatch(/first admin|local operator|Grant admin|admin-role|adminRevision/);
     }
   });
 
-  it("keeps the exported constants equal to the written-out lines", () => {
-    expect([REISSUE_CREDENTIALS, AUTHORITY_KEPT, REISSUE_CREDENTIALS_RETIRED_OWNER, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT])
-      .toEqual([HISTORICAL_REISSUE, HISTORICAL_KEPT, CONVERTED_REISSUE, CONVERTED_KEPT, NO_GRANT]);
+  it("from target 58 tells how the local operator appoints the first admin by an explicit grant, and grants nothing itself", () => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 58)).toEqual(GRANTED_CONVERTED);
+    expect(describeAuthority(resetActs, NONE, 58)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: none.",
+      `No account will hold admin after the upgrade: no principal of kind owner exists. ${FIRST_ADMIN}`, CONVERTED_KEPT));
+    for (const [owners, reason] of OTHER_NONE) {
+      const text = describeAuthority(resetActs, noneOf(owners), 58);
+      expect(text).toEqual(lines(CONVERTED_REISSUE, `Owner principals: ${owners.map(owner => `${owner.id} (${owner.status})`).join(", ")}.`,
+        `No account will hold admin after the upgrade: ${reason}. ${FIRST_ADMIN}`, CONVERTED_KEPT));
+      // No grant is written or promised: the only admin line is the refusal, and the operator's grant is explicit.
+      expect(text.join("\n")).not.toMatch(/Grant admin|later release|automatic|derived from/);
+    }
+    // A granting plan names no operator step: the plan's own grant is the admin.
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, 58).join("\n")).not.toMatch(/admin-role|adminRevision|first admin/);
+  });
+
+  it("keeps the exported constants equal to the written-out lines and the role-grants target at step 58 in both domains", () => {
+    expect([REISSUE_CREDENTIALS, AUTHORITY_KEPT, REISSUE_CREDENTIALS_RETIRED_OWNER, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_FIRST_ADMIN_BY_OPERATOR])
+      .toEqual([HISTORICAL_REISSUE, HISTORICAL_KEPT, CONVERTED_REISSUE, CONVERTED_KEPT, NO_GRANT, FIRST_ADMIN]);
+    // The two domains state the same operator step, from the same target, which is the role administration's step.
+    expect(ACCOUNT_FIRST_ADMIN_BY_OPERATOR).toBe(FIRST_ADMIN);
+    expect([AUTHORITY_ROLE_GRANTS_TARGET, ACCOUNT_ROLE_GRANTS_TARGET]).toEqual([ROLE_REVISION_VERSION, ROLE_REVISION_VERSION]);
+    expect(ROLE_REVISION_VERSION).toBe(58);
   });
 
   type Owner = { id: string; status: "active" | "revoked" };
@@ -644,21 +714,23 @@ describe("authority acts: the operator's lines by target", () => {
   }, 30_000);
 
   it.each([
-    ["no owner", [], "no principal of kind owner exists"],
-    ["one revoked owner", [{ id: "owner-1", status: "revoked" }], "the only owner principal is not active"],
-    ["several owners, one active", [{ id: "owner-2", status: "active" }, { id: "owner-1", status: "revoked" }], "more than one principal of kind owner exists"],
-  ] as const)("in the composed review at 57 with %s grants nothing and names no grant command", async (_name, owners, reason) => {
+    ["no owner", 57, [], "no principal of kind owner exists"],
+    ["one revoked owner", 57, [{ id: "owner-1", status: "revoked" }], "the only owner principal is not active"],
+    ["several owners, one active", 57, [{ id: "owner-2", status: "active" }, { id: "owner-1", status: "revoked" }], "more than one principal of kind owner exists"],
+    ["several owners, one active", 58, [{ id: "owner-2", status: "active" }, { id: "owner-1", status: "revoked" }], "more than one principal of kind owner exists"],
+  ] as const)("in the composed review with %s at %s grants nothing and names only the operator's explicit grant from 58", async (_name, target, owners, reason) => {
     const paths = ownersAt49(owners);
-    const inspection = inspectSqliteUpgrade(paths, 57);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+    const inspection = inspectSqliteUpgrade(paths, target);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", target });
     expect(review(inspection).admin.decision).toBe("none");
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
     const acts = inspection.acts!;
-    expect(acts).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
+    expect(acts).toContain(`No account will hold admin after the upgrade: ${reason}. ${target >= 58 ? FIRST_ADMIN : NO_GRANT}`);
     expect(acts).toContain(CONVERTED_KEPT);
     expect(acts).not.toContain(HISTORICAL_KEPT);
     expect(acts.join("\n")).not.toMatch(/first admin is created|creates the first admin|Grant admin on the installation/);
-    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), 57);
+    expect(acts.join("\n")).not.toMatch(target >= 58 ? /later release adds admin grants/ : /admin-role|adminRevision/);
+    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), target);
     read(paths, database => expect(grantsOf(database)).toEqual([]));
     const converted = [...(owners as readonly Owner[])].sort((a, b) => a.id < b.id ? -1 : 1).map(owner => ({ id: owner.id, kind: "human", status: owner.status }));
     expect(kindsOf(paths)).toEqual([{ id: "human-1", kind: "human", status: "active" }, ...converted]);

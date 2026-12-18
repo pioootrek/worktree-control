@@ -10,6 +10,7 @@ import { chromium, expect as pwExpect, type Browser, type Page } from "@playwrig
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
+import { writeSyntheticMemberships } from "../support/synthetic-memberships";
 
 /**
  * Real browser against the actual controller in better-auth mode, behind the
@@ -226,19 +227,46 @@ describe("account GUI against the real controller over HTTPS", () => {
       await writeFile(enrollment, JSON.stringify({ email, name: email.split("@")[0], password }), { mode: 0o600 });
       expect(await cli(["auth", "provider", "enroll", "--principal-id", id, "--input-file", enrollment])).toMatchObject({ enrolled: true });
     }
-    // No account has default project access; each grant is explicit.
-    const operatorAll = { scope: { kind: "runtime-project", id: projectId }, role: "operator",
-      permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 };
-    await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: maintainerId, ...operatorAll });
-    await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: operatorId, ...operatorAll, permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run"] });
-    await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: readerId, scope: operatorAll.scope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 });
-    // Only the operator holds a knowledge membership.
-    await cli(["auth", "provider", "knowledge-access", "set", "--input-stdin"], {
-      principalId: operatorId, scope: { kind: "knowledge-project", id: knowledgeProjectId }, role: "operator",
-      permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0,
+    // The retired provider access writers are unknown actions and write nothing (D3-1b, dispositions 11.29 to 11.34).
+    const retired = (args: string[], input?: unknown) => fixture.cliResult(["auth", "provider", ...args], input).then(result => {
+      expect(result.code, args.join(" ")).toBe(1); expect(result.signal).toBeNull(); expect(result.stdout).toBe("");
+      expect(JSON.parse(result.stderr)).toEqual({ code: "invalid_input", error: "Invalid protected provider administration input." });
     });
+    const runtimeScope = { kind: "runtime-project", id: projectId }, knowledgeScope = { kind: "knowledge-project", id: knowledgeProjectId };
+    await retired(["runtime-access", "list", "--principal-id", maintainerId]);
+    await retired(["runtime-access", "set", "--input-stdin"], { principalId: maintainerId, scope: runtimeScope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 });
+    await retired(["runtime-access", "revoke", "--input-stdin"], { principalId: maintainerId, scope: runtimeScope, expectedRevision: 1 });
+    await retired(["knowledge-access", "list", "--principal-id", operatorId]);
+    await retired(["knowledge-access", "set", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
+    await retired(["knowledge-access", "revoke", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, expectedRevision: 1 });
+    // No account has default project access; each membership is explicit and differs in scope and rights. The runtime
+    // and Knowledge consumers under test still read the legacy memberships (deferred families), so the stopped, locked
+    // fixture installation receives them through the store's own writers, never a raw insert and never a project role.
+    await fixture.stop();
+    const operatorAll = { scope: runtimeScope, role: "operator",
+      permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 };
+    const seeded = await writeSyntheticMemberships(fixture.paths, {
+      runtime: [
+        { principalId: maintainerId, ...operatorAll },
+        { principalId: operatorId, ...operatorAll, permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run"] },
+        { principalId: readerId, scope: runtimeScope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 },
+      ],
+      // Only the operator holds a knowledge membership.
+      knowledge: [{ principalId: operatorId, scope: knowledgeScope, role: "operator", permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0 }],
+    });
+    // Each compare-and-set from revision 0 also proves the refused retired writers left no membership behind.
+    expect(seeded.runtime.map(({ principalId, role, revision, revokedAt }) => ({ principalId, role, revision, revokedAt }))).toEqual([
+      { principalId: maintainerId, role: "operator", revision: 1, revokedAt: null },
+      { principalId: operatorId, role: "operator", revision: 1, revokedAt: null },
+      { principalId: readerId, role: "reader", revision: 1, revokedAt: null },
+    ]);
+    expect(seeded.knowledge).toMatchObject([{ principalId: operatorId, role: "operator", revision: 1, revokedAt: null }]);
     // The browser proofs start from a fresh boot of the provisioned installation.
     await fixture.restart(["--public-url", publicOrigin]);
+    // A legacy membership implies no project or installation role.
+    for (const id of [maintainerId, readerId, operatorId]) {
+      expect((await cli(["account", "get", id])).account).toMatchObject({ roles: { installation: [], projects: [] }, adminRevision: "0" });
+    }
 
     const ca = await createCertificateAuthority(directory);
     const server = await createServerCertificate(directory, ca);

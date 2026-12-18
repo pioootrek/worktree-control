@@ -21,6 +21,8 @@ import { runIdentityCommand } from "../cli/identity-management";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
 import { writeServiceAccess } from "../cli/service-access";
 import type { AppPaths } from "./paths";
+import type { KnowledgePermission } from "./modules/identity";
+import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import type { KnowledgeTask, KnowledgeThread, KnowledgePage } from "@/shared/contracts/knowledge";
 import { importedRecordId } from "./infrastructure/sqlite/knowledge-thread-presentation";
 import type { KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
@@ -75,7 +77,40 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   };
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
-  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, call, paths, git, service, events, databasePath: join(directory, "state.sqlite3") };
+  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
+}
+
+/**
+ * Test-only writers for the legacy Knowledge grant and role rows that the
+ * legacy Knowledge router still reads until D3-2. Their administration was
+ * removed (D3-1b: `role.grant` replaced it), so these write through the
+ * store's own writers, never raw SQL, with the removed writers' revision and
+ * active-row preconditions. They prove nothing about how a grant is issued.
+ */
+function legacyKnowledgeAccess(store: SqliteStateStore, clock: () => string = () => new Date().toISOString()) {
+  const actor = "knowledge-transports-fixture";
+  return {
+    grant(principalId: string, projectId: string, permissions: KnowledgePermission[]): void {
+      store.saveKnowledgeProjectGrant({ principalId, projectId, permissions, revokedAt: null }, actor);
+    },
+    revokeGrant(principalId: string, projectId: string): void {
+      const current = store.getKnowledgeProjectGrant(principalId, projectId);
+      if (!current || current.revokedAt !== null) throw new Error("No active synthetic grant.");
+      store.saveKnowledgeProjectGrant({ ...current, revokedAt: clock() }, actor);
+    },
+    role(principalId: string, projectId: string, role: KnowledgeRoleBinding["role"], expectedRevision: number): void {
+      const binding = { principalId, projectId, role, revision: expectedRevision + 1, updatedAt: clock(), revokedAt: null };
+      if (!store.saveKnowledgeRoleBinding(binding, expectedRevision, actor)) throw new Error("Stale synthetic role revision.");
+    },
+    revokeRole(principalId: string, projectId: string, expectedRevision: number): void {
+      const current = store.getKnowledgeRoleBinding(principalId, projectId);
+      if (!current || current.revokedAt !== null || current.revision !== expectedRevision) throw new Error("Stale synthetic role revision.");
+      const now = clock();
+      if (!store.saveKnowledgeRoleBinding({ ...current, revision: expectedRevision + 1, updatedAt: now, revokedAt: now }, expectedRevision, actor)) {
+        throw new Error("Stale synthetic role revision.");
+      }
+    },
+  };
 }
 
 describe("real knowledge HTTP, MCP and CLI", () => {
@@ -87,10 +122,16 @@ describe("real knowledge HTTP, MCP and CLI", () => {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const role = { action: "set-knowledge-role", principalId, projectId, role: "reader", expectedRevision: 0 };
-    expect((await admin(role, f.agentTokens[0])).status).toBe(403);
-    expect((await admin({ ...role, permissions: ["knowledge:approve"] })).status).toBe(400);
-    expect((await admin(role)).status).toBe(200);
-    expect((await admin(role)).status).toBe(409);
+    // The legacy role administration was removed (D3-1b): unsupported for the agent and the installation alike, writing nothing.
+    for (const token of [f.agentTokens[0], f.installationToken]) {
+      for (const body of [role, { ...role, permissions: ["knowledge:approve"] }, { action: "revoke-knowledge-role", principalId, projectId, expectedRevision: 1 },
+        { action: "list-knowledge-roles", principalId }]) expect((await admin(body, token)).status, body.action).toBe(400);
+    }
+    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
+    expect((await f.http("projects", {}, f.agentTokens[0])).status).toBe(200);
+    // The stored role the legacy Knowledge router still reads, written by the test-only store writer.
+    f.legacy.role(principalId, projectId, "reader", 0);
+    expect(() => f.legacy.role(principalId, projectId, "reader", 0)).toThrow("Stale");
     const projects = await (await f.http("projects", {}, f.agentTokens[0])).json();
     expect(projects.items).toEqual([expect.objectContaining({ id: projectId, writable: false })]);
     expect((await f.call(0, "projects", {})).value).toEqual(projects);
@@ -102,12 +143,15 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.call(0, "create_task", input)).value.code).toBe("knowledge_forbidden");
     await expect(runKnowledgeCommand(["create_task", "--json", JSON.stringify(input)], f.paths, cli)).rejects.toThrow();
     expect((await f.call(0, "project", { projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
-    await runIdentityCommand(["revoke-knowledge-role", "--principal-id", principalId, "--project-id", projectId, "--expected-revision", "1"], f.paths,
-      { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: () => {} });
+    // The removed CLI command is unknown before any request; the binding stays until the test writer revokes it.
+    await expect(runIdentityCommand(["revoke-knowledge-role", "--principal-id", principalId, "--project-id", projectId, "--expected-revision", "1"], f.paths,
+      { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: () => {} })).rejects.toThrow("Available identity commands");
+    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toMatchObject({ role: "reader", revision: 1, revokedAt: null });
+    f.legacy.revokeRole(principalId, projectId, 1);
     expect((await f.call(0, "projects", {})).value.items).toEqual([]);
     expect((await f.http("project", { projectId }, f.agentTokens[0])).status).toBe(403);
     await expect(runKnowledgeCommand(["project", "--json", JSON.stringify({ projectId })], f.paths, cli)).rejects.toThrow();
-    f.identity.setKnowledgeGrant({ principalId, projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.installation);
+    f.legacy.grant(principalId, f.privateProject.id, ["knowledge:read"]);
     const page = (await f.call(0, "projects", { limit: 1 })).value;
     expect(page).toMatchObject({ items: [expect.objectContaining({ id: f.privateProject.id, writable: false })], nextOffset: null });
     // Another caller's authority and existing MCP session are unaffected.
@@ -151,7 +195,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
 
   it("shares opt-in supersession history and fingerprint checks across HTTP, MCP and CLI", async () => {
     const f = await setup(), projectId = f.project.id;
-    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }, f.installation);
+    f.legacy.grant(f.agents[0], projectId, ["knowledge:read", "knowledge:write", "knowledge:export"]);
     const task = (await f.call(0, "create_task", { projectId, title: "Task", description: "History", idempotencyKey: "history-task" })).value.value;
     const memory = { projectId, body: "Decision body", category: "decision", tags: [], legacyId: null, sources: [{ kind: "task", id: task.id, revision: task.revision }] };
     const a = (await f.call(0, "create_memory", { ...memory, title: "A", idempotencyKey: "a" })).value.value;
@@ -177,7 +221,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.http("task_context", { ...input, includeSuperseded: "true" })).status).toBe(400);
     expect((await f.call(0, "task_context", { ...input, projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
     expect((await f.call(1, "export_context", { ...input, format: "json" })).value.code).toBe("knowledge_forbidden");
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
+    f.legacy.revokeGrant(f.agents[0], projectId);
     expect((await f.call(0, "task_context", input)).value.code).toBe("knowledge_forbidden");
   });
 
@@ -247,7 +291,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.call(0, "create_attachment", rejected)).value).toEqual(failure);
     await expect(runKnowledgeCommand(["create_attachment", "--json", JSON.stringify(rejected)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] } })).rejects.toThrow(JSON.stringify(failure));
     expect(failure.details.violations.map((item: { constraint: string }) => item.constraint)).toEqual(["projectBytes", "projectFiles"]);
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
+    f.legacy.revokeGrant(f.agents[0], projectId);
     expect((await f.call(0, "attachment_policy", { projectId })).value.code).toBe("knowledge_forbidden");
     expect((await f.call(0, "check_attachment_batch", input)).value.code).toBe("knowledge_forbidden");
   });
@@ -261,7 +305,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
   it.each(["grant", "role", "credential", "expiry"] as const)("filters SSE with current %s state without recording passive credential usage", async kind => {
     let now = "2026-01-01T12:00:00.000Z";
     const f = await setup(() => now);
-    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.installation);
+    f.legacy.grant(f.agents[0], f.privateProject.id, ["knowledge:read"]);
     const eventCredential = f.identity.issueAgentToken({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) }, f.installation);
     const eventToken = eventCredential.token;
     const used = vi.spyOn(f.store, "recordCredentialUsed");
@@ -281,11 +325,10 @@ describe("real knowledge HTTP, MCP and CLI", () => {
       f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);
       await vi.waitFor(() => expect(frames).toContain(`"projectIds":["${f.project.id}","${f.privateProject.id}"]`));
       expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(0);
-      if (kind === "grant") f.identity.revokeKnowledgeGrant(f.agents[0], f.project.id, f.installation);
+      if (kind === "grant") f.legacy.revokeGrant(f.agents[0], f.project.id);
       else if (kind === "role") {
-        const target = { principalId: f.agents[0], projectId: f.project.id };
-        f.identity.setKnowledgeRole({ ...target, role: "reader", expectedRevision: 0 }, f.installation);
-        f.identity.revokeKnowledgeRole({ ...target, expectedRevision: 1 }, f.installation);
+        f.legacy.role(f.agents[0], f.project.id, "reader", 0);
+        f.legacy.revokeRole(f.agents[0], f.project.id, 1);
       }
       else if (kind === "credential") f.identity.revokeCredential(eventCredential.credential.id, f.installation);
       else now = "2100-01-01T00:00:00.000Z";
@@ -342,7 +385,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.http("update_task", { ...edit, expectedRevision: undefined })).status).toBe(400);
     expect((await f.http("tasks", { projectId, author: "human:owner" })).status).toBe(400);
     expect((await f.http("create_task", { ...input, description: "ą".repeat(33000) })).status).toBe(413);
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
+    f.legacy.revokeGrant(f.agents[0], projectId);
     const replay = await f.call(0, "create_task", input);
     expect(replay.result.isError).toBe(true); expect(replay.value.code).toBe("knowledge_forbidden");
     expect((await f.call(0, "projects", {})).value.items).toEqual([]);

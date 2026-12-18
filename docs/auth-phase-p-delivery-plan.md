@@ -232,7 +232,7 @@ past this checkpoint is implied by approving P.
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e, mounted reads and all refusal delivery share final admission |
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
 | Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
-| Shutdown between content transaction and completion (D2b-2) | D3-1b installed retained write gate; outcome unknown or original result, never duplicate effect |
+| Shutdown between content transaction and completion (D2b-2) | D3-1b checks `fenceRecovery.shutdownBeforeCompletion` in [both installed baselines](release-packaging.md). A retry returns the original result or an unknown outcome without duplicating the write. |
 | Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
 | Worker re-registration / generation-bound installation jobs | D3-12 |
 | Resume recovery fails without useful row/category | S1 diagnostics: bounded protected category, no secret rows in public errors |

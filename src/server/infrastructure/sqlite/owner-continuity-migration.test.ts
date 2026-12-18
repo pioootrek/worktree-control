@@ -97,12 +97,13 @@ function convert(database: Database.Database, plan = PLAN): string | null {
 }
 
 describe("schema step 57: owner accounts and the owner-continuity record", () => {
-  it("is the supported version, with its name, checksum, structural step and the explicit upgrade target", () => {
+  it("is an explicit target below the supported 58, with its name, checksum, structural step and the explicit upgrade target", () => {
     expect(OWNER_CONTINUITY_VERSION).toBe(57);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
+    // Step 58 is the supported version; it is pinned in role-revision-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(58);
     expect(schemaTarget(57)).toBe(57);
     expect(upgradeTarget(57)).toBe(57);
-    expect(() => schemaTarget(58)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(59)).toThrow("Unsupported schema target.");
     expect([OWNER_CONTINUITY_FORMAT, OWNER_CONTINUITY_LIMIT]).toEqual([1, 64]);
     expect(ownerContinuityMigration.name).toBe("owner-account-continuity");
     expect(ownerContinuityChecksum).toBe(createHash("sha256").update(`57\0owner-account-continuity\0${ownerContinuityMigration.sql}`).digest("hex"));

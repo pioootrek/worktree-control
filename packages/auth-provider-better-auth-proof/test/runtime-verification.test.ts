@@ -24,8 +24,9 @@ import { HUMAN_PASSWORD, ORIGIN } from "./fixture";
 const route = "/api/runtime/tests";
 type F = Awaited<ReturnType<typeof fixture>>;
 const rights = ["tests:run", "claims:manage", "projects:read", "runtime:control"];
+/** The deferred human runtime membership through the store's own writer (legacy-memberships.ts); runtime-access is retired (D3-1b). */
 async function assign(f: Awaited<ReturnType<typeof runtimeReaderFixture>>, permissions = ["tests:run"], revision = 0, principal = f.human) {
-  await f.run(["runtime-access","set",...f.input({principalId:principal,scope:{kind:"runtime-project",id:f.a.id},role:"operator",permissions,expectedRevision:revision})]);
+  await f.legacy.runtime.set({principalId:principal,scope:{kind:"runtime-project",id:f.a.id},role:"operator",permissions,expectedRevision:revision});
 }
 async function fixture() {
   const f = await runtimeReaderFixture({verification:true,mutations:true});
@@ -64,15 +65,17 @@ async function invalidate(f:F, reason:string) {
 }
 const invalidations=["revoke","regrant","disable","logout","expiry","generation","policy","permissions","remap"];
 describe("real provider human finite verification",()=>{
-  it("grants tests-only explicitly through protected CLI without loading provider or granting other actions",async()=>{
+  it("grants tests-only explicitly through the legacy membership writer without loading provider or granting other actions",async()=>{
     const f=await runtimeReaderFixture({verification:true});
     try {
       await assign(f);expect(f.load).not.toHaveBeenCalled();
-      const listed=await f.run(["runtime-access","list","--principal-id",f.human]);expect(JSON.stringify(listed)).toContain("tests:run");
+      const listed=await f.legacy.runtime.list({principalId:f.human});expect(JSON.stringify(listed)).toContain("tests:run");
       await f.enroll();const http=await f.listen();await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid");const actor=await f.actor(http.human);
       expect((await f.core(()=>f.composition.identity.describeIdentity(actor))).runtimeAccess).toEqual([{projectId:f.a.id,actions:["tests:run"],expiresAt:null}]);
       for(const action of ["projects:read","claims:manage","runtime:control","profiles:select","config:write"] as const) await expect(f.core(()=>f.composition.identity.authorizeRuntime(actor,f.a.id,action))).rejects.toMatchObject({code:"runtime_forbidden"});
-      await expect(f.run(["runtime-access","set",...f.input({principalId:f.human,scope:{kind:"runtime-project",id:f.b.id},role:"operator",expectedRevision:0})])).rejects.toThrow();
+      // An operator aggregate names its permissions: none is implied, and nothing is written for project B.
+      await expect(f.legacy.runtime.set({principalId:f.human,scope:{kind:"runtime-project",id:f.b.id},role:"operator",expectedRevision:0})).rejects.toMatchObject({code:"invalid_input"});
+      expect(await f.legacy.runtime.list({principalId:f.human})).toEqual(listed);
     } finally {await f.close();}
   });
   it("discovers safely, runs tests-only without claim, replays once, reads and cancels with original session",async()=>{

@@ -10,6 +10,7 @@ import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { userScheduleMutationKey, type UserSchedule, type UserScheduleCommand } from "@/shared/contracts/user-backups";
 import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema } from "./index";
+import { legacyKnowledgeAccess } from "../../infrastructure/sqlite/fixtures/token-mode-identity";
 import { disableAgentAccount, issueAgent, scopedAgent, tokenModeInstallation } from "./fixtures/backup-accounts";
 import { readRecord, recordHash, writeRecord } from "./records";
 import { z } from "zod";
@@ -21,7 +22,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   // Fresh token-mode installation: the installation actor administers projects, grants and tokens; the schedule owners
   // are two real agent accounts (owner sessions are retired, D3-1a). Alice may read, write and export; Bob may read and export.
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const { identity, actor: installation, authentication, token: installationToken } = tokenModeInstallation(store);
+  const { identity, actor: installation, authentication, token: installationToken, legacy } = tokenModeInstallation(store);
   const project = identity.createKnowledgeProject({ name: "Allowed discussions" }, installation);
   const aliceAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"], label: "schedule owner" });
   const bobAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:export"], label: "other user" });
@@ -37,7 +38,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   const generation = schedules.overview(alice).mutationGeneration;
   const input = (id: string = randomUUID(), version = 0): Extract<UserScheduleCommand, { action: "save" }> => ({ action: "save", id, version, idempotencyKey: userScheduleMutationKey(generation, id, version, randomUUID()), configuration: { projectId: project.id, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } });
   const save = (command = input(), actor: AuthenticatedPrincipal = alice) => schedules.command(actor, command) as UserSchedule;
-  return { root, store, identity, authentication, installation, installationToken, alice, bob, aliceAgent, bobAgent, project, thread, knowledge, backups, schedules, policy, deps, input, save, advance: (ms = 60_000) => { now += ms; }, maintain: () => { maintenance = true; }, fail: () => { failExport = true; } };
+  return { root, store, identity, authentication, installation, installationToken, legacy, alice, bob, aliceAgent, bobAgent, project, thread, knowledge, backups, schedules, policy, deps, input, save, advance: (ms = 60_000) => { now += ms; }, maintain: () => { maintenance = true; }, fail: () => { failExport = true; } };
 }
 describe("independent user export schedules", () => {
   it("defaults off without enabling service automation", async () => {
@@ -68,7 +69,7 @@ describe("independent user export schedules", () => {
   });
   it("exports only allowlisted discussion fields, excluding raw history, identities, secrets and another project", async () => {
     const f = fixture(); const otherProject = f.identity.createKnowledgeProject({ name: "OTHER TENANT" }, f.installation);
-    f.identity.setKnowledgeGrant({ projectId: otherProject.id, principalId: f.alice.principalId, permissions: ["knowledge:write"] }, f.installation);
+    f.legacy.grant(f.alice.principalId, otherProject.id, ["knowledge:write"]);
     f.knowledge.createThread(otherProject.id, { title: "OTHER SECRET", body: "OTHER CONTENT" }, { idempotencyKey: "other" }, f.alice);
     f.save(); f.advance(); f.schedules.tick(); await f.backups.drain();
     const run = f.schedules.overview(f.alice).artifacts[0], artifact = f.schedules.command(f.alice, { action: "artifact", executionId: run.executionId });
@@ -78,7 +79,7 @@ describe("independent user export schedules", () => {
     expect(Object.keys((artifact as { data: Record<string, unknown> }).data).sort()).toEqual(["project", "replies", "threads"]);
   });
   it("requires both export/read grants and blocks revoked principals and installation identities", () => {
-    const f = fixture(); f.identity.setKnowledgeGrant({ projectId: f.project.id, principalId: f.bob.principalId, permissions: ["knowledge:export"] }, f.installation);
+    const f = fixture(); f.legacy.grant(f.bob.principalId, f.project.id, ["knowledge:export"]);
     expect(() => f.save(f.input(), f.bob)).toThrow("forbidden");
     // Neither a forged installation claim nor the real installation actor owns user schedules.
     expect(() => f.schedules.overview({ ...f.alice, principalKind: "installation", authenticationMethod: "installation_token" })).toThrow("forbidden");
@@ -96,7 +97,7 @@ describe("independent user export schedules", () => {
     const f = fixture(); let release!: () => void;
     f.backups.enqueueExport("blocking", 1, () => new Promise<void>(resolve => { release = resolve; }), () => {});
     await Promise.resolve(); f.save(); f.advance(); f.schedules.tick();
-    f.identity.revokeKnowledgeGrant(f.alice.principalId, f.project.id, f.installation);
+    f.legacy.revokeGrant(f.alice.principalId, f.project.id);
     release(); await f.backups.drain();
     expect(f.schedules.overview(f.alice).schedules[0].reason).toBe("forbidden");
     const ledger = JSON.parse(readFileSync(join(f.backups.recordDirectory, "user-schedules.json"), "utf8")).payload;
@@ -328,7 +329,10 @@ describe("independent user export schedules", () => {
     expect(() => restarted.command(reissued, reactivate)).toThrow("forbidden");
     expect(readFileSync(path).equals(before)).toBe(true);
     // An explicit new grant: the same account reactivates its schedule under the restore generation.
-    restoredIdentity.setKnowledgeGrant({ projectId: f.project.id, principalId: f.alice.principalId, permissions: ["knowledge:read", "knowledge:export"] }, restored.actor);
+    // The pre-restore installation actor is not current in the restored installation and writes no grant there; its new actor does.
+    expect(() => legacyKnowledgeAccess(restoredStore, restoredIdentity, f.installation).grant(f.alice.principalId, f.project.id, ["knowledge:read", "knowledge:export"])).toThrow();
+    expect(restarted.overview(reissued).projects).toEqual([]);
+    restored.legacy.grant(f.alice.principalId, f.project.id, ["knowledge:read", "knowledge:export"]);
     expect(restarted.overview(reissued).projects).toEqual([{ id: f.project.id, name: "Allowed discussions" }]);
     expect(restarted.command(reissued, f.input(first.id, 6))).toMatchObject({ version: 7, reason: null });
   });

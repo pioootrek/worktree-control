@@ -133,6 +133,31 @@ function createFreshSandboxAgent(store: SqliteStateStore): string {
 }
 
 /**
+ * The single scoped Knowledge grant of the fresh sandbox agent. The legacy
+ * grant administration was removed (D3-1b: `role.grant` replaces it, and only
+ * in better-auth), so this private step writes the grant through the store's
+ * own writer, with the checks the removed writer applied: an active agent,
+ * an active project, known permissions and never `knowledge:approve`. Like
+ * {@link createFreshSandboxAgent} it runs only on the database this call has
+ * just created, for the agent it has just created: it is not a grant
+ * administration path and never runs on an existing installation.
+ */
+function grantFreshSandboxAgent(store: SqliteStateStore, agentId: string, projectId: string, requested: readonly KnowledgePermission[], actorId: string): void {
+  const agent = store.getPrincipal(agentId);
+  const project = store.getKnowledgeProject(projectId);
+  const permissions = [...new Set(requested)].sort();
+  if (agent?.kind !== "agent" || agent.status !== "active" || project?.status !== "active"
+    || store.listKnowledgeProjectGrants(agentId).length > 0) {
+    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+  }
+  if (!permissions.length || permissions.some(permission => !PERMISSIONS.includes(permission))) {
+    throw new Error(`Invalid --permissions. Allowed values: ${PERMISSIONS.join(", ")}.`);
+  }
+  if (permissions.includes("knowledge:approve")) throw new Error("The knowledge:approve permission cannot be granted to an agent.");
+  store.saveKnowledgeProjectGrant({ principalId: agentId, projectId, permissions, revokedAt: null }, actorId);
+}
+
+/**
  * Offline, under the controller lock of the fresh directories: the token-mode installation token,
  * one Knowledge project and one agent with a scoped grant. Nothing here can reach another
  * installation, and it refuses any directory that already holds a database or other files.
@@ -149,7 +174,7 @@ export function prepareSandboxInstallation(paths: AppPaths, options: Pick<Sandbo
     const { identity, actor } = authenticateOfflineActor(store, installationToken);
     const agentId = createFreshSandboxAgent(store);
     const project = identity.createKnowledgeProject({ name: options.projectName }, actor);
-    identity.setKnowledgeGrant({ principalId: agentId, projectId: project.id, permissions: options.permissions }, actor);
+    grantFreshSandboxAgent(store, agentId, project.id, options.permissions, actor.principalId);
     const issued = identity.issueAgentToken({ principalId: agentId, label: "sandbox" }, actor);
     return {
       installationToken,

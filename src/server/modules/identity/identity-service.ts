@@ -1,10 +1,9 @@
 import type { RuntimeMembershipStore } from "./runtime-membership-service";
 import { effectiveKnowledgePermissions, effectiveRuntimeActions, effectiveHumanRuntimeActions, isAuthorized, type AuthorizationSubject, type RuntimeAuthority } from "@/server/modules/authorization";
-import { knowledgePermissions, setKnowledgeRoleSchema, revokeKnowledgeRoleSchema, listKnowledgeRolesSchema, type AuthorizationAction, type AuthorizationResource, type KnowledgeRoleBinding, type SubjectKind } from "@/shared/contracts/authorization";
+import type { AuthorizationAction, AuthorizationResource, SubjectKind } from "@/shared/contracts/authorization";
 import {
-  issueRuntimeCredentialSchema, listRuntimeAccessSchema, revokeRuntimeDelegationSchema, rotateRuntimeCredentialSchema,
-  runtimeActions, setRuntimeDelegationSchema,
-  type RuntimeAccessEntry, type RuntimeAction, type RuntimeCredentialScope, type RuntimeDelegation,
+  issueRuntimeCredentialSchema, rotateRuntimeCredentialSchema, runtimeActions,
+  type RuntimeAccessEntry, type RuntimeAction, type RuntimeCredentialScope,
 } from "@/shared/contracts/runtime-access";
 import type { ZodType } from "zod";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -20,7 +19,6 @@ import type {
   InstallationAuthority,
   KnowledgePermission,
   KnowledgeProject,
-  KnowledgeProjectGrant,
   Principal,
   PrincipalCredential,
   PrincipalKind,
@@ -33,9 +31,7 @@ export type IdentityErrorCode =
   | "principal_forbidden"
   | "knowledge_forbidden"
   | "invalid_request"
-  | "role_revision_conflict"
-  | "runtime_forbidden"
-  | "runtime_revision_conflict";
+  | "runtime_forbidden";
 
 export class IdentityError extends Error {
   constructor(readonly code: IdentityErrorCode, message: string) {
@@ -64,14 +60,6 @@ export interface RotatedRuntimeCredential extends IssuedRuntimeCredential {
   replacedCredentialId: string;
 }
 
-export interface RuntimeAccessReport {
-  principal: Principal;
-  /** Every stored delegation, including revocation tombstones and expired rows. */
-  delegations: RuntimeDelegation[];
-  /** Credentials with a runtime ceiling; `effective` is evaluated against current state. */
-  credentials: Array<{ credential: PrincipalCredential; scopes: RuntimeCredentialScope[]; effective: RuntimeAccessEntry[] }>;
-}
-
 /** Identical for missing and unauthorized projects so denials do not reveal registration. */
 export const RUNTIME_ACCESS_DENIED = "The project does not exist or this credential is not authorized for the requested action.";
 
@@ -79,15 +67,8 @@ export interface CreateKnowledgeProjectInput {
   name: string;
 }
 
-export interface SetKnowledgeGrantInput {
-  principalId: string;
-  projectId: string;
-  permissions: KnowledgePermission[];
-}
-
 const TOKEN_PREFIX = "wts";
 const DUMMY_HASH = Buffer.alloc(32);
-const KNOWLEDGE_PERMISSIONS = new Set<KnowledgePermission>(knowledgePermissions);
 
 function hashToken(token: string): Buffer {
   return createHash("sha256").update(token, "utf8").digest();
@@ -252,48 +233,6 @@ export class IdentityService {
     return project;
   }
 
-  setKnowledgeGrant(input: SetKnowledgeGrantInput, actor: AuthenticatedPrincipal): KnowledgeProjectGrant {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(input.principalId);
-    const project = this.store.getKnowledgeProject(input.projectId);
-    const permissions = [...new Set(input.permissions)].sort();
-    if (!principal || principal.status !== "active" || principal.kind !== "agent") {
-      throw new IdentityError("invalid_request", "Grant można nadać wyłącznie aktywnemu agentowi.");
-    }
-    if (!project || project.status !== "active") {
-      throw new IdentityError("invalid_request", "Nie znaleziono aktywnego projektu wiedzy.");
-    }
-    if (permissions.length === 0 || permissions.some((permission) => !KNOWLEDGE_PERMISSIONS.has(permission))) {
-      throw new IdentityError("invalid_request", "Grant musi zawierać co najmniej jedno prawidłowe uprawnienie.");
-    }
-    // Approval was an owner-only grant; no account kind can receive it any more.
-    if (permissions.includes("knowledge:approve")) {
-      throw new IdentityError("invalid_request", "Uprawnienie zatwierdzania nie może zostać nadane agentowi.");
-    }
-    const grant: KnowledgeProjectGrant = {
-      principalId: principal.id, projectId: project.id, permissions, revokedAt: null,
-    };
-    this.store.saveKnowledgeProjectGrant(grant, actor.principalId);
-    return grant;
-  }
-
-  listKnowledgeGrants(principalId: string, actor: AuthenticatedPrincipal): KnowledgeProjectGrant[] {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(principalId);
-    if (!principal || principal.kind === "worker" || principal.kind === "installation") throw new IdentityError("invalid_request", "Nie znaleziono właściciela ani agenta.");
-    return this.store.listKnowledgeProjectGrants(principalId);
-  }
-
-  revokeKnowledgeGrant(principalId: string, projectId: string, actor: AuthenticatedPrincipal): KnowledgeProjectGrant {
-    this.requireOwnerSession(actor);
-    if (this.store.getPrincipal(principalId)?.kind === "human") throw new IdentityError("invalid_request", "Use protected human membership operations.");
-    const grant = this.store.getKnowledgeProjectGrant(principalId, projectId);
-    if (!grant || grant.revokedAt !== null) throw new IdentityError("invalid_request", "Nie znaleziono aktywnego grantu.");
-    const revoked = { ...grant, revokedAt: this.clock() };
-    this.store.saveKnowledgeProjectGrant(revoked, actor.principalId);
-    return revoked;
-  }
-
   revokeCredential(credentialId: string, actor: AuthenticatedPrincipal): void {
     this.requireOwnerSession(actor);
     if (!this.store.revokeCredential(credentialId, this.clock(), actor.principalId)) {
@@ -359,63 +298,6 @@ export class IdentityService {
     if (actor.authenticationMethod === "provider_session") return this.humanRuntimeAccess(actor);
     if (actor.principalKind !== "agent" || !this.runtimeAccess) return [];
     return this.currentRuntimeAccess(actor, this.store.getCredentialForAuthentication(actor.credentialId)!);
-  }
-
-  setRuntimeDelegation(value: unknown, actor: AuthenticatedPrincipal): RuntimeDelegation {
-    const store = this.requireRuntimeAdministration(actor);
-    const input = parseRuntimeInput(setRuntimeDelegationSchema, value, "Invalid runtime delegation.");
-    const principal = this.store.getPrincipal(input.principalId);
-    if (principal?.kind !== "agent" || principal.status !== "active") {
-      throw new IdentityError("invalid_request", "Runtime delegation requires an active agent principal.");
-    }
-    if (!store.hasRuntimeProject(input.projectId)) throw new IdentityError("invalid_request", "Registered runtime project not found.");
-    const now = this.clock();
-    const current = store.getRuntimeDelegation(input.principalId, input.projectId);
-    if ((current?.revision ?? 0) !== input.expectedRevision) throw runtimeConflict();
-    // Omission preserves the existing ceiling; only explicit null removes it.
-    const expiresAt = input.expiresAt === undefined
-      ? current?.expiresAt ?? null
-      : futureTimestamp(input.expiresAt ?? undefined, now);
-    const delegation: RuntimeDelegation = {
-      principalId: input.principalId, projectId: input.projectId, sponsorId: actor.principalId,
-      actions: canonicalActions(input.actions), revision: input.expectedRevision + 1,
-      expiresAt, updatedAt: now, revokedAt: null,
-    };
-    if (!store.saveRuntimeDelegation(delegation, input.expectedRevision, actor.principalId)) throw runtimeConflict();
-    return delegation;
-  }
-
-  revokeRuntimeDelegation(value: unknown, actor: AuthenticatedPrincipal): RuntimeDelegation {
-    const store = this.requireRuntimeAdministration(actor);
-    const input = parseRuntimeInput(revokeRuntimeDelegationSchema, value, "Invalid runtime delegation.");
-    const current = store.getRuntimeDelegation(input.principalId, input.projectId);
-    if (!current || current.revokedAt !== null || current.revision !== input.expectedRevision) throw runtimeConflict();
-    const now = this.clock();
-    const tombstone: RuntimeDelegation = { ...current, revision: current.revision + 1, updatedAt: now, revokedAt: now };
-    if (!store.saveRuntimeDelegation(tombstone, input.expectedRevision, actor.principalId)) throw runtimeConflict();
-    return tombstone;
-  }
-
-  listRuntimeAccess(value: unknown, actor: AuthenticatedPrincipal): RuntimeAccessReport {
-    const store = this.requireRuntimeAdministration(actor);
-    const input = parseRuntimeInput(listRuntimeAccessSchema, value, "Invalid principal.");
-    const principal = this.store.getPrincipal(input.principalId);
-    if (principal?.kind !== "agent") throw new IdentityError("invalid_request", "Agent principal not found.");
-    return {
-      principal,
-      delegations: store.listRuntimeDelegations(principal.id),
-      credentials: this.store.listPrincipalCredentials(principal.id).flatMap((credential) => {
-        const scopes = store.listRuntimeCredentialScopes(credential.id);
-        if (!scopes.length) return [];
-        const record = this.store.getCredentialForAuthentication(credential.id)!;
-        const usable = principal.status === "active" && record.kind === "agent_token" && record.status === "active"
-          && record.revokedAt === null && (record.expiresAt === null || record.expiresAt > this.clock());
-        const effective = usable ? this.currentRuntimeAccess({
-          principalId: principal.id, principalKind: "agent", credentialId: credential.id, authenticationMethod: "agent_token",
-        }, record) : [];
-        return [{ credential, scopes, effective }];
-      }),
-    };
   }
 
   issueRuntimeCredential(value: unknown, actor: AuthenticatedPrincipal): IssuedRuntimeCredential {
@@ -484,8 +366,9 @@ export class IdentityService {
    * sessions were retired (D3-1a) and installation authority cannot sponsor
    * agents, so no actor can administer runtime delegations or scoped runtime
    * credentials any more: every caller is refused after authentication, and
-   * nothing substitutes another sponsor. Disposition rows 11.18 to 11.22
-   * remove these operations.
+   * nothing substitutes another sponsor. The delegation actions were removed
+   * (D3-1b, rows 11.18 to 11.20); the credential issue and rotation (rows
+   * 11.21 and 11.22) stay refused here until D3-1c removes them.
    */
   private requireRuntimeAdministration(actor: AuthenticatedPrincipal): RuntimeAccessStore {
     this.requireCurrentAuthentication(actor);
@@ -576,53 +459,6 @@ export class IdentityService {
       if (!actions.length) return [];
       return [{ projectId: scope.projectId, actions, expiresAt: earliest(credential.expiresAt, authority!.delegation!.expiresAt) }];
     });
-  }
-
-  setKnowledgeRole(value: unknown, actor: AuthenticatedPrincipal): KnowledgeRoleBinding {
-    this.requireOwnerSession(actor);
-    const parsed = setKnowledgeRoleSchema.safeParse(value);
-    if (!parsed.success) throw new IdentityError("invalid_request", "Nieprawidłowe przypisanie roli.");
-    const input = parsed.data;
-    const principal = this.store.getPrincipal(input.principalId);
-    const project = this.store.getKnowledgeProject(input.projectId);
-    const grant = this.store.getKnowledgeProjectGrant(input.principalId, input.projectId);
-    // `manager` was an owner-only role; no account kind can receive it any more.
-    if (!principal || principal.status !== "active" || principal.kind !== "agent"
-      || input.role === "manager"
-      || project?.status !== "active" || !grant || grant.revokedAt !== null) {
-      throw new IdentityError("invalid_request", "Rola wymaga aktywnego grantu; manager wymaga człowieka.");
-    }
-    const binding: KnowledgeRoleBinding = { principalId: input.principalId, projectId: input.projectId,
-      role: input.role, revision: input.expectedRevision + 1, updatedAt: this.clock(), revokedAt: null };
-    if (!this.store.saveKnowledgeRoleBinding(binding, input.expectedRevision, actor.principalId)) {
-      throw new IdentityError("role_revision_conflict", "Nieaktualna rewizja przypisania roli.");
-    }
-    return binding;
-  }
-
-  listKnowledgeRoles(value: unknown, actor: AuthenticatedPrincipal): KnowledgeRoleBinding[] {
-    this.requireOwnerSession(actor);
-    const parsed = listKnowledgeRolesSchema.safeParse(value);
-    if (!parsed.success) throw new IdentityError("invalid_request", "Nieprawidłowy podmiot.");
-    return this.store.listKnowledgeRoleBindings(parsed.data.principalId);
-  }
-
-  revokeKnowledgeRole(value: unknown, actor: AuthenticatedPrincipal): KnowledgeRoleBinding {
-    this.requireOwnerSession(actor);
-    const parsed = revokeKnowledgeRoleSchema.safeParse(value);
-    if (!parsed.success) throw new IdentityError("invalid_request", "Nieprawidłowe przypisanie roli.");
-    const input = parsed.data;
-    if (this.store.getPrincipal(input.principalId)?.kind === "human") throw new IdentityError("invalid_request", "Use protected human membership operations.");
-    const current = this.store.getKnowledgeRoleBinding(input.principalId, input.projectId);
-    if (!current || current.revokedAt !== null || current.revision !== input.expectedRevision) {
-      throw new IdentityError("role_revision_conflict", "Nieaktualna rewizja przypisania roli.");
-    }
-    const now = this.clock();
-    const binding = { ...current, revision: current.revision + 1, updatedAt: now, revokedAt: now };
-    if (!this.store.saveKnowledgeRoleBinding(binding, input.expectedRevision, actor.principalId)) {
-      throw new IdentityError("role_revision_conflict", "Nieaktualna rewizja przypisania roli.");
-    }
-    return binding;
   }
 
   /**
@@ -738,10 +574,6 @@ function futureTimestamp(value: string | undefined, now: string): string | null 
   const normalized = new Date(parsed).toISOString();
   if (normalized <= now) throw new IdentityError("invalid_request", "Expiry must be in the future.");
   return normalized;
-}
-
-function runtimeConflict(): IdentityError {
-  return new IdentityError("runtime_revision_conflict", "Stale runtime delegation revision.");
 }
 
 function parseRuntimeInput<T>(schema: ZodType<T>, value: unknown, message: string): T {

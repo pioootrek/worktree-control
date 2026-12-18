@@ -10,12 +10,13 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
-import { AlertTriangle, Ban, LoaderCircle, LogOut, Plus, RefreshCw } from "lucide-react";
+import { AlertTriangle, Ban, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
 import {
-  isForbidden, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
+  isForbidden, isLastAdmin, isResourceHidden, isRevisionConflict, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
+  type ProjectId, type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
-import { AccountDetailPanel, AccountList, AdminRefusal, describeAdminError } from "./account-admin-views";
+import { AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, focusable } from "./account-admin-views";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -31,7 +32,7 @@ const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "sessio
  * naming accounts, closes the create dialog and cancels pending mutations, so
  * nothing private or privileged outlives the authority that showed it.
  */
-export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate }: {
+export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate, onManageProject }: {
   /** The signed-in account; disabling it ends this session. */
   currentAccountId: string;
   /**
@@ -42,6 +43,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain") => void;
   /** Start the global sign-out so the user can sign in again for a fresh login. */
   onReauthenticate: () => void;
+  /** Open the role management of one project named in an account's roles. */
+  onManageProject?: (projectId: ProjectId) => void;
 }) {
   const { t } = useI18n();
   const [notice, setNotice] = useState<string | null>(null);
@@ -55,7 +58,21 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   /** The open create dialog, by a number unique to each opening; a late close of an earlier one never closes a later one. */
   const [creating, setCreating] = useState<number | null>(null);
   const openings = useRef(0);
-  const lost = useCallback(() => onSessionLost(), [onSessionLost]);
+  /**
+   * What this view's own mutation proved before the refusal of its release
+   * ended the epoch: `selfRevoked` when it was this session's own
+   * administrator revocation and the refusal states the effect committed,
+   * `saved` for any other change whose refusal states that. Neither names an
+   * account, so it outlives the refusal it explains; a restart clears it. A
+   * released result is never one: it proves access at that moment, and a
+   * later refusal has its own cause.
+   */
+  const [lostAfterSave, setLostAfterSave] = useState<"selfRevoked" | "saved" | null>(null);
+  /** The persistent heading of this view: focus lands here when a dialog or its control did not survive. */
+  const heading = useRef<HTMLHeadingElement>(null);
+  /** The session ended: the sign-in screen owns focus from now on. */
+  const signInOwnsFocus = useRef(false);
+  const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   // Called synchronously with every refusal and restart: private transient state goes with the rows.
   const reset = useCallback(() => {
     setNotice(null);
@@ -68,7 +85,27 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
 
   const { access, list, detail } = admin;
   const allowed = access === "allowed";
+  const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; admin.reload(); };
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
+
+  /**
+   * Return focus after a dialog closed: to the first candidate that is still
+   * present, visible and enabled, else to this view's heading. Never while
+   * the sign-in screen owns focus.
+   */
+  const restoreFocus = useCallback((...candidates: Array<HTMLElement | null | undefined>) => {
+    if (signInOwnsFocus.current) return;
+    (candidates.find(focusable) ?? heading.current)?.focus();
+  }, []);
+  // Losing authority removes the rows and controls; focus that went with them lands on the heading, never on the page body.
+  const previousAccess = useRef(access);
+  useEffect(() => {
+    const before = previousAccess.current;
+    previousAccess.current = access;
+    if (before !== "allowed" || !refusal || refusal === "unauthenticated" || signInOwnsFocus.current) return;
+    const active = document.activeElement;
+    if (active === document.body || !focusable(active)) heading.current?.focus();
+  }, [access, refusal]);
 
   // Explicit selection moves focus to the detail heading once it renders; refreshes never move focus.
   useEffect(() => {
@@ -106,16 +143,23 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     });
     admin.settle(result.account.accountId);
   };
+  const adminChanged = (result: RoleChangeResult) => {
+    const key = result.granted
+      ? (result.changed ? "accountAdmin.admin.granted" : "accountAdmin.admin.grantedUnchanged")
+      : (result.changed ? "accountAdmin.admin.revoked" : "accountAdmin.admin.revokedUnchanged");
+    setNotice(t(key, { id: result.accountId }));
+    admin.settle(result.accountId);
+  };
 
   return (
     <section aria-labelledby="accounts-heading" className="grid gap-5" data-account-administration>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="grid gap-1">
-          <h2 id="accounts-heading" className="text-lg font-semibold">{t("accountAdmin.title")}</h2>
+          <h2 id="accounts-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold outline-none" data-accounts-focus>{t("accountAdmin.title")}</h2>
           <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.intro")}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" onClick={refusal ? admin.reload : admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
+          <Button type="button" variant="outline" onClick={refusal ? reload : admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
           </Button>
           <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
@@ -128,7 +172,15 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
       <div role="status" aria-live="polite" aria-atomic="true" className="empty:hidden">
         {allowed && notice && <Alert variant="success" role="presentation" data-account-notice><AlertDescription className="break-words">{notice}</AlertDescription></Alert>}
       </div>
-      {refusal ? <AdminRefusal access={refusal} onRetry={admin.reload} /> : (
+      {refusal ? (
+        <AdminRefusal access={refusal} onRetry={reload}>
+          {lostAfterSave && (
+            <span className="max-w-prose font-medium" data-saved-before-loss={lostAfterSave}>
+              {t(lostAfterSave === "selfRevoked" ? "accountAdmin.admin.selfRevoked" : "accountRoles.savedBeforeLoss")}
+            </span>
+          )}
+        </AdminRefusal>
+      ) : (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
           <AccountList
             ref={listHeading}
@@ -148,17 +200,35 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
               isSelf={detail.accountId === currentAccountId}
               onBack={back}
               backClassName="lg:hidden"
-              actions={detail.account && (detail.account.status === "active" || remaining.has(detail.account.accountId)) ? (
-                <DisableAccount
-                  key={detail.account.accountId}
-                  account={detail.account}
-                  isSelf={detail.account.accountId === currentAccountId}
-                  admin={admin}
-                  focusFallback={() => detailHeading.current?.focus()}
-                  onDisabled={disabled}
-                  onSelfDisabled={confirmed => onSessionLost(confirmed ? "accountAdmin.selfDisabled" : "accountAdmin.selfDisableUncertain")}
-                  onReauthenticate={onReauthenticate}
-                />
+              onManageProject={onManageProject}
+              actions={detail.account ? (
+                <>
+                  <AdminRoleControl
+                    key={`admin:${detail.account.accountId}`}
+                    account={detail.account}
+                    isSelf={detail.account.accountId === currentAccountId}
+                    admin={admin}
+                    returnFocus={trigger => restoreFocus(trigger, detailHeading.current)}
+                    onChanged={adminChanged}
+                    onSavedBeforeLoss={self => setLostAfterSave(self ? "selfRevoked" : "saved")}
+                    onReauthenticate={onReauthenticate}
+                  />
+                  {(detail.account.status === "active" || remaining.has(detail.account.accountId)) && (
+                    <DisableAccount
+                      key={detail.account.accountId}
+                      account={detail.account}
+                      isSelf={detail.account.accountId === currentAccountId}
+                      admin={admin}
+                      returnFocus={trigger => restoreFocus(trigger, detailHeading.current)}
+                      onDisabled={disabled}
+                      onSelfDisabled={confirmed => {
+                        signInOwnsFocus.current = true;
+                        onSessionLost(confirmed ? "accountAdmin.selfDisabled" : "accountAdmin.selfDisableUncertain");
+                      }}
+                      onReauthenticate={onReauthenticate}
+                    />
+                  )}
+                </>
               ) : null}
             />
           ) : (
@@ -171,31 +241,12 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           key={creating}
           admin={admin}
           onClose={() => { const opening = creating; setCreating(current => (current === opening ? null : current)); }}
-          returnFocus={() => createTrigger.current?.focus()}
+          returnFocus={() => restoreFocus(createTrigger.current)}
           onCreated={created}
           onReauthenticate={onReauthenticate}
         />
       )}
     </section>
-  );
-}
-
-/** Guidance for a stale login: the change needs a sign-in from the last ten minutes. */
-function FreshLoginHint({ onReauthenticate }: { onReauthenticate: () => void }) {
-  const { t } = useI18n();
-  return <Button type="button" variant="outline" size="sm" onClick={onReauthenticate}><LogOut aria-hidden />{t("accountAdmin.reauthenticate")}</Button>;
-}
-
-function AttemptError({ error, onReauthenticate }: { error: AccountOperationError | null; onReauthenticate: () => void }) {
-  const { t } = useI18n();
-  return (
-    <Alert variant="destructive" role="alert">
-      <AlertTriangle aria-hidden />
-      <AlertDescription className="grid gap-2">
-        <span>{describeAdminError(t, error)}</span>
-        {isLoginStale(error) && <span><FreshLoginHint onReauthenticate={onReauthenticate} /></span>}
-      </AlertDescription>
-    </Alert>
   );
 }
 
@@ -279,11 +330,12 @@ function CreateAccountDialog({ admin, onClose, returnFocus, onCreated, onReauthe
  * never to a later selection. One key per opened dialog; an explicit retry of
  * an uncertain attempt reuses it, and a further cleanup uses a new one.
  */
-function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onSelfDisabled, onReauthenticate }: {
+function DisableAccount({ account, isSelf, admin, returnFocus, onDisabled, onSelfDisabled, onReauthenticate }: {
   account: AccountDetail;
   isSelf: boolean;
   admin: Administration;
-  focusFallback: () => void;
+  /** Focus the trigger when given and still usable, else the nearest surviving heading. */
+  returnFocus: (trigger: HTMLElement | null) => void;
   onDisabled: (result: AccountDisableResult) => void;
   /** This session's own account: `confirmed` only when the answer proves the disable took effect. */
   onSelfDisabled: (confirmed: boolean) => void;
@@ -345,8 +397,8 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
       <AlertDialog open={open} onOpenChange={next => { if (!next && !pending) setOpen(false); }}>
         <AlertDialogContent onCloseAutoFocus={event => {
           event.preventDefault();
-          // The trigger disappears once the account is disabled; the detail heading is the stable target.
-          if (!completed.current && trigger.current?.isConnected) trigger.current.focus(); else focusFallback();
+          // The trigger disappears once the account is disabled, and with the detail after a refusal.
+          returnFocus(completed.current ? null : trigger.current);
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("accountAdmin.disable.title")}</AlertDialogTitle>
@@ -377,6 +429,141 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
               </Button>
             </AlertDialogFooter>
           </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+/**
+ * Grant or revoke the installation `admin` role of the open account after a
+ * confirmation that names its exact ID. The request is bound to the ID, the
+ * direction and the `adminRevision` captured when the dialog opened, never to
+ * a later read. One key per opened dialog; only an explicit retry of that same
+ * request reuses it. A revision conflict changes nothing: the user refreshes
+ * the detail and decides again in a new dialog. The last active administrator
+ * cannot lose the role here (only the local operator can). Revoking one's own
+ * role with another administrator left commits, and the server then refuses
+ * to release the answer: only that refusal, when it states the effect
+ * committed, confirms the self-revocation. Such a refusal of any other change
+ * says only that it was saved. A released change is reported like any other:
+ * it proves the caller still had access when it was released.
+ */
+function AdminRoleControl({ account, isSelf, admin, returnFocus, onChanged, onSavedBeforeLoss, onReauthenticate }: {
+  account: AccountDetail;
+  isSelf: boolean;
+  admin: Administration;
+  /** Focus the trigger when given and still usable, else the nearest surviving heading. */
+  returnFocus: (trigger: HTMLElement | null) => void;
+  /** A released result, reported as saved: it proves the caller still had access when it was released. */
+  onChanged: (result: RoleChangeResult) => void;
+  /**
+   * This control's own change committed and the release of its answer was
+   * refused (403 or 404 stating the effect committed); `self` when it revoked
+   * this session's own role. The refusal already unmounted this control.
+   */
+  onSavedBeforeLoss: (self: boolean) => void;
+  onReauthenticate: () => void;
+}) {
+  const { t } = useI18n();
+  const holds = account.roles.installation.includes("admin");
+  const [request, setRequest] = useState<{ accountId: AccountId; expectedRevision: RoleRevision; grant: boolean; key: string } | null>(null);
+  const [typed, setTyped] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<AccountOperationError | null>(null);
+  const [attempted, setAttempted] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const completed = useRef(false);
+  const inputId = useId();
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  // Only an active human can be given the role; a holder can always lose it.
+  const grantable = !holds && account.kind === "human" && account.status === "active";
+  if (!holds && !grantable) {
+    return account.kind === "agent"
+      ? <p className="border-t border-border pt-4 text-xs text-muted-foreground" data-admin-role-note>{t("accountAdmin.admin.humanOnly")}</p>
+      : null;
+  }
+
+  const openDialog = () => {
+    completed.current = false;
+    setRequest({ accountId: account.accountId, expectedRevision: account.adminRevision, grant: !holds, key: newIntentKey() });
+    setTyped(""); setError(null); setAttempted(false);
+  };
+  const close = () => setRequest(null);
+  const submit = async () => {
+    if (!request || pending || typed !== request.accountId) return;
+    setPending(true); setError(null);
+    const input = { accountId: request.accountId, expectedRevision: request.expectedRevision };
+    const result = await admin.mutate((operations, signal) => (request.grant
+      ? operations.grantAdmin(input, request.key, signal)
+      : operations.revokeAdmin(input, request.key, signal)));
+    // The refusal cleared the detail and unmounted this control; the surface keeps the confirmation. Only this attempt's
+    // own refusal stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
+    if (result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) {
+      onSavedBeforeLoss(isSelf && !request.grant);
+    }
+    if (!alive.current) return;
+    setPending(false);
+    if (result.outcome === "done") {
+      completed.current = true;
+      close();
+      onChanged(result.value);
+      return;
+    }
+    if (result.outcome === "refused" || result.outcome === "discarded") { close(); return; }
+    setAttempted(true);
+    setError(result.error);
+  };
+  const conflictRefresh = () => { completed.current = true; close(); admin.refresh(); };
+  const uncertain = attempted && mayHaveTakenEffect(error);
+  const grant = request?.grant ?? !holds;
+
+  return (
+    <div className="grid gap-2 border-t border-border pt-4" data-admin-role>
+      <h4 className="text-sm font-semibold">{t("accountAdmin.admin.heading")}</h4>
+      <p className="max-w-prose text-xs text-muted-foreground">{t("accountAdmin.admin.help")}</p>
+      <Button ref={trigger} type="button" variant={holds ? "outline" : "secondary"} className="w-fit" onClick={openDialog}>
+        {holds ? <ShieldMinus aria-hidden /> : <ShieldCheck aria-hidden />}{t(holds ? "accountAdmin.admin.revoke" : "accountAdmin.admin.grant")}
+      </Button>
+      <AlertDialog open={request !== null} onOpenChange={next => { if (!next && !pending) close(); }}>
+        <AlertDialogContent onCloseAutoFocus={event => {
+          event.preventDefault();
+          returnFocus(completed.current ? null : trigger.current);
+        }}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t(grant ? "accountAdmin.admin.grantTitle" : "accountAdmin.admin.revokeTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t(grant ? "accountAdmin.admin.grantEffects" : "accountAdmin.admin.revokeEffects")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          {request && (
+            <form className="grid gap-3 text-sm" onSubmit={event => { event.preventDefault(); void submit(); }}>
+              <div className="grid gap-1">
+                <span className="text-muted-foreground">{t("accountRoles.target.account")}</span>
+                <code className="break-all rounded-md bg-muted px-2 py-1 font-mono text-xs" data-admin-role-target>{request.accountId}</code>
+              </div>
+              {!grant && <p className="text-muted-foreground">{t("accountAdmin.admin.lastAdminRule")}</p>}
+              {isSelf && !grant && (
+                <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{t("accountAdmin.admin.self")}</AlertDescription></Alert>
+              )}
+              <div className="grid gap-1.5">
+                <Label htmlFor={inputId}>{t("accountRoles.confirmLabel")}</Label>
+                <Input id={inputId} value={typed} autoComplete="off" spellCheck={false} disabled={pending} onChange={event => setTyped(event.target.value)} />
+              </div>
+              {error && (
+                <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={conflictRefresh}
+                  message={isLastAdmin(error) ? t("accountAdmin.admin.lastAdmin")
+                    : error?.reason === "invalid_role_recipient" ? t("accountAdmin.admin.humanOnly") : describeRoleChangeError(t, error)} />
+              )}
+              <AlertDialogFooter>
+                <AlertDialogCancel type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>
+                <Button type="submit" variant={grant ? "default" : "destructive"} disabled={pending || typed !== request.accountId || isRevisionConflict(error)}>
+                  {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : grant ? <ShieldCheck aria-hidden /> : <ShieldMinus aria-hidden />}
+                  {t(uncertain ? "accountAdmin.retrySame" : grant ? "accountAdmin.admin.grantSubmit" : "accountAdmin.admin.revokeSubmit")}
+                </Button>
+              </AlertDialogFooter>
+            </form>
+          )}
         </AlertDialogContent>
       </AlertDialog>
     </div>

@@ -9,6 +9,7 @@ import { accountGrantsFenceTriggers, accountGrantsTriggers } from "../account-gr
 import { fenceEpochTriggers } from "../fence-epoch-migration";
 import { idempotencyFenceTriggers } from "../idempotency-fence-migration";
 import { ownerContinuityFenceTriggers, ownerContinuityTriggers } from "../owner-continuity-migration";
+import { roleRevisionFenceTriggers, roleRevisionTriggers } from "../role-revision-migration";
 import { securityTriggersAt } from "../security-coverage";
 import type Database from "better-sqlite3";
 import { rebuildTable } from "../verification-project-migration";
@@ -41,12 +42,25 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
 }
 
 /**
- * Removes step 57 from a synthetic fixture; a no-op below it. Its triggers go
+ * Removes step 58 from a synthetic fixture; a no-op below it. Its triggers go
+ * first (those on `account_grants` included), then its table. The revisions
+ * are derived from the grants, which stay as step 57 has them, so a fixture
+ * with grants or revisions can be rewound.
+ */
+export function rewindRoleRevisions(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=58").get()) return;
+  for (const trigger of [...roleRevisionTriggers, ...roleRevisionFenceTriggers]) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+  database.exec("DROP TABLE role_revisions; DELETE FROM schema_migrations WHERE version=58");
+}
+
+/**
+ * Removes step 57 (and 58 above it) from a synthetic fixture; a no-op below it. Its triggers go
  * first, then its two tables (a fresh installation's record goes with them).
  * A fixture whose owners an upgrade converted cannot be rewound (its owner
  * accounts and sessions would no longer be what step 56 allows) and is refused.
  */
 export function rewindOwnerContinuity(database: Database.Database): void {
+  rewindRoleRevisions(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=57").get()) return;
   if (database.prepare("SELECT 1 FROM owner_continuity_members LIMIT 1").get() || database.prepare("SELECT 1 FROM owner_continuity WHERE origin<>'fresh'").get()) {
     throw new Error("A fixture with converted owners cannot be rewound below step 57.");

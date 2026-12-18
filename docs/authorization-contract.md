@@ -7,10 +7,11 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains nine operations.
-The [Knowledge write](#knowledge-thread-write-d2b-2) and the four
-[account operations](#account-administration-d3-1a) run alongside the original
-four reads. Only `session.describe` reaches the worker listener. It
+**Unreleased breaking change.** The registry contains fourteen operations.
+The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
+four [account operations](#account-administration-d3-1a) and five
+[role operations](#role-administration-d3-1b).
+Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
@@ -808,8 +809,10 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-The adapter declares nine descriptors. A test compares them one to one with
-the registry's MCP operation IDs. Each operation parses its own arguments.
+The adapter declares fourteen descriptors. A test compares them one to one
+with the registry's MCP operation IDs. Agents in account mode see the four
+reads and the Knowledge write. Calling a hidden account or role tool gives
+the same answer as calling an unknown tool. Each operation parses its own arguments.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
 initialize, listing and notifications. Only an oversized-DTO refusal writes
@@ -2019,9 +2022,14 @@ these rows over the real store and its content tables:
   released once. The negative control is the same shutdown whose listener
   closers only close their Node servers: it closes the store and releases the
   lock under the unsettled handler, so only the owners' explicit join of
-  accepted handlers holds them. Neither case covers the window between the
-  content transaction and completion, which the cancellation cases test
-  without the owner shutdown.
+  accepted handlers holds them. The cancellation cases exercise the interval
+  between the content transaction and completion without stopping the owner.
+- The [installed package tests](release-packaging.md) exercise owner shutdown
+  in that interval. The test invokes the installed controller's signal handler
+  after the thread and its history entry commit, while the keyed request is
+  still `started`. The controller must drain and exit cleanly. After restart,
+  the same request must replay the original result or report an unknown
+  outcome. Neither answer may create a second thread or history entry.
 - The cookie POST cases in `http-boundary-conformance.test.ts`, the request
   adapter's cases in `mcp-request-adapter.test.ts` and the CLI cases in
   `src/cli/session-describe.test.ts`.
@@ -2064,7 +2072,7 @@ administer accounts.
 | Operation | Input | Result |
 |---|---|---|
 | `account.list` | Optional `limit` from 1 to 20, default 20, and optional `cursor` | `items` in ascending ID order after the cursor, with `nextCursor` or `null` |
-| `account.get` | `accountId` | `account` with its summary and stored roles grouped by installation and project |
+| `account.get` | `accountId` | `account` with its summary, stored roles grouped by installation and project, and the account's `adminRevision` |
 | `account.create` | `kind` of `human` or `agent` | `account` with a generated ID and active status, without grants, enrollment or credentials |
 | `account.disable` | `accountId` | Disabled account ID, kind and status in `account`, plus `changed`, `revokedTokens`, `reclaimedSessions` and `sessionsRemaining` |
 
@@ -2108,6 +2116,50 @@ mappings. It preserves grants, mappings and history. `changed` reports the
 status transition alone. If `sessionsRemaining` is true, issue another
 disable with a new key to continue cleanup. Reusing the first key replays
 its original result. A repeat with nothing to clean up adds no audit entry.
+
+### Role administration (D3-1b)
+
+The five operations share the account mode and freshness rules above.
+In `better-auth`, a human needs `roles:manage` on the named project for
+the three project operations and installation `accounts:manage` for the
+two admin operations. The permission to grant `maintainer` on a project
+never permits granting installation `admin`. The API and private socket
+use `POST /api/operations/<operation ID>`. MCP uses `role_list`,
+`role_grant`, `role_revoke`, `admin_role_grant` and `admin_role_revoke`
+with the same full-authority discovery and direct-call checks as accounts.
+The worker listener exposes none. See the [local commands](authentication.md#manage-roles-integration-branch).
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `role.list` | `projectId`, optional `cursor` and `limit` (1 to 20, default 20) | `projectId`, `revision`, `items` and `nextCursor` |
+| `role.grant`, `role.revoke` | `projectId`, `accountId`, `role`, `expectedRevision` | `projectId`, `accountId`, `role`, `granted`, `changed` and `revision` |
+| `admin_role.grant`, `admin_role.revoke` | `accountId`, `expectedRevision` | Same fields, with `projectId: null` and `role: "admin"` |
+
+The list groups stored grants by account in ascending account ID order.
+Each item carries `accountId`, `kind`, `status` and `roles` in contract order.
+Disabled accounts retain stored grants without effective authority.
+The cursor is the last returned account ID or `null` at the end.
+An inherited permission from an installation grant creates no project row.
+
+Pass the revision of the project from `role.list`, or the account's
+`adminRevision` from `account.get` for an admin change. Revisions are opaque
+strings, either `"0"` or 32 lowercase hexadecimal digits. A mismatch returns
+`conflict` / `role_revision_conflict`. With a matching revision, a request
+for the current state returns `changed: false` and leaves the revision
+unchanged. The result describes the grant at the time of the operation.
+An authorized replay can return that earlier result after a later change.
+
+Granting requires an active recipient of the appropriate
+[kind](#permissions-and-roles) and, for a project role, an active project.
+These checks also apply when the recipient already holds that role.
+At 5001 stored grants across all scopes, the next new grant fails with
+`conflict` / `role_limit_reached`. A matching grant and a revocation
+remain possible at the limit. Revocation can remove stored grants from
+a disabled account or an archived project. Removing
+the last active human administrator has the same atomic `last_admin`
+protection and local operator exception as disabling that account.
+Losing the permission to manage roles can prevent release of the response
+after a successful self-revocation.
 
 ### Commit point
 

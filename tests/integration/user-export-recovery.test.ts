@@ -16,7 +16,11 @@ it("built CLI reclaims an expired publication through the active private admin c
   const f = fixture, projectId = f.userBackupProjectId!, [principalId] = f.agentPrincipalIds;
   const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
   const { token } = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "cleanup fixture" });
-  await admin({ action: "grant-knowledge", principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+  // The grant administration was removed (D3-1b): the schedule owner's legacy grant is written offline by the
+  // current installation actor through the store writer, while the fixture controller is stopped.
+  await f.stop();
+  await f.writeLegacyKnowledgeGrants([{ principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }]);
+  await f.restart();
   const api = <T>(input?: unknown) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
   const id = randomUUID(), overview = await api<UserScheduleOverview>();
   const command = { action: "save", id, version: 0, idempotencyKey: userScheduleMutationKey(overview.mutationGeneration, id, 0, randomUUID()), configuration: { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } };

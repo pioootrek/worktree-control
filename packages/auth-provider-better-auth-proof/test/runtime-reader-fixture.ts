@@ -20,6 +20,7 @@ import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY } from "./fixture";
 import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
+import { legacyMemberships } from "./legacy-memberships";
 
 /** An existing human account with a Knowledge membership, predating provider enrollment. */
 export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
@@ -29,7 +30,7 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const files = cliFixture(), lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const repoA = options.verification ? join(files.root,"a") : "/code/a", repoB = options.verification ? join(files.root,"b") : "/code/b";
   if (options.verification) { mkdirSync(repoA); mkdirSync(repoB); }
-  // Synthetic schema-57 accounts (no owner exists): the existing human, a second human and machine callers.
+  // Synthetic schema-58 accounts (no owner exists): the existing human, a second human and machine callers.
   const oldIdentity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
   seedHuman(store, EXISTING_HUMAN);
   const principal = { id: seedHuman(store) };
@@ -101,8 +102,11 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     await composition.execute({ command: "auth-provider", action: "enroll", principalId: EXISTING_HUMAN, input: { email: HUMAN_EMAIL, name: "Existing human", password: HUMAN_PASSWORD } });
     await composition.execute({ command: "auth-provider", action: "enroll", principalId: principal.id, input: { email: "runtime-human@fixture.invalid", name: "Human", password: HUMAN_PASSWORD } });
   };
-  const set = (principalId: string, projectId = a.id, expectedRevision = 0) => files.run(["runtime-access", "set", ...files.input({ principalId, scope: { kind: "runtime-project", id: projectId }, role: "reader", permissions: ["projects:read"], expectedRevision })]);
-  const revoke = (principalId: string, expectedRevision = 1) => files.run(["runtime-access", "revoke", ...files.input({ principalId, scope: { kind: "runtime-project", id: a.id }, expectedRevision })]);
+  // The deferred human runtime membership through the store's own CAS writer in one admitted phase of the store
+  // owner's admission (legacy-memberships.ts); the provider runtime-access actions that wrote it are retired (D3-1b).
+  const legacy = legacyMemberships(store);
+  const set = (principalId: string, projectId = a.id, expectedRevision = 0) => legacy.runtime.set({ principalId, scope: { kind: "runtime-project", id: projectId }, role: "reader", permissions: ["projects:read"], expectedRevision });
+  const revoke = (principalId: string, expectedRevision = 1) => legacy.runtime.revoke({ principalId, scope: { kind: "runtime-project", id: a.id }, expectedRevision });
   const core = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
   /**
    * Disables one enrolled, signed-in human through the account.disable writer in an admitted core phase, as the
@@ -132,5 +136,5 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   };
   const close = async () => { await detach(); files.remove(); };
   return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, legacyBearer, agentActor,
-    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, listen, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
+    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

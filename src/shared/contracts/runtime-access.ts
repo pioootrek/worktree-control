@@ -42,22 +42,9 @@ export interface RuntimeAccessEntry {
 
 const identifier = z.string().min(1).max(160);
 const timestamp = z.string().min(1).max(40);
-const revision = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1);
 const actions = z.array(z.enum(runtimeActions)).min(1).max(runtimeActions.length);
 const scopes = z.array(z.object({ projectId: identifier, actions }).strict()).min(1).max(64);
 
-export const setRuntimeDelegationSchema = z.object({
-  principalId: identifier,
-  projectId: identifier,
-  actions,
-  /** Omitted or null keeps the delegation until revoked; no default lifetime applies. */
-  expiresAt: timestamp.nullable().optional(),
-  expectedRevision: revision,
-}).strict();
-export const revokeRuntimeDelegationSchema = z.object({
-  principalId: identifier, projectId: identifier, expectedRevision: revision,
-}).strict();
-export const listRuntimeAccessSchema = z.object({ principalId: identifier }).strict();
 export const issueRuntimeCredentialSchema = z.object({
   principalId: identifier,
   label: z.string().min(1).max(120),
@@ -73,8 +60,6 @@ export const rotateRuntimeCredentialSchema = z.object({
   projects: scopes.optional(),
 }).strict();
 
-export type SetRuntimeDelegationInput = z.infer<typeof setRuntimeDelegationSchema>;
-export type RevokeRuntimeDelegationInput = z.infer<typeof revokeRuntimeDelegationSchema>;
 export type IssueRuntimeCredentialInput = z.infer<typeof issueRuntimeCredentialSchema>;
 export type RotateRuntimeCredentialInput = z.infer<typeof rotateRuntimeCredentialSchema>;
 

@@ -142,7 +142,9 @@ export class AdminRequestError extends Error {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/knowledge.create_thread"
-    | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable";
+    | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"
+    | "/api/operations/role.list" | "/api/operations/role.grant" | "/api/operations/role.revoke"
+    | "/api/operations/admin_role.grant" | "/api/operations/admin_role.revoke";
   decode(status: number | undefined, value: unknown): unknown;
   /** Sent as the singleton `Idempotency-Key` header; never generated here. */
   idempotencyKey?: string;

@@ -27,7 +27,7 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const existingIdentity = new IdentityService(store);
   // An existing human account and its Knowledge membership, and history authored by an agent bearer, predate provider
-  // enrollment. Synthetic schema-57 seeds: no owner exists.
+  // enrollment. Synthetic schema-58 seeds: no owner exists.
   seedHuman(store, EXISTING_HUMAN);
   const project = seedKnowledgeProject(store, "Existing project");
   seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);

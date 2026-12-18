@@ -1,5 +1,5 @@
-// Trusted fixture preload only (installed-artifact acceptance, S1-3 and S1-4): arm one test-only security-fence
-// fault in one installed CLI process. Production code has no hook. The parent runs the installed CLI
+// Trusted fixture preload only (installed-artifact acceptance, S1-3, S1-4 and the D2b-2 shutdown carryover): arm
+// one test-only fault in one installed CLI process. Production code has no hook. The parent runs the installed CLI
 // itself as the Node entry point and preloads this module only in a faulted child:
 //
 //   node --import <this file's URL> <packageRoot>/dist/cli/index.js --wtc-fixture-fence-fault=<JSON> ...cliArgs
@@ -9,7 +9,7 @@
 // better-sqlite3 (loaded from the installed package, never this repository) before the CLI loads them.
 // Node built-ins and the installed package only: the CI acceptance job has no repository node_modules.
 //
-// fixture JSON: { packageRoot, evidence, fault, idempotencyKey? }; no secrets.
+// fixture JSON: { packageRoot, evidence, fault, idempotencyKey?, title? }; no secrets.
 //   fault "lost-confirmation": a TEMP trigger on this process's own writable connection (never persisted)
 //     observes exactly one transition, the completion of `idempotencyKey` (its operation_idempotency record
 //     from `started` to `completed`), and only arms the fault: it writes nothing. The schema 55 fence
@@ -21,6 +21,15 @@
 //     announced witness, before the fsync of the witness directory that follows that rename. Where the
 //     command's own work stood at that moment is not inferred here: the parent proves from the database
 //     that nothing committed (the checkpoint stayed at E0 and the settings row is unchanged).
+//   fault "shutdown-after-content": the orderly owner shutdown between the content transaction of a retained
+//     knowledge.create_thread and its completion. The first `INSERT INTO knowledge_threads` prepared inside a
+//     transaction on this process's writable connection queues one microtask; the statement is unchanged.
+//     The microtask runs once that synchronous effect phase has returned, so after its COMMIT and the fence's
+//     settlement, and before the runner's completion, which needs later admission continuations. It only
+//     reads, on the owning connection: no open transaction, the `idempotencyKey` record still `started`, and
+//     exactly one thread titled `title` with one `created` history row. Only then does it emit SIGTERM
+//     in-process, which invokes the owner's own registered handler exactly as a delivered signal would. It
+//     writes, repairs and signals nothing else; the parent sends no signal and waits for the process to exit.
 // `evidence` receives one JSON line per fault step that actually ran, so the parent can prove it hit.
 import fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -30,7 +39,7 @@ const FLAG = "--wtc-fixture-fence-fault=";
 if (typeof process.argv[2] !== "string" || !process.argv[2].startsWith(FLAG)) throw new Error("Fixture fault input missing.");
 const input = JSON.parse(process.argv[2].slice(FLAG.length));
 process.argv.splice(2, 1);
-if (!["lost-confirmation", "kill-after-announcement"].includes(input.fault)) throw new Error("Unknown fixture fault.");
+if (!["lost-confirmation", "kill-after-announcement", "shutdown-after-content"].includes(input.fault)) throw new Error("Unknown fixture fault.");
 if (typeof input.packageRoot !== "string" || typeof input.evidence !== "string") throw new Error("Fixture paths.");
 // Only the installed CLI of the named package may run under this preload.
 if (fs.realpathSync(process.argv[1]) !== fs.realpathSync(join(input.packageRoot, "dist/cli/index.js"))) throw new Error("Fixture entry point is not the installed CLI.");
@@ -77,6 +86,37 @@ if (input.fault === "lost-confirmation") {
         WHEN NEW.state='completed' AND OLD.state='started' AND NEW.idempotency_key='${input.idempotencyKey}'
         BEGIN SELECT wtc_fixture_arm_lost_confirmation(); END`).run();
       record({ fault: input.fault, trigger: "temp" });
+    }
+    return prepare.call(this, source);
+  };
+}
+
+if (input.fault === "shutdown-after-content") {
+  if (typeof input.idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(input.idempotencyKey)) throw new Error("Fixture idempotency key.");
+  if (typeof input.title !== "string" || input.title.length < 1 || input.title.length > 200) throw new Error("Fixture thread title.");
+  const Database = createRequire(join(input.packageRoot, "package.json"))("better-sqlite3");
+  const prepare = Database.prototype.prepare;
+  const listeners = () => ({ sigterm: process.listenerCount("SIGTERM"), sigint: process.listenerCount("SIGINT") });
+  let scheduled = false;
+  // Reads only, with the driver's own prepare on the owning connection; nothing here writes or repairs.
+  const afterContent = database => {
+    const all = (source, ...values) => prepare.call(database, source).all(...values);
+    const committed = !database.inTransaction;
+    const states = all("SELECT state FROM operation_idempotency WHERE idempotency_key=? AND operation_id='knowledge.create_thread'", input.idempotencyKey).map(row => row.state);
+    const threads = all("SELECT id FROM knowledge_threads WHERE title=?", input.title).map(row => row.id);
+    const created = threads.length === 1
+      ? Number(all("SELECT count(*) AS n FROM knowledge_history WHERE record_kind='thread' AND record_id=? AND operation='created'", threads[0])[0].n) : 0;
+    const before = listeners();
+    record({ fault: input.fault, committed, record: states, threads: threads.length, created, ...before });
+    // Fail closed: any other observation emits nothing, and the parent's evidence assertion fails.
+    if (!committed || states.length !== 1 || states[0] !== "started" || threads.length !== 1 || created !== 1 || before.sigterm < 1) return;
+    process.emit("SIGTERM", "SIGTERM");
+    record({ fault: input.fault, emitted: "SIGTERM", ...listeners() });
+  };
+  Database.prototype.prepare = function (source) {
+    if (!scheduled && this.inTransaction && !this.readonly && String(this.name).endsWith("/state.sqlite3") && /^\s*INSERT INTO knowledge_threads\b/.test(source)) {
+      scheduled = true;
+      queueMicrotask(() => afterContent(this));
     }
     return prepare.call(this, source);
   };

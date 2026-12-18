@@ -10,6 +10,7 @@ import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange } from "./account-administration-queries";
+import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
@@ -986,7 +987,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   /**
    * The account administration port of the operations surface (D3-1a) on
    * this owner's core connection: bounded account, token and grant reads,
-   * the disable preconditions, and the create and disable transactions. Call
+   * the account's installation role revision, the disable preconditions, and
+   * the create and disable transactions. Call
    * within an admitted core phase; validation and every refusal before a
    * commit point belong to the operation.
    */
@@ -997,9 +999,28 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       page: (after: string | null, limit: number, tokens: number) => queries.page(after, limit, tokens),
       account: (id: string, tokens: number) => queries.account(id, tokens),
       grants: (id: string) => queries.grants(id),
+      adminRevision: (accountId: string) => new RoleAdministrationQueries(this.database).adminRevision(accountId),
       disableFacts: (id: string) => queries.disableFacts(id),
       create: (id: string, kind: "human" | "agent", at: string, author: AccountAuditAuthor) => queries.create(id, kind, at, author),
       disable: (id: string, change: AccountDisableChange) => queries.disable(id, change),
+    };
+  }
+
+  /**
+   * The role administration port of the operations surface (D3-1b) on this
+   * owner's core connection: the stored facts of one role change, a bounded
+   * page of a project's grantees with its revision, and the grant or
+   * revocation transaction, which re-checks every precondition (revision,
+   * recipient, scope, cap and the last active admin) and audits. Call within
+   * an admitted core phase; validation and every refusal before a commit
+   * point belong to the operation.
+   */
+  roleAdministration() {
+    const queries = new RoleAdministrationQueries(this.database);
+    return {
+      facts: (accountId: string, projectId: string | null, role: string) => queries.facts(accountId, projectId, role),
+      page: (projectId: string, after: string | null, limit: number) => queries.page(projectId, after, limit),
+      change: (input: RoleChange) => queries.change(input),
     };
   }
 

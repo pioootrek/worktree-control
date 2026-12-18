@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, runAccountCommand, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, runAccountCommand, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
@@ -131,6 +131,15 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     const output = isAccountMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     sessionOutput = output;
     await runAccountCommand(args, output);
+    return;
+  }
+  if (command === "role" || command === "admin-role") {
+    // Project and installation role administration (D3-1b), lock-first like the account commands, with
+    // the same output handling: a mutation reports a failed standard output after its outcome as committed.
+    const args = process.argv.slice(3);
+    const output = isRoleMutation(command, args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    sessionOutput = output;
+    await runRoleCommand(command, args, output);
     return;
   }
   if (command === "upgrade") {

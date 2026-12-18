@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { userScheduleMutationKey, type UserExportResult, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
 import type { BackupOperation, RestoreOperation } from "../../src/shared/contracts/backups";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
+import { writeLegacyKnowledgeGrants } from "../support/legacy-knowledge-grants";
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -35,7 +36,17 @@ describe("S4u in built controller", () => {
     const f = fixture, projectId = f.userBackupProjectId!, principal = { id: f.agentPrincipalIds[0]! };
     const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
     const issued = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "schedule owner" });
-    await admin({ action: "grant-knowledge", principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+    // The grant administration was removed (D3-1b): the legacy grant the Knowledge and S4u consumers read is written
+    // offline by the current installation actor through the store writer, on the stopped fixture only.
+    const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] as const };
+    const readProject = (token: string) => f.requestResult<{ code?: string }>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ operation: "project", input: { projectId } }) });
+    const forbidden = { status: 403, ok: false, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } };
+    // The restored grant row as the fenced resume leaves it: still stored, revoked.
+    const quarantinedGrant = { principalId: principal.id, projectId, permissions: ["knowledge:export", "knowledge:read", "knowledge:write"], revokedAt: expect.any(String) };
+    // Negative control: the issued token alone reads nothing; positive control after the offline grant.
+    expect(await readProject(issued.token)).toEqual(forbidden);
+    await f.stop(); await f.writeLegacyKnowledgeGrants([grant]); await f.restart();
+    expect(await readProject(issued.token)).toMatchObject({ status: 200, body: { id: projectId, writable: true } });
     const api = <T>(input?: unknown, token = issued.token) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
     await f.request("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${issued.token}` }, body: JSON.stringify({ operation: "create_thread", input: { projectId, title: "Exported discussion", body: "S4u content", idempotencyKey: "content" } }) });
     const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: "before-schedule" }) });
@@ -72,9 +83,20 @@ describe("S4u in built controller", () => {
     // /api/identity reads only the bearer; the current installation token is the positive control.
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${preRestoreInstallationToken}` } })).status).toBe(401);
-    // Regrant and reissue are explicit protected acts after a resume.
-    await admin({ action: "grant-knowledge", principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+    // Regrant and reissue are explicit protected acts after a resume. The retired HTTP grant stays refused; the
+    // restored agent is still active and gets a token, but reads nothing until the current installation grants it again.
+    expect((await f.requestResult("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify({ action: "grant-knowledge", ...grant }) })).status).toBe(400);
     const fresh = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "post-restore" });
+    expect(await readProject(fresh.token)).toEqual(forbidden);
+    // Offline, on the stopped fixture: the quarantine revoked the restored grant, and the pre-restore installation
+    // token cannot author a new one; only the current installation actor does.
+    await f.stop();
+    expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    expect(() => writeLegacyKnowledgeGrants(f.paths, preRestoreInstallationToken, [grant])).toThrow("Only the current installation token");
+    expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    await f.writeLegacyKnowledgeGrants([grant]);
+    await f.restart();
+    expect(await readProject(fresh.token)).toMatchObject({ status: 200, body: { id: projectId, writable: true } });
     const after = await api<UserScheduleOverview>(undefined, fresh.token);
     expect(after.schedules[0]).toMatchObject({ id: saved.id, version: 5, reason: "forbidden" });
     expect(after.mutationGeneration).toBe(generation);
@@ -104,7 +126,13 @@ describe("S4u in built controller", () => {
     for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
       expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${stale}` } })).status).toBe(401);
     }
-    await admin({ action: "grant-knowledge", principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+    await f.stop();
+    expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
+      expect(() => writeLegacyKnowledgeGrants(f.paths, stale, [grant])).toThrow("Only the current installation token");
+    }
+    await f.writeLegacyKnowledgeGrants([grant]);
+    await f.restart();
     const postOffline = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "post-offline-restore" });
     const offlineOverview = await api<UserScheduleOverview>(undefined, postOffline.token);
     expect(offlineOverview.schedules[0]).toMatchObject({ id: saved.id, version: 6, reason: "forbidden" });

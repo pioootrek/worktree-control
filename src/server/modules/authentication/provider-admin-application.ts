@@ -1,5 +1,5 @@
 import type { DatabaseAdmission } from "../../database-admission";
-import type { HumanAccountService, RuntimeMembershipService, Principal } from "../identity";
+import type { Principal } from "../identity";
 import type { AuthenticationService } from "./authentication-service";
 import type { AuthenticationProviderRuntime } from "./provider-runtime";
 import { parseProviderAdminCommand, ProviderAdminError, providerAdminFailure, type ProviderConfigurationInput } from "./provider-admin-commands";
@@ -21,8 +21,9 @@ export interface ProviderAdministrationRuntime {
 }
 /**
  * Per-principal reads only. Accounts are created, listed and disabled by the
- * shared account operations (account.create, list, get, disable); provider
- * administration has no account writer and no owner.
+ * shared account operations (account.create, list, get, disable) and project
+ * roles by role.list, grant and revoke; provider administration has no
+ * account, membership or role writer and no owner.
  */
 export interface ProviderAdministrationIdentity {
   principal(id: string): (Principal & { enrollment: "absent" | "active" | "revoked" }) | null;
@@ -36,8 +37,6 @@ export class ProviderAdminApplication {
     configuration: ProviderConfigurationPort; identity: ProviderAdministrationIdentity;
     runtime: ProviderAdministrationRuntime; maintenance(): boolean;
     actor: "local-cli" | "local-admin";
-    humans: HumanAccountService;
-    runtimeMemberships: RuntimeMembershipService;
     productionAccountModeAvailable?(): boolean;
   }) {}
 
@@ -64,12 +63,6 @@ export class ProviderAdminApplication {
         d.configuration.configure(request.input, d.identity.hasProviderData());
         return { configured: true, configurationRestartRequired: d.runtime.configurationRestartRequired(d.configuration.read()) };
       });
-      if (request.action === "knowledge-access-list") return await phase(() => d.humans.memberships(request.input));
-      if (request.action === "knowledge-access-set") return await phase(() => d.humans.set(request.input));
-      if (request.action === "knowledge-access-revoke") return await phase(() => d.humans.revoke(request.input));
-      if (request.action === "runtime-access-list") return await phase(() => d.runtimeMemberships.list(request.input));
-      if (request.action === "runtime-access-set") return await phase(() => d.runtimeMemberships.set(request.input));
-      if (request.action === "runtime-access-revoke") return await phase(() => d.runtimeMemberships.revoke(request.input));
       const material = await phase(() => {
         const current = d.configuration.read();
         if (!current) throw new ProviderAdminError("configuration_missing");

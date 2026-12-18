@@ -14,6 +14,7 @@ import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { AuthenticationService } from "../../modules/authentication";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
+import { orderedRows } from "./fixtures/exact-rows";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError } from "./owned-database";
 import { getOwnedRestoreStatus, restoreRoot } from "./restore-recovery";
@@ -52,7 +53,7 @@ const read = <T,>(paths: AppPaths, operation: (db: Database.Database) => T) => {
 const marker = (db: Database.Database) => db.prepare("SELECT 1 FROM sqlite_master WHERE name='upgrade_marker'").get()
   ? db.prepare("SELECT state,plan_hash FROM upgrade_marker").all() : "absent";
 const all = (db: Database.Database) => ({ catalogue: db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all(),
-  rows: Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").pluck().all() as string[]).map(name => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()])) });
+  rows: Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").pluck().all() as string[]).map(name => [name, orderedRows(db, name)])) });
 /**
  * Names each generated value by its kind and order of first appearance, across
  * the database and the witness of one installation: the same value in two
@@ -136,9 +137,9 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 57) answers at a point of the upgrade at the test target 50: a
+ * supported 58) answers at a point of the upgrade at the test target 50: a
  * fence refusal while the witness is pending, otherwise `upgrade_required`
- * (a database at 50 is never current at 57).
+ * (a database at 50 is never current at 58).
  */
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
@@ -338,7 +339,7 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(() => upgradePlanHash({ ...plan(), acts: new Array(1) as UpgradePlan["acts"] })).toThrowError(expect.objectContaining({ code: "upgrade_plan_invalid" }));
     expect(structuralSteps(50, 50)).toEqual([]);
     expect(() => structuralSteps(48, 50)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
-    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2, step 55 since S1-4, step 56 since S2-1 and step 57 since D3-1a; a step above the highest known one is not.
+    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2, step 55 since S1-4, step 56 since S2-1, step 57 since D3-1a and step 58 since D3-1b; a step above the highest known one is not.
     expect(structuralSteps(49, 51).map(step => step.version)).toEqual([50, 51]);
     expect(structuralSteps(49, 52).map(step => step.version)).toEqual([50, 51, 52]);
     expect(structuralSteps(49, 53).map(step => step.version)).toEqual([50, 51, 52, 53]);
@@ -346,7 +347,8 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
     expect(structuralSteps(49, 56).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56]);
     expect(structuralSteps(49, 57).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57]);
-    expect(() => structuralSteps(49, 58)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
+    expect(structuralSteps(49, 58).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58]);
+    expect(() => structuralSteps(49, 59)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
   it("lets a registered domain propose, validate, execute and describe acts in order, every act, decision and review covered by the hash", () => {
     const executed: string[] = [];

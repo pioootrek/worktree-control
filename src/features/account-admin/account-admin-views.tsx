@@ -6,12 +6,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, RefreshCw } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, LogOut, RefreshCw, Settings2 } from "lucide-react";
 import {
-  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, mayHaveTakenEffect,
-  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary,
+  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, mayHaveTakenEffect, recipientAccepts,
+  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type ProjectId,
 } from "./account-admin-client";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
+import type { RolesAccess } from "./use-project-roles";
 
 type T = ReturnType<typeof useI18n>["t"];
 
@@ -20,6 +21,7 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
   if (!error) return t("accountAdmin.error.unavailable");
   if (isLastAdmin(error)) return t("accountAdmin.error.lastAdmin");
   if (isLoginStale(error)) return t("accountAdmin.error.loginStale");
+  if (isRevisionConflict(error)) return t("accountRoles.conflict");
   if (isRequestInProgress(error)) return t("accountAdmin.error.inProgress");
   if (error.reason === "idempotency_conflict") return t("accountAdmin.error.keyConflict");
   if (mayHaveTakenEffect(error)) return t("accountAdmin.error.outcomeUnknown");
@@ -27,6 +29,23 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
   if (error.category === "rate_limited") return t("accountAdmin.error.rateLimited");
   if (error.category === "unavailable" || error.category === "busy") return t("accountAdmin.error.unavailable");
   return t("accountAdmin.error.failed", { reason: error.reason });
+}
+
+/**
+ * A refused role change in words, or undefined for the shared descriptions:
+ * a recipient whose kind cannot hold the role, a disabled recipient, an
+ * archived project, the grant limit, or another invalid request. Each of
+ * these was refused before any effect.
+ */
+export function describeRoleChangeError(t: T, error: AccountOperationError | null): string | undefined {
+  switch (error?.reason) {
+    case "invalid_role_recipient": return t("accountRoles.error.recipient");
+    case "account_disabled": return t("accountRoles.error.accountDisabled");
+    case "project_archived": return t("accountRoles.error.projectArchived");
+    case "role_limit_reached": return t("accountRoles.error.limit");
+  }
+  if (error?.category === "invalid_request") return t("accountRoles.error.invalid", { reason: error.reason });
+  return undefined;
 }
 
 export function formatInstant(locale: string, value: string): string {
@@ -43,17 +62,74 @@ function StatusBadge({ status }: { status: AccountSummary["status"] }) {
   return <Badge variant={status === "active" ? "secondary" : "outline"}>{t(`accountAdmin.status.${status}`)}</Badge>;
 }
 
-/** A refusal that cleared the rows: administration disabled by mode, denied by authority, or a rejected credential. */
-export function AdminRefusal({ access, onRetry }: { access: Exclude<AdminAccess, "pending" | "allowed">; onRetry: () => void }) {
+/**
+ * A refusal that cleared the rows: administration disabled by mode, denied by
+ * authority, a rejected credential or, for project roles, a project that is
+ * missing or not visible. `scope` picks the account or the project-role
+ * wording; `children` adds context that names no other account.
+ */
+export function AdminRefusal(props: (
+  | { scope?: "accountAdmin"; access: Exclude<AdminAccess, "pending" | "allowed"> }
+  | { scope: "accountRoles"; access: Exclude<RolesAccess, "pending" | "allowed"> }
+) & { onRetry: () => void; children?: ReactNode }) {
   const { t } = useI18n();
+  const { access, onRetry, children } = props;
+  const [title, message] = props.scope === "accountRoles"
+    ? [t(`accountRoles.refusal.${props.access}.title`), t(`accountRoles.refusal.${props.access}`)]
+    : [t(`accountAdmin.refusal.${props.access}.title`), t(`accountAdmin.refusal.${props.access}`)];
   const disabled = access === "disabled";
   return (
     <Alert variant={disabled ? "default" : "destructive"} data-account-refusal={access}>
       <AlertTriangle aria-hidden />
-      <AlertTitle>{t(`accountAdmin.refusal.${access}.title`)}</AlertTitle>
+      <AlertTitle>{title}</AlertTitle>
       <AlertDescription className="grid gap-2">
-        <span className="max-w-prose">{t(`accountAdmin.refusal.${access}`)}</span>
+        {children}
+        <span className="max-w-prose">{message}</span>
         <span><Button type="button" variant="outline" size="sm" onClick={onRetry}><RefreshCw aria-hidden />{t("accountAdmin.refusal.retry")}</Button></span>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+/**
+ * Whether focus can land on this element now: still in the document, enabled,
+ * outside any inert subtree and rendered (a control of a hidden layout column
+ * is not). Used to return focus after a dialog closed without sending it to a
+ * control that disappeared or was disabled with the authority that showed it.
+ */
+export function focusable(element: Element | null | undefined): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.matches(":disabled") || element.closest("[inert]") !== null) return false;
+  return typeof element.checkVisibility === "function" ? element.checkVisibility() : true;
+}
+
+/** Guidance for a stale login: the change needs a sign-in from the last ten minutes. */
+export function FreshLoginHint({ onReauthenticate }: { onReauthenticate: () => void }) {
+  const { t } = useI18n();
+  return <Button type="button" variant="outline" size="sm" onClick={onReauthenticate}><LogOut aria-hidden />{t("accountAdmin.reauthenticate")}</Button>;
+}
+
+/**
+ * The failure of one mutation attempt inside its dialog. A stale login offers
+ * the explicit fresh sign-in; a revision conflict offers an explicit refresh
+ * when the caller gives one. `message` overrides the generic description.
+ */
+export function AttemptError({ error, onReauthenticate, onConflictRefresh, message }: {
+  error: AccountOperationError | null;
+  onReauthenticate: () => void;
+  onConflictRefresh?: () => void;
+  message?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <Alert variant="destructive" role="alert">
+      <AlertTriangle aria-hidden />
+      <AlertDescription className="grid gap-2">
+        <span>{message ?? describeAdminError(t, error)}</span>
+        {isLoginStale(error) && <span><FreshLoginHint onReauthenticate={onReauthenticate} /></span>}
+        {isRevisionConflict(error) && onConflictRefresh && (
+          <span><Button type="button" variant="outline" size="sm" onClick={onConflictRefresh}><RefreshCw aria-hidden />{t("accountRoles.conflictRefresh")}</Button></span>
+        )}
       </AlertDescription>
     </Alert>
   );
@@ -133,12 +209,27 @@ export const AccountList = forwardRef<HTMLHeadingElement, {
   );
 });
 
-function Roles({ account }: { account: AccountDetail }) {
+/**
+ * A stored role that this account's kind cannot hold (an agent's `admin` or
+ * `maintainer`, a human's `executor`) gives it no permissions. It is shown so
+ * it can be revoked, marked in words, never as authority.
+ */
+export function IneffectiveRole({ data }: { data: string }) {
+  const { t } = useI18n();
+  return <span className="text-xs text-muted-foreground" data-role-ineffective={data}>{t("accountRoles.ineffective")}</span>;
+}
+
+function Roles({ account, onManageProject }: { account: AccountDetail; onManageProject?: (projectId: ProjectId) => void }) {
   const { t } = useI18n();
   return (
     <>
       <dt className="text-muted-foreground">{t("accountAdmin.detail.installationRole")}</dt>
-      <dd>{account.roles.installation.includes("admin") ? <span className="font-medium">{t("accountAdmin.detail.installationAdmin")}</span> : t("accountAdmin.detail.none")}</dd>
+      <dd>{account.roles.installation.includes("admin") ? (
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="font-medium">{t("accountAdmin.detail.installationAdmin")}</span>
+          {!recipientAccepts("admin", account.kind) && <IneffectiveRole data="admin" />}
+        </span>
+      ) : t("accountAdmin.detail.none")}</dd>
       <dt className="text-muted-foreground">{t("accountAdmin.detail.projectRoles")}</dt>
       <dd className="min-w-0">
         {account.roles.projects.length === 0 ? t("accountAdmin.detail.none") : (
@@ -146,7 +237,18 @@ function Roles({ account }: { account: AccountDetail }) {
             {account.roles.projects.map(entry => (
               <li key={entry.projectId} className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <span className="break-all font-mono text-xs">{entry.projectId}</span>
-                {entry.roles.map(role => <Badge key={role} variant="outline" className="font-mono">{role}</Badge>)}
+                {entry.roles.map(role => (
+                  <span key={role} className="flex items-center gap-1">
+                    <Badge variant="outline" className="font-mono">{role}</Badge>
+                    {!recipientAccepts(role, account.kind) && <IneffectiveRole data={`${entry.projectId}:${role}`} />}
+                  </span>
+                ))}
+                {onManageProject && (
+                  <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={() => onManageProject(entry.projectId)}
+                    aria-label={t("accountAdmin.detail.manageRoles", { id: entry.projectId })}>
+                    <Settings2 aria-hidden />{t("accountAdmin.detail.manage")}
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -192,8 +294,10 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
   /** Shown only where the back control is needed: always in a stacked layout, otherwise on small screens. */
   backClassName?: string;
   actions?: ReactNode;
+  /** Opens the project's role management; absent where roles are read-only. */
+  onManageProject?: (projectId: ProjectId) => void;
   className?: string;
-}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, className }, heading) {
+}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, onManageProject, className }, heading) {
   const { t } = useI18n();
   const account = detail.account;
   return (
@@ -223,7 +327,7 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
             <dt className="text-muted-foreground">{t("accountAdmin.detail.kind")}</dt><dd>{t(`accountAdmin.kind.${account.kind}`)}</dd>
             <dt className="text-muted-foreground">{t("accountAdmin.detail.status")}</dt><dd><StatusBadge status={account.status} /></dd>
             <dt className="text-muted-foreground">{t("accountAdmin.detail.enrollment")}</dt><dd>{enrollmentText(t, account)}</dd>
-            <Roles account={account} />
+            <Roles account={account} onManageProject={onManageProject} />
           </dl>
           {account.status === "disabled" && <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.detail.retained")}</p>}
           <section aria-labelledby="account-tokens-heading" className="grid gap-2">
