@@ -276,7 +276,7 @@ describe("provider effect: definitions and the decision seam", () => {
 
 describe("provider effect: a success", () => {
   it("run: the handler runs outside admission; started is written on the borrow outside a transaction; a retry replays", async () => {
-    const { world, alice, runner, idempotency, borrow, decisions, placed } = arrange();
+    const { world, alice, runner, borrow, decisions, placed } = arrange();
     const { operation, log } = providerWrite(world, borrow);
     expect(await runner.run(operation, alice.context, { n: 1 }, keyed)).toEqual({ ok: true, value: { value: 1 }, replayed: false });
     expect(decisions).toEqual(["commit", "recheck"]);

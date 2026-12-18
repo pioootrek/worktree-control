@@ -426,7 +426,8 @@ export async function startAuthenticationProvider(loaded: unknown, input: LoadAu
       find: (subject: string) => controller(() => subjects.find(subject)),
       findByPrincipal: (principalId: string) => controller(() => subjects.findByPrincipal(principalId)),
       record: (...[event, value]: Parameters<ProviderSubjectRegistry["record"]>) => controller(() => {
-        const local = administration();
+        // Declared, so `refuse(): never` narrows: past the checks the subject is the linked one, never null.
+        const local: LocalAdministration | undefined = administration();
         // Only the IDs the registry names: a provider can never supply a revision or method.
         if (!local) return subjects.record(event, { subject: value.subject, principalId: value.principalId, actor: value.actor });
         // Each expected event once, for this change only, with the trusted revision and method.

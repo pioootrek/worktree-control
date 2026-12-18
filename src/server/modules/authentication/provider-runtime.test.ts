@@ -250,8 +250,9 @@ type Script = (input: LocalProvisionInput | LocalRecoveryInput) => Promise<unkno
 async function administration(options: { readiness?: Partial<Record<keyof AuthenticationProviderReadiness, unknown>>; linked?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "provider-administration-"));
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  let runtime: AuthenticationProviderRuntime | undefined;
-  cleanups.push(async () => { try { await runtime?.dispose(); } finally { store.close(); rmSync(root, { recursive: true, force: true }); } });
+  // Filled once the load succeeds; the cleanup disposes it before the store closes, either way.
+  const started: { runtime?: AuthenticationProviderRuntime } = {};
+  cleanups.push(async () => { try { await started.runtime?.dispose(); } finally { store.close(); rmSync(root, { recursive: true, force: true }); } });
   const storage = store.authenticationProviderStorage();
   const subjects = storage.subjects("better-auth") as AuthenticationProviderQueries;
   vi.spyOn(storage, "subjects").mockReturnValue(subjects);
@@ -298,8 +299,9 @@ async function administration(options: { readiness?: Partial<Record<keyof Authen
   } satisfies AuthenticationProviderInstance;
   const provider: AuthenticationProviderModule = { providerId: "better-auth", contractVersion: AUTHENTICATION_PROVIDER_CONTRACT_VERSION,
     storageRevision: storage.storageRevision, implementationVersion: "0.0.0-proof.5", create: value => { host = value; return instance; } };
-  runtime = await startAuthenticationProvider({ authenticationProvider: provider }, { entry: "unused", providerId: "better-auth", storage,
+  const runtime = await startAuthenticationProvider({ authenticationProvider: provider }, { entry: "unused", providerId: "better-auth", storage,
     options: { baseURL: "https://fixture.invalid/api/auth", secret: "fixture-only-signing-secret-unused", clientIpHeader: "x-fixture-ip" } });
+  started.runtime = runtime;
   const calls: string[] = [];
   const hooks = (overrides: Partial<LocalAdministrationHooks> = {}): LocalAdministrationHooks => ({
     revision: REVISION, authenticationMethod: "provider_session",
@@ -315,7 +317,7 @@ async function administration(options: { readiness?: Partial<Record<keyof Authen
   };
   const marks = async () => (await rows("event_type = 'fixture.provider_write'")).length;
   const audits = async () => rows("event_type LIKE 'authentication.provider.%'");
-  return { runtime: runtime!, storage, subjects, world, instance, script, scripted, hooks, calls, marks, audits };
+  return { runtime, storage, subjects, world, instance, script, scripted, hooks, calls, marks, audits };
 }
 
 const provision = { principalId: PRINCIPAL, email: EMAIL, name: "Person", password: PASSWORD, actor: ACTOR };

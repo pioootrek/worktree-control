@@ -94,10 +94,12 @@ describe("provider account operations: definitions", () => {
         effect: { mode: "provider", commitPoint: "declared" } });
       expect(operation.requirement).toEqual({ require: { kind: "installation", permission: "accounts:manage" }, agents: false, freshLogin: true });
       expect(operation.publicKeys).toEqual(["accountId", "revision"]);
-      expect(operation.resources(operation.parse(inputs[id]()))).toEqual({});
       expect(typeof operation.secret?.receipt).toBe("function");
       expect(Object.isFrozen(operation)).toBe(true);
     }
+    // Each concrete definition with its own parsed input: neither declares a resource.
+    expect(ops.enroll.resources(ops.enroll.parse(enrollInput()))).toEqual({});
+    expect(ops.recover.resources(ops.recover.parse(recoverInput()))).toEqual({});
     expect(operations.ACCOUNT_PROVIDER_OPERATION_IDS).toBe(ACCOUNT_PROVIDER_OPERATION_IDS);
     expect(operations.createAccountProviderOperations).toBe(createAccountProviderOperations);
     expect(operations.isReleasedAccountProviderResult).toBe(isReleasedAccountProviderResult);
@@ -176,7 +178,7 @@ describe("provider account operations: definitions", () => {
       }
       expect(isAccountProviderInput(id, inputs[id]()), id).toBe(true);
       // The CLI adds the positional account ID; the protected part alone is not a whole input.
-      const { accountId: _omitted, ...protectedPart } = inputs[id]() as Row;
+      const protectedPart = Object.fromEntries(Object.entries(inputs[id]()).filter(([key]) => key !== "accountId"));
       expect(isAccountProviderInput(id, protectedPart), id).toBe(false);
       expect(isAccountProviderInput(id, { ...inputs[id](), extra: 1 }), id).toBe(false);
     }

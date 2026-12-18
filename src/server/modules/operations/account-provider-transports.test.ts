@@ -477,7 +477,10 @@ describe("provider account operations in better-auth mode", () => {
     await w.f.human("hana");
     const stale = before("login_stale", 403, "fresh_login_required", "reauthenticate");
     // A login that went stale while the password was hashed: refused inside the borrow, before anything is written.
-    w.next({ beforeCommit: () => { w.f.clock.now += FRESH_LOGIN_WINDOW_MS + 1; } });
+    // It is fresh, one second short of the window, when the request is admitted; the hash takes that second, so
+    // the login crosses the window while the listener's 10 s release deadline, counted from admission, is still live.
+    w.f.clock.now += FRESH_LOGIN_WINDOW_MS - 1_000;
+    w.next({ beforeCommit: () => { w.f.clock.now += 1_000; } });
     expect(await w.post("api", "account.recover", recoverInput(), { cookie: ada, key: "late" }).reply).toMatchObject({ status: 403, body: stale });
     expect(w.calls).toHaveLength(1);
     expect(w.ledger).toEqual([]);
