@@ -1,5 +1,5 @@
 // test-tier: heavy (child processes, durable SQLite restores)
-import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
 import { resumeFixtureSecurity } from "./infrastructure/sqlite/fixtures/protected-security";
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -19,6 +19,7 @@ import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
 import { executeControllerRestoreRequest, getControllerRestoreRequestStatus, requestControllerRestore } from "./restore-requests";
 import { createFencedDatabase, openStoreAt } from "./infrastructure/sqlite/fixtures/released-schema";
+import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION, type LegacyOwnerSession } from "./infrastructure/sqlite/fixtures/legacy-identity";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const roots: string[] = [];
@@ -28,22 +29,26 @@ const bytes = Buffer.from("new attachment bytes"), sha = createHash("sha256").up
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), ".restore-crash-")); roots.push(root);
   const source = join(root, "source.sqlite3"), database = join(root, "state.sqlite3"), attachments = join(root, "attachments"), backup = join(root, "backup");
-  // The source's owner session writes its Knowledge: the source is at 56, the last schema with owners; restored, resumed and upgraded, its owner becomes a human account.
+  // Historical input: the source is at 56, the last schema with owners, and its owner session writes its Knowledge. No
+  // product writer creates owners since D3-1a, so the owner, its session and its grant are the test-only legacy seed, and
+  // the services act as that session through the seed's stand-in for the retired owner-session check. Restored, resumed
+  // and upgraded, the owner becomes a human account and its session authenticates nothing.
   createFencedDatabase(source, 56);
   const store = openStoreAt(source, 56);
+  let owner!: LegacyOwnerSession;
   try {
-    const identity = new IdentityService(store), owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-    const project = identity.createKnowledgeProject({ name: "New knowledge" }, owner);
-    identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:write"] }, owner);
-    const task = new KnowledgeService(store, identity).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, owner).value;
-    new KnowledgeAttachmentService(store, identity, join(root, "source-attachments")).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "attachment" }, owner);
+    owner = seedLegacyOwner(ownedFixtureDatabase(store));
+    const actor = legacyOwnerActor(owner), identity = legacyOwnerAuthority(new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION), owner);
+    const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "New knowledge", permissions: ["knowledge:read", "knowledge:write", "attachments:write"] });
+    const task = new KnowledgeService(store, identity).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, actor).value;
+    new KnowledgeAttachmentService(store, identity, join(root, "source-attachments")).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "attachment" }, actor);
     store.addProject({ name: "New runtime", repositoryPath: root, port: 4567, executable: "pnpm", args: ["dev"] });
     await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "source-attachments") });
   } finally { store.close(); }
   const old = new SqliteStateStore(database); old.addProject({ name: "Old runtime", repositoryPath: root, port: 4568, executable: "pnpm", args: ["dev"] }); old.close();
   mkdirSync(attachments, { mode: 0o700 }); writeFileSync(join(attachments, "retained-orphan"), "old bytes", { mode: 0o600 });
   for (const suffix of ["-wal", "-shm", "-journal", ".initializing"]) writeFileSync(`${database}${suffix}`, `old${suffix}`, { mode: 0o600 });
-  return { root, database, attachments, backup, before: readFileSync(database) };
+  return { root, database, attachments, backup, owner, before: readFileSync(database) };
 }
 async function kill(f: Awaited<ReturnType<typeof fixture>>, point: string, mode = "restore") {
   const child = fork(fileURLToPath(new URL("./infrastructure/sqlite/fixtures/restore-crash-worker.ts", import.meta.url)), [f.root, point, mode], { execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"] });
@@ -61,7 +66,12 @@ async function kill(f: Awaited<ReturnType<typeof fixture>>, point: string, mode 
 async function assertNew(f: Awaited<ReturnType<typeof fixture>>) {
   await resumeFixtureSecurity(f.database, "token", { attachmentDirectory: f.attachments });
   const store = new SqliteStateStore(f.database);
-  try { expect(store.listProjects().map(project => project.name)).toEqual(["New runtime"]); }
+  try {
+    expect(store.listProjects().map(project => project.name)).toEqual(["New runtime"]);
+    // The restored owner is the same account, converted, and its historical session is refused.
+    expect(store.getPrincipal(f.owner.principalId)).toMatchObject({ id: f.owner.principalId, kind: "human" });
+    expect(() => new IdentityService(store).authenticateBearer(f.owner.token)).toThrow();
+  }
   finally { store.close(); }
   expect(readFileSync(join(f.attachments, sha.slice(0, 2), sha))).toEqual(bytes);
   expect(existsSync(join(f.attachments, "retained-orphan"))).toBe(false);

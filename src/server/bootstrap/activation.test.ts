@@ -1,3 +1,4 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
 import { AuthenticationService } from "../modules/authentication";
-import { IdentityService } from "../modules/identity";
+import { IdentityService, type CredentialAuthenticationRecord } from "../modules/identity";
 import { leaseTokenHash } from "../modules/lifecycle";
 import { SqliteStateStore } from "../infrastructure/sqlite";
 import { createFencedAt49, openStoreAt, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "../infrastructure/sqlite/fixtures/protected-security";
+import { seedLegacyAgent, seedLegacyOwner } from "../infrastructure/sqlite/fixtures/legacy-identity";
+import { ownedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { maintainSecurityFence } from "./security-maintenance";
 import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
 
@@ -71,6 +74,13 @@ describe("a schema-49 backup restored at the default ceilings", () => {
  * step 57 the upgrade converts the owner to a human account, and recovering an
  * owner session no longer exists; that conversion and its reset are covered in
  * `owner-continuity-upgrade.test.ts`. Pinned at the last target with owners.
+ *
+ * The schema-49 image is explicit historical input. No product writer creates
+ * an owner, an owner session, an agent below step 57, or a runtime delegation
+ * any more (D3-1a), so those rows are the test-only legacy seed and the store's
+ * own runtime writers, with the owner as their sponsor and author as the old
+ * builds wrote them. Everything still issued through the identity service is
+ * issued by the real token-mode installation actor, before and after.
  */
 const OWNER_TARGET = 56;
 describe("the authority reset as the product sees it, at the last schema with owners", () => {
@@ -79,15 +89,28 @@ describe("the authority reset as the product sees it, at the last schema with ow
     let seeded: { installationToken: string; ownerToken: string; agentToken: string; scopedToken: string; workerToken: string; agentId: string; projectId: string; runtimeId: string; ownerId: string };
     try {
       const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("local-cli").token;
-      const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-      const ownerToken = identity.bootstrapOwnerSession().token, owner = identity.authenticateBearer(ownerToken);
-      const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, owner), agent = identity.createAgent(owner);
-      identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, owner);
-      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, owner).token;
+      const installationActor = authentication.authenticateInstallation(installationToken)!;
+      expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
+      const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
+      const owner = seedLegacyOwner(ownedFixtureDatabase(store)), ownerToken = owner.token;
+      const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, installationActor);
+      const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
+      identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, installationActor);
+      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, installationActor).token;
       const runtime = store.addProject({ name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
-      identity.setRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, actions: ["projects:read"], expectedRevision: 0 }, owner);
-      const scopedToken = identity.issueRuntimeCredential({ principalId: agent.id, label: "scoped", projects: [{ projectId: runtime.id, actions: ["projects:read"] }] }, owner).token;
-      const worker = identity.createWorker(owner), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, owner).token;
+      // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
+      const at = new Date().toISOString();
+      expect(store.saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
+      const scopedId = randomUUID(), scopedToken = `wts_${scopedId}_${randomBytes(32).toString("hex")}`;
+      const scoped: CredentialAuthenticationRecord = { id: scopedId, principalId: agent.id, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedId}`,
+        verifierHash: createHash("sha256").update(scopedToken, "utf8").digest("hex"), status: "active", expiresAt: null, createdAt: at, revokedAt: null, lastUsedAt: null };
+      store.issueScopedCredential(scoped, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
+      const worker = identity.createWorker(installationActor), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, installationActor).token;
+      // Before the reset: the agent and worker tokens authenticate and the grant confers access; the owner session authenticates nothing.
+      expect(identity.authenticateBearer(scopedToken)).toMatchObject({ principalId: agent.id, credentialId: scopedId });
+      expect(() => identity.authorizeKnowledge(identity.authenticateBearer(agentToken), project.id, "knowledge:read")).not.toThrow();
+      expect(identity.authenticateBearer(workerToken)).toMatchObject({ principalId: worker.id, principalKind: "worker" });
+      expect(() => identity.authenticateBearer(ownerToken)).toThrow();
       store.acquireReservation({ projectId: runtime.id, worktreePath: "/code/kept-runtime", kind: "agent", owner: "agent:mcp:old", reason: "old claim",
         ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("old-claim"), idempotencyKey: "old-claim" });
       // A provider account with a password and a TOTP factor, written on the store's own guarded handle.
@@ -114,21 +137,24 @@ describe("the authority reset as the product sees it, at the last schema with ow
       expect(database.prepare("SELECT count(*) FROM runtime_credential_scopes").pluck().get()).toBe(1);
       expect(database.prepare("SELECT count(*) FROM reservations WHERE released_at IS NULL").pluck().get()).toBe(0);
       expect(database.prepare("SELECT count(*) FROM principal_credentials WHERE status='active'").pluck().get()).toBe(0);
+      // The owner row is kept as it was; its session is revoked and nothing can recover a new one.
+      expect(database.prepare("SELECT kind,status FROM remote_principals WHERE id=?").get(seeded.ownerId)).toEqual({ kind: "owner", status: "active" });
     });
     const store2 = openStoreAt(paths.databasePath, OWNER_TARGET);
     try {
-      const identity = new IdentityService(store2, undefined, undefined, undefined, undefined, store2), authentication = new AuthenticationService(store2);
+      const authentication = new AuthenticationService(store2), identity = new IdentityService(store2, undefined, undefined, undefined, authentication, store2);
       for (const token of [seeded.ownerToken, seeded.agentToken, seeded.scopedToken, seeded.workerToken]) expect(() => identity.authenticateBearer(token)).toThrow();
       // The installation token and the mode are kept.
       expect(authentication.verifyInstallationToken(seeded.installationToken)).toBe(true);
       expect(store2.getAuthenticationPolicy().mode).toBe("token");
-      // A new owner session, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
-      const owner = identity.authenticateBearer(identity.recoverOwnerSession().token);
-      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, owner).token);
+      // The kept installation token, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
+      const installationActor = authentication.authenticateInstallation(seeded.installationToken)!;
+      expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
+      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, installationActor).token);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).toThrow();
       expect(() => identity.authorizeRuntime(fresh, seeded.runtimeId, "projects:read")).toThrow();
       // An explicit new grant gives access again.
-      identity.setKnowledgeGrant({ principalId: seeded.agentId, projectId: seeded.projectId, permissions: ["knowledge:read"] }, owner);
+      identity.setKnowledgeGrant({ principalId: seeded.agentId, projectId: seeded.projectId, permissions: ["knowledge:read"] }, installationActor);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).not.toThrow();
     } finally { store2.close(); }
   }, CYCLE);

@@ -12,6 +12,7 @@ import { createControllerServer } from "@/server/http-server";
 import { ControlService } from "@/server/control-service";
 import { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
+import { scopedAgent } from "@/server/modules/backups/fixtures/backup-accounts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(actions: Array<"create" | "restore"> = [], mode: "open" | "token" = "token") {
@@ -41,8 +42,14 @@ it("denies actions by default and refuses all attempts to edit service policy or
 it("requires a current installation token and exposes no infrastructure paths, secrets or commands", async () => {
   const f = await fixture(["create"]);
   expect((await f.request("GET", undefined, "legacy-pairing")).status).toBe(403);
-  const owner = f.identity.bootstrapOwnerSession();
-  expect((await f.request("GET", undefined, owner.token)).status).toBe(403);
+  // A valid agent token is not the installation token (owner sessions are retired, D3-1a).
+  const agent = scopedAgent(f.store, f.identity, f.auth.authenticateInstallation(f.token)!, { label: "not installation" });
+  expect((await f.request("GET", undefined, agent.token)).status).toBe(403);
+  expect((await f.request("POST", { action: "create", idempotencyKey: "agent" }, agent.token)).status).toBe(403);
+  // Authenticated as a bearer, the agent is a real principal and is still refused by the backup authority.
+  const bearer = await fetch(`${f.base}/api/backups`, { headers: { Authorization: `Bearer ${agent.token}`, origin: f.base } });
+  expect(bearer.status).toBe(403);
+  expect(await bearer.json()).toEqual({ code: "backup_forbidden", error: "backup_forbidden" });
   const open = await fixture(["create"], "open");
   expect((await open.request()).status).toBe(403);
   const data = await (await f.request()).text();

@@ -1,0 +1,72 @@
+import { randomUUID } from "node:crypto";
+import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { AuthenticationService } from "@/server/modules/authentication";
+import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgePermission } from "@/server/modules/identity";
+
+/**
+ * Test-only actors for the backup, restore and user-schedule tests at the
+ * current schema (D3-1a). Owner sessions are retired and no product writer
+ * creates them, so these tests use the authority a fresh installation really
+ * has, through real writers only:
+ *
+ * - the installation actor of token mode (the default of a new database), from
+ *   its installation token, generated once and authenticated by the
+ *   authentication service;
+ * - agent accounts from the `account.create` store writer, attributed to the
+ *   reserved local operator as the account operation records it, with grants
+ *   and tokens set by the installation actor through the identity service;
+ * - account disable through the `account.disable` store writer, which revokes
+ *   every active token of the account.
+ *
+ * Only for fresh disposable stores the test owns. Nothing here writes rows
+ * directly, widens a permission or authenticates anything the product would
+ * refuse.
+ */
+const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
+
+export interface TokenModeInstallation {
+  authentication: AuthenticationService;
+  identity: IdentityService;
+  /** The installation token, issued once. */
+  token: string;
+  /** The current installation actor (`installation_token`). */
+  actor: CredentialAuthenticatedPrincipal;
+}
+
+/** Generates the installation token of a fresh token-mode store and authenticates it. */
+export function tokenModeInstallation(store: SqliteStateStore, clock?: () => string): TokenModeInstallation {
+  const authentication = new AuthenticationService(store);
+  const token = authentication.generateToken("fixture").token;
+  const actor = authentication.authenticateInstallation(token);
+  if (!actor) throw new Error("The fixture database is not in token mode.");
+  return { authentication, identity: new IdentityService(store, clock, undefined, undefined, authentication), token, actor };
+}
+
+/** A new active agent account through the `account.create` writer; it holds no grant and no token. */
+export function createAgentAccount(store: SqliteStateStore, id: string = randomUUID(), at: string = new Date().toISOString()): string {
+  store.accountAdministration().create(id, "agent", at, OPERATOR);
+  return id;
+}
+
+export interface IssuedAgent { token: string; actor: CredentialAuthenticatedPrincipal }
+
+/** A new agent token issued by the installation actor and authenticated as a bearer. */
+export function issueAgent(identity: IdentityService, installation: CredentialAuthenticatedPrincipal, principalId: string, label = "fixture"): IssuedAgent {
+  const issued = identity.issueAgentToken({ principalId, label }, installation);
+  return { token: issued.token, actor: identity.authenticateBearer(issued.token) };
+}
+
+export interface ScopedAgent extends IssuedAgent { id: string }
+
+/** An agent account with an optional Knowledge grant on one project and one token. */
+export function scopedAgent(store: SqliteStateStore, identity: IdentityService, installation: CredentialAuthenticatedPrincipal,
+  input: { projectId?: string; permissions?: KnowledgePermission[]; label?: string } = {}): ScopedAgent {
+  const id = createAgentAccount(store);
+  if (input.projectId !== undefined) identity.setKnowledgeGrant({ principalId: id, projectId: input.projectId, permissions: input.permissions ?? ["knowledge:read"] }, installation);
+  return { id, ...issueAgent(identity, installation, id, input.label) };
+}
+
+/** Disables an agent account through the `account.disable` writer: status revoked and every active token revoked. */
+export function disableAgentAccount(store: SqliteStateStore, id: string, at: string = new Date().toISOString()) {
+  return store.accountAdministration().disable(id, { protectLastAdmin: true, at, sessionLimit: 100, author: OPERATOR });
+}
