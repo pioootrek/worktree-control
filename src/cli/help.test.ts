@@ -11,6 +11,7 @@ import packageJson from "../../package.json";
 import type { AppPaths } from "../server/paths";
 import { CLI_HELP, cliInformation } from "./help";
 import { runIdentityCommand } from "./identity-management";
+import { parseRoleCommand } from "./session-describe";
 import { runRemoteVerificationCommand } from "./remote-verification";
 
 const exec = promisify(execFile);
@@ -34,7 +35,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "projects", "account", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
+      "start", "service", "auth", "session describe", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
     ]);
   });
@@ -81,6 +82,25 @@ describe("CLI help and version", () => {
     const line = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  remote-verification"));
     const described = CLI_HELP.split("\n").slice(line, line + 3).join(" ");
     for (const action of ["provision --file FILE", "revoke-token --credential-id ID", "inspect/reconcile"]) expect(described).toContain(action);
+  });
+
+  it("describes exactly the role and admin-role verbs and flags the CLI parses", () => {
+    const usage = (command: "role" | "admin-role") => { try { parseRoleCommand(command, []); } catch (error) { return (error as Error).message; } return ""; };
+    const lines = CLI_HELP.split("\n");
+    const block = (name: string) => { const start = lines.findIndex((text) => text.startsWith(`  ${name} `)); return lines.slice(start, start + 2).join(" "); };
+    for (const text of ["list PROJECT_ID [--limit N --cursor ACCOUNT_ID]", "grant|revoke PROJECT_ID ACCOUNT_ID ROLE --expected-revision REV [--idempotency-key KEY]"]) {
+      expect(block("role")).toContain(text);
+    }
+    expect(block("admin-role")).toContain("grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]");
+    expect(usage("role")).toContain("role grant|revoke PROJECT_ID ACCOUNT_ID ROLE --expected-revision REV [--idempotency-key KEY]");
+    expect(usage("admin-role")).toContain("admin-role grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]");
+    // Parsed verbs only: a help-listed verb that the parser refuses would be a broken promise.
+    expect(parseRoleCommand("role", ["list", "p"]).operation).toBe("role.list");
+    expect(parseRoleCommand("role", ["grant", "p", "a", "reader", "--expected-revision", "0"]).operation).toBe("role.grant");
+    expect(parseRoleCommand("role", ["revoke", "p", "a", "reader", "--expected-revision", "0"]).operation).toBe("role.revoke");
+    expect(parseRoleCommand("admin-role", ["grant", "a", "--expected-revision", "0"]).operation).toBe("admin_role.grant");
+    expect(parseRoleCommand("admin-role", ["revoke", "a", "--expected-revision", "0"]).operation).toBe("admin_role.revoke");
+    expect(() => parseRoleCommand("admin-role", ["list"])).toThrow(/^Usage: role list/);
   });
 
   it("exits successfully without creating data or state directories", async () => {

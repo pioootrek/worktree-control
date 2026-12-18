@@ -39,7 +39,7 @@ import { createProviderWorld } from "../server/modules/operations/adapters/provi
 import { sessionDescribe } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
-import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, parseAccountCommand, parseProjectsCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, parseAccountCommand, parseProjectsCommand, parseRoleCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
 import { Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
 
@@ -1224,6 +1224,303 @@ describe("account CLI mount (D3-1a)", () => {
     const { output } = io(f);
     await expect(runAccountCommand(["create", "agent", ...dirs(f)], output, 300))
       .rejects.toMatchObject({ error: { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" } });
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+});
+
+describe("role and admin-role CLI mount (D3-1b)", () => {
+  type Command = "role" | "admin-role";
+  const dirs = (f: ReturnType<typeof fixture>) => ["--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")];
+  const io = (f: ReturnType<typeof fixture>) => { const errors: string[] = []; return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } }; };
+  const refusal = async (f: ReturnType<typeof fixture>, command: Command, args: string[]) => {
+    const { output, errors } = io(f);
+    try { await runRoleCommand(command, [...args, ...dirs(f)], output, 2_000); }
+    catch (error) { expect(errors).toEqual([]); return (error as { error: unknown }).error; }
+    expect(errors).toHaveLength(1);
+    return (JSON.parse(errors[0]) as { error: unknown }).error;
+  };
+  /** A released role answer; the assertions check every field. */
+  type RoleAnswer = { revision: string; [field: string]: unknown };
+  const run = async (f: ReturnType<typeof fixture>, command: Command, args: string[]): Promise<RoleAnswer> => {
+    const { output, errors } = io(f);
+    await runRoleCommand(command, [...args, ...dirs(f)], output, 2_000);
+    expect(errors).toEqual([]);
+    return JSON.parse(f.lines.pop()!) as RoleAnswer;
+  };
+  const account = async (f: ReturnType<typeof fixture>, args: string[]): Promise<{ account: { accountId: string; adminRevision?: string } }> => {
+    const { output, errors } = io(f);
+    await runAccountCommand([...args, ...dirs(f)], output, 2_000);
+    expect(errors).toEqual([]);
+    return JSON.parse(f.lines.pop()!) as { account: { accountId: string; adminRevision?: string } };
+  };
+  const seed = (f: ReturnType<typeof fixture>) => {
+    const seeded = new stores.SqliteStateStore(f.paths.databasePath);
+    seeded.saveKnowledgeProject({ id: "project-a", name: "Alpha", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
+    seeded.close();
+  };
+  const rows = (f: ReturnType<typeof fixture>, store?: stores.SqliteStateStore) => {
+    const read = (db: ReturnType<typeof ownedFixtureDatabase>) => ({
+      grants: (db.prepare("SELECT account_id, role, scope_kind, project_id FROM account_grants ORDER BY account_id, role").all() as Array<Record<string, unknown>>)
+        .map(row => `${row.account_id} ${row.role} ${row.scope_kind} ${row.project_id ?? "-"}`),
+      records: (db.prepare("SELECT idempotency_key, principal, state FROM operation_idempotency ORDER BY idempotency_key").all() as Array<Record<string, unknown>>)
+        .map(row => `${row.idempotency_key} ${row.principal} ${row.state}`),
+    });
+    if (store) return store.admission.run(() => read(ownedFixtureDatabase(store)));
+    const owned = new RealStore(f.paths.databasePath);
+    try { return Promise.resolve(read(ownedFixtureDatabase(owned))); } finally { owned.close(); }
+  };
+  const notEnabled = (effect: string | null) => ({ category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect });
+  const keyUnavailable = { category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" };
+  const REVISION = /^(?:0|[0-9a-f]{32})$/;
+  const controller = async (f: ReturnType<typeof fixture>, mode: string) => {
+    owner(f);
+    const store = new stores.SqliteStateStore(f.paths.databasePath);
+    cleanup.push(() => store.closeAfterDrain());
+    const retention = await initializeOperationRetention({ store, now: Date.now, logs: { controller: vi.fn() } });
+    const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...options(store, mode), retention }));
+    cleanup.push(() => server.close());
+    return store;
+  };
+
+  it("parses the five verbs with their positional values verbatim and refuses everything else before the lock", () => {
+    expect(parseRoleCommand("role", ["list", "project-a"])).toEqual({ operation: "role.list", input: { projectId: "project-a" } });
+    expect(parseRoleCommand("role", ["list", "project-a", "--limit", "20", "--cursor", "--x", "--data-dir", "/d", "--state-dir", "/s"]))
+      .toEqual({ operation: "role.list", input: { projectId: "project-a", limit: 20, cursor: "--x" }, dataDir: "/d", stateDir: "/s" });
+    // The IDs, the role and the revision are the operation's to validate, on every path.
+    expect(parseRoleCommand("role", ["grant", "p", "acc-1", "robot", "--expected-revision", "--r", "--idempotency-key", "--k"]))
+      .toEqual({ operation: "role.grant", input: { projectId: "p", accountId: "acc-1", role: "robot", expectedRevision: "--r" }, idempotencyKey: "--k" });
+    expect(parseRoleCommand("role", ["revoke", "p", "acc-1", "reader", "--expected-revision", "0"]))
+      .toEqual({ operation: "role.revoke", input: { projectId: "p", accountId: "acc-1", role: "reader", expectedRevision: "0" } });
+    expect(parseRoleCommand("admin-role", ["grant", "acc-1", "--expected-revision", "0", "--idempotency-key", "k", "--data-dir", "/d"]))
+      .toEqual({ operation: "admin_role.grant", input: { accountId: "acc-1", expectedRevision: "0" }, idempotencyKey: "k", dataDir: "/d" });
+    expect(parseRoleCommand("admin-role", ["revoke", "acc-1", "--expected-revision", "0"]))
+      .toEqual({ operation: "admin_role.revoke", input: { accountId: "acc-1", expectedRevision: "0" } });
+    const refused: Array<[Command, string[]]> = [
+      ["role", []], ["role", ["show"]], ["role", ["list"]], ["role", ["list", "--limit", "1"]], ["role", ["list", "p", "extra"]], ["role", ["list", "p", "--limit"]],
+      ["role", ["list", "p", "--limit", "0x1"]], ["role", ["list", "p", "--limit", "1000"]], ["role", ["list", "p", "--limit", "1", "--limit", "2"]],
+      ["role", ["list", "p", "--idempotency-key", "k"]], ["role", ["list", "p", "--expected-revision", "0"]],
+      ["role", ["grant", "p", "a", "reader"]], ["role", ["grant", "p", "a", "--expected-revision", "0"]], ["role", ["grant", "p", "a", "reader", "--cursor", "c", "--expected-revision", "0"]],
+      ["role", ["revoke", "p", "a", "reader", "--expected-revision", "0", "--expected-revision", "0"]], ["role", ["revoke", "p", "a", "reader", "extra", "--expected-revision", "0"]],
+      ["role", ["grant", "p", "a", "reader", "--expected-revision", "0", "--token", "t"]], ["role", ["grant", "--project", "p", "a", "reader", "--expected-revision", "0"]],
+      ["admin-role", []], ["admin-role", ["list"]], ["admin-role", ["grant"]], ["admin-role", ["grant", "a"]], ["admin-role", ["grant", "--expected-revision", "0"]],
+      ["admin-role", ["revoke", "a", "b", "--expected-revision", "0"]], ["admin-role", ["grant", "a", "--expected-revision", "0", "--limit", "1"]],
+      ["admin-role", ["grant", "a", "--expected-revision", "0", "--idempotency-key"]],
+    ];
+    for (const [command, args] of refused) expect(() => parseRoleCommand(command, args), `${command} ${args.join(" ")}`).toThrow(/^Usage: role list/);
+    expect([["grant"], ["revoke"], ["list"], []].map(args => isRoleMutation("role", args))).toEqual([true, true, false, false]);
+    expect([["grant"], ["revoke"], ["list"]].map(args => isRoleMutation("admin-role", args))).toEqual([true, true, false]);
+  });
+
+  it("refuses a usage error before taking the lock or opening a store, without echoing values", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    const { output, errors } = io(f);
+    const error = await runRoleCommand("role", ["grant", "p", "a", "reader", "--token", "secret-value", ...dirs(f)], output).then(() => null, (cause: Error) => cause);
+    expect(error?.message).toMatch(/^Usage: role list/); expect(error?.message).not.toContain("secret-value");
+    expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0);
+    expect(errors).toEqual([]); expect(f.lines).toEqual([]);
+  });
+
+  it("offline better-auth: the operator lists, grants and revokes project roles and the admin role at exact revisions; a key is refused before any effect", async () => {
+    const f = fixture("better-auth");
+    seed(f);
+    const human = (await account(f, ["create", "human"])).account.accountId;
+    const agent = (await account(f, ["create", "agent"])).account.accountId;
+    const seen = observe();
+    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
+    const empty = await run(f, "role", ["list", "project-a"]);
+    expect(empty).toEqual({ projectId: "project-a", revision: expect.stringMatching(REVISION), items: [], nextCursor: null });
+    const granted = await run(f, "role", ["grant", "project-a", agent, "operator", "--expected-revision", empty.revision]);
+    expect(granted).toEqual({ projectId: "project-a", accountId: agent, role: "operator", granted: true, changed: true, revision: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(granted.revision).not.toBe(empty.revision);
+    // A stale revision is a conflict before any write.
+    expect(await refusal(f, "role", ["grant", "project-a", human, "reader", "--expected-revision", empty.revision]))
+      .toMatchObject({ category: "conflict", status: 409, reason: "role_revision_conflict", effect: "not_started" });
+    const listed = await run(f, "role", ["list", "project-a", "--limit", "20"]);
+    expect(listed).toEqual({ projectId: "project-a", revision: granted.revision, items: [{ accountId: agent, kind: "agent", status: "active", roles: ["operator"] }], nextCursor: null });
+    const revoked = await run(f, "role", ["revoke", "project-a", agent, "operator", "--expected-revision", listed.revision]);
+    expect(revoked).toMatchObject({ projectId: "project-a", accountId: agent, role: "operator", granted: false, changed: true });
+    // The installation admin role, at the revision account get releases.
+    const adminRevision = (await account(f, ["get", human])).account.adminRevision!;
+    expect(adminRevision).toMatch(REVISION);
+    const admin = await run(f, "admin-role", ["grant", human, "--expected-revision", adminRevision]);
+    expect(admin).toEqual({ projectId: null, accountId: human, role: "admin", granted: true, changed: true, revision: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(await refusal(f, "admin-role", ["grant", human, "--expected-revision", adminRevision])).toMatchObject({ reason: "role_revision_conflict", effect: "not_started" });
+    // The live operator may revoke the last admin.
+    const fresh = (await account(f, ["get", human])).account.adminRevision!;
+    expect(fresh).toBe(admin.revision);
+    expect(await run(f, "admin-role", ["revoke", human, "--expected-revision", fresh])).toMatchObject({ projectId: null, accountId: human, role: "admin", granted: false, changed: true });
+    const after = await rows(f);
+    // A key offline: no retention, so every mutation is refused before any reservation or grant.
+    for (const [command, args] of [["role", ["grant", "project-a", agent, "reader", "--expected-revision", revoked.revision, "--idempotency-key", "k"]],
+      ["role", ["revoke", "project-a", agent, "reader", "--expected-revision", revoked.revision, "--idempotency-key", "k"]],
+      ["admin-role", ["grant", human, "--expected-revision", "0", "--idempotency-key", "k"]], ["admin-role", ["revoke", human, "--expected-revision", "0", "--idempotency-key", "k"]]] as Array<[Command, string[]]>) {
+      expect(await refusal(f, command, args), `${command} ${args.join(" ")}`).toEqual(keyUnavailable);
+    }
+    // Invalid input is the operation's refusal, with no effect.
+    expect(await refusal(f, "role", ["grant", "project-a", agent, "admin", "--expected-revision", revoked.revision])).toMatchObject({ category: "invalid_request", status: 400, effect: "not_started" });
+    expect(await refusal(f, "role", ["grant", "project-a", agent, "reader", "--expected-revision", "ABC"])).toMatchObject({ category: "invalid_request", status: 400, effect: "not_started" });
+    expect(await refusal(f, "role", ["list", "project-a", "--limit", "21"])).toMatchObject({ category: "invalid_request", status: 400, effect: null });
+    expect(await refusal(f, "role", ["list", "../x"])).toMatchObject({ category: "invalid_request", status: 400, effect: null });
+    expect(f.lines).toEqual([]);
+    vi.restoreAllMocks();
+    expect(await rows(f)).toEqual(after);
+    expect(after.records).toEqual([]);
+    expect(after.grants).toEqual([]);
+    expect(seen.open.mock.calls.length).toBeGreaterThan(0);
+    expect(usage).not.toHaveBeenCalled();
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it.each(["open", "token"])("offline %s: every valid role command answers accounts_not_enabled with no effect; input and key refusals come first", async mode => {
+    const f = fixture(mode);
+    seed(f);
+    const before = await rows(f);
+    expect(await refusal(f, "role", ["list", "project-a"])).toEqual(notEnabled(null));
+    for (const [command, args] of [["role", ["grant", "project-a", "acc-1", "reader", "--expected-revision", "0"]], ["role", ["revoke", "project-a", "acc-1", "reader", "--expected-revision", "0"]],
+      ["admin-role", ["grant", "acc-1", "--expected-revision", "0"]], ["admin-role", ["revoke", "acc-1", "--expected-revision", "0"]]] as Array<[Command, string[]]>) {
+      expect(await refusal(f, command, args), `${command} ${args.join(" ")}`).toEqual(notEnabled("not_started"));
+    }
+    expect(await refusal(f, "role", ["grant", "project-a", "acc-1", "reader", "--expected-revision", "0", "--idempotency-key", "k"])).toEqual(keyUnavailable);
+    expect(await refusal(f, "admin-role", ["grant", "acc-1", "--expected-revision", "zz"])).toMatchObject({ category: "invalid_request", status: 400, effect: "not_started" });
+    expect(await refusal(f, "role", ["list", "project-a", "--limit", "21"])).toMatchObject({ category: "invalid_request", status: 400, effect: null });
+    expect(f.lines).toEqual([]);
+    expect(await rows(f)).toEqual(before);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("through the private socket in better-auth: the key is the header, a replay is the same DTO, a changed request conflicts, and nothing runs offline", async () => {
+    const f = fixture("better-auth");
+    seed(f);
+    const agent = (await account(f, ["create", "agent"])).account.accountId;
+    const store = await controller(f, "better-auth");
+    const seen = observe();
+    const { revision } = await run(f, "role", ["list", "project-a"]);
+    const granted = await run(f, "role", ["grant", "project-a", agent, "reader", "--expected-revision", revision, "--idempotency-key", "g-1"]);
+    expect(granted).toMatchObject({ projectId: "project-a", accountId: agent, role: "reader", granted: true, changed: true });
+    // The replay is the retained answer, not a second evaluation against the moved revision.
+    expect(await run(f, "role", ["grant", "project-a", agent, "reader", "--expected-revision", revision, "--idempotency-key", "g-1"])).toEqual(granted);
+    expect(await refusal(f, "role", ["grant", "project-a", agent, "operator", "--expected-revision", revision, "--idempotency-key", "g-1"]))
+      .toEqual({ category: "conflict", status: 409, reason: "idempotency_conflict", retry: "none", effect: "not_started" });
+    // Unkeyed, the same request at the old revision is now stale.
+    expect(await refusal(f, "role", ["grant", "project-a", agent, "reader", "--expected-revision", revision]))
+      .toMatchObject({ category: "conflict", status: 409, reason: "role_revision_conflict", effect: "not_started" });
+    expect((await run(f, "role", ["list", "project-a"])).items).toEqual([{ accountId: agent, kind: "agent", status: "active", roles: ["reader"] }]);
+    const revoked = await run(f, "role", ["revoke", "project-a", agent, "reader", "--expected-revision", granted.revision, "--idempotency-key", "r-1"]);
+    expect(revoked).toMatchObject({ granted: false, changed: true });
+    expect(await refusal(f, "role", ["revoke", "project-a", agent, "reader", "--expected-revision", granted.revision, "--idempotency-key", "bad key"]))
+      .toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+    expect(f.lines).toEqual([]);
+    expect(seen.opened).toHaveLength(0);
+    const state = await rows(f, store);
+    expect(state.records).toEqual(["g-1 operator completed", "r-1 operator completed"]);
+    expect(state.grants).toEqual([]);
+  });
+
+  it("through the private socket in token mode: every role command answers accounts_not_enabled", async () => {
+    const f = fixture("token");
+    seed(f);
+    const store = await controller(f, "token");
+    const before = await rows(f, store);
+    expect(await refusal(f, "role", ["list", "project-a"])).toEqual(notEnabled(null));
+    expect(await refusal(f, "role", ["grant", "project-a", "acc-1", "reader", "--expected-revision", "0", "--idempotency-key", "k"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, "admin-role", ["revoke", "acc-1", "--expected-revision", "0"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, "admin-role", ["grant", "acc-1", "--expected-revision", "0", "--idempotency-key", "bad/key"]))
+      .toEqual({ category: "invalid_request", status: 400, reason: "invalid_idempotency_key", retry: "none", effect: "not_started" });
+    expect(f.lines).toEqual([]);
+    expect(await rows(f, store)).toEqual(before);
+  });
+
+  it("a missing socket is not_started and never an offline fallback", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const seen = observe();
+    for (const [command, args] of [["role", ["list", "p"]], ["role", ["grant", "p", "a", "reader", "--expected-revision", "0"]],
+      ["admin-role", ["revoke", "a", "--expected-revision", "0", "--idempotency-key", "k"]]] as Array<[Command, string[]]>) {
+      expect(await refusal(f, command, args), `${command} ${args.join(" ")}`).toMatchObject({ category: "unavailable", reason: "admin_socket_missing" });
+    }
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it("a malformed or unsafe socket reply is never echoed: reads are admin_invalid_response, writes an unknown outcome", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    let next: { status: number; body: unknown } = { status: 200, body: {} };
+    const requests: Array<{ url: string | undefined; key: string | string[] | undefined; body: string }> = [];
+    const fake = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(chunk as Buffer));
+      request.on("end", () => {
+        requests.push({ url: request.url, key: request.headers["idempotency-key"], body: Buffer.concat(chunks).toString("utf8") });
+        response.writeHead(next.status, { "Content-Type": "application/json" }); response.end(JSON.stringify(next.body));
+      });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    const seen = observe();
+    const revision = "0123456789abcdef0123456789abcdef";
+    const item = (accountId: string) => ({ accountId, kind: "agent", status: "active", roles: ["reader"] });
+    const list = { projectId: "p", revision, items: [item("acc-1"), item("acc-2")], nextCursor: null };
+    const change = { projectId: "p", accountId: "acc-1", role: "reader", granted: true, changed: true, revision };
+    const adminChange = { projectId: null, accountId: "acc-1", role: "admin", granted: false, changed: true, revision };
+    const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+    const invalid = { category: "unavailable", reason: "admin_invalid_response" };
+    const grant = ["grant", "p", "acc-1", "reader", "--expected-revision", "0"], adminRevoke = ["revoke", "acc-1", "--expected-revision", "0"];
+    const cases: ReadonlyArray<[name: string, command: Command, args: string[], status: number, body: unknown, expected: Record<string, unknown>]> = [
+      ["a list with an extra field", "role", ["list", "p"], 200, { ...list, secret: "s3cret-value" }, invalid],
+      ["a list item with a secret", "role", ["list", "p"], 200, { ...list, items: [{ ...item("acc-1"), token: "s3cret-value" }] }, invalid],
+      ["a list with an uppercase revision", "role", ["list", "p"], 200, { ...list, revision: revision.toUpperCase() }, invalid],
+      ["a list with a numeric revision", "role", ["list", "p"], 200, { ...list, revision: 0 }, invalid],
+      ["a list with the admin role", "role", ["list", "p"], 200, { ...list, items: [{ ...item("acc-1"), roles: ["admin"] }] }, invalid],
+      ["a list item with the stored status", "role", ["list", "p"], 200, { ...list, items: [{ ...item("acc-1"), status: "revoked" }] }, invalid],
+      ["a read error with an effect", "role", ["list", "p"], 404, { error: { category: "not_found", status: 404, reason: "x", retry: "none", effect: "committed" } }, invalid],
+      ["a grant with a secret", "role", grant, 200, { ...change, secret: "s3cret-value" }, unknown],
+      ["a grant with a short revision", "role", grant, 200, { ...change, revision: "abc" }, unknown],
+      ["a grant without changed", "role", grant, 200, { projectId: "p", accountId: "acc-1", role: "reader", granted: true, revision }, unknown],
+      ["an admin change with a project", "admin-role", adminRevoke, 200, { ...adminChange, projectId: "p" }, unknown],
+      ["an admin change of a project role", "admin-role", adminRevoke, 200, { ...adminChange, role: "maintainer" }, unknown],
+      ["a write error with an extra field", "admin-role", adminRevoke, 409, { error: { category: "conflict", status: 409, reason: "role_revision_conflict", retry: "none", effect: "not_started", detail: "s3cret-value" } }, unknown],
+      ["a write error whose status is not its category's", "role", grant, 500, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started" } }, unknown],
+    ];
+    for (const [name, command, args, status, body, expected] of cases) {
+      next = { status, body };
+      const error = await refusal(f, command, args);
+      expect(error, name).toMatchObject(expected);
+      expect(JSON.stringify(error), name).not.toContain("s3cret");
+    }
+    expect(f.lines).toEqual([]);
+    // The exact released DTOs pass, unchanged, each on its own path with its own input and key.
+    requests.length = 0;
+    for (const [command, args, body] of [["role", ["list", "p", "--limit", "2"], { ...list, nextCursor: "acc-2" }], ["role", [...grant, "--idempotency-key", "g-1"], change],
+      ["admin-role", adminRevoke, adminChange]] as Array<[Command, string[], unknown]>) {
+      next = { status: 200, body };
+      expect(await run(f, command, args)).toEqual(body);
+    }
+    expect(requests.map(each => [each.url, each.key, JSON.parse(each.body)])).toEqual([
+      ["/api/operations/role.list", undefined, { projectId: "p", limit: 2 }],
+      ["/api/operations/role.grant", "g-1", { projectId: "p", accountId: "acc-1", role: "reader", expectedRevision: "0" }],
+      ["/api/operations/admin_role.revoke", undefined, { accountId: "acc-1", expectedRevision: "0" }],
+    ]);
+    // A controller's exact refusal is decoded as it was sent.
+    const conflict = { category: "conflict", status: 409, reason: "role_revision_conflict", retry: "none", effect: "not_started" };
+    next = { status: 409, body: { error: conflict } };
+    expect(await refusal(f, "role", grant)).toEqual(conflict);
+    next = { status: 503, body: { error: notEnabled(null) } };
+    expect(await refusal(f, "role", ["list", "p"])).toEqual(notEnabled(null));
+    expect(seen.opened).toHaveLength(0);
+  });
+
+  it("a socket timeout after a write was submitted is an unknown outcome, never an offline fallback", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const silent = createServer(request => { request.resume(); });
+    await new Promise<void>(resolve => silent.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { silent.closeAllConnections(); return new Promise<void>(resolve => silent.close(() => resolve())); });
+    const seen = observe();
+    const { output } = io(f);
+    for (const [command, args] of [["role", ["revoke", "p", "a", "reader", "--expected-revision", "0"]], ["admin-role", ["grant", "a", "--expected-revision", "0"]]] as Array<[Command, string[]]>) {
+      await expect(runRoleCommand(command, [...args, ...dirs(f)], output, 300))
+        .rejects.toMatchObject({ error: { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" } });
+    }
     expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
   });
 });

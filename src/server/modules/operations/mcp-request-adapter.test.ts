@@ -119,10 +119,11 @@ async function exactNegative(assertion: string, observed: unknown, expected: unk
 describe("request-scoped MCP adapter", () => {
   it.each(["open", "token", "better-auth"])("%s: real SDK sequential initialize, notification, list and call, with no usage writer", async mode => {
     const f = await fixture(mode), client = await f.client(f.credential);
-    // M†: the account tools are listed for full authority (open and token) and never for an agent (better-auth).
+    // M†: the account and role tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual([...(full ? ["account_create", "account_disable", "account_get", "account_list"] : []),
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? ["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke",
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]
+      : ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toMatchObject({ mode, listener: "mcp", actor: { kind: mode === "better-auth" ? "agent" : "installation", accountId: mode === "better-auth" ? "agent" : null } });
     expect(f.minted).toHaveBeenCalledTimes(4);
@@ -227,8 +228,8 @@ describe("request-scoped MCP adapter", () => {
     expect(Buffer.byteLength(JSON.stringify(http.body))).toBeLessThanOrEqual(MAX_DESCRIBED_BYTES);
     // initialize and notification use the same release witness as tools/call.
     const client = await f.client();
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["account_create", "account_disable", "account_get", "account_list",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke",
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     const sent = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, "send");
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toEqual(dto);

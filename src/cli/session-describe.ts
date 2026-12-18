@@ -13,7 +13,7 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isReleasedAccountResult, OperationError, publicError, releaseError, sessionDescribe,
+  isReleasedAccountResult, isReleasedRoleResult, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, projectPermissions, retryDispositions,
@@ -418,7 +418,7 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: "knowledge.create_thread" | "account.create" | "account.disable";
+  operation: "knowledge.create_thread" | "account.create" | "account.disable" | RoleMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -586,6 +586,116 @@ export async function runAccountCommand(args: string[], output: ThreadsCreateOut
     return;
   }
   await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
+    const registered = runtime.registry.get(operation);
+    if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
+    return runtime.runner.readRelease(registered, context, input, options);
+  } }, paths, output.write);
+}
+
+// role list, grant and revoke; admin-role grant and revoke (D3-1b) ----------
+
+const ROLE_USAGE = "Usage: role list PROJECT_ID [--limit N] [--cursor ACCOUNT_ID]"
+  + " | role grant|revoke PROJECT_ID ACCOUNT_ID ROLE --expected-revision REV [--idempotency-key KEY]"
+  + " | admin-role grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
+type RoleMutationId = "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke";
+export type RoleCommandOperation = "role.list" | RoleMutationId;
+/** Per command and verb: the positional names, in order, and the flags beyond the two path options. */
+const ROLE_VERBS: Readonly<Record<"role" | "admin-role", Readonly<Record<string, { operation: RoleCommandOperation; positional: readonly string[]; flags: readonly string[] }>>>> = Object.freeze({
+  role: Object.freeze({
+    list: Object.freeze({ operation: "role.list" as const, positional: Object.freeze(["projectId"]), flags: Object.freeze(["--limit", "--cursor"]) }),
+    grant: Object.freeze({ operation: "role.grant" as const, positional: Object.freeze(["projectId", "accountId", "role"]), flags: Object.freeze(["--expected-revision", "--idempotency-key"]) }),
+    revoke: Object.freeze({ operation: "role.revoke" as const, positional: Object.freeze(["projectId", "accountId", "role"]), flags: Object.freeze(["--expected-revision", "--idempotency-key"]) }),
+  }),
+  "admin-role": Object.freeze({
+    grant: Object.freeze({ operation: "admin_role.grant" as const, positional: Object.freeze(["accountId"]), flags: Object.freeze(["--expected-revision", "--idempotency-key"]) }),
+    revoke: Object.freeze({ operation: "admin_role.revoke" as const, positional: Object.freeze(["accountId"]), flags: Object.freeze(["--expected-revision", "--idempotency-key"]) }),
+  }),
+});
+
+export interface RoleCommand {
+  operation: RoleCommandOperation;
+  input: Record<string, unknown>;
+  idempotencyKey?: string; dataDir?: string; stateDir?: string;
+}
+
+/**
+ * The arguments after `role` or `admin-role`. The verb's positional values
+ * come first, none starting with `--`; every flag then takes exactly the next
+ * argument as its value, verbatim. A flag given twice, an unknown flag, a flag
+ * of another verb, a missing value or a mutation without
+ * `--expected-revision` is a usage error. `--limit` is 1 to 3 digits; every
+ * other value (IDs, the role, the revision, the key) is validated by the
+ * operation itself on every path.
+ */
+export function parseRoleCommand(command: "role" | "admin-role", args: string[]): RoleCommand {
+  const usage = () => new Error(ROLE_USAGE);
+  const verbs = ROLE_VERBS[command];
+  const [verb, ...rest] = args;
+  if (!verbs || verb === undefined || !Object.prototype.hasOwnProperty.call(verbs, verb)) throw usage();
+  const shape = verbs[verb]!;
+  const input: Record<string, unknown> = {};
+  for (const name of shape.positional) {
+    const value = rest.shift();
+    if (value === undefined || value.startsWith("--")) throw usage();
+    input[name] = value;
+  }
+  if (rest.length % 2 !== 0) throw usage();
+  const allowed = [...shape.flags, "--data-dir", "--state-dir"];
+  const values = new Map<string, string>();
+  for (let index = 0; index < rest.length; index += 2) {
+    const flag = rest[index]!, value = rest[index + 1]!;
+    if (!allowed.includes(flag) || values.has(flag)) throw usage();
+    values.set(flag, value);
+  }
+  if (shape.operation === "role.list") {
+    const limit = values.get("--limit"), cursor = values.get("--cursor");
+    if (limit !== undefined) {
+      if (!/^[0-9]{1,3}$/.test(limit)) throw usage();
+      input.limit = Number(limit);
+    }
+    if (cursor !== undefined) input.cursor = cursor;
+  } else {
+    const revision = values.get("--expected-revision");
+    if (revision === undefined) throw usage();
+    input.expectedRevision = revision;
+  }
+  return {
+    operation: shape.operation, input,
+    ...(values.has("--idempotency-key") ? { idempotencyKey: values.get("--idempotency-key")! } : {}),
+    ...(values.has("--data-dir") ? { dataDir: values.get("--data-dir")! } : {}),
+    ...(values.has("--state-dir") ? { stateDir: values.get("--state-dir")! } : {}),
+  };
+}
+
+/** Whether `args` (after `role` or `admin-role`) name a mutation, so its output reports a failed write as committed. */
+export function isRoleMutation(command: "role" | "admin-role", args: readonly string[]): boolean {
+  return (command === "role" || command === "admin-role") && (args[0] === "grant" || args[0] === "revoke");
+}
+
+/**
+ * `role list|grant|revoke` and `admin-role grant|revoke`, lock-first like
+ * `account`: the private socket while a controller owns the lock, otherwise
+ * the offline store under the held lock. No credential is read, accepted or
+ * sent. A socket reply is accepted only as exactly a DTO the operation
+ * releases (the role projections' own validation) or an exact public error,
+ * and is never echoed otherwise. Once a mutation was submitted to the socket,
+ * a broken connection or a timeout is an unknown outcome and nothing falls
+ * back to offline execution. Outside better-auth mode a valid request answers
+ * `unavailable`/`accounts_not_enabled` on every path. Input and key refusals
+ * come first in every mode: offline, where nothing is retained, a key is
+ * refused as `idempotency_unavailable` before any effect.
+ */
+export async function runRoleCommand(command: "role" | "admin-role", args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
+  const parsed = parseRoleCommand(command, args);
+  const paths = resolveAppPaths(parsed.dataDir, parsed.stateDir);
+  const { operation, input } = parsed;
+  const success: Validator = value => isReleasedRoleResult(operation, value);
+  if (operation !== "role.list") {
+    await runLockFirstMutation({ operation, input, key: parsed.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    return;
+  }
+  // A read retains nothing: a key is a usage error before anything is submitted.
+  await runLockFirstRead({ path: "/api/operations/role.list", input, success, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return runtime.runner.readRelease(registered, context, input, options);

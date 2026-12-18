@@ -44,7 +44,11 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list"];
+/** The other M† tools (D3-1b role administration), listed in the registry's order around the account tools. */
+const ADMIN_ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke"], ROLE_TOOLS = ["role_grant", "role_list", "role_revoke"];
 const OTHER_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/** Every tool a full-authority caller sees, in the registry's order. */
+const FULL_TOOLS = [...ACCOUNT_TOOLS, ...ADMIN_ROLE_TOOLS, ...OTHER_TOOLS.slice(0, 4), ...ROLE_TOOLS, ...OTHER_TOOLS.slice(4)];
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
 type Listener = "api" | "unix" | "worker";
@@ -162,12 +166,13 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
-  it("declares one M† descriptor per account operation, in the registry's order, and nothing else is M†", async () => {
+  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the role tools", async () => {
     const w = await world("open");
     expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(w.composed.registry.idsOn("mcp"));
-    expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ACCOUNT_OPERATION_IDS]);
+    expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
+      .toEqual([...ACCOUNT_OPERATION_IDS, "admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);
-    expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual([...ACCOUNT_TOOLS, ...OTHER_TOOLS]);
+    expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);
     expect(operationsMcpCatalogue(false).map(tool => tool.name)).toEqual(OTHER_TOOLS);
     for (const id of ACCOUNT_OPERATION_IDS) {
       const tool = OPERATIONS_MCP_TOOLS.find(each => each.operation === id)!;
@@ -202,7 +207,7 @@ describe("account operations outside better-auth mode (OPEN-19)", () => {
   it.each(["open", "token"] as const)("%s: the full-authority caller sees the M† tools and every transport answers accounts_not_enabled, keyed or not, with no record", async mode => {
     const w = await world(mode), secret = mode === "token" ? w.f.installationSecret : undefined;
     const before = { principals: await w.principals(), usage: await w.usage() };
-    expect((await (await w.client(secret)).listTools()).tools.map(tool => tool.name)).toEqual([...ACCOUNT_TOOLS, ...OTHER_TOOLS]);
+    expect((await (await w.client(secret)).listTools()).tools.map(tool => tool.name)).toEqual(FULL_TOOLS);
     for (const id of ACCOUNT_OPERATION_IDS) {
       const effect = mutation(id) ? "not_started" : null;
       for (const listener of ["api", "unix"] as const) {

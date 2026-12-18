@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, JSONRPCRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
-import { ACCOUNT_LIST_LIMIT, type PublicOperationError } from "@/shared/contracts/operations";
+import { ACCOUNT_LIST_LIMIT, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
@@ -27,6 +27,11 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
 const ACCOUNT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
 const ACCOUNTS_NOTE = "Listed for full authority only. Account administration acts on better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
+/** A role revision: `0` before any change, otherwise 32 lowercase hexadecimal digits. */
+const REVISION_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^(?:0|[0-9a-f]{32})$",
+  description: "The revision read last (role_list, or account_get's adminRevision); a changed revision is refused as role_revision_conflict." });
+const PROJECT_ROLE_SCHEMA = Object.freeze({ type: "string" as const, enum: projectRoles });
+const ROLES_NOTE = "Listed for full authority only. Roles are held by better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
 /**
  * Explicit descriptors, sorted by operation ID and checked against
  * registry.idsOn("mcp") in conformance. The schema only advertises the input;
@@ -68,6 +73,18 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
     }) }),
   }),
   Object.freeze({
+    name: "admin_role_grant", operation: "admin_role.grant", fullAuthorityOnly: true as const,
+    description: `Grant the installation admin role to a human account at the expected revision. Requires installation accounts:manage and a fresh login; a project roles:manage never suffices; humans only. ${ROLES_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId", "expectedRevision"]),
+      properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA, expectedRevision: REVISION_SCHEMA, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
+  }),
+  Object.freeze({
+    name: "admin_role_revoke", operation: "admin_role.revoke", fullAuthorityOnly: true as const,
+    description: `Revoke the installation admin role of an account at the expected revision. The last admin is refused except for the local operator. Requires installation accounts:manage and a fresh login; humans only. ${ROLES_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId", "expectedRevision"]),
+      properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA, expectedRevision: REVISION_SCHEMA, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
+  }),
+  Object.freeze({
     name: "knowledge_create_thread", operation: "knowledge.create_thread",
     description: "Create a Knowledge thread in a project. title and body are trimmed: 1 to 200 and 1 to 65536 UTF-8 bytes. Requires knowledge:write and knowledge:read on the project; an archived project refuses. Refusals are JSON-RPC errors whose data is the public error. Without idempotencyKey, repeating an uncertain call can create a second thread.",
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId", "title", "body"]),
@@ -97,6 +114,29 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
     description: "Discover the Git worktrees of each registration of one project. Every call discovers.",
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId"]),
       properties: Object.freeze({ projectId: PROJECT_ID_SCHEMA }) }),
+  }),
+  Object.freeze({
+    name: "role_grant", operation: "role.grant", fullAuthorityOnly: true as const,
+    description: `Grant one project role to an account at the project's expected revision. Requires roles:manage on the project and a fresh login; humans only. ${ROLES_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId", "accountId", "role", "expectedRevision"]),
+      properties: Object.freeze({ projectId: PROJECT_ID_SCHEMA, accountId: ACCOUNT_ID_SCHEMA, role: PROJECT_ROLE_SCHEMA, expectedRevision: REVISION_SCHEMA,
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
+  }),
+  Object.freeze({
+    name: "role_list", operation: "role.list", fullAuthorityOnly: true as const,
+    description: `List the accounts holding roles on one project with its revision, in account ID order, at most ${ROLE_LIST_LIMIT} per page; pass nextCursor as cursor. Requires roles:manage on the project; humans only. ${ROLES_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId"]), properties: Object.freeze({
+      projectId: PROJECT_ID_SCHEMA,
+      limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: ROLE_LIST_LIMIT }),
+      cursor: ACCOUNT_ID_SCHEMA,
+    }) }),
+  }),
+  Object.freeze({
+    name: "role_revoke", operation: "role.revoke", fullAuthorityOnly: true as const,
+    description: `Revoke one project role of an account at the project's expected revision. Requires roles:manage on the project and a fresh login; humans only. ${ROLES_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId", "accountId", "role", "expectedRevision"]),
+      properties: Object.freeze({ projectId: PROJECT_ID_SCHEMA, accountId: ACCOUNT_ID_SCHEMA, role: PROJECT_ROLE_SCHEMA, expectedRevision: REVISION_SCHEMA,
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
   }),
   Object.freeze({
     name: "session_describe", operation: "session.describe", description: "Describe your current authority.",
