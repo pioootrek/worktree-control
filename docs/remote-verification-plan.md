@@ -1,11 +1,17 @@
 ---
 audience: "owner, contributors, and coding agents"
-last_reviewed: "2026-10-26"
+last_reviewed: "2026-12-18"
 source_of_truth: "remote verification and worker direction from the owner discussion on 2026-09-05"
 status: "active"
 ---
 
 # Remote verification of pushed commits
+
+**Integration branch limitation (D3-1a).** The worker recovery commands
+below still require an owner session. After [owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch),
+the controller refuses recovery inspection and reconciliation, including
+for the local operator. D3-12 will replace that authorization path. The
+historical crash and reboot results below apply to their recorded builds.
 
 ## Implementation status, 2026-10-26
 

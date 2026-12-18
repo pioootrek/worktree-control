@@ -1,5 +1,10 @@
 # Full CLI crash and reboot acceptance
 
+**Do not run this procedure on the D3-1a integration build.** It depends on
+an owner session for worker recovery. That session has been retired and
+both inspection and reconciliation are unavailable pending D3-12. The
+procedure deliberately leaves an uncertain worker installation on disk.
+
 This runbook covers the recovery gate in
 [the remote verification plan](../docs/remote-verification-plan.md). Its baseline
 is `c981669dc7758ada8c1ff1daca0d7592351cd5bc`. The parent owns execution and

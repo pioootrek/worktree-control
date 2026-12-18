@@ -1,16 +1,22 @@
 ---
 audience: "owner, backend contributors, and coding agents"
-last_reviewed: "2026-10-27"
+last_reviewed: "2026-12-18"
 source_of_truth: "implemented DEV vault operations, dashboard owner workflow and security limits"
 status: "active"
 ---
 
 # DEV environment vault
 
-The [authorization contract](authorization-contract.md) is the accepted
-target for vault access: in the next breaking release access follows the
-`secrets` role, and the request and approval flow and the signed owner proof
-below are removed. Until that release the boundaries below apply.
+**Integration branch limitation (D3-1a).** The owner workflow below applies
+to the released controller. After [owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch),
+the integration build refuses owner imports, updates, approvals, rejections,
+revocations, listing, audit, request inspection and signed owner reads.
+An installation token, a provider login or a signature alone cannot restore
+that access. Agent operations still require their existing authorization.
+
+The [authorization contract](authorization-contract.md) assigns future
+Vault access to the `secrets` role. D3-9 will replace the request and
+approval flow and signed owner proof.
 
 The vault stores encrypted DEV environment profiles and supports explicit
 owner approval of agent requests from the CLI or the dashboard **DEV vault**
