@@ -2395,16 +2395,17 @@ as in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 Do not issue credentials or grants before the apply: it revokes them.
 
-Afterwards nobody has access until it is set up again. In `token` mode, create
-a new installation token, reconfigure every client and issue agent credentials
-again. New credentials reach no project by themselves: recreate the project
-grants, roles, delegations and memberships that resume revoked. In account
-mode, users cannot set a password themselves, because passwords and sessions
-are gone. Restore the provider configuration first. Then the owner runs
-`auth provider recover` from the CLI for the owner account and for each human
-that should return, as described in
-[Protected operator workflow](#protected-operator-workflow), and each of them
-enrols a second factor again.
+After the explicit upgrade, restore access deliberately. In `token` mode,
+generate a new installation token and update the clients that use it.
+Agent token administration requires `better-auth`.
+
+For account mode, restore the provider configuration. The local operator
+can [appoint an administrator](#appoint-an-installation-administrator)
+and use [provider recovery](#protected-operator-workflow) for each returning
+human. Each person must enroll a second factor again. For each returning
+agent, [issue a new token](#manage-agent-tokens-integration-branch).
+The token alone gives no access to projects. Review and
+[grant the required roles](#manage-roles-integration-branch) separately.
 
 A publication failure can leave the process running but unable to serve
 protected reads or writes (`security_fence_pending`). Freeing space does

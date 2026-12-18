@@ -184,6 +184,11 @@ in both installed baselines.
 - `leaks` records scans of the database, WAL, database copy, retained
   results, audit events and controller output. No delivered token or secret
   part may appear there or in the report.
+- For `public-0.1.1`, check both entries in `restored`. After restoring
+  into an existing installation and into an empty one, the operator issues
+  a new agent token in account mode. With that token, the agent must
+  authenticate but receive `knowledge_forbidden` for the restored task.
+  Revocation must leave the agent with no active token.
 
 A signed-in administrator grants `operator` on one project. The same agent
 token must authorize `knowledge.create_thread` and its replay. After the
@@ -193,8 +198,8 @@ unchanged. A direct grant-table insert would bypass the operation and
 cannot establish this result.
 
 The harness also exercises runtime diagnostics as the installation in token
-mode. It checks refusal of runtime sponsorship and disables a disposable
-agent while its MCP client is connected.
+mode. It checks that the retired runtime credential commands are unavailable
+and disables a disposable agent while its MCP client is connected.
 
 On the integration branch, `evidence.operatorProvenance` records the
 reserved author checks, upgrade decisions to create or retain the row,
