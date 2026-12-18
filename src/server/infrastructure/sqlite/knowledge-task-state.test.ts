@@ -5,6 +5,8 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
+import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeAttachmentService, KnowledgeService } from "@/server/modules/knowledge";
 import { parseKnowledgeProjectSnapshot } from "@/server/modules/knowledge/project-transfer-schema";
@@ -25,16 +27,11 @@ function setup() {
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "state.sqlite3");
   const store = new SqliteStateStore(path); cleanups.push(() => store.close());
-  const identity = new IdentityService(store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-  const project = identity.createKnowledgeProject({ name: "State" }, owner);
-  identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:approve", "attachments:read", "attachments:write"] }, owner);
-  const agentPrincipal = identity.createAgent(owner);
-  identity.setKnowledgeGrant({ principalId: agentPrincipal.id, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"] }, owner);
-  const agent = identity.authenticateBearer(identity.issueAgentToken({ principalId: agentPrincipal.id, label: "test" }, owner).token);
-  const reader = identity.createAgent(owner);
-  identity.setKnowledgeGrant({ principalId: reader.id, projectId: project.id, permissions: ["knowledge:read"] }, owner);
-  const readOnly = identity.authenticateBearer(identity.issueAgentToken({ principalId: reader.id, label: "reader" }, owner).token);
+  // The installation token is the approver whose consent counts; the scoped agents cannot approve.
+  const accounts = tokenModeIdentity(store), { identity, installation } = accounts;
+  const project = identity.createKnowledgeProject({ name: "State" }, installation);
+  const agent = scopedAgent(store, accounts, { id: "state-agent", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"], label: "test" }).actor;
+  const readOnly = scopedAgent(store, accounts, { id: "state-reader", projectId: project.id, permissions: ["knowledge:read"], label: "reader" }).actor;
   const changed = vi.fn();
   let tick = 0;
   const clock = () => new Date(Date.parse(at) + 1000 * ++tick).toISOString();
@@ -45,7 +42,7 @@ function setup() {
   const current = () => call<KnowledgeTask>("task", { taskId: task.id });
   const write = (state: TaskStateInput, extra: Record<string, unknown> = {}, who = agent) =>
     call<KnowledgeMutationResult<{ task: KnowledgeTask; state: TaskCurrentState }>>("update_task_state", { taskId: task.id, expectedRevision: current().revision, idempotencyKey: `state-${current().revision}`, state, ...extra }, who);
-  return { path, store, identity, owner, agent, readOnly, project, service, changed, call, task, read, current, write };
+  return { path, store, identity, authentication: accounts.authentication, installation, agent, readOnly, project, service, changed, call, task, read, current, write };
 }
 
 function mergedNotDeployed(evidence: string[] = []): TaskStateInput & { blockers: Extract<TaskStateInput["blockers"], unknown[]> } {
@@ -115,9 +112,9 @@ describe("task current state", () => {
     const reply = f.call<KnowledgeMutationResult<KnowledgeReply>>("create_reply", { threadId: thread.id, body: "Verified result", idempotencyKey: "reply" }).value;
     f.write({ ...mergedNotDeployed(), outcome: { known: true, text: "Result", sources: [{ kind: "reply", id: reply.id, revision: reply.revision }] } });
     expect(f.read(f.readOnly).replyThreadIds).toEqual({ [reply.id]: thread.id });
-    const otherProject = f.identity.createKnowledgeProject({ name: "Other project" }, f.owner);
-    f.identity.setKnowledgeGrant({ principalId: f.owner.principalId, projectId: otherProject.id, permissions: ["knowledge:read"] }, f.owner);
-    expect(() => f.service.execute({ operation: "task_state", input: { projectId: otherProject.id, taskId: f.task.id } }, f.owner))
+    const otherProject = f.identity.createKnowledgeProject({ name: "Other project" }, f.installation);
+    f.identity.setKnowledgeGrant({ principalId: f.readOnly.principalId, projectId: otherProject.id, permissions: ["knowledge:read"] }, f.installation);
+    expect(() => f.service.execute({ operation: "task_state", input: { projectId: otherProject.id, taskId: f.task.id } }, f.readOnly))
       .toThrowError(expect.objectContaining({ code: "not_found" }));
   });
 
@@ -174,7 +171,7 @@ describe("task current state", () => {
     f.call("create_reply", { threadId: thread.id, body: "Later reply", idempotencyKey: "reply" });
     f.call("create_attachment", { recordKind: "task", recordId: derived.id, filename: "late.txt", mediaType: "text/plain", dataBase64: Buffer.from("late").toString("base64"), idempotencyKey: "late" });
     const replacement = f.call<KnowledgeMutationResult<KnowledgeMemory>>("create_memory", { title: "Date format", body: "ISO with zone", category: "decision", tags: [], legacyId: null, sources: [{ kind: "thread", id: thread.id, revision: 1 }], idempotencyKey: "replacement" }).value;
-    f.call("supersede_memory", { memoryId: finding.id, expectedRevision: finding.revision, replacementId: replacement.id, replacementRevision: replacement.revision, idempotencyKey: "supersede" }, f.owner);
+    f.call("supersede_memory", { memoryId: finding.id, expectedRevision: finding.revision, replacementId: replacement.id, replacementRevision: replacement.revision, idempotencyKey: "supersede" }, f.installation);
 
     const view = read();
     expect(view.assessment.changes).toEqual({ taskRevisions: 1, statusChanged: true, descriptionChanged: true, memoriesChanged: 1, attachmentsAdded: 1, repliesAdded: 1, staleSources: 0, inactiveSources: 1 });
@@ -195,13 +192,33 @@ describe("task current state", () => {
     expect(f.read().assessment.findings.map(item => item.code)).toContain("consent_missing");
     expect(() => f.call("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "agent-approve" })).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
 
-    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve" }, f.owner).value;
-    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "owner_session" });
+    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve" }, f.installation).value;
+    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "installation_token" });
     // The approval advances the memory revision without changing the cited decision.
     expect(f.read().assessment.findings).toEqual([]);
 
-    f.call("update_memory", { memoryId: decision.id, expectedRevision: approved.revision, idempotencyKey: "edit-decision", title: "Header variant B", body: "Use variant B with BOM", category: "decision", tags: [], legacyId: null, sources: [chat] }, f.owner);
+    f.call("update_memory", { memoryId: decision.id, expectedRevision: approved.revision, idempotencyKey: "edit-decision", title: "Header variant B", body: "Use variant B with BOM", category: "decision", tags: [], legacyId: null, sources: [chat] }, f.installation);
     expect(f.read().assessment).toMatchObject({ ownerConsent: "approval_invalidated" });
+  });
+
+  it("does not count an anonymous open-mode approval as owner consent", () => {
+    const f = setup();
+    const chat = { kind: "external" as const, label: "Owner conversation", url: "https://example.invalid/chat" };
+    const decision = f.call<KnowledgeMutationResult<KnowledgeMemory>>("create_memory", { title: "Header variant B", body: "Use variant B", category: "decision", tags: [], legacyId: null, sources: [chat], idempotencyKey: "decision" }).value;
+    const state = mergedNotDeployed();
+    state.ownerDecision = { state: "recorded", decisionRef: { id: decision.id, revision: decision.revision } };
+    f.write(state);
+    // The same installation restarted in open mode: every caller is the anonymous installation.
+    f.authentication.setMode("open", "test");
+    const open = new AuthenticationService(f.store), anonymous = open.anonymousInstallation()!;
+    expect(anonymous).toMatchObject({ principalKind: "installation", authenticationMethod: "none" });
+    const approved = new KnowledgeService(f.store, new IdentityService(f.store, undefined, undefined, undefined, open))
+      .execute({ operation: "approve_memory", input: { projectId: f.project.id, memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "open-approve" } }, anonymous) as KnowledgeMutationResult<KnowledgeMemory>;
+    expect(approved.value.approval).toMatchObject({ revision: decision.revision + 1, principalId: anonymous.principalId });
+    state.ownerDecision = { state: "recorded", decisionRef: { id: decision.id, revision: approved.value.revision } };
+    f.write(state);
+    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod: "none" });
+    expect(f.read().assessment.findings.map(item => item.code)).toContain("consent_method_not_accepted");
   });
 
   it.each([false, true])("does not reuse approval of edited decision text (previously approved: %s)", previouslyApproved => {
@@ -212,10 +229,10 @@ describe("task current state", () => {
     state.ownerDecision = { state: "recorded", decisionRef: { id: decision.id, revision: decision.revision } };
     f.write(state);
     const beforeEdit = previouslyApproved
-      ? f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve-original" }, f.owner).value
+      ? f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve-original" }, f.installation).value
       : decision;
-    const edited = f.call<KnowledgeMutationResult<KnowledgeMemory>>("update_memory", { memoryId: decision.id, expectedRevision: beforeEdit.revision, idempotencyKey: "edit-decision", title: "Header variant", body: "Use variant B", category: "decision", tags: [], legacyId: null, sources: [chat] }, f.owner).value;
-    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: edited.revision, idempotencyKey: "approve-edited" }, f.owner).value;
+    const edited = f.call<KnowledgeMutationResult<KnowledgeMemory>>("update_memory", { memoryId: decision.id, expectedRevision: beforeEdit.revision, idempotencyKey: "edit-decision", title: "Header variant", body: "Use variant B", category: "decision", tags: [], legacyId: null, sources: [chat] }, f.installation).value;
+    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: edited.revision, idempotencyKey: "approve-edited" }, f.installation).value;
 
     expect(f.read().assessment).toMatchObject({ ownerConsent: "approval_invalidated", approvalMethod: null, changes: { staleSources: 1 } });
     expect(f.read().assessment.findings.map(finding => finding.code)).toEqual(["source_stale", "consent_missing"]);
@@ -223,7 +240,7 @@ describe("task current state", () => {
 
     state.ownerDecision = { state: "recorded", decisionRef: { id: decision.id, revision: approved.revision } };
     f.write(state);
-    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "owner_session", findings: [] });
+    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "installation_token", findings: [] });
   });
 
   it("replaces an unreadable stored state and keeps the raw text in history", () => {
@@ -252,8 +269,8 @@ describe("task current state", () => {
     expect(f.current().revision).toBe(cited + 2);
     expect(f.read().assessment).toMatchObject({ ownerConsent: "proposal_only" });
 
-    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve" }, f.owner).value;
-    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "owner_session", findings: [] });
+    const approved = f.call<KnowledgeMutationResult<KnowledgeMemory>>("approve_memory", { memoryId: decision.id, expectedRevision: decision.revision, idempotencyKey: "approve" }, f.installation).value;
+    expect(f.read().assessment).toMatchObject({ ownerConsent: "approved", approvalMethod: "installation_token", findings: [] });
     // A new write cites the current revision; the approval-only revision is not reported as stale before that.
     state.ownerDecision = { state: "recorded", decisionRef: { id: decision.id, revision: approved.revision } };
 
@@ -261,7 +278,7 @@ describe("task current state", () => {
     const task = f.current();
     f.call("update_task", { taskId: task.id, expectedRevision: task.revision, idempotencyKey: "edit", title: task.title, description: "Changed scope", priority: task.priority, status: task.status });
     f.write(state);
-    expect(() => f.call("approve_memory", { memoryId: proposal.id, expectedRevision: proposal.revision, idempotencyKey: "approve-proposal" }, f.owner))
+    expect(() => f.call("approve_memory", { memoryId: proposal.id, expectedRevision: proposal.revision, idempotencyKey: "approve-proposal" }, f.installation))
       .toThrowError(expect.objectContaining({ code: "revision_conflict" }));
   });
 

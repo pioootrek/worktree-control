@@ -15,6 +15,7 @@ import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { calculateHubImportPlanHash, executeHubImport, exportKnowledgeProject, importKnowledgeProject, KnowledgeService, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./sqlite-state-store";
+import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { KnowledgeQueries, replyReadSql } from "./knowledge-queries";
 import { importedRecordId, importedTaskTopic, verifiedThreadSourceSql } from "./knowledge-thread-presentation";
 
@@ -26,8 +27,8 @@ function mapping(path:string,kind:HubImportMapping["sourceKind"],target:HubImpor
 }
 function plan(mappings:HubImportMapping[]):HubImportPlan{const value:HubImportPlan={formatVersion:1,mappingVersion:2,planId:"",planHash:"",source:{sourceId:"fixture",repository:"/source",commit:"d".repeat(40),backlogPath:"docs/backlog"},validator:{repository:"/validator",commit:"e".repeat(40),command:["validate"],valid:true,diagnostics:[]},counts:{files:mappings.length,bytes:20,tasks:1,embeddedNotes:0,done:0,notes:1,attachments:0,documents:0,configurations:0,schemas:0,derived:0,unclassified:0,mapped:mappings.length,sourceOnly:0,skipped:0,missing:0,conflicts:0,unresolvedRelations:0},mappings,missing:[],conflicts:[],unresolvedRelations:[],guarantees:{dataWritten:false,sourceReadFromCommit:true,importedRepositoryScriptsExecuted:false}};value.planHash=calculateHubImportPlanHash(value);value.planId=`hub:fixture:${"d".repeat(40)}:${value.planHash.slice(0,16)}`;return value;}
 function atCommit(value:HubImportPlan,commit:string):HubImportPlan{const result={...value,source:{...value.source,commit},planId:"",planHash:""};result.planHash=calculateHubImportPlanHash(result);result.planId=`hub:fixture:${commit}:${result.planHash.slice(0,16)}`;return result;}
-function fixture(){const root=mkdtempSync(join(tmpdir(),"hub-import-execution-"));roots.push(root);let n=0;const ids=["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"];const store=new SqliteStateStore(join(root,"state.sqlite3")),identity=new IdentityService(store,()=>NOW,()=>ids[n++]!,()=>"a".repeat(64)),owner=identity.authenticateBearer(identity.bootstrapOwnerSession().token);return {root,store,identity,owner};}
-const execute=(store:SqliteStateStore,identity:IdentityService,owner:ReturnType<IdentityService["authenticateBearer"]>,input:Parameters<typeof executeHubImport>[3])=>executeHubImport(store,identity,owner,input,()=>NOW,plan=>plan);
+function fixture(){const root=mkdtempSync(join(tmpdir(),"hub-import-execution-"));roots.push(root);let n=0;const ids=["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"];const store=new SqliteStateStore(join(root,"state.sqlite3")),{identity,authentication,installation}=tokenModeIdentity(store,()=>NOW,()=>ids[n++]!,()=>"a".repeat(64));return {root,store,identity,authentication,installation};}
+const execute=(store:SqliteStateStore,identity:IdentityService,actor:ReturnType<IdentityService["authenticateBearer"]>,input:Parameters<typeof executeHubImport>[3])=>executeHubImport(store,identity,actor,input,()=>NOW,plan=>plan);
 
 describe("legacyId search provenance", () => {
   const sourcePath = "docs/backlog/feature/A.json";
@@ -39,7 +40,7 @@ describe("legacyId search provenance", () => {
     source.source.sourceId = sourceId;
     source.planHash = calculateHubImportPlanHash(source);
     source.planId = `hub:${sourceId}:${source.source.commit}:${source.planHash.slice(0,16)}`;
-    execute(f.store, f.identity, f.owner, { plan: source, targetProjectId: projectId, targetProjectName: projectId,
+    execute(f.store, f.identity, f.installation, { plan: source, targetProjectId: projectId, targetProjectName: projectId,
       ...(f.store.getKnowledgeProject(projectId) ? { expectedTargetRevision: f.store.getKnowledgeProject(projectId)!.revision } : {}) });
     return { taskId: importedRecordId(projectId, sourceId, sourcePath, "task"), threadId: importedRecordId(projectId, sourceId, sourcePath, "thread") };
   }
@@ -47,8 +48,8 @@ describe("legacyId search provenance", () => {
   it("finds exact imported task/thread IDs without borrowing titles, text or native relations", () => {
     const f = fixture(), { taskId, threadId } = importTask(f);
     const service = new KnowledgeService(f.store, f.identity);
-    const native = service.createThread("legacy", { title: "Imported discussion: A", body: `Historical comments imported from ${sourcePath}` }, { idempotencyKey: "native-thread" }, f.owner).value;
-    const nativeTask = service.createTaskFromThread("legacy", threadId, { title: "A", description: "Storage decision A" }, { idempotencyKey: "native-task" }, f.owner).value.task;
+    const native = service.createThread("legacy", { title: "Imported discussion: A", body: `Historical comments imported from ${sourcePath}` }, { idempotencyKey: "native-thread" }, f.installation).value;
+    const nativeTask = service.createTaskFromThread("legacy", threadId, { title: "A", description: "Storage decision A" }, { idempotencyKey: "native-task" }, f.installation).value.task;
     const db = ownedFixtureDatabase(f.store);
     db.prepare(`INSERT INTO knowledge_relations
       SELECT 'native-edge',project_id,type,source_kind,source_id,target_kind,?,revision,created_by,created_at
@@ -179,7 +180,7 @@ describe("legacyId search provenance", () => {
 
   it("finds completion aliases and standalone completed tasks without duplicating hits", () => {
     const f = fixture();
-    execute(f.store, f.identity, f.owner, { plan: plan([
+    execute(f.store, f.identity, f.installation, { plan: plan([
       mapping(sourcePath, "task", "task", { id: "A", title: "Storage" }),
       mapping("docs/backlog/done/A.json", "done", "task_completion", { id: "DONE-A", item_id: "A", summary: "Delivered" }),
       mapping("docs/backlog/done/B.json", "done", "task_completion", { id: "DONE-B", summary: "Standalone" }),
@@ -203,7 +204,7 @@ describe("K6b Hub import execution",()=>{
     const attachment = mapping("docs/backlog/notes/N/proof.txt", "attachment", "attachment", {});
     attachment.size = bytes.byteLength; attachment.sourceSha256 = createHash("sha256").update(bytes).digest("hex");
     const source = plan([note, attachment]), limits = { fileBytes: 5, projectBytes: 5, projectFiles: 1 };
-    const run = (value: HubImportPlan, expectedTargetRevision?: number, policy = limits) => executeHubImport(f.store, f.identity, f.owner,
+    const run = (value: HubImportPlan, expectedTargetRevision?: number, policy = limits) => executeHubImport(f.store, f.identity, f.installation,
       { plan: value, targetProjectId: "quota", targetProjectName: "Quota", attachmentDirectory: directory, expectedTargetRevision, limits: policy }, () => NOW, value => value, () => bytes);
     expect(() => run(source, undefined, { fileBytes: 4, projectBytes: 4, projectFiles: 1 })).toThrowError(expect.objectContaining({ code: "limit_exceeded" }));
     expect(run(source).status).toBe("published"); expect(run(source).status).toBe("published");
@@ -227,10 +228,10 @@ describe("K6b Hub import execution",()=>{
     const attachment = { ...mapping("docs/backlog/notes/N/proof.txt", "attachment", "attachment", {}), size: bytes.byteLength, sourceSha256: createHash("sha256").update(bytes).digest("hex") };
     const source = plan([note, attachment, { ...attachment, sourcePath: "docs/backlog/notes/N/second.txt" }]);
     const input = { plan: source, targetProjectId: "replay", targetProjectName: "Replay", batchId: "custom-batch", attachmentDirectory: directory };
-    const published = executeHubImport(f.store, f.identity, f.owner, input, () => NOW, value => value, () => bytes);
+    const published = executeHubImport(f.store, f.identity, f.installation, input, () => NOW, value => value, () => bytes);
     const before = f.store.exportKnowledgeProject("replay"), begin = vi.spyOn(f.store, "beginHubImport");
     const verify = vi.fn(() => { throw new Error("Source unavailable or rejected by the new policy"); }), read = vi.fn();
-    const run = (patch: Partial<typeof input> & { limits?: typeof limits; expectedTargetRevision?: number } = {}, actor = f.owner) => executeHubImport(f.store, f.identity, actor, { ...input, limits, ...patch }, () => NOW, verify, read);
+    const run = (patch: Partial<typeof input> & { limits?: typeof limits; expectedTargetRevision?: number } = {}, actor = f.installation) => executeHubImport(f.store, f.identity, actor, { ...input, limits, ...patch }, () => NOW, verify, read);
     expect(run()).toEqual(published);
     // Deduplication also uses source/commit/hash/target, including a retry without the original custom batch ID.
     expect(run({ batchId: undefined })).toEqual(published);
@@ -239,7 +240,8 @@ describe("K6b Hub import execution",()=>{
       expect(() => run(patch)).toThrowError(expect.objectContaining({ code: "revision_conflict" }));
     }
     expect(() => run({ plan: { ...source, planHash: "0".repeat(64) } })).toThrowError(expect.objectContaining({ code: "revision_conflict" }));
-    f.identity.revokeCredential(f.owner.credentialId, f.owner);
+    // Rotation replaces the installation token: a replay is reauthorized and the old actor is refused.
+    f.authentication.rotateToken("test");
     expect(() => run()).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
     expect(verify).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled(); expect(begin).not.toHaveBeenCalled();
     expect(f.store.exportKnowledgeProject("replay")).toEqual(before);
@@ -253,7 +255,7 @@ describe("K6b Hub import execution",()=>{
     const attachment = { ...mapping("docs/backlog/notes/N/proof.txt", "attachment", "attachment", {}), size: bytes.byteLength, sourceSha256: createHash("sha256").update(bytes).digest("hex") };
     const input = { plan: plan([note, attachment]), targetProjectId: "pending", targetProjectName: "Pending", batchId: "pending-batch", attachmentDirectory: directory, chunkSize: 1 };
     const low = { fileBytes: 4, projectBytes: 4, projectFiles: 1 }, verify = vi.fn((value: HubImportPlan) => value);
-    const run = (limits = { fileBytes: 5, projectBytes: 5, projectFiles: 1 }) => executeHubImport(f.store, f.identity, f.owner, { ...input, limits }, () => NOW, verify, () => bytes);
+    const run = (limits = { fileBytes: 5, projectBytes: 5, projectFiles: 1 }) => executeHubImport(f.store, f.identity, f.installation, { ...input, limits }, () => NOW, verify, () => bytes);
     expect(() => run(low)).toThrowError(expect.objectContaining({ code: "limit_exceeded" }));
     expect(f.store.getHubImport(input.batchId)).toBeNull();
     expect(run()).toMatchObject({ status: "staging", cursor: 1 });
@@ -287,7 +289,7 @@ describe("K6b Hub import execution",()=>{
     const f=fixture(),sourcePath="docs/backlog/feature/A.json";
     const task=mapping(sourcePath,"task","task",{id:"A",title:"ŁÓDŹ storage decision",problem:["Compare SQLite and PostgreSQL for the controller."]});
     const comment=mapping(`${sourcePath}#notes/0`,"task_note","historical_comment",{id:"A:note:0",text:"Use one SQLite owner."});comment.legacyId="A:note:0";
-    execute(f.store,f.identity,f.owner,{plan:plan([task,comment]),targetProjectId:"topics",targetProjectName:"Topics"});
+    execute(f.store,f.identity,f.installation,{plan:plan([task,comment]),targetProjectId:"topics",targetProjectName:"Topics"});
     const imported=f.store.listThreads("topics",25,0).items[0]!;
     expect(imported).toMatchObject({title:"Imported discussion: A",body:`Historical comments imported from ${sourcePath}`,
       presentation:{displayTitle:"ŁÓDŹ storage decision",preview:"Compare SQLite and PostgreSQL for the controller.",imported:true,replyCount:1}});
@@ -322,7 +324,7 @@ describe("K6b Hub import execution",()=>{
     expect(queryPlan.some(step=>step.detail.includes("knowledge_import_sources_project") && step.detail.includes("source_path>?") && step.detail.includes("source_path<?"))).toBe(true);
     const native={id:"native-lookalike",projectId:"topics",title:"Imported discussion: A",body:`Historical comments imported from ${sourcePath}`,
       revision:1,createdBy:"installation",createdAt:NOW,updatedAt:NOW};
-    f.store.createThread(native,{actor:f.owner,projectId:"topics",idempotencyKey:"native",requestHash:"a".repeat(64)});
+    f.store.createThread(native,{actor:f.installation,projectId:"topics",idempotencyKey:"native",requestHash:"a".repeat(64)});
     expect(f.store.getThread("topics",native.id)?.presentation).toMatchObject({displayTitle:native.title,preview:native.body,imported:false,replyCount:0});
     for(let index=0;index<30;index++) db.prepare("INSERT INTO knowledge_threads VALUES (?,?,?,?,1,?,?,?)")
       .run(`extra-${index}`,"topics",`Other ${index}`,"Body","installation",NOW,"2026-09-16T10:00:00.000Z");
@@ -353,7 +355,7 @@ describe("K6b Hub import execution",()=>{
     const f=fixture(),sourcePath="docs/backlog/feature/A.json";
     const task=mapping(sourcePath,"task","task",{id:"A",title:"Original decision",problem:["Compare storage choices."]});
     const comment=mapping(`${sourcePath}#notes/0`,"task_note","historical_comment",{id:"A:note:0",text:"Historical context"});comment.legacyId="A:note:0";
-    execute(f.store,f.identity,f.owner,{plan:plan([task,comment]),targetProjectId:"fallback",targetProjectName:"Fallback"});
+    execute(f.store,f.identity,f.installation,{plan:plan([task,comment]),targetProjectId:"fallback",targetProjectName:"Fallback"});
     const thread=f.store.listThreads("fallback",25,0).items[0]!;
     const db=ownedFixtureDatabase(f.store);
     const expectRaw=()=>{const actual=f.store.getThread("fallback",thread.id)!;expect(actual.presentation).toMatchObject({displayTitle:actual.title,imported:false});};
@@ -386,7 +388,7 @@ describe("K6b Hub import execution",()=>{
       mapping("docs/backlog/done/B.json","done","task_completion",{id:"DONE-B",item_id:"B",title:"Completed",summary:["First","middle phrase","Last"],followup_ids:["C"]}),
       mapping("docs/backlog/feature/C.json","task","task",{id:"C",title:"Follow-up"}),
     ]);
-    execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"fidelity",targetProjectName:"Fidelity"});
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"fidelity",targetProjectName:"Fidelity"});
     const tasks=f.store.listTasks("fidelity",25,0).items,active=tasks.find(task=>task.title==="Active")!,completed=tasks.find(task=>task.title==="Completed")!,followup=tasks.find(task=>task.title==="Follow-up")!;
     expect(completed.description).toBe("- First\n- middle phrase\n- Last");
     expect(f.store.searchKnowledge("fidelity",25,0,{query:"middle phrase"}).items).toEqual(expect.arrayContaining([expect.objectContaining({id:completed.id,kind:"task"})]));
@@ -401,7 +403,7 @@ describe("K6b Hub import execution",()=>{
 
   it("reports invalid or missing historical dates without inventing an import time",()=>{
     const f=fixture(),task=mapping("docs/backlog/feature/A.json","task","task",{id:"A",title:"Active"}),invalid=mapping("docs/backlog/feature/A.json#notes/0","task_note","historical_comment",{id:"A:note:0",text:"Invalid date",author:"Ada",date:"2026-02-31"}),missing=mapping("docs/backlog/feature/A.json#notes/1","task_note","historical_comment",{id:"A:note:1",text:"Missing date"});invalid.legacyId="A:note:0";missing.legacyId="A:note:1";
-    execute(f.store,f.identity,f.owner,{plan:plan([task,invalid,missing]),targetProjectId:"dates",targetProjectName:"Dates"});
+    execute(f.store,f.identity,f.installation,{plan:plan([task,invalid,missing]),targetProjectId:"dates",targetProjectName:"Dates"});
     const thread=f.store.listThreads("dates",25,0).items[0]!,replies=f.store.listReplies("dates",thread.id,25,0).items;
     expect(replies.map(reply=>reply.historicalImport)).toEqual(expect.arrayContaining([
       {sourceAttribution:"verified",sourceAuthor:"Ada",sourceDate:"2026-02-31",sourceDateStatus:"invalid",sourceOrder:"verified"},
@@ -417,10 +419,10 @@ describe("K6b Hub import execution",()=>{
       item.legacyId=`A:note:${index}`;return item;
     });
     const report=plan([task,...comments.reverse()]);
-    execute(f.store,f.identity,f.owner,{plan:report,targetProjectId:"timeline",targetProjectName:"Timeline"});
+    execute(f.store,f.identity,f.installation,{plan:report,targetProjectId:"timeline",targetProjectName:"Timeline"});
     const thread=f.store.listThreads("timeline",25,0).items[0]!;
-    const native={id:"native-continuation",projectId:"timeline",threadId:thread.id,body:"New answer",revision:1,createdBy:f.owner.principalId,createdAt:"2020-01-01T00:00:00.000Z",updatedAt:"2020-01-01T00:00:00.000Z"};
-    f.store.createReply(native,{actor:f.owner,projectId:"timeline",idempotencyKey:"native",requestHash:"a".repeat(64)});
+    const native={id:"native-continuation",projectId:"timeline",threadId:thread.id,body:"New answer",revision:1,createdBy:f.installation.principalId,createdAt:"2020-01-01T00:00:00.000Z",updatedAt:"2020-01-01T00:00:00.000Z"};
+    f.store.createReply(native,{actor:f.installation,projectId:"timeline",idempotencyKey:"native",requestHash:"a".repeat(64)});
     const before=f.store.exportKnowledgeProject("timeline")!;
     const first=f.store.listReplies("timeline",thread.id,25,0),second=f.store.listReplies("timeline",thread.id,25,first.nextOffset!);
     expect(first.nextOffset).toBe(25);expect(second.nextOffset).toBeNull();
@@ -435,7 +437,7 @@ describe("K6b Hub import execution",()=>{
     expect(second.items.at(-1)?.historicalImport).toBeUndefined();
     expect(f.store.getReply("timeline",first.items[10]!.id)?.historicalImport).toEqual(first.items[10]?.historicalImport);
     expect(f.store.exportKnowledgeProject("timeline")).toEqual(before);
-    execute(f.store,f.identity,f.owner,{plan:atCommit(report,"f".repeat(40)),targetProjectId:"timeline",targetProjectName:"Timeline",expectedTargetRevision:f.store.getKnowledgeProject("timeline")!.revision});
+    execute(f.store,f.identity,f.installation,{plan:atCommit(report,"f".repeat(40)),targetProjectId:"timeline",targetProjectName:"Timeline",expectedTargetRevision:f.store.getKnowledgeProject("timeline")!.revision});
     const afterRepeat=f.store.listReplies("timeline",thread.id,40,0).items;
     expect(afterRepeat.map(reply=>reply.body)).toEqual([...Array.from({length:31},(_,index)=>`Source ${index}`),"New answer"]);
     expect(afterRepeat[10]).toMatchObject({id:first.items[10]!.id,revision:2,createdAt:first.items[10]!.createdAt});
@@ -455,7 +457,7 @@ describe("K6b Hub import execution",()=>{
   it("falls back stably for ambiguous or broken provenance while preserving old ordinal evidence",()=>{
     const f=fixture(),path="docs/backlog/feature/A.json",task=mapping(path,"task","task",{id:"A",title:"Timeline"});
     const comments=[0,1,2,3].map(index=>{const item=mapping(`${path}#notes/${index}`,"task_note","historical_comment",{id:`A:note:${index}`,text:index===0?"\u00a0Source 0\u00a0":`Source ${index}`,author:`Author ${index}`});item.legacyId=`A:note:${index}`;return item;});
-    execute(f.store,f.identity,f.owner,{plan:plan([task,...comments]),targetProjectId:"uncertain",targetProjectName:"Uncertain"});
+    execute(f.store,f.identity,f.installation,{plan:plan([task,...comments]),targetProjectId:"uncertain",targetProjectName:"Uncertain"});
     const thread=f.store.listThreads("uncertain",25,0).items[0]!,original=f.store.listReplies("uncertain",thread.id,25,0).items;
     const db=ownedFixtureDatabase(f.store);
     db.prepare("UPDATE knowledge_import_sources SET mapping_version=1,target_revision=NULL WHERE project_id='uncertain' AND target_kind='historical_comment' AND target_id=?").run(original[0]!.id);
@@ -486,14 +488,14 @@ describe("K6b Hub import execution",()=>{
       mapping("docs/backlog/feature/one.json","task","task",{id:"FEAT-one",title:"One",problem:["Do it"],status:"in-progress",priority:"now"}),
       mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Decision",body:{answer:42},tags:["import"]}),
     ]),input={plan:source,targetProjectId:"imported",targetProjectName:"Imported",chunkSize:1};
-    const first=execute(f.store,f.identity,f.owner,input);
-    expect(first).toMatchObject({status:"staging",cursor:1,totalItems:2,authenticationMethod:"owner_session"});
+    const first=execute(f.store,f.identity,f.installation,input);
+    expect(first).toMatchObject({status:"staging",cursor:1,totalItems:2,authenticationMethod:"installation_token"});
     expect(f.store.getKnowledgeProject("imported")).toBeNull();
-    const published=execute(f.store,f.identity,f.owner,input);
-    expect(published).toMatchObject({status:"published",cursor:2,authenticationMethod:"owner_session"});
+    const published=execute(f.store,f.identity,f.installation,input);
+    expect(published).toMatchObject({status:"published",cursor:2,authenticationMethod:"installation_token"});
     expect(f.store.listTasks("imported",25,0).items).toMatchObject([{title:"One",status:"in_progress",priority:"now"}]);
     expect(f.store.listMemories("imported",25,0,"",true).items).toMatchObject([{title:"Decision",status:"active",legacyId:"NOTE-one",approval:null}]);
-    expect(execute(f.store,f.identity,f.owner,input)).toEqual(published);
+    expect(execute(f.store,f.identity,f.installation,input)).toEqual(published);
     expect(f.store.listTasks("imported",25,0).items).toHaveLength(1); f.store.close();
   });
 
@@ -525,28 +527,29 @@ describe("K6b Hub import execution",()=>{
     const f=fixture(),path=join(f.root,"state.sqlite3");
     const publishedInput={plan:plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]),targetProjectId:"old-published",targetProjectName:"Old published",batchId:"old-published-batch"};
     const stagedInput={plan:plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]),targetProjectId:"old-staged",targetProjectName:"Old staged",batchId:"old-staged-batch",chunkSize:1};
-    expect(execute(f.store,f.identity,f.owner,publishedInput).status).toBe("published");
-    expect(execute(f.store,f.identity,f.owner,stagedInput).status).toBe("staging");
+    expect(execute(f.store,f.identity,f.installation,publishedInput).status).toBe("published");
+    expect(execute(f.store,f.identity,f.installation,stagedInput).status).toBe("staging");
     f.store.close();
     const old=unmanagedFixtureDatabase(path);
     stripMigrationProvenance(old); old.exec("ALTER TABLE knowledge_import_batches DROP COLUMN authentication_method; DELETE FROM schema_migrations WHERE version >= 26");
     expect((old.prepare("SELECT count(*) AS count FROM knowledge_import_batches").get() as {count:number}).count).toBe(2);
     old.close();
     establishFixtureSecurity(path);
-    const store=openStoreAt49(path),identity=new IdentityService(store,()=>NOW);
+    // The fence keeps the installation token: its actor is still current at 49.
+    const store=openStoreAt49(path),identity=new IdentityService(store,()=>NOW,undefined,undefined,new AuthenticationService(store));
     expect(store.schemaVersion()).toBe(49);
     expect(store.getHubImport(publishedInput.batchId)).toMatchObject({status:"published",authenticationMethod:"legacy_unknown"});
     expect(store.getHubImport(stagedInput.batchId)).toMatchObject({status:"staging",cursor:1,authenticationMethod:"legacy_unknown"});
-    expect(execute(store,identity,f.owner,publishedInput).authenticationMethod).toBe("legacy_unknown");
-    expect(execute(store,identity,f.owner,stagedInput)).toMatchObject({status:"published",authenticationMethod:"legacy_unknown"});
+    expect(execute(store,identity,f.installation,publishedInput).authenticationMethod).toBe("legacy_unknown");
+    expect(execute(store,identity,f.installation,stagedInput)).toMatchObject({status:"published",authenticationMethod:"legacy_unknown"});
     store.close();
   });
 
   it("repairs a missing migration record without replacing stored batch methods",()=>{
     const f=fixture(),path=join(f.root,"state.sqlite3"),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
-    const current=execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"current",targetProjectName:"Current",batchId:"current-batch"});
-    execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"legacy",targetProjectName:"Legacy",batchId:"legacy-batch"});
-    expect(current.authenticationMethod).toBe("owner_session");
+    const current=execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"current",targetProjectName:"Current",batchId:"current-batch"});
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"legacy",targetProjectName:"Legacy",batchId:"legacy-batch"});
+    expect(current.authenticationMethod).toBe("installation_token");
     f.store.close();
     const damaged=unmanagedFixtureDatabase(path);
     stripMigrationProvenance(damaged); damaged.exec("UPDATE knowledge_import_batches SET authentication_method = 'legacy_unknown' WHERE id = 'legacy-batch'; DELETE FROM schema_migrations WHERE version >= 26");
@@ -556,7 +559,7 @@ describe("K6b Hub import execution",()=>{
     const repaired=openStoreAt49(path);
     expect(repaired.schemaVersion()).toBe(49);
     expect(repaired.getHubImport("current-batch")).toEqual(current);
-    expect(repaired.getHubImport("legacy-batch")).toMatchObject({actorPrincipalId:f.owner.principalId,authenticationMethod:"legacy_unknown"});
+    expect(repaired.getHubImport("legacy-batch")).toMatchObject({actorPrincipalId:f.installation.principalId,authenticationMethod:"legacy_unknown"});
     repaired.close();
     const reopened=openStoreAt49(path);
     expect(reopened.getHubImport("current-batch")).toEqual(current);
@@ -566,42 +569,42 @@ describe("K6b Hub import execution",()=>{
 
   it("rolls the entire publication back if a staged mapping cannot be linked",()=>{
     const f=fixture(),item=mapping("docs/backlog/feature/missing.json#notes/0","task_note","historical_comment",{id:"missing:note:0",text:"Orphan"});item.legacyId="missing:note:0";const source=plan([item]),input={plan:source,targetProjectId:"failed-import",targetProjectName:"Failed"};
-    expect(()=>execute(f.store,f.identity,f.owner,input)).toThrow();
+    expect(()=>execute(f.store,f.identity,f.installation,input)).toThrow();
     expect(f.store.getKnowledgeProject("failed-import")).toBeNull();
     expect(f.store.getHubImport("hub-import:"+"irrelevant")).toBeNull(); f.store.close();
   });
 
   it("rejects a changed plan when resuming an existing batch",()=>{
     const f=fixture(),original=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]);
-    const input={plan:original,targetProjectId:"target",targetProjectName:"Target",chunkSize:1,batchId:"batch"}; execute(f.store,f.identity,f.owner,input);
+    const input={plan:original,targetProjectId:"target",targetProjectName:"Target",chunkSize:1,batchId:"batch"}; execute(f.store,f.identity,f.installation,input);
     const changed={...original,planHash:"f".repeat(64)};
-    expect(()=>execute(f.store,f.identity,f.owner,{...input,plan:changed})).toThrowError(expect.objectContaining({code:"revision_conflict"})); f.store.close();
+    expect(()=>execute(f.store,f.identity,f.installation,{...input,plan:changed})).toThrowError(expect.objectContaining({code:"revision_conflict"})); f.store.close();
   });
 
   it("rejects a changed target when resuming instead of publishing the stored target",()=>{
     const f=fixture(),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]);
-    execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"A",targetProjectName:"A",batchId:"same",chunkSize:1});
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"B",targetProjectName:"B",batchId:"same",chunkSize:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"A",targetProjectName:"A",batchId:"same",chunkSize:1});
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"B",targetProjectName:"B",batchId:"same",chunkSize:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
     expect(f.store.getKnowledgeProject("A")).toBeNull(); expect(f.store.getKnowledgeProject("B")).toBeNull(); f.store.close();
   });
 
   it("revalidates the exact source instead of trusting a self-consistent report",()=>{
     const f=fixture(),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
-    expect(()=>executeHubImport(f.store,f.identity,f.owner,{plan:source,targetProjectId:"target",targetProjectName:"Target"},()=>NOW)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>executeHubImport(f.store,f.identity,f.installation,{plan:source,targetProjectId:"target",targetProjectName:"Target"},()=>NOW)).toThrowError(expect.objectContaining({code:"invalid_request"}));
     expect(f.store.getKnowledgeProject("target")).toBeNull(); f.store.close();
   });
 
   it("requires a fresh v2 plan instead of treating an old published mapping as fixed",()=>{
     const f=fixture(),current=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]),legacy={...current,mappingVersion:1} as unknown as HubImportPlan;legacy.planHash=calculateHubImportPlanHash(legacy);legacy.planId=`hub:fixture:${legacy.source.commit}:${legacy.planHash.slice(0,16)}`;
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:legacy,targetProjectId:"legacy",targetProjectName:"Legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));expect(f.store.getKnowledgeProject("legacy")).toBeNull();f.store.close();
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:legacy,targetProjectId:"legacy",targetProjectName:"Legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));expect(f.store.getKnowledgeProject("legacy")).toBeNull();f.store.close();
   });
 
   it("round-trips imported memories and their original provenance",()=>{
     const source=fixture(),comment=mapping("docs/backlog/feature/one.json#notes/0","task_note","historical_comment",{id:"one:note:0",text:"History",author:"Ada",date:"2026-09-13"});comment.legacyId="one:note:0";const report=plan([mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Decision",body:"Keep source",status:"archived",custom:{answer:42}}),mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),comment]);
-    execute(source.store,source.identity,source.owner,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
+    execute(source.store,source.identity,source.installation,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
     const before=source.store.exportKnowledgeProject("portable")!,directory=join(source.root,"export");
-    exportKnowledgeProject(source.store,source.identity,"portable",directory,join(source.root,"attachments"),source.owner,{applicationVersion:"test",clock:()=>NOW}); source.store.close();
-    const target=fixture(); importKnowledgeProject(target.store,target.identity,directory,join(target.root,"attachments"),target.owner);
+    exportKnowledgeProject(source.store,source.identity,"portable",directory,join(source.root,"attachments"),source.installation,{applicationVersion:"test",clock:()=>NOW}); source.store.close();
+    const target=fixture(); importKnowledgeProject(target.store,target.identity,directory,join(target.root,"attachments"),target.installation);
     expect(target.store.exportKnowledgeProject("portable")?.importSources).toEqual(before.importSources);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"one"}).items.map(hit=>hit.kind)).toEqual(["task","thread"]);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"NOTE-one",includeInactive:true}).items.map(hit=>hit.kind)).toEqual(["memory"]);
@@ -615,7 +618,7 @@ describe("K6b Hub import execution",()=>{
       mapping("docs/backlog/notes/NOTE-metadata/note.json","note","memory",{id:"NOTE-metadata",title:"Metadata",body:{summary:"Actual summary",description:"Other text",flag:true}}),
       mapping("docs/backlog/notes/NOTE-manifest/note.json","note","memory",{id:"NOTE-manifest",title:"Manifest",description:"Manifest summary"}),
     ]);
-    execute(f.store,f.identity,f.owner,{plan:report,targetProjectId:"reading",targetProjectName:"Reading"});
+    execute(f.store,f.identity,f.installation,{plan:report,targetProjectId:"reading",targetProjectName:"Reading"});
     const listed=f.store.listMemories("reading",2,0,"",true);
     expect(listed.items).toHaveLength(2);expect(listed.nextOffset).toBe(2);
     const memories=f.store.listMemories("reading",10,0,"",true).items;
@@ -629,13 +632,13 @@ describe("K6b Hub import execution",()=>{
     expect(hits.items.every(item=>item.reading?.kind==="imported-note")).toBe(true);
     expect(f.store.searchKnowledge("reading",10,0,{query:"Actual summary"}).items[0]).toMatchObject({id:metadata.id,reading:metadata.reading});
     const service=new KnowledgeService(f.store,f.identity,()=>NOW,()=>"native-json");
-    const native=service.execute({operation:"create_memory",input:{projectId:"reading",title:"Native",body:'{"summary":"Native JSON"}',category:"note",tags:[],legacyId:"NOTE-native",sources:metadata.sources,idempotencyKey:"native"}},f.owner) as {value:{id:string}};
+    const native=service.execute({operation:"create_memory",input:{projectId:"reading",title:"Native",body:'{"summary":"Native JSON"}',category:"note",tags:[],legacyId:"NOTE-native",sources:metadata.sources,idempotencyKey:"native"}},f.installation) as {value:{id:string}};
     expect(f.store.getMemory("reading",native.value.id)?.reading).toBeUndefined();
-    const changed=service.execute({operation:"update_memory",input:{projectId:"reading",memoryId:metadata.id,expectedRevision:metadata.revision,title:metadata.title,body:"Locally revised",category:metadata.category,tags:metadata.tags,legacyId:metadata.legacyId,sources:metadata.sources,idempotencyKey:"changed"}},f.owner) as {value:{reading?:unknown}};
+    const changed=service.execute({operation:"update_memory",input:{projectId:"reading",memoryId:metadata.id,expectedRevision:metadata.revision,title:metadata.title,body:"Locally revised",category:metadata.category,tags:metadata.tags,legacyId:metadata.legacyId,sources:metadata.sources,idempotencyKey:"changed"}},f.installation) as {value:{reading?:unknown}};
     expect(changed.value.reading).toBeUndefined();
     expect(f.store.getMemory("reading",metadata.id)?.reading).toBeUndefined();
     expect(JSON.parse(f.store.listHistory("reading","memory",metadata.id,10,0).items[0]!.previousJson!)).not.toHaveProperty("reading");
-    const approved=service.execute({operation:"approve_memory",input:{projectId:"reading",memoryId:text.id,expectedRevision:text.revision,idempotencyKey:"approved"}},f.owner) as {value:{reading?:unknown}};
+    const approved=service.execute({operation:"approve_memory",input:{projectId:"reading",memoryId:text.id,expectedRevision:text.revision,idempotencyKey:"approved"}},f.installation) as {value:{reading?:unknown}};
     expect(approved.value.reading).toBeUndefined();
     expect(f.store.getMemory("reading",text.id)?.reading?.bodyFormat).toBe("text");
     const snapshot=f.store.exportKnowledgeProject("reading")!;
@@ -646,7 +649,7 @@ describe("K6b Hub import execution",()=>{
 
   it("fails closed for malformed, ambiguous and foreign-project provenance",()=>{
     const f=fixture(),report=plan([mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"One",body:{description:"Proven"}})]);
-    execute(f.store,f.identity,f.owner,{plan:report,targetProjectId:"source",targetProjectName:"Source"});
+    execute(f.store,f.identity,f.installation,{plan:report,targetProjectId:"source",targetProjectName:"Source"});
     const memory=f.store.listMemories("source",10,0,"",true).items[0]!;
     const db=ownedFixtureDatabase(f.store);
     db.prepare("UPDATE knowledge_import_sources SET original_payload_json=? WHERE project_id=? AND target_id=?").run("{bad", "source",memory.id);
@@ -661,7 +664,7 @@ describe("K6b Hub import execution",()=>{
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run("duplicate","source",source.source_id,source.source_repository,source.source_commit,"docs/backlog/notes/NOTE-other/note.json","NOTE-other",source.source_sha256,source.mapping_version,"memory",memory.id,source.original_payload_json,source.created_at,source.target_revision);
     expect(f.store.getMemory("source",memory.id)?.reading).toBeUndefined();
     db.prepare("DELETE FROM knowledge_import_sources WHERE id='duplicate'").run();
-    const foreign=f.identity.createKnowledgeProject({name:"Foreign"},f.owner);
+    const foreign=f.identity.createKnowledgeProject({name:"Foreign"},f.installation);
     db.prepare("UPDATE knowledge_import_sources SET project_id=? WHERE project_id='source' AND target_id=?").run(foreign.id,memory.id);
     expect(f.store.getMemory("source",memory.id)?.reading).toBeUndefined();
     db.close();f.store.close();
@@ -669,7 +672,7 @@ describe("K6b Hub import execution",()=>{
 
   it.each([["attachment","attachment"]] as const)("blocks unsupported %s mappings",(sourceKind,targetKind)=>{
     const f=fixture(),source=plan([mapping(`docs/backlog/${sourceKind}.json`,sourceKind,targetKind,{id:sourceKind,title:sourceKind})]);
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"target",targetProjectName:"Target"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"target",targetProjectName:"Target"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
     expect(f.store.getKnowledgeProject("target")).toBeNull(); f.store.close();
   });
 
@@ -677,7 +680,7 @@ describe("K6b Hub import execution",()=>{
     const f=fixture(),first=mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One",links:{related_ids:["two"]}}),second=mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"});
     const comment=mapping("docs/backlog/feature/one.json#notes/0","task_note","historical_comment",{id:"one:note:0",text:"Historical context",author:"human:reviewer"});comment.legacyId="one:note:0";
     const done=mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One completed",summary:"Shipped"});
-    const report=plan([done,first,comment,second]);execute(f.store,f.identity,f.owner,{plan:report,targetProjectId:"complete",targetProjectName:"Complete"});
+    const report=plan([done,first,comment,second]);execute(f.store,f.identity,f.installation,{plan:report,targetProjectId:"complete",targetProjectName:"Complete"});
     const tasks=f.store.listTasks("complete",25,0).items;expect(tasks.find(task=>task.title==="One")?.status).toBe("done");expect(tasks).toHaveLength(2);
     const thread=f.store.listThreads("complete",25,0).items[0]!;expect(f.store.listReplies("complete",thread.id,25,0).items[0]?.body).toBe("Historical context");
     expect(f.store.listRelations("complete","task",tasks.find(task=>task.title==="One")!.id,25,0).items.some(relation=>relation.type==="relates_to")).toBe(true);f.store.close();
@@ -685,19 +688,19 @@ describe("K6b Hub import execution",()=>{
 
   it("reimports changed source into an existing project only at its expected revision",()=>{
     const f=fixture(),initial=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"Before",problem:["Initial"]})]);
-    execute(f.store,f.identity,f.owner,{plan:initial,targetProjectId:"incremental",targetProjectName:"Incremental"});
+    execute(f.store,f.identity,f.installation,{plan:initial,targetProjectId:"incremental",targetProjectName:"Incremental"});
     const changed=atCommit(plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"After",problem:["Changed"]})]),"f".repeat(40));
-    execute(f.store,f.identity,f.owner,{plan:changed,targetProjectId:"incremental",targetProjectName:"Incremental",expectedTargetRevision:1});
+    execute(f.store,f.identity,f.installation,{plan:changed,targetProjectId:"incremental",targetProjectName:"Incremental",expectedTargetRevision:1});
     expect(f.store.getKnowledgeProject("incremental")?.revision).toBe(2);expect(f.store.listTasks("incremental",25,0).items).toMatchObject([{title:"After",description:"Changed",revision:2}]);
-    const stale=atCommit(changed,"a".repeat(40));expect(()=>execute(f.store,f.identity,f.owner,{plan:stale,targetProjectId:"incremental",targetProjectName:"Incremental",expectedTargetRevision:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));f.store.close();
+    const stale=atCommit(changed,"a".repeat(40));expect(()=>execute(f.store,f.identity,f.installation,{plan:stale,targetProjectId:"incremental",targetProjectName:"Incremental",expectedTargetRevision:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));f.store.close();
   });
 
   it.each(["task","memory"] as const)("blocks reimport when an imported %s was changed locally",kind=>{
     const f=fixture(),item=kind==="task"
       ? mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"Before",problem:["Initial"]})
       : mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Before",body:"Initial"});
-    execute(f.store,f.identity,f.owner,{plan:plan([item]),targetProjectId:"protected",targetProjectName:"Protected"});
-    const context={actor:f.owner,projectId:"protected",idempotencyKey:`local-${kind}`,requestHash:"b".repeat(64)};
+    execute(f.store,f.identity,f.installation,{plan:plan([item]),targetProjectId:"protected",targetProjectName:"Protected"});
+    const context={actor:f.installation,projectId:"protected",idempotencyKey:`local-${kind}`,requestHash:"b".repeat(64)};
     if(kind==="task"){
       const task=f.store.listTasks("protected",25,0).items[0]!;
       f.store.updateTask({...task,description:"Local task change",revision:task.revision+1,updatedAt:NOW},task.revision,context);
@@ -708,7 +711,7 @@ describe("K6b Hub import execution",()=>{
     const changed=atCommit(plan([kind==="task"
       ? mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"From source",problem:["Changed"]})
       : mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"From source",body:"Changed"})]),"f".repeat(40));
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:changed,targetProjectId:"protected",targetProjectName:"Protected",expectedTargetRevision:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:changed,targetProjectId:"protected",targetProjectName:"Protected",expectedTargetRevision:1})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
     expect(f.store.getKnowledgeProject("protected")?.revision).toBe(1);
     if(kind==="task") expect(f.store.listTasks("protected",25,0).items[0]?.description).toBe("Local task change");
     else expect(f.store.listMemories("protected",25,0,"",true).items[0]?.body).toBe("Local memory change");
@@ -717,23 +720,23 @@ describe("K6b Hub import execution",()=>{
 
   it("reimports an orphan completion and updates its stable task",()=>{
     const f=fixture(),first=plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"missing",title:"Done",summary:"Before"})]);
-    execute(f.store,f.identity,f.owner,{plan:first,targetProjectId:"done-only",targetProjectName:"Done only"});
+    execute(f.store,f.identity,f.installation,{plan:first,targetProjectId:"done-only",targetProjectName:"Done only"});
     const changed=atCommit(plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"missing",title:"Done",summary:"After"})]),"f".repeat(40));
-    execute(f.store,f.identity,f.owner,{plan:changed,targetProjectId:"done-only",targetProjectName:"Done only",expectedTargetRevision:1});
+    execute(f.store,f.identity,f.installation,{plan:changed,targetProjectId:"done-only",targetProjectName:"Done only",expectedTargetRevision:1});
     expect(f.store.listTasks("done-only",25,0).items).toMatchObject([{description:"After",status:"done",revision:2}]);f.store.close();
   });
 
   it("completes a task imported by an earlier batch without duplicating it",()=>{
     const f=fixture(),open=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One",problem:["Work"]})]);
-    execute(f.store,f.identity,f.owner,{plan:open,targetProjectId:"lifecycle",targetProjectName:"Lifecycle"});
+    execute(f.store,f.identity,f.installation,{plan:open,targetProjectId:"lifecycle",targetProjectName:"Lifecycle"});
     const completed=atCommit(plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"Shipped"})]),"f".repeat(40));
-    execute(f.store,f.identity,f.owner,{plan:completed,targetProjectId:"lifecycle",targetProjectName:"Lifecycle",expectedTargetRevision:1});
+    execute(f.store,f.identity,f.installation,{plan:completed,targetProjectId:"lifecycle",targetProjectName:"Lifecycle",expectedTargetRevision:1});
     expect(f.store.listTasks("lifecycle",25,0).items).toMatchObject([{title:"One",status:"done",revision:2}]);expect(f.store.listTasks("lifecycle",25,0).items).toHaveLength(1);f.store.close();
   });
 
   it("updates a v1-mapped completion to v2 and replaces its prior summary on later imports",()=>{
     const source=fixture(),open=mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One",problem:["Work"]}),done=mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"Before"});
-    execute(source.store,source.identity,source.owner,{plan:plan([open,done]),targetProjectId:"legacy-copy",targetProjectName:"Legacy copy"});
+    execute(source.store,source.identity,source.installation,{plan:plan([open,done]),targetProjectId:"legacy-copy",targetProjectName:"Legacy copy"});
     const snapshot=source.store.exportKnowledgeProject("legacy-copy")!;
     snapshot.importSources.forEach(row=>{row.mapping_version=1;});
     snapshot.tasks[0]!.description="Work";
@@ -741,37 +744,37 @@ describe("K6b Hub import execution",()=>{
 
     const target=fixture();target.store.importKnowledgeProject(snapshot);
     const updated=atCommit(plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"After"})]),"f".repeat(40));
-    execute(target.store,target.identity,target.owner,{plan:updated,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:1});
+    execute(target.store,target.identity,target.installation,{plan:updated,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:1});
     expect(target.store.exportKnowledgeProject("legacy-copy")!.importSources.find(row=>row.target_kind==="task_completion")?.mapping_version).toBe(2);
     expect(target.store.listTasks("legacy-copy",25,0).items[0]?.description).toBe("Work\n\nCompletion summary\nAfter");
 
     const corrected=atCommit(plan([mapping("docs/backlog/done/archive/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"Corrected"})]),"b".repeat(40));
-    execute(target.store,target.identity,target.owner,{plan:corrected,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:2});
+    execute(target.store,target.identity,target.installation,{plan:corrected,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:2});
     expect(target.store.listTasks("legacy-copy",25,0).items[0]?.description).toBe("Work\n\nCompletion summary\nCorrected");
     target.store.close();
   });
 
   it("removes an imported relation that disappeared from a later source commit",()=>{
     const f=fixture(),linked=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One",links:{related_ids:["two"]}}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]);
-    execute(f.store,f.identity,f.owner,{plan:linked,targetProjectId:"relations",targetProjectName:"Relations"});
+    execute(f.store,f.identity,f.installation,{plan:linked,targetProjectId:"relations",targetProjectName:"Relations"});
     const one=f.store.listTasks("relations",25,0).items.find(task=>task.title==="One")!;expect(f.store.listRelations("relations","task",one.id,25,0).items).toHaveLength(1);
     const unlinked=atCommit(plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]),"f".repeat(40));
-    execute(f.store,f.identity,f.owner,{plan:unlinked,targetProjectId:"relations",targetProjectName:"Relations",expectedTargetRevision:1});
+    execute(f.store,f.identity,f.installation,{plan:unlinked,targetProjectId:"relations",targetProjectName:"Relations",expectedTargetRevision:1});
     expect(f.store.listRelations("relations","task",one.id,25,0).items).toHaveLength(0);f.store.close();
   });
 
   it("imports the same Hub source into two projects",()=>{
     const f=fixture(),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
-    execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"first-target",targetProjectName:"First"});
-    execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"second-target",targetProjectName:"Second"});
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"first-target",targetProjectName:"First"});
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"second-target",targetProjectName:"Second"});
     expect(f.store.listTasks("first-target",25,0).items).toHaveLength(1);expect(f.store.listTasks("second-target",25,0).items).toHaveLength(1);f.store.close();
   });
 
   it("rejects target identities that cannot be logically restored",()=>{
     const f=fixture(),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"x".repeat(161),targetProjectName:"Target"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:"target",targetProjectName:"x".repeat(121)})).toThrowError(expect.objectContaining({code:"invalid_request"}));
-    const padded=` ${"x".repeat(160)} `;execute(f.store,f.identity,f.owner,{plan:source,targetProjectId:padded,targetProjectName:"Padded"});expect(f.store.getKnowledgeProject(padded)).toBeNull();expect(f.store.getKnowledgeProject(padded.trim())?.id).toBe(padded.trim());f.store.close();
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"x".repeat(161),targetProjectName:"Target"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"target",targetProjectName:"x".repeat(121)})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    const padded=` ${"x".repeat(160)} `;execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:padded,targetProjectName:"Padded"});expect(f.store.getKnowledgeProject(padded)).toBeNull();expect(f.store.getKnowledgeProject(padded.trim())?.id).toBe(padded.trim());f.store.close();
   });
 
   it.each([
@@ -779,21 +782,21 @@ describe("K6b Hub import execution",()=>{
     ["memory body",mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Note",body:"x".repeat(65537)})],
   ])("rejects an oversized imported %s before publishing",(_label,item)=>{
     const f=fixture();
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:plan([item]),targetProjectId:"bounded",targetProjectName:"Bounded"})).toThrowError(expect.objectContaining({code:"limit_exceeded"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:plan([item]),targetProjectId:"bounded",targetProjectName:"Bounded"})).toThrowError(expect.objectContaining({code:"limit_exceeded"}));
     expect(f.store.getKnowledgeProject("bounded")).toBeNull();f.store.close();
   });
 
   it("rejects source and legacy IDs that cannot be logically restored",()=>{
     const f=fixture(),longSource=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);longSource.source.sourceId="x".repeat(161);longSource.planHash=calculateHubImportPlanHash(longSource);longSource.planId=`hub:${longSource.source.sourceId}:${longSource.source.commit}:${longSource.planHash.slice(0,16)}`;
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:longSource,targetProjectId:"long-source",targetProjectName:"Long source"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:longSource,targetProjectId:"long-source",targetProjectName:"Long source"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
     const longLegacy=plan([mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"x".repeat(161),title:"Note",body:"Body"})]);
-    expect(()=>execute(f.store,f.identity,f.owner,{plan:longLegacy,targetProjectId:"long-legacy",targetProjectName:"Long legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));f.store.close();
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:longLegacy,targetProjectId:"long-legacy",targetProjectName:"Long legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));f.store.close();
   });
 
   it("verifies and installs attachment bytes for their imported note",()=>{
     const f=fixture(),bytes=Buffer.from("attachment proof"),hash=createHash("sha256").update(bytes).digest("hex"),note=mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Note",body:"Body"});
     const attachment:HubImportMapping={sourcePath:"docs/backlog/notes/NOTE-one/proof.txt",sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:hash,size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]},report=plan([note,attachment]),directory=join(f.root,"attachments");
-    executeHubImport(f.store,f.identity,f.owner,{plan:report,targetProjectId:"files",targetProjectName:"Files",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes);
+    executeHubImport(f.store,f.identity,f.installation,{plan:report,targetProjectId:"files",targetProjectName:"Files",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes);
     const memory=f.store.listMemories("files",25,0,"",true).items[0]!;expect(f.store.listAttachments("files","memory",memory.id,25,0).items).toMatchObject([{filename:"proof.txt",sha256:hash,size:bytes.byteLength}]);
     expect(readFileSync(join(directory,hash.slice(0,2),hash))).toEqual(bytes);f.store.close();
   });
@@ -801,10 +804,10 @@ describe("K6b Hub import execution",()=>{
   it("links nested attachments to the note directory and rejects symlink shards",()=>{
     const f=fixture(),bytes=Buffer.from("nested proof"),hash=createHash("sha256").update(bytes).digest("hex"),note=mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Note",body:"Body"});
     const attachment:HubImportMapping={sourcePath:"docs/backlog/notes/NOTE-one/assets/proof.txt",sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:hash,size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]},report=plan([note,attachment]),directory=join(f.root,"nested-attachments");
-    executeHubImport(f.store,f.identity,f.owner,{plan:report,targetProjectId:"nested",targetProjectName:"Nested",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes);
+    executeHubImport(f.store,f.identity,f.installation,{plan:report,targetProjectId:"nested",targetProjectName:"Nested",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes);
     expect(f.store.listAttachments("nested","memory",f.store.listMemories("nested",25,0,"",true).items[0]!.id,25,0).items).toHaveLength(1);f.store.close();
     const unsafe=fixture(),unsafeDirectory=join(unsafe.root,"unsafe-attachments"),outside=join(unsafe.root,"outside");mkdirSync(unsafeDirectory);mkdirSync(outside);symlinkSync(outside,join(unsafeDirectory,hash.slice(0,2)));
-    expect(()=>executeHubImport(unsafe.store,unsafe.identity,unsafe.owner,{plan:report,targetProjectId:"unsafe",targetProjectName:"Unsafe",attachmentDirectory:unsafeDirectory,batchId:"unsafe-batch"},()=>NOW,value=>value,()=>bytes)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>executeHubImport(unsafe.store,unsafe.identity,unsafe.installation,{plan:report,targetProjectId:"unsafe",targetProjectName:"Unsafe",attachmentDirectory:unsafeDirectory,batchId:"unsafe-batch"},()=>NOW,value=>value,()=>bytes)).toThrowError(expect.objectContaining({code:"invalid_request"}));
     expect(existsSync(join(outside,hash))).toBe(false);expect(unsafe.store.getHubImport("unsafe-batch")).toMatchObject({status:"failed"});unsafe.store.close();
   });
 
@@ -813,7 +816,7 @@ describe("K6b Hub import execution",()=>{
     const files=["NOTE-one/assets/proof.txt","NOTE-one/evidence/proof.txt","NOTE-one/Assets/Plan_V1.md","NOTE-two/assets/proof.txt"];
     const contents=new Map(files.map((path,index)=>[`docs/backlog/notes/${path}`,Buffer.from(`proof-${index}`)]));
     const attachments:HubImportMapping[]=Array.from(contents,([sourcePath,bytes])=>({sourcePath,sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:createHash("sha256").update(bytes).digest("hex"),size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]}));
-    executeHubImport(f.store,f.identity,f.owner,{plan:plan([...notes,...attachments]),targetProjectId:"paths",targetProjectName:"Paths",attachmentDirectory:join(f.root,"path-attachments")},()=>NOW,value=>value,(_plan,path)=>contents.get(path)!);
+    executeHubImport(f.store,f.identity,f.installation,{plan:plan([...notes,...attachments]),targetProjectId:"paths",targetProjectName:"Paths",attachmentDirectory:join(f.root,"path-attachments")},()=>NOW,value=>value,(_plan,path)=>contents.get(path)!);
     const memories=f.store.listMemories("paths",10,0,"",true).items;
     const one=memories.find(item=>item.title==="NOTE-one")!,two=memories.find(item=>item.title==="NOTE-two")!;
     const oneFiles=f.store.listAttachments("paths","memory",one.id,10,0).items,twoFiles=f.store.listAttachments("paths","memory",two.id,10,0).items;
@@ -831,7 +834,7 @@ describe("K6b Hub import execution",()=>{
       .run("docs/backlog/notes/NOTE-two/assets/../proof.txt","paths",twoFiles[0]!.id);
     expect(f.store.getAttachment("paths",twoFiles[0]!.id)?.relativePath).toBeUndefined();
     const native={...twoFiles[0]!,id:"native-attachment"};delete native.relativePath;
-    f.store.saveAttachment(native,{actor:f.owner,projectId:"paths",idempotencyKey:"native-attachment",requestHash:"c".repeat(64)});
+    f.store.saveAttachment(native,{actor:f.installation,projectId:"paths",idempotencyKey:"native-attachment",requestHash:"c".repeat(64)});
     expect(f.store.getAttachment("paths",native.id)?.relativePath).toBeUndefined();
     expect(f.store.listAttachments("paths","memory",two.id,1,0).items).toHaveLength(1);
     expect(f.store.exportKnowledgeProject("paths")!.attachments.every(row=>!Object.hasOwn(row,"relativePath"))).toBe(true);
@@ -840,33 +843,33 @@ describe("K6b Hub import execution",()=>{
 
   it("resets and resumes a failed publication after its external cause is removed",()=>{
     const f=fixture(),bytes=Buffer.from("retry proof"),hash=createHash("sha256").update(bytes).digest("hex"),note=mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Note",body:"Body"}),attachment:HubImportMapping={sourcePath:"docs/backlog/notes/NOTE-one/proof.txt",sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:hash,size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]},report=plan([note,attachment]),directory=join(f.root,"retry-attachments"),outside=join(f.root,"retry-outside");mkdirSync(directory);mkdirSync(outside);symlinkSync(outside,join(directory,hash.slice(0,2)));
-    const input={plan:report,targetProjectId:"retry",targetProjectName:"Retry",attachmentDirectory:directory,batchId:"retry-batch"};expect(()=>executeHubImport(f.store,f.identity,f.owner,input,()=>NOW,value=>value,()=>bytes)).toThrow();expect(f.store.getHubImport("retry-batch")).toMatchObject({status:"failed",cursor:2});
-    rmSync(join(directory,hash.slice(0,2)));const published=executeHubImport(f.store,f.identity,f.owner,input,()=>NOW,value=>value,()=>bytes);expect(published).toMatchObject({status:"published",cursor:2,error:null});expect(existsSync(join(directory,hash.slice(0,2),hash))).toBe(true);f.store.close();
+    const input={plan:report,targetProjectId:"retry",targetProjectName:"Retry",attachmentDirectory:directory,batchId:"retry-batch"};expect(()=>executeHubImport(f.store,f.identity,f.installation,input,()=>NOW,value=>value,()=>bytes)).toThrow();expect(f.store.getHubImport("retry-batch")).toMatchObject({status:"failed",cursor:2});
+    rmSync(join(directory,hash.slice(0,2)));const published=executeHubImport(f.store,f.identity,f.installation,input,()=>NOW,value=>value,()=>bytes);expect(published).toMatchObject({status:"published",cursor:2,error:null});expect(existsSync(join(directory,hash.slice(0,2),hash))).toBe(true);f.store.close();
   });
 
   it("resets a failed batch with the newly accepted target revision",()=>{
     const f=fixture(),initial=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"Before"})]);
-    execute(f.store,f.identity,f.owner,{plan:initial,targetProjectId:"revision-retry",targetProjectName:"Revision retry"});
+    execute(f.store,f.identity,f.installation,{plan:initial,targetProjectId:"revision-retry",targetProjectName:"Revision retry"});
     const changed=atCommit(plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"After"}),mapping("docs/backlog/feature/two.json","task","task",{id:"two",title:"Two"})]),"f".repeat(40));
     const input={plan:changed,targetProjectId:"revision-retry",targetProjectName:"Revision retry",expectedTargetRevision:1,chunkSize:1,batchId:"revision-retry-batch"};
-    expect(execute(f.store,f.identity,f.owner,input)).toMatchObject({status:"staging",cursor:1});
+    expect(execute(f.store,f.identity,f.installation,input)).toMatchObject({status:"staging",cursor:1});
     let project=f.store.getKnowledgeProject("revision-retry")!;
-    f.store.updateKnowledgeProject({...project,status:"archived",revision:2,updatedAt:NOW},1,{actor:f.owner,projectId:project.id,idempotencyKey:"archive-for-retry",requestHash:"c".repeat(64)});
+    f.store.updateKnowledgeProject({...project,status:"archived",revision:2,updatedAt:NOW},1,{actor:f.installation,projectId:project.id,idempotencyKey:"archive-for-retry",requestHash:"c".repeat(64)});
     project=f.store.getKnowledgeProject("revision-retry")!;
-    f.store.updateKnowledgeProject({...project,status:"active",revision:3,updatedAt:NOW},2,{actor:f.owner,projectId:project.id,idempotencyKey:"restore-for-retry",requestHash:"d".repeat(64)});
-    expect(()=>execute(f.store,f.identity,f.owner,input)).toThrowError(expect.objectContaining({code:"revision_conflict"}));
+    f.store.updateKnowledgeProject({...project,status:"active",revision:3,updatedAt:NOW},2,{actor:f.installation,projectId:project.id,idempotencyKey:"restore-for-retry",requestHash:"d".repeat(64)});
+    expect(()=>execute(f.store,f.identity,f.installation,input)).toThrowError(expect.objectContaining({code:"revision_conflict"}));
     expect(f.store.getHubImport("revision-retry-batch")).toMatchObject({status:"failed",expectedTargetRevision:1});
-    expect(()=>execute(f.store,f.identity,f.owner,{...input,expectedTargetRevision:2})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{...input,expectedTargetRevision:2})).toThrowError(expect.objectContaining({code:"revision_conflict"}));
     expect(f.store.getHubImport("revision-retry-batch")).toMatchObject({status:"failed",expectedTargetRevision:1});
     const retry={...input,expectedTargetRevision:3,chunkSize:2};
-    expect(execute(f.store,f.identity,f.owner,retry)).toMatchObject({status:"published",expectedTargetRevision:3});
+    expect(execute(f.store,f.identity,f.installation,retry)).toMatchObject({status:"published",expectedTargetRevision:3});
     expect(f.store.getKnowledgeProject("revision-retry")?.revision).toBe(4);expect(f.store.listTasks("revision-retry",25,0).items).toHaveLength(2);f.store.close();
   });
 
   it("retains durable attachment objects when database publication rolls back",()=>{
     const f=fixture(),bytes=Buffer.from("rollback proof"),hash=createHash("sha256").update(bytes).digest("hex"),note=mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Note",body:"Body"});
     const attachment:HubImportMapping={sourcePath:"docs/backlog/notes/NOTE-one/proof.txt",sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:hash,size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]},orphan=mapping("docs/backlog/feature/missing.json#notes/0","task_note","historical_comment",{id:"missing:note:0",text:"Orphan"});orphan.legacyId="missing:note:0";
-    const report=plan([note,attachment,orphan]),directory=join(f.root,"attachments");expect(()=>executeHubImport(f.store,f.identity,f.owner,{plan:report,targetProjectId:"rollback-files",targetProjectName:"Rollback",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes)).toThrow();
+    const report=plan([note,attachment,orphan]),directory=join(f.root,"attachments");expect(()=>executeHubImport(f.store,f.identity,f.installation,{plan:report,targetProjectId:"rollback-files",targetProjectName:"Rollback",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes)).toThrow();
     expect(f.store.getKnowledgeProject("rollback-files")).toBeNull();expect(existsSync(join(directory,hash.slice(0,2),hash))).toBe(true);f.store.close();
   });
 });

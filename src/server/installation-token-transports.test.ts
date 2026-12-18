@@ -23,6 +23,8 @@ import type { AppPaths } from "./paths";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
 import { runIdentityCommand } from "../cli/identity-management";
 import { writeServiceAccess } from "../cli/service-access";
+import { OWNER_CREDENTIAL_REQUIRED } from "../cli/credentials";
+import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -36,15 +38,16 @@ async function setup(mode: "token" | "open" = "token") {
   cleanups.push(() => store.close());
   const configuration = new AuthenticationService(store);
   const installationToken = configuration.generateToken("test").token;
+  // The project and a read-only scoped agent are set up in token mode (the default of a fresh
+  // installation) by its installation token, before the mode under test is selected.
+  const setupActor = configuration.authenticateInstallation(installationToken)!;
+  const setupIdentity = new IdentityService(store, undefined, undefined, undefined, configuration);
+  const project = setupIdentity.createKnowledgeProject({ name: "Shared" }, setupActor);
+  const agent = scopedAgent(store, { identity: setupIdentity, installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read"], label: "reader" });
+  const { token: agentToken, credential: agentCredential } = agent;
   configuration.setMode(mode, "test");
   const authentication = new AuthenticationService(store);
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
-  // A scoped agent created while the installation still ran in legacy mode keeps working in token mode.
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-  const project = identity.createKnowledgeProject({ name: "Shared" }, owner);
-  const agent = identity.createAgent(owner);
-  identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, owner);
-  const { token: agentToken, credential: agentCredential } = identity.issueAgentToken({ principalId: agent.id, label: "reader" }, owner);
 
   const events = new EventStream();
   cleanups.push(() => events.close());
@@ -130,11 +133,14 @@ describe("installation token mode across transports", () => {
       knowledgeGrants: [],
       installationAuthority: true,
     });
-    const admin = await fetch(`${f.base}/api/identity/admin`, {
-      method: "POST", headers: { Authorization: `Bearer ${f.installationToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "create-agent" }),
+    const admin = (token: string) => fetch(`${f.base}/api/identity/admin`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "list-knowledge-grants", principalId: f.agent.id }),
     });
-    expect(admin.status).toBe(200);
+    const granted = await admin(f.installationToken);
+    expect(granted.status).toBe(200);
+    expect((await granted.json() as { grants: unknown[] }).grants).toEqual([expect.objectContaining({ projectId: f.project.id, permissions: ["knowledge:read"] })]);
+    expect((await admin(f.agentToken)).status).toBe(403);
 
     const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
     const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();
@@ -179,8 +185,10 @@ describe("installation token mode across transports", () => {
       projectId: f.project.id, title: "Anonymous task", description: "Open mode", idempotencyKey: "open-task",
     });
     expect(created.status).toBe(200);
+    // Owner bootstrap was removed (D3-1a): open mode serves no such endpoint, and never issues an owner session.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect(bootstrap.status).toBe(401);
+    expect(bootstrap.status).toBe(404);
+    expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
 
     const client = new Client({ name: "anonymous", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
@@ -217,9 +225,10 @@ describe("installation token mode across transports", () => {
     })])).value as { id: string };
     expect(task.id).toEqual(expect.any(String));
     expect((await f.cli("knowledge", ["projects"])).items).toEqual([expect.objectContaining({ id: f.project.id, writable: true })]);
-    const agent = (await f.cli("identity", ["create-agent"])).principal as { id: string };
-    await f.cli("identity", ["grant-knowledge", "--principal-id", agent.id, "--project-id", f.project.id, "--permissions", "knowledge:read"]);
-    expect((await f.cli("identity", ["list-knowledge-grants", "--principal-id", agent.id])).grants)
+    // Agents have no supported creator in this cut: the principal is established through the store.
+    f.store.savePrincipal({ id: "open-agent", kind: "agent", status: "active" }, "fixture");
+    await f.cli("identity", ["grant-knowledge", "--principal-id", "open-agent", "--project-id", f.project.id, "--permissions", "knowledge:read"]);
+    expect((await f.cli("identity", ["list-knowledge-grants", "--principal-id", "open-agent"])).grants)
       .toEqual([expect.objectContaining({ projectId: f.project.id, permissions: ["knowledge:read"] })]);
 
     const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
@@ -234,21 +243,23 @@ describe("installation token mode across transports", () => {
       projectId: f.project.id, title: "Protected", description: "Token mode", idempotencyKey: key,
     })], environment);
     await expect(create({}, "missing")).rejects.toThrow(/WORKTREE_CONTROL_KNOWLEDGE_TOKEN.*worktree-control MCP server.*Never ask the user/);
-    await expect(f.cli("identity", ["list-agents"])).rejects.toThrow("WORKTREE_CONTROL_OWNER_TOKEN");
+    const grants = ["list-knowledge-grants", "--principal-id", f.agent.id];
+    await expect(f.cli("identity", grants)).rejects.toThrow(OWNER_CREDENTIAL_REQUIRED);
     const forged = `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}`;
     await expect(create({ WORKTREE_CONTROL_TOKEN: forged }, "forged")).rejects.toThrow("invalid_credential");
-    await expect(f.cli("identity", ["list-agents"], { WORKTREE_CONTROL_TOKEN: forged })).rejects.toThrow("A valid access token is required.");
+    await expect(f.cli("identity", grants, { WORKTREE_CONTROL_TOKEN: forged })).rejects.toThrow("A valid access token is required.");
 
     // A read-only agent reads through the CLI but cannot write or administer identity.
     const reader = { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentToken };
     expect((await f.cli("knowledge", ["projects"], reader)).items).toEqual([expect.objectContaining({ id: f.project.id, writable: false })]);
     await expect(create(reader, "reader")).rejects.toThrow("knowledge_forbidden");
-    await expect(f.cli("identity", ["list-agents"], { WORKTREE_CONTROL_OWNER_TOKEN: f.agentToken })).rejects.toThrow("sesji właściciela");
+    await expect(f.cli("identity", grants, { WORKTREE_CONTROL_OWNER_TOKEN: f.agentToken })).rejects.toThrow("uprawnień instalacji");
 
     const installation = { WORKTREE_CONTROL_TOKEN: f.installationToken };
-    expect((await f.cli("identity", ["list-agents"], installation)).principals).toEqual([expect.objectContaining({ id: f.agent.id })]);
+    const readerGrant = [expect.objectContaining({ projectId: f.project.id, permissions: ["knowledge:read"] })];
+    expect((await f.cli("identity", grants, installation)).grants).toEqual(readerGrant);
     // The pre-rename variable is still honored (with a deprecation warning on stderr).
-    expect((await f.cli("identity", ["list-agents"], { WORKTREE_SWITCHER_TOKEN: f.installationToken })).principals).toEqual([expect.objectContaining({ id: f.agent.id })]);
+    expect((await f.cli("identity", grants, { WORKTREE_SWITCHER_TOKEN: f.installationToken })).grants).toEqual(readerGrant);
     await f.cli("identity", ["revoke-token", "--credential-id", f.agentCredential.id], installation);
     await expect(f.cli("knowledge", ["projects"], reader)).rejects.toThrow("invalid_credential");
     await create(installation, "installation");
