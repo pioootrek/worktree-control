@@ -477,8 +477,14 @@ async function main() {
       // A valid role read and mutation on a missing project and account: no refusal can be mistaken for an effect.
       const roles = await operations.callTool({ name: "role_list", arguments: { projectId: "missing-project" } });
       check(roles.isError === true && JSON.stringify(roles.structuredContent) === notEnabled(null), "Installed role reads are not gated outside better-auth mode.");
-      const grant = await operations.callTool({ name: "role_grant", arguments: { projectId: "missing-project", accountId: "missing-account", role: "reader", expectedRevision: "0" } });
-      check(grant.isError === true && JSON.stringify(grant.structuredContent) === notEnabled("not_started"), "Installed role mutations are not gated outside better-auth mode.");
+      // A mutation refusal is a JSON-RPC error (-32000, data = the public error), not an isError result: the SDK rejects.
+      const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+      const grant = await operations.callTool({ name: "role_grant", arguments: { projectId: "missing-project", accountId: "missing-account", role: "reader", expectedRevision: "0" } })
+        .then(value => ({ value }), error => ({ error }));
+      check(!("value" in grant), "Installed role mutation resolved instead of rejecting outside better-auth mode.");
+      check(grant.error instanceof McpError && grant.error.code === -32000
+        && JSON.stringify({ error: grant.error.data }) === notEnabled("not_started"),
+      `Installed role mutations are not gated outside better-auth mode: ${grant.error instanceof Error ? grant.error.message : String(grant.error)}`);
       const result = await operations.callTool({ name: "session_describe", arguments: {} });
       check(!result.isError && result.structuredContent.actor.kind === "installation" && result.structuredContent.listener === "mcp" && result.structuredContent.mode === "token", "Installed MCP operations actor differs.");
       const projects = await operations.callTool({ name: "project_list", arguments: {} });
