@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -88,6 +88,7 @@ const REFUSAL_MESSAGES: Readonly<Record<ProviderRefusal, TranslationKey>> = {
   account_not_found: "accountAdmin.provider.error.notFound",
   invalid_account_kind: "accountAdmin.provider.error.accountKind",
   account_disabled: "accountAdmin.provider.error.accountDisabled",
+  // The enrollment wording; a recovery's own is chosen where the message is (the sign-in changed while it ran).
   subject_conflict: "accountAdmin.provider.error.subjectConflict",
   email_in_use: "accountAdmin.provider.error.emailInUse",
   not_linked: "accountAdmin.provider.error.notLinked",
@@ -121,13 +122,16 @@ const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" 
  * account-mode administrator reaches it; the server decides again, with a
  * fresh login, and refuses agents.
  *
- * Secrets: the password lives only in this component's state and in the one
- * request body. The fields carry no `name`, the form posts nowhere, and the
- * browser is asked not to remember them; nothing is logged, put in a notice,
- * a URL or storage. Closing the dialog, a success, another selection, Back,
- * a refusal or restart (loss of authority), leaving the view and hiding the
- * page unmount it with the password; an answer arriving after that is
- * discarded.
+ * Secrets: the password lives only in this component's state, the inputs'
+ * live values and the one request body. The password inputs are uncontrolled
+ * (no `value` prop), so React never writes the typed text into a `value`
+ * attribute: the serialized page holds no password while typing, after a
+ * reveal or after a validation re-render. The fields carry no `name`, the form
+ * posts nowhere, and the browser is asked not to remember them; nothing is
+ * logged, put in a notice, a URL or storage. Closing the dialog, a success,
+ * another selection, Back, a refusal or restart (loss of authority), leaving
+ * the view and hiding the page unmount it with the password, and the inputs'
+ * live values are emptied first; an answer arriving after that is discarded.
  *
  * Keys: one intent key per opened dialog and set of fields. Changing any sent
  * field (including the factor choice) is a new intent with a new key. Nothing
@@ -139,8 +143,10 @@ const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" 
  *
  * Recovery keeps the verification code and passkeys unless the user chooses to
  * remove them and confirms that by typing the account ID. Recovering one's own
- * account ends this session: the dialog says so beforehand, and a released
- * answer, or a refusal stating the effect committed, ends the session here.
+ * account ends this session: the dialog says so beforehand. A released
+ * receipt, or a refusal stating the effect committed, ends the session here as
+ * a confirmed recovery; a lost session whose effect is unknown ends it without
+ * claiming that the password changed.
  */
 export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onClose, returnFocus, onDone, onSelfRecovered, onSavedBeforeLoss, onReauthenticate }: {
   action: ProviderAction;
@@ -152,7 +158,7 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   returnFocus: () => void;
   /** A released receipt; `factors` is the recovery's choice, null for an enrollment. Never given the password. */
   onDone: (action: ProviderAction, receipt: AccountProviderReceipt, factors: RecoveryFactors | null) => void;
-  /** This session's own recovery ended it: `confirmed` only when an answer states the effect. */
+  /** This session's own recovery ended it: `confirmed` only for a validated receipt or an answer stating the committed effect. */
   onSelfRecovered: (confirmed: boolean) => void;
   /** This dialog's own change committed and the release of its answer was refused (403 or 404 stating the effect committed). */
   onSavedBeforeLoss: () => void;
@@ -193,9 +199,20 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   const repeatInput = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
 
+  /** Empty the live values of the uncontrolled password inputs, which React never resets itself. */
+  const emptySecretInputs = () => { for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = ""; };
+  // Empty the nodes captured while mounted, during the unmount commit itself: refs may already be detached by then, and a
+  // passive cleanup could run after something else has read the closed dialog's inputs.
+  useLayoutEffect(() => {
+    const inputs = [passwordInput.current, repeatInput.current];
+    return () => { for (const input of inputs) if (input) input.value = ""; };
+  }, []);
   // A hidden page may be kept for Back and Forward: drop the password (and the dialog) before it is stored.
   useEffect(() => {
-    const hide = () => flushSync(() => { setPassword(""); setRepeat(""); setSent(null); closeRef.current(false); });
+    const hide = () => flushSync(() => {
+      for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = "";
+      setPassword(""); setRepeat(""); setSent(null); closeRef.current(false);
+    });
     window.addEventListener("pagehide", hide);
     return () => window.removeEventListener("pagehide", hide);
   }, []);
@@ -265,7 +282,7 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
     setPending(false);
     if (result.outcome === "done") {
       unresolved.current = false;
-      setPassword(""); setRepeat(""); setSent(null);
+      emptySecretInputs(); setPassword(""); setRepeat(""); setSent(null);
       onClose(false);
       onDone(sending.action, result.value, sending.action === "recover" ? sending.input.factors ?? "preserve" : null);
       return;
@@ -291,6 +308,7 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
     : isRequestInProgress(error) ? t("accountAdmin.provider.inProgress")
     : isLoginStale(error) || error.reason === "idempotency_conflict" ? undefined
     : uncertain ? t("accountAdmin.provider.uncertain")
+    : refusal === "subject_conflict" && !enrolling ? t("accountAdmin.provider.error.subjectChanged")
     : refusal ? t(REFUSAL_MESSAGES[refusal]) : undefined;
 
   /** The problem shown under one field: its own check once the user tried to submit, or the server's refusal of it. */
@@ -307,6 +325,7 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   const field = (props: {
     id: "email" | "name" | "password" | "repeat";
     label: TranslationKey;
+    /** The value of a controlled field, or a secret field's typed text, which is never rendered back into it. */
     value: string;
     onChange: (value: string) => void;
     inputRef: RefObject<HTMLInputElement | null>;
@@ -319,7 +338,11 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
     return (
       <div className="grid gap-1.5">
         <Label htmlFor={`${ids}-${props.id}`}>{t(props.label)}</Label>
-        <Input ref={props.inputRef} id={`${ids}-${props.id}`} value={props.value} disabled={pending}
+        {/*
+          A secret field has no `value` prop: React mirrors a controlled input's value into its `value` attribute, which would
+          put the password in the serialized page. Its live value and this component's state change together on input.
+        */}
+        <Input ref={props.inputRef} id={`${ids}-${props.id}`} {...(props.secret ? {} : { value: props.value })} disabled={pending}
           // An email stays a text field: the browser's email sanitizing would change the value before it is normalized here.
           type={props.secret && !reveal ? "password" : "text"}
           // Another person's credential is not this browser's to remember; one's own new password may go to a password manager.
@@ -327,7 +350,11 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
           autoCapitalize="off" autoCorrect="off" spellCheck={false} inputMode={props.id === "email" ? "email" : undefined}
           data-1p-ignore={props.secret && !recoveringSelf ? "" : undefined} data-lpignore={props.secret && !recoveringSelf ? "true" : undefined}
           aria-invalid={problem || refused ? true : undefined} aria-describedby={describedBy || undefined}
-          onChange={event => props.onChange(event.target.value)} />
+          onChange={event => {
+            // A secret field cannot change while a request runs (it is disabled); should it, the live value follows the state again.
+            if (props.secret && pending) { event.target.value = props.value; return; }
+            props.onChange(event.target.value);
+          }} />
         {props.help && <p id={`${ids}-${props.id}-help`} className="text-xs text-muted-foreground">{props.help}</p>}
         {problem && <p id={`${ids}-${props.id}-problem`} className="text-xs text-destructive" data-provider-problem={props.id}>{problem}</p>}
       </div>
@@ -401,11 +428,15 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
           {error && <div id={errorId}><AttemptError error={error} onReauthenticate={onReauthenticate} message={message} /></div>}
           {/* What a retry sends: never the password, which stays as first sent. */}
           {retrying && sent && (
-            <div className="grid gap-0.5 text-xs text-muted-foreground" data-provider-retry-request>
+            <div className="grid min-w-0 gap-0.5 text-xs text-muted-foreground" data-provider-retry-request>
               <p className="max-w-prose">{t("accountAdmin.provider.retryExact")}</p>
-              <p className="break-words">{sent.request.action === "enroll"
+              {/* An address or name can be one long unbroken word: it wraps anywhere rather than widen the dialog. */}
+              <p className="min-w-0 [overflow-wrap:anywhere]">{sent.request.action === "enroll"
                 ? t("accountAdmin.provider.retryEnroll", { email: sent.request.input.email, name: sent.request.input.name })
                 : t(sent.request.input.factors === "reset" ? "accountAdmin.provider.retryRecover.reset" : "accountAdmin.provider.retryRecover.preserve")}</p>
+              {/* A retry is not always a harmless replay: a first request that never arrived, or an expired result, runs again. */}
+              <p className="max-w-prose" data-provider-retry-effect>{t(sent.request.action === "enroll" ? "accountAdmin.provider.retryEffect.enroll"
+                : sent.request.input.factors === "reset" ? "accountAdmin.provider.retryEffect.reset" : "accountAdmin.provider.retryEffect.preserve")}</p>
             </div>
           )}
           <DialogFooter>

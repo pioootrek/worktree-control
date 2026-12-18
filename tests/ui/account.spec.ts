@@ -22,9 +22,14 @@ test("rejects a wrong password and signs in with the right one without storing a
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 
   await page.getByLabel("Email address").fill("user@example.com");
-  await page.getByLabel("Password", { exact: true }).fill("wrong-password");
+  await page.getByLabel("Password", { exact: true }).pressSequentially("wrong-password");
+  // The typed password is the input's live value only: React writes no `value` attribute, so the serialized page holds none.
+  await expect(page.getByLabel("Password", { exact: true })).toHaveValue("wrong-password");
+  expect(await page.getByLabel("Password", { exact: true }).getAttribute("value")).toBeNull();
+  expect(await pageText(page)).not.toContain("wrong-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByText("Sign-in failed. Check the credentials and try again.")).toBeVisible();
+  expect(await pageText(page)).not.toContain("wrong-password");
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
@@ -2677,34 +2682,46 @@ test("password recovery keeps the factors unless removing them is confirmed by t
   expect(fixture.errors).toEqual([]);
 });
 
-for (const answer of ["receipt", "refusal stating the commit"] as const) {
-  test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in`, async ({ page }) => {
+for (const [answer, effect, expected, locale] of [
+  ["receipt", null, "accountAdmin.provider.selfRecovered", "en"],
+  ["refusal stating the commit", "committed", "accountAdmin.provider.selfRecovered", "pl"],
+  ["lost session whose effect is unknown", "unknown", "accountAdmin.provider.selfRecoverUncertain", "en"],
+] as const) {
+  test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in saying what is known`, async ({ page }) => {
     const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
     const ops = fixture.accountOperations;
+    const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     // The provider ends the sessions of the recovered account.
     ops.onRecovered = accountId => { if (accountId === fixture.session?.principal.id) fixture.session = null; };
-    if (answer !== "receipt") {
+    if (effect !== null) {
       ops.override = call => {
         if (call.operation !== "account.recover") return null;
         ops.override = null;
         const committed = answerAccountOperation(ops, call);
         expect(committed).toMatchObject({ status: 200 });
-        // The release finds the session gone: the refusal states that the change was made.
-        return publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed");
+        // The release finds the session gone: the refusal states that the change was made, or cannot tell.
+        return publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", effect);
       };
     }
     await expect(rows(page)).toHaveCount(20);
-    await openHuman(page, SELF_ID);
-    await expect(page.locator("[data-provider-credential]")).toContainText(en("accountAdmin.provider.selfRecoverHelp"));
-    await recoverButton(page).click();
+    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    await row(page, SELF_ID).click();
+    await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
+    await expect(page.locator("[data-provider-credential]")).toContainText(tr("accountAdmin.provider.selfRecoverHelp"));
+    await page.getByRole("button", { name: tr("accountAdmin.provider.recover"), exact: true }).click();
     const dialog = providerDialog(page);
-    await expect(dialog.locator("[data-provider-self]")).toHaveText(en("accountAdmin.provider.self"));
+    await expect(dialog.locator("[data-provider-self]")).toHaveText(tr("accountAdmin.provider.self"));
+    const password = dialog.getByLabel(tr("accountAdmin.provider.newPassword"), { exact: true });
     // One's own new password may go to a password manager.
-    await expect(field(dialog, "accountAdmin.provider.newPassword")).toHaveAttribute("autocomplete", "new-password");
-    await fillRecovery(dialog, NEW_PASSWORD);
-    await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+    await expect(password).toHaveAttribute("autocomplete", "new-password");
+    await password.fill(NEW_PASSWORD);
+    await dialog.getByLabel(tr("accountAdmin.provider.repeat"), { exact: true }).fill(NEW_PASSWORD);
+    await dialog.getByRole("button", { name: tr("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: tr("account.title") })).toBeVisible();
+    // Only a validated receipt or an answer stating the commit is a confirmed recovery; neither is an ordinary expiry.
+    await expectSignInNotice(page, tr(expected), expected === "accountAdmin.provider.selfRecovered" ? "success" : "caution");
+    await expect(page.getByText(tr("account.sessionLost"))).toHaveCount(0);
+    if (expected !== "accountAdmin.provider.selfRecovered") await expect(page.getByText(tr("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
     await expect(dialog).toHaveCount(0);
     expect(ops.providerChanges).toEqual([{ operation: "account.recover", accountId: SELF_ID, factors: "preserve", revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
     // Sent once (the override replays nothing), and kept nowhere.
@@ -2733,6 +2750,8 @@ test("sign-in setup: a lost answer is retried with the same key and exact reques
   // What a retry sends, without the password.
   await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryEnroll", { email: "ada@example.test", name: "Ada" }));
   await expect(dialog.locator("[data-provider-retry-request]")).not.toContainText(PASSWORD.trim());
+  // A retry is not always a replay: what a first request that never arrived, or an expired result, means here.
+  await expect(dialog.locator("[data-provider-retry-effect]")).toHaveText(en("accountAdmin.provider.retryEffect.enroll"));
   await expect(notice(page)).toHaveCount(0);
   expect(ops.providerChanges).toHaveLength(1);
   expect(providerCalls(ops, "account.enroll")).toHaveLength(1);
@@ -2756,6 +2775,7 @@ test("sign-in setup: a lost answer is retried with the same key and exact reques
   await expect(attempt).toContainText(en("accountAdmin.provider.inProgress"));
   await expect(retrySame).toBeVisible();
   await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryRecover.preserve"));
+  await expect(dialog.locator("[data-provider-retry-effect]")).toHaveText(en("accountAdmin.provider.retryEffect.preserve"));
   await field(dialog, "accountAdmin.provider.newPassword").fill(`${NEW_PASSWORD}!`);
   await expect(dialog.locator("[data-provider-retry-request]")).toHaveCount(0);
   await expect(retrySame).toHaveCount(0);
@@ -2878,4 +2898,192 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
     fixture.holds.clear();
     await fixture.releaseHeld();
   }
+});
+
+test("provider passwords stay out of the serialized page while typing, after a reveal, a validation re-render and pagehide, and keep their typed value until dropped", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const secret = PASSWORD.trim();
+  /** No secret text in the markup, and no `value` attribute on either password input: only their live values hold it. */
+  const expectNoSerializedPassword = async (dialog: Locator, ...inputs: Locator[]) => {
+    expect(await pageText(page)).not.toContain(secret);
+    expect(await pageText(page)).not.toContain(secret.slice(0, 12));
+    for (const input of inputs) expect(await input.getAttribute("value")).toBeNull();
+    expect(await dialog.evaluate(element => element.outerHTML)).not.toContain(secret.slice(0, 12));
+  };
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, "human-reader");
+  await enrollButton(page).click();
+  const dialog = providerDialog(page);
+  const password = field(dialog, "accountAdmin.provider.password");
+  const repeat = field(dialog, "accountAdmin.provider.repeat");
+  const reveal = dialog.getByRole("button", { name: en("accountAdmin.provider.reveal"), exact: true });
+  const submit = dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true });
+  await field(dialog, "accountAdmin.provider.email").fill("ada@example.test");
+  await field(dialog, "accountAdmin.provider.name").fill("Ada");
+
+  // Typing, key by key: every intermediate value stays the input's live value only.
+  await password.pressSequentially(PASSWORD.slice(0, 14));
+  await expect(password).toHaveValue(PASSWORD.slice(0, 14));
+  expect(await pageText(page)).not.toContain(PASSWORD.slice(2, 14));
+  await password.pressSequentially(PASSWORD.slice(14));
+  await expect(password).toHaveValue(PASSWORD);
+  await repeat.pressSequentially(secret);
+  await expect(repeat).toHaveValue(secret);
+  await expectNoSerializedPassword(dialog, password, repeat);
+
+  // A validation re-render (the surrounding spaces differ) keeps both typed values and still writes neither into the markup.
+  await submit.click();
+  await expect(dialog.locator('[data-provider-problem="repeat"]')).toHaveText(en("accountAdmin.provider.problem.repeatMismatch"));
+  await expect(repeat).toBeFocused();
+  await expect(password).toHaveValue(PASSWORD);
+  await expect(repeat).toHaveValue(secret);
+  await expectNoSerializedPassword(dialog, password, repeat);
+
+  // Revealing changes only the input type: the values stay, and the markup still holds no password.
+  await reveal.click();
+  await expect(password).toHaveAttribute("type", "text");
+  await expect(repeat).toHaveAttribute("type", "text");
+  await expect(password).toHaveValue(PASSWORD);
+  await expectNoSerializedPassword(dialog, password, repeat);
+  await repeat.fill(PASSWORD);
+  await expect(dialog.locator("[data-provider-problem]")).toHaveCount(0);
+  await expect(repeat).toHaveValue(PASSWORD);
+  await expectNoSerializedPassword(dialog, password, repeat);
+  await reveal.click();
+  await expect(password).toHaveAttribute("type", "password");
+  await expect(password).toHaveValue(PASSWORD);
+  await expectNoSerializedPassword(dialog, password, repeat);
+
+  // Hiding the page empties the live values before the dialog closes, so no detached node keeps them either.
+  const nodes = [await password.elementHandle(), await repeat.elementHandle()];
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  await expect(dialog).toHaveCount(0);
+  for (const node of nodes) expect(await node!.evaluate(element => (element as HTMLInputElement).value)).toBe("");
+  await expect(enrollButton(page)).toBeFocused();
+  expect(await pageText(page)).not.toContain(secret);
+  expect(await persistedText(page)).not.toContain(secret);
+
+  // A new dialog starts empty; closing it with typed passwords empties them as well.
+  await enrollButton(page).click();
+  await expect(password).toHaveValue("");
+  await password.fill(PASSWORD);
+  const closed = await password.elementHandle();
+  await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await closed!.evaluate(element => (element as HTMLInputElement).value)).toBe("");
+  await expect(enrollButton(page)).toBeFocused();
+  expect(await pageText(page)).not.toContain(secret);
+  expect(providerCalls(ops, "account.enroll")).toHaveLength(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("sign-in setup and recovery keep long values inside the dialog at 320 and 390 px, with UTF-16 limits named in words", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const dialog = providerDialog(page);
+  /** Neither the page nor the dialog scrolls sideways, and the dialog stays inside the viewport. */
+  const expectContained = async (width: number) => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    const box = (await dialog.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+  };
+  // One unbroken address and name, and a password at the limit of 256 UTF-16 code units made of two-unit emoji.
+  const email = `${"a".repeat(220)}@${"b".repeat(80)}.example.test`;
+  const name = "N".repeat(400);
+  const longest = "🔑".repeat(128);
+  expect(longest.length).toBe(256);
+
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, "human-reader");
+  await enrollButton(page).click();
+  const password = field(dialog, "accountAdmin.provider.password");
+  const repeat = field(dialog, "accountAdmin.provider.repeat");
+  await expect(dialog).toContainText(en("accountAdmin.provider.passwordHelp", { min: 12, max: 256 }));
+  await field(dialog, "accountAdmin.provider.email").fill(email);
+  // One unit over each limit is named as a limit in UTF-16 code units, and nothing is sent.
+  await field(dialog, "accountAdmin.provider.name").fill("N".repeat(1025));
+  await password.fill(`${longest}x`);
+  await repeat.fill(`${longest}x`);
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.reveal"), exact: true }).click();
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true }).click();
+  await expect(dialog.locator('[data-provider-problem="name"]')).toHaveText(en("accountAdmin.provider.problem.nameLength", { max: 1024 }));
+  await expect(dialog.locator('[data-provider-problem="password"]')).toHaveText(en("accountAdmin.provider.problem.passwordLong", { max: 256 }));
+  await expectContained(320);
+  expect(providerCalls(ops, "account.enroll")).toHaveLength(0);
+
+  // At the limits the request goes; its answer is lost, and the exact request shown for the retry wraps inside the dialog.
+  await field(dialog, "accountAdmin.provider.name").fill(name);
+  await password.fill(longest);
+  await repeat.fill(longest);
+  await expect(dialog.locator("[data-provider-problem]")).toHaveCount(0);
+  await expect(password).toHaveValue(longest);
+  ops.dropAnswers.add("account.enroll");
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.uncertain"));
+  await expect(dialog.locator("[data-provider-retry-request]")).toContainText(email);
+  await expect(dialog.locator("[data-provider-retry-effect]")).toHaveText(en("accountAdmin.provider.retryEffect.enroll"));
+  await expectContained(320);
+  expect(await pageText(page)).not.toContain(longest);
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const enrolls = providerCalls(ops, "account.enroll");
+  expect(enrolls.map(entry => entry.body)).toEqual([0, 1].map(() => ({ accountId: "human-reader", email, name, password: longest })));
+  expect(enrolls[1]!.key).toBe(enrolls[0]!.key);
+
+  // Recovery at 390 px: a long password, revealed, with removal confirmed, and the destructive late-retry effect in words.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await openHuman(page, "user-01");
+  await recoverButton(page).click();
+  await field(dialog, "accountAdmin.provider.newPassword").fill(longest);
+  await repeat.fill(longest);
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.reveal"), exact: true }).click();
+  await dialog.getByRole("radio", { name: en("accountAdmin.provider.factors.reset") }).check();
+  await field(dialog, "accountAdmin.provider.resetConfirm").fill("user-01");
+  await expectContained(390);
+  ops.dropAnswers.add("account.recover");
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.resetSubmit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.uncertain"));
+  await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryRecover.reset"));
+  await expect(dialog.locator("[data-provider-retry-effect]")).toHaveText(en("accountAdmin.provider.retryEffect.reset"));
+  await expectContained(390);
+  expect(await pageText(page)).not.toContain(longest);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(recoverButton(page)).toBeFocused();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("subject_conflict names sign-in history, a revoked sign-in included, for a setup, and a changed sign-in for a recovery", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const dialog = providerDialog(page);
+  // The server keeps every mapping, revoked ones included, and refuses before any effect.
+  ops.override = call => (call.operation === "account.enroll" || call.operation === "account.recover"
+    ? publicError("conflict", 409, "subject_conflict", "none", "not_started") : null);
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, "human-reader");
+  await enrollButton(page).click();
+  await fillEnrollment(dialog, { email: "ada@example.test", name: "Ada", password: PASSWORD });
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.error.subjectConflict"));
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame") })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(enrollButton(page)).toBeFocused();
+
+  await openHuman(page, "user-01");
+  await recoverButton(page).click();
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.error.subjectChanged"));
+  await expect(dialog.getByRole("alert")).not.toContainText(en("accountAdmin.provider.error.subjectConflict"));
+  await page.keyboard.press("Escape");
+  await expect(recoverButton(page)).toBeFocused();
+  ops.override = null;
+  expect(ops.providerChanges).toHaveLength(0);
+  expect(fixture.errors).toEqual([]);
 });

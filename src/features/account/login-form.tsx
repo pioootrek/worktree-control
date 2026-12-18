@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,15 +15,18 @@ type Step = { kind: "password" } | { kind: "totp" };
 type NoticeTone = "success" | "caution" | "neutral";
 
 /**
- * Only a confirmed effect is a success. A self-disable whose outcome is unknown
- * asks the user to check before retrying, and a plain session loss is
- * information. Every notice key must choose a tone here.
+ * Only a confirmed effect is a success. A self-disable or a recovery of one's
+ * own password whose outcome is unknown asks the user to check before
+ * retrying, and a plain session loss is information. Every notice key must
+ * choose a tone here.
  */
 const NOTICE_TONES = {
   "account.totpEnrolled": "success",
   "account.passkeyEnrolled": "success",
   "accountAdmin.selfDisabled": "success",
   "accountAdmin.selfDisableUncertain": "caution",
+  "accountAdmin.provider.selfRecovered": "success",
+  "accountAdmin.provider.selfRecoverUncertain": "caution",
   "account.sessionLost": "neutral",
 } as const satisfies Record<SessionLostNotice, NoticeTone>;
 
@@ -44,6 +47,11 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
   const { t } = useI18n();
   const [step, setStep] = useState<Step>({ kind: "password" });
   const [email, setEmail] = useState("");
+  /**
+   * The password input is uncontrolled: React mirrors a controlled input's value into its `value` attribute, which would
+   * put the typed password in the serialized page. The state follows its input, and both are emptied together.
+   */
+  const passwordInput = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,6 +70,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
     setBusy(true); setError(null);
     try {
       const result = await signIn(email.trim(), password);
+      if (passwordInput.current) passwordInput.current.value = "";
       setPassword("");
       if ("authenticated" in result && result.authenticated) await onAuthenticated();
       else if ("outcome" in result && result.outcome === "challenge" && result.method === "totp") { setCode(""); setStep({ kind: "totp" }); }
@@ -120,7 +129,8 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="account-password">{t("account.password")}</Label>
-              <Input id="account-password" type="password" autoComplete="current-password" required maxLength={256} value={password} onChange={event => setPassword(event.target.value)} />
+              <Input ref={passwordInput} id="account-password" type="password" autoComplete="current-password" required maxLength={256}
+                onChange={event => setPassword(event.target.value)} />
             </div>
             <Button type="submit" className="w-full" disabled={busy}>
               {busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}

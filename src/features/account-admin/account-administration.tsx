@@ -63,7 +63,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
    * unknown because the session ended before the answer; or a session that a
    * recovery of one's own account ended.
    */
-  onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain" | "account.sessionLost") => void;
+  onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain" | "accountAdmin.provider.selfRecovered"
+    | "accountAdmin.provider.selfRecoverUncertain" | "account.sessionLost") => void;
   /** Start the global sign-out so the user can sign in again for a fresh login. */
   onReauthenticate: () => void;
   /** Open the role management of one project named in an account's roles. */
@@ -375,10 +376,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           onClose={unresolved => closeProvider(providerDialog.opening, unresolved)}
           returnFocus={() => restoreFocus(providerTrigger.current, detailHeading.current)}
           onDone={providerDone}
-          onSelfRecovered={() => {
-            // The recovery ended this session; the sign-in screen says so, and the new password signs in again.
+          onSelfRecovered={confirmed => {
+            // The recovery ended this session. Only a validated receipt or an answer stating the commit says the password changed;
+            // otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
             signInOwnsFocus.current = true;
-            onSessionLost("account.sessionLost");
+            onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
           }}
           onSavedBeforeLoss={() => setLostAfterSave("saved")}
           onReauthenticate={onReauthenticate}
