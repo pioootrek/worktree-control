@@ -812,6 +812,11 @@ four states applies before starting the controller.
 | Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 57 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
+Check the inspection's `nextStep` before using the command in the table.
+An [operator ID collision](#operator-id-collisions) or an
+[unreadable owner identity](#unsupported-account-ids) requires intervention
+before the controller can establish or resume the fence.
+
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
 before admitting a current installation. Until then, `upgrade inspect` reports
 `fenced` with `nextStep: "start the controller"`. In this case restart normally
@@ -853,9 +858,15 @@ scheduled for D3-1b.
 
 The fence first checks whether the database still matches the recorded
 owners. An oversized or unreadable historical owner ID can stop the upgrade
-at this check, before an account report is available. Preserve the database,
-its witness and backups together for review. Truncating or replacing an ID
-can change which account it identifies.
+at this check, before an account report is available. The same applies if
+the conversion record no longer matches its members.
+
+If inspection asks you to resolve an owner continuity failure, stop.
+Both `auth fence establish` and `auth fence resume` need the same owner
+identity and cannot repair it. Preserve the database, its witness and
+backups together. Have the stored IDs, their references and the conversion
+record reviewed before any repair. Truncating an ID or substituting a
+character for invalid bytes can identify a different account.
 
 When the database reaches `upgrade_needed`, both `upgrade inspect` and
 `upgrade apply` check all owner, human and agent IDs, including revoked
@@ -2056,7 +2067,8 @@ uses its verified creation marker. A missing witness on an established
 database always requires investigation.
 
 For a restore, a stale, missing or corrupt witness, or a startup that still
-requires explicit recovery, inspect again and choose the resumed mode:
+requires explicit recovery, inspect again. On the integration branch,
+choose the resumed mode only if `nextStep` is `auth fence resume`.
 
 ```sh
 worktree-control auth fence inspect --data-dir /private/installation

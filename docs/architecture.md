@@ -1650,6 +1650,13 @@ original single ID or hashes the complete IDs in SQLite order. It refuses
 an unreadable value without guessing an identity from a prefix or replacing
 invalid bytes. A null identity represents an empty owner set.
 
+At target 57, inspection distinguishes a failure to read that identity
+from a witness that needs explicit recovery. The database stays in its
+original pre-fence or fenced state. The operator must resolve the continuity
+failure before establishment or resume can proceed. Both commands use the
+same reader before publishing a witness. A reserved operator ID collision
+takes precedence. The diagnostic discloses no owner ID.
+
 For target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.
 Revoked accounts are included because they still appear in management
