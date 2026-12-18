@@ -545,12 +545,20 @@ and the secret `token`. Save the token immediately. Keep its ID for revocation.
 Account details show metadata only. Never put the secret in a command line,
 issue, screenshot or log.
 
-**If the response is lost**, repeating the same connected request with
-the same `--idempotency-key` can recover a receipt. It cannot recover
-the secret. The receipt identifies the original issue even if someone
-has since replaced or revoked that token. Check `account get AGENT_ID`
-before acting. To obtain another secret, deliberately issue a replacement
-with a new key. Offline commands do not accept keys.
+**If the response is lost**, check `account get AGENT_ID` before acting.
+If you supplied `--idempotency-key` on the original connected request,
+the same caller can repeat the identical request with that key.
+
+- A completed request returns only its receipt while the controller
+  retains it. The receipt identifies the original issue even if someone
+  has since replaced or revoked the token. It cannot recover the secret.
+- An unknown outcome can leave a token active without a recoverable
+  secret. To obtain a new secret, deliberately issue a replacement with
+  a new key.
+- If the first request never reached the controller, or its record has
+  expired, the command can issue a new token. The controller keeps a
+  completed or unknown result for 24 hours after its last write. Offline
+  commands do not accept keys.
 
 To revoke a particular token without issuing another, use its ID.
 
