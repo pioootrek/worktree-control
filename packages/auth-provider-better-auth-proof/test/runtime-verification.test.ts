@@ -113,7 +113,7 @@ describe("real provider human finite verification",()=>{
       expect(readFileSync(f.marker,"utf8").match(/spawn/g)).toHaveLength(1);
       expect((await f.call({...f.enqueueInput,presetId:"node:other"})).status).not.toBe(200);
       const other=await f.core(()=>seedHuman(f.store));
-      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:other,input:{email:"jobs-other@fixture.invalid",name:"Other",password:HUMAN_PASSWORD}});await assign(f,["tests:run"],0,other);
+      await f.provision(other,"jobs-other@fixture.invalid","Other");await assign(f,["tests:run"],0,other);
       const client=new BrowserClient(f.http.human.socketPath);await client.login(HUMAN_PASSWORD,"jobs-other@fixture.invalid");expect((await f.call({operation:"status",runId:id},client)).status).toBe(403);
     }finally{await foreign.close();await f.close();}
   });
@@ -268,7 +268,7 @@ describe("real provider human finite verification",()=>{
   it("existing human password recovery invalidates the queued original provider session, and a new login cannot adopt its key",async()=>{
     const f=await fixture(),blocker=await f.block();try{
       await assign(f,["tests:run"],0,EXISTING_HUMAN);const r=await f.call(f.enqueueInput,f.http.existing);expect(r.status).toBe(200);const id=(r.body.status as ScopedTestRunStatus).runId;
-      await f.run(["recover","--principal-id",EXISTING_HUMAN,...f.input({newPassword:"replacement-jobs-password-123"})]);
+      await f.recover(EXISTING_HUMAN,"replacement-jobs-password-123");
       blocker.release();expect((await f.terminal(id)).phase).toBe("failed");
       expect((await f.http.existing.login("replacement-jobs-password-123")).status).toBe(200);expect((await f.call(f.enqueueInput,f.http.existing)).status).toBe(403);
       expect(existsSync(f.marker)).toBe(false);
@@ -277,7 +277,7 @@ describe("real provider human finite verification",()=>{
   it("human factor-loss reset fences queued jobs and a new login cannot adopt the old key",async()=>{
     const f=await fixture(),blocker=await f.block();try{
       await assign(f);const r=await f.call(f.enqueueInput);expect(r.status).toBe(200);const id=(r.body.status as ScopedTestRunStatus).runId;
-      await f.run(["recover","--principal-id",f.human,...f.input({newPassword:"replacement-human-jobs-password-123",factors:"reset"})]);
+      await f.recover(f.human,"replacement-human-jobs-password-123","reset");
       blocker.release();expect((await f.terminal(id)).phase).toBe("failed");
       expect((await f.http.human.login("replacement-human-jobs-password-123","runtime-human@fixture.invalid")).status).toBe(200);
       expect((await f.call(f.enqueueInput)).status).toBe(403);expect(existsSync(f.marker)).toBe(false);

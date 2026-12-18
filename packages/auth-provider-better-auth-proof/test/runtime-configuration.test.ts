@@ -170,8 +170,8 @@ describe("real provider human profile selection and timeout-only configuration",
       if (reason === "expiry") await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?', [new Date(Date.now() - 60000).toISOString()]);
       if (reason === "generation") await f.sql("UPDATE authentication_account_policies SET generation=generation+1");
       if (reason === "configuration") await f.composition.execute({ command: "auth-provider", action: "configure", input: { module: join(f.root, "runtime-provider.mjs"), origin: "https://next-controller.test", signingSecret: { kind: "preserve" } } });
-      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_HUMAN, ...f.input({ newPassword: "replacement-config-password-1" })]);
-      if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
+      if (reason === "recovery") await f.recover(EXISTING_HUMAN, "replacement-config-password-1");
+      if (reason === "factor-reset") await f.recover(f.human, "replacement-human-reset-password-1", "reset");
       resume.open(); expect([401, 403]).toContain((await pending as {status:number}).status); expect(await rev(f)).toBe(0); expect(audits(f)).toEqual([]);
     } finally { resume.open(); await pending; await f.close(); }
   });

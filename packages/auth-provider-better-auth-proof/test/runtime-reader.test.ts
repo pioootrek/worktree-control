@@ -141,8 +141,8 @@ describe("real shared provider human runtime reader", () => {
       if (reason === "revoke") await f.revoke(f.human);
       if (reason === "disable") await f.disable(f.human);
       if (reason === "logout") expect((await http.human.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
-      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_HUMAN, ...f.input({ newPassword: "replacement-human-password-1" })]);
-      if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
+      if (reason === "recovery") await f.recover(EXISTING_HUMAN, "replacement-human-password-1");
+      if (reason === "factor-reset") await f.recover(f.human, "replacement-human-reset-password-1", "reset");
       if (reason === "existing-disable") await f.sql("UPDATE remote_principals SET status='revoked' WHERE id=?", [EXISTING_HUMAN]);
       if (reason === "expiry") await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?', [new Date(Date.now() - 60_000).toISOString()]);
       if (reason === "membership-delete") await f.sql("DELETE FROM runtime_human_memberships WHERE principal_id=?", [f.human]);

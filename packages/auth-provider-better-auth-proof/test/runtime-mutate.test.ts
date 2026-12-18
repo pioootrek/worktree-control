@@ -106,7 +106,7 @@ describe("real provider human runtime mutations", () => {
       for(const operation of ["renew","release","start","restart","stop"]) expect((await f.second.call(route,{body:body(operation,f,id)})).status).toBe(409);
       await expect(f.service.mutateHumanRuntime(f.agentActor as never,body("start",f,id))).rejects.toMatchObject({code:"invalid_credential"});
       const human2=await f.core(()=>seedHuman(f.store));
-      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:human2,input:{email:"other@fixture.invalid",name:"Other",password:HUMAN_PASSWORD}});
+      await f.provision(human2,"other@fixture.invalid","Other");
       await assign(f,human2);const other=new BrowserClient(f.http.human.socketPath);await other.login(HUMAN_PASSWORD,"other@fixture.invalid");
       expect((await other.call(route,{body:body("stop",f,id)})).status).toBe(409);
       const own=await f.core(()=>f.store.getActiveReservation(f.a.id));
@@ -142,8 +142,8 @@ describe("real provider human runtime mutations", () => {
       if(reason==="revoke"||reason==="regrant") {await f.revoke(f.human);if(reason==="regrant")await assign(f,f.human,all,2);}
       if(reason==="disable")await f.disable(f.human);
       if(reason==="logout")await f.http.human.call("/api/auth/sign-out",{body:{}});
-      if(reason==="recovery")await f.run(["recover","--principal-id",EXISTING_HUMAN,...f.input({newPassword:"replacement-runtime-password-1"})]);
-      if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
+      if(reason==="recovery")await f.recover(EXISTING_HUMAN,"replacement-runtime-password-1");
+      if (reason === "factor-reset") await f.recover(f.human, "replacement-human-reset-password-1", "reset");
       if(reason==="expiry")await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?',[new Date(Date.now()-60_000).toISOString()]);
       if(reason==="generation")await f.sql("UPDATE authentication_account_policies SET generation=generation+1");
       if(reason==="permissions")await f.sql(`UPDATE runtime_human_memberships SET permissions_json='["claims:manage"]' WHERE principal_id=?`,[f.human]);
