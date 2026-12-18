@@ -8,6 +8,9 @@ import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicErr
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
+/** An input held across the change that removes or empties it. */
+type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
+
 /** The sign-in notice and its tone: only a confirmed effect is a success. */
 const signInNotice = (page: Page) => page.locator("[data-sign-in-notice]");
 async function expectSignInNotice(page: Page, text: string, tone: "success" | "caution" | "neutral"): Promise<void> {
@@ -55,6 +58,66 @@ test("completes the TOTP challenge after a password sign-in", async ({ page }) =
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+});
+
+test("a sign-in password hidden with the page is emptied in the same node and in what a submit sends, and ordinary renders keep it", async ({ page }) => {
+  const fixture = await mountAccount(page);
+  const email = page.getByLabel("Email address");
+  const password = page.getByLabel("Password", { exact: true });
+  const secret = "typed-before-hiding";
+  const signIns = () => fixture.requests.filter(request => request.path === "/api/auth/sign-in/email").map(request => (request.body as { password?: unknown }).password);
+  const isTheField = (node: HeldNode) => node!.evaluate(element => element === document.getElementById("account-password"));
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+
+  // Ordinary renders (every keystroke in the email field) keep the typed password in the same uncontrolled node.
+  await password.pressSequentially(secret);
+  const node = await password.elementHandle();
+  await email.fill("user@example.com");
+  await expect(password).toHaveValue(secret);
+  expect(await isTheField(node)).toBe(true);
+  expect(await password.getAttribute("value")).toBeNull();
+  expect(await pageText(page)).not.toContain(secret);
+
+  // A page kept for Back and Forward keeps its nodes: hiding it empties that very node, still attached.
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([true, ""]);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await expect(password).toHaveValue("");
+  expect(await isTheField(node)).toBe(true);
+  // The state a submit sends was emptied too. A probe value written without an input event never reaches that state,
+  // so the request shows the state itself: empty, never the password typed before the page was hidden.
+  await node!.evaluate(element => { (element as HTMLInputElement).value = "probe"; });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("Sign-in failed. Check the credentials and try again.")).toBeVisible();
+  expect(signIns()).toEqual([""]);
+
+  // The restored form still signs in with the same node, and the error's render did not replace it.
+  expect(await isTheField(node)).toBe(true);
+  await password.fill("fixture-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  expect(signIns()).toEqual(["", "fixture-password"]);
+  expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
+  expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
+  expect(await pageText(page)).not.toContain(secret);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a typed sign-in password left behind by a passkey sign-in is emptied in its detached node", async ({ page }) => {
+  await mockWebAuthn(page);
+  const fixture = await mountAccount(page, { passkey: true });
+  const password = page.getByLabel("Password", { exact: true });
+  const secret = "typed-then-passkey";
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  await password.fill(secret);
+  const node = await password.elementHandle();
+  await page.getByRole("button", { name: "Sign in with a passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  // The form left with the password typed and never sent: React detached the node, and the detach emptied it.
+  expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
+  expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
+  expect(await pageText(page)).not.toContain(secret);
+  expect(fixture.errors).toEqual([]);
 });
 
 test("signs in with a passkey through the platform credential API", async ({ page }) => {
@@ -1282,7 +1345,9 @@ const forbidden = () => publicError("forbidden", 403, "permission_denied", "none
 for (const [name, answer, expected, locale] of [
   ["a released 200 (control)", null, "accountAdmin.selfDisabled", "en"],
   ["a 401 whose effect is committed", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed"), "accountAdmin.selfDisabled", "en"],
-  ["a 401 whose effect is unknown", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "unknown"), "accountAdmin.selfDisableUncertain", "en"],
+  // Not an error the controller can release (an unknown effect is only `outcome_unknown`): nothing in it is believed, and
+  // the 401 alone leaves the outcome unknown.
+  ["a non-contract 401 claiming an unknown effect", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "unknown"), "accountAdmin.selfDisableUncertain", "en"],
   ["a malformed 401", { status: 401, json: "<html>proxy</html>" }, "accountAdmin.selfDisableUncertain", "pl"],
 ] as const) {
   test(`self-disable answered by ${name} signs out and claims success only when it is proven`, async ({ page }) => {
@@ -2462,6 +2527,15 @@ const providerDialog = (page: Page) => page.locator("[data-provider-dialog]");
 const PASSWORD = "  correct horse battery staple  ";
 const NEW_PASSWORD = "an0ther long passphrase";
 const field = (dialog: Locator, key: TranslationKey) => dialog.getByLabel(en(key), { exact: true });
+/** Hold the dialog's two password inputs, so that whatever removes them can be checked to have emptied them too. */
+async function holdSecretInputs(dialog: Locator, first: "accountAdmin.provider.password" | "accountAdmin.provider.newPassword"): Promise<HeldNode[]> {
+  return [await field(dialog, first).elementHandle(), await field(dialog, "accountAdmin.provider.repeat").elementHandle()];
+}
+async function expectDetachedEmpty(nodes: HeldNode[]): Promise<void> {
+  for (const node of nodes) expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
+}
+/** A session-storage key the Back check below writes booleans to, and removes before anything inspects storage. */
+const HIDE_PROBE = "test:provider-inputs-at-pagehide";
 const enrollButton = (page: Page) => page.getByRole("button", { name: en("accountAdmin.provider.enroll"), exact: true });
 const recoverButton = (page: Page) => page.getByRole("button", { name: en("accountAdmin.provider.recover"), exact: true });
 
@@ -2682,10 +2756,13 @@ test("password recovery keeps the factors unless removing them is confirmed by t
   expect(fixture.errors).toEqual([]);
 });
 
-for (const [answer, effect, expected, locale] of [
+for (const [answer, refusal, expected, locale] of [
   ["receipt", null, "accountAdmin.provider.selfRecovered", "en"],
-  ["refusal stating the commit", "committed", "accountAdmin.provider.selfRecovered", "pl"],
-  ["lost session whose effect is unknown", "unknown", "accountAdmin.provider.selfRecoverUncertain", "en"],
+  ["refusal stating the commit", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed"), "accountAdmin.provider.selfRecovered", "pl"],
+  // Neither is an error the controller can release, so nothing either body claims is believed: an unknown effect is only
+  // `outcome_unknown`, and once an effect committed no retry is safe. The 401 alone leaves the outcome unknown.
+  ["non-contract 401 claiming an unknown effect", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "unknown"), "accountAdmin.provider.selfRecoverUncertain", "en"],
+  ["non-contract 401 claiming a commit with a safe retry", publicError("unauthenticated", 401, "invalid_credential", "retry", "committed"), "accountAdmin.provider.selfRecoverUncertain", "en"],
 ] as const) {
   test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in saying what is known`, async ({ page }) => {
     const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
@@ -2693,14 +2770,14 @@ for (const [answer, effect, expected, locale] of [
     const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     // The provider ends the sessions of the recovered account.
     ops.onRecovered = accountId => { if (accountId === fixture.session?.principal.id) fixture.session = null; };
-    if (effect !== null) {
+    if (refusal !== null) {
       ops.override = call => {
         if (call.operation !== "account.recover") return null;
         ops.override = null;
         const committed = answerAccountOperation(ops, call);
         expect(committed).toMatchObject({ status: 200 });
-        // The release finds the session gone: the refusal states that the change was made, or cannot tell.
-        return publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", effect);
+        // The release finds the session gone: the refusal states that the change was made, or its body cannot be believed.
+        return refusal;
       };
     }
     await expect(rows(page)).toHaveCount(20);
@@ -2731,6 +2808,41 @@ for (const [answer, effect, expected, locale] of [
     expect(fixture.errors).toEqual([]);
   });
 }
+
+test("recovering one's own password answered by a non-contract 403 claiming an unauthenticated commit is an access denial that confirms nothing", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const denied = page.locator('[data-account-refusal="denied"]');
+  // `unauthenticated` is released only with 401: the body is not believed. The 403 alone says that authority was lost
+  // with the outcome unknown, so it is neither the end of this session nor a confirmed, or saved, recovery.
+  ops.override = call => {
+    if (call.operation !== "account.recover") return null;
+    ops.override = null;
+    expect(answerAccountOperation(ops, call)).toMatchObject({ status: 200 });
+    return publicError("unauthenticated", 403, "invalid_credential", "reauthenticate", "committed");
+  };
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, SELF_ID);
+  await recoverButton(page).click();
+  const dialog = providerDialog(page);
+  await expect(dialog.locator("[data-provider-self]")).toHaveText(en("accountAdmin.provider.self"));
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+  await expect(denied).toContainText(en("accountAdmin.refusal.denied"));
+  await expect(dialog).toHaveCount(0);
+  await expect(accountsFocus(page)).toBeFocused();
+  // No saved confirmation of any kind: the 403 does not state a committed effect.
+  await expect(page.locator("[data-saved-before-loss]")).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  await expect(signInNotice(page)).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: en("account.title") })).toHaveCount(0);
+  await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+  await expect(page.getByText(en("accountAdmin.provider.selfRecoverUncertain"))).toHaveCount(0);
+  expect(providerCalls(ops, "account.recover")).toHaveLength(1);
+  expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+  expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
+  expect(fixture.errors).toEqual([]);
+});
 
 /** Open the recovery of one human account, then send it with its answer lost: the change commits and the dialog cannot tell. */
 async function loseRecoveryAnswer(page: Page, ops: AccountOperationsFixture, accountId: string): Promise<Locator> {
@@ -2925,12 +3037,14 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
     ops.override = call => (call.operation === "account.enroll" ? "hold" : null);
     await enrollButton(page).click();
     await fillEnrollment(dialog, { email: "ada@example.test", name: "Ada", password: PASSWORD });
+    const sentInputs = await holdSecretInputs(dialog, "accountAdmin.provider.password");
     await enrollSubmit.click();
     await expect.poll(() => providerCalls(ops, "account.enroll").length).toBe(1);
     fixture.holds.delete(LIST_PATH);
     await fixture.releaseHeld(LIST_PATH, forbidden());
     await expect(denied).toBeVisible();
     await expect(dialog).toHaveCount(0);
+    await expectDetachedEmpty(sentInputs);
     await expect(accountsFocus(page)).toBeFocused();
     expect(await pageText(page)).not.toContain(PASSWORD.trim());
 
@@ -2949,6 +3063,7 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
 
     // The enrollment commits; before its release another administrator takes this account's role: reported only as saved.
     await fillEnrollment(dialog, { email: "ada@example.test", name: "Ada", password: PASSWORD });
+    const committedInputs = await holdSecretInputs(dialog, "accountAdmin.provider.password");
     ops.beforeRelease = () => { ops.beforeRelease = null; ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } }); };
     await enrollSubmit.click();
     await expect(denied).toContainText(en("accountAdmin.refusal.denied"));
@@ -2958,6 +3073,7 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
     await expect(page.getByText("ada@example.test")).toHaveCount(0);
     await expect(notice(page)).toHaveCount(0);
     await expect(dialog).toHaveCount(0);
+    await expectDetachedEmpty(committedInputs);
     expect(ops.providerChanges.map(change => [change.operation, change.accountId])).toEqual([["account.enroll", "human-reader"]]);
     expect(await pageText(page)).not.toContain(PASSWORD.trim());
 
@@ -2965,10 +3081,23 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
     await readmit();
     await recoverButton(page).click();
     await fillRecovery(dialog, NEW_PASSWORD);
+    // The way back may load a new document, so the inputs cannot be held across it. A listener added after the dialog's
+    // own records, as the page is hidden, whether each held input is detached and empty by then: booleans only.
+    const leftInputs = await holdSecretInputs(dialog, "accountAdmin.provider.newPassword");
+    await page.evaluate(({ key, nodes }) => {
+      window.addEventListener("pagehide", () => {
+        sessionStorage.setItem(key, JSON.stringify(nodes.map(node => [node!.isConnected, (node as HTMLInputElement).value === ""])));
+      }, { once: true });
+    }, { key: HIDE_PROBE, nodes: leftInputs });
     const address = page.url();
     await page.goto("about:blank");
     await page.goBack();
     await expect(page).toHaveURL(address);
+    expect(await page.evaluate(key => {
+      const seen = sessionStorage.getItem(key);
+      sessionStorage.removeItem(key);
+      return seen;
+    }, HIDE_PROBE)).toBe(JSON.stringify([[false, true], [false, true]]));
     await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
     await expect(dialog).toHaveCount(0);
     expect(await pageText(page)).not.toContain(NEW_PASSWORD);

@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,6 +54,29 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
    */
   const passwordInput = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState("");
+  /**
+   * The callback ref of the password input. It follows the attached node and, as React detaches that node (a sign-in by
+   * passkey or the TOTP step replacing the form, the form leaving), empties the node's live value in that same commit:
+   * React never resets an uncontrolled value, and a script holding the detached node could read it. Stable, so an
+   * ordinary render never detaches the node and the text being typed stays where it is.
+   */
+  const passwordNode = useCallback((node: HTMLInputElement | null) => {
+    passwordInput.current = node;
+    if (!node) return undefined;
+    return () => {
+      node.value = "";
+      if (passwordInput.current === node) passwordInput.current = null;
+    };
+  }, []);
+  // A hidden page may be kept whole for Back and Forward: empty the live value and the state before it is stored.
+  useEffect(() => {
+    const hide = () => {
+      if (passwordInput.current) passwordInput.current.value = "";
+      flushSync(() => setPassword(""));
+    };
+    window.addEventListener("pagehide", hide);
+    return () => window.removeEventListener("pagehide", hide);
+  }, []);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -129,7 +153,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="account-password">{t("account.password")}</Label>
-              <Input ref={passwordInput} id="account-password" type="password" autoComplete="current-password" required maxLength={256}
+              <Input ref={passwordNode} id="account-password" type="password" autoComplete="current-password" required maxLength={256}
                 onChange={event => setPassword(event.target.value)} />
             </div>
             <Button type="submit" className="w-full" disabled={busy}>
