@@ -477,8 +477,11 @@ describe("account IDs the account operations cannot use", () => {
     expect({ evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) }).toEqual(before);
     expect(before.evidence.plan).toBe(false);
     expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
-    // Below 57 the account operations' rule is not the upgrade's: a lower target never refuses for it (its own domains judge these rows).
-    expect(code(() => inspectSqliteUpgrade(paths, 52))).not.toBe("upgrade_account_id_unsupported");
+    // Below 57 the account operations' rule is not the upgrade's: no check runs before the domains, and at 52 the first domain,
+    // the mapping, refuses the blob ID by its storage class before the authority domain reads a principal. Nothing is written.
+    expect(await failure(() => inspectSqliteUpgrade(paths, 52))).toMatchObject({ name: "UpgradeError", code: "upgrade_mapping_malformed", nextStep: "upgrade inspect", committed: false,
+      state: undefined, details: { findings: [{ table: "remote_principals", id: "<blob>", problem: "id is blob, expected text" }], count: 1, truncated: false } });
+    expect({ evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) }).toEqual(before);
   }, CYCLE);
 });
 
