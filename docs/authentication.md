@@ -471,6 +471,35 @@ and `account_disable` in those modes and gets the same refusal. In
 `better-auth`, MCP accepts agents only. Agents cannot see or call the
 account tools. The worker listener has no account routes.
 
+## Retire owner sessions (integration branch)
+
+After the [account upgrade](#owner-accounts-at-upgrade), sign in as a human
+through the configured provider or use the local `account` commands.
+The old session cannot authenticate the converted account. The upgrade keeps
+the original author IDs on historical records.
+
+Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
+`WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
+The legacy identity CLI still selects the owner variable before
+`WORKTREE_CONTROL_TOKEN`. The Knowledge CLI first checks
+`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. In protected modes a rejected credential
+ends the request without trying another variable. In `open`, legacy identity
+commands run as the anonymous installation even if a credential is present.
+The shared operations reject credentials in that mode.
+
+The following changes apply to scripts using the release candidate.
+
+| Former entry point | Action on the integration branch |
+| --- | --- |
+| `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
+| `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
+| Token issue and revocation for existing agents, Knowledge projects and grants | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
+
+Operations that required a live owner session for runtime delegation,
+Vault owner proof or worker recovery remain unavailable until their respective
+authorization changes land. Creating a human or holding the controller lock
+does not supply that proof.
+
 ## What this release provides
 
 Implemented in `0.2.0`:

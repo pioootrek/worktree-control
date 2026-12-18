@@ -1,6 +1,6 @@
 ---
 audience: "authors of external test suites that exercise Knowledge or MCP against a real controller"
-last_reviewed: "2026-11-13"
+last_reviewed: "2026-12-18"
 source_of_truth: "the worktree-control sandbox command and its descriptor format"
 status: "active"
 ---
@@ -20,8 +20,9 @@ worktree-control sandbox [--project-name NAME] [--permissions LIST] \
 
 - `--project-name` names the one Knowledge project (default `Sandbox`).
 - `--permissions` is the agent's comma-separated Knowledge grant (default
-  `knowledge:read,knowledge:write`). It accepts the values listed by
-  `identity grant-knowledge`.
+  `knowledge:read,knowledge:write`). You can also request `knowledge:export`,
+  `knowledge:import`, `attachments:read` and `attachments:write`.
+  The controller refuses `knowledge:approve` for an agent.
 - `--ready-timeout-seconds` bounds startup (default 30).
 
 ## What it starts
@@ -79,10 +80,15 @@ that needs the controller's full log must read standard error continuously.
 ```
 
 Check `format` before reading other fields. It changes only when the
-descriptor changes incompatibly. The installation token acts as the owner of
-every project: use it for owner-only operations such as approvals, and to
-create more agents or projects through `/api/identity/admin`. Use the agent
-token for everything a production agent would do.
+descriptor changes incompatibly. Use the agent token for scoped calls.
+The installation token can approve Knowledge records, create additional
+projects and grant the sandbox agent access to them.
+
+On the **integration branch**, the command creates its one agent only when
+initializing a fresh sandbox in empty directories. The descriptor stays at
+version 1. Suites that used `create-agent` through `/api/identity/admin` can
+no longer add agents that way. The new [account commands](authentication.md#manage-accounts-integration-branch)
+require `better-auth`, and the sandbox runs in token mode.
 
 These tokens exist only inside the sandbox database and stop working when the
 sandbox ends. They are still secrets while it runs, so do not log the
