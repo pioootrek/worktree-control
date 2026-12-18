@@ -116,8 +116,7 @@ if (input.fault === "shutdown-after-content") {
   Database.prototype.prepare = function (source) {
     if (!scheduled && this.inTransaction && !this.readonly && String(this.name).endsWith("/state.sqlite3") && /^\s*INSERT INTO knowledge_threads\b/.test(source)) {
       scheduled = true;
-      const database = this;
-      queueMicrotask(() => afterContent(database));
+      queueMicrotask(() => afterContent(this));
     }
     return prepare.call(this, source);
   };
