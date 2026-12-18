@@ -10,8 +10,11 @@ import { loadProof, readyIssuance, ISSUANCE } from "./fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { integrated, enrollTotp, enrollPasskey, passkeyLogin, passkeyOptions, pendingLogin, protectionState, select, sql, factorOptions, stagePasskey, fence, advance, STEP, verify, type Integrated } from "./integrated-fixture";
 import { closeStrictProof, cleanupStrictRoots, gate } from "./strict-fixture";
-import { HUMAN_EMAIL, HUMAN_PASSWORD, Client, readCommitted } from "./fixture";
+import { HUMAN_EMAIL, HUMAN_PASSWORD, Client, count, readCommitted } from "./fixture";
 import { onlineCliFixture, cliFixture } from "./cli-provider-fixture";
+import { SessionDescribeError } from "@/cli/session-describe";
+import type { PublicOperationError } from "@/shared/contracts/operations";
+import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import type { ProofFaultInjection } from "../src/index";
 import { disableSeededAccount, seedHuman } from "./account-seeds";
 
@@ -240,15 +243,43 @@ describe("protected real provider factor-loss recovery", () => {
   });
 });
 
+/**
+ * The operator's `account enroll` and `account recover` (D3-1d) through the
+ * real `runAccountCommand`: the running controller's private socket, or the
+ * offline runner under the held lock after `auth mode set better-auth`. Each
+ * success answers exactly the receipt `{ accountId, revision }`, never a factor
+ * summary: what a reset removed is shown by the committed rows, the audit under
+ * the receipt's revision and the next sign-ins, also after reopening the store.
+ */
+const REVISION = /^[0-9a-f]{32}$/;
+const receipt = (accountId: string) => ({ accountId, revision: expect.stringMatching(REVISION) });
+/** The public error of an operation refusal; a success or any other failure fails the test. */
+const refusal = (pending: Promise<unknown>): Promise<PublicOperationError> => pending.then(
+  () => { throw new Error("Expected an operation refusal."); },
+  (error: unknown) => { if (!(error instanceof SessionDescribeError)) throw error; return error.error; });
+/** The account's provider audit: event, author, account, the change's revision and the author's method. */
+const PROVIDER_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.principalId') account,json_extract(details_json,'$.revision') revision,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('authentication.provider.account_provisioned','authentication.provider.password_recovered','authentication.provider.factors_reset') ORDER BY id";
+const providerEvents = (path: string) => readCommitted(path, db => db.prepare(PROVIDER_EVENTS).all());
+/** Every stored TOTP and passkey binding, the trusted passkeys and the account policy, as committed. */
+const factorRows = (path: string) => readCommitted(path, db => {
+  const n = (table: string) => (db.prepare(`SELECT count(*) n FROM "${table}"`).get() as { n: number }).n;
+  return { totp: n("authentication_ba_two_factor"), passkeys: n("authentication_ba_passkey"), trusted: n("authentication_passkey_trust"),
+    policies: db.prepare("SELECT generation,totp_selected,passkey_selected FROM authentication_account_policies").all() as Array<{ generation: number; totp_selected: number; passkey_selected: number }> };
+});
+
 describe("protected CLI ordinary-human recovery", () => {
   it.each(["online", "offline"])("resets real TOTP/passkeys over %s and persists the result on reopen", async transport => {
     const online = transport === "online" ? await onlineCliFixture({ factors: factorOptions() }) : undefined;
     const f = online ?? cliFixture();
     let closeProvider: (() => Promise<void>) | undefined;
     try {
-      if (!online) await f.configure();
+      if (!online) { await f.configure(); expect(await f.enableAccounts()).toMatchObject({ mode: "better-auth", configuredMode: "better-auth" }); }
       const id = await f.create();
-      await f.run(["enroll", "--principal-id", id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
+      const method = online ? "local_socket" : "local_lock";
+      const enrolled = await f.account(["enroll", id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
+      expect(enrolled).toEqual(receipt(id));
+      const audit = [{ event_type: "authentication.provider.account_provisioned", actor: OPERATOR_PRINCIPAL_ID, account: id, revision: enrolled.revision, method }];
+      expect(providerEvents(f.paths.databasePath)).toEqual(audit);
       const open = async () => {
         const store = new SqliteStateStore(f.paths.databasePath), config = new FileProviderConfiguration(join(f.paths.dataDirectory, "authentication-provider.json")).read()!;
         await readyIssuance(store);
@@ -267,11 +298,17 @@ describe("protected CLI ordinary-human recovery", () => {
       const started = await login.post("/two-factor/enable", { password: HUMAN_PASSWORD });
       const seed = new Authenticator(started.json!.totpURI as string);
       expect((await verify(login, seed.code())).status).toBe(200);
+      const preservedPassword = "fixture-preserved-human-password";
       if (online) {
         // Exercise an ordinary human with BOTH selected factors through the
         // actual protected IPC, including the default preservation path.
-        const preservedPassword = "fixture-preserved-human-password";
-        await f.run(["recover", "--principal-id", id, ...f.input({ newPassword: preservedPassword })]);
+        const selected = factorRows(f.paths.databasePath);
+        const preservedReceipt = await f.account(["recover", id, ...f.input({ newPassword: preservedPassword })]);
+        expect(preservedReceipt).toEqual(receipt(id));
+        audit.push({ event_type: "authentication.provider.password_recovered", actor: OPERATOR_PRINCIPAL_ID, account: id, revision: preservedReceipt.revision, method });
+        expect(providerEvents(f.paths.databasePath)).toEqual(audit);
+        // Preserving changes no binding and no policy.
+        expect(factorRows(f.paths.databasePath)).toEqual(selected);
         const preserved = new Browser({ runtime });
         expect((await preserved.signIn(preservedPassword)).json).toEqual({ outcome: "challenge" });
         advance(2 * STEP); expect((await verify(preserved, seed.code())).status).toBe(200);
@@ -280,38 +317,65 @@ describe("protected CLI ordinary-human recovery", () => {
         expect((await withKey.post("/passkey/verify-authentication", { response: key.assert(await passkeyOptions(withKey, "authenticate")) })).status).toBe(200);
       }
       if (!online) await closeProvider!();
-      expect(await f.run(["recover", "--principal-id", id, ...f.input({ newPassword: nextPassword, factors: "reset" })])).toMatchObject({ recovered: true, removed: { totp: true, passkeys: 1 } });
+      // Both real bindings are stored and selected before the reset.
+      const before = factorRows(f.paths.databasePath);
+      expect(before).toMatchObject({ totp: 1, passkeys: 1, trusted: 1, policies: [{ totp_selected: 1, passkey_selected: 1 }] });
+      const reset = await f.account(["recover", id, ...f.input({ newPassword: nextPassword, factors: "reset" })]);
+      // The receipt alone: no factor summary, password or current state.
+      expect(reset).toEqual(receipt(id));
+      // The real bindings are gone, the trusted passkey with them, and the policy selects nothing in a new generation.
+      expect(factorRows(f.paths.databasePath)).toEqual({ totp: 0, passkeys: 0, trusted: 0,
+        policies: [{ generation: before.policies[0]!.generation + 1, totp_selected: 0, passkey_selected: 0 }] });
+      expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
+      // Both changes are audited once, by the operator, under the one revision the receipt carries.
+      audit.push({ event_type: "authentication.provider.password_recovered", actor: OPERATOR_PRINCIPAL_ID, account: id, revision: reset.revision, method },
+        { event_type: "authentication.provider.factors_reset", actor: OPERATOR_PRINCIPAL_ID, account: id, revision: reset.revision, method });
+      expect(providerEvents(f.paths.databasePath)).toEqual(audit);
+      expect(new Set(audit.map(event => event.revision)).size).toBe(online ? 3 : 2);
+      // Offline this is a reopened store and provider: the reset persisted.
       const current = online ? runtime : await open();
-      expect((await new Browser({ runtime: current }).signIn()).status).toBe(401);
-      const fresh = new Browser({ runtime: current }); expect((await fresh.signIn(nextPassword)).status).toBe(200);
+      for (const password of [HUMAN_PASSWORD, ...(online ? [preservedPassword] : [])]) expect((await new Browser({ runtime: current }).signIn(password)).status).toBe(401);
+      const fresh = new Browser({ runtime: current }), signedIn = await fresh.signIn(nextPassword);
+      // No TOTP challenge any more: the new password alone authenticates.
+      expect(signedIn.status).toBe(200); expect(signedIn.json).not.toEqual({ outcome: "challenge" });
       expect((await current.authenticate(new Headers({ cookie: fresh.cookieHeader() })))?.principalId).toBe(id);
+      // The removed passkey no longer signs in.
+      const stale = new Browser({ runtime: current });
+      expect((await stale.post("/passkey/verify-authentication", { response: key.assert(await passkeyOptions(stale, "authenticate")) })).status).toBeGreaterThanOrEqual(400);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM authentication_ba_passkey").get())).toEqual({ n: 0 });
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM authentication_ba_two_factor").get())).toEqual({ n: 0 });
     } finally { await closeProvider?.(); if (online) await online.close(); else f.remove(); }
   });
 
   it("refuses maintenance entered during hashing before any recovery write", async () => {
     const faults: ProofFaultInjection = {}, f = await onlineCliFixture({ faults });
     try {
-      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
-      const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all());
+      expect(await f.account(["enroll", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })])).toEqual(receipt(f.principalId));
+      const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all()), audit = providerEvents(f.paths.databasePath);
       faults.beforeRecoveryHash = async () => { f.maintenance(); };
-      await expect(f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: nextPassword, factors: "reset" })])).rejects.toMatchObject({ code: "maintenance" });
+      // Refused before the commit point; the fresh answer is the controller's ineligibility.
+      expect(await refusal(f.account(["recover", f.principalId, ...f.input({ newPassword: nextPassword, factors: "reset" })])))
+        .toMatchObject({ reason: "release_not_eligible", effect: "not_started" });
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all())).toEqual(before);
+      expect(providerEvents(f.paths.databasePath)).toEqual(audit);
     } finally { await f.close(); }
   });
 
   it("refuses configuration drift during hashing without replacing the password", async () => {
     const faults: ProofFaultInjection = {}, f = await onlineCliFixture({ faults });
     try {
-      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
-      const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all());
+      expect(await f.account(["enroll", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })])).toEqual(receipt(f.principalId));
+      const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all()), audit = providerEvents(f.paths.databasePath);
       faults.beforeRecoveryHash = async () => {
         const path = join(f.paths.dataDirectory, "authentication-provider.json");
         const config = JSON.parse(readFileSync(path, "utf8"));
         writeFileSync(path, JSON.stringify({ ...config, baseURL: "https://changed.fixture.invalid/api/auth" }), { mode: 0o600 });
       };
-      await expect(f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: nextPassword, factors: "reset" })])).rejects.toMatchObject({ code: "provider_configuration_restart_required" });
+      // The changed configuration fences the commit point: no provider for this lifetime, nothing begun.
+      expect(await refusal(f.account(["recover", f.principalId, ...f.input({ newPassword: nextPassword, factors: "reset" })])))
+        .toMatchObject({ category: "unavailable", reason: "provider_unavailable", effect: "not_started" });
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all())).toEqual(before);
+      expect(providerEvents(f.paths.databasePath)).toEqual(audit);
     } finally { await f.close(); }
   });
 
@@ -319,19 +383,34 @@ describe("protected CLI ordinary-human recovery", () => {
     const online = transport === "online" ? await onlineCliFixture() : undefined;
     const f = online ?? cliFixture();
     try {
-      if (transport === "offline") await f.configure();
+      if (transport === "offline") { await f.configure(); await f.enableAccounts(); }
       const principal = { id: await f.create() };
-      await f.run(["enroll", "--principal-id", principal.id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
+      const method = online ? "local_socket" : "local_lock";
+      expect(await f.account(["enroll", principal.id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })])).toEqual(receipt(principal.id));
       const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM remote_principals ORDER BY id").all());
-      expect(await f.run(["recover", "--principal-id", principal.id, ...f.input({ newPassword: nextPassword, factors: "reset" })])).toEqual({ principalId: principal.id, recovered: true, factors: "reset", removed: { totp: false, passkeys: 0 } });
+      const mapping = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_provider_subjects").all());
+      const recovery = await f.account(["recover", principal.id, ...f.input({ newPassword: nextPassword, factors: "reset" })]);
+      expect(recovery).toEqual(receipt(principal.id));
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM remote_principals ORDER BY id").all())).toEqual(before);
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_provider_subjects").all())).toEqual(mapping);
+      // With nothing selected the reset removes nothing, and both changes are still audited under the receipt's revision.
+      expect(factorRows(f.paths.databasePath)).toMatchObject({ totp: 0, passkeys: 0, trusted: 0 });
+      expect(providerEvents(f.paths.databasePath).slice(1)).toEqual([
+        { event_type: "authentication.provider.password_recovered", actor: OPERATOR_PRINCIPAL_ID, account: principal.id, revision: recovery.revision, method },
+        { event_type: "authentication.provider.factors_reset", actor: OPERATOR_PRINCIPAL_ID, account: principal.id, revision: recovery.revision, method },
+      ]);
       if (online) {
         const c = new Client(online.runtime()); expect((await c.signIn(nextPassword)).status).toBe(200);
         expect((await online.runtime().authenticate(new Headers({ cookie: c.cookieHeader() })))?.principalId).toBe(principal.id);
       }
       await expect(f.run(["human", "disable", "--principal-id", principal.id])).rejects.toMatchObject({ code: "invalid_input" });
       await f.disable(principal.id);
-      await expect(f.run(["recover", "--principal-id", principal.id, ...f.input({ newPassword: nextPassword, factors: "reset" })])).rejects.toMatchObject({ code: "principal_unavailable" });
+      const disabled = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all()), audit = providerEvents(f.paths.databasePath);
+      // Recovery does not re-enable a disabled account; it is refused before any effect.
+      expect(await refusal(f.account(["recover", principal.id, ...f.input({ newPassword: "fixture-disabled-recovery-3", factors: "reset" })])))
+        .toMatchObject({ category: "conflict", reason: "account_disabled", effect: "not_started" });
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all())).toEqual(disabled);
+      expect(providerEvents(f.paths.databasePath)).toEqual(audit);
     } finally { if (online) await online.close(); else f.remove(); }
   });
 });
