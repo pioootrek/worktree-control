@@ -95,12 +95,15 @@ interface OperationBase<Input> {
    * The operation administers better-auth accounts (dispositions 4.8,
    * OPEN-19). In open and token mode every caller, full authority included,
    * gets `unavailable`/`accounts_not_enabled`. The runner decides it on the
-   * live authority of each admitted phase, right after revalidation and the
-   * listener exclusion, so a forged or revoked context is still
-   * `unauthenticated` and nothing (no grant read, resolution, record lookup,
-   * reservation or replay) happens before it. Input and key refusals found
-   * before the first admission (`invalid_request`, and a key without a store,
-   * `unavailable`/`idempotency_unavailable`) keep their usual precedence.
+   * live authority of each admitted phase, right after revalidation, the
+   * listener exclusion and the request's release policy, so a forged or
+   * revoked context is still `unauthenticated`, a request no longer eligible,
+   * connected or in time gets the policy's refusal, and nothing (no grant
+   * read, resolution, record lookup, reservation or replay) happens before
+   * it. Input and key refusals found before the first admission
+   * (`invalid_request`, and a key without a store,
+   * `unavailable`/`idempotency_unavailable`) keep their usual precedence on
+   * every transport, also when a buffered refusal is reproduced.
    */
   requiresAccounts?: true;
   /** One schema for every transport. Throw anything for `invalid_request`. */

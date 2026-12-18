@@ -571,9 +571,10 @@ export function isAccountMutation(args: readonly string[]): boolean {
  * lock, otherwise the offline store under the held lock. No credential is
  * read, accepted or sent. A socket reply is accepted only as exactly a DTO the
  * operation releases (the account projections' own validation) or an exact
- * public error, and is never echoed otherwise. Outside better-auth mode every
- * path answers `unavailable`/`accounts_not_enabled`; offline, a key is refused
- * as `idempotency_unavailable` before any effect.
+ * public error, and is never echoed otherwise. Outside better-auth mode a
+ * valid request answers `unavailable`/`accounts_not_enabled` on every path.
+ * Input and key refusals come first in every mode: offline, where nothing is
+ * retained, a key is refused as `idempotency_unavailable` before any effect.
  */
 export async function runAccountCommand(args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
   const command = parseAccountCommand(args);

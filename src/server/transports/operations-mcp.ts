@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, JSONRPCRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
-import type { PublicOperationError } from "@/shared/contracts/operations";
+import { ACCOUNT_LIST_LIMIT, type PublicOperationError } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
@@ -26,7 +26,7 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
  */
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
 const ACCOUNT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
-const ACCOUNTS_NOTE = "Listed for full authority only. Account administration acts on better-auth accounts; in open and token mode it answers unavailable/accounts_not_enabled.";
+const ACCOUNTS_NOTE = "Listed for full authority only. Account administration acts on better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
 /**
  * Explicit descriptors, sorted by operation ID and checked against
  * registry.idsOn("mcp") in conformance. The schema only advertises the input;
@@ -61,9 +61,9 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: "account_list", operation: "account.list", fullAuthorityOnly: true as const,
-    description: `List accounts in ID order with bounded token metadata, at most 20 per page; pass nextCursor as cursor. Requires installation accounts:manage; humans only. ${ACCOUNTS_NOTE}`,
+    description: `List accounts in ID order with bounded token metadata, at most ${ACCOUNT_LIST_LIMIT} per page; pass nextCursor as cursor. Requires installation accounts:manage; humans only. ${ACCOUNTS_NOTE}`,
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, properties: Object.freeze({
-      limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: 20 }),
+      limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: ACCOUNT_LIST_LIMIT }),
       cursor: ACCOUNT_ID_SCHEMA,
     }) }),
   }),

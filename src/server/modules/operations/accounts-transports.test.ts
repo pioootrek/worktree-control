@@ -218,9 +218,14 @@ describe("account operations outside better-auth mode (OPEN-19)", () => {
     expect(await w.post("api", "account.create", { kind: "robot" }, { secret }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_account_kind", "none", "not_started") });
     expect(await w.post("unix", "account.disable", { accountId: "a" }, { key: "not a key" }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_idempotency_key", "none", "not_started") });
     expect(await w.post("api", "account.get", { accountId: "" }, { secret }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_account_id", "none", null) });
-    // MCP stages a read refusal through readRelease's refusal reproduction, which re-runs the
-    // authority checks, the OPEN-19 gate included, before an unparsable input (runner core).
-    expect(mcpError(await w.call("account_get", { accountId: "" }, secret).reply)).toEqual(notEnabled(null));
+    // MCP gives the same answers. A read's input refusal is staged and reproduced in a fresh phase that revalidates the
+    // caller, the listener and the release policy but not the mode gate, which input refusals precede on every transport.
+    expect(mcpError(await w.call("account_get", { accountId: "" }, secret).reply)).toEqual(error("invalid_request", 400, "invalid_account_id", "none", null));
+    expect(mcpError(await w.call("account_list", { limit: 21 }, secret).reply)).toEqual(error("invalid_request", 400, "invalid_limit", "none", null));
+    expect(mcpError(await w.call("account_create", { kind: "robot" }, secret).reply)).toEqual(error("invalid_request", 400, "invalid_account_kind", "none", "not_started"));
+    expect(mcpError(await w.call("account_disable", { accountId: "a", idempotencyKey: "not a key" }, secret).reply)).toEqual(error("invalid_request", 400, "invalid_idempotency_key", "none", "not_started"));
+    // Control: the same tools with valid input reach the mode gate.
+    expect(mcpError(await w.call("account_get", { accountId: "a" }, secret).reply)).toEqual(notEnabled(null));
     await unchanged(w, before);
   });
 
@@ -293,11 +298,14 @@ describe("account operations in better-auth mode", () => {
     // Only the live operator may disable the last active admin; ada herself may not.
     expect(await w.post("api", "account.disable", { accountId: "ada" }, { cookie: ada }).reply).toMatchObject({ status: 409, body: { error: { reason: "last_admin", effect: "not_started" } } });
     expect(await w.post("unix", "account.disable", { accountId: "ada" }).reply).toMatchObject({ status: 200, body: { account: { accountId: "ada", status: "disabled" }, changed: true } });
-    for (const [operation, input, key] of [["account.list", {}, undefined], ["account.create", { kind: "human" }, "ada-1"]] as const) {
+    // The disabled account's session no longer verifies: the mint refuses it before any operation, read or replay.
+    const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
+    for (const [operation, input, key] of [["account.list", {}, undefined], ["account.get", { accountId: "ada" }, undefined],
+      ["account.create", { kind: "human" }, "ada-1"], ["account.disable", { accountId: "ada" }, undefined]] as const) {
       const reply = await w.post("api", operation, input, { cookie: ada, ...(key ? { key } : {}) }).reply;
-      expect(reply.status, operation).not.toBe(200);
-      expect(["unauthenticated", "forbidden"], operation).toContain((reply.body as { error: { category: string } }).error.category);
+      expect(reply, operation).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } });
     }
+    expect(releases.read).not.toHaveBeenCalled(); expect(releases.mutation).not.toHaveBeenCalled();
     expect(await w.f.records()).toEqual(["ada-1 account:ada completed", "op-1 operator completed"]);
     expect((await w.principals()).filter(row => row.kind === "human")).toHaveLength(2);
   });

@@ -1090,15 +1090,19 @@ describe("account CLI mount (D3-1a)", () => {
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
-  it.each(["open", "token"])("offline %s: every account command answers accounts_not_enabled with no effect", async mode => {
+  it.each(["open", "token"])("offline %s: every valid account command answers accounts_not_enabled with no effect; input and key refusals come first", async mode => {
     const f = fixture(mode);
     const before = await rows(f);
     expect(await refusal(f, ["list"])).toEqual(notEnabled(null));
     expect(await refusal(f, ["get", "acc-1"])).toEqual(notEnabled(null));
-    for (const args of [["create", "human"], ["disable", "acc-1"], ["create", "agent", "--idempotency-key", "k"]]) {
-      expect(await refusal(f, args), args.join(" ")).toMatchObject({ category: "unavailable", status: 503, retry: "none", effect: "not_started" });
-    }
-    expect((await refusal(f, ["create", "human"]) as { reason: string }).reason).toBe("accounts_not_enabled");
+    for (const args of [["create", "human"], ["disable", "acc-1"]]) expect(await refusal(f, args), args.join(" ")).toEqual(notEnabled("not_started"));
+    // No retention offline: a key is refused before the mode gate, as is an invalid input.
+    const invalid = (reason: string, effect: string | null) => ({ category: "invalid_request", status: 400, reason, retry: "none", effect });
+    expect(await refusal(f, ["create", "agent", "--idempotency-key", "k"]))
+      .toEqual({ category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" });
+    expect(await refusal(f, ["create", "robot"])).toEqual(invalid("invalid_account_kind", "not_started"));
+    expect(await refusal(f, ["get", "../x"])).toEqual(invalid("invalid_account_id", null));
+    expect(await refusal(f, ["list", "--limit", "21"])).toEqual(invalid("invalid_limit", null));
     expect(f.lines).toEqual([]);
     expect(await rows(f)).toEqual(before);
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
@@ -1137,6 +1141,11 @@ describe("account CLI mount (D3-1a)", () => {
     expect(await refusal(f, ["get", "acc-1"])).toEqual(notEnabled(null));
     expect(await refusal(f, ["create", "human", "--idempotency-key", "k"])).toEqual(notEnabled("not_started"));
     expect(await refusal(f, ["disable", "acc-1"])).toEqual(notEnabled("not_started"));
+    // Input and key refusals precede the mode gate on the socket too.
+    const invalid = (reason: string, effect: string | null) => ({ category: "invalid_request", status: 400, reason, retry: "none", effect });
+    expect(await refusal(f, ["get", "../x"])).toEqual(invalid("invalid_account_id", null));
+    expect(await refusal(f, ["create", "robot", "--idempotency-key", "k"])).toEqual(invalid("invalid_account_kind", "not_started"));
+    expect(await refusal(f, ["disable", "acc-1", "--idempotency-key", "bad/key"])).toEqual(invalid("invalid_idempotency_key", "not_started"));
     expect(f.lines).toEqual([]);
     expect(await rows(f, store)).toEqual(before);
   });
