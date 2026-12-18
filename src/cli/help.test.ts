@@ -48,6 +48,14 @@ describe("CLI help and version", () => {
     expect(CLI_HELP).toContain("the runtime delegation and runtime credential commands are always refused (no sponsor exists)");
     expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
     expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
+    // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
+    expect(CLI_HELP).not.toContain("with the installation token (token or open mode)");
+    expect(CLI_HELP).toContain("Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,");
+    expect(CLI_HELP).toContain("refused in better-auth: provision --file FILE");
+    // A vault grant authorizes reads and writes only; an agent submits and lists its own requests without one.
+    expect(CLI_HELP).not.toContain("agent requests with an exact agent token and an existing vault grant");
+    expect(CLI_HELP).toContain("submitting a request and listing your own");
+    expect(CLI_HELP).toContain("requests need no grant; reading or writing a profile needs an existing vault grant for that request");
     expect(CLI_HELP).toContain("Runtime sponsorship is unavailable");
     expect(CLI_HELP).toContain("Owner sessions are retired: nothing issues, renews or accepts one.");
     expect(CLI_HELP).toContain("See docs/authentication.md, \"Retire owner sessions\".");
