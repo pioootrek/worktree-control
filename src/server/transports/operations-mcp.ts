@@ -26,6 +26,10 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
  */
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
 const ACCOUNT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
+/** A token ID: a lowercase UUID, as `account_list` and `account_get` release it. */
+const TOKEN_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" });
+/** Most UTF-16 code units of a token label once trimmed (the operation's parse enforces it, after trimming). */
+const TOKEN_LABEL_UNITS = 120;
 const ACCOUNTS_NOTE = "Listed for full authority only. Account administration acts on better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
 /** A role revision: `0` before any change, otherwise 32 lowercase hexadecimal digits. */
 const REVISION_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^(?:0|[0-9a-f]{32})$",
@@ -71,6 +75,23 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
       limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: ACCOUNT_LIST_LIMIT }),
       cursor: ACCOUNT_ID_SCHEMA,
     }) }),
+  }),
+  Object.freeze({
+    name: "account_token_issue", operation: "account.token_issue", fullAuthorityOnly: true as const,
+    description: `Issue the one token of an active agent account; every earlier active token of that account is revoked in the same write. The token is in this answer only: store it now. A replay under the same idempotencyKey answers the receipt (accountId, tokenId, expiresAt) without the token; a lost token is replaced by issuing again. label: trimmed, 1 to ${TOKEN_LABEL_UNITS} UTF-16 code units without control characters, default "Agent token". expiresAt: a future UTC instant as YYYY-MM-DDTHH:mm:ss.sssZ, or null (the default) for no expiry. Requires installation accounts:manage and a fresh login; humans only. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId"]),
+      properties: Object.freeze({
+        accountId: ACCOUNT_ID_SCHEMA,
+        label: Object.freeze({ type: "string" as const, minLength: 1 }),
+        expiresAt: Object.freeze({ type: Object.freeze(["string", "null"] as const), pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$" }),
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA,
+      }) }),
+  }),
+  Object.freeze({
+    name: "account_token_revoke", operation: "account.token_revoke", fullAuthorityOnly: true as const,
+    description: `Revoke one token of an account, named by both IDs; its authority ends at once. changed is false when it was already revoked. Requires installation accounts:manage and a fresh login; humans only. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId", "tokenId"]),
+      properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA, tokenId: TOKEN_ID_SCHEMA, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
   }),
   Object.freeze({
     name: "admin_role_grant", operation: "admin_role.grant", fullAuthorityOnly: true as const,

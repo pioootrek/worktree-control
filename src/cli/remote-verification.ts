@@ -97,7 +97,8 @@ export async function runRemoteVerificationCommand(args: string[], paths: AppPat
     const { identity, actor } = authenticateOfflineActor(store, cliCredential(process.env, OWNER_CREDENTIAL_VARIABLES), OWNER_CREDENTIAL_REQUIRED);
     identity.requireOwnerSession(actor);
     if (action === "revoke-token") {
-      identity.revokeCredential(option("--credential-id"), actor);
+      // Worker tokens only: an agent token or a historical owner session is refused untouched (D3-1c).
+      identity.revokeWorkerToken(option("--credential-id"), actor);
       write(JSON.stringify({ revoked: true })); return;
     }
     const config = input!;
@@ -125,7 +126,7 @@ export async function runRemoteVerificationCommand(args: string[], paths: AppPat
     });
     if (result && config.workerTokenFile) {
       try { writeFileSync(resolve(config.workerTokenFile), `${result.token}\n`, { mode: 0o600, flag: "wx" }); }
-      catch { identity.revokeCredential(result.credential.id, actor); throw new Error("Worker token file could not be created; new credential revoked."); }
+      catch { identity.revokeWorkerToken(result.credential.id, actor, workerPrincipalId); throw new Error("Worker token file could not be created; new credential revoked."); }
     }
     write(JSON.stringify({ projectId: config.project.id, workerId: config.worker.id, workerPrincipalId, credentialId: result?.credential.id ?? null }));
   } finally { store?.close(); lock.release(); }

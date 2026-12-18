@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { acquireControllerLock } from "../server/controller-lock";
 import { AuthenticationService, executeAuthenticationCommand, type IssuedInstallationToken } from "../server/modules/authentication";
-import type { KnowledgePermission } from "../server/modules/identity";
+import type { AuthenticatedPrincipal, IdentityService, KnowledgePermission } from "../server/modules/identity";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { authenticateOfflineActor } from "./offline-actor";
@@ -158,6 +158,45 @@ function grantFreshSandboxAgent(store: SqliteStateStore, agentId: string, projec
 }
 
 /**
+ * The one agent token of the fresh sandbox agent. The legacy issuer was
+ * removed (D3-1c: `account.token_issue` replaces it, and only in better-auth),
+ * so this private step issues the credential through the store's own
+ * transaction (`accountAdministration().issueToken`) with the wire format of
+ * `account.token_issue`, `wts_<uuid>_<64 hex>`, but not its verifier: the
+ * sandbox runs in token mode, where an agent token authenticates only with the
+ * domain-separated synthetic verifier (OPEN-19), so the stored verifier is the
+ * one the identity service of this token-mode installation expects
+ * (`syntheticAgentTokenVerifier`). It is refused if that would be the plain
+ * SHA-256 an account token stores, so this credential never authenticates in
+ * better-auth or legacy mode. The audit row names the installation actor that
+ * has just authenticated, with its own method. Like
+ * {@link createFreshSandboxAgent} it runs only on the database this call has
+ * just created, for the agent it has just created and which holds no
+ * credential yet: it is not a token administration path and never runs on an
+ * existing installation.
+ */
+function issueFreshSandboxToken(store: SqliteStateStore, identity: Pick<IdentityService, "syntheticAgentTokenVerifier">,
+  agentId: string, actor: AuthenticatedPrincipal): string {
+  const agent = store.getPrincipal(agentId);
+  if (actor.principalKind !== "installation" || actor.authenticationMethod !== "installation_token"
+    || agent?.kind !== "agent" || agent.status !== "active" || store.listPrincipalCredentials(agentId).length > 0) {
+    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+  }
+  const tokenId = randomUUID();
+  const token = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+  const verifierHash = identity.syntheticAgentTokenVerifier(token);
+  if (verifierHash === createHash("sha256").update(token, "utf8").digest("hex")) {
+    throw new Error("The sandbox prepares only a fresh token-mode installation.");
+  }
+  store.accountAdministration().issueToken({
+    accountId: agentId, tokenId, label: "sandbox", verifierHash,
+    expiresAt: null, at: new Date().toISOString(),
+    author: { principalId: actor.principalId, authenticationMethod: actor.authenticationMethod },
+  });
+  return token;
+}
+
+/**
  * Offline, under the controller lock of the fresh directories: the token-mode installation token,
  * one Knowledge project and one agent with a scoped grant. Nothing here can reach another
  * installation, and it refuses any directory that already holds a database or other files.
@@ -175,11 +214,11 @@ export function prepareSandboxInstallation(paths: AppPaths, options: Pick<Sandbo
     const agentId = createFreshSandboxAgent(store);
     const project = identity.createKnowledgeProject({ name: options.projectName }, actor);
     grantFreshSandboxAgent(store, agentId, project.id, options.permissions, actor.principalId);
-    const issued = identity.issueAgentToken({ principalId: agentId, label: "sandbox" }, actor);
+    const token = issueFreshSandboxToken(store, identity, agentId, actor);
     return {
       installationToken,
       project: { id: project.id, name: project.name },
-      agent: { principalId: agentId, token: issued.token, permissions: [...options.permissions] },
+      agent: { principalId: agentId, token, permissions: [...options.permissions] },
     };
   } finally {
     store?.close();

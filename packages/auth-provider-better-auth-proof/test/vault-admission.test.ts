@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { DevVaultOperations } from "@/server/modules/dev-vault";
 import { vaultFixture, FAKE_DOTENV } from "@/server/modules/dev-vault/test-fixture";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
@@ -73,7 +74,8 @@ describe("vault freshness at strict live admission", () => {
     const pause = hold();
     try {
       await pause.paused;
-      const revoke = run(() => f.revokeCredential(f.first.actor.credentialId));
+      // The historical agent token ends through the test-only legacy writer (D3-1c removed the identity service's revocation).
+      const revoke = run(() => legacyAgentTokens(f.store, f.identity, f.installation).revoke(f.first.actor.credentialId));
       const denied = expect(operations.execute({ command }, f.first.actor)).rejects.toMatchObject({ code: "vault_denied" });
       pause.resume(); await pause.pending; await revoke; await denied;
       expect(JSON.stringify(evidence)).not.toContain(FAKE_VALUE);

@@ -4,13 +4,15 @@ import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 
 /**
  * The storage side of the operations account administration (D3-1a:
- * `account.list`, `account.get`, `account.create`, `account.disable`), exposed
- * by the store as a structural port on its owned core connection. It opens no
- * connection, runs no authorization and imports no operations code: it
- * answers stored facts, unvalidated beyond their presence, and performs the
- * two writes. The operation (`modules/operations/accounts.ts`) validates
- * every answer and decides every refusal before its commit point. Call within
- * an admitted core phase.
+ * `account.list`, `account.get`, `account.create`, `account.disable`; D3-1c:
+ * `account.token_issue`, `account.token_revoke`), exposed by the store as a
+ * structural port on its owned core connection. It opens no connection, runs
+ * no authorization and imports no operations code: it answers stored facts,
+ * unvalidated beyond their presence, and performs the four writes. The
+ * operation (`modules/operations/accounts.ts`) validates every answer and
+ * decides every refusal before its commit point; each write re-checks its
+ * preconditions in its own immediate transaction. Call within an admitted
+ * core phase.
  *
  * It requires schema 57: from there no principal of kind `owner` can be
  * written (the step's guards), so the reads return such a row as stored and
@@ -68,9 +70,39 @@ export interface AccountDisableOutcome {
   readonly sessionsRemaining: boolean;
 }
 
+/**
+ * The issue of an agent token's one credential (`account.token_issue`). The
+ * operation generates the ID and the secret and passes only the verifier: the
+ * plaintext token never reaches the store.
+ */
+export interface AccountTokenIssue {
+  readonly accountId: string;
+  /** A fresh lower-case version-4 UUID: the credential's immutable ID. */
+  readonly tokenId: string;
+  /** Trimmed, 1 to 120 characters, as the legacy issuers bound it. */
+  readonly label: string;
+  /** SHA-256 of the whole token, 64 lower-case hex digits. */
+  readonly verifierHash: string;
+  /** Null (no expiry) or a canonical ISO instant after `at`. */
+  readonly expiresAt: string | null;
+  /** Canonical ISO instant of the issue, the replaced tokens' revocation and the audit row. */
+  readonly at: string;
+  readonly author: AccountAuditAuthor;
+}
+/** The revocation of one agent token (`account.token_revoke`). */
+export interface AccountTokenRevocation {
+  readonly accountId: string;
+  readonly tokenId: string;
+  /** Canonical ISO instant of the revocation and the audit row. */
+  readonly at: string;
+  readonly author: AccountAuditAuthor;
+}
+
 /** Thrown by a write whose preconditions no longer hold inside its transaction; nothing was written. */
 export class AccountAdministrationConflict extends Error {
-  constructor(readonly code: "account_exists" | "account_not_found" | "not_an_account" | "last_admin") {
+  constructor(readonly code:
+    | "account_exists" | "account_not_found" | "not_an_account" | "last_admin"
+    | "not_an_agent" | "account_inactive" | "token_exists" | "token_not_found") {
     super(`Account administration refused: ${code}.`);
     this.name = "AccountAdministrationConflict";
   }
@@ -84,6 +116,29 @@ const count = (value: unknown, maximum: number): number => {
   if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > maximum) throw new TypeError("Expected a bounded count.");
   return value as number;
 };
+const nonEmpty = (value: unknown): string => {
+  const result = text(value);
+  if (result.length === 0) throw new TypeError("Expected non-empty text.");
+  return result;
+};
+/** A canonical instant exactly as `toISOString` writes it, and a real one. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const instant = (value: unknown): string => {
+  const result = text(value);
+  const time = INSTANT.test(result) ? Date.parse(result) : Number.NaN;
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== result) throw new TypeError("Expected a canonical ISO instant.");
+  return result;
+};
+/** A freshly generated token ID: `randomUUID`'s lower-case version-4 form. */
+const NEW_TOKEN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** A stored token ID as the bearer parser and the token projection accept it. */
+const TOKEN_ID = /^[0-9a-f-]{36}$/;
+const VERIFIER = /^[0-9a-f]{64}$/;
+const TOKEN_LABEL_LENGTH = 120;
+/** The public token prefix of a credential: derived from its ID, never from the secret. */
+const TOKEN_PREFIX = "wts_";
+const auditAuthor = (value: AccountAuditAuthor): AccountAuditAuthor =>
+  ({ principalId: nonEmpty(value.principalId), authenticationMethod: nonEmpty(value.authenticationMethod) });
 
 /**
  * Account kinds the reads return. `owner` is returned as stored so that the
@@ -196,6 +251,97 @@ export class AccountAdministrationQueries {
         this.audit("account.disabled", change.author, at, { accountId: id, kind, changed, revokedTokens, reclaimedSessions });
       }
       return outcome;
+    }).immediate();
+  }
+
+  /**
+   * The stored status of one agent token of one agent account, or null when
+   * the ID names no `agent_token` of that account (another account's token,
+   * a worker or owner credential, or a principal that is not an agent). It
+   * reads no verifier. Malformed IDs name no token.
+   */
+  agentToken(accountId: string, tokenId: string): { status: "active" | "revoked" } | null {
+    const statement = this.database.prepare(`SELECT c.status AS status FROM principal_credentials c JOIN remote_principals p ON p.id=c.principal_id
+      WHERE c.id=? AND c.principal_id=? AND c.kind='agent_token' AND p.kind='agent'`);
+    const account = text(accountId), token = text(tokenId);
+    if (!TOKEN_ID.test(token)) return null;
+    const row = statement.get(token, account) as { status: unknown } | undefined;
+    if (!row) return null;
+    if (row.status !== "active" && row.status !== "revoked") throw new Error("Malformed stored token status.");
+    return { status: row.status };
+  }
+
+  /**
+   * Whether any stored credential, of any kind and any principal, already
+   * holds this token ID or this verifier: the same check {@link issueToken}
+   * repeats inside its transaction, so the operation can refuse a collision
+   * before its commit point. It takes only a generated ID and a verifier
+   * (never a plaintext token) and answers only `true` or `false`; malformed
+   * input throws a `TypeError`.
+   */
+  tokenBound(tokenId: string, verifierHash: string): boolean {
+    const id = text(tokenId), verifier = text(verifierHash);
+    if (!NEW_TOKEN_ID.test(id)) throw new TypeError("Expected a generated token ID.");
+    if (!VERIFIER.test(verifier)) throw new TypeError("Expected a token verifier.");
+    return this.database.prepare("SELECT 1 FROM principal_credentials WHERE id=? OR verifier_hash=? LIMIT 1").get(id, verifier) !== undefined;
+  }
+
+  /**
+   * Issues the one active token of an agent account in one immediate
+   * transaction: it re-reads the account (an active agent), refuses an ID
+   * or verifier that is already stored (a credential ID is bound once and
+   * never replaced), revokes every active `agent_token` of the account
+   * (historical multiples included), inserts exactly one new credential row
+   * holding only the verifier, with the public prefix `wts_<tokenId>`, and
+   * writes one audit row naming the account and the token ID. Malformed input
+   * throws a `TypeError` before the transaction; a refused precondition throws
+   * {@link AccountAdministrationConflict}; either way nothing is written.
+   */
+  issueToken(input: AccountTokenIssue): void {
+    const accountId = nonEmpty(input.accountId), tokenId = text(input.tokenId), label = text(input.label);
+    const verifierHash = text(input.verifierHash), at = instant(input.at), by = auditAuthor(input.author);
+    if (!NEW_TOKEN_ID.test(tokenId)) throw new TypeError("Expected a generated token ID.");
+    if (label.length < 1 || label.length > TOKEN_LABEL_LENGTH || label !== label.trim()) throw new TypeError("Expected a trimmed token label.");
+    if (!VERIFIER.test(verifierHash)) throw new TypeError("Expected a token verifier.");
+    const expiresAt = input.expiresAt === null ? null : instant(input.expiresAt);
+    if (expiresAt !== null && Date.parse(expiresAt) <= Date.parse(at)) throw new TypeError("Expected a future token expiry.");
+    this.database.transaction(() => {
+      const account = this.principal(accountId);
+      if (!account) throw new AccountAdministrationConflict("account_not_found");
+      if (account.kind === "human") throw new AccountAdministrationConflict("not_an_agent");
+      if (account.kind !== "agent") throw new AccountAdministrationConflict("not_an_account");
+      if (account.status !== "active") throw new AccountAdministrationConflict("account_inactive");
+      if (this.tokenBound(tokenId, verifierHash)) throw new AccountAdministrationConflict("token_exists");
+      const revokedTokens = this.database.prepare("UPDATE principal_credentials SET status='revoked',revoked_at=? WHERE principal_id=? AND kind='agent_token' AND status='active'")
+        .run(at, accountId).changes;
+      this.database.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+        VALUES(?,?,'agent_token',?,?,?,'active',?,?,NULL,NULL)`).run(tokenId, accountId, label, `${TOKEN_PREFIX}${tokenId}`, verifierHash, expiresAt, at);
+      this.audit("account.token_issued", by, at, { accountId, tokenId, expiresAt, revokedTokens });
+    }).immediate();
+  }
+
+  /**
+   * Revokes one known agent token of one agent account in one immediate
+   * transaction, whether or not the account is still active. A token that is
+   * already revoked is an explicit no-op (`changed: false`, no write, no
+   * audit). An ID that names no `agent_token` of that agent account (unknown,
+   * another account's, a worker or owner credential) throws
+   * {@link AccountAdministrationConflict} `token_not_found`; nothing is
+   * written then. A revocation writes one audit row naming the account and
+   * the token ID.
+   */
+  revokeToken(input: AccountTokenRevocation): { changed: boolean } {
+    const accountId = nonEmpty(input.accountId), tokenId = text(input.tokenId), at = instant(input.at), by = auditAuthor(input.author);
+    if (!TOKEN_ID.test(tokenId)) throw new TypeError("Expected a token ID.");
+    return this.database.transaction((): { changed: boolean } => {
+      const token = this.agentToken(accountId, tokenId);
+      if (!token) throw new AccountAdministrationConflict("token_not_found");
+      if (token.status === "revoked") return { changed: false };
+      const changed = this.database.prepare("UPDATE principal_credentials SET status='revoked',revoked_at=? WHERE id=? AND principal_id=? AND kind='agent_token' AND status='active'")
+        .run(at, tokenId, accountId).changes === 1;
+      if (!changed) throw new Error("Agent token revocation changed no row.");
+      this.audit("account.token_revoked", by, at, { accountId, tokenId });
+      return { changed };
     }).immediate();
   }
 

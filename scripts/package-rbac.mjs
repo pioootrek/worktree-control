@@ -77,18 +77,47 @@ const data = join(root, "data"), state = join(root, "state"), origin = "https://
 let directoryArgs = ["--data-dir", data, "--state-dir", state];
 const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" };
 const bounded = (file, args, options = {}) => exec(file, args, { cwd: root, env, timeout: 120_000, maxBuffer: 2 * 1024 * 1024, ...options });
+/**
+ * Where a failure happened, without its message: at most four line numbers of this script, innermost first, read
+ * from the error's stack frames that name this script's own URL. Only the integers leave this function: never the
+ * message, a frame's text, a path, an argument or a value.
+ */
+const SCRIPT_URL_PATTERN = import.meta.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const SCRIPT_FRAME = new RegExp(`${SCRIPT_URL_PATTERN}:(\\d{1,6}):\\d{1,6}\\)?$`);
+function scriptLines(error) {
+  let stack = "";
+  try { if (typeof error?.stack === "string") stack = error.stack; } catch { /* no location */ }
+  const lines = [];
+  for (const frame of stack.split("\n")) {
+    if (lines.length === 4) break;
+    if (!/^\s+at /.test(frame)) continue;
+    const match = SCRIPT_FRAME.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
+    if (Number.isSafeInteger(line) && line > 0 && lines.at(-1) !== line) lines.push(line);
+  }
+  return lines;
+}
+/** The stage markers a step may report (see {@link mark}): fixed names, never data. */
+const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "token-refusals-revoke", "token-refusals-input", "token-refusals-agent-and-worker",
+  "token-refusals-wrote-nothing", "token-issue-replaces-connected", "token-issue-replay-and-conflict", "token-repair-by-operator", "token-repair-replays",
+  "token-new-authenticates", "token-new-replays-earlier-write", "token-revoke-connected", "token-revoke-replays", "token-late-replays", "token-audit",
+  "token-records", "token-no-leak", "token-no-use-or-history"]);
+/** The last stage the running step reached; each step starts without one. */
+let stage = null;
+const mark = name => { assert(STAGES.has(name), "Unknown stage marker."); stage = name; };
+const located = (lines, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}; stage ${reached ?? "none"})`;
 // Each step records its duration: the hosted runner is about twice as slow as a workstation and
-// the job has a 25-minute limit, so the report shows where the time goes.
+// the job has a 25-minute limit, so the report shows where the time goes. A failed step also records
+// where it failed (script line numbers and its last stage marker), never the error's text.
 const step = async (name, action) => {
   process.stderr.write(`rbac acceptance: ${name}\n`);
-  const started = performance.now();
+  const started = performance.now(), outer = stage; stage = null;
   try {
-    const value = await action(), ms = Math.round(performance.now() - started);
+    const value = await action(), ms = Math.round(performance.now() - started); stage = outer;
     steps.push({ name, ok: true, ms }); process.stderr.write(`rbac acceptance: ${name} done in ${ms} ms\n`); return value;
   } catch (error) {
-    const safe = acceptanceError(error);
-    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe });
-    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}\n`);
+    const safe = acceptanceError(error), at = scriptLines(error), reached = stage; stage = outer;
+    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, stage: reached });
+    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, reached)}\n`);
     throw error;
   }
 };
@@ -145,9 +174,9 @@ const accepting = port => new Promise((accept, reject) => { const socket = creat
  * body (over MCP, the JSON-RPC error of an invalid bearer token). A request that does not reach the
  * product throws, and any other status or body fails the step.
  */
-async function credentialRejected(url, token) {
+async function credentialRejected(url, token, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } }), text = await response.text();
-  assert.equal(response.status, 401, `A revoked or pre-upgrade credential must be rejected by authentication (${url}).`);
+  assert.equal(response.status, 401, `${message} (${url}).`);
   const body = JSON.parse(text);
   if (url === mcpURL) assert.deepEqual(body.error, { code: -32000, message: "A valid MCP bearer token is required." });
   else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
@@ -234,6 +263,21 @@ async function faultedCommand(fault, args) {
 }
 let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorker;
 /**
+ * The controller's output is kept per stream and bounded: the last OUTPUT_WINDOW characters of stdout and of stderr.
+ * Every chunk is scanned whole, with the last OUTPUT_CARRY characters of the same stream before it, so a value split
+ * across chunks is found and nothing is skipped when a chunk is larger than the window. Every needle (a delivered token
+ * is 105 characters, its secret part 64) is far shorter than the carry. The output is never printed.
+ */
+const OUTPUT_WINDOW = 65536, OUTPUT_CARRY = 4096;
+/** Whether the latest controller's retained stdout or stderr window holds `needle`. */
+let controllerOutputHolds = () => false;
+/**
+ * D3-1c: every agent token account.token_issue delivered, and its 64-hex secret part. None may reach the controller's
+ * output, the database (or a copy of it), a retained record, an audit row or the report.
+ */
+const tokenNeedles = new Set();
+let controllerTokenLeak = false;
+/**
  * The real Git repositories of the fixture (set while seeding): the linked registration's repository (`main`) with one
  * linked worktree (`feature`, dirty), and the neighbouring registration's repository. After an upgrade `projectId` and
  * `neighbourProjectId` are the projects the operator's accepted links attach them to; in the fresh lane both stay null.
@@ -263,10 +307,25 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
   const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
     "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
   const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-  controller = child; children.add(child); let output = "";
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-65536); });
+  controller = child; children.add(child);
+  // Each stream is scanned on its own: every byte of every chunk, against the delivered agent tokens and the fixture
+  // credentials known at that moment. A token delivered later is checked against the retained windows by delivered().
+  const tails = { stdout: "", stderr: "" };
+  let credentialSeen = false;
+  for (const name of ["stdout", "stderr"]) {
+    child[name].setEncoding("utf8");
+    child[name].on("data", chunk => {
+      const scanned = tails[name].slice(-OUTPUT_CARRY) + chunk;
+      tails[name] = (tails[name] + chunk).slice(-OUTPUT_WINDOW);
+      for (const needle of tokenNeedles) if (scanned.includes(needle)) controllerTokenLeak = true;
+      for (const value of secretValues) if (scanned.includes(value)) credentialSeen = true;
+    });
+  }
+  const holds = needle => tails.stdout.includes(needle) || tails.stderr.includes(needle);
+  controllerOutputHolds = holds;
   await wait(async () => { assert.equal(child.exitCode, null, "Packaged controller exited before readiness."); try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
-  for (const value of secretValues) assert(!output.includes(value), "No fixture credentials in controller output.");
+  assert(!credentialSeen, "No fixture credentials in controller output.");
+  for (const value of secretValues) assert(!holds(value), "No fixture credentials in controller output.");
 }
 /** Gate module evaluation on stdin EOF so the parent closes the pipe before the CLI can write.
  * The real packaged entry point and native descriptors are used, with a 15s process deadline.
@@ -1009,22 +1068,30 @@ const installationMethod = mode => mode === "token" ? "installation_token" : "no
  * answer every valid request with unavailable/accounts_not_enabled after the input and key refusals. MCP lists the
  * account tools only to a full-authority caller (the installation in open and token mode).
  */
-const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "account.disable"];
-const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list"];
+const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "account.disable", "account.token_issue", "account.token_revoke"];
+/** D3-1c adds the two token tools, listed to full authority only (`M†`) like every account tool. */
+const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "account_token_issue", "account_token_revoke"];
 const OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-/** The full-authority catalogue: every operations tool in operation-ID order (14 tools). */
-const FULL_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "admin_role_grant", "admin_role_revoke", "knowledge_create_thread",
-  "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
+/** The full-authority catalogue: every operations tool in operation-ID order (16 tools). */
+const FULL_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
+  "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...OPERATION_TOOLS].sort(), FULL_TOOLS);
-/** The operations catalogue of one MCP caller in `mode`: 14 tools for the installation, 5 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 16 tools for the installation, 5 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
-/** One valid input of each account operation; `accountId` names the account of get and disable. */
-const accountInputs = accountId => ({ "account.list": {}, "account.get": { accountId }, "account.create": { kind: "agent" }, "account.disable": { accountId } });
-const isAccountMutation = id => id === "account.create" || id === "account.disable";
+/** A syntactically valid token ID (a lowercase UUID) that names no credential of the fixture. */
+const MISSING_TOKEN = "00000000-0000-4000-8000-000000000000";
+/** A token ID outside the lowercase grammar: fixed, with hexadecimal letters, so it is never a valid ID by chance. */
+const UPPERCASE_TOKEN = "ABCDEF01-2345-4678-89AB-CDEF01234567";
+/** One valid input of each account operation; `accountId` names the account of get, disable and the token operations. */
+const accountInputs = accountId => ({ "account.list": {}, "account.get": { accountId }, "account.create": { kind: "agent" }, "account.disable": { accountId },
+  "account.token_issue": { accountId }, "account.token_revoke": { accountId, tokenId: MISSING_TOKEN } });
+const isAccountMutation = id => id === "account.create" || id === "account.disable" || id === "account.token_issue" || id === "account.token_revoke";
+/** The operation of one installed `account` CLI verb: `token-issue` is account.token_issue. */
+const cliAccountOperation = verb => `account.${verb.replace("-", "_")}`;
 /** A refusal of an account operation: a mutation's with effect not_started, a read's with effect null. */
 const accountRefusal = (id, reason, category, status, retry = "none") =>
   isAccountMutation(id) ? mutationRefusal(reason, category, status, retry) : operationRefusal(reason, category, status, retry);
@@ -1092,6 +1159,86 @@ const createdThenDisabled = (kind, creator, disabler, { revokedTokens = 0, recla
 ];
 const disabledResult = (accountId, kind, changed = true, revokedTokens = 0, reclaimedSessions = 0) =>
   ({ account: { accountId, kind, status: "disabled" }, changed, revokedTokens, reclaimedSessions, sessionsRemaining: false });
+/**
+ * D3-1c agent token administration on the installed package (dispositions 3.11 and 4.3; rows 11.8, 11.10, 11.21 and
+ * 11.22). account.token_issue and account.token_revoke need installation accounts:manage (a fresh human admin or the
+ * local operator), never admit an agent or a worker credential, are never served on the worker listener and retain
+ * their results, the issue a receipt only. An agent account holds one active token: an issue replaces it atomically,
+ * and only its first answer delivers the token, once, as `wts_<lowercase uuid>_<64 lowercase hex>`.
+ */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const tokenNotFound = mutationRefusal("token_not_found", "not_found", 404);
+const accountNotFound = mutationRefusal("account_not_found", "not_found", 404);
+const invalidTokenRecipient = mutationRefusal("invalid_token_recipient", "invalid_request", 400);
+const accountDisabled = mutationRefusal("account_disabled", "conflict", 409);
+/** Every token account.token_issue delivered in this run: `{ id, token, receipt }`. */
+const issuedTokens = [];
+/**
+ * A first account.token_issue answer: exactly the receipt and the token, in the token format, for `accountId` with
+ * `expiresAt`. Records the token and its secret part as leak needles and returns `{ id, token, receipt }`.
+ */
+function delivered(value, accountId, expiresAt = null) {
+  assert.deepEqual(Object.keys(value).sort(), ["accountId", "expiresAt", "token", "tokenId"], "The first answer is the receipt and the token, nothing else.");
+  assert.equal(value.accountId, accountId); assert.match(value.tokenId, UUID, "The token ID is a lowercase UUID."); assert.equal(value.expiresAt, expiresAt);
+  assert.match(value.token, new RegExp(`^wts_${value.tokenId}_[0-9a-f]{64}$`), "The token is wts_<token ID>_<64 lowercase hex>.");
+  secretValues.add(value.token); tokenNeedles.add(value.token); tokenNeedles.add(value.token.slice(-64));
+  // The controller may have written the token before it became a needle: its retained output is checked now.
+  if (controllerOutputHolds(value.token) || controllerOutputHolds(value.token.slice(-64))) controllerTokenLeak = true;
+  const issued = { id: value.tokenId, token: value.token, receipt: { accountId, tokenId: value.tokenId, expiresAt } };
+  issuedTokens.push(issued); return issued;
+}
+/** An agent token the released package issued (identity issue-agent-token): `{ id, token }`. */
+const legacyIssued = value => ({ id: value.credential.id, token: value.token });
+/** A replay of account.token_issue: exactly the receipt of `issued`, never a `token` key. */
+function assertReceipt(value, issued, label) {
+  assert.deepEqual(value, issued.receipt, `${label}: the replay is the original receipt`);
+  assert(!Object.prototype.hasOwnProperty.call(value, "token"), `${label}: the replay carries no token`);
+}
+/** The released token metadata of one account (account.get through the installed CLI), sorted by token ID. */
+const tokenSummaries = async accountId => byToken((await json(currentCli, ["account", "get", accountId])).account.tokens
+  .map(({ tokenId, label, status, expiresAt }) => ({ tokenId, label, status, expiresAt })));
+const tokenSummary = (tokenId, label, status, expiresAt = null) => ({ tokenId, label, status, expiresAt });
+const byToken = list => [...list].sort((a, b) => a.tokenId < b.tokenId ? -1 : 1);
+/** The active credentials of one principal: an agent account holds at most one. */
+const activeCredentials = principalId => observe(db => db.prepare("SELECT id FROM principal_credentials WHERE principal_id=? AND status='active' ORDER BY id").all(principalId).map(row => row.id));
+/** The token audit rows naming `accountId`: event, author, method, token, expiry and the replaced count, never a secret. */
+const tokenAudit = accountId => observe(db => db.prepare(`SELECT event_type AS event, actor, json_extract(details_json,'$.authenticationMethod') AS method,
+  json_extract(details_json,'$.tokenId') AS tokenId, json_extract(details_json,'$.expiresAt') AS expiresAt, json_extract(details_json,'$.revokedTokens') AS revokedTokens
+  FROM controller_audit_events WHERE event_type IN ('account.token_issued','account.token_revoked') AND json_extract(details_json,'$.accountId')=? ORDER BY id`).all(accountId));
+/** An issue's audit row names the issued token and counts the tokens it replaced; a revoke's names only the token. A redundant revoke writes none. */
+const tokenIssued = (author, tokenId, revokedTokens, expiresAt = null) => ({ event: "account.token_issued", actor: author.actor, method: author.method, tokenId, expiresAt, revokedTokens });
+const tokenRevoked = (author, tokenId) => ({ event: "account.token_revoked", actor: author.actor, method: author.method, tokenId, expiresAt: null, revokedTokens: null });
+/** What only an account or token write changes: the account state and every credential's owner, kind and status. */
+const tokenState = () => ({ ...accountState(), credentials: observe(db => db.prepare("SELECT id, principal_id, kind, status FROM principal_credentials ORDER BY id").all()) });
+/** An input refusal of a token mutation: invalid_request before any effect. Returns the reason for the report. */
+function assertInvalidTokenInput(reply, label) {
+  assert.equal(reply.status, 400, `${label}: refused as input`);
+  assert.deepEqual([reply.body.error.category, reply.body.error.status, reply.body.error.effect, reply.body.error.retry], ["invalid_request", 400, "not_started", "none"], `${label}: before any effect`);
+  return reply.body.error.reason;
+}
+/** D3-1c installed evidence for the report: what each step observed. Never a token or its secret part. */
+const tokenEvidence = { seeding: null, offline: [], issuedOffline: null, lifecycle: null, removed: null, leaks: [], modeBoundary: [] };
+/**
+ * No delivered token, nor its secret part, is stored or written anywhere the fixture can read: the database file and
+ * its WAL, a copy of the database, any retained record or audit row, or the controller's output.
+ */
+async function assertNoTokenLeak(label) {
+  assert(tokenNeedles.size > 0, `${label}: tokens were delivered`);
+  const files = ["state.sqlite3", "state.sqlite3-wal"].map(name => join(directoryArgs[1], name)), copy = join(root, `token-leak-${randomUUID()}.sqlite3`);
+  const source = new native.Database(files[0], { readonly: true }); try { await source.backup(copy); } finally { source.close(); }
+  try {
+    for (const path of [...files, copy]) {
+      let bytes; try { bytes = await readFile(path); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+      const text = bytes.toString("latin1"), place = path === copy ? "a copy of the database" : path.slice(path.lastIndexOf("/") + 1);
+      for (const needle of tokenNeedles) assert(!text.includes(needle), `${label}: ${place} holds no delivered token`);
+    }
+  } finally { await rm(copy, { force: true }); }
+  const rows = observe(db => JSON.stringify([db.prepare("SELECT * FROM operation_idempotency").all(), db.prepare("SELECT * FROM controller_audit_events").all()]));
+  for (const needle of tokenNeedles) assert(!rows.includes(needle), `${label}: no retained record or audit row holds a delivered token`);
+  assert(!controllerTokenLeak, `${label}: the controller wrote no delivered token`);
+  for (const needle of tokenNeedles) assert(!controllerOutputHolds(needle), `${label}: the controller's output holds no delivered token`);
+  tokenEvidence.leaks.push({ label, tokens: issuedTokens.length, places: ["state.sqlite3", "state.sqlite3-wal", "database copy", "operation_idempotency", "controller_audit_events", "controller output"], found: 0 });
+}
 /**
  * D3-1b role administration on the installed package (dispositions 3.11 and 4.8; rows 11.12 to 11.20 and 11.29 to
  * 11.34). role.list, role.grant and role.revoke need roles:manage on the project; admin_role.grant and
@@ -1361,8 +1508,8 @@ async function rolesAdmin(admin, humanId) {
     concurrent: "two admins revoking each other: role-transports.test.ts (the installed fixture enrolls one human)" };
 }
 /**
- * D3-1b, the decisive installed case: an agent created by account.create, holding only the token identity
- * issue-agent-token issued it, is denied, gains `operator` on one project through the real role.grant (by the human
+ * D3-1b, the decisive installed case: an agent created by account.create, holding only the token the operator's
+ * account.token_issue issued it, is denied, gains `operator` on one project through the real role.grant (by the human
  * admin's provider session), writes a Knowledge thread there with that same token (replayed over the API and MCP),
  * and after role.revoke (by the operator) is denied a new write and the replay of its earlier one, while that record
  * stays as it was. Under `reader` it reads exactly its project (the real worktrees in the linked lane) and never the
@@ -1505,7 +1652,9 @@ async function rolesAgent(admin, humanId) {
     roleEvent("role.granted", socket, "agent", "operator", projectId), roleEvent("role.revoked", socket, "agent", "operator", projectId)];
   if (winner === agent.id) expected.push(roleEvent("role.granted", cookie, "agent", "reader", projectId), roleEvent("role.revoked", socket, "agent", "reader", projectId));
   assert.deepEqual(changes, expected, "One audit row per change, each naming its author and method; no refusal or redundant write is audited.");
-  roleEvidence.agent = { created: "account.create (operator/local_lock)", token: "identity issue-agent-token by the installation in token mode, while stopped",
+  // The token lifecycle (D3-1c) replays this write with a replaced and with a new token of the same account.
+  roleFixture.write = { input, key, written, record };
+  roleEvidence.agent = { created: "account.create (operator/local_lock)", token: "account.token_issue by the operator (local_lock) in better-auth mode, while stopped",
     beforeGrant: { write: "resource_not_found", keyReserved: false, selfGrant: "resource_not_found" },
     grant: { by: "human admin/provider_session", role: "operator", from: "offline revision (empty set, not 0)", replayed: true, keyConflict: "idempotency_conflict",
       stale: "role_revision_conflict", recipient: "invalid_role_recipient", redundant: "changed false" },
@@ -1516,6 +1665,222 @@ async function rolesAgent(admin, humanId) {
     positiveControl: "re-granted operator: the retained record answers the original thread; revoked again",
     neighbour: { reads: "like a missing project", writes: 0 }, historyEntries: 1, credentialUseRecorded: false, holder: "no claim exists in the fixture: holder identity gating stays covered by project-reads-transports.test.ts" };
   roleEvidence.concurrent = { grants: 2, revision: "one", changed: 1, refused: "role_revision_conflict", winner: winner === agent.id ? "role agent" : "other agent", cleanedUp: true };
+}
+/** One operation on the worker listener (TLS) with an optional bearer secret and headers. */
+const workerOperation = (secret, operation, body = {}, headers = {}) => new Promise((accept, reject) => {
+  const request = httpsRequest({ hostname: "127.0.0.1", port: workerPort, ca: workerCa, path: `/api/operations/${operation}`, method: "POST",
+    headers: { "Content-Type": "application/json", ...(secret ? { Authorization: `Bearer ${secret}` } : {}), ...headers } }, response => {
+    const chunks = []; response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
+    response.on("end", () => { try { accept({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks)) }); } catch (error) { reject(error); } });
+  });
+  request.setTimeout(10_000, () => request.destroy(new Error("Worker operations deadline"))); request.on("error", reject); request.end(JSON.stringify(body));
+});
+/** An installed operations SDK client connected with `secret`; close it with {@link closeClient}. */
+async function operationsClient(name, secret) {
+  const client = new operationsSdk.Client({ name, version: "1" }); clients.push(client);
+  await client.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } }));
+  return client;
+}
+const closeClient = async client => { await client.close().catch(() => {}); const index = clients.indexOf(client); if (index >= 0) clients.splice(index, 1); };
+/**
+ * Every path refuses an agent token that no longer authenticates: the operations API and MCP, the replay of the role
+ * agent's earlier Knowledge write on both, the legacy MCP endpoint and the legacy Knowledge endpoint.
+ */
+async function tokenRefused(token, label) {
+  const { input, key } = roleFixture.write, refused = { status: 401, body: operationRefusal("invalid_credential") };
+  assert.deepEqual(await bearerCall(token)("session.describe", {}), refused, `${label}: session.describe`);
+  assert.deepEqual(await bearerCall(token)("knowledge.create_thread", input, key), refused, `${label}: the earlier Knowledge write's replay over the API`);
+  assert.deepEqual(await mcpThreadCall(token, input, key), refused.body, `${label}: the earlier Knowledge write's replay over MCP`);
+  await credentialRejected(mcpURL, token); await knowledgeCredentialRejected(token, roleFixture.projectId);
+}
+/**
+ * D3-1c, the token lifecycle on the installed package, with the role agent: its one token from the operator's offline
+ * issue, and its earlier Knowledge write. Refusals come first, none with an effect. A fresh human admin then issues a
+ * new token with a key: the first answer delivers it once and replaces the old token at once (its connected client, the
+ * API, MCP, the legacy endpoints and the replay of its earlier write are refused). That answer is then treated as lost:
+ * the replay of the same request returns the receipt alone. The repair is a deliberate new issue under a new key, by the
+ * operator through the connected CLI (replayed by the CLI and the raw socket); it replaces the lost token, which never
+ * works again, and the first key still answers only its original receipt. The new token authenticates and, with a role
+ * again, the same account replays its earlier write unchanged. The admin revokes the new token with a key, which ends
+ * its connected client and every path at once; replays answer the original results, and a redundant revoke changes
+ * nothing. One active token at a time, one audit row per change, records completed under their authors, no delivered
+ * token in the database, a copy of it, the records, the audit or the controller's output, and no credential use
+ * recorded by the operations surface.
+ */
+async function tokenLifecycle(admin, humanId) {
+  const { projectId, agent, otherAgentId } = roleFixture, prior = roleFixture.write, fresh = baseline === "fresh";
+  const call = (id, input, key) => admin.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
+  const cookie = { actor: humanId, method: "provider_session" }, socket = { actor: OPERATOR, method: "local_socket" };
+  const conflict = { status: 409, body: mutationRefusal("idempotency_conflict", "conflict", 409) }, denied = { status: 401, body: operationRefusal("invalid_credential") };
+  const issueKey = `installed-token-issue-${baseline}`, rotateKey = `installed-token-rotate-${baseline}`, revokeKey = `installed-token-revoke-${baseline}`;
+  const T0 = { id: agent.credentialId, token: agent.token };
+  mark("token-preconditions");
+  const auditMark = tokenAudit(agent.id).length, threads = threadsBy(agent.id), history = historyWatermark(), usage = credentialUsage(agent.id);
+  assert.deepEqual(activeCredentials(agent.id), [T0.id], "The role agent holds exactly its one token from the operator.");
+  // 1. Refusals before any effect: no account, a human, a disabled agent, tokens the account does not hold, malformed
+  // input, an agent caller and a worker credential. Nothing is written, retained or audited.
+  const before = tokenState();
+  const one = sql => observe(db => db.prepare(sql).get())?.id;
+  const disabledAgent = one("SELECT id FROM remote_principals WHERE kind='agent' AND status='revoked' ORDER BY id LIMIT 1");
+  const workerPrincipal = one("SELECT id FROM remote_principals WHERE kind='worker' ORDER BY id LIMIT 1");
+  const workerCredential = one("SELECT id FROM principal_credentials WHERE kind='worker_token' ORDER BY id LIMIT 1");
+  const ownerCredential = one("SELECT id FROM principal_credentials WHERE kind='owner_session' ORDER BY id LIMIT 1");
+  const otherToken = observe(db => db.prepare("SELECT id FROM principal_credentials WHERE principal_id=? AND kind='agent_token' ORDER BY id LIMIT 1").get(otherAgentId))?.id;
+  assert(disabledAgent && workerPrincipal && workerCredential && otherToken, "The fixture holds a disabled agent, a worker with its credential, and another agent's token.");
+  assert.equal(Boolean(ownerCredential), !fresh, "Only the upgraded lane holds a former owner session.");
+  mark("token-refusals-recipient");
+  for (const [accountId, expected, what] of [[MISSING_ACCOUNT, accountNotFound, "a missing account"], [OPERATOR, accountNotFound, "the reserved operator"],
+    [workerPrincipal, accountNotFound, "a worker principal"], [humanId, invalidTokenRecipient, "a human"], [disabledAgent, accountDisabled, "a disabled agent"]]) {
+    assert.deepEqual(await call("account.token_issue", { accountId }), { status: expected.error.status, body: expected }, `No token is issued to ${what}.`);
+  }
+  const revokeRefusals = [[MISSING_ACCOUNT, T0.id, "a missing account"], [agent.id, MISSING_TOKEN, "an unknown token"], [agent.id, otherToken, "another account's token"],
+    [otherAgentId, T0.id, "the token under another account"], [agent.id, workerCredential, "a worker credential"], [workerPrincipal, workerCredential, "a worker credential under its worker"],
+    [humanId, ownerCredential ?? MISSING_TOKEN, "a human account"]];
+  if (ownerCredential) revokeRefusals.push([agent.id, ownerCredential, "a former owner session"]);
+  mark("token-refusals-revoke");
+  for (const [accountId, tokenId, what] of revokeRefusals) {
+    assert.deepEqual(await call("account.token_revoke", { accountId, tokenId }), { status: 404, body: tokenNotFound }, `token_not_found: ${what}`);
+  }
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString(), longest = "\u{1F511}".repeat(60);
+  const issueInputs = [{ label: "" }, { label: "   " }, { label: "line\nbreak" }, { label: "bell\u0007" }, { label: `${longest}x` }, { label: 7 },
+    { expiresAt: "2099-01-01T00:00:00Z" }, { expiresAt: "2099-01-01T00:00:00.000+00:00" }, { expiresAt: Date.now() + 60_000 },
+    { expiresAt: new Date(Date.now() - 60_000).toISOString() }, { token: "chosen by the caller" }, { tokenId: MISSING_TOKEN }];
+  const issueInputReasons = [];
+  mark("token-refusals-input");
+  for (const extra of issueInputs) issueInputReasons.push(assertInvalidTokenInput(await call("account.token_issue", { accountId: agent.id, ...extra }), `account.token_issue with ${Object.keys(extra)[0]}`));
+  const revokeInputReasons = [];
+  for (const input of [{ accountId: agent.id }, { accountId: agent.id, tokenId: "not-a-token" }, { accountId: agent.id, tokenId: UPPERCASE_TOKEN }, { accountId: agent.id, tokenId: T0.id, label: "x" }]) {
+    revokeInputReasons.push(assertInvalidTokenInput(await call("account.token_revoke", input), `account.token_revoke ${Object.keys(input).join(",")}`));
+  }
+  // Agents never administer tokens, not even their own; a worker credential authenticates no token operation anywhere.
+  // On the worker listener an excluded operation is operation_not_found before any credential is read
+  // (operations-http.ts: the path names no operation of that listener), for a worker credential, an agent token
+  // and no credential alike; the worker credential itself is refused there as invalid_credential in better-auth mode.
+  mark("token-refusals-agent-and-worker");
+  const asAgent = bearerCall(T0.token), notServed = { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") };
+  assert.deepEqual(await workerOperation(storedWorker, "session.describe"), denied, "The worker credential does not authenticate on the worker listener.");
+  for (const [id, input] of [["account.token_issue", { accountId: agent.id }], ["account.token_revoke", { accountId: agent.id, tokenId: T0.id }]]) {
+    assert.deepEqual(await asAgent(id, input, `${issueKey}-agent`), { status: 403, body: mutationRefusal("human_only", "forbidden", 403) }, `An agent cannot call ${id}, even on its own account.`);
+    const viaApi = await bearerCall(storedWorker)(id, input, `${issueKey}-worker`);
+    assert.deepEqual([viaApi.status, viaApi.body.error.category, viaApi.body.error.effect], [401, "unauthenticated", null], `A worker credential does not authenticate ${id} on the API.`);
+    for (const secret of [storedWorker, T0.token, undefined]) {
+      assert.deepEqual(await workerOperation(secret, id, input, { "Idempotency-Key": `${issueKey}-worker` }), notServed, `The worker listener never serves ${id}.`);
+    }
+  }
+  mark("token-refusals-wrote-nothing");
+  assert.deepEqual(tokenState(), before, "No refused token request wrote, retained or audited anything.");
+  for (const key of [`${issueKey}-agent`, `${issueKey}-worker`]) assert.deepEqual(idempotencyRecords(key), [], "A refused request reserved no key.");
+  assert.deepEqual(activeCredentials(agent.id), [T0.id]);
+  mark("token-issue-replaces-connected");
+  // 2. The fresh human admin issues a token with a key, while the old token's client is connected: the old token ends at once.
+  const connected = await operationsClient("installed-token-replaced", T0.token);
+  assert(!(await connected.callTool({ name: "session_describe", arguments: {} })).isError);
+  const issueInput = { accountId: agent.id, label: ` ${longest} `, expiresAt: future };
+  const first = await call("account.token_issue", issueInput, issueKey);
+  assert.equal(first.status, 200, "The fresh human admin issues a token.");
+  const lost = delivered(first.body, agent.id, future);
+  // The answer is lost: the client never reads its token, and nothing below authenticates with it.
+  await assert.rejects(connected.callTool({ name: "session_describe", arguments: {} }), "The replaced token's connected client loses its authority at once.");
+  await closeClient(connected);
+  await tokenRefused(T0.token, "the replaced token");
+  mark("token-issue-replay-and-conflict");
+  const replayed = await call("account.token_issue", issueInput, issueKey);
+  assert.equal(replayed.status, 200); assertReceipt(replayed.body, lost, "The replay of the lost answer");
+  assert.deepEqual(await call("account.token_issue", { ...issueInput, label: "Another label" }, issueKey), conflict, "Another payload under the key conflicts.");
+  assert.deepEqual(activeCredentials(agent.id), [lost.id], "The issue replaced the one active token.");
+  assert.deepEqual(await tokenSummaries(agent.id), byToken([tokenSummary(T0.id, "Agent token", "revoked"), tokenSummary(lost.id, longest, "active", future)]),
+    "The label is trimmed, 120 UTF-16 units, and the expiry kept.");
+  mark("token-repair-by-operator");
+  // 3. The repair: a deliberate new issue under a new key, by the operator through the connected CLI.
+  const rotateArgs = ["account", "token-issue", agent.id, "--label", "Operator rotation", "--idempotency-key", rotateKey];
+  const rotation = await command(currentCli, rotateArgs);
+  assert.equal(rotation.code, 0, "The operator issues a new token through the connected CLI.");
+  const current = delivered(JSON.parse(rotation.stdout), agent.id);
+  assert(!rotation.stderr.includes(current.token.slice(-64)), "The CLI writes the token to standard output only.");
+  mark("token-repair-replays");
+  const cliReplay = await command(currentCli, rotateArgs);
+  assert.equal(cliReplay.code, 0); assertReceipt(JSON.parse(cliReplay.stdout), current, "The connected CLI's replay");
+  assert(!cliReplay.stdout.includes(current.token.slice(-64)) && !cliReplay.stderr.includes(current.token.slice(-64)), "The CLI's replay prints no token.");
+  const socketReplay = await socketOperation("account.token_issue", { accountId: agent.id, label: "Operator rotation" }, { "Idempotency-Key": rotateKey });
+  assert.equal(socketReplay.status, 200); assertReceipt(socketReplay.body, current, "The socket's replay of the CLI's issue");
+  assert.deepEqual(await socketOperation("account.token_issue", { accountId: agent.id, label: "Another rotation" }, { "Idempotency-Key": rotateKey }), conflict);
+  await tokenRefused(lost.token, "the lost token, replaced by the new issue");
+  const afterRotation = await call("account.token_issue", issueInput, issueKey);
+  assert.equal(afterRotation.status, 200); assertReceipt(afterRotation.body, lost, "The first key's replay after the new issue");
+  assert.deepEqual(await bearerCall(lost.token)("session.describe", {}), denied, "The replay never reactivates the lost token.");
+  assert.deepEqual(activeCredentials(agent.id), [current.id]);
+  assert.deepEqual(await tokenSummaries(agent.id), byToken([tokenSummary(T0.id, "Agent token", "revoked"), tokenSummary(lost.id, longest, "revoked", future),
+    tokenSummary(current.id, "Operator rotation", "active")]));
+  mark("token-new-authenticates");
+  // 4. The new token authenticates; with a role again the same account replays its earlier write, and no replaced token does.
+  const api = bearerCall(current.token), notFound = { status: 404, body: mutationRefusal("resource_not_found", "not_found", 404) };
+  const described = await api("session.describe", {});
+  assert.equal(described.status, 200); assert.deepEqual([described.body.actor, described.body.projects], [{ kind: "agent", accountId: agent.id }, []]);
+  assert.deepEqual(await api("knowledge.create_thread", prior.input, prior.key), notFound, "Without a role the new token is denied the earlier write's replay.");
+  mark("token-new-replays-earlier-write");
+  const { revision } = await json(currentCli, ["role", "list", projectId]);
+  const granted = await json(currentCli, ["role", "grant", projectId, agent.id, "operator", "--expected-revision", revision]);
+  assert.deepEqual([granted.granted, granted.changed], [true, true]);
+  assert.deepEqual(await api("knowledge.create_thread", prior.input, prior.key), prior.written, "The new token of the same account replays the earlier write unchanged.");
+  const viaMcp = await mcpThreadCall(current.token, prior.input, prior.key);
+  assert.equal(viaMcp.error, undefined); assert.deepEqual(viaMcp.result.structuredContent, prior.written.body, "MCP replays it too.");
+  for (const replaced of [T0, lost]) assert.deepEqual(await bearerCall(replaced.token)("knowledge.create_thread", prior.input, prior.key), denied, "A replaced token is refused even with the role back.");
+  const ungranted = await json(currentCli, ["role", "revoke", projectId, agent.id, "operator", "--expected-revision", granted.revision]);
+  assert.deepEqual([ungranted.granted, ungranted.changed], [false, true]);
+  assert.equal(threadsBy(agent.id), threads, "No second thread."); assert.deepEqual(idempotencyRecords(prior.key), prior.record, "The earlier write's record is unchanged.");
+  mark("token-revoke-connected");
+  // 5. The fresh human admin revokes the new token with a key, while its client is connected: every path ends at once.
+  const live = await operationsClient("installed-token-revoked", current.token);
+  assert(!(await live.callTool({ name: "session_describe", arguments: {} })).isError);
+  const revokeInput = { accountId: agent.id, tokenId: current.id }, revoked = await call("account.token_revoke", revokeInput, revokeKey);
+  assert.deepEqual(revoked, { status: 200, body: { accountId: agent.id, tokenId: current.id, changed: true } });
+  await assert.rejects(live.callTool({ name: "session_describe", arguments: {} }), "The revoked token's connected client loses its authority at once.");
+  await closeClient(live);
+  await tokenRefused(current.token, "the revoked token");
+  mark("token-revoke-replays");
+  assert.deepEqual(await call("account.token_revoke", revokeInput, revokeKey), revoked, "The keyed revoke replays.");
+  assert.deepEqual(await call("account.token_revoke", { ...revokeInput, tokenId: lost.id }, revokeKey), conflict, "Another token under the key conflicts.");
+  assert.deepEqual(await call("account.token_revoke", revokeInput, `${revokeKey}-again`), { status: 200, body: { ...revoked.body, changed: false } }, "A redundant revoke changes nothing.");
+  assert.deepEqual(await call("account.token_revoke", { accountId: agent.id, tokenId: lost.id }), { status: 200, body: { accountId: agent.id, tokenId: lost.id, changed: false } },
+    "A replaced token is already revoked.");
+  assert.deepEqual(activeCredentials(agent.id), [], "No active token remains.");
+  assert.deepEqual((await tokenSummaries(agent.id)).map(entry => entry.status), ["revoked", "revoked", "revoked"]);
+  mark("token-late-replays");
+  // Late replays: each key answers its original result, the issues their receipts only; no token authenticates again.
+  const lateIssue = await call("account.token_issue", issueInput, issueKey);
+  assert.equal(lateIssue.status, 200); assertReceipt(lateIssue.body, lost, "The first key's replay after the revoke");
+  const lateRotation = await command(currentCli, rotateArgs);
+  assert.equal(lateRotation.code, 0); assertReceipt(JSON.parse(lateRotation.stdout), current, "The CLI key's replay after the revoke");
+  for (const issued of [T0, lost, current]) assert.deepEqual(await bearerCall(issued.token)("session.describe", {}), denied, "No replay revives a token.");
+  mark("token-audit");
+  // 6. One audit row per change, records under their authors, nothing leaked, no use recorded, no history added.
+  assert.deepEqual(tokenAudit(agent.id).slice(auditMark), [tokenIssued(cookie, lost.id, 1, future), tokenIssued(socket, current.id, 1), tokenRevoked(cookie, current.id)],
+    "Each issue names its new token and counts the one token it replaced; replays, refusals and redundant revokes write no row.");
+  mark("token-records");
+  assert.deepEqual(accountRecords().filter(record => [issueKey, rotateKey, revokeKey, `${revokeKey}-again`].includes(record.key)), [
+    { key: issueKey, principal: `account:${humanId}`, state: "completed" }, { key: revokeKey, principal: `account:${humanId}`, state: "completed" },
+    { key: `${revokeKey}-again`, principal: `account:${humanId}`, state: "completed" }, { key: rotateKey, principal: OPERATOR, state: "completed" }]);
+  mark("token-no-leak");
+  await assertNoTokenLeak("token lifecycle");
+  mark("token-no-use-or-history");
+  for (const row of credentialUsage(agent.id)) {
+    assert.equal(row.last_used_at, usage.find(entry => entry.id === row.id)?.last_used_at ?? null, "No operations-surface call recorded a credential use.");
+  }
+  assert.deepEqual(historyWatermark(), history, "The token lifecycle added no Knowledge history.");
+  tokenEvidence.lifecycle = { account: "operator-created role agent", lane: fresh ? "fresh" : "upgraded",
+    by: { issue: "human admin/provider_session (fresh login)", repair: "operator/local_socket (connected CLI)", revoke: "human admin/provider_session" },
+    refusals: { issue: { missingAccount: "account_not_found", operator: "account_not_found", worker: "account_not_found", human: "invalid_token_recipient", disabled: "account_disabled",
+      input: issueInputReasons }, revoke: { reason: "token_not_found", cases: revokeRefusals.map(entry => entry[2]), input: revokeInputReasons },
+      agentCaller: "human_only", workerCredential: { api: "unauthenticated", workerListener: "invalid_credential (session.describe)" },
+      workerListener: "operation_not_found before any credential (worker credential, agent token, none)", written: false },
+    first: "receipt and token, once", lost: "discarded; the keyed replay is the receipt without the token", conflict: "idempotency_conflict",
+    replaced: { connectedClient: "rejected", api: "invalid_credential", mcp: "invalid_credential", legacyMcp: 401, knowledge: "invalid_credential", earlierWriteReplay: "invalid_credential" },
+    repair: { key: "new", replayed: ["cli", "socket"], lostTokenRefused: true, firstKeyReplay: "original receipt only; the lost token stays revoked" },
+    newToken: { authenticates: true, earlierWriteWithoutRole: "resource_not_found", earlierWriteWithRole: "original thread over the API and MCP", replacedTokensWithRole: "invalid_credential" },
+    revoke: { changed: true, connectedClient: "rejected", replayed: true, conflict: "idempotency_conflict", redundant: "changed false", replacedToken: "changed false" },
+    lateReplays: "the original receipts only; no token authenticates", activeTokens: { atMost: 1, final: 0 }, label: "trimmed, 120 UTF-16 units", expiry: "kept",
+    audit: ["account.token_issued (1 replaced)", "account.token_issued (1 replaced)", "account.token_revoked"], records: 4, threads: "unchanged", history: "unchanged",
+    credentialUseRecorded: false };
 }
 /**
  * D3-1a on the private socket, raw and through the connected CLI (the reserved operator, by local_socket). Outside
@@ -1533,9 +1898,11 @@ async function accountsOverSocket(mode) {
         assert.deepEqual(await socketOperation(id, input, { "Idempotency-Key": `installed-unix-account-${mode}` }), { status: 503, body: accountsNotEnabled(id) }, `unix/${mode} keyed ${id}`);
       }
     }
-    for (const args of [["list"], ["get", MISSING_ACCOUNT], ["create", "agent"], ["disable", MISSING_ACCOUNT],
-      ["create", "human", "--idempotency-key", `installed-cli-account-${mode}`], ["disable", MISSING_ACCOUNT, "--idempotency-key", `installed-cli-account-${mode}`]]) {
-      assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(`account.${args[0]}`), `cli-socket/${mode} account ${args.join(" ")}`);
+    for (const args of [["list"], ["get", MISSING_ACCOUNT], ["create", "agent"], ["disable", MISSING_ACCOUNT], ["token-issue", MISSING_ACCOUNT], ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN],
+      ["create", "human", "--idempotency-key", `installed-cli-account-${mode}`], ["disable", MISSING_ACCOUNT, "--idempotency-key", `installed-cli-account-${mode}`],
+      ["token-issue", MISSING_ACCOUNT, "--label", "Refused", "--idempotency-key", `installed-cli-account-${mode}`],
+      ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN, "--idempotency-key", `installed-cli-account-${mode}`]]) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(cliAccountOperation(args[0])), `cli-socket/${mode} account ${args.join(" ")}`);
     }
     // The input refusal precedes the mode gate on both paths.
     assert.deepEqual(await socketOperation("account.create", { kind: "robot" }), { status: 400, body: invalidAccountKind });
@@ -1582,15 +1949,19 @@ async function accountsOverSocket(mode) {
  */
 async function accountsOffline(mode) {
   const before = accountState();
-  for (const args of [["create", "agent"], ["disable", MISSING_ACCOUNT]]) {
+  for (const args of [["create", "agent"], ["disable", MISSING_ACCOUNT], ["token-issue", MISSING_ACCOUNT], ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]) {
     const keyed = await command(currentCli, ["account", ...args, "--idempotency-key", `installed-offline-account-${mode}`]);
     assert.equal(keyed.code, 1); assert.equal(keyed.stdout, "");
     assert.equal(keyed.stderr, `${JSON.stringify(mutationRefusal("idempotency_unavailable", "unavailable", 503))}\n`, `cli-offline/${mode}: keyed account ${args[0]}`);
   }
   assert.deepEqual(await refusal(currentCli, ["account", "create", "robot"]), invalidAccountKind);
+  // D3-1c: the token input refusals precede the mode gate too (an empty label, a non-canonical expiry, a malformed token ID).
+  for (const args of [["token-issue", MISSING_ACCOUNT, "--label", "  "], ["token-issue", MISSING_ACCOUNT, "--expires-at", "2099-01-01T00:00:00Z"], ["token-revoke", MISSING_ACCOUNT, "not-a-token"]]) {
+    assertInvalidTokenInput({ status: 400, body: await refusal(currentCli, ["account", ...args]) }, `cli-offline/${mode} account ${args.join(" ")}`);
+  }
   if (mode !== "better-auth") {
-    for (const args of [["list"], ["get", MISSING_ACCOUNT], ["create", "agent"], ["disable", MISSING_ACCOUNT]]) {
-      assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(`account.${args[0]}`), `cli-offline/${mode} account ${args[0]}`);
+    for (const args of [["list"], ["get", MISSING_ACCOUNT], ["create", "agent"], ["disable", MISSING_ACCOUNT], ["token-issue", MISSING_ACCOUNT], ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(cliAccountOperation(args[0])), `cli-offline/${mode} account ${args[0]}`);
     }
     assert.deepEqual(accountState(), before, `cli-offline/${mode}: the refused account requests wrote nothing`);
     accountEvidence.refusals.push({ surfaces: ["cli-offline"], mode, reason: "accounts_not_enabled", keyed: "idempotency_unavailable", inputFirst: "invalid_account_kind", written: false });
@@ -1603,13 +1974,29 @@ async function accountsOffline(mode) {
   assertAccountList("cli-offline/better-auth", await json(currentCli, ["account", "list"]));
   assert.deepEqual(await refusal(currentCli, ["account", "get", MISSING_ACCOUNT]), operationRefusal("account_not_found", "not_found", 404, "none"));
   assert.deepEqual(await refusal(currentCli, ["account", "disable", MISSING_ACCOUNT]), mutationRefusal("account_not_found", "not_found", 404));
+  // D3-1c under the lock: a missing account, the reserved operator (no account) and a token the account does not hold.
+  const tokens = tokenState();
+  assert.deepEqual(await refusal(currentCli, ["account", "token-issue", MISSING_ACCOUNT]), accountNotFound);
+  assert.deepEqual(await refusal(currentCli, ["account", "token-issue", OPERATOR]), accountNotFound, "The reserved operator is no account.");
+  assert.deepEqual(await refusal(currentCli, ["account", "token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]), tokenNotFound);
+  assert.deepEqual(await refusal(currentCli, ["account", "token-revoke", accountId, MISSING_TOKEN]), tokenNotFound);
+  const expired = new Date(Date.now() - 60_000).toISOString();
+  assert.equal(assertInvalidTokenInput({ status: 400, body: await refusal(currentCli, ["account", "token-issue", accountId, "--expires-at", expired]) }, "cli-offline/better-auth past expiry"),
+    "invalid_token_expiry");
+  assert.deepEqual(tokenState(), tokens, "The refused token requests wrote nothing.");
   const disabled = await json(currentCli, ["account", "disable", accountId]);
   assert.deepEqual(disabled, disabledResult(accountId, "agent"));
   assert.deepEqual(await json(currentCli, ["account", "disable", accountId]), disabledResult(accountId, "agent", false), "A repeated disable changes nothing.");
+  const unchanged = tokenState();
+  assert.deepEqual(await refusal(currentCli, ["account", "token-issue", accountId]), accountDisabled, "No token is issued to a disabled agent.");
+  assert.deepEqual(tokenState(), unchanged, "The refused issue wrote nothing.");
   const lock = { actor: OPERATOR, method: "local_lock" };
   assert.deepEqual(accountAudit(accountId), createdThenDisabled("agent", lock, lock), "One audit row per change, by the operator under the lock.");
+  assert.deepEqual(tokenAudit(accountId), [], "No refused token request is audited.");
   assert.equal(accountState().records, before.records, "Offline account writes retain no record.");
   accountEvidence.operator.push({ surfaces: ["cli-offline"], mode, created: "agent", disabled: true, repeatChanged: false, audit: "operator/local_lock", records: 0 });
+  tokenEvidence.offline.push({ surface: "cli-offline", mode, keyed: "idempotency_unavailable", input: "invalid_request before the mode gate",
+    refusals: { missingAccount: "account_not_found", operator: "account_not_found", unknownToken: "token_not_found", pastExpiry: "invalid_token_expiry", disabled: "account_disabled" }, written: false });
 }
 /**
  * S1-3 and S1-4 on the installed package, uninstrumented first. A control: a keyed thread write through the
@@ -1951,8 +2338,9 @@ try {
    * Seeding. The upgraded lane uses the released version's own identity commands: its owner, agent, grants and
    * tokens. The fresh lane never has an owner (D3-1a): it generates the installation token once, configures the real
    * production provider once, selects better-auth with zero accounts, creates its human and agent with account.create
-   * under the controller lock (no implicit admin), switches back to token mode and does the remaining legacy Knowledge
-   * setup with the installation token, the supported token-mode identity administrator.
+   * and issues the agent's tokens with account.token_issue under the controller lock (no implicit admin; D3-1c),
+   * switches back to token mode and creates the Knowledge projects with the installation token through
+   * identity create-knowledge-project, the one identity command that remains.
    */
   let installation = null, freshAccounts = null, oldOwner = null;
   if (fresh) {
@@ -1976,10 +2364,25 @@ try {
       }
       assert.equal(observe(db => db.prepare("SELECT count(*) n FROM account_grants").get().n), 0, "No account grant exists on a fresh installation.");
       assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_projects").get().n), 0, "No Knowledge project exists yet.");
+      /**
+       * D3-1c: the agent's tokens come from account.token_issue under the controller lock, while better-auth is selected
+       * (rows 11.8 and 11.10: no token-mode issuer remains). The first is revoked with account.token_revoke before any
+       * start (the stored credential every operations listener refuses); the second is the agent's one active token.
+       */
+      const lock = { actor: OPERATOR, method: "local_lock" };
+      const revoked = delivered(await json(seedCli, ["account", "token-issue", agent.accountId, "--label", "revoked before upgrade"]), agent.accountId);
+      assert.deepEqual(await json(seedCli, ["account", "token-revoke", agent.accountId, revoked.id]), { accountId: agent.accountId, tokenId: revoked.id, changed: true });
+      const narrow = delivered(await json(seedCli, ["account", "token-issue", agent.accountId, "--label", "old narrow client"]), agent.accountId);
+      assert.deepEqual(activeCredentials(agent.accountId), [narrow.id], "The agent holds exactly its one active token.");
+      assert.deepEqual(byToken((await json(seedCli, ["account", "get", agent.accountId])).account.tokens.map(({ tokenId, label, status, expiresAt }) => ({ tokenId, label, status, expiresAt }))),
+        byToken([tokenSummary(revoked.id, "revoked before upgrade", "revoked"), tokenSummary(narrow.id, "old narrow client", "active")]));
+      assert.deepEqual(tokenAudit(agent.accountId), [tokenIssued(lock, revoked.id, 0), tokenRevoked(lock, revoked.id), tokenIssued(lock, narrow.id, 0)]);
       await json(seedCli, ["auth", "mode", "set", "token"]);
       accountEvidence.fresh = { owners: 0, continuity: "fresh", providerConfigured: "once, before better-auth", betterAuthWithZeroAccounts: true,
         created: ["human", "agent"], author: "operator/local_lock", accountGrants: 0, implicitAdmin: false, bootstrapOwner: "retired", legacyIdentityInBetterAuth: "unavailable" };
-      return { human: human.accountId, agent: agent.accountId };
+      tokenEvidence.seeding = { lane: "fresh", by: "operator/local_lock (account.token_issue, account.token_revoke in better-auth)", issued: 2, revoked: 1, active: 1,
+        audit: ["account.token_issued", "account.token_revoked", "account.token_issued"] };
+      return { human: human.accountId, agent: agent.accountId, revoked, narrow };
     });
   } else oldOwner = await step("old-release-owner-and-history", () => json(seedCli, ["identity", "bootstrap-owner"]));
   /** The fresh lane's token-mode identity administrator is the installation token; the upgraded lane seeds as its released owner. */
@@ -1995,10 +2398,14 @@ try {
   // The neighbouring project of the real-repository reads; the agent links its registration as released versions allowed.
   const neighbourKnowledge = (await json(seedCli, ["identity", "create-knowledge-project", "--name", "Neighbour knowledge"], seedEnv)).project;
   if (!fresh) await json(seedCli, ["identity", "grant-knowledge", "--principal-id", oldAgent.id, "--project-id", neighbourKnowledge.id, "--permissions", "knowledge:read,knowledge:write"], seedEnv);
-  const oldAgentCredential = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "old narrow client"], seedEnv);
-  const revokedBefore = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "revoked before upgrade"], seedEnv);
-  const revokedAfter = await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "revoked after backup"], seedEnv);
-  await json(seedCli, ["identity", "revoke-token", "--credential-id", revokedBefore.credential.id], seedEnv);
+  // Agent tokens, each `{ id, token }`. The released package keeps its own seeding (several tokens, one revoked by its
+  // owner); the fresh lane's came from account.token_issue above, one token at a time, so it has no `revokedAfter`.
+  const legacyToken = async label => legacyIssued(await json(seedCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", label], seedEnv));
+  const oldAgentCredential = fresh ? freshAccounts.narrow : await legacyToken("old narrow client");
+  const revokedBefore = fresh ? freshAccounts.revoked : await legacyToken("revoked before upgrade");
+  const revokedAfter = fresh ? null : await legacyToken("revoked after backup");
+  if (!fresh) await json(seedCli, ["identity", "revoke-token", "--credential-id", revokedBefore.id], seedEnv);
+  if (!fresh) tokenEvidence.seeding = { lane: "upgraded", by: `the released ${PUBLIC_BASELINE.version} identity commands (owner session)`, issued: 3, revoked: 1 };
   installation ??= await json(seedCli, ["auth", "token", "generate"]);
   /** The token-mode identity administrator from here on: the installation token (owner sessions are retired). */
   const installationEnv = { WORKTREE_CONTROL_TOKEN: installation.token };
@@ -2029,6 +2436,70 @@ try {
     return { ...value, projectId: knowledge.id, neighbourProjectId: neighbourKnowledge.id };
   });
   await stop();
+  /**
+   * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
+   * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
+   * account.token_issue in better-auth) authenticates nowhere. The legacy dashboard, the legacy MCP endpoint and the
+   * legacy Knowledge endpoint refuse it as they refuse a revoked credential, and the shared operations API and MCP
+   * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
+   * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
+   * The positive controls come after that comparison: the given installation token reads the dashboard, the restored or
+   * seeded task over legacy MCP and the legacy Knowledge endpoint, and is the installation on the operations API.
+   */
+  const tokenModeRefusesAccountTokens = async (tokens, installationToken, label) => {
+    assert(tokens.length > 0, `${label}: at least one account token is checked`);
+    assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "token", `${label}: the running controller is in token mode`);
+    const principals = [...new Set(tokens.map(entry => entry.accountId))];
+    const written = () => ({ usage: principals.map(id => credentialUsage(id)), tokens: tokenState() }), before = written();
+    const message = `${label}: an active account token must not authenticate in token mode`;
+    for (const { id, token, accountId } of tokens) {
+      assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
+        { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
+      await credentialRejected(endpoint + "/api/dashboard", token, message); await credentialRejected(mcpURL, token, message);
+      await knowledgeCredentialRejected(token, knowledge.id);
+      assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
+      const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "token-mode-account-token", version: "1" } } }) });
+      assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
+    }
+    assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
+    const dashboard = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installationToken}` } }); await dashboard.arrayBuffer();
+    assert.equal(dashboard.status, 200, `${label}: the installation token keeps the dashboard`);
+    const installed = await connect(installationToken);
+    const read = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+    assert(!read.isError, `${label}: the installation token reads the task over legacy MCP`);
+    const legacyKnowledge = await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${installationToken}` });
+    assert.equal(legacyKnowledge.status, 200, `${label}: the installation token reads the task on the legacy Knowledge endpoint`);
+    const described = await bearerCall(installationToken)("session.describe", {});
+    assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
+    return { tokens: tokens.map(entry => entry.id), dashboard: 401, legacyMcp: 401, knowledge: "invalid_credential", operationsApi: "credential_not_accepted_here",
+      operationsMcp: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
+      installation: { dashboard: 200, legacyMcpTaskRead: true, knowledgeTaskRead: true, operationsActor: "installation" } };
+  };
+  /**
+   * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
+   * grant. The operations API names the agent account; the legacy MCP knowledge_task tool answers the identity
+   * service's knowledge_forbidden (as the legacy Knowledge tools return a refusal: isError with the failure's code), and
+   * the legacy Knowledge endpoint answers 403 knowledge_forbidden. A failed connection, a protocol error or a rejected
+   * call is not a denial and fails the step.
+   */
+  const assertKnowledgeForbidden = async (token, message) => {
+    const client = await connect(token);
+    const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+    assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", message);
+  };
+  const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
+    assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "better-auth", `${label}: the running controller is in better-auth mode`);
+    assert.deepEqual(accountGrantRows(accountId), [], `${label}: the agent holds no account grant`);
+    assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_project_grants WHERE principal_id=? AND revoked_at IS NULL").get(accountId).n), 0, `${label}: the agent holds no live legacy grant`);
+    const described = await bearerCall(token)("session.describe", {});
+    assert.equal(described.status, 200, `${label}: the account token authenticates in better-auth`);
+    assert.deepEqual([described.body.mode, described.body.listener, described.body.actor], ["better-auth", "api", { kind: "agent", accountId }], `${label}: the operations API names the agent account`);
+    await assertKnowledgeForbidden(token, `${label}: a credential without a grant must be refused by Knowledge authorization`);
+    assert.deepEqual(await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${token}` }),
+      { status: 403, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } }, `${label}: the legacy Knowledge endpoint refuses the task`);
+    return { accountId, operationsActor: "agent", legacyMcpKnowledgeTask: "knowledge_forbidden", knowledge: "403 knowledge_forbidden", accountGrants: 0, liveLegacyGrants: 0 };
+  };
   const continuity = () => observe(db => ({ schema: db.prepare("SELECT max(version) n FROM schema_migrations").get().n,
     principal: db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=?").get(humanId),
     grants: db.prepare("SELECT * FROM knowledge_project_grants ORDER BY principal_id,project_id").all(),
@@ -2091,13 +2562,14 @@ try {
     });
     await step("upgrade-required-refusal-preserves-database", async () => {
       const files = await sourceFiles(), copies = (await readdir(maintenanceBackups)).sort(), port = await freePort();
-      // A retained identity command (row 11.8 stays until D3-1c) opens the same store; list-knowledge-grants is removed (D3-1b).
+      // The one remaining identity command (create-knowledge-project) opens the same store; every other one is removed (D3-1b, D3-1c).
       for (const args of [["start", "--service-mode", "--no-open", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(await freePort())], ["auth", "status"],
-        ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "refused before the upgrade"]]) {
+        ["identity", "create-knowledge-project", "--name", "Refused before the upgrade"]]) {
         assert.deepEqual(await refusal(currentCli, args, ownerEnv), UPGRADE_REQUIRED, `${args[0]} must refuse with upgrade_required`);
       }
-      // D3-1a and D3-1b: the account and role commands open the same store and get the same refusal before anything is read.
-      for (const args of [["account", "list"], ["role", "list", knowledge.id], ["admin-role", "grant", oldOwner.principalId, "--expected-revision", "0"]]) {
+      // D3-1a, D3-1b and D3-1c: the account, token and role commands open the same store and get the same refusal before anything is read.
+      for (const args of [["account", "list"], ["account", "token-issue", oldAgent.id], ["account", "token-revoke", oldAgent.id, revokedAfter.id],
+        ["role", "list", knowledge.id], ["admin-role", "grant", oldOwner.principalId, "--expected-revision", "0"]]) {
         const refused = await refusal(currentCli, args);
         assert.equal(refused.code ?? refused.error?.reason, "upgrade_required", `${args.join(" ")} must refuse with upgrade_required`);
       }
@@ -2195,10 +2667,11 @@ try {
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
     for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
     if (fresh) {
-      // No legacy grant exists in the candidate: the seeded agent token authenticates, and Knowledge authorization refuses it.
-      const agent = await connect(oldAgentCredential.token);
-      const result = await agent.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-      assert.equal(result.isError, true); assert.equal(JSON.parse(result.content[0].text).code, "knowledge_forbidden", "A token without a grant reads no Knowledge.");
+      // D3-1c, dispositions point 16: the seeded agent's one active token came from account.token_issue in better-auth,
+      // and the first token-mode start after its issue already refuses it on every path. Its better-auth use is proven
+      // in account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth.
+      tokenEvidence.modeBoundary.push({ label: "fresh seeded token, first token-mode start",
+        tokenMode: await tokenModeRefusesAccountTokens([{ id: oldAgentCredential.id, token: oldAgentCredential.token, accountId: oldAgent.id }], installation.token, "fresh seeded token") });
     }
     await stop();
   });
@@ -2220,25 +2693,8 @@ try {
       assert.deepEqual({ authority: authorityState(), accounts: accountState() }, unchanged, "The retired commands wrote nothing.");
       accountEvidence.retired = { identity: ["recover-owner", "bootstrap-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens"],
         provider: ["owner create", "human create", "human list", "human disable"], written: false };
-      // The installation token, the token-mode identity administrator, issues the new agent credential.
-      const issued = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "after upgrade"], installationEnv);
-      /**
-       * The new credential's read of the old project's task over MCP: "read", or the code of the product's
-       * tool-level refusal. The credential authenticates either way; a failed connection, a protocol error
-       * or a rejected call is not a denial and fails the step.
-       */
-      const read = async () => {
-        await start();
-        try {
-          const client = await connect(issued.token);
-          const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-          return result.isError ? JSON.parse(result.content[0].text).code : "read";
-        } finally { await stop(); }
-      };
-      // The token reset and the grant reset are separate: a new credential alone confers nothing. The legacy re-grant
-      // (identity grant-knowledge) is removed in D3-1b; authority comes back only through role.grant (the role steps).
-      assert.equal(await read(), "knowledge_forbidden", "A new credential without a new grant must be refused by Knowledge authorization.");
-      currentAgentCredential = issued;
+      // The new agent credential of the upgraded agent comes from the operator's account.token_issue in better-auth
+      // mode (D3-1c), once the provider is configured; see account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth.
     });
   }
   await step("worker-installed-stored-credential-token-mode", async () => {
@@ -2272,8 +2728,7 @@ try {
     await json(currentCli, ["auth", "provider", "enroll", "--principal-id", humanId, "--input-stdin"], {}, { email: HUMAN_EMAIL, name: fresh ? "Fresh human" : "Converted human", password });
     assert.deepEqual(await refusal(currentCli, ["account", "get", humanId]), accountsNotEnabled("account.get"), "Account commands stay unavailable in token mode.");
   });
-  if (fresh) await json(currentCli, ["identity", "revoke-token", "--credential-id", revokedAfter.credential.id], installationEnv);
-  else assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(revokedAfter.credential.id).status), "revoked", "The upgrade already revoked it.");
+  if (!fresh) assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(revokedAfter.id).status), "revoked", "The upgrade already revoked it.");
   const repo = join(root, "project"); await mkdir(repo);
   await writeFile(join(repo, "package.json"), JSON.stringify({ scripts: { test: "node test.mjs" } }));
   await writeFile(join(repo, "test.mjs"), "console.log('finite test failure evidence');process.exitCode=2;\n");
@@ -2288,21 +2743,31 @@ try {
   await stop();
   const actions = ["projects:read", "tests:run", "profiles:select", "config:write", "logs:read", "storage:read", "capacity:read"];
   /**
-   * D3-1a: runtime delegation needed a current owner session as its sponsor. Owner sessions are retired and the
-   * installation cannot sponsor an agent, so the runtime delegation and the scoped runtime credential of an agent are
-   * refused after authentication, and no other permission replaces the retired sponsorship (rows 11.18 to 11.22).
+   * D3-1c removes the old token issuers and the scoped runtime credential (rows 11.8, 11.10, 11.21 and 11.22): the
+   * identity issue-agent-token, revoke-token, issue-runtime-credential and rotate-runtime-credential commands. Each is
+   * refused as an unknown identity command before any store is read, by the installation token in token mode, the
+   * one command left is create-knowledge-project, and nothing is written. Agent tokens come only from
+   * account.token_issue and end only through account.token_revoke or account.disable; no duplicate path remains.
    */
-  await step("retired-runtime-sponsorship-refused-to-the-installation", async () => {
-    const unchanged = authorityState(), delegations = () => observe(db => db.prepare("SELECT count(*) n FROM runtime_delegations").get().n), rows = delegations();
-    // issue-runtime-credential stays until D3-1c (row 11.21); set-runtime-delegation is removed in D3-1b (the next step).
-    for (const args of [["identity", "issue-runtime-credential", "--principal-id", oldAgent.id, "--label", "explicit diagnostics", "--projects-json", JSON.stringify([{ projectId: project.id, actions }])]]) {
-      const denied = await command(currentCli, args, installationEnv);
-      assert.equal(denied.code, 1, `${args[1]} is refused`); assert.equal(denied.stdout, "");
-      assert(denied.stderr.includes("the installation token cannot sponsor agents"), `${args[1]} names the retired sponsorship`);
+  await step("removed-identity-credential-commands-refused", async () => {
+    const delegations = () => observe(db => db.prepare("SELECT count(*) n FROM runtime_delegations").get().n);
+    const unchanged = { authority: authorityState(), tokens: tokenState(), delegations: delegations() };
+    const removed = {
+      "issue-agent-token": ["--principal-id", oldAgent.id, "--label", "refused"],
+      "revoke-token": ["--credential-id", oldAgentCredential.id],
+      "issue-runtime-credential": ["--principal-id", oldAgent.id, "--label", "explicit diagnostics", "--projects-json", JSON.stringify([{ projectId: project.id, actions }])],
+      "rotate-runtime-credential": ["--credential-id", oldAgentCredential.id, "--label", "refused", "--projects-json", JSON.stringify([{ projectId: project.id, actions }])],
+    };
+    for (const [name, args] of Object.entries(removed)) {
+      const refused = await command(currentCli, ["identity", name, ...args], installationEnv);
+      assert.equal(refused.code, 1, `identity ${name} is removed`); assert.equal(refused.stdout, "");
+      assert.equal(refused.stderr.trim().split("\n").at(-1), "Available identity commands: create-knowledge-project",
+        `identity ${name} is refused as an unknown identity command, and only create-knowledge-project remains`);
     }
-    assert.deepEqual(authorityState(), unchanged, "The refused sponsorship wrote no credential or grant."); assert.equal(delegations(), rows, "No runtime delegation was written.");
-    accountEvidence.runtimeSponsorship = { refused: ["issue-runtime-credential"], removed: ["set-runtime-delegation (D3-1b, removed-legacy-role-writers-refused)"],
-      actor: "installation", reason: "owner_authentication_required", written: false };
+    assert.deepEqual({ authority: authorityState(), tokens: tokenState(), delegations: delegations() }, unchanged, "The removed commands wrote no credential, grant or delegation.");
+    tokenEvidence.removed = { identity: Object.keys(removed), refusal: "unknown identity command", remaining: ["create-knowledge-project"], actor: "installation token (token mode)",
+      replacedBy: { "issue-agent-token": "account.token_issue", "revoke-token": "account.token_revoke", "issue-runtime-credential": "removed: the account token plus roles",
+        "rotate-runtime-credential": "account.token_issue replaces the one token" }, written: false };
   });
   /**
    * D3-1b removes the old role writers and readers (rows 11.12 to 11.20 and 11.29 to 11.34): the identity Knowledge
@@ -2373,28 +2838,65 @@ try {
   });
   /**
    * Two agents made the supported way while the controller is stopped: the operator creates each with account.create
-   * (better-auth only, local_lock), and the installation token, back in token mode, issues each one its ordinary agent
-   * token (identity issue-agent-token, row 11.8, which stays until D3-1c). Neither gets a grant of any kind: no raw
-   * insert, no legacy grant (removed in D3-1b) and no token-mode role exception. The disposable agent serves the
-   * invalidation step; the role agent serves the role case, where only role.grant gives it authority.
+   * and issues each its one token with account.token_issue (D3-1c), both under the controller lock (local_lock) while
+   * better-auth is selected, then selects token mode again. An explicit label, the default label and, for the upgraded
+   * lane's existing agent, an expiry. Neither new agent gets a grant of any kind: no raw insert, no legacy grant
+   * (removed in D3-1b) and no token-mode role exception. The disposable agent serves the invalidation step; the role
+   * agent serves the role case, where only role.grant gives it authority, and then the token lifecycle.
    */
-  const { disposable, roleAgent } = await step("operator-created-disposable-and-role-agents-with-ordinary-tokens", async () => {
+  const { disposable, roleAgent, renewed } = await step("operator-created-agents-with-account-tokens", async () => {
     await json(currentCli, ["auth", "mode", "set", "better-auth"]);
-    const created = {};
+    const lock = { actor: OPERATOR, method: "local_lock" }, created = {};
     for (const name of ["disposable", "role"]) {
       const agent = (await json(currentCli, ["account", "create", "agent"])).account;
       assert.deepEqual(agent, newAccount(agent.accountId, "agent"));
       assert.deepEqual(accountAudit(agent.accountId), [{ event: "account.created", actor: OPERATOR, kind: "agent", method: "local_lock", changed: null, revokedTokens: null, reclaimedSessions: null }]);
       created[name] = agent.accountId;
     }
+    const token = delivered(await json(currentCli, ["account", "token-issue", created.disposable, "--label", "disposable"]), created.disposable);
+    const roleToken = delivered(await json(currentCli, ["account", "token-issue", created.role]), created.role);
+    assert.deepEqual(await tokenSummaries(created.disposable), [tokenSummary(token.id, "disposable", "active")]);
+    assert.deepEqual(await tokenSummaries(created.role), [tokenSummary(roleToken.id, "Agent token", "active")], "A token issued without a label carries the default label.");
+    assert.deepEqual(tokenAudit(created.disposable), [tokenIssued(lock, token.id, 0)]); assert.deepEqual(tokenAudit(created.role), [tokenIssued(lock, roleToken.id, 0)]);
+    // The upgraded lane's agent lost every credential in the upgrade; the operator issues its new one with an expiry.
+    let renewed = null;
+    if (!fresh) {
+      const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      renewed = delivered(await json(currentCli, ["account", "token-issue", oldAgent.id, "--label", "after upgrade", "--expires-at", expiresAt]), oldAgent.id, expiresAt);
+      assert.deepEqual(activeCredentials(oldAgent.id), [renewed.id], "The upgraded agent holds exactly its new token.");
+      assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === renewed.id), tokenSummary(renewed.id, "after upgrade", "active", expiresAt));
+      assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, renewed.id, 0, expiresAt)], "The upgrade had already revoked every earlier token: the issue replaced none.");
+    }
     await json(currentCli, ["auth", "mode", "set", "token"]);
-    const token = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", created.disposable, "--label", "disposable"], installationEnv);
-    const roleToken = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", created.role, "--label", "role agent"], installationEnv);
     for (const id of Object.values(created)) {
       assert.deepEqual(accountGrantRows(id), [], "A new agent holds no account grant.");
       assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_project_grants WHERE principal_id=?").get(id).n), 0, "A new agent holds no legacy grant.");
     }
-    return { disposable: { id: created.disposable, token }, roleAgent: { id: created.role, token: roleToken.token, credentialId: roleToken.credential.id } };
+    tokenEvidence.issuedOffline = { by: "operator/local_lock", mode: "better-auth, then token again", labels: ["explicit", "default 'Agent token'"],
+      expiry: fresh ? "not exercised in this lane" : "upgraded agent, 30 days", replaced: 0, audit: "account.token_issued per issue" };
+    return { disposable: { id: created.disposable, token }, roleAgent: { id: created.role, token: roleToken.token, credentialId: roleToken.id }, renewed };
+  });
+  /**
+   * D3-1c, dispositions point 16 (OPEN-19), in both lanes: the account tokens just issued in better-auth (the lane
+   * agent's one token: the fresh lane's seeded token or the upgraded agent's renewed one, and the two new agents'
+   * tokens) are refused on every path once token mode runs, with no credential use recorded, while the installation
+   * token keeps its access. Back in better-auth the lane agent's token authenticates again, and since the token reset
+   * and the grant reset are separate it confers nothing: the legacy re-grant (identity grant-knowledge) is removed in
+   * D3-1b, and authority comes back only through role.grant. Token mode is selected again for the next step.
+   */
+  await step("account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth", async () => {
+    const lane = fresh ? oldAgentCredential : renewed;
+    const tokens = [{ id: lane.id, token: lane.token, accountId: oldAgent.id }, { id: disposable.token.id, token: disposable.token.token, accountId: disposable.id },
+      { id: roleAgent.credentialId, token: roleAgent.token, accountId: roleAgent.id }];
+    assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, "token", "The operator selected token mode again after the issues.");
+    let tokenMode, betterAuth;
+    await start();
+    try { tokenMode = await tokenModeRefusesAccountTokens(tokens, installation.token, `${fresh ? "fresh" : "upgraded"} account tokens`); } finally { await stop(); }
+    await json(currentCli, ["auth", "mode", "set", "better-auth"]); await start();
+    try { betterAuth = await betterAuthAgentWithoutGrant(tokens[0], `${fresh ? "fresh seeded" : "upgraded renewed"} agent token`); } finally { await stop(); }
+    await json(currentCli, ["auth", "mode", "set", "token"]);
+    tokenEvidence.modeBoundary.push({ label: fresh ? "fresh" : "upgraded", tokenMode, betterAuth });
+    if (!fresh) currentAgentCredential = renewed;
   });
   roleFixture = { projectId: knowledge.id, neighbourId: neighbourKnowledge.id, agent: roleAgent, otherAgentId: oldAgent.id, usage: credentialUsage(roleAgent.id), offlineRevision: null };
   assert.deepEqual(roleFixture.usage.map(row => [row.id, row.status]), [[roleAgent.credentialId, "active"]], "The role agent holds exactly its one ordinary token.");
@@ -2437,6 +2939,19 @@ try {
     await rolesAdmin(roleAdmin, humanId);
   });
   await step("roles-agent-grant-authorized-write-replay-revoke-and-scoped-reads", () => rolesAgent(roleAdmin, humanId));
+  /**
+   * D3-1c with the real token operations: a new provider session of the one human (a fresh login for the token
+   * mutations, which the role steps left an admin in both lanes) and the operator through the connected CLI. Only public
+   * operations issue or revoke a token here: no credential row is written by the fixture.
+   */
+  const tokenAdmin = cookieJar();
+  await step("account-token-delivery-loss-repair-revocation-and-no-leak", async () => {
+    const login = await tokenAdmin.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password }); assert.equal(login.status, 200);
+    const described = await tokenAdmin.call("/api/operations/session.describe", {});
+    assert.deepEqual([described.body.actor, described.body.freshLogin.state], [{ kind: "human", accountId: humanId }, "satisfied"]);
+    assert(accountGrantRows(humanId).some(grant => grant.role === "admin" && grant.scope_kind === "installation"), "The human holds the installation admin role.");
+    await tokenLifecycle(tokenAdmin, humanId);
+  });
   // The knowledge-only agent credential in use (the seeded one in the fresh lane, the new one after an upgrade).
   await step("knowledge-credential-ceiling-does-not-gain-new-delegation", async () => {
     const old = await connect(currentAgentCredential.token);
@@ -2487,7 +3002,7 @@ try {
     assert.deepEqual((await connected.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A better-auth agent lists no account tool.");
     const detail = await json(currentCli, ["account", "get", disposable.id]);
     assert.deepEqual(detail.account.tokens.map(token => ({ tokenId: token.tokenId, label: token.label, status: token.status })),
-      [{ tokenId: disposable.token.credential.id, label: "disposable", status: "active" }]);
+      [{ tokenId: disposable.token.id, label: "disposable", status: "active" }]);
     assert.deepEqual(detail.account.roles, NO_ROLES, "The legacy Knowledge grant is no account role.");
     assert(!JSON.stringify(detail).includes(secret), "The account read carries no token secret.");
     const key = "installed-operator-disable-connected-agent", args = ["account", "disable", disposable.id, "--idempotency-key", key];
@@ -2498,7 +3013,7 @@ try {
     const api = await fetch(endpoint + "/api/operations/session.describe", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` }, body: "{}" });
     assert.equal(api.status, 401); assert.deepEqual(await api.json(), operationRefusal("invalid_credential"));
     await credentialRejected(mcpURL, secret); await knowledgeCredentialRejected(secret, knowledge.id);
-    assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(disposable.token.credential.id).status), "revoked");
+    assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(disposable.token.id).status), "revoked");
     assert.deepEqual(await json(currentCli, args), disabled, "The connected CLI replays its keyed disable.");
     assert.deepEqual(await socketOperation("account.disable", { accountId: disposable.id }, { "Idempotency-Key": key }), { status: 200, body: disabled }, "The socket replays it.");
     assert.deepEqual(await json(currentCli, ["account", "disable", disposable.id, "--idempotency-key", `${key}-again`]), disabledResult(disposable.id, "agent", false, 0), "A new key changes nothing.");
@@ -2507,7 +3022,7 @@ try {
       [{ key, principal: OPERATOR, state: "completed" }, { key: `${key}-again`, principal: OPERATOR, state: "completed" }]);
     // The installation token never authenticates the legacy MCP endpoint in better-auth mode.
     const response = await fetch(mcpURL, { method: "POST", headers: { Authorization: `Bearer ${installation.token}`, "Content-Type": "application/json" }, body: "{}" }); assert.equal(response.status, 401);
-    accountEvidence.invalidation = { actor: "operator (CLI through the private socket)", replaced: "identity revoke-token of a runtime credential by the retired owner",
+    accountEvidence.invalidation = { actor: "operator (CLI through the private socket)", replaced: "identity revoke-token of a runtime credential by the retired owner (removed in D3-1c)",
       target: "disposable agent created by account.create", connectedClient: "rejected", api: "invalid_credential", legacyMcp: 401, knowledge: "invalid_credential",
       revokedTokens: 1, replay: ["cli", "socket"], newKeyChanged: false };
   });
@@ -2696,13 +3211,24 @@ try {
           assert.equal(db.prepare("SELECT id FROM knowledge_tasks WHERE id=?").get(postUpgradeTask.value.id), undefined, "Snapshot restore loses later writes, as documented.");
         });
         const freshToken = await json(currentCli, ["auth", "token", "generate"]);
-        const renewedEnv = { WORKTREE_CONTROL_TOKEN: freshToken.token };
-        // D3-1b removed the legacy grant writer: a renewed agent credential stays without Knowledge access here, and the
-        // restored task is read with the new installation token.
-        const renewedAgent = await json(currentCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "after protected restore"], renewedEnv);
+        /**
+         * D3-1c removed the token-mode agent issuer (rows 11.8 and 11.10): in token mode no agent token is issued
+         * (account.token_issue is better-auth only, and identity issue-agent-token is gone). The restore's grant and
+         * credential reset is first shown on the rows: the old agent holds no active credential, no live legacy grant and
+         * no account grant, and every earlier token is refused below. The renewed agent comes after, the supported way.
+         */
+        assert.deepEqual(await refusal(currentCli, ["account", "token-issue", oldAgent.id]), accountsNotEnabled("account.token_issue"), "No agent token is issued in token mode.");
+        const removedIssuer = await command(currentCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "after protected restore"], { WORKTREE_CONTROL_TOKEN: freshToken.token });
+        assert.equal(removedIssuer.code, 1); assert.equal(removedIssuer.stdout, "");
+        assert.equal(removedIssuer.stderr.trim().split("\n").at(-1), "Available identity commands: create-knowledge-project");
+        observe(db => {
+          assert.equal(db.prepare("SELECT count(*) n FROM principal_credentials WHERE principal_id=? AND status='active'").get(oldAgent.id).n, 0, "The restored agent holds no active credential.");
+          assert.equal(db.prepare("SELECT count(*) n FROM knowledge_project_grants WHERE principal_id=? AND revoked_at IS NULL").get(oldAgent.id).n, 0, "The restored agent holds no live legacy grant.");
+          assert.equal(db.prepare("SELECT count(*) n FROM account_grants WHERE account_id=?").get(oldAgent.id).n, 0, "The restored agent holds no role.");
+        });
         await start();
         for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
-          currentAgentCredential.token, roleFixture.agent.token])) {
+          currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
           for (const url of [endpoint + "/api/dashboard", mcpURL]) {
             const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
             await denied.arrayBuffer(); assert.equal(denied.status, 401, "Restoring old data must never revive any prior authority.");
@@ -2710,10 +3236,6 @@ try {
         }
         const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
-        const renewed = await connect(renewedAgent.token);
-        const renewedTask = await renewed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-        assert.equal(renewedTask.isError, true); assert.equal(JSON.parse(renewedTask.content[0].text).code, "knowledge_forbidden",
-          "A renewed agent credential gains no Knowledge access from the restore.");
         const installed = await connect(freshToken.token);
         const restoredTask = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
         assert(!restoredTask.isError, "The new installation token must read the restored task.");
@@ -2723,6 +3245,82 @@ try {
         await operations.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${freshToken.token}` } } }));
         await repositoryReads(`${label}-restore/mcp/token`, toolRead(operations), true);
         await stop();
+        /**
+         * D3-1c, the renewed agent on the restored data, with the controller stopped. The operator makes the real
+         * provider ready on these directories: the existing installation keeps its protected authentication-provider.json
+         * (a database restore neither brings nor removes it), the empty installation has none and is configured with a
+         * generated signing secret. The operator selects better-auth and issues the restored agent one token with
+         * account.token_issue under the controller lock. The restored data holds no enrolled human, which D3-1a allows:
+         * the controller still starts on loopback in better-auth, where the token authenticates and confers nothing on the
+         * restored task (the check of account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth).
+         * In token mode the same active token is then refused on every path with no credential use recorded, while the
+         * new installation token keeps its access. The operator revokes it offline in better-auth with
+         * account.token_revoke and selects token mode again, so no live token remains. No grant, role, principal or
+         * earlier credential changes, every earlier token stays refused, the new installation token keeps its access, and
+         * no delivered token leaks.
+         */
+        const lock = { actor: OPERATOR, method: "local_lock" };
+        const providerConfiguration = (await json(currentCli, ["auth", "provider", "status"])).configuration;
+        assert.equal(providerConfiguration, label === "existing-installation" ? "valid" : "missing", "A database restore neither brings nor removes the provider configuration.");
+        if (providerConfiguration === "missing") {
+          await json(currentCli, ["auth", "provider", "configure", "--input-stdin"], {}, { module: entry, origin, signingSecret: { kind: "generate" } });
+          assert.equal((await json(currentCli, ["auth", "provider", "status"])).configuration, "valid", "The generated configuration is valid.");
+        }
+        const authorityBefore = authorityState();
+        await json(currentCli, ["auth", "mode", "set", "better-auth"]);
+        const restoredToken = delivered(await json(currentCli, ["account", "token-issue", oldAgent.id, "--label", "after protected restore"]), oldAgent.id);
+        assert.deepEqual(activeCredentials(oldAgent.id), [restoredToken.id], "The restored agent holds exactly its new token.");
+        assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "active"));
+        assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, restoredToken.id, 0)], "The restore's upgrade had revoked every earlier token: the issue replaced none.");
+        // D3-1a: no human of the restored data is enrolled with the provider (the restore brought no provider subject),
+        // and better-auth still starts on loopback with the configured provider.
+        assert.equal((await json(currentCli, ["account", "get", humanId])).account.enrollment, "absent", "The restored human is not enrolled.");
+        assert.equal(observe(db => db.prepare("SELECT count(*) n FROM authentication_provider_subjects").get().n), 0, "The restored data holds no provider subject.");
+        const restored = { id: restoredToken.id, token: restoredToken.token, accountId: oldAgent.id };
+        let betterAuth, tokenMode;
+        await start();
+        try { betterAuth = await betterAuthAgentWithoutGrant(restored, `${label} restored agent`); } finally { await stop(); }
+        await json(currentCli, ["auth", "mode", "set", "token"]);
+        await start();
+        try { tokenMode = await tokenModeRefusesAccountTokens([restored], freshToken.token, `${label} restored agent`); } finally { await stop(); }
+        await json(currentCli, ["auth", "mode", "set", "better-auth"]);
+        assert.deepEqual(await json(currentCli, ["account", "token-revoke", oldAgent.id, restoredToken.id]), { accountId: oldAgent.id, tokenId: restoredToken.id, changed: true });
+        assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "revoked"));
+        assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, restoredToken.id, 0), tokenRevoked(lock, restoredToken.id)], "One audit row per change.");
+        await json(currentCli, ["auth", "mode", "set", "token"]);
+        assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, "token", "The restored installation is back in token mode.");
+        assert.deepEqual(activeCredentials(oldAgent.id), [], "No live token remains.");
+        // The authentication settings row changes with the two mode selections; everything else is compared.
+        const withoutSettings = value => { const copy = { ...value }; delete copy.settings; return copy; };
+        const authorityKept = withoutSettings(authorityBefore), authorityNow = withoutSettings(authorityState());
+        assert.deepEqual(authorityNow.credentials.filter(row => row.id === restoredToken.id).map(row => row.status), ["revoked"]);
+        assert.deepEqual({ ...authorityNow, credentials: authorityNow.credentials.filter(row => row.id !== restoredToken.id) }, authorityKept,
+          "No principal, grant, role or earlier credential changed: only the new token was added, and it is revoked.");
+        await start();
+        try {
+          await credentialRejected(endpoint + "/api/dashboard", restoredToken.token); await credentialRejected(mcpURL, restoredToken.token);
+          await knowledgeCredentialRejected(restoredToken.token, knowledge.id);
+          for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
+            currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
+            for (const url of [endpoint + "/api/dashboard", mcpURL]) {
+              const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+              await denied.arrayBuffer(); assert.equal(denied.status, 401, "No earlier token comes back after the renewal and its revoke.");
+            }
+          }
+          const kept = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
+          await kept.arrayBuffer(); assert.equal(kept.status, 200, "The new installation token keeps its access.");
+          const reread = await (await connect(freshToken.token)).callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+          assert(!reread.isError, "The new installation token still reads the restored task.");
+        } finally { await stop(); }
+        await assertNoTokenLeak(`${label} restore`);
+        tokenEvidence.restored ??= [];
+        tokenEvidence.restored.push({ label, tokenModeIssue: "accounts_not_enabled", legacyIssuer: "unknown identity command", activeCredentials: 0, liveLegacyGrants: 0, roles: 0,
+          earlierTokensRefused: true,
+          provider: providerConfiguration === "missing" ? "configured offline with a generated signing secret" : "kept: the restore left authentication-provider.json as it was",
+          renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth)",
+            authenticated: "operations API and legacy MCP in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
+            revokedBy: "operator/local_lock (account.token_revoke in better-auth, then token mode again)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
+          enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.legacyMcpKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
       });
     };
     await restoreAndResume("existing-installation");
@@ -2733,13 +3331,14 @@ try {
   }
   await interruptedWriteAcceptance({ maintenanceBackups });
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
-  const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`, seededCredentialsKeepWorking: true,
+  const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`,
+      seededAccountToken: "refused in token mode, authenticates in better-auth (evidence.tokens.modeBoundary)",
       legacyKnowledgeGrants: "none: the candidate has no legacy grant writer (D3-1b); Knowledge content is seeded with the installation token" }
     : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, installationTokenKept: true,
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
-      ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the installation token issues and grants the new agent credential" };
+      ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 14, accountTools: true }, token: { caller: "installation", tools: 14, accountTools: true },
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 16, accountTools: true }, token: { caller: "installation", tools: 16, accountTools: true },
     "better-auth": { caller: "agent", tools: 5, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
@@ -2747,7 +3346,7 @@ try {
   for (const surface of ["worker-tls", "api-bearer"]) assert(accountEvidence.refusals.some(entry => entry.mode === "better-auth" && entry.surfaces.includes(surface)), `${surface}/better-auth account refusals`);
   assert.deepEqual(accountEvidence.operator.map(entry => entry.surfaces.join("+")).sort(), ["cli-offline", "unix+cli-socket"]);
   assert.deepEqual(accountEvidence.human.map(entry => entry.role), [fresh ? "none" : "admin"]);
-  assert(accountEvidence.invalidation && accountEvidence.runtimeSponsorship && accountEvidence.runtimeDiagnostics);
+  assert(accountEvidence.invalidation && accountEvidence.runtimeDiagnostics);
   if (fresh) assert(accountEvidence.fresh); else assert(accountEvidence.retired);
   // S2: every local path in every supported mode, and the network installation in token and open mode, had its provenance checked.
   const checkedSurfaces = new Set(operatorProvenance.writes.map(write => write.surface));
@@ -2765,6 +3364,32 @@ try {
   assert.equal(roleEvidence.firstAdmin.lane, fresh ? "fresh" : "upgraded");
   assert(roleEvidence.scopedReads.length >= 2, "The scoped reader read the real repositories over HTTP and MCP.");
   assert(fenceRecovery.shutdownBeforeCompletion, "D2b-2: the orderly shutdown between the content transaction and completion ran.");
+  // D3-1c: the token operations ran for real in this lane, every removed issuer was refused, and nothing leaked.
+  for (const key of ["seeding", "issuedOffline", "lifecycle", "removed"]) assert(tokenEvidence[key], `token evidence: ${key}`);
+  assert.equal(tokenEvidence.seeding.lane, fresh ? "fresh" : "upgraded");
+  assert.deepEqual(tokenEvidence.offline.map(entry => entry.mode), ["better-auth"], "The offline token refusals ran under the lock in better-auth mode.");
+  assert(tokenEvidence.leaks.length >= 1 && tokenEvidence.leaks.every(entry => entry.found === 0));
+  if (oldBackup) {
+    assert.deepEqual(tokenEvidence.restored?.map(entry => entry.label), ["existing-installation", "empty-installation"]);
+    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.renewedAgentKnowledgeRead, entry.renewed.liveTokensAfterRevoke]), [["knowledge_forbidden", 0], ["knowledge_forbidden", 0]]);
+    assert.equal(new Set(tokenEvidence.restored.map(entry => entry.renewed.tokenId)).size, 2, "Each restore lane issued its own token.");
+    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.enrolledHumans, entry.renewed.betterAuth.operationsActor, entry.renewed.tokenMode.operationsApi,
+      entry.renewed.tokenMode.credentialUseRecorded, entry.renewed.tokenMode.tokens]), tokenEvidence.restored.map(entry => [0, "agent", "credential_not_accepted_here", false, [entry.renewed.tokenId]]),
+    "Each restore lane proved its renewed token in better-auth and refused it in token mode.");
+  }
+  // D3-1c, dispositions point 16: the lane's account tokens were refused in token mode and the lane agent's token was
+  // proven in better-auth (and, in the fresh lane, already refused at the first token-mode start after its issue).
+  assert.deepEqual(tokenEvidence.modeBoundary.map(entry => entry.label), fresh ? ["fresh seeded token, first token-mode start", "fresh"] : ["upgraded"]);
+  for (const entry of tokenEvidence.modeBoundary) {
+    assert.deepEqual([entry.tokenMode.operationsApi, entry.tokenMode.operationsMcp, entry.tokenMode.knowledge, entry.tokenMode.credentialUseRecorded, entry.tokenMode.rowsWritten],
+      ["credential_not_accepted_here", "credential_not_accepted_here", "invalid_credential", false, false]);
+  }
+  const boundary = tokenEvidence.modeBoundary.at(-1);
+  assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
+  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.legacyMcpKnowledgeTask], [oldAgent.id, "knowledge_forbidden"]);
+  for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
+    assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
+  }
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
@@ -2776,13 +3401,19 @@ try {
     accounts: { ...accountEvidence, continuity: ownerContinuity().record.map(({ origin, owners }) => ({ origin, owners })),
       projectGrants: "through role.grant and role.revoke only (evidence.roles); the legacy grant writers are refused" },
     roles: roleEvidence,
+    tokens: { ...tokenEvidence, delivered: issuedTokens.length, removedIssuers: "identity issue-agent-token, revoke-token, issue-runtime-credential, rotate-runtime-credential",
+      workers: "remote-verification provision and the worker-only revoke stay as they are (D3-12)" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
+  const evidenceText = JSON.stringify(snapshot);
+  for (const needle of tokenNeedles) assert(!evidenceText.includes(needle), "The report carries no delivered token.");
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),
     community: { path: tarball, sha256: communitySha256 }, provider: artifact,
     baseline: { kind: baseline, artifact: baselineArtifact, cliSha256: oldCliSha256 }, evidence: snapshot };
 } catch (error) {
   report = failureReport(baseline, steps, error);
+  // Also for a failure outside any step: script line numbers and the stage marker only.
+  report.failureAt = { lines: scriptLines(error), stage };
   process.exitCode = 1;
 } finally {
   let forced = false, graceful = true;

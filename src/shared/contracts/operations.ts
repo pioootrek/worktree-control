@@ -371,6 +371,33 @@ export interface AccountDisableResult {
 }
 
 /**
+ * Agent token administration (D3-1c; dispositions 3.11 and 4.3). Like account
+ * administration it acts on better-auth accounts only; in open and token mode
+ * it answers `unavailable`/`accounts_not_enabled`. An agent account holds one
+ * active token: `account.token_issue` replaces it atomically and delivers the
+ * new token once.
+ */
+export interface AccountTokenIssueInput {
+  accountId: AccountId;
+  /** Absent: `Agent token`. Otherwise 1 to 120 UTF-16 code units after trimming, without control characters. */
+  label?: string;
+  /** Absent or null: no expiry. Otherwise a future canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`). */
+  expiresAt?: string | null;
+}
+/** What `account.token_issue` retains and a replay returns: never the token. */
+export interface AccountTokenReceipt { accountId: AccountId; tokenId: string; expiresAt: string | null }
+/**
+ * The first response carries the token, once. A replay of the same request
+ * returns the receipt alone, without a `token` key, also after a later issue
+ * replaced that token: it never presents a superseded token as current.
+ */
+export type AccountTokenIssueResult = (AccountTokenReceipt & { token: string }) | AccountTokenReceipt;
+
+export interface AccountTokenRevokeInput { accountId: AccountId; tokenId: string }
+/** `changed` is false when the token was already revoked. */
+export interface AccountTokenRevokeResult { accountId: AccountId; tokenId: string; changed: boolean }
+
+/**
  * Role administration (D3-1b; dispositions 3.11 and 4.8). Like account
  * administration it acts on better-auth accounts only; in open and token mode
  * it answers `unavailable`/`accounts_not_enabled`. Project roles are granted

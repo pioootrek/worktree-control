@@ -7,8 +7,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
 import { AuthenticationService } from "../modules/authentication";
-import { IdentityService, type CredentialAuthenticatedPrincipal, type CredentialAuthenticationRecord, type KnowledgePermission } from "../modules/identity";
+import { IdentityService, type CredentialAuthenticatedPrincipal, type CredentialAuthenticationRecord, type InstallationAuthority, type KnowledgePermission } from "../modules/identity";
 import { leaseTokenHash } from "../modules/lifecycle";
+import { legacyAgentTokens } from "../legacy-agent-token-fixture";
 import { SqliteStateStore } from "../infrastructure/sqlite";
 import { createFencedAt49, openStoreAt, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "../infrastructure/sqlite/fixtures/protected-security";
@@ -106,6 +107,28 @@ function legacyKnowledgeGrant(store: SqliteStateStore, actor: CredentialAuthenti
   expect(permissions).not.toContain("knowledge:approve");
   store.saveKnowledgeProjectGrant({ principalId, projectId, permissions: [...new Set(permissions)].sort(), revokedAt: null }, actor.principalId);
 }
+/**
+ * Test-only: the installation authority as a released (pre-D3-1c) build gave
+ * it to the identity service, without the current `mode()`. The identity
+ * service then checks every agent and worker token against the plain SHA-256
+ * of the whole token, the only verifier those builds wrote, so the historical
+ * tokens of the schema-49 image are proven against the verifier they were
+ * stored with, not the token-mode sandbox verifier of today. It decides
+ * nothing itself: the current installation actor and the credential policy
+ * are the real authentication service's.
+ */
+function releasedAuthority(authentication: AuthenticationService): InstallationAuthority {
+  return {
+    isCurrentInstallationActor: actor => authentication.isCurrentInstallationActor(actor),
+    permitsCredential: actor => authentication.permitsCredential(actor),
+  };
+}
+/** A historical agent bearer in the stored `wts_<id>_<secret>` shape, with the plain verifier every released build wrote. */
+function releasedAgentCredential(principalId: string, label: string, at: string): { token: string; record: CredentialAuthenticationRecord } {
+  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+  return { token, record: { id, principalId, kind: "agent_token", label, tokenPrefix: `wts_${id}`,
+    verifierHash: createHash("sha256").update(token, "utf8").digest("hex"), status: "active", expiresAt: null, createdAt: at, revokedAt: null, lastUsedAt: null } };
+}
 describe("the authority reset as the product sees it, at the last schema with owners", () => {
   it("rejects every old credential, leaves old grants and scopes conferring nothing, releases claims, and keeps the installation token, policy, accounts, passwords and factors", async () => {
     const paths = installation(), store = openStoreAt49(paths.databasePath);
@@ -114,20 +137,23 @@ describe("the authority reset as the product sees it, at the last schema with ow
       const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("local-cli").token;
       const installationActor = authentication.authenticateInstallation(installationToken)!;
       expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
-      const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
+      // The identity service as the released build composed it: every token it authenticates below has the plain verifier.
+      const identity = new IdentityService(store, undefined, undefined, undefined, releasedAuthority(authentication), store);
       const owner = seedLegacyOwner(ownedFixtureDatabase(store)), ownerToken = owner.token;
       const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, installationActor);
       const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
       legacyKnowledgeGrant(store, installationActor, agent.id, project.id, ["knowledge:read"]);
-      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, installationActor).token;
+      // A historical agent token, by the installation actor, as a released build stored it (`issueAgentToken`
+      // was removed, D3-1c): the store's own writer, the active agent, and the plain verifier.
+      const at = new Date().toISOString();
+      identity.requireOwnerSession(installationActor);
+      const old = releasedAgentCredential(agent.id, "old", at), agentToken = old.token;
+      store.saveCredential(old.record, installationActor.principalId);
       const runtime = store.addProject({ name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
       // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
-      const at = new Date().toISOString();
       expect(store.saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
-      const scopedId = randomUUID(), scopedToken = `wts_${scopedId}_${randomBytes(32).toString("hex")}`;
-      const scoped: CredentialAuthenticationRecord = { id: scopedId, principalId: agent.id, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedId}`,
-        verifierHash: createHash("sha256").update(scopedToken, "utf8").digest("hex"), status: "active", expiresAt: null, createdAt: at, revokedAt: null, lastUsedAt: null };
-      store.issueScopedCredential(scoped, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
+      const scoped = releasedAgentCredential(agent.id, "scoped", at), scopedId = scoped.record.id, scopedToken = scoped.token;
+      store.issueScopedCredential(scoped.record, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
       const worker = identity.createWorker(installationActor), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, installationActor).token;
       // Before the reset: the agent and worker tokens authenticate and the grant confers access; the owner session authenticates nothing.
       expect(identity.authenticateBearer(scopedToken)).toMatchObject({ principalId: agent.id, credentialId: scopedId });
@@ -166,14 +192,20 @@ describe("the authority reset as the product sees it, at the last schema with ow
     const store2 = openStoreAt(paths.databasePath, OWNER_TARGET);
     try {
       const authentication = new AuthenticationService(store2), identity = new IdentityService(store2, undefined, undefined, undefined, authentication, store2);
-      for (const token of [seeded.ownerToken, seeded.agentToken, seeded.scopedToken, seeded.workerToken]) expect(() => identity.authenticateBearer(token)).toThrow();
+      // The reset, not a verifier change, refuses them: the released composition, which checks the plain verifier
+      // they were stored with, refuses them too, and so does today's token-mode composition.
+      const released = new IdentityService(store2, undefined, undefined, undefined, releasedAuthority(authentication), store2);
+      for (const token of [seeded.ownerToken, seeded.agentToken, seeded.scopedToken, seeded.workerToken]) {
+        expect(() => released.authenticateBearer(token)).toThrow();
+        expect(() => identity.authenticateBearer(token)).toThrow();
+      }
       // The installation token and the mode are kept.
       expect(authentication.verifyInstallationToken(seeded.installationToken)).toBe(true);
       expect(store2.getAuthenticationPolicy().mode).toBe("token");
       // The kept installation token, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
       const installationActor = authentication.authenticateInstallation(seeded.installationToken)!;
       expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
-      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, installationActor).token);
+      const fresh = identity.authenticateBearer(legacyAgentTokens(store2, identity, installationActor).issue({ principalId: seeded.agentId, label: "new" }).token);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).toThrow();
       expect(() => identity.authorizeRuntime(fresh, seeded.runtimeId, "projects:read")).toThrow();
       // An explicit new grant gives access again.

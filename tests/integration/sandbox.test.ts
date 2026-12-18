@@ -103,9 +103,24 @@ describe("worktree-control sandbox", () => {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(input),
     });
     expect(await administer(descriptor.agent.token, { action: "create-knowledge-project", name: "Escalation" })).toHaveProperty("status", 403);
-    expect(await administer(descriptor.agent.token, { action: "issue-agent-token", principalId: descriptor.agent.principalId, label: "self" })).toHaveProperty("status", 403);
-    // The sandbox's private agent step is not reachable over the network: the retired action is unknown even to the installation.
-    expect(await administer(descriptor.installationToken, { action: "create-agent" })).toHaveProperty("status", 400);
+    // The sandbox's private agent and token steps are not reachable over the network: every retired
+    // action, the token and runtime credential ones of D3-1c included, is unknown after authentication,
+    // to the agent and to the installation alike, and nothing reaches it without a valid credential.
+    const retired: Record<string, unknown>[] = [
+      { action: "create-agent" },
+      { action: "issue-agent-token", principalId: descriptor.agent.principalId, label: "self" },
+      { action: "revoke-token", credentialId: "00000000-0000-4000-8000-000000000001" },
+      { action: "issue-runtime-credential", principalId: descriptor.agent.principalId, label: "self", projects: [] },
+      { action: "rotate-runtime-credential", credentialId: "00000000-0000-4000-8000-000000000001" },
+    ];
+    for (const body of retired) {
+      for (const token of [descriptor.agent.token, descriptor.installationToken]) {
+        const response = await administer(token, body);
+        expect(response.status, `${String(body.action)} after authentication`).toBe(400);
+        expect(await response.text(), String(body.action)).not.toMatch(/wts_|wsi_/);
+      }
+      expect((await administer("wrong", body)).status, `${String(body.action)} without a valid credential`).toBe(401);
+    }
 
     const client = new Client({ name: "sandbox-integration", version: "1.0.0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));

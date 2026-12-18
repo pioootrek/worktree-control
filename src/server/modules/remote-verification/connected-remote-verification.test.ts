@@ -531,7 +531,7 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect(() => f.controller.submit({ projectId: "remote-project", workerId: "worker", commitSha: f.failedSha, presetId: "node:build", idempotencyKey: "wrong-preset" }, f.submitter)).toThrow();
     f.controllerStore.saveRemoteWorkerProjectGrant({ ...f.controllerStore.getRemoteWorkerProjectGrant("worker", "remote-project")!, revokedAt: new Date().toISOString() }, "fixture");
     expect(f.controller.poll("worker", f.workerActor).assignments).toEqual([]);
-    f.identity.revokeCredential(f.issued.credential.id, f.installation);
+    f.identity.revokeWorkerToken(f.issued.credential.id, f.installation, f.workerActor.principalId);
     expect((await post(f.issued.token, 1)).status).toBe(401);
     expect(() => f.controller.poll("worker", f.workerActor)).toThrow();
     f.controllerStore.saveRemotePrincipalProjectGrant({ ...f.controllerStore.getRemotePrincipalProjectGrant(f.submitter.principalId, "remote-project")!, revokedAt: new Date().toISOString() }, "fixture");

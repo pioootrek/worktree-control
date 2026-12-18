@@ -151,14 +151,21 @@ describe("scoped finite verification", () => {
       await expect(f.enqueue(f.input, narrow)).rejects.toThrow(RuntimeAccessDenied);
     }
     for (const action of runtimeActions.filter(action => action !== "tests:run")) expect(() => f.identity.authorizeRuntime(f.actor, f.projects[0].id, action)).toThrow();
-    // The scoped agent cannot reach the retired issuance or rotation to elevate itself; neither writes anything.
+    // The scoped agent cannot elevate itself. The runtime credential issue and rotation and the agent token
+    // issue and revocation were removed (D3-1c, rows 11.8, 11.10, 11.21 and 11.22): no identity service method
+    // remains to reach them. The credential writer that remains refuses the agent before any write.
     const credentials = f.store.listPrincipalCredentials(f.agents[0].id);
-    expect(() => f.identity.issueRuntimeCredential({ principalId: f.agents[0].id, label: "elevate", projects: [{ projectId: f.projects[0].id, actions: ["tests:run"] }] }, f.actor))
+    for (const removed of ["issueRuntimeCredential", "rotateRuntimeCredential", "issueAgentToken", "revokeCredential"]) {
+      expect(removed in f.identity, removed).toBe(false);
+    }
+    expect(() => f.identity.issueWorkerToken({ principalId: f.agents[0].id, label: "elevate" }, f.actor))
       .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: f.issued.credential.id, projects: [{ projectId: f.projects[0].id, actions: runtimeActions }] }, f.actor))
-      .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+    expect(() => f.identity.createWorker(f.actor)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
     expect(f.store.listPrincipalCredentials(f.agents[0].id)).toEqual(credentials);
     expect(f.store.listRuntimeCredentialScopes(f.issued.credential.id)).toEqual(f.issued.scopes);
+    // The old ceiling still holds after the refusals: tests:run only.
+    expect(() => f.identity.authorizeRuntime(f.actor, f.projects[0].id, "tests:run")).not.toThrow();
+    for (const action of runtimeActions.filter(action => action !== "tests:run")) expect(() => f.identity.authorizeRuntime(f.actor, f.projects[0].id, action)).toThrow();
   });
 
   it.each(["actor", "requester", "principalId", "credentialId", "environment", "command", "profile", "args", "leaseToken"])("rejects injected %s in the shared application", async field => {

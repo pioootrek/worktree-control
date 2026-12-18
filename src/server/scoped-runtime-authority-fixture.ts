@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { runtimeActions, type RuntimeAction, type RuntimeCredentialScope, type RuntimeDelegation } from "@/shared/contracts/runtime-access";
-import { OPERATOR_PRINCIPAL_ID, type PrincipalCredential } from "./modules/identity";
+import { OPERATOR_PRINCIPAL_ID, type IdentityService, type PrincipalCredential } from "./modules/identity";
 import type { SqliteStateStore } from "./sqlite-store";
 
 /**
@@ -78,8 +78,21 @@ function uniqueScopes(projects: SyntheticIssueInput["projects"]): Array<{ projec
   return projects.map(scope => ({ projectId: scope.projectId, actions: canonical(scope.actions) }));
 }
 
-/** Synthetic sponsor, agents and scoped runtime rows on one fresh test store. */
-export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => string = () => new Date().toISOString()) {
+/**
+ * Synthetic sponsor, agents and scoped runtime rows on one fresh test store.
+ *
+ * A scoped credential's verifier is, by default, the plain SHA-256 of the whole
+ * token, as earlier releases stored it; that is what an identity service
+ * without a mode, or in legacy or better-auth mode, checks. A test whose
+ * identity service runs in token mode passes that service as `identity`: the
+ * fixture then stores the verifier it expects for an agent token
+ * (`syntheticAgentTokenVerifier`, the domain-separated synthetic verifier),
+ * because token mode refuses the plain verifier an account token carries
+ * (OPEN-19). The test never picks the verifier itself.
+ */
+export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => string = () => new Date().toISOString(),
+  identity?: Pick<IdentityService, "syntheticAgentTokenVerifier">) {
+  const verifierOf = (token: string) => identity ? identity.syntheticAgentTokenVerifier(token) : createHash("sha256").update(token, "utf8").digest("hex");
   const accounts = store.accountAdministration();
   const createAccount = (kind: "human" | "agent", id: string = randomUUID()) => {
     accounts.create(id, kind, clock(), AUTHOR);
@@ -90,7 +103,7 @@ export function syntheticRuntimeAuthority(store: SqliteStateStore, clock: () => 
   const tokenRecord = (principalId: string, label: string, expiresAt: string | null, now: string) => {
     const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
     return { token, record: { id, principalId, kind: "agent_token" as const, label, tokenPrefix: `wts_${id}`,
-      verifierHash: createHash("sha256").update(token, "utf8").digest("hex"), status: "active" as const,
+      verifierHash: verifierOf(token), status: "active" as const,
       expiresAt, createdAt: now, revokedAt: null, lastUsedAt: null } };
   };
   const publicCredential = (record: ReturnType<typeof tokenRecord>["record"]): PrincipalCredential => ({

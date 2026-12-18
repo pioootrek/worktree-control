@@ -513,6 +513,10 @@ export function createControllerServer(options: {
         }
         // `/api/identity/bootstrap` was removed with owner sessions (D3-1a);
         // it is an unknown endpoint behind runtime authentication below.
+        // The admin route keeps one action, `create-knowledge-project`; every
+        // retired action, the token and runtime credential ones of D3-1c
+        // included, is refused as unknown after authentication and before any
+        // service call.
         if (url.pathname === "/api/identity/admin") {
           if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
             json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });

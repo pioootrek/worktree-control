@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { LegacyAgentCredential, LegacyAgentToken, LegacyAgentTokenInput } from "./legacy-agent-tokens";
 import type { LegacyKnowledgeGrant, LegacyKnowledgeGrantInput } from "./legacy-knowledge-grants";
 
 const exec = promisify(execFile);
@@ -30,14 +31,30 @@ export interface ControllerFixture {
   /** New installations run in token mode; this installation token authorizes every transport. */
   installationToken: string;
   userBackupProjectId?: string;
-  /** Active agents seeded before the first start when `agents` is set; they hold no credential or grant. */
+  /** Active agents seeded before the first start when `agents` is set; they hold no grant, and a credential only through `agentTokenLabels`. */
   agentPrincipalIds: readonly string[];
+  /**
+   * Test-only historical agent tokens issued before the first start, one per
+   * seeded agent in order, when `agentTokenLabels` is set (otherwise empty).
+   * Agent token administration was removed from token mode (D3-1c), so they
+   * are written offline by the current installation actor through the store
+   * writer (`legacy-agent-tokens.ts`), in the same stopped pass as the seed.
+   */
+  agentTokens: readonly LegacyAgentToken[];
+  /**
+   * Further historical tokens for the seeded agents, through the same offline
+   * writer, as the current installation actor, only while this controller is
+   * stopped; the caller restarts it.
+   */
+  issueLegacyAgentTokens(requests: readonly LegacyAgentTokenInput[]): Promise<LegacyAgentToken[]>;
+  /** The stored credential metadata of one seeded agent, read offline under the same lock; never a verifier. */
+  legacyAgentCredentials(principalId: string): Promise<LegacyAgentCredential[]>;
   /**
    * Test-only legacy Knowledge grant rows of the seeded agents, which the legacy
    * Knowledge consumers read until D3-2 while their administration is removed
    * (D3-1b). Written by the current installation actor through the store
    * writers (`legacy-knowledge-grants.ts`), only while this controller is
-   * stopped; the caller restarts it. Tokens are still issued over HTTP.
+   * stopped; the caller restarts it.
    */
   writeLegacyKnowledgeGrants(grants: readonly LegacyKnowledgeGrantInput[]): Promise<LegacyKnowledgeGrant[]>;
   revokeLegacyKnowledgeGrant(principalId: string, projectId: string): Promise<LegacyKnowledgeGrant>;
@@ -51,7 +68,15 @@ export interface ControllerFixture {
   releaseTestGate(project: FixtureProject, worktreePath?: string): Promise<void>;
   testEvents(project: FixtureProject): Promise<FixtureTestEvent[]>;
   ownedPids(project: FixtureProject, worktreePath?: string): Promise<number[]>;
-  restart(extraArguments?: string[]): Promise<void>; recoverRestore():Promise<void>; stop(): Promise<void>; close(): Promise<void>;
+  restart(extraArguments?: string[]): Promise<void>;
+  /**
+   * The protected ceremony after a restore fence: inspect, resume with
+   * quarantine, the explicit upgrade, a fresh installation token, then start.
+   * `agentTokens` are issued to seeded agents in the stopped window right
+   * before the start, by the fresh installation token only, and returned in order.
+   */
+  recoverRestore(options?: { agentTokens?: readonly LegacyAgentTokenInput[] }): Promise<LegacyAgentToken[]>;
+  stop(): Promise<void>; close(): Promise<void>;
   diagnostics(): string;
 }
 
@@ -120,9 +145,10 @@ async function createRepository(base: string, name: string, kind: FixtureProject
   return { main, alternate };
 }
 
-export async function startControllerFixture(projectCount = 3, projectKinds: FixtureProjectKind[] = [], options: { backups?: boolean; userBackups?: boolean; startupArguments?: string[]; nodeArguments?: string[]; restoredInstallation?: { data: string; state: string; token: string }; artifact?: { cli: string; webRoot: string }; agents?: number } = {}): Promise<ControllerFixture> {
+export async function startControllerFixture(projectCount = 3, projectKinds: FixtureProjectKind[] = [], options: { backups?: boolean; userBackups?: boolean; startupArguments?: string[]; nodeArguments?: string[]; restoredInstallation?: { data: string; state: string; token: string }; artifact?: { cli: string; webRoot: string }; agents?: number; agentTokenLabels?: readonly string[] } = {}): Promise<ControllerFixture> {
   // Seeding opens the source store, so it needs the database this tree's build creates in fresh directories.
   if (options.agents !== undefined && (options.restoredInstallation || options.artifact)) throw new Error("Synthetic agents need a fresh installation of the built tree.");
+  if (options.agentTokenLabels !== undefined && options.agentTokenLabels.length !== options.agents) throw new Error("Give one legacy agent token label per seeded agent.");
   const artifactCli = options.artifact?.cli ?? join(repositoryRoot, "dist/cli/index.js");
   const artifactWeb = options.artifact?.webRoot ?? join(repositoryRoot, "out");
   const runtimeEnvironment = options.artifact ? { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" as const, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) } : process.env;
@@ -147,11 +173,17 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
     });
     userBackupProjectId = (JSON.parse(created.stdout) as { project: { id: string } }).project.id;
   }
-  let agentPrincipalIds: readonly string[] = [];
+  let agentPrincipalIds: readonly string[] = [], agentTokens: readonly LegacyAgentToken[] = [];
   if (options.agents !== undefined) {
     try {
       const { seedSyntheticAgents } = await import("./synthetic-agents");
       agentPrincipalIds = Object.freeze(seedSyntheticAgents(data, state, options.agents));
+      // Still before the first start: the same stopped pass issues the requested historical tokens.
+      const labels = options.agentTokenLabels;
+      if (labels) {
+        const { issueLegacyAgentTokens } = await import("./legacy-agent-tokens");
+        agentTokens = Object.freeze(issueLegacyAgentTokens({ data, state }, token, agentPrincipalIds.map((principalId, index) => ({ principalId, label: labels[index]! }))));
+      }
     } catch (error) { await rm(base, { recursive: true, force: true }); throw error; }
   }
   const start = async (extraArguments: string[] = []) => {
@@ -191,13 +223,21 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
     const response = await fetch(`${endpoint}${path}`, { ...init, headers: { "content-type": "application/json", origin: endpoint, "x-worktree-control-token": token, ...init.headers } });
     return { status: response.status, ok: response.ok, body: await response.json() as T & { error?: string } };
   };
-  // Legacy grant rows are edited offline only: no controller of this fixture runs, and the helper holds the controller lock.
+  // Legacy grant and token rows are edited offline only: no controller of this fixture runs, and the helper holds the controller lock.
   const legacyGrants = async (principalIds: readonly string[]) => {
     if (child) throw new Error("Stop the fixture controller before editing its legacy grants.");
     if (options.restoredInstallation || options.artifact) throw new Error("Legacy grants need a fresh installation of the built tree.");
     if (principalIds.some(id => !agentPrincipalIds.includes(id))) throw new Error("Legacy grants go only to this fixture's seeded agents.");
     return import("./legacy-knowledge-grants");
   };
+  const legacyTokens = async (principalIds: readonly string[]) => {
+    if (child) throw new Error("Stop the fixture controller before issuing its legacy agent tokens.");
+    if (options.restoredInstallation || options.artifact) throw new Error("Legacy agent tokens need a fresh installation of the built tree.");
+    if (principalIds.some(id => !agentPrincipalIds.includes(id))) throw new Error("Legacy agent tokens go only to this fixture's seeded agents.");
+    return import("./legacy-agent-tokens");
+  };
+  const issueTokens = async (requests: readonly LegacyAgentTokenInput[]) =>
+    (await legacyTokens(requests.map(request => request.principalId))).issueLegacyAgentTokens({ data, state }, token, requests);
   const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => { const result = await requestResult<T>(path, init); if (!result.ok) throw new Error(result.body.error ?? `HTTP ${result.status}`); return result.body; };
   try {
     await start(); const projects: FixtureProject[] = [];
@@ -206,7 +246,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
       const result = await request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name, repositoryPath: repositories[index]!.main, port: ports[index], launchPreset: kinds[index] }) });
       projects.push({ id: result.project.id, name, port: ports[index]!, kind: kinds[index]!, ...repositories[index]! });
     }
-    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, installationToken: token, userBackupProjectId, agentPrincipalIds,
+    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, installationToken: token, userBackupProjectId, agentPrincipalIds, agentTokens,
       paths: { base, data, state },
       processState: () => ({ pid: lastProcess?.pid, code: lastProcess?.exitCode ?? null, signal: lastProcess?.signalCode ?? null }),
       signal(signal) { if (!child?.kill(signal)) throw new Error("Fixture controller signal was not delivered."); },
@@ -292,8 +332,10 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
         return legacy.revokeLegacyKnowledgeGrant({ data, state }, token, principalId, projectId);
       },
       async legacyKnowledgeGrants(principalId) { return (await legacyGrants([principalId])).readLegacyKnowledgeGrants({ data, state }, principalId); },
+      issueLegacyAgentTokens: issueTokens,
+      async legacyAgentCredentials(principalId) { return (await legacyTokens([principalId])).readLegacyAgentCredentials({ data, state }, principalId); },
       async restart(extraArguments: string[] = []) { await stop(); await start(extraArguments); fixture.endpoint = endpoint; fixture.accessUrl = accessUrl; },
-      async recoverRestore() {
+      async recoverRestore(recovery = {}) {
         if(child) {
           const restoredOwner=child;
           await waitFor(()=>restoredOwner.exitCode!==null || restoredOwner.signalCode!==null ? true:null,10000,()=>"Restored fixture did not stop at its security fence.");
@@ -309,7 +351,10 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
         if(upgrade.state!=="upgrade_needed" || !upgrade.planHash)throw new Error("Resumed fixture does not need the upgrade.");
         await fixture.cli(["upgrade","apply","--expect",upgrade.planHash,"--backup-dir",join(base,"maintenance-backups")]);
         token=(JSON.parse(await fixture.cli(["auth","token","generate"])) as {token:string}).token;tokenHistory.add(token);fixture.installationToken=token;
+        // Still stopped: only the installation token generated just above can author these.
+        const issued=recovery.agentTokens?.length ? await issueTokens(recovery.agentTokens) : [];
         await start();fixture.endpoint=endpoint;fixture.accessUrl=accessUrl;
+        return issued;
       }, stop,
       diagnostics: () => [...tokenHistory].reduce((value,secret)=>value.replaceAll(secret,"[REDACTED]"),controllerOutput).replaceAll(base, "[FIXTURE]") + `\nexit=${child?.exitCode} signal=${child?.signalCode}`,
       async close() { try { await stop(); } finally { await rm(base, { recursive: true, force: true }); } },

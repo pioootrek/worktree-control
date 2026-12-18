@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { AuthenticationService } from "../authentication";
 import {
   IdentityService, OPERATOR_PRINCIPAL_ID, type AuthenticatedIdentity, type AuthenticatedPrincipal, type CredentialAuthenticatedPrincipal,
@@ -57,11 +58,21 @@ export function retiredOwnerAuthority(identity: VaultIdentity, owner: Credential
  * (the default of a new installation), with two registered fake projects, one
  * imported fake DEV profile and these actors:
  *
- * - `installation`: the installation actor of the token generated once here;
- *   it issues agent tokens and revokes credentials, as the supported
- *   token-mode administration does.
+ * - `installation`: the installation actor of the token generated once here,
+ *   authenticated again on every reopen. It issues and revokes historical
+ *   agent tokens through the test-only writer ({@link legacyAgentTokens}: the
+ *   identity service's agent token administration was removed in D3-1c), on
+ *   the fixture clock. The writer is built on each call from the current
+ *   store, identity service and installation actor, and asks the identity
+ *   service whether that actor is current, so no actor of a closed
+ *   connection writes a credential.
  * - `first` and `second`: agent accounts from the account.create writer
- *   (author: the reserved local operator) with one real agent token each.
+ *   (author: the reserved local operator) with one historical agent token
+ *   each, which the identity service authenticates unchanged. Their `actor`
+ *   is the value the first connection authenticated. In token mode a
+ *   restarted identity service authorizes a retained agent actor only after
+ *   its token is presented again (OPEN-19), so after `reopen()` a test calls
+ *   `authenticate` with the original token before relying on that actor.
  * - `human`: an active human account with no credential, grant or enrollment.
  * - `owner`: a synthetic historical owner session that exists only as an
  *   actor value. No owner row or owner-session credential is stored. `vault`
@@ -99,9 +110,11 @@ export function vaultFixture() {
     store.accountAdministration().create(id, kind, now, ACCOUNT_AUTHOR);
     return id;
   }
-  /** A real agent token issued by the installation actor; a fresh credential of the same principal is a different requester. */
+  /** The test-only historical agent token writer of the current connection, by its installation actor, on the fixture clock. */
+  function agentTokens() { return legacyAgentTokens(store, connection.identity, connection.installation, () => now); }
+  /** A historical agent token issued by the installation actor; a fresh credential of the same principal is a different requester. */
   function issueToken(principalId: string, label = "Fake fixture token") {
-    const token = connection.identity.issueAgentToken({ principalId, label }, connection.installation).token;
+    const token = agentTokens().issue({ principalId, label }).token;
     return { principalId, token, actor: connection.identity.authenticateBearer(token) };
   }
   function agent() { return issueToken(account("agent")); }
@@ -132,8 +145,14 @@ export function vaultFixture() {
     /** The Vault as the controller composes it: the real identity service, which refuses every owner. */
     get productVault() { return connection.productVault; },
     get now() { return now; },
-    /** Revokes one agent credential through the supported installation administration. */
-    revokeCredential(credentialId: string) { connection.identity.revokeCredential(credentialId, connection.installation); },
+    /**
+     * Presents an agent's original token to the current connection's identity service, as a client of a
+     * restarted controller does, and returns the actor it authenticates. It throws for a revoked, expired or
+     * disabled credential: it never makes a credential current that the identity service refuses.
+     */
+    authenticate(agent: { token: string }) { return connection.identity.authenticateBearer(agent.token); },
+    /** Revokes one historical agent token by the installation actor through the test-only writer, on the fixture clock. */
+    revokeCredential(credentialId: string) { agentTokens().revoke(credentialId); },
     /** Disables an account through the account.disable writer (status, credentials and sessions), as the trusted operator would. */
     disableAccount(id: string) { return store.accountAdministration().disable(id, { protectLastAdmin: true, at: now, sessionLimit: 100, author: ACCOUNT_AUTHOR }); },
     /** Ends the synthetic historical owner session for the stand-in, as its revocation once did. */

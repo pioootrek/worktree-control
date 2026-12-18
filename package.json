@@ -78,6 +78,7 @@
     "test:run-directory-scale": "tsx scripts/run-directory-scale.ts",
     "test:operations-mcp": "vitest run --maxWorkers 1 src/server/modules/operations/gate-audit.test.ts src/server/modules/operations/mcp-request-adapter.test.ts src/server/modules/operations/unmounted.test.ts src/server/modules/operations/http-boundary-conformance.test.ts src/server/modules/operations/accounts-transports.test.ts",
     "test:role-operations": "vitest run --maxWorkers 1 src/server/modules/operations/role-administration.test.ts src/server/infrastructure/sqlite/role-administration-queries.test.ts src/server/modules/operations/role-transports.test.ts src/server/modules/operations/accounts-transports.test.ts src/cli/session-describe.test.ts src/cli/help.test.ts",
+    "test:account-tokens": "vitest run --maxWorkers 1 src/server/modules/operations/account-tokens.test.ts src/server/infrastructure/sqlite/account-token-queries.test.ts src/server/modules/operations/account-token-transports.test.ts src/cli/session-describe.test.ts src/cli/help.test.ts",
     "test:modules": "vitest run src/server/modules src/server/infrastructure src/architecture.test.ts",
     "test:test-run-admin": "vitest run src/server/modules/verification/run-ownership.test.ts src/server/test-run-administration.test.ts src/cli/test-run-administration.test.ts src/cli/help.test.ts src/server/admin-socket.test.ts src/server/test-job-manager.test.ts",
     "test:sandbox": "vitest run src/cli/sandbox.test.ts src/cli/help.test.ts",

@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { userScheduleMutationKey, type UserSchedule, type UserScheduleCommand } from "@/shared/contracts/user-backups";
@@ -22,7 +23,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   // Fresh token-mode installation: the installation actor administers projects, grants and tokens; the schedule owners
   // are two real agent accounts (owner sessions are retired, D3-1a). Alice may read, write and export; Bob may read and export.
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const { identity, actor: installation, authentication, token: installationToken, legacy } = tokenModeInstallation(store);
+  const { identity, actor: installation, authentication, token: installationToken, legacy, tokens } = tokenModeInstallation(store);
   const project = identity.createKnowledgeProject({ name: "Allowed discussions" }, installation);
   const aliceAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"], label: "schedule owner" });
   const bobAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:export"], label: "other user" });
@@ -38,7 +39,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   const generation = schedules.overview(alice).mutationGeneration;
   const input = (id: string = randomUUID(), version = 0): Extract<UserScheduleCommand, { action: "save" }> => ({ action: "save", id, version, idempotencyKey: userScheduleMutationKey(generation, id, version, randomUUID()), configuration: { projectId: project.id, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } });
   const save = (command = input(), actor: AuthenticatedPrincipal = alice) => schedules.command(actor, command) as UserSchedule;
-  return { root, store, identity, authentication, installation, installationToken, legacy, alice, bob, aliceAgent, bobAgent, project, thread, knowledge, backups, schedules, policy, deps, input, save, advance: (ms = 60_000) => { now += ms; }, maintain: () => { maintenance = true; }, fail: () => { failExport = true; } };
+  return { root, store, identity, authentication, installation, installationToken, legacy, tokens, alice, bob, aliceAgent, bobAgent, project, thread, knowledge, backups, schedules, policy, deps, input, save, advance: (ms = 60_000) => { now += ms; }, maintain: () => { maintenance = true; }, fail: () => { failExport = true; } };
 }
 describe("independent user export schedules", () => {
   it("defaults off without enabling service automation", async () => {
@@ -89,7 +90,8 @@ describe("independent user export schedules", () => {
     expect(disableAgentAccount(f.store, f.bob.principalId)).toMatchObject({ kind: "agent", changed: true, revokedTokens: 1 });
     expect(() => f.schedules.overview(f.bob)).toThrow("forbidden");
     expect(() => f.identity.authenticateBearer(f.bobAgent.token)).toThrow();
-    expect(() => issueAgent(f.identity, f.installation, f.bob.principalId)).toThrow();
+    expect(() => issueAgent(f.store, f.identity, f.installation, f.bob.principalId)).toThrow(expect.objectContaining({ code: "principal_forbidden" }));
+    expect(f.store.listPrincipalCredentials(f.bob.principalId).filter(credential => credential.status === "active")).toEqual([]);
     // Another agent's account is untouched.
     expect(f.schedules.overview(f.alice).projects).toEqual([{ id: f.project.id, name: "Allowed discussions" }]);
   });
@@ -143,10 +145,11 @@ describe("independent user export schedules", () => {
   });
   it("restore-era credential invalidation requires reactivation without replaying prior deadlines", async () => {
     const f = fixture(); const command = f.input(); f.save(command); f.advance(); f.schedules.tick(); await f.backups.drain();
-    f.identity.revokeCredential(f.alice.credentialId, f.installation); f.advance(); f.schedules.tick(); await f.backups.drain();
+    // The historical token ends through the test-only writer, by the installation actor (D3-1c removed the identity service's revocation).
+    f.tokens.revoke(f.alice.credentialId); f.advance(); f.schedules.tick(); await f.backups.drain();
     expect(() => f.schedules.overview(f.alice)).toThrow("forbidden");
     // A token reissued to the same account by the installation actor; the schedule stays bound to the revoked one.
-    const fresh = issueAgent(f.identity, f.installation, f.alice.principalId, "reissued").actor;
+    const fresh = issueAgent(f.store, f.identity, f.installation, f.alice.principalId, "reissued").actor;
     expect(fresh.credentialId).not.toBe(f.alice.credentialId);
     expect(f.schedules.overview(fresh).schedules[0].reason).toBe("forbidden");
     // Another agent cannot reactivate it.
@@ -313,8 +316,14 @@ describe("independent user export schedules", () => {
     expect(restored.authentication.authenticateInstallation(f.installationToken)).toBeNull();
     for (const old of [f.alice, f.bob]) expect(() => restoredIdentity.describeIdentity(old)).toThrow();
     for (const token of [f.aliceAgent.token, f.bobAgent.token]) expect(() => restoredIdentity.authenticateBearer(token)).toThrow();
+    // The pre-restore installation actor is not current in the restored installation and seeds no credential there.
+    const credentialsBefore = restoredStore.listPrincipalCredentials(f.alice.principalId);
+    expect(() => legacyAgentTokens(restoredStore, restoredIdentity, f.installation).issue({ principalId: f.alice.principalId, label: "stale installation" }))
+      .toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(() => issueAgent(restoredStore, restoredIdentity, f.installation, f.alice.principalId, "stale installation")).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(restoredStore.listPrincipalCredentials(f.alice.principalId)).toEqual(credentialsBefore);
     // The same account gets a new token from the new installation token; the grant is a separate explicit act.
-    const reissued = issueAgent(restoredIdentity, restored.actor, f.alice.principalId, "after restore").actor;
+    const reissued = issueAgent(restoredStore, restoredIdentity, restored.actor, f.alice.principalId, "after restore").actor;
     const deps = { ...f.deps, authorize: (actor: AuthenticatedPrincipal, projectId?: string) => { restoredIdentity.describeIdentity(actor); if (projectId) { restoredIdentity.authorizeKnowledge(actor, projectId, "knowledge:read"); restoredIdentity.authorizeKnowledge(actor, projectId, "knowledge:export"); } }, projectName: (id: string) => restoredStore.getKnowledgeProject(id)?.name ?? null, restoreGeneration: () => "sqlite-rollback" };
     const restarted = new UserSchedules(f.policy, f.backups, deps); cleanup.push(() => restarted.close());
     expect(restarted.overview(reissued).mutationGeneration).toBe(f.schedules.overview(f.alice).mutationGeneration);

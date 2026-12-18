@@ -10,7 +10,7 @@ import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
 import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
-import { legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
+import { legacyAgentTokens, legacyKnowledgeAccess } from "./fixtures/token-mode-identity";
 import type { SqliteStateStore } from "./sqlite-state-store";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SecurityFence, SecurityFenceError, securityFenceRoot } from "./security-fence";
@@ -179,10 +179,12 @@ interface Ids {
 }
 /**
  * A schema-49 installation with authority of every old kind, built through
- * the product's write paths (agent and worker tokens, a worker, a human
- * account; a runtime membership; remote principal and worker grants;
- * reservations; remote requests), some already revoked or released, all with
- * historical times. What only the retired owner session wrote comes from the
+ * the product's write paths (worker tokens, a worker, a human account; a
+ * runtime membership; remote principal and worker grants; reservations;
+ * remote requests), some already revoked or released, all with historical
+ * times. The agents' tokens, whose issue and revocation D3-1c moved to the
+ * account operations, are the store's own writers through the test-only
+ * {@link legacyAgentTokens}, with the installation actor as author. What only the retired owner session wrote comes from the
  * test-only legacy seed (the owner, its session, agents) or the store's own
  * writers with the owner as author (its Knowledge grant and manager role; the
  * owner-sponsored runtime delegations and the scoped credential). The agents'
@@ -209,9 +211,10 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const bootstrapped = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner: AuthenticatedPrincipal = LEGACY_INSTALLATION_ACTOR;
     const agent = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId), agentB = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId);
-    const activeAgentToken = identity.issueAgentToken({ principalId: agent, label: "active" }, owner).credential.id;
-    const revokedAgentToken = identity.issueAgentToken({ principalId: agent, label: "revoked" }, owner).credential.id;
-    identity.revokeCredential(revokedAgentToken, owner);
+    const agentTokens = legacyAgentTokens(store, identity, owner, () => PAST);
+    const activeAgentToken = agentTokens.issue({ principalId: agent, label: "active" }).credential.id;
+    const revokedAgentToken = agentTokens.issue({ principalId: agent, label: "revoked" }).credential.id;
+    agentTokens.revoke(revokedAgentToken);
     const workerPrincipal = identity.createWorker(owner).id;
     const workerToken = identity.issueWorkerToken({ principalId: workerPrincipal, label: "worker" }, owner).credential.id;
     store.saveRemoteWorker({ id: "worker-a", principalId: workerPrincipal, name: "Worker A", status: "active", lastContactAt: null }, "fixture");

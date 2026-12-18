@@ -1,5 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,8 @@ import { IdentityService, type AuthenticatedPrincipal, type CredentialAuthentica
 import { KnowledgeError, KnowledgeService } from "@/server/modules/knowledge";
 
 const NOW = "2026-09-13T20:00:00.000Z";
+/** A synthetic agent credential ID in the shape the `wts_<credential id>_<64 hex>` wire token carries. */
+const AGENT_CREDENTIAL_ID = "00000000-0000-4000-8000-000000000001";
 const directories: string[] = [];
 
 function setup(ids: string[] = []) {
@@ -20,30 +23,37 @@ function setup(ids: string[] = []) {
   const path = join(directory, "state.sqlite3");
   const store = new SqliteStateStore(path);
   store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "test");
+  // A fresh installation in token mode (the default): its installation token links runtime projects.
+  const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
+  expect(authentication.mode()).toBe("token");
+  const installation = authentication.authenticateInstallation(installationToken)!;
+  let next = 0;
+  const providerSessions = { isCurrentProviderSession: () => true };
+  const identityUnder = (authority: AuthenticationService) => new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions);
+  const knowledge = (identity: IdentityService) => new KnowledgeService(store, identity, () => NOW, () => ids[next++] ?? `id-${next}`);
+  const identity = identityUnder(authentication);
+  // The agent holds a real wire token whose stored verifier is the one this token-mode identity service expects
+  // (the synthetic agent verifier, OPEN-19); the test never picks it. The actor is what that same service returns
+  // for the token, so every check below runs against a credential it actually verified.
+  const agentToken = `wts_${AGENT_CREDENTIAL_ID}_${randomBytes(32).toString("hex")}`;
   const credential: CredentialAuthenticationRecord = {
-    id: "credential-1", principalId: "agent-1", kind: "agent_token", label: "test",
-    tokenPrefix: "wts_credential-1", verifierHash: "a".repeat(64), status: "active",
+    id: AGENT_CREDENTIAL_ID, principalId: "agent-1", kind: "agent_token", label: "test",
+    tokenPrefix: `wts_${AGENT_CREDENTIAL_ID}`, verifierHash: identity.syntheticAgentTokenVerifier(agentToken), status: "active",
     expiresAt: null, createdAt: NOW, revokedAt: null, lastUsedAt: null,
   };
   store.saveCredential(credential, "test");
   store.saveKnowledgeProject({ id: "project-1", name: "Knowledge", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
   store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-  const actor: AuthenticatedPrincipal = { principalId: "agent-1", principalKind: "agent", credentialId: "credential-1", authenticationMethod: "agent_token" };
-  // A fresh installation in token mode (the default): its installation token links runtime projects.
-  const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
-  const installation = authentication.authenticateInstallation(installationToken)!;
-  let next = 0;
-  const providerSessions = { isCurrentProviderSession: () => true };
-  const knowledge = (authority: AuthenticationService) => new KnowledgeService(store,
-    new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions), () => NOW, () => ids[next++] ?? `id-${next}`);
-  const service = knowledge(authentication);
+  const actor: AuthenticatedPrincipal = identity.authenticateBearer(agentToken);
+  expect(actor).toEqual({ principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
+  const service = knowledge(identity);
   /** The same installation restarted in open mode, where every caller is the anonymous installation. */
   const openMode = () => {
     authentication.setMode("open", "test");
     const open = new AuthenticationService(store);
-    return { anonymous: open.anonymousInstallation()!, service: knowledge(open) };
+    return { anonymous: open.anonymousInstallation()!, service: knowledge(identityUnder(open)) };
   };
-  return { directory, path, store, service, actor, installation, openMode };
+  return { directory, path, store, service, actor, agentToken, installation, openMode };
 }
 
 /** An ordinary human with an active operator membership that includes knowledge:write. */
@@ -324,7 +334,7 @@ describe("knowledge service SQLite flow", () => {
   });
 
   it("describes both relation directions, every stored endpoint kind, and unavailable destinations without rewriting records", () => {
-    const {path,store,service,actor}=setup(["thread-a","reply-a","task-a","base-edge","task-b"]);
+    const {path,store,service,actor,agentToken}=setup(["thread-a","reply-a","task-a","base-edge","task-b"]);
     const thread=service.createThread("project-1",{title:"Discussion",body:"Context"},{idempotencyKey:"thread"},actor).value;
     const reply=service.createReply("project-1",thread.id,{body:"Answer"},{idempotencyKey:"reply"},actor).value;
     const task=service.createTaskFromThread("project-1",thread.id,{title:"Task",description:"Do work"},{idempotencyKey:"task"},actor).value.task;
@@ -346,20 +356,26 @@ describe("knowledge service SQLite flow", () => {
     ]) insert.run(id,"project-1",type,sourceKind,sourceId,targetKind,targetId,1,"agent-1",NOW);
     db.close();
     const reopened=new SqliteStateStore(path);
-    const reader=new KnowledgeService(reopened,new IdentityService(reopened,()=>NOW),()=>NOW);
+    // The restarted controller keeps the persisted token mode; the agent presents its token again to the restarted
+    // identity service, which refuses the actor retained from the previous process until then.
+    const restartedIdentity=new IdentityService(reopened,()=>NOW,undefined,undefined,new AuthenticationService(reopened));
+    const reader=new KnowledgeService(reopened,restartedIdentity,()=>NOW);
+    expect(()=>reader.relations("project-1","task",task.id,actor)).toThrowError(expect.objectContaining({code:"invalid_credential"}));
+    const restarted=restartedIdentity.authenticateBearer(agentToken);
+    expect(restarted).toEqual(actor);
     const before=reopened.exportKnowledgeProject("project-1");
-    const taskRelations=reader.relations("project-1","task",task.id,actor,{limit:25}).items;
+    const taskRelations=reader.relations("project-1","task",task.id,restarted,{limit:25}).items;
     expect(taskRelations.find(row=>row.id==="base-edge")?.destination).toMatchObject({kind:"thread",id:thread.id,title:"Discussion"});
     expect(taskRelations.find(row=>row.id==="edge-task")?.destination).toMatchObject({kind:"task",id:second.id,title:"Second",status:"open"});
     expect(taskRelations.find(row=>row.id==="edge-reverse")?.destination).toMatchObject({kind:"reply",id:reply.id,title:"Discussion",threadId:thread.id});
     expect(taskRelations.find(row=>row.id==="edge-foreign")?.destination).toBeNull();
     expect(taskRelations.find(row=>row.id==="edge-missing")?.destination).toBeNull();
     expect(taskRelations.find(row=>row.id==="edge-same-id")?.destination).toMatchObject({kind:"thread",id:task.id,title:"Shared-ID discussion"});
-    expect(reader.relations("project-1","thread",thread.id,actor).items.find(row=>row.id==="edge-reply")?.destination).toMatchObject({kind:"reply",id:reply.id,threadId:thread.id});
-    expect(reader.relations("project-1","reply",reply.id,actor).items.find(row=>row.id==="edge-reverse")?.destination).toMatchObject({kind:"task",id:task.id,title:"Task"});
-    const first=reader.relations("project-1","task",task.id,actor,{limit:2});
+    expect(reader.relations("project-1","thread",thread.id,restarted).items.find(row=>row.id==="edge-reply")?.destination).toMatchObject({kind:"reply",id:reply.id,threadId:thread.id});
+    expect(reader.relations("project-1","reply",reply.id,restarted).items.find(row=>row.id==="edge-reverse")?.destination).toMatchObject({kind:"task",id:task.id,title:"Task"});
+    const first=reader.relations("project-1","task",task.id,restarted,{limit:2});
     expect(first.items).toHaveLength(2);expect(first.nextOffset).toBe(2);
-    expect(reader.relations("project-1","task",task.id,actor,{limit:2,offset:2}).items).toHaveLength(2);
+    expect(reader.relations("project-1","task",task.id,restarted,{limit:2,offset:2}).items).toHaveLength(2);
     expect(reopened.exportKnowledgeProject("project-1")).toEqual(before);
     reopened.close();
   });

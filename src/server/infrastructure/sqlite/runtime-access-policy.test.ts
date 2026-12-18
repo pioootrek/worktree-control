@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { IdentityError, IdentityService, type AuthenticatedPrincipal } from "@/server/modules/identity";
+import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -14,6 +15,8 @@ import { SqliteStateStore } from "./sqlite-state-store";
 // D3-1a: those administration methods refuse every caller. The rows here are
 // synthetic, written through the store writers by the test-only fixture and
 // sponsored by an active human account, which the policy accepts as a sponsor.
+// Generic agent tokens are historical too: `issueAgentToken` was removed
+// (D3-1c), so the test-only writer issues them as the installation actor.
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -40,9 +43,11 @@ function fixture() {
     try { identity.authorizeRuntime(actor, projectId, action); return true; } catch { return false; }
   };
   const installationActor: AuthenticatedPrincipal = { principalId: "installation", principalKind: "installation", credentialId: "installation", authenticationMethod: "installation_token" };
+  const agentTokens = legacyAgentTokens(store, identity, installationActor, clock);
+  const generic = (principalId = agent.id) => identity.authenticateBearer(agentTokens.issue({ principalId, label: "generic" }).token);
   const database = (store as unknown as { database: { prepare(sql: string): { get(): unknown } } }).database;
   const audits = () => (database.prepare("SELECT count(*) AS n FROM controller_audit_events").get() as { n: number }).n;
-  return { root, store, identity, authority, a, b, agent, delegate, issue, allowed, installationActor, audits, advance: (ms: number) => { now += ms; }, clock };
+  return { root, store, identity, authority, a, b, agent, delegate, issue, allowed, installationActor, agentTokens, generic, audits, advance: (ms: number) => { now += ms; }, clock };
 }
 
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
@@ -64,7 +69,7 @@ describe("scoped runtime authorization", () => {
       ["runtime_forbidden", errors[0]!.message], ["runtime_forbidden", errors[0]!.message],
     ]);
     // A generic agent token of the same principal keeps no runtime access.
-    const generic = f.identity.authenticateBearer(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).token);
+    const generic = f.generic();
     expect(f.allowed(generic, f.a.id, "projects:read")).toBe(false);
     expect(f.identity.describeIdentity(generic).runtimeAccess).toEqual([]);
     // Another agent cannot borrow the delegation: its own ceiling on the same
@@ -79,40 +84,50 @@ describe("scoped runtime authorization", () => {
     f.store.close();
   });
 
-  it("has no runtime delegation administration, refuses retired credential administration to every caller and writes nothing", () => {
+  it("has no runtime delegation or credential administration, so no caller gains runtime authority and nothing is written", () => {
     const f = fixture();
     f.delegate(f.a.id, ["projects:read"]);
     const { actor, issued } = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
-    const generic = f.identity.authenticateBearer(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).token);
+    const generic = f.generic();
     const before = {
       delegations: f.store.listRuntimeDelegations(f.agent.id),
       credentials: f.store.listPrincipalCredentials(f.agent.id),
       scopes: f.store.listRuntimeCredentialScopes(issued.credential.id),
       audits: f.audits(),
     };
-    // Removed (D3-1b, rows 11.18 to 11.20): no service method remains to reach the delegation writer.
-    for (const removed of ["setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess"]) expect(removed in f.identity, removed).toBe(false);
-    const refused = expect.objectContaining({ code: "owner_authentication_required" });
+    // Removed: the delegation actions (D3-1b, rows 11.18 to 11.20), the scoped
+    // credential issue and rotation (D3-1c, rows 11.21 and 11.22) and the agent
+    // token issue and revocation (D3-1c, rows 11.8 and 11.10). No service method
+    // remains to reach the delegation or scoped credential writers.
+    for (const removed of [
+      "setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess",
+      "issueRuntimeCredential", "rotateRuntimeCredential", "issueAgentToken", "revokeCredential",
+    ]) expect(removed in f.identity, removed).toBe(false);
+    // What remains only reads: no caller gains authority beyond the stored scope.
     for (const subject of [f.installationActor, actor, generic]) {
-      expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.b.id, actions: all }] }, subject)).toThrow(refused);
-      expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.a.id, actions: ["projects:read"] }] }, subject)).toThrow(refused);
-      expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id }, subject)).toThrow(refused);
+      for (const action of all) expect(f.allowed(subject, f.b.id, action)).toBe(false);
     }
+    expect(f.allowed(f.installationActor, f.a.id, "projects:read")).toBe(false);
+    expect(f.allowed(generic, f.a.id, "projects:read")).toBe(false);
+    expect(f.identity.runtimeAccessFor(f.installationActor)).toEqual([]);
+    expect(f.identity.runtimeAccessFor(generic)).toEqual([]);
+    expect(f.identity.runtimeAccessFor(actor)).toEqual([{ projectId: f.a.id, actions: ["projects:read"], expiresAt: null }]);
     expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
     expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(before.credentials);
     expect(f.store.listRuntimeCredentialScopes(issued.credential.id)).toEqual(before.scopes);
     expect(f.audits()).toBe(before.audits);
-    // The stored scope keeps working: refusal changed nothing.
+    // The stored scope keeps working: nothing changed it.
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
-    // A revoked caller is refused as unauthenticated, before the retired check.
+    // A revoked caller is refused as unauthenticated and gains nothing.
     f.authority.revokeCredential(generic.credentialId);
     const afterRevocation = f.audits();
-    expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.b.id, actions: all }] }, generic))
-      .toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(() => f.identity.runtimeAccessFor(generic)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(() => f.identity.describeIdentity(generic)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(f.allowed(generic, f.b.id, "projects:read")).toBe(false);
     expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
     expect(f.audits()).toBe(afterRevocation);
-    // Generic issuance remains available and unchanged.
-    expect(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).credential.kind).toBe("agent_token");
+    // A further historical generic token is still an unscoped agent token.
+    expect(f.agentTokens.issue({ principalId: f.agent.id, label: "generic" }).credential.kind).toBe("agent_token");
     f.store.close();
   });
 

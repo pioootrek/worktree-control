@@ -16,10 +16,11 @@ first. Implementation history and internal contracts are kept in the
 
 Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
-for people and agents and [role administration](#manage-roles-integration-branch)
+for people and agents, [agent tokens](#manage-agent-tokens-integration-branch)
+for agent sign-in and [role administration](#manage-roles-integration-branch)
 for access. The [upgrade](#owner-accounts-at-upgrade) converts old
 owners to human accounts. The release candidate's instructions for owner
-sessions, Knowledge grants and roles, runtime delegations and provider
+sessions, issuing agent credentials, Knowledge grants and roles, runtime delegations and provider
 membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch).
 
@@ -514,6 +515,95 @@ and `account_disable` in those modes and gets the same refusal. In
 `better-auth`, MCP accepts agents only. Agents cannot see or call the
 account tools. The worker listener has no account routes.
 
+## Manage agent tokens (integration branch)
+
+In `better-auth`, open **Accounts** and select an active agent. A human
+administrator needs a fresh login to issue or revoke a token. The local
+operator can also use the CLI. Agents cannot issue their own tokens.
+Assign [project roles](#manage-roles-integration-branch) separately.
+
+**Issuing a token immediately replaces the previous one.** Arrange the
+switch with the agent first. Stop clients using the old credential, issue
+the replacement, put it in the agent's secret store and start the clients
+again. The controller denies the next authenticated request with the old
+token, including on an established connection. Issuing a token leaves the
+agent's roles unchanged.
+
+**Before switching modes**, revoke any token you want to retire.
+An account token works only in `better-auth`. Restarting in `token` mode
+blocks it on the older HTTP and MCP endpoints too. Switching modes does
+not revoke the credential. If you return to `better-auth`, an unexpired,
+unrevoked token can work again. The isolated `sandbox` command creates a
+separate temporary credential for use inside its own installation.
+
+Use the agent's account ID from `account get`. Choose a private terminal
+where stdout is neither logged nor recorded.
+
+```bash
+worktree-control account token-issue AGENT_ID --label "Build agent"
+```
+
+By default the token has no expiry. For a time limit, add `--expires-at`
+with a future UTC timestamp including milliseconds, such as
+`2030-01-01T00:00:00.000Z`. The label is visible in account details.
+Keep secrets out of it.
+
+The first successful response contains `accountId`, `tokenId`, `expiresAt`
+and the secret `token`. Save the token immediately. Keep its ID for revocation.
+Account details show metadata only. Never put the secret in a command line,
+issue, screenshot or log.
+
+**If the response is lost**, check `account get AGENT_ID` before acting.
+If you supplied `--idempotency-key` on the original connected request,
+the same caller can repeat the identical request with that key.
+
+- If the request is still in progress, wait before retrying. The dashboard
+  sends the original label and expiry with the same key, even after that
+  expiry has passed. Editing either field starts a separate request.
+- A completed request returns only its receipt while the controller
+  retains it. The receipt identifies the original issue even if someone
+  has since replaced or revoked the token. It cannot recover the secret.
+- An unknown outcome can leave a token active without a recoverable
+  secret. To obtain a new secret, deliberately issue a replacement with
+  a new key.
+- If the first request never reached the controller, or its record has
+  expired, the command can issue a new token. The controller keeps a
+  completed or unknown result for 24 hours after its last write. Offline
+  commands do not accept keys.
+
+If you lose permission while the controller is processing the request,
+it may confirm that it saved the change while withholding the result.
+For an issue, the old token has already stopped working. Ask an
+administrator or the local operator to check the account and arrange a
+replacement if needed.
+
+To revoke a particular token without issuing another, use its ID.
+
+```bash
+worktree-control account token-revoke AGENT_ID TOKEN_ID
+```
+
+A repeated revocation with a new request returns `changed: false` for a
+token that was already revoked. It leaves any replacement alone.
+An unknown token or one belonging to another account is refused.
+Use `account disable` to stop all access by the account.
+
+Remote verification workers still use a separate credential for polling
+and reporting. `remote-verification revoke-token` accepts only a worker
+credential. It cannot revoke an agent token. Likewise, `account token-revoke`
+cannot revoke a worker credential.
+
+| Refusal | What to check |
+| --- | --- |
+| `invalid_token_recipient` | Select an agent. Human accounts use provider sign-in. |
+| `account_disabled` | This agent can no longer receive a token. Check its status before changing clients. |
+| `invalid_token_expiry` | For a new issue, use a real future instant in UTC with milliseconds. The dashboard converts local time to UTC. |
+| `token_not_found` | Check both IDs against the same agent. Keep the token secret out of the token ID field. |
+| `idempotency_conflict` | The key was used with different input. Review the earlier action before deciding whether to replace the token. |
+
+See the [token operation fields and access rules](authorization-contract.md#agent-tokens-d3-1c)
+for HTTP and MCP.
+
 ## Manage roles (integration branch)
 
 Select `better-auth` first. The local operator can manage roles through the
@@ -637,7 +727,8 @@ Update scripts when moving from the release candidate to the integration branch.
 | `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
-| Token issue and revocation for existing agents, Knowledge project creation | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
+| `identity issue-agent-token`, `revoke-token`, `issue-runtime-credential` and `rotate-runtime-credential`, including their HTTP actions | Use [agent tokens](#manage-agent-tokens-integration-branch) in `better-auth`. Replace a credential by issuing a new one. |
+| `identity create-knowledge-project` | This remaining identity command accepts installation authority in `token` and `open`. It is unavailable in `better-auth`. |
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
@@ -2067,8 +2158,13 @@ trusted devices. A lost factor is reset only by the protected
 Leaving account mode is an explicit operator decision to give up individual
 isolation. Stop the controller. If no installation token exists, run
 `worktree-control auth token generate` and save it. Then run
-`worktree-control auth mode set token` and start the controller. Individual
-agent credentials keep working in token mode.
+`worktree-control auth mode set token` and start the controller.
+
+On the `0.2.0` release candidate, individual agent credentials keep
+working in token mode. On `integration/auth-unification`, restarting in
+token mode blocks account-issued agent credentials. Review the
+[mode change instructions for agent tokens](#manage-agent-tokens-integration-branch)
+before switching.
 
 If the provider is lost or broken, the controller refuses to start in account
 mode. Restore the provider directory and the separately backed-up
@@ -2321,16 +2417,17 @@ as in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 Do not issue credentials or grants before the apply: it revokes them.
 
-Afterwards nobody has access until it is set up again. In `token` mode, create
-a new installation token, reconfigure every client and issue agent credentials
-again. New credentials reach no project by themselves: recreate the project
-grants, roles, delegations and memberships that resume revoked. In account
-mode, users cannot set a password themselves, because passwords and sessions
-are gone. Restore the provider configuration first. Then the owner runs
-`auth provider recover` from the CLI for the owner account and for each human
-that should return, as described in
-[Protected operator workflow](#protected-operator-workflow), and each of them
-enrols a second factor again.
+After the explicit upgrade, restore access deliberately. In `token` mode,
+generate a new installation token and update the clients that use it.
+Agent token administration requires `better-auth`.
+
+For account mode, restore the provider configuration. The local operator
+can [appoint an administrator](#appoint-an-installation-administrator)
+and use [provider recovery](#protected-operator-workflow) for each returning
+human. Each person must enroll a second factor again. For each returning
+agent, [issue a new token](#manage-agent-tokens-integration-branch).
+The token alone gives no access to projects. Review and
+[grant the required roles](#manage-roles-integration-branch) separately.
 
 A publication failure can leave the process running but unable to serve
 protected reads or writes (`security_fence_pending`). Freeing space does

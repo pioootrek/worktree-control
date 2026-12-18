@@ -125,8 +125,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     return;
   }
   if (command === "account") {
-    // Account administration (D3-1a), lock-first like the thread write and parsed here with its own path
-    // options. A mutation reports a failed standard output after its outcome with effect committed.
+    // Account administration (D3-1a) and agent token issue and revoke (D3-1c), lock-first like the thread
+    // write and parsed here with its own path options. A mutation reports a failed standard output after
+    // its outcome with effect committed; an issued token goes to standard output only, never to stderr.
     const args = process.argv.slice(3);
     const output = isAccountMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     sessionOutput = output;

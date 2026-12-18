@@ -160,8 +160,8 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees fourteen operations
-tools on MCP. The four account and five role tools return `accounts_not_enabled`.
+before a write. In token and open modes the installation sees sixteen operations
+tools on MCP. The six account and five role tools return `accounts_not_enabled`.
 In account mode the agent sees five tools. Calling a hidden account or role tool
 must give the same answer as calling an unknown one.
 
@@ -169,8 +169,33 @@ Check `evidence.roles` for the first admin grant, protection of the last
 admin and two concurrent grants at the same revision. Exactly one grant
 must succeed. The other must return `role_revision_conflict`.
 
-The harness creates an agent in account mode, switches to token mode for
-the installation to issue its credential, then returns to account mode.
+The harness creates an agent and issues its credential in account mode.
+Check `evidence.tokens` against the [agent token contract](authorization-contract.md#agent-tokens-d3-1c)
+in both installed baselines.
+
+- `seeding` identifies the issuer. The fresh installation uses the local
+  operator in account mode. Only the historical package uses the former
+  identity commands to prepare upgrade data.
+- `modeBoundary` checks the same active account token across restarts.
+  In token mode the dashboard, Knowledge, both MCP endpoints and the
+  operations API must refuse it without recording credential use. The
+  installation token must still work. In `better-auth`, the operations
+  API must identify the agent and Knowledge must deny the ungranted read.
+- `lifecycle` covers an administrator issuing a token, a discarded answer,
+  recovery by the local operator and a final revocation. An authorized
+  replay of either issue must return its original receipt without a token.
+  Check existing MCP clients as well as new requests. The replaced and
+  revoked credentials must stay invalid even after a project role returns.
+- `leaks` records scans of the database, WAL, database copy, retained
+  results, audit events and controller output. No delivered token or secret
+  part may appear there or in the report.
+- For `public-0.1.1`, check both entries in `restored`. After restoring
+  into an existing installation and into an empty one, the operator issues
+  a new agent token in account mode. In that mode the agent must
+  authenticate but receive `knowledge_forbidden` for the restored task.
+  After a restart in token mode the same credential must fail authentication.
+  Revocation in account mode must leave the agent with no active token.
+
 A signed-in administrator grants `operator` on one project. The same agent
 token must authorize `knowledge.create_thread` and its replay. After the
 local operator revokes the role, both a new write and the replay must
@@ -179,8 +204,8 @@ unchanged. A direct grant-table insert would bypass the operation and
 cannot establish this result.
 
 The harness also exercises runtime diagnostics as the installation in token
-mode. It checks refusal of runtime sponsorship and disables a disposable
-agent while its MCP client is connected.
+mode. It checks that the retired runtime credential commands are unavailable
+and disables a disposable agent while its MCP client is connected.
 
 On the integration branch, `evidence.operatorProvenance` records the
 reserved author checks, upgrade decisions to create or retain the row,

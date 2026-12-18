@@ -501,7 +501,12 @@ describe("authority never exceeds the existing actor", () => {
     await expect(f.read(actor)).rejects.toMatchObject({ code: "knowledge_forbidden" });
     await f.run(() => {
       expect(() => f.identity.authorizeRuntime(actor, "any", "runtime:control")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
-      expect(() => f.identity.issueAgentToken({ principalId: "missing", label: "forbidden" }, actor)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+      // The legacy agent token and runtime credential writers are removed (D3-1c): agent tokens come only from account.token_issue.
+      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in f.identity, retired).toBe(false);
+      // The remaining worker credential writer stays refused to the strong actor.
+      for (const effect of [() => f.identity.createWorker(actor), () => f.identity.issueWorkerToken({ principalId: "missing", label: "forbidden" }, actor)]) {
+        expect(effect).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+      }
     });
     const vault = new DevVaultService(f.store.devVault, { key: () => Buffer.alloc(32) }, f.identity, { verify: () => "valid" });
     const command = { operation: "list" as const, projectId: f.project.id, environment: "DEV" as const, operationId: "00000000-0000-4000-8000-000000000000" };

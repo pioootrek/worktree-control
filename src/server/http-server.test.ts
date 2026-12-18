@@ -183,30 +183,84 @@ describe("controller access boundary", () => {
     expect(dashboard).not.toHaveBeenCalled();
   });
 
-  it("dispatches a retained identity action with the authenticated actor through the running controller", async () => {
+  it("dispatches the surviving identity action with the authenticated actor through the running controller", async () => {
     const actor = {
       principalId: "agent-1", principalKind: "agent" as const,
       credentialId: "agent-credential", authenticationMethod: "agent_token" as const,
     };
-    const revokeCredential = vi.fn();
+    const project = { id: "knowledge-1", name: "Shared", status: "active", revision: 1, createdAt: "2026-12-18T00:00:00.000Z", updatedAt: "2026-12-18T00:00:00.000Z" };
+    let refuse = false;
+    const createKnowledgeProject = vi.fn(() => {
+      if (refuse) throw new IdentityError("owner_authentication_required", "Ta operacja wymaga uprawnień instalacji.");
+      return project;
+    });
     const identity = {
       authenticateBearer: vi.fn((token: string) => {
         if (token !== "scoped-token") throw new Error("invalid credential");
         return actor;
       }),
-      revokeCredential,
+      createKnowledgeProject,
     } as unknown as IdentityService;
     const { base } = await fixture({ identity });
-
-    const response = await fetch(`${base}/api/identity/admin`, {
+    const post = () => fetch(`${base}/api/identity/admin`, {
       method: "POST",
       headers: { Authorization: "Bearer scoped-token", "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "revoke-token", credentialId: "agent-token" }),
+      body: JSON.stringify({ action: "create-knowledge-project", name: "Shared" }),
     });
+
+    const response = await post();
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ revoked: true });
-    // The service, not the transport, decides whether this actor may revoke.
-    expect(revokeCredential).toHaveBeenCalledWith("agent-token", actor);
+    expect(await response.json()).toEqual({ project });
+    // The service, not the transport, decides whether this actor may create it.
+    expect(createKnowledgeProject).toHaveBeenCalledWith({ name: "Shared" }, actor);
+    refuse = true;
+    expect((await post()).status).toBe(403);
+  });
+
+  it("refuses the four retired token and runtime credential actions with 400 before any service call, and 401 first without a credential (D3-1c)", async () => {
+    // The authority that once administered them, so a refusal cannot be a missing permission.
+    const actor = {
+      principalId: "installation", principalKind: "installation" as const,
+      credentialId: "installation-token", authenticationMethod: "installation_token" as const,
+    };
+    // Every credential writer a retired spelling could reach, under its old or a new name.
+    const writers = {
+      issueRuntimeCredential: vi.fn(), rotateRuntimeCredential: vi.fn(), issueAgentToken: vi.fn(), revokeCredential: vi.fn(),
+      revokeWorkerToken: vi.fn(), issueWorkerToken: vi.fn(), createWorker: vi.fn(), createKnowledgeProject: vi.fn(),
+    };
+    const authenticateBearer = vi.fn((token: string) => {
+      if (token !== "installation-bearer") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+      return actor;
+    });
+    const identity = { authenticateBearer, ...writers } as unknown as IdentityService;
+    const { base } = await fixture({ identity });
+
+    // Each with the fields it once accepted, so only the action name decides the refusal.
+    const retired = [
+      { action: "issue-agent-token", principalId: "agent-1", label: "Codex", expiresAt: "2099-01-01T00:00:00.000Z" },
+      { action: "revoke-token", credentialId: "agent-credential" },
+      { action: "issue-runtime-credential", principalId: "agent-1", label: "runtime", projects: [{ projectId: "project-1", actions: ["projects:read"] }] },
+      { action: "rotate-runtime-credential", credentialId: "agent-credential", label: "rotated" },
+    ];
+    const post = (body: object, authorization?: string) => fetch(`${base}/api/identity/admin`, {
+      method: "POST",
+      headers: { ...(authorization ? { Authorization: authorization } : {}), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    for (const body of retired) {
+      // Without a credential, or with one the service refuses: authentication answers first.
+      expect((await post(body)).status, body.action).toBe(401);
+      expect((await post(body, `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`)).status, body.action).toBe(401);
+      const response = await post(body, "Bearer installation-bearer");
+      expect(response.status, body.action).toBe(400);
+      expect(JSON.stringify(await response.json()), body.action).not.toMatch(/wts_|token":/);
+    }
+    // Authenticated, so the refusal is the unknown action and not a missing credential.
+    expect(authenticateBearer).toHaveBeenCalledWith("installation-bearer");
+    for (const [name, spy] of Object.entries(writers)) expect(spy, name).not.toHaveBeenCalled();
+    // Positive control on the same route and credential: the surviving action still reaches the service.
+    expect((await post({ action: "create-knowledge-project", name: "Kept" }, "Bearer installation-bearer")).status).toBe(200);
+    expect(writers.createKnowledgeProject).toHaveBeenCalledWith({ name: "Kept" }, actor);
   });
 
   it("has no owner bootstrap endpoint and no owner or old agent administration actions", async () => {
@@ -256,7 +310,7 @@ describe("controller access boundary", () => {
     const refused = await fetch(`${base}/api/identity/admin`, {
       method: "POST",
       headers: { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "revoke-token", credentialId: "agent-token" }),
+      body: JSON.stringify({ action: "create-knowledge-project", name: "Refused" }),
     });
     expect(refused.status).toBe(401);
     for (const spy of Object.values(removed)) expect(spy).not.toHaveBeenCalled();
@@ -273,10 +327,7 @@ describe("controller access boundary", () => {
       setKnowledgeRole: vi.fn(), listKnowledgeRoles: vi.fn(), revokeKnowledgeRole: vi.fn(),
       setRuntimeDelegation: vi.fn(), revokeRuntimeDelegation: vi.fn(), listRuntimeAccess: vi.fn(),
     };
-    const retained = {
-      issueRuntimeCredential: vi.fn(), rotateRuntimeCredential: vi.fn(), issueAgentToken: vi.fn(),
-      revokeCredential: vi.fn(), createKnowledgeProject: vi.fn(),
-    };
+    const retained = { createKnowledgeProject: vi.fn() };
     const authenticateBearer = vi.fn((token: string) => {
       if (token !== "installation-bearer") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
       return actor;

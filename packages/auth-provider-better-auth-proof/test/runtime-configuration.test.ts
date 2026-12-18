@@ -218,14 +218,28 @@ describe("real provider human profile selection and timeout-only configuration",
       const actor = await f.actor(f.http.human);
       const agent = await f.core(() => {
         const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store);
-        // No caller can administer runtime delegations: the writer is removed (D3-1b, after every caller was refused since D3-1a),
-        // and the remaining scoped runtime credential issue still refuses the legacy bearer.
-        expect("setRuntimeDelegation" in identity).toBe(false);
-        expect(() => identity.issueRuntimeCredential({}, f.legacyBearer)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+        // No caller can administer runtime delegations or scoped runtime credentials: the delegation writer is removed (D3-1b,
+        // after every caller was refused since D3-1a) and the scoped credential issue and rotation too (D3-1c). The remaining
+        // worker token writer still refuses the legacy bearer.
+        for (const retired of ["setRuntimeDelegation", "issueRuntimeCredential", "rotateRuntimeCredential", "issueAgentToken", "revokeCredential"]) {
+          expect(retired in identity, retired).toBe(false);
+        }
+        expect(() => identity.issueWorkerToken({ principalId: f.agentActor.principalId, label: "denied" }, f.legacyBearer)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
         // The scoped agent's synthetic delegation moves to config:write under the existing human sponsor.
         seedRuntimeDelegation(f.store, f.agentActor.principalId, f.a.id, ["config:write"], EXISTING_HUMAN, 1);
-        return identity.authenticateBearer(seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "configuration CAS").token);
+        // Mode mismatch (OPEN-19): the plain verifier every release stored authenticates on the identity without a mode,
+        // but the token-mode controller identity refuses that token, and the actor the other identity verified
+        // authorizes nothing there.
+        const plain = seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "plain verifier");
+        const elsewhere = identity.authenticateBearer(plain.token);
+        expect(() => f.composition.identity.authenticateBearer(plain.token)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+        expect(() => f.composition.identity.describeIdentity(elsewhere)).toThrow(expect.objectContaining({ code: "invalid_credential" }));
+        expect(() => f.composition.identity.authorizeRuntime(elsewhere, f.a.id, "config:write")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
+        // The actual scoped agent: a credential with the verifier the controller identity expects, presented to that same identity.
+        return f.composition.identity.authenticateBearer(seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "configuration CAS",
+          null, f.composition.identity).token);
       });
+      expect(agent).toMatchObject({ principalId: f.agentActor.principalId, principalKind: "agent", authenticationMethod: "agent_token" });
       const human = f.service.humanConfigurationOperation(actor, timeout(f));
       const machine = f.core(() => f.service.setScopedTestPresetTimeout(agent, { owner: "agent:mcp:configuration", claimToken: () => { throw new Error("unclaimed"); } },
         { projectId: f.a.id, worktreePath: f.a.repositoryPath, presetId: "node:test", timeoutMs: 3000, expectedRevision: base(f), idempotencyKey: "agent-CAS" }));

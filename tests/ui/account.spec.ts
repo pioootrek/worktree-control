@@ -4,7 +4,7 @@ import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src
 import { knowledgeSourceHref } from "../../src/shared/contracts/knowledge-links";
 import { FIXTURE_PROJECT_ID, FIXTURE_RESERVATION_ID, mockWebAuthn, mountAccount, type AccountFixture, type FixtureRawAnswer } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
-import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, type AccountOperationsFixture } from "./account-operations-fixture";
+import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
@@ -1702,6 +1702,15 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
+  // Token metadata is shown read-only: no issue, replacement or revocation here.
+  await row(page, "agent-ci").click();
+  await expect(detailHeading(page, "agent-ci")).toBeFocused();
+  await expect(dialog.locator("[data-account-tokens] li")).toHaveCount(8);
+  await expect(dialog.locator("[data-token-revoke]")).toHaveCount(0);
+  await expect(dialog.locator("[data-token-issue]")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
+  await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await expect(row(page, "agent-ci")).toBeFocused();
 
   // A pending read is cancelled with the dialog; its late answer has nowhere to go.
   ops.override = call => (call.operation === "account.list" ? "hold" : null);
@@ -1716,4 +1725,718 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await expect(page.getByRole("dialog").locator("[data-account-row]")).toHaveCount(20);
   for (const call of ops.calls) expect(call).toMatchObject({ authorization: "Bearer wsi_fixture-installation", productToken: null, key: null });
   expect(shell.errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Agent tokens (D3-1c): issue (replacement) and revocation in the account-mode
+// Accounts view. The token is delivered once and shown only in the issue
+// dialog's transient success view.
+// ---------------------------------------------------------------------------
+
+const ISSUE_PATH = "/api/operations/account.token_issue";
+const issueCalls = (ops: AccountOperationsFixture) => ops.calls.filter(call => call.operation === "account.token_issue");
+const revokeCalls = (ops: AccountOperationsFixture) => ops.calls.filter(call => call.operation === "account.token_revoke");
+const issueDialog = (page: Page) => page.locator("[data-token-issue-dialog]");
+const secretField = (page: Page) => page.locator("[data-token-secret]");
+
+/** A recording clipboard: what the page wrote and how often, so a test can prove nothing is copied without a request. */
+async function recordClipboard(page: Page) {
+  await page.addInitScript(() => {
+    const record = window as unknown as { __clipboardWrites: string[] };
+    record.__clipboardWrites = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: (text: string) => { record.__clipboardWrites.push(text); return Promise.resolve(); } },
+    });
+  });
+  return () => page.evaluate(() => (window as unknown as { __clipboardWrites: string[] }).__clipboardWrites.slice());
+}
+
+/** Every place the browser could keep a secret without the user asking: URL, storage, history state, cookies the page sees. */
+async function persistedText(page: Page): Promise<string> {
+  return page.evaluate(() => JSON.stringify([
+    location.href, history.length, history.state, document.cookie,
+    Object.entries(localStorage), Object.entries(sessionStorage),
+  ]));
+}
+const pageText = (page: Page) => page.evaluate(() => document.documentElement.outerHTML);
+
+async function openAgent(page: Page, id: string) {
+  await row(page, id).click();
+  await expect(detailHeading(page, id)).toBeFocused();
+}
+
+test("token issue: explicit replacement shows the token once in a transient view, copies only on request and leaves it nowhere else", async ({ page }) => {
+  const logs: string[] = [];
+  page.on("console", message => logs.push(message.text()));
+  const clipboard = await recordClipboard(page);
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+
+  // A human has no token controls; a disabled agent says why it cannot be given one.
+  await openAgent(page, "human-reader");
+  await expect(page.locator("[data-token-issue]")).toHaveCount(0);
+  await openAgent(page, "agent-old");
+  await expect(page.locator("[data-token-issue-note]")).toHaveText(en("accountAdmin.tokenIssue.disabled"));
+  await expect(page.getByRole("button", { name: en("accountAdmin.tokenIssue.open") })).toHaveCount(0);
+
+  await openAgent(page, "agent-ci");
+  const detail = page.locator('[data-account-detail="agent-ci"]');
+  const trigger = page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  await trigger.click();
+  const dialog = issueDialog(page);
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.title") })).toBeVisible();
+  await expect(dialog.locator("[data-token-issue-target]")).toHaveText("agent-ci");
+  await expect(dialog).toContainText(en("accountAdmin.tokenIssue.description"));
+  // The label is validated as it is typed: too long blocks the submit, and nothing is sent.
+  const label = dialog.getByLabel(en("accountAdmin.tokenIssue.label"));
+  await expect(label).toBeFocused();
+  await label.fill("x".repeat(121));
+  await expect(dialog.locator('[data-token-label-problem="length"]')).toBeVisible();
+  await expect(label).toHaveAttribute("aria-invalid", "true");
+  const submit = dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  await expect(submit).toBeDisabled();
+  await label.fill("  CI runner  ");
+  await expect(dialog.locator("[data-token-label-problem]")).toHaveCount(0);
+  // An expiry in the past is refused in the dialog; a future local time is sent as canonical UTC.
+  const expiry = dialog.getByLabel(en("accountAdmin.tokenIssue.expiry"));
+  await expiry.fill("2001-01-01T10:00");
+  await submit.click();
+  await expect(dialog.locator("[data-token-expiry-problem]")).toHaveText(en("accountAdmin.tokenIssue.expiryInvalid"));
+  await expect(expiry).toBeFocused();
+  expect(issueCalls(ops)).toHaveLength(0);
+  await expiry.fill("2999-06-01T12:30");
+  const expiresAt = await page.evaluate(() => new Date("2999-06-01T12:30").toISOString());
+  const before = await persistedText(page);
+  await submit.click();
+
+  // The one-time view: its heading takes focus, the token is the one issued, and nothing was copied.
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.secretHeading") })).toBeFocused();
+  expect(ops.issued).toHaveLength(1);
+  const { token: secret, tokenId } = ops.issued[0]!;
+  await expect(secretField(page)).toHaveValue(secret);
+  await expect(dialog.getByLabel(en("accountAdmin.tokenIssue.secretLabel", { id: "agent-ci" }))).toHaveValue(secret);
+  await expect(dialog.locator("[data-token-result-id]")).toContainText(tokenId);
+  expect(issueCalls(ops).map(call => call.body)).toEqual([{ accountId: "agent-ci", label: "CI runner", expiresAt }]);
+  expect(issueCalls(ops)[0]!.key).toMatch(UUID);
+  expect(await clipboard()).toEqual([]);
+  // The success notice names the IDs, never the token; the URL, storage and history do not change.
+  await expect(notice(page)).toHaveText(en("accountAdmin.tokenIssue.issued", { id: "agent-ci", tokenId: tokenId }));
+  expect(await persistedText(page)).toBe(before);
+  // The re-read behind the dialog shows the replacement: the new token active, every earlier one revoked.
+  await expect(detail.locator("[data-account-tokens] li").first()).toContainText("CI runner");
+
+  // A click beside the dialog does not throw the token away; Copy writes it, once, on request.
+  await page.mouse.click(4, 4);
+  await expect(secretField(page)).toHaveValue(secret);
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.copy"), exact: true }).click();
+  await expect(dialog.locator('[data-token-copy="copied"]')).toHaveText(en("accountAdmin.tokenIssue.copied"));
+  expect(await clipboard()).toEqual([secret]);
+
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.finish"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect(await pageText(page)).not.toContain(secret);
+  expect(await persistedText(page)).not.toContain(secret);
+  expect(logs.join("\n")).not.toContain(secret);
+  expect(JSON.stringify(ops.calls)).not.toContain(secret);
+  expect(JSON.stringify(fixture.requests)).not.toContain(secret);
+  const stored = ops.accounts.get("agent-ci")!;
+  expect(stored.tokens.filter(entry => entry.status === "active").map(entry => entry.tokenId)).toEqual([tokenId]);
+  await expect(detail.locator(`[data-token-revoke]`)).toHaveCount(1);
+  for (const call of ops.calls) expect(call).toMatchObject({ authorization: null, productToken: null });
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: a lost answer is retried with the same key only on request, yields a receipt without the token, and recovery is a new deliberate replacement", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const trigger = page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  const dialog = issueDialog(page);
+
+  // The first issue commits, and its answer, the only one carrying the token, is lost.
+  ops.dropAnswers.add("account.token_issue");
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.uncertain"));
+  expect(ops.issued).toHaveLength(1);
+  // Nothing is retried on its own.
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+  expect(issueCalls(ops)).toHaveLength(1);
+  await expect(secretField(page)).toHaveCount(0);
+
+  // An explicit retry of the same intent reuses the key; the replay returns the receipt alone.
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.receiptTitle") })).toBeFocused();
+  await expect(dialog).toContainText(en("accountAdmin.tokenIssue.receiptHelp"));
+  await expect(dialog.locator("[data-token-result-id]")).toContainText(ops.issued[0]!.tokenId);
+  await expect(secretField(page)).toHaveCount(0);
+  expect(ops.issued).toHaveLength(1);
+  const [first, retry] = issueCalls(ops);
+  expect(retry!.key).toBe(first!.key);
+  expect(retry!.body).toEqual(first!.body);
+  await expect(notice(page)).toHaveText(en("accountAdmin.tokenIssue.receiptNotice", { id: "agent-ci", tokenId: ops.issued[0]!.tokenId }));
+  expect(await pageText(page)).not.toContain(ops.issued[0]!.token);
+
+  // Recovery: a deliberate new replacement, under a new key, sent only on submit.
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.newReplacement"), exact: true }).click();
+  await expect(dialog.getByLabel(en("accountAdmin.tokenIssue.label"))).toBeFocused();
+  expect(issueCalls(ops)).toHaveLength(2);
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(secretField(page)).toHaveValue(ops.issued[1]!.token);
+  const third = issueCalls(ops)[2]!;
+  expect(third.key).toMatch(UUID);
+  expect(third.key).not.toBe(first!.key);
+  // Escape closes the one-time view, drops the token and returns focus to the trigger.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect(await pageText(page)).not.toContain(ops.issued[1]!.token);
+
+  // After an uncertain attempt, editing a field is a different intent: no retry of the old key is offered or sent.
+  ops.dropAnswers.add("account.token_issue");
+  await trigger.click();
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true })).toBeVisible();
+  await dialog.getByLabel(en("accountAdmin.tokenIssue.label")).fill("deploy");
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.newReplacement"), exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(secretField(page)).toHaveValue(ops.issued[3]!.token);
+  const [, , , uncertain, edited] = issueCalls(ops);
+  expect(edited!.key).not.toBe(uncertain!.key);
+  expect(edited!.body).toEqual({ accountId: "agent-ci", label: "deploy" });
+  await dialog.getByRole("button", { name: en("common.close"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: an explicit retry resends the first request after its expiry passed and gets the retained receipt; a new issue with that date is blocked", async ({ page }) => {
+  // The browser clock stands still and moves only when the test moves it; timers keep running. The fixture controller
+  // judges expiry by the real clock, for which 2028 is in the future.
+  await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const dialog = issueDialog(page);
+  await page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  const expiry = dialog.getByLabel(en("accountAdmin.tokenIssue.expiry"));
+  await expiry.fill("2028-01-03T00:00");
+  const expiresAt = await page.evaluate(() => new Date("2028-01-03T00:00").toISOString());
+
+  // The first issue commits, and its answer is lost.
+  ops.dropAnswers.add("account.token_issue");
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.uncertain"));
+  const request = dialog.locator("[data-token-retry-request]");
+  await expect(request).toContainText(en("accountAdmin.tokenIssue.retryExact"));
+  await expect(request).toContainText(en("accountAdmin.tokenIssue.retryLabel", { label: "Agent token" }));
+  expect(ops.issued).toHaveLength(1);
+
+  // The expiry passes before the user retries; the retry still sends the first request unchanged, under its key.
+  await page.clock.setFixedTime(new Date("2028-01-05T00:00:00.000Z"));
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.receiptTitle") })).toBeFocused();
+  await expect(dialog.locator("[data-token-result-id]")).toContainText(ops.issued[0]!.tokenId);
+  await expect(dialog).toContainText(en("accountAdmin.tokenIssue.receiptHelp"));
+  const [first, retry] = issueCalls(ops);
+  expect(first!.body).toEqual({ accountId: "agent-ci", expiresAt });
+  expect(retry!.body).toEqual(first!.body);
+  expect(retry!.key).toBe(first!.key);
+  expect(ops.issued).toHaveLength(1);
+  await expect(secretField(page)).toHaveCount(0);
+
+  // A deliberate new replacement is a new issue: the same date, now past, is refused in the dialog and nothing is sent.
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.newReplacement"), exact: true }).click();
+  await expect(expiry).toHaveValue("2028-01-03T00:00");
+  await expect(dialog.locator("[data-token-retry-request]")).toHaveCount(0);
+  const submit = dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  await submit.click();
+  await expect(dialog.locator("[data-token-expiry-problem]")).toHaveText(en("accountAdmin.tokenIssue.expiryInvalid"));
+  await expect(expiry).toBeFocused();
+  expect(issueCalls(ops)).toHaveLength(2);
+  // A changed date is a new intent under a fresh key.
+  await expiry.fill("2028-02-01T00:00");
+  const later = await page.evaluate(() => new Date("2028-02-01T00:00").toISOString());
+  await submit.click();
+  await expect(secretField(page)).toHaveValue(ops.issued[1]!.token);
+  const third = issueCalls(ops)[2]!;
+  expect(third.body).toEqual({ accountId: "agent-ci", expiresAt: later });
+  expect(third.key).toMatch(UUID);
+  expect(third.key).not.toBe(first!.key);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: a first request that never reached the controller is retried on request, issues a token and replaces whichever one is active then", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  // No active token is shown when the dialog opens.
+  ops.accounts.set("agent-ci", { ...ops.accounts.get("agent-ci")!, tokens: [], tokensTruncated: false });
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const dialog = issueDialog(page);
+  await page.getByRole("button", { name: en("accountAdmin.tokenIssue.open"), exact: true }).click();
+
+  // The connection drops before the controller sees the request: nothing is issued, yet the browser cannot know that.
+  let unreached = true;
+  ops.override = call => (call.operation === "account.token_issue" && unreached ? "abort" : null);
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.open"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.uncertain"));
+  expect(ops.issued).toHaveLength(0);
+  // The lost attempt may have left a token active: from now on the dialog says it replaces one.
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.newReplacement"), exact: true }).click();
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.open"), exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.uncertain"));
+  expect(ops.issued).toHaveLength(0);
+  const [first, lost] = issueCalls(ops);
+  expect(lost!.key).not.toBe(first!.key);
+
+  // Meanwhile another administrator issues a token.
+  const newer = { tokenId: tokenIdOf(0x77), label: "newer", status: "active" as const, createdAt: "2026-01-01T00:00:00.000Z", expiresAt: null, revokedAt: null };
+  ops.accounts.set("agent-ci", { ...ops.accounts.get("agent-ci")!, tokens: [newer] });
+
+  // The controller has no record of the key, so the explicit retry runs as a new issue: it delivers a token and ends the newer one.
+  unreached = false;
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.secretHeading") })).toBeFocused();
+  expect(ops.issued).toHaveLength(1);
+  await expect(secretField(page)).toHaveValue(ops.issued[0]!.token);
+  const retry = issueCalls(ops)[2]!;
+  expect(retry.key).toBe(lost!.key);
+  expect(retry.body).toEqual(lost!.body);
+  expect(issueCalls(ops)).toHaveLength(3);
+  const stored = ops.accounts.get("agent-ci")!.tokens;
+  expect(stored.filter(entry => entry.status === "active").map(entry => entry.tokenId)).toEqual([ops.issued[0]!.tokenId]);
+  expect(stored.find(entry => entry.tokenId === newer.tokenId)?.status).toBe("revoked");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: a stale login, a refusal while the token is shown, a late answer and leaving the page never keep or show a token", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const dialog = issueDialog(page);
+  try {
+    await expect(rows(page)).toHaveCount(20);
+    await openAgent(page, "agent-ci");
+    const trigger = page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+
+    // A login older than ten minutes: guidance to sign in again, nothing issued.
+    ops.loginStale = true;
+    await trigger.click();
+    await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.loginStale"));
+    await expect(dialog.getByRole("button", { name: en("accountAdmin.reauthenticate") })).toBeVisible();
+    expect(ops.issued).toHaveLength(0);
+    ops.loginStale = false;
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+
+    // The token is shown; then the re-read after the issue is refused: the token goes with the authority.
+    ops.override = call => (call.operation === "account.list" && ops.issued.length === 1 ? forbidden() : null);
+    await trigger.click();
+    await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    expect(ops.issued).toHaveLength(1);
+    expect(await pageText(page)).not.toContain(ops.issued[0]!.token);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeFocused();
+
+    // Restart. A read is pending, then an issue is sent and held by the server; the read's refusal closes the dialog.
+    ops.override = null;
+    await page.locator('[data-account-refusal="denied"]').getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await openAgent(page, "agent-ci");
+    const lists = () => fixture.requests.filter(request => request.path === LIST_PATH).length;
+    const listed = lists();
+    fixture.holds.add(LIST_PATH);
+    await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+    await expect.poll(lists).toBe(listed + 1);
+    ops.override = call => (call.operation === "account.token_issue" ? "hold" : null);
+    await trigger.click();
+    await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    // The stale-login attempt, the shown issue and this held one.
+    await expect.poll(() => issueCalls(ops).length).toBe(3);
+    fixture.holds.delete(LIST_PATH);
+    await fixture.releaseHeld(LIST_PATH, forbidden());
+    await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+
+    // Restart and open a new dialog; the issue sent before the refusal answers late, with a token: it is never shown.
+    ops.override = null;
+    await page.locator('[data-account-refusal="denied"]').getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await openAgent(page, "agent-ci");
+    await trigger.click();
+    await expect(dialog).toBeVisible();
+    const lateId = tokenIdOf(0x999);
+    const late = { accountId: "agent-ci", tokenId: lateId, expiresAt: null, token: `wts_${lateId}_${"c".repeat(64)}` };
+    await fixture.releaseHeld(ISSUE_PATH, { status: 200, json: late });
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+    await expect(dialog.getByLabel(en("accountAdmin.tokenIssue.label"))).toBeVisible();
+    await expect(secretField(page)).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    expect(await pageText(page)).not.toContain(late.token);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    // Nothing was retried on its own.
+    expect(issueCalls(ops)).toHaveLength(3);
+
+    // Leaving the page with the token on screen drops it; coming back shows no token.
+    await trigger.click();
+    await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    const shown = ops.issued.at(-1)!.token;
+    await expect(secretField(page)).toHaveValue(shown);
+    const address = page.url();
+    await page.goto("about:blank");
+    await page.goBack();
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
+    await expect(secretField(page)).toHaveCount(0);
+    expect(await pageText(page)).not.toContain(shown);
+    expect(await persistedText(page)).not.toContain(shown);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+test("token revoke: one exact token after an explicit confirmation, by keyboard, with already-revoked and unknown-token outcomes", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const detail = page.locator('[data-account-detail="agent-ci"]');
+  const target = tokenIdOf(1);
+  // Only active tokens offer a revocation, each named by its exact ID.
+  await expect(detail.locator("[data-token-revoke]")).toHaveCount(7);
+  await expect(detail.locator(`[data-token-revoke="${tokenIdOf(8)}"]`)).toHaveCount(0);
+  const revoke = page.getByRole("button", { name: en("accountAdmin.tokenRevoke.openNamed", { id: target }), exact: true });
+  await revoke.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenRevoke.title") })).toBeVisible();
+  await expect(dialog.locator("[data-token-revoke-target]")).toHaveText(target);
+  await expect(dialog).toContainText(LONG_LABEL);
+  // Cancel sends nothing and returns focus to the token's own button.
+  await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  await expect(revoke).toBeFocused();
+  expect(revokeCalls(ops)).toHaveLength(0);
+
+  // The token is revoked elsewhere meanwhile; the answer says nothing changed.
+  const stored = ops.accounts.get("agent-ci")!;
+  ops.accounts.set("agent-ci", { ...stored, tokens: stored.tokens.map(entry => (entry.tokenId === target ? { ...entry, status: "revoked", revokedAt: "2030-01-01T00:00:00.000Z" } : entry)) });
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.tokenRevoke.unchanged", { id: "agent-ci", tokenId: target }));
+  await expect(detailHeading(page, "agent-ci")).toBeFocused();
+  await expect(revoke).toHaveCount(0);
+
+  // An unknown token (removed from this account) is refused before any effect; the submit stays off.
+  const other = tokenIdOf(2);
+  await page.getByRole("button", { name: en("accountAdmin.tokenRevoke.openNamed", { id: other }), exact: true }).click();
+  const current = ops.accounts.get("agent-ci")!;
+  ops.accounts.set("agent-ci", { ...current, tokens: current.tokens.filter(entry => entry.tokenId !== other) });
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenRevoke.error.notFound"));
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  // A revocation that changes the token.
+  const third = tokenIdOf(3);
+  await page.getByRole("button", { name: en("accountAdmin.tokenRevoke.openNamed", { id: third }), exact: true }).click();
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.tokenRevoke.done", { id: "agent-ci", tokenId: third }));
+  expect(ops.accounts.get("agent-ci")!.tokens.find(entry => entry.tokenId === third)!.status).toBe("revoked");
+  const calls = revokeCalls(ops);
+  expect(calls.map(call => call.body)).toEqual([
+    { accountId: "agent-ci", tokenId: target }, { accountId: "agent-ci", tokenId: other }, { accountId: "agent-ci", tokenId: third },
+  ]);
+  expect(new Set(calls.map(call => call.key)).size).toBe(3);
+
+  // Polish labels.
+  await page.getByRole("button", { name: en("language.label") }).click();
+  await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenIssue.replace"), exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenRevoke.openNamed", { id: tokenIdOf(4) }), exact: true })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+const accountsFocus = (page: Page) => page.locator("[data-accounts-focus]");
+const savedBeforeLoss = (page: Page) => page.locator('[data-saved-before-loss="saved"]');
+const detailReads = (ops: AccountOperationsFixture, id: string) => ops.calls.filter(call => call.operation === "account.get" && call.body.accountId === id).length;
+
+test("token issue and revoke saved before another administrator took accounts:manage say only that the change was saved, never the token", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const self = ops.accounts.get(SELF_ID)!;
+  const demote = () => ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } });
+  const denied = page.locator('[data-account-refusal="denied"]');
+  const issueTrigger = page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  const readmit = async () => {
+    ops.accounts.set(SELF_ID, self);
+    await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    // Checking again re-proves access from scratch; the note belonged to the earlier attempt.
+    await expect(savedBeforeLoss(page)).toHaveCount(0);
+    await openAgent(page, "agent-ci");
+  };
+  const expectRefusedAfterSave = async (saved: boolean, ...hidden: string[]) => {
+    await expect(denied).toContainText(en("accountAdmin.refusal.denied"));
+    await expect(accountsFocus(page)).toBeFocused();
+    if (saved) await expect(savedBeforeLoss(page)).toHaveText(en("accountRoles.savedBeforeLoss"));
+    else await expect(savedBeforeLoss(page)).toHaveCount(0);
+    // Generic: neither the account nor the token is named, and it is not this account's own revocation.
+    for (const text of hidden) await expect(page.getByText(text)).toHaveCount(0);
+    await expect(page.getByText(en("accountAdmin.admin.selfRevoked"))).toHaveCount(0);
+    await expect(rows(page)).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.locator("[data-token-issue-dialog], [data-token-revoke-dialog]")).toHaveCount(0);
+  };
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+
+  // A revocation commits; before its release another administrator takes this account's role, so the release is refused.
+  const revoked = tokenIdOf(2);
+  await page.getByRole("button", { name: en("accountAdmin.tokenRevoke.openNamed", { id: revoked }), exact: true }).click();
+  let dialog = page.getByRole("alertdialog");
+  ops.beforeRelease = () => { ops.beforeRelease = null; demote(); };
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true }).click();
+  await expectRefusedAfterSave(true, "agent-ci", revoked);
+  expect(ops.accounts.get("agent-ci")!.tokens.find(entry => entry.tokenId === revoked)!.status).toBe("revoked");
+
+  // A revocation refused before it started confirms nothing.
+  await readmit();
+  const kept = tokenIdOf(3);
+  await page.getByRole("button", { name: en("accountAdmin.tokenRevoke.openNamed", { id: kept }), exact: true }).click();
+  dialog = page.getByRole("alertdialog");
+  demote();
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenRevoke.submit"), exact: true }).click();
+  await expectRefusedAfterSave(false);
+  expect(ops.accounts.get("agent-ci")!.tokens.find(entry => entry.tokenId === kept)!.status).toBe("active");
+
+  // Neither does an issue refused before it started: no token exists to report.
+  await readmit();
+  await issueTrigger.click();
+  demote();
+  await issueDialog(page).getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expectRefusedAfterSave(false);
+  expect(ops.issued).toHaveLength(0);
+
+  // An issue commits and its release is refused: the token, delivered only in that answer, is never shown or kept.
+  await readmit();
+  await issueTrigger.click();
+  ops.beforeRelease = () => { ops.beforeRelease = null; demote(); };
+  await issueDialog(page).getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect.poll(() => ops.issued.length).toBe(1);
+  const { token: secret, tokenId } = ops.issued[0]!;
+  await expectRefusedAfterSave(true, "agent-ci", tokenId);
+  await expect(secretField(page)).toHaveCount(0);
+  expect(await pageText(page)).not.toContain(secret);
+  expect(await persistedText(page)).not.toContain(secret);
+  expect(ops.accounts.get("agent-ci")!.tokens.filter(entry => entry.status === "active").map(entry => entry.tokenId)).toEqual([tokenId]);
+
+  // Each attempt was sent once, under its own key; nothing was replayed on its own.
+  expect(revokeCalls(ops).map(call => call.body.tokenId)).toEqual([revoked, kept]);
+  expect(issueCalls(ops)).toHaveLength(2);
+  expect(new Set([...revokeCalls(ops), ...issueCalls(ops)].map(call => call.key)).size).toBe(4);
+  for (const call of ops.calls) expect(call).toMatchObject({ authorization: null, productToken: null });
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: a first request answered request_in_progress keeps its key and exact input past the expiry, and only an explicit retry returns the receipt", async ({ page }) => {
+  // The browser clock stands still and moves only when the test moves it; the fixture controller judges expiry by the real clock.
+  await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const dialog = issueDialog(page);
+  await page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await dialog.getByLabel(en("accountAdmin.tokenIssue.label")).fill("runner");
+  const expiry = dialog.getByLabel(en("accountAdmin.tokenIssue.expiry"));
+  await expiry.fill("2028-01-03T00:00");
+  const expiresAt = await page.evaluate(() => new Date("2028-01-03T00:00").toISOString());
+
+  // An earlier delivery of this very key is still running at the controller: this answer says so and claims no outcome.
+  ops.inProgressAnswers.add("account.token_issue");
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.inProgress"));
+  await expect(dialog.getByText(en("accountAdmin.tokenIssue.uncertain"))).toHaveCount(0);
+  const request = dialog.locator("[data-token-retry-request]");
+  await expect(request).toContainText(en("accountAdmin.tokenIssue.retryExact"));
+  await expect(request).toContainText(en("accountAdmin.tokenIssue.retryLabel", { label: "runner" }));
+  await expect(secretField(page)).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  expect(ops.issued).toHaveLength(1);
+  expect(issueCalls(ops)).toHaveLength(1);
+
+  // The expiry passes before the user retries; the explicit retry still sends the first request unchanged, under its key.
+  await page.clock.setFixedTime(new Date("2028-01-05T00:00:00.000Z"));
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog.locator("[data-token-expiry-problem]")).toHaveCount(0);
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.tokenIssue.receiptTitle") })).toBeFocused();
+  await expect(dialog).toContainText(en("accountAdmin.tokenIssue.receiptHelp"));
+  await expect(dialog.locator("[data-token-result-id]")).toContainText(ops.issued[0]!.tokenId);
+  await expect(secretField(page)).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.tokenIssue.receiptNotice", { id: "agent-ci", tokenId: ops.issued[0]!.tokenId }));
+  const [first, retry] = issueCalls(ops);
+  expect(first!.body).toEqual({ accountId: "agent-ci", label: "runner", expiresAt });
+  expect(retry!.body).toEqual(first!.body);
+  expect(retry!.key).toBe(first!.key);
+  expect(issueCalls(ops)).toHaveLength(2);
+  expect(ops.issued).toHaveLength(1);
+  expect(await pageText(page)).not.toContain(ops.issued[0]!.token);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+for (const locale of ["en", "pl"] as const) {
+  test(`token issue (${locale}): a retry met by previous_attempt_outcome_unknown says so distinctly, offers no retry of the same request, and recovers by a deliberate new replacement`, async ({ page }) => {
+    const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
+    // A message of its own in each language, not the lost-answer one.
+    expect(tr("accountAdmin.tokenIssue.previousUnknown")).not.toBe(tr("accountAdmin.tokenIssue.uncertain"));
+    expect(translate("pl", "accountAdmin.tokenIssue.previousUnknown")).not.toBe(translate("en", "accountAdmin.tokenIssue.previousUnknown"));
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    await expect(rows(page)).toHaveCount(20);
+    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    await row(page, "agent-ci").click();
+    await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: "agent-ci" }), exact: true })).toBeFocused();
+    const trigger = page.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true });
+    const dialog = issueDialog(page);
+    await trigger.click();
+
+    // The first issue commits and its answer is lost.
+    ops.dropAnswers.add("account.token_issue");
+    await dialog.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    await expect(dialog.getByRole("alert")).toContainText(tr("accountAdmin.tokenIssue.uncertain"));
+    expect(ops.issued).toHaveLength(1);
+
+    // The controller no longer knows how that attempt ended: the retry of the same request is refused before replay.
+    ops.override = call => (call.operation === "account.token_issue" && issueCalls(ops).length === 2
+      ? publicError("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown") : null);
+    await dialog.getByRole("button", { name: tr("accountAdmin.retrySame"), exact: true }).click();
+    await expect(dialog.getByRole("alert")).toContainText(tr("accountAdmin.tokenIssue.previousUnknown"));
+    await expect(dialog.getByText(tr("accountAdmin.tokenIssue.uncertain"))).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: tr("accountAdmin.retrySame"), exact: true })).toHaveCount(0);
+    // The one way on takes focus; no submit of another request is offered beside it.
+    await expect(dialog.getByRole("button", { name: tr("accountAdmin.tokenIssue.newReplacement"), exact: true })).toBeFocused();
+    await expect(dialog.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true })).toHaveCount(0);
+    await expect(secretField(page)).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    const [first, retry] = issueCalls(ops);
+    expect(retry!.key).toBe(first!.key);
+    expect(retry!.body).toEqual(first!.body);
+    expect(ops.issued).toHaveLength(1);
+    expect(issueCalls(ops)).toHaveLength(2);
+
+    // Recovery is a deliberate new replacement: a new key, sent only on submit, and it delivers a token.
+    ops.override = null;
+    await dialog.getByRole("button", { name: tr("accountAdmin.tokenIssue.newReplacement"), exact: true }).click();
+    await expect(dialog.getByLabel(tr("accountAdmin.tokenIssue.label"))).toBeFocused();
+    expect(issueCalls(ops)).toHaveLength(2);
+    await dialog.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true }).click();
+    await expect(dialog.getByRole("heading", { name: tr("accountAdmin.tokenIssue.secretHeading") })).toBeFocused();
+    await expect(secretField(page)).toHaveValue(ops.issued[1]!.token);
+    const third = issueCalls(ops)[2]!;
+    expect(third.key).toMatch(UUID);
+    expect(third.key).not.toBe(first!.key);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(await pageText(page)).not.toContain(ops.issued[1]!.token);
+    // Nothing was sent on its own: the first issue, its explicit retry and the deliberate replacement.
+    expect(issueCalls(ops)).toHaveLength(3);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("token issue: an agent disabled meanwhile is refused 409 account_disabled before any effect, with nothing to retry", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const dialog = issueDialog(page);
+  await page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  ops.accounts.set("agent-ci", { ...ops.accounts.get("agent-ci")!, status: "disabled" });
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.error.disabled"));
+  await expect(dialog.getByText(en("accountAdmin.tokenIssue.uncertain"))).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true })).toHaveCount(0);
+  await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
+  expect(ops.issued).toHaveLength(0);
+  expect(issueCalls(ops)).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("token issue: cancelling an unresolved attempt re-reads the token metadata, and browser Back drops a shown token for good", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const ops = fixture.accountOperations;
+  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  // A real tab switch, so Back has an entry to return to.
+  await openAccounts(page);
+  await expect(rows(page)).toHaveCount(20);
+  await openAgent(page, "agent-ci");
+  const detail = page.locator('[data-account-detail="agent-ci"]');
+  const trigger = page.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true });
+  const dialog = issueDialog(page);
+
+  // The issue commits and its answer is lost; the user cancels instead of retrying.
+  await trigger.click();
+  await dialog.getByLabel(en("accountAdmin.tokenIssue.label")).fill("lost runner");
+  ops.dropAnswers.add("account.token_issue");
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.tokenIssue.uncertain"));
+  const reads = detailReads(ops, "agent-ci");
+  await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  // The metadata is read again, so the view shows what the lost attempt did: its token active, the earlier ones revoked.
+  await expect.poll(() => detailReads(ops, "agent-ci")).toBeGreaterThan(reads);
+  await expect(detail.locator("[data-account-tokens] li").first()).toContainText("lost runner");
+  await expect(detail.locator("[data-token-revoke]")).toHaveCount(1);
+  await expect(detail.locator(`[data-token-revoke="${ops.issued[0]!.tokenId}"]`)).toHaveCount(1);
+  // Nothing claims a success, and nothing was retried.
+  await expect(notice(page)).toHaveCount(0);
+  expect(issueCalls(ops)).toHaveLength(1);
+  expect(await pageText(page)).not.toContain(ops.issued[0]!.token);
+
+  // A new issue shows its token; browser Back leaves the view, and Forward does not bring the token back.
+  await trigger.click();
+  await dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace"), exact: true }).click();
+  const shown = ops.issued[1]!.token;
+  await expect(secretField(page)).toHaveValue(shown);
+  await page.goBack();
+  await expect(page).not.toHaveURL(/view=accounts/);
+  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(secretField(page)).toHaveCount(0);
+  expect(await pageText(page)).not.toContain(shown);
+  await page.goForward();
+  await expect(page).toHaveURL(/\?view=accounts$/);
+  await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
+  await expect(secretField(page)).toHaveCount(0);
+  expect(await pageText(page)).not.toContain(shown);
+  expect(await persistedText(page)).not.toContain(shown);
+  expect(issueCalls(ops)).toHaveLength(2);
+  expect(fixture.errors).toEqual([]);
 });

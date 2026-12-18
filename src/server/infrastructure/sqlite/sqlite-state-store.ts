@@ -9,7 +9,7 @@ import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import { HumanAccountQueries } from "./human-account-queries";
-import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange } from "./account-administration-queries";
+import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
@@ -988,7 +988,10 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
    * The account administration port of the operations surface (D3-1a) on
    * this owner's core connection: bounded account, token and grant reads,
    * the account's installation role revision, the disable preconditions, and
-   * the create and disable transactions. Call
+   * the create and disable transactions; and (D3-1c) one agent token's stored
+   * status, whether a token ID or verifier is already bound to any credential,
+   * and the token issue and revocation transactions, which re-check
+   * their preconditions, write only a verifier and audit. Call
    * within an admitted core phase; validation and every refusal before a
    * commit point belong to the operation.
    */
@@ -1003,6 +1006,10 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       disableFacts: (id: string) => queries.disableFacts(id),
       create: (id: string, kind: "human" | "agent", at: string, author: AccountAuditAuthor) => queries.create(id, kind, at, author),
       disable: (id: string, change: AccountDisableChange) => queries.disable(id, change),
+      agentToken: (accountId: string, tokenId: string) => queries.agentToken(accountId, tokenId),
+      tokenBound: (tokenId: string, verifierHash: string) => queries.tokenBound(tokenId, verifierHash),
+      issueToken: (input: AccountTokenIssue) => queries.issueToken(input),
+      revokeToken: (input: AccountTokenRevocation) => queries.revokeToken(input),
     };
   }
 

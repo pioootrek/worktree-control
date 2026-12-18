@@ -25,6 +25,7 @@ import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
+import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 import { ManualMcpClock } from "./modules/mcp-sessions/manual-clock";
 import type { EnqueueTestInput, VerificationJobs } from "./modules/verification";
 import { resolveAppPaths } from "./paths";
@@ -47,8 +48,12 @@ afterEach(async () => {
 // managed process, or configuration from the host participates in this fixture.
 // Runtime delegations and scoped credentials are synthetic rows sponsored by an
 // active human account and written through the store writers: since D3-1a no
-// caller can administer them, which the HTTP and CLI tests below prove. The
-// installation token remains the caller of the still-supported legacy actions.
+// caller can administer them, and since D3-1c no identity route, command or
+// service method issues, rotates or revokes an agent token, which the HTTP
+// and CLI tests below prove. A revocation in this historical token mode goes
+// through the test-only legacy writer as the current installation actor, as
+// the removed `revoke-token` action did. The installation token remains the
+// caller of the one still-supported legacy action, create-knowledge-project.
 async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTests = false) {
   const directory = mkdtempSync(join(tmpdir(), "scoped-runtime-transports-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -60,7 +65,9 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   authentication.setMode("token", "test");
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
   const installation = authentication.authenticateInstallation(installationToken)!;
-  const authority = syntheticRuntimeAuthority(store);
+  // Token mode: both writers store the verifier this identity service expects for an agent token.
+  const authority = syntheticRuntimeAuthority(store, undefined, identity);
+  const agentTokens = legacyAgentTokens(store, identity, installation);
   const projects = ["Alpha", "Beta"].map((name, index) => store.addProject({ name, repositoryPath: `/code/${name}`, port: 3620 + index,
     ...(verificationOnly && index === 0 ? { launchPreset: "none" as const, executable: "", args: [] } : { executable: "pnpm", args: ["run", "dev"] }),
   }));
@@ -148,7 +155,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     try { return db.prepare("SELECT actor, event_type, details_json FROM audit_events WHERE event_type LIKE 'configuration.%' ORDER BY id").all() as Array<{ actor: string; event_type: string; details_json: string }>; }
     finally { db.close(); }
   };
-  return { paths, store, service, identity, authority, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, claim, base, mcp, configurationClient, audits };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, claim, base, mcp, configurationClient, audits };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -194,7 +201,10 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
         Authorization: `Bearer ${first.token}`, "Content-Type": "application/json", Origin: f.base,
       }, body: JSON.stringify(body) })).status);
     }
-    expect((await f.admin({ action: "revoke-token", credentialId: first.credential.id })).status).toBe(200);
+    // The removed HTTP revoke-token (D3-1c, row 11.10) is an unknown action and revokes nothing.
+    expect((await f.admin({ action: "revoke-token", credentialId: first.credential.id })).status).toBe(400);
+    expect((await f.call(client, "get_test_run_status", { runId })).error).toBe(false);
+    f.agentTokens.revoke(first.credential.id);
     await expect(f.call(client, "run_test", input)).rejects.toThrow();
     expect(f.store.listTestRuns()).toHaveLength(1);
     expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
@@ -309,42 +319,58 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     await expect(f.clients[0].readResource({ uri: `worktree-switcher://projects/${projectId}/worktrees` })).rejects.toThrow("project_access_denied");
   });
 
-  it("refuses removed and retired runtime administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
+  it("refuses removed runtime and token administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const worker = f.identity.createWorker(f.installation);
     const workerToken = f.identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, f.installation).token;
     const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
     const credentials = f.store.listPrincipalCredentials(target.principalId);
+    const workerCredentials = f.store.listPrincipalCredentials(worker.id);
     const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
+    const knowledgeProjects = () => f.store.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort();
+    const projects = knowledgeProjects();
     // Observes the only usage writer without replacing it: the store write still happens.
     const usage = vi.spyOn(f.store, "recordCredentialUsed");
-    // The delegation actions were removed (D3-1b): an unsupported action, 400 before any read or write.
-    const removed = [
+    // The delegation actions (D3-1b, rows 11.18 to 11.20), the scoped credential issue and rotation
+    // (D3-1c, rows 11.21 and 11.22) and the agent token issue and revocation (D3-1c, rows 11.8 and
+    // 11.10) were removed: unknown actions, 400 after authentication and before any read or write.
+    const bodies = [
       { action: "set-runtime-delegation", ...target, actions: configurationActions, expectedRevision: 1 },
       { action: "set-runtime-delegation", ...target, actions: all, expectedRevision: 1, expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
       { action: "set-runtime-delegation", ...target, actions: all, expectedRevision: 1, expiresAt: null },
       { action: "revoke-runtime-delegation", ...target, expectedRevision: 1 },
       { action: "list-runtime-access", principalId: target.principalId },
-    ];
-    // The credential actions remain until D3-1c, refused after authentication.
-    const retained = [
       { action: "issue-runtime-credential", principalId: target.principalId, label: "http", projects: [{ projectId: target.projectId, actions: all }] },
+      { action: "issue-runtime-credential", principalId: target.principalId, label: "http", projects: [{ projectId: target.projectId, actions: configurationActions }], sponsorId: f.authority.sponsor.id },
       { action: "rotate-runtime-credential", credentialId: f.issued[0].credential.id },
+      { action: "rotate-runtime-credential", credentialId: f.issued[0].credential.id, projects: [{ projectId: target.projectId, actions: configurationActions }] },
+      { action: "issue-agent-token", principalId: target.principalId, label: "http" },
+      { action: "revoke-token", credentialId: f.issued[0].credential.id },
+      { action: "revoke-token", credentialId: f.issued[1].credential.id },
     ];
-    const bodies = [...removed, ...retained];
     for (const body of bodies) {
       // Installation authority, the scoped agent itself and a worker are all refused after authentication.
       for (const token of [f.installationToken, f.issued[0].token, workerToken]) {
         const response = await f.admin(body, token);
-        expect(response.status, body.action).toBe((removed as unknown[]).includes(body) ? 400 : 403);
+        expect(response.status, body.action).toBe(400);
         expect(await response.text()).not.toContain("wts_");
       }
-      expect((await f.admin(body, null)).status).toBe(401);
+      // Authentication comes first: without a credential the same request is 401.
+      expect((await f.admin(body, null)).status, body.action).toBe(401);
     }
-    // A request naming its own sponsor is refused structurally, whoever sends it.
-    expect((await f.admin({ ...retained[0], sponsorId: f.authority.sponsor.id })).status).toBe(400);
+    // Positive control: the one retained action authenticates the same callers and is the installation's
+    // alone; neither the scoped agent nor a worker can reach it.
+    expect((await f.admin({ action: "create-knowledge-project", name: "Retained" })).status).toBe(200);
+    for (const token of [f.issued[0].token, workerToken]) {
+      expect((await f.admin({ action: "create-knowledge-project", name: "Escalation" }, token)).status).toBe(403);
+    }
+    expect(knowledgeProjects()).toEqual([...projects, "Retained"].sort());
     expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
+    // No token was issued for or revoked from the worker or the second agent either.
+    const withoutWorkerUsage = (list: typeof workerCredentials) => list.map(credential => ({ ...credential, lastUsedAt: null }));
+    expect(withoutWorkerUsage(f.store.listPrincipalCredentials(worker.id))).toEqual(withoutWorkerUsage(workerCredentials));
+    expect(f.store.getCredentialForAuthentication(f.issued[1].credential.id)).toMatchObject({ status: "active", revokedAt: null });
     // The documented D3-1 exception (docs/auth-phase-p-delivery-plan.md, credential usage): the legacy
     // IdentityService.authenticateBearer records each successful bearer check, and the scoped agent's
     // token passed that check before every refusal. Its lastUsedAt is the last value that writer stored,
@@ -364,48 +390,61 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.call(f.clients[0], "get_identity")).value.runtimeAccess).toEqual([{ projectId: target.projectId, actions: all, expiresAt: null }]);
   });
 
-  it("refuses removed and retired runtime commands on the online CLI without opening SQLite, and still routes supported ones", async () => {
+  it("refuses removed runtime and token commands on the online CLI without opening SQLite, and still routes the supported one", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
     const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
+    const credentials = f.store.listPrincipalCredentials(target.principalId);
     // Deliberately unusable offline DB: every answer must come through HTTP despite the lock.
     const onlinePaths = { ...f.paths, databasePath: join(f.paths.dataDirectory, "must-not-open.sqlite3") };
     writeServiceAccess(f.paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: f.base, localDashboardEndpoint: f.base, mcpEndpoint: null, accessUrl: f.base, logDirectory: f.paths.logDirectory });
     const lock = acquireControllerLock(f.paths.controllerLockPath);
     const lines: string[] = [];
     const cli = { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: (line: string) => lines.push(line) };
+    // Observes the online request path without replacing it: a removed command must never reach it.
+    const fetches = vi.spyOn(globalThis, "fetch");
+    const adminRequests = () => fetches.mock.calls.filter(([url]) => String(url) === `${f.base}/api/identity/admin`).length;
     try {
-      // Removed (D3-1b): unknown commands, refused before any request.
-      for (const command of [
+      // Removed: the delegation commands (D3-1b), the scoped credential issue and rotation (D3-1c, rows
+      // 11.21 and 11.22) and the agent token issue and revocation (D3-1c, rows 11.8 and 11.10). Each is
+      // unknown, refused by the CLI before its options are read and before any request, with or without
+      // a credential.
+      const removed = [
         ["list-runtime-access", "--principal-id", target.principalId],
         ["set-runtime-delegation", "--principal-id", target.principalId, "--project-id", target.projectId, "--actions", "projects:read", "--expected-revision", "1", "--expires-at", "none"],
         ["revoke-runtime-delegation", "--principal-id", target.principalId, "--project-id", target.projectId, "--expected-revision", "1"],
-      ]) await expect(runIdentityCommand(command, onlinePaths, cli)).rejects.toThrow("Available identity commands");
-      // Retired until D3-1c: refused by the controller.
-      for (const command of [
         ["issue-runtime-credential", "--principal-id", target.principalId, "--label", "online", "--projects-json", JSON.stringify([{ projectId: target.projectId, actions: configurationActions }])],
         ["rotate-runtime-credential", "--credential-id", f.issued[0].credential.id],
-      ]) await expect(runIdentityCommand(command, onlinePaths, cli)).rejects.toThrow("owner session");
+        ["issue-agent-token", "--principal-id", target.principalId, "--label", "online"],
+        ["revoke-token", "--credential-id", f.issued[0].credential.id],
+      ];
+      for (const environment of [cli.environment, {}, { WORKTREE_CONTROL_TOKEN: f.issued[0].token }]) {
+        for (const command of removed) {
+          await expect(runIdentityCommand(command, onlinePaths, { ...cli, environment }), command[0]).rejects.toThrow("Available identity commands");
+        }
+      }
+      expect(adminRequests()).toBe(0);
       expect(lines).toEqual([]);
       expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
       expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
-      // A supported legacy action still routes online with the installation token.
-      await runIdentityCommand(["issue-agent-token", "--principal-id", target.principalId, "--label", "online"], onlinePaths, cli);
-      const issued = JSON.parse(lines.pop()!);
-      expect(issued.credential).toMatchObject({ principalId: target.principalId, kind: "agent_token", label: "online" });
-      expect(f.store.listRuntimeCredentialScopes(issued.credential.id)).toEqual([]);
-      await runIdentityCommand(["revoke-token", "--credential-id", issued.credential.id], onlinePaths, cli);
-      expect(JSON.parse(lines.pop()!)).toEqual({ revoked: true });
-      expect(() => f.identity.authenticateBearer(issued.token)).toThrow();
+      expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
+      // The one supported legacy action still routes online with the installation token.
+      await runIdentityCommand(["create-knowledge-project", "--name", "Online"], onlinePaths, cli);
+      const created = JSON.parse(lines.pop()!) as { project: { id: string; name: string } };
+      expect(created.project).toMatchObject({ name: "Online" });
+      expect(f.store.getKnowledgeProject(created.project.id)).toMatchObject({ id: created.project.id, name: "Online" });
+      expect(adminRequests()).toBe(1);
+      expect(lines).toEqual([]);
       expect(existsSync(onlinePaths.databasePath)).toBe(false);
+      expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
       const db = unmanagedFixtureDatabase(f.paths.databasePath, { readonly: true });
       try {
         const persisted = JSON.stringify(db.prepare("SELECT * FROM principal_credentials").all()) + JSON.stringify(db.prepare("SELECT * FROM controller_audit_events").all());
-        expect(persisted).not.toContain(issued.token);
+        expect(persisted).not.toContain(f.issued[0].token);
         expect(persisted).not.toContain(f.installationToken);
       } finally { db.close(); }
-    } finally { lock.release(); }
+    } finally { fetches.mockRestore(); lock.release(); }
   });
 
   it("separates read, claim and control rights and binds a lease to its session and credential", async () => {
@@ -537,7 +576,10 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(status).toMatchObject({ claim: "other", ownClaim: null });
     expect((await f.call(replacement, "renew_project_claim", { projectId, reservationId: held.value.reservationId })).error).toBe(true);
     expect(f.store.getActiveReservation(projectId)?.id).toBe(held.value.reservationId);
-    expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(200);
+    // The removed HTTP revoke-token (D3-1c, row 11.10) is an unknown action: the replacement session keeps working.
+    expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(400);
+    expect((await f.call(replacement, "get_identity")).error).toBe(false);
+    f.agentTokens.revoke(rotated.credential.id);
     await expect(f.call(replacement, "get_identity")).rejects.toMatchObject({ code: 401 });
   });
 
@@ -770,7 +812,7 @@ describe("independent scoped configuration transport boundaries", () => {
     if (mode === "delegation-expired") { f.grant(0, configurationActions, expiry, 2); clock.advance(61_000); }
     if (mode === "sponsor-disabled") f.authority.disableSponsor();
     if (mode === "credential-expired") clock.advance(61_000);
-    if (mode === "credential-revoked") expect((await f.admin({ action: "revoke-token", credentialId: credential.credential.id })).status).toBe(200);
+    if (mode === "credential-revoked") f.agentTokens.revoke(credential.credential.id);
     for (const input of [success, failed]) {
       if (mode.startsWith("credential-")) await expect(f.call(client, "select_environment_profile", input)).rejects.toMatchObject({ code: 401 });
       else expect((await f.call(client, "select_environment_profile", input)).output).toMatch(/^project_access_denied:/);

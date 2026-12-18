@@ -3,7 +3,7 @@ import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
-import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgeProject } from "@/server/modules/identity";
+import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type IdentityService, type KnowledgeProject } from "@/server/modules/identity";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 
 /**
@@ -22,6 +22,22 @@ import type { RuntimeAction } from "@/shared/contracts/runtime-access";
  */
 export const SEED_AUTHOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
 const now = () => new Date().toISOString();
+
+/**
+ * The identity service a seeded agent token will be presented to. By default a
+ * seed stores the plain SHA-256 of the whole token, as earlier releases did,
+ * which an identity service without a mode, or in legacy or better-auth mode,
+ * checks. A seed whose token a token-mode identity service will authenticate
+ * names that service explicitly: the seed then stores the verifier it expects
+ * for an agent token (`syntheticAgentTokenVerifier`), because token mode
+ * refuses the plain verifier an account token carries (OPEN-19). The seed never
+ * picks the verifier itself, worker tokens always keep the plain one, and a
+ * verified actor still counts only on the service that verified its token.
+ */
+export type SeedVerifier = Pick<IdentityService, "syntheticAgentTokenVerifier">;
+function verifierOf(token: string, kind: "agent_token" | "worker_token", identity?: SeedVerifier): string {
+  return kind === "agent_token" && identity ? identity.syntheticAgentTokenVerifier(token) : createHash("sha256").update(token, "utf8").digest("hex");
+}
 
 /** An active human account with no credential, grant, enrollment or role. */
 export function seedHuman(store: SqliteStateStore, id: string = randomUUID()): string {
@@ -42,10 +58,10 @@ export function seedWorker(store: SqliteStateStore, id: string = randomUUID()): 
 }
 
 export interface SeededToken { token: string; credential: { id: string }; actor: CredentialAuthenticatedPrincipal }
-/** One active agent or worker bearer in the product's `wts_<id>_<secret>` format, stored only as its verifier. */
-export function seedToken(store: SqliteStateStore, principalId: string, kind: "agent_token" | "worker_token", label = "fixture", expiresAt: string | null = null): SeededToken {
+/** One active agent or worker bearer in the product's `wts_<id>_<secret>` format, stored only as its verifier (see `SeedVerifier`). */
+export function seedToken(store: SqliteStateStore, principalId: string, kind: "agent_token" | "worker_token", label = "fixture", expiresAt: string | null = null, identity?: SeedVerifier): SeededToken {
   const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-  store.saveCredential({ id, principalId, kind, label, tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token, "utf8").digest("hex"),
+  store.saveCredential({ id, principalId, kind, label, tokenPrefix: `wts_${id}`, verifierHash: verifierOf(token, kind, identity),
     status: "active", expiresAt, createdAt: now(), revokedAt: null, lastUsedAt: null }, "fixture");
   return { token, credential: { id }, actor: { principalId, principalKind: kind === "agent_token" ? "agent" : "worker", credentialId: id, authenticationMethod: kind } };
 }
@@ -56,9 +72,9 @@ export function revokeSeededToken(store: SqliteStateStore, credentialId: string)
 }
 
 /** An agent with one active token: the machine caller of the legacy bearer proofs. */
-export function seedAgentWithToken(store: SqliteStateStore, label = "fixture", expiresAt: string | null = null): SeededToken & { agentId: string } {
+export function seedAgentWithToken(store: SqliteStateStore, label = "fixture", expiresAt: string | null = null, identity?: SeedVerifier): SeededToken & { agentId: string } {
   const agentId = seedAgent(store);
-  return { agentId, ...seedToken(store, agentId, "agent_token", label, expiresAt) };
+  return { agentId, ...seedToken(store, agentId, "agent_token", label, expiresAt, identity) };
 }
 
 export function seedKnowledgeProject(store: SqliteStateStore, name: string): KnowledgeProject {
@@ -108,10 +124,11 @@ export function seedRuntimeDelegation(store: SqliteStateStore, principalId: stri
   }
 }
 
-/** One scoped runtime credential (ceiling rows with it) in the product's token format, through the scoped issuance writer. */
-export function seedScopedCredential(store: SqliteStateStore, agentId: string, scopes: Array<{ projectId: string; actions: RuntimeAction[] }>, label = "fixture", expiresAt: string | null = null): SeededToken {
+/** One scoped runtime credential (ceiling rows with it) in the product's token format, through the scoped issuance writer (verifier: `SeedVerifier`). */
+export function seedScopedCredential(store: SqliteStateStore, agentId: string, scopes: Array<{ projectId: string; actions: RuntimeAction[] }>, label = "fixture", expiresAt: string | null = null,
+  identity?: SeedVerifier): SeededToken {
   const at = now(), id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-  store.issueScopedCredential({ id, principalId: agentId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token, "utf8").digest("hex"),
+  store.issueScopedCredential({ id, principalId: agentId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: verifierOf(token, "agent_token", identity),
     status: "active", expiresAt, createdAt: at, revokedAt: null, lastUsedAt: null }, scopes.map(scope => ({ credentialId: id, ...scope, createdAt: at })), "fixture");
   return { token, credential: { id }, actor: { principalId: agentId, principalKind: "agent", credentialId: id, authenticationMethod: "agent_token" } };
 }
@@ -124,10 +141,11 @@ export function seedScopedCredential(store: SqliteStateStore, agentId: string, s
  * sponsor that is not an active human (disabled, an agent, a worker) yields
  * no runtime action.
  */
-export function seedScopedRuntimeAgent(store: SqliteStateStore, projectId: string, actions: RuntimeAction[], sponsorId: string, label = "fixture", expiresAt: string | null = null): SeededToken & { agentId: string } {
+export function seedScopedRuntimeAgent(store: SqliteStateStore, projectId: string, actions: RuntimeAction[], sponsorId: string, label = "fixture", expiresAt: string | null = null,
+  identity?: SeedVerifier): SeededToken & { agentId: string } {
   const agentId = seedAgent(store);
   seedRuntimeDelegation(store, agentId, projectId, actions, sponsorId);
-  return { agentId, ...seedScopedCredential(store, agentId, [{ projectId, actions }], label, expiresAt) };
+  return { agentId, ...seedScopedCredential(store, agentId, [{ projectId, actions }], label, expiresAt, identity) };
 }
 
 /**

@@ -86,7 +86,8 @@ describe("logical knowledge project transfer",()=>{
     const root=mkdtempSync(join(tmpdir(),"knowledge-import-auth-")); roots.push(root); let now="2026-09-14T10:00:00.000Z";
     const store=new SqliteStateStore(join(root,"state.sqlite3")),accounts=tokenModeIdentity(store,()=>now),{identity,installation}=accounts;
     const revoked=scopedAgent(store,accounts,{id:"revoked-agent",label:"revoked"}),expiring=scopedAgent(store,accounts,{id:"expiring-agent",label:"expiring",expiresAt:"2026-09-14T10:01:00.000Z"});
-    identity.revokeCredential(revoked.credential.id,installation); now="2026-09-14T10:02:00.000Z";
+    // Historical agent tokens, revoked by the installation actor through the test-only writer (D3-1c).
+    accounts.agentTokens.revoke(revoked.credential.id); now="2026-09-14T10:02:00.000Z";
     // Rotation replaces the installation token: the actor of the old one is no longer current.
     accounts.authentication.rotateToken("test");
     for (const actor of [installation,revoked.actor,expiring.actor]) expect(()=>importKnowledgeProject(store,identity,join(root,"missing"),join(root,"attachments"),actor)).toThrowError(expect.objectContaining({code:"invalid_credential"}));

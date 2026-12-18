@@ -32,10 +32,14 @@ async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin
   let identityNow = Date.now();
   const identity = new IdentityService(store, () => new Date(identityNow).toISOString(), undefined, undefined, authentication);
   // No owner exists any more (D3-1a). The agent and worker are test setup written through the store,
-  // each with a valid persisted credential; their issuance APIs are not under test here.
-  const credential = (principalId: string, kind: "agent_token" | "worker_token", expiresAt: string | null = null) => {
+  // each with a valid persisted credential; their issuance APIs are not under test here. Each verifier is
+  // the one this mode accepts: in token mode a synthetic agent's is domain-separated (D3-1c), so a token an
+  // account issued (the shared account verifier) cannot authenticate here; workers, and legacy and open mode,
+  // keep the plain one. `verifier` writes another on purpose.
+  const credential = (principalId: string, kind: "agent_token" | "worker_token", expiresAt: string | null = null,
+    verifier: "sandbox" | "account" = mode === "token" && kind === "agent_token" ? "sandbox" : "account") => {
     const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-    store.saveCredential({ id, principalId, kind, label: "test", tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token).digest("hex"),
+    store.saveCredential({ id, principalId, kind, label: "test", tokenPrefix: `wts_${id}`, verifierHash: verifierOf(token, verifier),
       status: "active", expiresAt, createdAt: new Date(identityNow).toISOString(), revokedAt: null, lastUsedAt: null }, "test");
     return { id, token };
   };
@@ -64,8 +68,18 @@ async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin
       requestInit: { headers: { Authorization: `Bearer ${installationToken}` } },
     }));
   };
-  const agentCredential = (expiresAt: string | null = null) => credential("test-agent", "agent_token", expiresAt);
+  const agentCredential = (expiresAt: string | null = null, verifier?: "sandbox" | "account") => credential("test-agent", "agent_token", expiresAt, verifier);
   return { get, read, readCount: () => reads, advanceTime: (ms: number) => { identityNow += ms; }, now: () => identityNow, connect, authentication, identity, store, agentCredential, agentToken, workerToken, installationToken, base };
+}
+
+/**
+ * A stored verifier, computed here independently of the identity service: the
+ * shared account verifier is SHA-256 of the whole token; a token-mode
+ * (sandbox) agent's is SHA-256 of `wtc-sandbox-agent-v1`, one NUL byte, then
+ * the token.
+ */
+function verifierOf(token: string, verifier: "sandbox" | "account"): string {
+  return createHash("sha256").update(verifier === "sandbox" ? `wtc-sandbox-agent-v1\u0000${token}` : token, "utf8").digest("hex");
 }
 
 /** A well-formed bearer in the shape of a retired owner session; owner sessions no longer authenticate (D3-1a). */
@@ -96,6 +110,16 @@ describe("MCP diagnostics HTTP read", () => {
   it.each(["token", "legacy"] as const)("rejects valid agents and workers with 403 in %s mode", async mode => {
     const f = await fixture(mode);
     for (const token of [f.agentToken, f.workerToken]) expect((await f.get({ Authorization: `Bearer ${token}` })).status).toBe(403);
+    expect(f.readCount()).toBe(0);
+  });
+  it.each([["token", "account"], ["legacy", "sandbox"]] as const)("refuses in %s mode, with 401, an agent token stored with the %s verifier", async (mode, verifier) => {
+    const f = await fixture(mode);
+    const other = f.agentCredential(null, verifier);
+    expect((await f.get({ Authorization: `Bearer ${other.token}` })).status).toBe(401);
+    expect(() => f.identity.authenticateBearer(other.token)).toThrow();
+    // The same agent's credential with this mode's verifier still authenticates, and is refused the read.
+    expect(f.identity.authenticateBearer(f.agentToken)).toMatchObject({ principalId: "test-agent", principalKind: "agent" });
+    expect((await f.get({ Authorization: `Bearer ${f.agentToken}` })).status).toBe(403);
     expect(f.readCount()).toBe(0);
   });
   it("rejects missing, invalid, expired, revoked and rotated credentials with 401", async () => {

@@ -57,7 +57,7 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
  * imports the module. Each entry covers both the module and the contract, so
- * the narrower D3-1a and D3-1b entries are also held to {@link NARROW_IMPORTERS}.
+ * the narrower D3-1a, D3-1b and D3-1c entries are also held to {@link NARROW_IMPORTERS}.
  */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
@@ -79,11 +79,13 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/infrastructure/sqlite/account-id-grammar.test.ts": "pins the upgrade's account ID rule against the shared contract's accountId validator; not a production importer",
   "src/server/infrastructure/sqlite/role-administration-queries.test.ts": "D3-1b pins the role administration port's role and scope rules against the shared contract's role definitions; not a production importer",
   "src/cli/help.test.ts": "D3-1b checks that CLI help names every role a project grant accepts, read from the shared contract's projectRoles; not a production importer",
+  "src/server/installation-token-transports.test.ts": "D3-1c (OPEN-19) shows that the shared better-auth AgentTokenVerifier, from the module's public index, accepts the account token that token mode refuses; not a production importer",
 });
 /**
- * The D3-1a and D3-1b entries of {@link APPROVED_IMPORTERS}, each limited to exactly
- * the files listed here: the shared contract and, for the provider proof,
- * the test-only boundary driver. None may reach the module's implementation
+ * The D3-1a, D3-1b and D3-1c entries of {@link APPROVED_IMPORTERS}, each limited to exactly
+ * the files listed here: the shared contract, for the provider proof the
+ * test-only boundary driver, and for the token-mode transport test the
+ * module's public index only. None may reach the module's implementation
  * (runner, operations, adapters), and the browser client may reach no server
  * or CLI path at all.
  */
@@ -94,6 +96,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/infrastructure/sqlite/account-id-grammar.test.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/role-administration-queries.test.ts": ["src/shared/contracts/operations.ts"],
   "src/cli/help.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/installation-token-transports.test.ts": ["src/server/modules/operations/index.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 

@@ -13,7 +13,7 @@ import { projectRoles } from "../shared/contracts/operations";
 import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation } from "./help";
 import { runIdentityCommand } from "./identity-management";
-import { parseRoleCommand } from "./session-describe";
+import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { runRemoteVerificationCommand } from "./remote-verification";
 
 const exec = promisify(execFile);
@@ -48,7 +48,6 @@ describe("CLI help and version", () => {
       expect(CLI_HELP).not.toContain(stale);
     }
     expect(CLI_HELP).toMatch(/^ {2}identity {11}Legacy installation administration in token and open modes only \(refused in better-auth\)/m);
-    expect(CLI_HELP).toContain("issue-/rotate-runtime-credential are always refused (no sponsor exists)");
     expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
     expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
     // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
@@ -106,6 +105,33 @@ describe("CLI help and version", () => {
     }
     expect(CLI_HELP).not.toContain("set|revoke --input-stdin|--input-file PATH");
     expect(CLI_HELP).not.toMatch(/Knowledge projects,\s+grants and roles/);
+  });
+
+  it("describes the account token verbs the CLI parses and names the legacy token commands only as removed, each refused before any path or lock (D3-1c)", async () => {
+    const lines = CLI_HELP.split("\n");
+    const start = lines.findIndex((text) => text.startsWith("  account "));
+    const account = lines.slice(start, lines.findIndex((text) => text.startsWith("  role "))).join(" ");
+    for (const text of ["token-issue ACCOUNT_ID [--label TEXT] [--expires-at ISO] [--idempotency-key KEY]", "token-revoke ACCOUNT_ID TOKEN_ID [--idempotency-key KEY]",
+      "prints the new agent token once", "on standard output", "a keyed replay prints only its receipt"]) {
+      expect(account).toContain(text);
+    }
+    expect(parseAccountCommand(["token-issue", "a", "--label", "l", "--expires-at", "2030-01-01T00:00:00.000Z", "--idempotency-key", "k"]).operation).toBe("account.token_issue");
+    expect(parseAccountCommand(["token-revoke", "a", "t", "--idempotency-key", "k"]).operation).toBe("account.token_revoke");
+    // The identity line offers only the Knowledge project command; the token commands appear only in the removed list.
+    const identity = lines.findIndex((text) => text.startsWith("  identity "));
+    const described = lines.slice(identity, identity + 2).join(" ");
+    const removed = CLI_HELP.slice(CLI_HELP.indexOf("Legacy token commands are removed:"));
+    expect(described).toContain("create-knowledge-project");
+    const paths = {} as AppPaths;
+    for (const retired of ["issue-agent-token", "revoke-token", "issue-runtime-credential", "rotate-runtime-credential"]) {
+      expect(described).not.toContain(retired);
+      expect(removed).toContain(retired);
+      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
+      expect(refusal?.message, retired).toMatch(/^Available identity commands: /);
+      expect(refusal?.message.split(": ")[1]!.split(", "), retired).not.toContain(retired);
+    }
+    expect(removed).toContain("use account token-issue and token-revoke (better-auth mode)");
+    expect(described).not.toMatch(/runtime-credential|no sponsor/);
   });
 
   it("names exactly the remote-verification actions the CLI parses", async () => {

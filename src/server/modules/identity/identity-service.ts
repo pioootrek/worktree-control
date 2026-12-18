@@ -1,11 +1,7 @@
 import type { RuntimeMembershipStore } from "./runtime-membership-service";
 import { effectiveKnowledgePermissions, effectiveRuntimeActions, effectiveHumanRuntimeActions, isAuthorized, type AuthorizationSubject, type RuntimeAuthority } from "@/server/modules/authorization";
 import type { AuthorizationAction, AuthorizationResource, SubjectKind } from "@/shared/contracts/authorization";
-import {
-  issueRuntimeCredentialSchema, rotateRuntimeCredentialSchema, runtimeActions,
-  type RuntimeAccessEntry, type RuntimeAction, type RuntimeCredentialScope,
-} from "@/shared/contracts/runtime-access";
-import type { ZodType } from "zod";
+import type { RuntimeAccessEntry, RuntimeAction } from "@/shared/contracts/runtime-access";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 import type {
@@ -40,24 +36,21 @@ export class IdentityError extends Error {
   }
 }
 
-export interface IssueAgentTokenInput {
+/**
+ * A worker token request. Agent tokens are issued and revoked only by
+ * `account.token_issue` and `account.token_revoke` (D3-1c, rows 11.8 and
+ * 11.10); this service issues and revokes worker tokens alone, for the
+ * remote-verification provisioning that stays until D3-12.
+ */
+export interface IssueWorkerTokenInput {
   principalId: string;
   label: string;
   expiresAt?: string;
 }
 
-export interface IssuedAgentToken {
+export interface IssuedWorkerToken {
   credential: PrincipalCredential;
   token: string;
-}
-
-export interface IssuedRuntimeCredential extends IssuedAgentToken {
-  scopes: RuntimeCredentialScope[];
-}
-
-export interface RotatedRuntimeCredential extends IssuedRuntimeCredential {
-  /** Revoked in the same transaction. Its credential-bound vault grants are not copied. */
-  replacedCredentialId: string;
 }
 
 /** Identical for missing and unauthorized projects so denials do not reveal registration. */
@@ -74,9 +67,26 @@ function hashToken(token: string): Buffer {
   return createHash("sha256").update(token, "utf8").digest();
 }
 
-function parseToken(token: string): { id: string; hash: Buffer } | null {
+/**
+ * The domain of the synthetic agent verifier (OPEN-19). In token mode an agent
+ * token authenticates only if its stored verifier is the SHA-256 of this
+ * domain followed by the whole wire token. Only the fresh sandbox and the
+ * test-only legacy agent writer store such a verifier; `account.token_issue`
+ * stores the SHA-256 of the token alone, so an account token, which only
+ * better-auth issues and revokes, never authenticates in token mode, where no
+ * operation could revoke it. The wire format is the same `wts_` token.
+ */
+const SYNTHETIC_AGENT_DOMAIN = "wtc-sandbox-agent-v1\0";
+/** Bounds the per-process record of agent credentials verified under the synthetic domain. */
+const SYNTHETIC_AGENT_RECORD_LIMIT = 4096;
+
+function syntheticAgentHash(token: string): Buffer {
+  return createHash("sha256").update(`${SYNTHETIC_AGENT_DOMAIN}${token}`, "utf8").digest();
+}
+
+function parseToken(token: string): { id: string } | null {
   const match = /^wts_([0-9a-f-]{36})_([0-9a-f]{64})$/.exec(token);
-  return match ? { id: match[1]!, hash: hashToken(token) } : null;
+  return match ? { id: match[1]! } : null;
 }
 
 function publicCredential(record: CredentialAuthenticationRecord): PrincipalCredential {
@@ -119,13 +129,52 @@ export class IdentityService {
     private readonly runtimeMemberships?: RuntimeMembershipStore,
   ) {}
 
+  /**
+   * Agent credentials this service verified under the synthetic domain, each
+   * with the stored verifier it matched. In token mode an agent actor passes a
+   * current check only while its credential is recorded here with an unchanged
+   * verifier, so a context retained by credential ID alone (a queued test
+   * run, a pending vault request) authorizes nothing until the same token is
+   * presented again in this process. The record lives only in memory: it
+   * starts empty after every restart.
+   */
+  private readonly syntheticAgents = new Map<string, string>();
+
+  /**
+   * Whether agent tokens use the synthetic verifier: exactly when the
+   * installation authority reports token mode, a controller's boot mode or
+   * the persisted mode offline. No per-request value selects it.
+   */
+  private separatesAgentTokens(): boolean {
+    return this.installationAuthority?.mode?.() === "token";
+  }
+
+  /**
+   * The verifier `authenticateBearer` of this service expects for an agent
+   * token: the synthetic one in token mode, the SHA-256 of the token
+   * otherwise. Only the fresh sandbox and the test-only legacy agent writer
+   * store it; `account.token_issue` never uses it.
+   */
+  syntheticAgentTokenVerifier(token: string): string {
+    return (this.separatesAgentTokens() ? syntheticAgentHash(token) : hashToken(token)).toString("hex");
+  }
+
+  /**
+   * Authenticates an agent or worker token. A worker token, and an agent token
+   * outside token mode, matches the SHA-256 of the whole token. In token mode
+   * an agent token matches only the synthetic verifier, with no second try
+   * against the plain one: an account token is refused there before any usage
+   * is recorded (OPEN-19).
+   */
   authenticateBearer(token: string): CredentialAuthenticatedPrincipal {
+    const separated = this.separatesAgentTokens();
     const parsed = parseToken(token);
     const record = parsed ? this.store.getCredentialForAuthentication(parsed.id) : null;
     const expected = record && /^[0-9a-f]{64}$/.test(record.verifierHash)
       ? Buffer.from(record.verifierHash, "hex")
       : DUMMY_HASH;
-    const supplied = parsed?.hash ?? hashToken(token);
+    const synthetic = separated && record?.kind === "agent_token";
+    const supplied = synthetic ? syntheticAgentHash(token) : hashToken(token);
     const matches = timingSafeEqual(expected, supplied);
     const principal = record ? this.store.getPrincipal(record.principalId) : null;
     const now = this.clock();
@@ -145,6 +194,7 @@ export class IdentityService {
     }
 
     this.store.recordCredentialUsed(record.id, now);
+    if (synthetic) this.recordSyntheticAgent(record);
     return {
       principalId: principal.id,
       principalKind: principal.kind,
@@ -174,31 +224,6 @@ export class IdentityService {
     };
   }
 
-  issueAgentToken(input: IssueAgentTokenInput, actor: AuthenticatedPrincipal): IssuedAgentToken {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(input.principalId);
-    if (!principal || principal.kind !== "agent" || principal.status !== "active") {
-      throw new IdentityError("principal_forbidden", "Token można wydać wyłącznie aktywnemu agentowi.");
-    }
-    const label = input.label.trim();
-    if (!label || label.length > 120) {
-      throw new IdentityError("invalid_request", "Etykieta tokenu musi mieć od 1 do 120 znaków.");
-    }
-    const now = this.clock();
-    const expiresAtTimestamp = input.expiresAt === undefined ? null : Date.parse(input.expiresAt);
-    if (expiresAtTimestamp !== null && !Number.isFinite(expiresAtTimestamp)) {
-      throw new IdentityError("invalid_request", "Nieprawidłowa data wygaśnięcia.");
-    }
-    const expiresAt = expiresAtTimestamp === null ? null : new Date(expiresAtTimestamp).toISOString();
-    if (expiresAt !== null && expiresAt <= now) {
-      throw new IdentityError("invalid_request", "Data wygaśnięcia musi być w przyszłości.");
-    }
-
-    const issued = this.createTokenRecord(principal.id, "agent_token", label, now, expiresAt);
-    this.store.saveCredential(issued.record, actor.principalId);
-    return { credential: publicCredential(issued.record), token: issued.token };
-  }
-
   createWorker(actor: AuthenticatedPrincipal): Principal {
     this.requireOwnerSession(actor);
     const principal: Principal = { id: this.id(), kind: "worker", status: "active" };
@@ -206,7 +231,7 @@ export class IdentityService {
     return principal;
   }
 
-  issueWorkerToken(input: IssueAgentTokenInput, actor: AuthenticatedPrincipal): IssuedAgentToken {
+  issueWorkerToken(input: IssueWorkerTokenInput, actor: AuthenticatedPrincipal): IssuedWorkerToken {
     this.requireOwnerSession(actor);
     const principal = this.store.getPrincipal(input.principalId);
     if (principal?.kind !== "worker" || principal.status !== "active") throw new IdentityError("principal_forbidden", "Active worker required.");
@@ -233,10 +258,24 @@ export class IdentityService {
     return project;
   }
 
-  revokeCredential(credentialId: string, actor: AuthenticatedPrincipal): void {
+  /**
+   * Revokes one active worker token and nothing else. The credential must be
+   * a stored `worker_token` whose principal is a worker, and, when the caller
+   * names the worker principal it provisioned, that same principal. Every
+   * other credential, an agent token or a historical owner session among
+   * them, is refused with the answer an unknown credential gets, before the
+   * store's revocation runs: it stays exactly as it was. Agent tokens are
+   * revoked by `account.token_revoke` only.
+   */
+  revokeWorkerToken(credentialId: string, actor: AuthenticatedPrincipal, workerPrincipalId?: string): void {
     this.requireOwnerSession(actor);
-    if (!this.store.revokeCredential(credentialId, this.clock(), actor.principalId)) {
-      throw new IdentityError("invalid_request", "Nie znaleziono poświadczenia.");
+    const credential = this.store.getCredentialForAuthentication(credentialId);
+    const principal = credential ? this.store.getPrincipal(credential.principalId) : null;
+    if (!credential || credential.kind !== "worker_token"
+      || !principal || principal.kind !== "worker" || principal.id !== credential.principalId
+      || (workerPrincipalId !== undefined && credential.principalId !== workerPrincipalId)
+      || !this.store.revokeCredential(credential.id, this.clock(), actor.principalId)) {
+      throw new IdentityError("invalid_request", "Nie znaleziono tokenu workera.");
     }
   }
 
@@ -298,81 +337,6 @@ export class IdentityService {
     if (actor.authenticationMethod === "provider_session") return this.humanRuntimeAccess(actor);
     if (actor.principalKind !== "agent" || !this.runtimeAccess) return [];
     return this.currentRuntimeAccess(actor, this.store.getCredentialForAuthentication(actor.credentialId)!);
-  }
-
-  issueRuntimeCredential(value: unknown, actor: AuthenticatedPrincipal): IssuedRuntimeCredential {
-    const store = this.requireRuntimeAdministration(actor);
-    const input = parseRuntimeInput(issueRuntimeCredentialSchema, value, "Invalid runtime credential request.");
-    const principal = this.store.getPrincipal(input.principalId);
-    if (principal?.kind !== "agent" || principal.status !== "active") {
-      throw new IdentityError("principal_forbidden", "A runtime credential can be issued only to an active agent.");
-    }
-    const label = input.label.trim();
-    if (!label) throw new IdentityError("invalid_request", "Credential label must contain 1 to 120 characters.");
-    const now = this.clock();
-    const expiresAt = futureTimestamp(input.expiresAt, now);
-    const requested = uniqueScopes(input.projects);
-    for (const scope of requested) {
-      const delegation = store.getRuntimeDelegation(principal.id, scope.projectId);
-      const sponsor = delegation ? this.store.getPrincipal(delegation.sponsorId) : null;
-      if (!store.hasRuntimeProject(scope.projectId) || !delegation || delegation.revokedAt !== null
-        || (delegation.expiresAt !== null && delegation.expiresAt <= now)
-        || sponsor?.kind !== "owner" || sponsor.status !== "active"
-        || scope.actions.some(action => !delegation.actions.includes(action))) {
-        throw new IdentityError("invalid_request", `Project ${scope.projectId} has no active delegation covering the requested actions.`);
-      }
-    }
-    const issued = this.createTokenRecord(principal.id, "agent_token", label, now, expiresAt);
-    const scopes = requested.map(scope => ({ credentialId: issued.record.id, projectId: scope.projectId, actions: scope.actions, createdAt: now }));
-    store.issueScopedCredential(issued.record, scopes, actor.principalId);
-    return { credential: publicCredential(issued.record), token: issued.token, scopes };
-  }
-
-  rotateRuntimeCredential(value: unknown, actor: AuthenticatedPrincipal): RotatedRuntimeCredential {
-    const store = this.requireRuntimeAdministration(actor);
-    const input = parseRuntimeInput(rotateRuntimeCredentialSchema, value, "Invalid runtime credential rotation.");
-    const now = this.clock();
-    const replaced = this.store.getCredentialForAuthentication(input.credentialId);
-    const principal = replaced ? this.store.getPrincipal(replaced.principalId) : null;
-    const previous = replaced ? store.listRuntimeCredentialScopes(replaced.id) : [];
-    if (!replaced || replaced.kind !== "agent_token" || replaced.status !== "active" || replaced.revokedAt !== null
-      || (replaced.expiresAt !== null && replaced.expiresAt <= now)
-      || principal?.kind !== "agent" || principal.status !== "active" || !previous.length) {
-      throw new IdentityError("invalid_request", "An active scoped runtime credential of an active agent is required.");
-    }
-    const expiresAt = input.expiresAt === undefined ? replaced.expiresAt : futureTimestamp(input.expiresAt, now);
-    if (replaced.expiresAt !== null && (expiresAt === null || expiresAt > replaced.expiresAt)) {
-      throw new IdentityError("invalid_request", "Rotation cannot extend the replaced credential's expiry.");
-    }
-    const narrowed = input.projects ? uniqueScopes(input.projects) : previous.map(({ projectId, actions }) => ({ projectId, actions }));
-    for (const scope of narrowed) {
-      const prior = previous.find(entry => entry.projectId === scope.projectId);
-      if (!prior || scope.actions.some(action => !prior.actions.includes(action))) {
-        throw new IdentityError("invalid_request", "Rotation can only keep or narrow the replaced credential's scope.");
-      }
-    }
-    const label = input.label?.trim() ?? replaced.label;
-    if (!label) throw new IdentityError("invalid_request", "Credential label must contain 1 to 120 characters.");
-    const issued = this.createTokenRecord(principal.id, "agent_token", label, now, expiresAt);
-    const scopes = narrowed.map(scope => ({ credentialId: issued.record.id, projectId: scope.projectId, actions: scope.actions, createdAt: now }));
-    if (!store.rotateScopedCredential(replaced.id, now, issued.record, scopes, actor.principalId)) {
-      throw new IdentityError("invalid_request", "An active scoped runtime credential of an active agent is required.");
-    }
-    return { credential: publicCredential(issued.record), token: issued.token, scopes, replacedCredentialId: replaced.id };
-  }
-
-  /**
-   * Runtime delegation needed a current owner session as its sponsor. Owner
-   * sessions were retired (D3-1a) and installation authority cannot sponsor
-   * agents, so no actor can administer runtime delegations or scoped runtime
-   * credentials any more: every caller is refused after authentication, and
-   * nothing substitutes another sponsor. The delegation actions were removed
-   * (D3-1b, rows 11.18 to 11.20); the credential issue and rotation (rows
-   * 11.21 and 11.22) stay refused here until D3-1c removes them.
-   */
-  private requireRuntimeAdministration(actor: AuthenticatedPrincipal): RuntimeAccessStore {
-    this.requireCurrentAuthentication(actor);
-    throw new IdentityError("owner_authentication_required", "Runtime delegation required an owner session, which no longer exists; the installation token cannot sponsor agents.");
   }
 
   /** Exact opaque session plus current explicit aggregate; no stored machine credential. */
@@ -510,8 +474,19 @@ export class IdentityService {
       || credential.status !== "active"
       || credential.revokedAt !== null
       || (credential.expiresAt !== null && credential.expiresAt <= now)
+      || (credential.kind === "agent_token" && this.separatesAgentTokens()
+        && this.syntheticAgents.get(credential.id) !== credential.verifierHash)
     ) {
       throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+    }
+  }
+
+  /** Records a credential that has just matched the synthetic verifier, most recent last, within the bound. */
+  private recordSyntheticAgent(record: CredentialAuthenticationRecord): void {
+    this.syntheticAgents.delete(record.id);
+    this.syntheticAgents.set(record.id, record.verifierHash);
+    if (this.syntheticAgents.size > SYNTHETIC_AGENT_RECORD_LIMIT) {
+      this.syntheticAgents.delete(this.syntheticAgents.keys().next().value!);
     }
   }
 
@@ -550,38 +525,8 @@ function subjectKind(kind: PrincipalKind): SubjectKind {
   return kind === "owner" ? "human" : kind;
 }
 
-function canonicalActions(actions: readonly RuntimeAction[]): RuntimeAction[] {
-  return runtimeActions.filter(action => actions.includes(action));
-}
-
-function uniqueScopes(scopes: Array<{ projectId: string; actions: RuntimeAction[] }>): Array<{ projectId: string; actions: RuntimeAction[] }> {
-  if (new Set(scopes.map(scope => scope.projectId)).size !== scopes.length) {
-    throw new IdentityError("invalid_request", "Each project may appear only once in a credential scope.");
-  }
-  return scopes.map(scope => ({ projectId: scope.projectId, actions: canonicalActions(scope.actions) }));
-}
-
 function earliest(left: string | null, right: string | null): string | null {
   if (left === null) return right;
   if (right === null) return left;
   return left < right ? left : right;
-}
-
-function futureTimestamp(value: string | undefined, now: string): string | null {
-  if (value === undefined) return null;
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) throw new IdentityError("invalid_request", "Invalid expiry timestamp.");
-  const normalized = new Date(parsed).toISOString();
-  if (normalized <= now) throw new IdentityError("invalid_request", "Expiry must be in the future.");
-  return normalized;
-}
-
-function parseRuntimeInput<T>(schema: ZodType<T>, value: unknown, message: string): T {
-  const parsed = schema.safeParse(value);
-  if (parsed.success) return parsed.data;
-  // Unsupported grants are refused explicitly rather than stored for a later slice.
-  if (parsed.error.issues.some(issue => issue.path.includes("actions"))) {
-    throw new IdentityError("invalid_request", `Unsupported runtime action. Supported actions: ${runtimeActions.join(", ")}.`);
-  }
-  throw new IdentityError("invalid_request", message);
 }

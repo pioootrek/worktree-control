@@ -1,4 +1,5 @@
 // test-tier: heavy (durable SQLite stores, network listeners)
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -11,6 +12,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { AuthenticationService } from "../server/modules/authentication";
+import { IdentityService } from "../server/modules/identity";
 import { runAuthCommand } from "./auth-management";
 import { LEGACY_IDENTITY_UNAVAILABLE, runIdentityCommand } from "./identity-management";
 import { writeServiceAccess } from "./service-access";
@@ -36,6 +39,42 @@ function seedAgent(databasePath: string, id = "agent-1"): string {
   const store = new SqliteStateStore(databasePath);
   try { store.savePrincipal({ id, kind: "agent", status: "active" }, "fixture"); } finally { store.close(); }
   return id;
+}
+
+/**
+ * Test setup only: an active agent token written through the store's
+ * credential writer, as an earlier release left it. No identity command or
+ * service method issues agent tokens any more (D3-1c): `account.token_issue`
+ * does, in better-auth.
+ */
+function seedAgentToken(databasePath: string, principalId: string): { id: string; token: string } {
+  const store = new SqliteStateStore(databasePath);
+  try { return writeAgentToken(store, principalId, token => createHash("sha256").update(token).digest("hex")); } finally { store.close(); }
+}
+
+/**
+ * Test setup only: an active agent token written through the store's
+ * credential writer with the verifier the offline token-mode identity service
+ * expects for an agent token (`syntheticAgentTokenVerifier`, the synthetic
+ * verifier of OPEN-19), so the token is one real token mode accepts. The
+ * persisted mode must already be token mode; the test never picks the verifier.
+ */
+function seedTokenModeAgentToken(databasePath: string, principalId: string): { id: string; token: string } {
+  const store = new SqliteStateStore(databasePath);
+  try {
+    const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+    if (authentication.mode() !== "token") throw new Error("The fixture database is not in token mode.");
+    const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
+    return writeAgentToken(store, principalId, token => identity.syntheticAgentTokenVerifier(token));
+  } finally { store.close(); }
+}
+
+function writeAgentToken(store: SqliteStateStore, principalId: string, verifier: (token: string) => string): { id: string; token: string } {
+  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+  store.saveCredential({ id, principalId, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`,
+    verifierHash: verifier(token), status: "active", expiresAt: null,
+    createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
+  return { id, token };
 }
 
 function seedMode(databasePath: string, mode: "better-auth"): void {
@@ -91,10 +130,18 @@ const REMOVED_ROLE_COMMANDS = [
   ["list-runtime-access", "--principal-id", "agent-1"],
 ];
 
+/** The agent token and runtime credential commands removed by D3-1c (rows 11.8, 11.10, 11.21 and 11.22), with valid options. */
+const REMOVED_TOKEN_COMMANDS = [
+  ["issue-agent-token", "--principal-id", "agent-1", "--label", "Codex"],
+  ["revoke-token", "--credential-id", "credential-1"],
+  ["issue-runtime-credential", "--principal-id", "agent-1", "--label", "runtime", "--projects-json", '[{"projectId":"project-1","actions":["projects:read"]}]'],
+  ["rotate-runtime-credential", "--credential-id", "credential-1", "--label", "rotated"],
+];
+
 const REMOVED_COMMANDS = [
   ["bootstrap-owner"], ["recover-owner"], ["renew-owner", "--label", "Rotated"], ["create-agent"], ["list-agents"],
   ["revoke-agent", "--principal-id", "agent-1"], ["list-agent-tokens", "--principal-id", "agent-1"],
-  ...REMOVED_ROLE_COMMANDS,
+  ...REMOVED_ROLE_COMMANDS, ...REMOVED_TOKEN_COMMANDS,
 ];
 
 describe("identity management CLI", () => {
@@ -119,46 +166,47 @@ describe("identity management CLI", () => {
   });
 
   it.each([
-    ["issue-runtime-credential", "--principal-id", "agent", "--principal-id", "again", "--label", "client", "--projects-json", "[]"],
-    ["issue-runtime-credential", "--principal-id"],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "[]", "--token", "secret"],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "[]", "trailing"],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "@file"],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", '[{"projectId":"p","actions":["tests:launch"]}]'],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", '[{"projectId":"p","actions":["projects:read"],"sponsorId":"owner"}]'],
-    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client"],
-    ["rotate-runtime-credential", "--credential-id", "id", "--label", "a", "--label", "b"],
-    ["rotate-runtime-credential", "--credential-id", "id", "--sponsor-id", "owner"],
-  ])("rejects malformed runtime flags before acquiring the lock: %j", async (...args) => {
+    ["create-knowledge-project"],
+    ["create-knowledge-project", "--name"],
+    ["create-knowledge-project", "--name", "--data-dir"],
+  ])("rejects malformed options of the surviving command before acquiring the lock: %j", async (...args) => {
     const appPaths = paths(), lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
       const failure = await runIdentityCommand(args, appPaths, { environment: {}, write: () => { throw new Error("Unexpected output"); } }).catch((error: Error) => error);
-      expect(failure).toBeInstanceOf(Error);
-      expect(String(failure)).not.toContain("already running");
+      expect(String(failure)).toContain("Missing value for --name");
+      expect(existsSync(appPaths.databasePath)).toBe(false);
     } finally { lock.release(); }
   });
 
-  it("refuses runtime credential administration to installation and anonymous authority, which cannot sponsor agents, and preserves the offline lock", async () => {
+  it("refuses the removed token and runtime credential commands offline in token and open mode, leaving an agent token untouched and issuing nothing", async () => {
     const appPaths = paths(), lines: string[] = [];
     const write = (line: string) => lines.push(line);
     await runAuthCommand(["token", "generate"], appPaths, { write });
-    const installation = JSON.parse(lines.pop()!).token;
-    const agent = seedAgent(appPaths.databasePath);
-    const environment = { WORKTREE_CONTROL_TOKEN: installation };
+    const installation = JSON.parse(lines.pop()!).token as string;
+    const agent = seedAgentToken(appPaths.databasePath, seedAgent(appPaths.databasePath));
     const store = new SqliteStateStore(appPaths.databasePath);
     const project = store.addProject({ name: "Runtime", repositoryPath: "/code/runtime", port: 3510, executable: "node", args: ["server.js"] });
     store.close();
-    const issue = ["issue-runtime-credential", "--principal-id", agent, "--label", "configuration", "--projects-json", JSON.stringify([{ projectId: project.id, actions: ["profiles:select", "config:write"] }])];
-    for (const command of [issue, ["rotate-runtime-credential", "--credential-id", "00000000-0000-4000-8000-000000000001"]]) {
-      await expect(runIdentityCommand(command, appPaths, { environment, write })).rejects.toThrow("owner session");
+    const credentials = () => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try { return reader.listPrincipalCredentials("agent-1"); } finally { reader.close(); }
+    };
+    const before = credentials();
+    expect(before).toEqual([expect.objectContaining({ id: agent.id, kind: "agent_token", status: "active", revokedAt: null })]);
+    const commands = REMOVED_TOKEN_COMMANDS.map(removed => removed.map(value => value === "credential-1" ? agent.id : value === "project-1" ? project.id : value));
+    for (const environment of [{ WORKTREE_CONTROL_TOKEN: installation }, {}]) {
+      for (const command of commands) {
+        const failure = await runIdentityCommand(command, appPaths, { environment, write }).catch((error: Error) => error);
+        expect(String(failure), command[0]).toContain("Available identity commands: create-knowledge-project");
+        expect(String(failure), command[0]).not.toContain(command[0]);
+      }
+      if (Object.keys(environment).length) await runAuthCommand(["mode", "set", "open"], appPaths, { write: () => {} });
     }
     expect(lines).toEqual([]);
-    const lock = acquireControllerLock(appPaths.controllerLockPath);
-    try {
-      await expect(runIdentityCommand(issue, appPaths, { environment })).rejects.toThrow("already running");
-    } finally { lock.release(); }
-    await runAuthCommand(["mode", "set", "open"], appPaths, { write });
-    await expect(runIdentityCommand(issue, appPaths, { environment: {} })).rejects.toThrow("owner session");
+    expect(credentials()).toEqual(before);
+    // Positive control: the same database, in open mode, still administers the surviving command.
+    await runIdentityCommand(["create-knowledge-project", "--name", "Kept"], appPaths, { environment: {}, write });
+    expect((JSON.parse(lines.pop()!) as { project: { name: string } }).project.name).toBe("Kept");
   });
 
   it("refuses the removed grant, role and delegation commands offline with a valid installation token, writing nothing", async () => {
@@ -212,13 +260,11 @@ describe("identity management CLI", () => {
     await runAuthCommand(["token", "generate"], appPaths, { write: (line) => status.push(line) });
     const { token } = JSON.parse(status[0]!) as { token: string };
     await runAuthCommand(["mode", "set", "open"], appPaths, { write: () => {} });
-    const agent = seedAgent(appPaths.databasePath);
+    const issued = seedAgentToken(appPaths.databasePath, seedAgent(appPaths.databasePath));
     const output: string[] = [];
     const anonymous = { environment: {}, write: (line: string) => output.push(line) };
     await runIdentityCommand(["create-knowledge-project", "--name", "Open"], appPaths, anonymous);
     expect((JSON.parse(output.pop()!) as { project: { name: string } }).project.name).toBe("Open");
-    await runIdentityCommand(["issue-agent-token", "--principal-id", agent, "--label", "Open"], appPaths, anonymous);
-    const issued = JSON.parse(output.pop()!) as { credential: { id: string }; token: string };
     const createProject = ["create-knowledge-project", "--name", "Checked"];
 
     const lock = acquireControllerLock(appPaths.controllerLockPath);
@@ -231,8 +277,26 @@ describe("identity management CLI", () => {
     await runAuthCommand(["mode", "set", "token"], appPaths, { write: () => {} });
     await expect(runIdentityCommand(createProject, appPaths, { environment: {} })).rejects.toThrow("WORKTREE_CONTROL_TOKEN");
     await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
-    // An agent token authenticates, but holds no installation authority.
-    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("uprawnień instalacji");
+    const credential = (id: string) => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try { return reader.listPrincipalCredentials("agent-1").find(stored => stored.id === id); } finally { reader.close(); }
+    };
+    const knowledgeProjects = () => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try { return reader.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort(); } finally { reader.close(); }
+    };
+    const projectsBefore = knowledgeProjects();
+    expect(projectsBefore).not.toContain("Checked");
+    // The plain (account-style) agent token stored under open mode is refused in token mode before any use is recorded.
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
+    expect(credential(issued.id)).toMatchObject({ kind: "agent_token", status: "active", revokedAt: null, lastUsedAt: null });
+    // A genuine token-mode agent token authenticates (its use is recorded), but holds no installation authority.
+    const synthetic = seedTokenModeAgentToken(appPaths.databasePath, "agent-1");
+    expect(credential(synthetic.id)).toMatchObject({ kind: "agent_token", status: "active", lastUsedAt: null });
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: synthetic.token } })).rejects.toThrow("uprawnień instalacji");
+    expect(credential(synthetic.id)?.lastUsedAt).not.toBeNull();
+    expect(credential(issued.id)?.lastUsedAt).toBeNull();
+    expect(knowledgeProjects()).toEqual(projectsBefore);
     expect(output).toEqual([]);
     await runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token }, write: (line) => output.push(line) });
     expect((JSON.parse(output.pop()!) as { project: { name: string } }).project.name).toBe("Checked");
@@ -259,7 +323,7 @@ describe("identity management CLI", () => {
     await runAuthCommand(["token", "generate"], appPaths, { write: (line) => lines.push(line) });
     const installation = JSON.parse(lines.pop()!).token as string;
     seedMode(appPaths.databasePath, "better-auth");
-    const commands = [["revoke-token", "--credential-id", "credential-1"], ["create-knowledge-project", "--name", "Account mode"]];
+    const commands = [["create-knowledge-project", "--name", "Account mode"]];
     // Offline, under the lock: refused by the persisted mode, whichever credential is presented.
     for (const environment of [{}, { WORKTREE_CONTROL_TOKEN: installation }, { WORKTREE_CONTROL_OWNER_TOKEN: `wts_00000000-0000-4000-8000-000000000009_${"c".repeat(64)}` }]) {
       for (const command of commands) {
@@ -268,7 +332,7 @@ describe("identity management CLI", () => {
     }
     expect(lines).toEqual([]);
     // Connected: refused before any request, not downgraded to the API listener or the private socket.
-    const controller = await recordingController({ revoked: true });
+    const controller = await recordingController({ project: { name: "Account mode" } });
     publishController(appPaths, controller.endpoint, "better-auth");
     const lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
@@ -294,22 +358,22 @@ describe("identity management CLI", () => {
     }
   });
 
-  it("revokes access through a running token-mode controller without acquiring the offline lock", async () => {
+  it("creates a Knowledge project through a running token-mode controller without acquiring the offline lock", async () => {
     const appPaths = paths();
-    const controller = await recordingController({ revoked: true });
+    const controller = await recordingController({ project: { id: "knowledge-1", name: "Running" } });
     publishController(appPaths, controller.endpoint, "token");
     const lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
       const output: string[] = [];
-      await runIdentityCommand(["revoke-token", "--credential-id", "credential-1"], appPaths, {
+      await runIdentityCommand(["create-knowledge-project", "--name", "Running"], appPaths, {
         environment: { WORKTREE_CONTROL_TOKEN: "installation-token" },
         write: (line) => output.push(line),
       });
-      expect(JSON.parse(output[0]!)).toEqual({ revoked: true });
+      expect(JSON.parse(output[0]!)).toEqual({ project: { id: "knowledge-1", name: "Running" } });
       expect(controller.requests).toEqual([{
         url: "/api/identity/admin",
         authorization: "Bearer installation-token",
-        body: { action: "revoke-token", credentialId: "credential-1" },
+        body: { action: "create-knowledge-project", name: "Running" },
       }]);
     } finally {
       lock.release();

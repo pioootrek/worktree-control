@@ -1,4 +1,5 @@
 import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
 import { KnowledgeService } from "./modules/knowledge";
+import { AgentTokenVerifier } from "./modules/operations";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
@@ -25,6 +27,7 @@ import { runIdentityCommand } from "../cli/identity-management";
 import { writeServiceAccess } from "../cli/service-access";
 import { OWNER_CREDENTIAL_REQUIRED } from "../cli/credentials";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
+import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -139,21 +142,37 @@ describe("installation token mode across transports", () => {
     });
     const grants = f.store.listKnowledgeProjectGrants(f.agent.id);
     expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id, permissions: ["knowledge:read"] })]);
-    // The legacy grant and role administration was removed (D3-1b): unsupported for every caller, with no read or write.
+    const credentials = f.store.listPrincipalCredentials(f.agent.id);
+    expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
+    // The legacy grant and role administration (D3-1b) and the agent token and runtime credential
+    // administration (D3-1c, rows 11.8, 11.10, 11.21 and 11.22) were removed: unknown actions for
+    // every authenticated caller, refused with no read or write; an unauthenticated caller gets 401 first.
     for (const body of [
       { action: "list-knowledge-grants", principalId: f.agent.id },
       { action: "grant-knowledge", principalId: f.agent.id, projectId: f.project.id, permissions: ["knowledge:read", "knowledge:write"] },
       { action: "revoke-knowledge-grant", principalId: f.agent.id, projectId: f.project.id },
       { action: "set-knowledge-role", principalId: f.agent.id, projectId: f.project.id, role: "reader", expectedRevision: 0 },
+      { action: "issue-agent-token", principalId: f.agent.id, label: "escalation" },
+      { action: "revoke-token", credentialId: f.agentCredential.id },
+      { action: "issue-runtime-credential", principalId: f.agent.id, label: "escalation", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] },
+      { action: "rotate-runtime-credential", credentialId: f.agentCredential.id },
     ]) {
       for (const token of [f.installationToken, f.agentToken]) {
         const response = await admin(token, body);
         expect(response.status, body.action).toBe(400);
-        expect(await response.text()).not.toContain("grants");
+        const text = await response.text();
+        expect(text).not.toContain("grants");
+        expect(text).not.toContain("wts_");
       }
+      const anonymous = await fetch(`${f.base}/api/identity/admin`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      expect(anonymous.status, body.action).toBe(401);
     }
     expect(f.store.listKnowledgeProjectGrants(f.agent.id)).toEqual(grants);
     expect(f.store.listKnowledgeRoleBindings(f.agent.id)).toEqual([]);
+    // Only the bearer check's usage stamp may move; no credential was issued, revoked or rescoped.
+    const unchanged = (list: typeof credentials) => list.map(credential => ({ ...credential, lastUsedAt: null }));
+    expect(unchanged(f.store.listPrincipalCredentials(f.agent.id))).toEqual(unchanged(credentials));
+    expect(f.store.listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     // Positive control: a retained action is still the installation's alone.
     expect((await admin(f.installationToken, { action: "create-knowledge-project", name: "Retained" })).status).toBe(200);
     expect((await admin(f.agentToken, { action: "create-knowledge-project", name: "Escalation" })).status).toBe(403);
@@ -178,6 +197,36 @@ describe("installation token mode across transports", () => {
     expect(legacy.status).toBe(401);
     const scoped = await f.mcpClient(f.agentToken);
     expect((await scoped.listTools()).tools.map(({ name }) => name)).not.toContain("list_projects");
+  });
+
+  it("refuses an unexpired account token over HTTP and MCP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
+    const f = await setup();
+    // An agent holding a token exactly as account.token_issue stores it: the `wts_` wire format, the plain SHA-256
+    // of the whole token, the same store writer, active and unexpired, with a read grant on the project.
+    const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+    f.store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
+    f.store.saveKnowledgeProjectGrant({ principalId: accountAgent, projectId: f.project.id, permissions: ["knowledge:read"], revokedAt: null }, "fixture");
+    f.store.accountAdministration().issueToken({
+      accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
+      expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
+    });
+    expect((await f.knowledgeCall(accountToken, "projects", {})).status).toBe(401);
+    expect((await fetch(`${f.base}/api/identity`, { headers: { Authorization: `Bearer ${accountToken}` } })).status).toBe(401);
+    const initialize = await fetch(f.endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "account", version: "1" } } }),
+    });
+    expect(initialize.status).toBe(401);
+    // Refused before usage: the credential is untouched, still active and never marked used.
+    expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
+    // Positive controls in the same token-mode controller: the synthetic agent over HTTP and MCP.
+    expect((await f.knowledgeCall(f.agentToken, "projects", {})).status).toBe(200);
+    expect((await (await f.mcpClient(f.agentToken)).listTools()).tools.length).toBeGreaterThan(0);
+    // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
+    const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
+    expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
+    expect(betterAuth.verify("agent_token", f.agentToken)).toBeNull();
   });
 
   it("invalidates the previous installation token immediately after rotation", async () => {
@@ -244,13 +293,19 @@ describe("installation token mode across transports", () => {
     // Agents have no supported creator in this cut: the principal is established through the store.
     f.store.savePrincipal({ id: "open-agent", kind: "agent", status: "active" }, "fixture");
     expect((await f.cli("identity", ["create-knowledge-project", "--name", "Open CLI"])).project).toMatchObject({ name: "Open CLI" });
-    expect((await f.cli("identity", ["issue-agent-token", "--principal-id", "open-agent", "--label", "open"])).credential)
-      .toMatchObject({ principalId: "open-agent", kind: "agent_token" });
-    // The removed grant commands are unknown even to the open-mode controller's anonymous authority.
-    await expect(f.cli("identity", ["grant-knowledge", "--principal-id", "open-agent", "--project-id", f.project.id, "--permissions", "knowledge:read"]))
-      .rejects.toThrow("Available identity commands");
-    await expect(f.cli("identity", ["list-knowledge-grants", "--principal-id", "open-agent"])).rejects.toThrow("Available identity commands");
+    // The removed grant (D3-1b) and token and runtime credential (D3-1c) commands are unknown even to
+    // the open-mode controller's anonymous authority: refused by the CLI before any endpoint is called.
+    for (const command of [
+      ["grant-knowledge", "--principal-id", "open-agent", "--project-id", f.project.id, "--permissions", "knowledge:read"],
+      ["list-knowledge-grants", "--principal-id", "open-agent"],
+      ["issue-agent-token", "--principal-id", "open-agent", "--label", "open"],
+      ["revoke-token", "--credential-id", f.agentCredential.id],
+      ["issue-runtime-credential", "--principal-id", "open-agent", "--label", "open", "--projects-json", JSON.stringify([{ projectId: f.project.id, actions: ["projects:read"] }])],
+      ["rotate-runtime-credential", "--credential-id", f.agentCredential.id],
+    ]) await expect(f.cli("identity", command), command[0]).rejects.toThrow("Available identity commands");
     expect(f.store.listKnowledgeProjectGrants("open-agent")).toEqual([]);
+    expect(f.store.listPrincipalCredentials("open-agent")).toEqual([]);
+    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
 
     const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
     const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();
@@ -280,7 +335,17 @@ describe("installation token mode across transports", () => {
     expect((await f.cli("identity", administer, installation)).project).toMatchObject({ name: "Administered" });
     // The pre-rename variable is still honored (with a deprecation warning on stderr).
     expect((await f.cli("identity", administer, { WORKTREE_SWITCHER_TOKEN: f.installationToken })).project).toMatchObject({ name: "Administered" });
-    await f.cli("identity", ["revoke-token", "--credential-id", f.agentCredential.id], installation);
+    // The removed revoke-token command (D3-1c, row 11.10) is unknown for every caller, refused by the CLI
+    // before the credential check and the endpoint; the agent token keeps working.
+    const retired = ["revoke-token", "--credential-id", f.agentCredential.id];
+    const callers: Array<Record<string, string>> = [{}, installation, { WORKTREE_CONTROL_OWNER_TOKEN: f.agentToken }];
+    for (const environment of callers) {
+      await expect(f.cli("identity", retired, environment)).rejects.toThrow("Available identity commands");
+    }
+    expect((await f.cli("knowledge", ["projects"], reader)).items).toEqual([expect.objectContaining({ id: f.project.id, writable: false })]);
+    // Historical token mode (deferred): the agent token is revoked by the test-only writer as the current
+    // installation actor, and the CLI refuses it at once.
+    legacyAgentTokens(f.store, f.identity, f.authentication.authenticateInstallation(f.installationToken)!).revoke(f.agentCredential.id);
     await expect(f.cli("knowledge", ["projects"], reader)).rejects.toThrow("invalid_credential");
     await create(installation, "installation");
   });
