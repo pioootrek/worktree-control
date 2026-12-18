@@ -309,7 +309,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     await expect(f.clients[0].readResource({ uri: `worktree-switcher://projects/${projectId}/worktrees` })).rejects.toThrow("project_access_denied");
   });
 
-  it("refuses retired runtime administration over HTTP to every caller and writes nothing", async () => {
+  it("refuses retired runtime administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
     const f = await fixture();
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const worker = f.identity.createWorker(f.installation);
@@ -317,6 +317,8 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const delegation = f.store.getRuntimeDelegation(target.principalId, target.projectId);
     const credentials = f.store.listPrincipalCredentials(target.principalId);
     const scopes = f.store.listRuntimeCredentialScopes(f.issued[0].credential.id);
+    // Observes the only usage writer without replacing it: the store write still happens.
+    const usage = vi.spyOn(f.store, "recordCredentialUsed");
     const bodies = [
       { action: "set-runtime-delegation", ...target, actions: configurationActions, expectedRevision: 1 },
       { action: "set-runtime-delegation", ...target, actions: all, expectedRevision: 1, expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
@@ -338,7 +340,20 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     // A request naming its own sponsor is refused structurally, whoever sends it.
     expect((await f.admin({ ...bodies[0], sponsorId: f.authority.sponsor.id })).status).toBe(400);
     expect(f.store.getRuntimeDelegation(target.principalId, target.projectId)).toEqual(delegation);
-    expect(f.store.listPrincipalCredentials(target.principalId)).toEqual(credentials);
+    // The documented D3-1 exception (docs/auth-phase-p-delivery-plan.md, credential usage): the legacy
+    // IdentityService.authenticateBearer records each successful bearer check, and the scoped agent's
+    // token passed that check before every refusal. Its lastUsedAt is the last value that writer stored,
+    // compared exactly rather than against the wall clock; every other field of every credential of the
+    // target principal is unchanged.
+    const usedId = f.issued[0].credential.id;
+    const recorded = usage.mock.calls.filter(([id]) => id === usedId).map(([, usedAt]) => usedAt);
+    expect(recorded.length).toBeGreaterThanOrEqual(bodies.length);
+    const after = f.store.listPrincipalCredentials(target.principalId);
+    expect(after.map(credential => credential.id)).toEqual(credentials.map(credential => credential.id));
+    expect(after.find(credential => credential.id === usedId)!.lastUsedAt).toBe(recorded.at(-1));
+    const withoutUsage = (list: typeof credentials) => list.map(credential => credential.id === usedId ? { ...credential, lastUsedAt: "recorded" } : credential);
+    expect(withoutUsage(after)).toEqual(withoutUsage(credentials));
+    usage.mockRestore();
     expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
     // The stored scope still authorizes: the refusals changed nothing.
     expect((await f.call(f.clients[0], "get_identity")).value.runtimeAccess).toEqual([{ projectId: target.projectId, actions: all, expiresAt: null }]);

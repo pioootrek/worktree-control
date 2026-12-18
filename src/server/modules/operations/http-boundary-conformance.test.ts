@@ -729,9 +729,19 @@ describe("real API and unix acceptance", () => {
 
   it("keeps legacy paths working in legacy mode, five per listener (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
-    for (const command of ["status", "project", "backup", "identity-admin", "auth-provider"]) {
-      expect((await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply).body).toEqual({ result: { echo: { command } } });
+    f.legacy.mockClear();
+    const supported = ["status", "project", "backup", "auth-provider"];
+    for (const command of supported) {
+      const reply = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
+      expect(reply.status).toBe(200);
+      expect(reply.body).toEqual({ result: { echo: { command } } });
     }
+    expect(f.legacy.mock.calls.map(([body]) => body)).toEqual(supported.map(command => ({ command })));
+    // identity-admin was removed with owner sessions (D3-1a): the socket refuses it before the executor.
+    const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command: "identity-admin" }) }).reply;
+    expect(removed.status).toBe(404);
+    expect(removed.body).toEqual({ error: "Unknown admin operation." });
+    expect(f.legacy).toHaveBeenCalledTimes(supported.length);
     for (const path of ["/", "/index.html", "/api/auth/status", "/api/unknown", "/api/operations-old/session.describe"]) {
       const reply = await new Promise<number>((resolve, reject) => {
         const call = request({ hostname: "127.0.0.1", port: (f.controller.server.address() as AddressInfo).port, path }, res => { res.resume(); res.on("end", () => resolve(res.statusCode!)); }); call.on("error", reject); call.end();
