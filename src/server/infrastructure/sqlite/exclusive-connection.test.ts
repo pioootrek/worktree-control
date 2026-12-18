@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup } from "@/server/controller-backup";
 import { ExclusiveConnectionError, type ExclusiveConnectionOptions } from "./exclusive-connection";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -527,6 +527,107 @@ describe("shared core admission on the same connection gate", () => {
     network.open();
     expect(await operation).toBe("after-idle");
     expect(order).toEqual(["validate", "provider", "commit"]);
+  });
+
+  it("refuses an idle call whose signal is already aborted, without running its work or releasing admission", async () => {
+    const f = fixture({ admission: "strict" });
+    const aborted = new AbortController(); aborted.abort();
+    const live = new AbortController();
+    let ran = 0;
+    const observed = await admission(f.store).run(async () => {
+      const refused = await asyncCode(() => admission(f.store).idle(async () => { ran++; }, { signal: aborted.signal }));
+      const held = { sql: code(() => f.store.listProjects()), coreActive: snapshot(f.store).coreActive };
+      // Positive control: the same call with a live signal runs its work and returns re-admitted.
+      const control = await admission(f.store).idle(async () => { ran++; return "ran"; }, { signal: live.signal });
+      return { refused, held, control, after: code(() => f.store.listProjects()) };
+    });
+    expect(observed).toEqual({ refused: "cancelled", held: { sql: undefined, coreActive: 1 }, control: "ran", after: undefined });
+    expect(ran).toBe(1);
+    expect(snapshot(f.store)).toMatchObject({ coreActive: 0, queuedCore: 0, queuedProviders: 0, providerActive: false });
+  });
+
+  it("refuses re-admission when the signal aborted during idle work, instead of re-admitting by the immediate path", async () => {
+    const f = fixture({ admission: "strict" });
+    const controller = new AbortController();
+    const observed = await admission(f.store).run(async () => {
+      const refused = await asyncCode(() => admission(f.store).idle(async () => { controller.abort(); return "done"; }, { signal: controller.signal }));
+      // Nothing is admitted or queued for this operation, which is still running: a provider gets the connection at once.
+      const state = snapshot(f.store);
+      const provider = await admission(f.store).outside(() => f.storage.borrow(async () => "provider", { admissionTimeoutMs: 200 }));
+      return { refused, sql: code(() => f.store.listProjects()), state, provider };
+    });
+    expect(observed).toEqual({ refused: "cancelled", sql: "unadmitted", provider: "provider",
+      state: expect.objectContaining({ coreActive: 0, queuedCore: 0, providerActive: false }) });
+    expect(snapshot(f.store)).toMatchObject({ coreActive: 0, queuedCore: 0, queuedProviders: 0, providerActive: false });
+  });
+
+  it("refuses a re-admission queued behind a provider at the abort, long before its timeout, and keeps unrelated queued work", async () => {
+    // The admission timeout is far beyond the test's, so only the abort can settle the wait while the provider holds.
+    const f = fixture({ admission: "strict", admissionTimeoutMs: 60_000 });
+    const controller = new AbortController();
+    const entered = gate(), release = gate();
+    let provider: Promise<void> = Promise.resolve();
+    try {
+      const operation = admission(f.store).run(async () => {
+        const refused = await asyncCode(() => admission(f.store).idle(async () => {
+          provider = f.storage.borrow(async () => { entered.open(); await release.opened; });
+          await entered.opened;
+        }, { signal: controller.signal }));
+        return { refused, sql: code(() => f.store.listProjects()) };
+      });
+      // Barrier: the idle work settled and its re-admission waits behind the provider.
+      await vi.waitFor(() => expect(snapshot(f.store)).toMatchObject({ providerActive: true, queuedCore: 1, coreActive: 0 }));
+      // Unrelated work queued behind that re-admission.
+      const unrelated = admission(f.store).run(() => f.project("unrelated", 3620).name);
+      expect(snapshot(f.store).queuedCore).toBe(2);
+      controller.abort();
+      expect(await operation).toEqual({ refused: "cancelled", sql: "unadmitted" });
+      // Only the cancelled ticket left the queue; the provider still holds the connection.
+      expect(snapshot(f.store)).toMatchObject({ providerActive: true, queuedCore: 1, coreActive: 0 });
+      release.open(); await provider;
+      expect(await unrelated).toBe("unrelated");
+    } finally { release.open(); await provider.catch(() => undefined); }
+    expect(snapshot(f.store)).toMatchObject({ coreActive: 0, queuedCore: 0, queuedProviders: 0, providerActive: false });
+  });
+
+  it.each(["one", "both"] as const)("shares one re-admission between idle calls of an operation; %s of them aborted", async aborts => {
+    const f = fixture({ admission: "strict", admissionTimeoutMs: 60_000 });
+    const a = new AbortController(), b = new AbortController();
+    const entered = gate(), release = gate(), finishA = gate(), finishB = gate();
+    let provider: Promise<void> = Promise.resolve();
+    try {
+      const operation = admission(f.store).run(async () => {
+        const [first, second] = await Promise.all([
+          asyncCode(() => admission(f.store).idle(async () => {
+            provider = f.storage.borrow(async () => { entered.open(); await release.opened; });
+            await entered.opened;
+            await finishA.opened;
+          }, { signal: a.signal })),
+          asyncCode(() => admission(f.store).idle(() => finishB.opened, { signal: b.signal })),
+        ]);
+        return { first, second, sql: code(() => f.store.listProjects()) };
+      });
+      await entered.opened;
+      finishA.open(); finishB.open();
+      // Barrier: both calls settled their work and wait on one queued re-admission.
+      await vi.waitFor(() => expect(snapshot(f.store)).toMatchObject({ providerActive: true, queuedCore: 1, coreActive: 0 }));
+      await tick();
+      a.abort();
+      if (aborts === "both") {
+        b.abort();
+        // The last waiter withdrew the ticket: settled while the provider holds, nothing queued.
+        expect(await operation).toEqual({ first: "cancelled", second: "cancelled", sql: "unadmitted" });
+        expect(snapshot(f.store)).toMatchObject({ providerActive: true, queuedCore: 0, coreActive: 0 });
+        release.open(); await provider;
+      } else {
+        // The other call keeps the shared ticket and is re-admitted after the provider.
+        await tick();
+        expect(snapshot(f.store)).toMatchObject({ providerActive: true, queuedCore: 1, coreActive: 0 });
+        release.open(); await provider;
+        expect(await operation).toEqual({ first: "cancelled", second: undefined, sql: undefined });
+      }
+    } finally { release.open(); await provider.catch(() => undefined); }
+    expect(snapshot(f.store)).toMatchObject({ coreActive: 0, queuedCore: 0, queuedProviders: 0, providerActive: false });
   });
 
   it("closes cursors an admitted operation left open before the next provider transaction", async () => {

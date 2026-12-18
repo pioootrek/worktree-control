@@ -1721,8 +1721,12 @@ export class OperationRunner {
    * stage is `internal`/`release_stage_failed`, a cancellation during staging
    * `request_cancelled`, both classified with `effect` and returned. An abort
    * ends the wait even while `stage` is pending: no final phase follows, and a
-   * late settlement of that `stage` admits and writes nothing. The deadline
-   * does not interrupt a pending `stage`; the final phase checks it. Never throws.
+   * late settlement of that `stage` admits and writes nothing. A signal
+   * already aborted when staging begins means `stage` is never called. Called
+   * from inside an admitted operation, an abort also refuses the caller's
+   * re-admission at once instead of waiting for it (amendment C7); the caller
+   * then returns unadmitted. The deadline does not interrupt a pending
+   * `stage`; the final phase checks it. Never throws.
    */
   private async staged<P>(delivery: MutationDelivery<P>, value: P, effect: EffectState, again: (guard: PhaseGuard) => P): Promise<void> {
     const { admission } = this.runtime;
@@ -1731,6 +1735,9 @@ export class OperationRunner {
     try { expected = canonicalJson(value); } catch { delivery.outcome = stageFailed(); return; }
     const stage = delivery.stage!;
     const signal = delivery.signal;
+    const cancelledNow = (): MutationReleaseResult => ({ status: "refused", error: failure(cancelled(), effect, undefined) });
+    // Aborted since the phase that decided to stage: `stage` is never called, inside admission or not.
+    if (signal?.aborted) { delivery.outcome = cancelledNow(); return; }
     let rejected = false, abandoned = false;
     try {
       await admission.idle(async () => {
@@ -1740,9 +1747,10 @@ export class OperationRunner {
         try { pending = Promise.resolve(Reflect.apply(stage, delivery.receiver, [value])); } catch (error) { pending = Promise.reject(error); }
         if (!signal) { await pending; return; }
         if (await untilAbort(pending, signal) === null) abandoned = true;
-      });
+        // The signal also bounds the re-admission of a caller inside admission (amendment C7).
+      }, { signal });
     } catch { rejected = true; }
-    if (abandoned || signal?.aborted) { delivery.outcome = { status: "refused", error: failure(cancelled(), effect, undefined) }; return; }
+    if (abandoned || signal?.aborted) { delivery.outcome = cancelledNow(); return; }
     if (rejected) { delivery.outcome = stageFailed(); return; }
     try {
       await admission.run(() => {
