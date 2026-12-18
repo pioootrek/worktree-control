@@ -64,7 +64,15 @@ export const roleRevisionFenceTriggers: ReadonlyArray<{ name: string; sql: strin
 
 /** IDs as the contracts bound them (at most 160 characters, no NUL), stored as text: the check `account_grants` applies to its IDs (step 52). */
 const idCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND 640 AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column})<=160`;
-const revisionCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB))=32 AND NOT ${column} GLOB '*[^0-9a-f]*'`;
+/**
+ * A revision: exactly 32 lower-case hex ASCII digits, stored as text. SQLite's
+ * text `length` and `GLOB` stop at the first NUL character, so a 32-byte value
+ * with a NUL anywhere would pass a byte count and `GLOB` alone. The bytes are
+ * therefore counted and searched for NUL as a BLOB, where neither stops; the
+ * character count must equal the byte count (ASCII only); and only then does
+ * `GLOB`, reading the whole value, limit every character to `0-9a-f`.
+ */
+const revisionCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB))=32 AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column})=32 AND NOT ${column} GLOB '*[^0-9a-f]*'`;
 /** A new revision: 128 random bits as 32 lower-case hex digits. */
 const NEW_REVISION = "lower(hex(randomblob(16)))";
 /** The subject of a grant row (`row` is `NEW`, `OLD` or a table alias): its project for a project grant, its account for an installation grant. */
@@ -157,7 +165,8 @@ export function applyRoleRevisionMigration(database: Database.Database): void {
  * a database breaks, or null.
  *
  * - `role revision shape`: a row whose scope kind, subject ID or revision is
- *   not what the table's CHECKs allow (stored type included).
+ *   not what the table's CHECKs allow (stored type included, and a NUL
+ *   anywhere in a revision that `GLOB` alone would not see).
  * - `role revision missing`: a subject that holds a grant has no row, so its
  *   set would read as `'0'`, the revision of an empty set.
  *

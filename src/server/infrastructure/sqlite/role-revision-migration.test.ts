@@ -65,6 +65,45 @@ const seeded = (target?: number) => {
   return database;
 };
 
+/** A valid revision with letters, so that its upper case differs (a random revision may have none). */
+const VALID = "0123456789abcdef0123456789abcdef";
+/** Valid revisions: the shape alone, nothing derived from a set. */
+const VALID_REVISIONS = [VALID, "0".repeat(32), "f".repeat(32), "9876543210fedcba9876543210fedcba"] as const;
+const hexOf = (value: string) => Buffer.from(value, "utf8").toString("hex");
+/** `VALID` with its byte at `index` replaced by a NUL: still 32 bytes, and GLOB stops at the NUL. */
+const withNul = (index: number) => `${VALID.slice(0, index)}\0${VALID.slice(index + 1)}`;
+const NUL_POSITIONS = [["a leading NUL", 0], ["a middle NUL", 16], ["a trailing NUL", 31]] as const;
+/** Invalid revisions of exactly 32 bytes, as their bytes in hex: NUL at each position, then other bytes. */
+const INVALID_BYTES: ReadonlyArray<readonly [string, string]> = [
+  ...NUL_POSITIONS.map(([name, index]) => [name, hexOf(withNul(index))] as const),
+  ["upper-case hex", hexOf(VALID.toUpperCase())],
+  ["a non-hex ASCII letter", hexOf(`g${VALID.slice(1)}`)],
+  ["a space", hexOf(` ${VALID.slice(1)}`)],
+  ["a trailing line feed", hexOf(`${VALID.slice(0, 31)}\n`)],
+  ["a DEL", hexOf(`${VALID.slice(0, 31)}\x7f`)],
+  ["a two-byte character", hexOf(`é${VALID.slice(2)}`)],
+  ["a full-width digit", hexOf(`０${VALID.slice(3)}`)],
+  ["an invalid UTF-8 byte", `ff${hexOf(VALID.slice(1))}`],
+  ["an overlong '0'", `c0b0${hexOf(VALID.slice(2))}`],
+];
+/**
+ * The ways a test writes the value of `hex`: built in SQL from its bytes, and
+ * bound from JavaScript when the bytes are valid UTF-8 (a JavaScript string
+ * cannot carry invalid bytes). Each is an SQL expression and its parameters.
+ */
+const forms = (hex: string) => {
+  const text = Buffer.from(hex, "hex").toString("utf8");
+  const all: Array<[form: string, expression: string, parameters: string[]]> = [["built in SQL", `CAST(X'${hex}' AS TEXT)`, []]];
+  if (hexOf(text) === hex) all.push(["bound", "?", [text]]);
+  return all;
+};
+/** The stored bytes of an expression: their length and the 1-based position of the first NUL (0 without one). */
+const bytes = (database: Database.Database, expression: string, parameters: string[]) =>
+  database.prepare(`SELECT typeof(v) AS type,length(CAST(v AS BLOB)) AS length,instr(CAST(v AS BLOB),X'00') AS nul FROM (SELECT ${expression} AS v)`).get(...parameters);
+/** The step's former revision CHECK, a byte count and GLOB alone, which a NUL slips past. */
+const formerCheck = (database: Database.Database, expression: string, parameters: string[]) =>
+  database.prepare(`SELECT typeof(v)='text' AND length(CAST(v AS BLOB))=32 AND NOT v GLOB '*[^0-9a-f]*' FROM (SELECT ${expression} AS v)`).pluck().get(...parameters);
+
 describe("schema step 58: role-set revisions", () => {
   it("is the supported version, with its name, checksum, structural step and the explicit upgrade target", () => {
     expect(ROLE_REVISION_VERSION).toBe(58);
@@ -234,18 +273,58 @@ describe("schema step 58: role-set revisions", () => {
     expect(run(database, "DELETE FROM role_revisions")).toBe(M.delete);
     expect(revision(database, "project", "p")).toBe(stored);
     // The table's CHECKs: no '0', no upper case, no other length or type, no unknown scope, no empty subject.
-    for (const [scope, subject, value] of [["project", "x", "0"], ["project", "x", stored.toUpperCase()], ["project", "x", `${stored}0`], ["project", "x", Buffer.from(stored)],
-      ["other", "x", stored], ["project", "", stored], ["project", "x".repeat(161), stored]] as const) {
+    for (const [scope, subject, value] of [["project", "x", "0"], ["project", "x", VALID.toUpperCase()], ["project", "x", VALID.slice(1)], ["project", "x", `${stored}0`],
+      ["project", "x", Buffer.from(stored)], ["other", "x", stored], ["project", "", stored], ["project", "x".repeat(161), stored]] as const) {
       expect(run(database, "INSERT INTO role_revisions(scope_kind,subject_id,revision) VALUES(?,?,?)", scope, subject, value), `${scope} ${String(subject).length} ${String(value)}`).toMatch(/CHECK constraint failed/);
     }
   });
 
+  it("refuses in the table's CHECK anything but 32 lower-case hex ASCII digits, a NUL anywhere included, and accepts every valid revision", () => {
+    const database = seeded();
+    grant(database, "a", "reader", "p");
+    const stored = revision(database, "project", "p");
+    for (const [name, hex] of INVALID_BYTES) {
+      for (const [form, expression, parameters] of forms(hex)) {
+        const label = `${name}, ${form}`;
+        // The value really is 32 bytes of text, so only the content can refuse it.
+        expect(bytes(database, expression, parameters), label).toMatchObject({ type: "text", length: 32 });
+        expect(run(database, `INSERT INTO role_revisions(scope_kind,subject_id,revision) VALUES('project','x',${expression})`, ...parameters), label).toMatch(/CHECK constraint failed/);
+        expect(run(database, `UPDATE role_revisions SET revision=${expression} WHERE scope_kind='project' AND subject_id='p'`, ...parameters), label).toMatch(/CHECK constraint failed/);
+      }
+    }
+    // Every NUL position, in both forms, is stored where it was put and passes the former byte count and GLOB.
+    for (const [name, index] of NUL_POSITIONS) {
+      for (const [form, expression, parameters] of forms(hexOf(withNul(index)))) {
+        expect(bytes(database, expression, parameters), `${name}, ${form}`).toEqual({ type: "text", length: 32, nul: index + 1 });
+        expect(formerCheck(database, expression, parameters), `${name}, ${form}`).toBe(1);
+      }
+    }
+    expect(revision(database, "project", "p")).toBe(stored);
+    expect(rows(database).map(row => row.subject_id)).toEqual(["p"]);
+    // Positive controls: every valid revision, in both forms, as a new row and as an advance.
+    for (const [index, value] of VALID_REVISIONS.entries()) {
+      for (const [form, expression, parameters] of forms(hexOf(value))) {
+        expect(run(database, `INSERT INTO role_revisions(scope_kind,subject_id,revision) VALUES('project',?,${expression})`, `x${index} ${form}`, ...parameters), `${value}, ${form}`).toBe("accepted");
+      }
+      expect(run(database, "UPDATE role_revisions SET revision=? WHERE scope_kind='project' AND subject_id='p'", value), value).toBe("accepted");
+      expect(revision(database, "project", "p")).toBe(value);
+    }
+    expect(roleRevisionViolation(database)).toBeNull();
+    expect(() => validateDatabase(database, 58)).not.toThrow();
+  });
+
   it("is fenced: a write of a revision calls the transaction's epoch once more than the grant alone, and fails without it", () => {
     let calls = 0, allow = true;
+    const observed: unknown[] = [];
     const counted = (target: number) => {
       const database = new Database(":memory:");
       database.function("worktree_security_pending", () => 0);
-      database.function("worktree_security_epoch", () => { calls++; if (!allow) throw new Error("no fence owner"); return randomBytes(32).toString("hex"); });
+      // One argument, as the step-54 triggers call it (`worktree_security_epoch(epoch)`); better-sqlite3 takes the arity from the callback.
+      database.function("worktree_security_epoch", (epoch: unknown) => {
+        calls++; observed.push(epoch);
+        if (!allow) throw new Error("no fence owner");
+        return randomBytes(32).toString("hex");
+      });
       at(target, database);
       account(database, "a"); project(database, "p");
       calls = 0; grant(database, "a", "reader", "p");
@@ -259,6 +338,9 @@ describe("schema step 58: role-set revisions", () => {
     // The grant's own fence trigger as at 57, plus the revision's: its first INSERT, then each UPDATE.
     expect(before.granted).toBeGreaterThan(0);
     expect(after).toEqual({ granted: before.granted + 1, revoked: before.revoked + 1 });
+    // Every call received the checkpoint's current epoch.
+    expect(observed.length).toBeGreaterThan(0);
+    for (const epoch of observed) expect(epoch).toMatch(/^[0-9a-f]{64}$/);
     allow = false;
     const value = revision(database, "project", "p");
     expect(run(database, "UPDATE role_revisions SET revision=? WHERE subject_id='p'", randomBytes(16).toString("hex"))).toMatch(/no fence owner/);
@@ -321,7 +403,7 @@ describe("schema step 58: role-set revisions", () => {
     // Below 58 the rule does not apply.
     expect(() => validateDatabase(missing, 57)).not.toThrow();
     for (const [name, sql] of [
-      ["an upper-case revision", "UPDATE role_revisions SET revision=upper(revision)"],
+      ["an upper-case revision", `UPDATE role_revisions SET revision='${VALID.toUpperCase()}'`],
       ["a short revision", "UPDATE role_revisions SET revision='abc'"],
       ["a blob revision", "UPDATE role_revisions SET revision=CAST(revision AS BLOB)"],
       ["an unknown scope", "UPDATE role_revisions SET scope_kind='other'"],
@@ -337,6 +419,49 @@ describe("schema step 58: role-set revisions", () => {
     const emptied = seeded();
     grant(emptied, "a", "reader", "p"); revoke(emptied, "a", "reader", "p");
     expect(roleRevisionViolation(emptied)).toBeNull();
+  });
+
+  it("refuses in validation a stored revision with a NUL anywhere or any byte outside lower-case hex, and accepts every valid one", () => {
+    // Corrupted synthetic rows: the CHECKs ignored, and the guard that refuses a repeated value dropped (each value is written in two forms).
+    const corrupted = seeded();
+    grant(corrupted, "a", "reader", "p");
+    corrupted.exec("DROP TRIGGER role_revisions_update");
+    const stored = (expression: string, parameters: string[]) => {
+      corrupted.pragma("ignore_check_constraints=ON");
+      try { corrupted.prepare(`UPDATE role_revisions SET revision=${expression} WHERE scope_kind='project' AND subject_id='p'`).run(...parameters); }
+      finally { corrupted.pragma("ignore_check_constraints=OFF"); }
+      return corrupted.prepare("SELECT typeof(revision) AS type,length(CAST(revision AS BLOB)) AS length,instr(CAST(revision AS BLOB),X'00') AS nul FROM role_revisions WHERE subject_id='p'").get();
+    };
+    for (const [name, hex] of INVALID_BYTES) {
+      for (const [form, expression, parameters] of forms(hex)) {
+        const label = `${name}, ${form}`;
+        expect(stored(expression, parameters), label).toMatchObject({ type: "text", length: 32 });
+        expect(corrupted.prepare("SELECT hex(revision) FROM role_revisions WHERE subject_id='p'").pluck().get(), label).toBe(hex.toUpperCase());
+        expect(roleRevisionViolation(corrupted), label).toBe("role revision shape");
+        expect(refusal(() => validateDatabase(corrupted, 58)), label).not.toBe("accepted");
+      }
+    }
+    for (const [name, index] of NUL_POSITIONS) {
+      for (const [form, expression, parameters] of forms(hexOf(withNul(index)))) {
+        expect(stored(expression, parameters), `${name}, ${form}`).toEqual({ type: "text", length: 32, nul: index + 1 });
+        expect(roleRevisionViolation(corrupted), `${name}, ${form}`).toBe("role revision shape");
+      }
+    }
+    // Positive controls, written the same corrupting way: the rule refuses the content, not the path.
+    for (const value of VALID_REVISIONS) {
+      for (const [form, expression, parameters] of forms(hexOf(value))) {
+        expect(stored(expression, parameters), `${value}, ${form}`).toEqual({ type: "text", length: 32, nul: 0 });
+        expect(roleRevisionViolation(corrupted), `${value}, ${form}`).toBeNull();
+      }
+    }
+    // And through the intact table and guards, where validation accepts the whole database.
+    const intact = seeded();
+    grant(intact, "a", "reader", "p");
+    for (const value of VALID_REVISIONS) {
+      expect(run(intact, "UPDATE role_revisions SET revision=? WHERE subject_id='p'", value), value).toBe("accepted");
+      expect(roleRevisionViolation(intact), value).toBeNull();
+      expect(() => validateDatabase(intact, 58), value).not.toThrow();
+    }
   });
 
   it("refuses a missing or altered trigger, an extra one, a mis-recorded step and the table below 58", () => {
