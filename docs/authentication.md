@@ -532,7 +532,7 @@ Use the agent's account ID from `account get`. Choose a private terminal
 where stdout is neither logged nor recorded.
 
 ```bash
-worktree-control account token-issue AGENT_ID --label "Build worker"
+worktree-control account token-issue AGENT_ID --label "Build agent"
 ```
 
 By default the token has no expiry. For a time limit, add `--expires-at`
@@ -570,6 +570,11 @@ A repeated revocation with a new request returns `changed: false` for a
 token that was already revoked. It leaves any replacement alone.
 An unknown token or one belonging to another account is refused.
 Use `account disable` to stop all access by the account.
+
+Remote verification workers still use a separate credential for polling
+and reporting. `remote-verification revoke-token` accepts only a worker
+credential. It cannot revoke an agent token. Likewise, `account token-revoke`
+cannot revoke a worker credential.
 
 | Refusal | What to check |
 | --- | --- |
