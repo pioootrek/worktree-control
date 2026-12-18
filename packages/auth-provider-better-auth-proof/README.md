@@ -9,9 +9,13 @@ configuration and the security fence are validated.
 
 On the integration branch, account mode can start with zero accounts.
 Use [account enrollment and recovery](../../docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
-for human credentials. The matching provider must support the controller's
-authorization checks before and during the credential transaction. The
-release candidate also requires an enrolled owner at startup.
+for human credentials. The matching provider advertises
+`localAdministration: "v1"` in its readiness result. This lets the
+controller require [authorization checks before and during the credential
+transaction](../../docs/authorization-contract.md#human-enrollment-and-recovery-d3-1d).
+An older provider can have the same version but lack that capability.
+In that case enrollment and recovery refuse the change before writing.
+The release candidate also requires an enrolled owner at startup.
 
 For `0.2.0` the built artifact is attached to the GitHub Release beside the
 Community package; it is never published to npm. The package keeps its

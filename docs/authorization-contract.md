@@ -2226,6 +2226,11 @@ unless `factors` is explicitly `reset`. It cannot enable a disabled account.
 Neither operation grants roles or issues a session. Password change and
 factor ceremonies remain on the specialized provider routes.
 
+The provider must advertise `localAdministration: "v1"` to handle either
+operation. The controller checks that capability before borrowing the
+connection for the change. Explicit factor reset also requires
+`localFactorReset: "v1"`.
+
 The runner suspends core admission while the provider borrows the same
 connection exclusively. The provider hashes the password before opening a
 transaction. The following steps keep credential changes and authorization
