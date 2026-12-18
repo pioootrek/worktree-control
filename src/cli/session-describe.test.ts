@@ -1788,7 +1788,8 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
     const f = fixture("better-auth");
     const socket = await fakeSocket(f);
     const seen = observe();
-    const id = "11111111-1111-4111-8111-111111111111", other = "22222222-2222-4222-8222-222222222222";
+    // The ID carries hexadecimal letters, so its uppercase form is a different, invalid ID.
+    const id = "11111111-1111-4111-8111-1111111111ab", other = "22222222-2222-4222-8222-222222222222";
     const token = (tokenId: string, hex = "a".repeat(64)) => `wts_${tokenId}_${hex}`;
     const issued = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, expiresAt: null, token: token(id), ...fields });
     const receipt = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, expiresAt: null, ...fields });

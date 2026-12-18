@@ -1055,6 +1055,8 @@ const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOL
 const MISSING_ACCOUNT = "missing-account";
 /** A syntactically valid token ID (a lowercase UUID) that names no credential of the fixture. */
 const MISSING_TOKEN = "00000000-0000-4000-8000-000000000000";
+/** A token ID outside the lowercase grammar: fixed, with hexadecimal letters, so it is never a valid ID by chance. */
+const UPPERCASE_TOKEN = "ABCDEF01-2345-4678-89AB-CDEF01234567";
 /** One valid input of each account operation; `accountId` names the account of get, disable and the token operations. */
 const accountInputs = accountId => ({ "account.list": {}, "account.get": { accountId }, "account.create": { kind: "agent" }, "account.disable": { accountId },
   "account.token_issue": { accountId }, "account.token_revoke": { accountId, tokenId: MISSING_TOKEN } });
@@ -1174,7 +1176,7 @@ const activeCredentials = principalId => observe(db => db.prepare("SELECT id FRO
 const tokenAudit = accountId => observe(db => db.prepare(`SELECT event_type AS event, actor, json_extract(details_json,'$.authenticationMethod') AS method,
   json_extract(details_json,'$.tokenId') AS tokenId, json_extract(details_json,'$.expiresAt') AS expiresAt, json_extract(details_json,'$.revokedTokens') AS revokedTokens
   FROM controller_audit_events WHERE event_type IN ('account.token_issued','account.token_revoked') AND json_extract(details_json,'$.accountId')=? ORDER BY id`).all(accountId));
-/** An issue's audit row names the tokens it replaced; a revoke's only the token. A redundant revoke writes none. */
+/** An issue's audit row names the issued token and counts the tokens it replaced; a revoke's names only the token. A redundant revoke writes none. */
 const tokenIssued = (author, tokenId, revokedTokens, expiresAt = null) => ({ event: "account.token_issued", actor: author.actor, method: author.method, tokenId, expiresAt, revokedTokens });
 const tokenRevoked = (author, tokenId) => ({ event: "account.token_revoked", actor: author.actor, method: author.method, tokenId, expiresAt: null, revokedTokens: null });
 /** What only an account or token write changes: the account state and every credential's owner, kind and status. */
@@ -1714,7 +1716,7 @@ async function tokenLifecycle(admin, humanId) {
   const issueInputReasons = [];
   for (const extra of issueInputs) issueInputReasons.push(assertInvalidTokenInput(await call("account.token_issue", { accountId: agent.id, ...extra }), `account.token_issue with ${Object.keys(extra)[0]}`));
   const revokeInputReasons = [];
-  for (const input of [{ accountId: agent.id }, { accountId: agent.id, tokenId: "not-a-token" }, { accountId: agent.id, tokenId: T0.id.toUpperCase() }, { accountId: agent.id, tokenId: T0.id, label: "x" }]) {
+  for (const input of [{ accountId: agent.id }, { accountId: agent.id, tokenId: "not-a-token" }, { accountId: agent.id, tokenId: UPPERCASE_TOKEN }, { accountId: agent.id, tokenId: T0.id, label: "x" }]) {
     revokeInputReasons.push(assertInvalidTokenInput(await call("account.token_revoke", input), `account.token_revoke ${Object.keys(input).join(",")}`));
   }
   // Agents never administer tokens, not even their own; a worker credential authenticates no token operation anywhere.
@@ -1804,7 +1806,7 @@ async function tokenLifecycle(admin, humanId) {
   for (const issued of [T0, lost, current]) assert.deepEqual(await bearerCall(issued.token)("session.describe", {}), denied, "No replay revives a token.");
   // 6. One audit row per change, records under their authors, nothing leaked, no use recorded, no history added.
   assert.deepEqual(tokenAudit(agent.id).slice(auditMark), [tokenIssued(cookie, lost.id, 1, future), tokenIssued(socket, current.id, 1), tokenRevoked(cookie, current.id)],
-    "Each issue names the one token it replaced; replays, refusals and redundant revokes write no row.");
+    "Each issue names its new token and counts the one token it replaced; replays, refusals and redundant revokes write no row.");
   assert.deepEqual(accountRecords().filter(record => [issueKey, rotateKey, revokeKey, `${revokeKey}-again`].includes(record.key)), [
     { key: issueKey, principal: `account:${humanId}`, state: "completed" }, { key: revokeKey, principal: `account:${humanId}`, state: "completed" },
     { key: `${revokeKey}-again`, principal: `account:${humanId}`, state: "completed" }, { key: rotateKey, principal: OPERATOR, state: "completed" }]);

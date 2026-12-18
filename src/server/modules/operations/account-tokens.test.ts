@@ -532,7 +532,8 @@ describe("account.token_revoke", () => {
 
 describe("isReleasedTokenResult", () => {
   it("accepts exactly the released DTOs: the first issue response, its receipt, and a revoke result", () => {
-    const tokenId = randomUUID(), token = bearer("wts", tokenId);
+    // A fixed ID with hexadecimal letters: its uppercase form always differs from it.
+    const tokenId = UUID, token = bearer("wts", tokenId);
     const receipt = { accountId: "bot", tokenId, expiresAt: null };
     expect(isReleasedTokenResult("account.token_issue", { ...receipt, token })).toBe(true);
     expect(isReleasedTokenResult("account.token_issue", receipt)).toBe(true);

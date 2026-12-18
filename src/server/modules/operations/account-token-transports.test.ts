@@ -48,7 +48,8 @@ const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ORDINARY_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
 const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const SOME_TOKEN_ID = "00000000-0000-4000-8000-000000000000";
+/** A valid token ID that carries hexadecimal letters, so its uppercase form is a different, invalid ID. */
+const SOME_TOKEN_ID = "a0000000-0000-4000-8000-00000000000a";
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
 type Listener = "api" | "unix" | "worker";
