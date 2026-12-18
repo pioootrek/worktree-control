@@ -2158,9 +2158,13 @@ trusted devices. A lost factor is reset only by the protected
 Leaving account mode is an explicit operator decision to give up individual
 isolation. Stop the controller. If no installation token exists, run
 `worktree-control auth token generate` and save it. Then run
-`worktree-control auth mode set token` and start the controller. Individual
-agent credentials keep working in token mode on the release candidate.
-On the integration branch, see the [mode change instructions for agent tokens](#manage-agent-tokens-integration-branch).
+`worktree-control auth mode set token` and start the controller.
+
+On the `0.2.0` release candidate, individual agent credentials keep
+working in token mode. On `integration/auth-unification`, restarting in
+token mode blocks account-issued agent credentials. Review the
+[mode change instructions for agent tokens](#manage-agent-tokens-integration-branch)
+before switching.
 
 If the provider is lost or broken, the controller refuses to start in account
 mode. Restore the provider directory and the separately backed-up
