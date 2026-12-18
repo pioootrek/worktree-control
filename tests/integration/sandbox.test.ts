@@ -88,10 +88,20 @@ describe("worktree-control sandbox", () => {
     const created = await knowledge(descriptor.agent.token, "create_task", { projectId: descriptor.project.id, idempotencyKey: "sandbox", title: "Sandbox task", description: "From the integration test" });
     expect(created.status).toBe(200);
     const task = (await created.json() as { value: { id: string; revision: number } }).value;
-    // The installation token acts as the owner of every project.
+    // The installation token reads every Knowledge project in token mode.
     const read = await knowledge(descriptor.installationToken, "task", { projectId: descriptor.project.id, taskId: task.id });
     expect(read.status).toBe(200);
     expect(await knowledge("wrong", "task", { projectId: descriptor.project.id, taskId: task.id })).toHaveProperty("status", 401);
+
+    // The sandbox agent stays a scoped agent: it is not the installation and administers nothing.
+    expect(descriptor.agent.principalId).not.toBe("installation");
+    const administer = async (token: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/identity/admin`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(input),
+    });
+    expect(await administer(descriptor.agent.token, { action: "create-knowledge-project", name: "Escalation" })).toHaveProperty("status", 403);
+    expect(await administer(descriptor.agent.token, { action: "issue-agent-token", principalId: descriptor.agent.principalId, label: "self" })).toHaveProperty("status", 403);
+    // The sandbox's private agent step is not reachable over the network: the retired action is unknown even to the installation.
+    expect(await administer(descriptor.installationToken, { action: "create-agent" })).toHaveProperty("status", 400);
 
     const client = new Client({ name: "sandbox-integration", version: "1.0.0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));

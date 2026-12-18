@@ -12,12 +12,11 @@ function canonical(value: unknown): unknown {
 let fixture: ControllerFixture | undefined;
 afterEach(async () => { await fixture?.close(); fixture = undefined; });
 it("built CLI reclaims an expired publication through the active private admin channel and preserves replay after restart", async () => {
-  fixture = await startControllerFixture(0, [], { userBackups: true });
-  const f = fixture, projectId = f.userBackupProjectId!;
+  fixture = await startControllerFixture(0, [], { userBackups: true, agents: 1 });
+  const f = fixture, projectId = f.userBackupProjectId!, [principalId] = f.agentPrincipalIds;
   const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-  const { principal } = await admin<{ principal: { id: string } }>({ action: "create-agent" });
-  const { token } = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "cleanup fixture" });
-  await admin({ action: "grant-knowledge", principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+  const { token } = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "cleanup fixture" });
+  await admin({ action: "grant-knowledge", principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
   const api = <T>(input?: unknown) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
   const id = randomUUID(), overview = await api<UserScheduleOverview>();
   const command = { action: "save", id, version: 0, idempotencyKey: userScheduleMutationKey(overview.mutationGeneration, id, 0, randomUUID()), configuration: { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } };

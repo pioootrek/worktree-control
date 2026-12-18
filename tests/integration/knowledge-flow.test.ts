@@ -13,14 +13,14 @@ describe("built knowledge controller and CLI", () => {
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
 
   it("keeps knowledge and idempotency across restart with no runtime projects", async () => {
-    fixture = await startControllerFixture(0);
-    // The installation authority administers knowledge; owner bootstrap exists only in legacy mode.
-    const owner = { token: fixture.installationToken };
+    // A synthetic agent seeded before the start holds nothing; the installation authority grants and issues in token mode.
+    fixture = await startControllerFixture(0, [], { agents: 1 });
+    const owner = { token: fixture.installationToken }, [principalId] = fixture.agentPrincipalIds;
     const admin = <T>(input: unknown) => fixture!.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(input) });
     const { project } = await admin<{ project: { id: string } }>({ action: "create-knowledge-project", name: "Detached knowledge" });
-    const { principal } = await admin<{ principal: { id: string } }>({ action: "create-agent" });
-    await admin({ action: "grant-knowledge", principalId: principal.id, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] });
-    const agent = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "integration" });
+    expect((await admin<{ grants: unknown[] }>({ action: "list-knowledge-grants", principalId })).grants).toEqual([]);
+    await admin({ action: "grant-knowledge", principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] });
+    const agent = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "integration" });
     const mcp = await fixture.mcp(agent.token);
     let thread: KnowledgeThread;
     try {
@@ -41,16 +41,16 @@ describe("built knowledge controller and CLI", () => {
     expect(dashboard.projects).toEqual([]);
   });
   it("hands an approved decision and open question to a third MCP session and detects a stale CLI export", async () => {
-    fixture = await startControllerFixture(0);
-    // The installation authority administers knowledge; owner bootstrap exists only in legacy mode.
+    // Three distinct synthetic agents seeded before the start; the installation authority grants and issues in token mode.
+    fixture = await startControllerFixture(0, [], { agents: 3 });
     const owner = { token: fixture.installationToken };
     const admin = <T>(input: unknown) => fixture!.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(input) });
     const { project } = await admin<{ project: { id: string } }>({ action: "create-knowledge-project", name: "K4 synthetic" });
+    expect(new Set(fixture.agentPrincipalIds).size).toBe(3);
     const tokens: string[] = [];
-    for (let index = 0; index < 3; index++) {
-      const { principal } = await admin<{ principal: { id: string } }>({ action: "create-agent" });
-      await admin({ action: "grant-knowledge", principalId: principal.id, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
-      tokens.push((await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: `session-${index}` })).token);
+    for (const [index, principalId] of fixture.agentPrincipalIds.entries()) {
+      await admin({ action: "grant-knowledge", principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
+      tokens.push((await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: `session-${index}` })).token);
     }
     const http = <T>(operation: string, input: unknown) => fixture!.request<T>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify({ operation, input }) });
     const first = await fixture.mcp(tokens[0]);
