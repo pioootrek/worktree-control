@@ -160,10 +160,17 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees sixteen operations
-tools on MCP. The six account and five role tools return `accounts_not_enabled`.
+before a write. In token and open modes the installation sees eighteen operations
+tools on MCP. The eight account and five role tools return `accounts_not_enabled`.
 In account mode the agent sees five tools. Calling a hidden account or role tool
 must give the same answer as calling an unknown one.
+
+Check [enrollment and recovery](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
+in both baselines. Select `better-auth` before enrolling the first human.
+Recovery must end existing sessions, preserve factors by default and allow
+the operator to reset them explicitly. A successful keyed replay returns
+the original account ID and revision. Passwords must stay out of the report,
+controller output, audit and retained results.
 
 Check `evidence.roles` for the first admin grant, protection of the last
 admin and two concurrent grants at the same revision. Exactly one grant

@@ -5,7 +5,13 @@ This package is the optional provider for Worktree Control account mode
 controller's single SQLite connection. It is MIT licensed, `private: true` and
 not part of the Community package: the controller loads its separately
 installed, compiled artifact at account-mode startup, after protected
-configuration, owner enrollment and the security fence are validated.
+configuration and the security fence are validated.
+
+On the integration branch, account mode can start with zero accounts.
+Use [account enrollment and recovery](../../docs/authentication.md#enroll-or-recover-a-human-account-integration-branch)
+for human credentials. The matching provider must support the controller's
+authorization checks before and during the credential transaction. The
+release candidate also requires an enrolled owner at startup.
 
 For `0.2.0` the built artifact is attached to the GitHub Release beside the
 Community package; it is never published to npm. The package keeps its
@@ -139,14 +145,12 @@ outside this bounded workflow.
 
 ## Protected CLI maintenance proof
 
-A3-I10 adds strict configuration/status, first-principal-only creation,
-enrollment and recovery through actual `runAuthCommand` and the private Unix
-socket. `cli-provider-administration.test.ts` uses the real pinned provider and
-sole SQLite owner. Fixtures create principals without compatibility bearers,
-then explicitly enroll. Lifecycle cases cover accepted work after disconnect,
+The local operator uses `auth provider` for configuration and status.
+The shared account operations handle enrollment and recovery through the
+private Unix socket or under the offline controller lock.
+`cli-provider-administration.test.ts` exercises the pinned provider with
+one SQLite owner. Lifecycle cases cover accepted work after disconnect,
 lazy initialization, queued maintenance refusal and failed disposal ownership.
-The browser proof remains isolated; no production browser route is mounted and
-`better-auth` selection remains unavailable.
 
 After a fresh managed `node:build`, queue `node:test:auth-provider-cli-artifact`.
 It emits a private JavaScript provider with the existing bundler, then invokes
@@ -159,22 +163,20 @@ persistent test daemon is involved. Emitted code stays in the harness's private
 temporary directory, outside Community assets; its dependencies resolve through
 a temporary link to the existing pinned proof dependencies.
 
-Private signing configuration requires separate protected backup. No rotation,
-atomic filesystem/SQLite config audit, exactly-once recovery, MFA or full A3
-acceptance is claimed. See the exact
-[operator workflow](../../docs/authentication.md#protected-provider-maintenance).
+Back up private signing configuration separately. See the
+[operator workflow](../../docs/authentication.md#set-up-the-first-account).
 
 After a fresh managed build, `node:test:integration:provider-administration`
 starts the actual built CLI controller with zero managed projects and temporary
-ports, data and state. It exercises configure/status/owner creation/enrollment/
-recovery through private IPC, active open and token modes with pending mode
+ports, data and state. It exercises provider configuration, status, account
+creation, enrollment and recovery through private IPC, pending mode
 changes, exact CLI conflict errors, secret exclusion, sole SQLite ownership and
 SIGTERM cleanup. These cases execute `main` rather than reconstruct its dispatcher.
 
 The same preset covers a real admin-listener start refusal and injected SQLite
 close failures during startup cleanup and SIGTERM. A child-only Node preload
 arms the driver failure after setup; no production fault flag is added. The
-restore case invokes the actual HTTP restore route and confirms provider disposal
+restore case requests a restore and confirms provider disposal
 before the injected driver failure. The restore-failure callback now retains a
 referenced process lifetime and a nonzero exit state when cleanup is unconfirmed.
 The regression requires a live owner that refuses both controller and SQLite

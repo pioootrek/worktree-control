@@ -7,7 +7,18 @@ status: "active"
 
 # Architecture decisions
 
-## Current A5 account integration
+## Account administration on the integration branch
+
+The controller can start in `better-auth` with no accounts after validating
+the provider, HTTPS configuration and security fence. The local operator
+can then [enroll the first human](authentication.md#enroll-or-recover-a-human-account-integration-branch)
+and grant the first administrator role. Enrollment and recovery share the
+[operation runner](authorization-contract.md#human-enrollment-and-recovery-d3-1d).
+The provider borrows the controller's SQLite connection for the change.
+The controller checks authority after password hashing and again at
+transaction entry. The provider commits the audit with the change.
+
+## A5 account integration in the release candidate
 
 Production bootstrap now validates the actual pinned optional provider, canonical
 HTTPS configuration, external fence and existing owner enrollment before account
