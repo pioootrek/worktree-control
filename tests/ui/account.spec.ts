@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 
 import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src/features/account/use-account-session";
 import { knowledgeSourceHref } from "../../src/shared/contracts/knowledge-links";
@@ -976,6 +976,15 @@ async function openDisable(page: Page, id: string) {
   return dialog;
 }
 
+/**
+ * The shared Alert always carries role="alert", so the self-disable dialog
+ * holds two: the static warning about one's own account and the answer to an
+ * attempt. Each is located on its own; a dialog without the warning holds only
+ * the attempt alert.
+ */
+const selfWarning = (dialog: Locator) => dialog.getByRole("alert").filter({ hasText: en("accountAdmin.disable.self") });
+const attemptAlert = (dialog: Locator) => dialog.getByRole("alert").filter({ hasNotText: en("accountAdmin.disable.self") });
+
 test("Accounts view: paged list, explicit detail with roles and token metadata, refresh in place and Back focus", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
@@ -1093,14 +1102,19 @@ test("disable: exact-ID confirmation, last-admin and stale-login refusals keep t
 
   // The signed-in sole administrator: the self warning, then the last-admin refusal.
   let dialog = await openDisable(page, SELF_ID);
-  await expect(dialog).toContainText(en("accountAdmin.disable.self"));
+  await expect(selfWarning(dialog)).toHaveCount(1);
+  await expect(selfWarning(dialog)).toHaveText(en("accountAdmin.disable.self"));
+  await expect(attemptAlert(dialog)).toHaveCount(0);
   const confirm = dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true });
   await expect(confirm).toBeDisabled();
   await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill("acct-");
   await expect(confirm).toBeDisabled();
   await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill(SELF_ID);
   await confirm.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.lastAdmin"));
+  await expect(attemptAlert(dialog)).toContainText(en("accountAdmin.error.lastAdmin"));
+  // The refusal is reported next to the warning, which stays.
+  await expect(dialog.getByRole("alert")).toHaveCount(2);
+  await expect(selfWarning(dialog)).toHaveCount(1);
   await expect(dialog).toBeVisible();
   expect(ops.accounts.get(SELF_ID)!.status).toBe("active");
   await page.keyboard.press("Escape");
@@ -1109,9 +1123,11 @@ test("disable: exact-ID confirmation, last-admin and stale-login refusals keep t
   // A login older than ten minutes: guidance to sign in again, no permission refusal and no change.
   ops.loginStale = true;
   dialog = await openDisable(page, "human-reader");
+  await expect(selfWarning(dialog)).toHaveCount(0);
   await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill("human-reader");
   await dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.loginStale"));
+  await expect(attemptAlert(dialog)).toContainText(en("accountAdmin.error.loginStale"));
+  await expect(dialog.getByRole("alert")).toHaveCount(1);
   await expect(dialog.getByRole("button", { name: en("accountAdmin.reauthenticate") })).toBeVisible();
   expect(ops.accounts.get("human-reader")!.status).toBe("active");
   await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
@@ -1214,9 +1230,12 @@ test("a self-disable answer about another account claims nothing; the next answe
     ? { status: 200, json: { account: { accountId: "user-01", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: false } }
     : null);
   const dialog = await openDisable(page, SELF_ID);
+  await expect(selfWarning(dialog)).toHaveCount(1);
+  await expect(attemptAlert(dialog)).toHaveCount(0);
   await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill(SELF_ID);
   await dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(attemptAlert(dialog)).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(selfWarning(dialog)).toHaveCount(1);
   expect(fixture.session).toBeNull();
   await expect(page.getByText(en("accountAdmin.selfDisabled"))).toHaveCount(0);
   // The explicit retry of the same intent meets the ended session: sign-in with the plain session notice.
@@ -1407,11 +1426,24 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await expect(rows(page)).toHaveCount(20);
   await row(page, "agent-ci").click();
   await expect(page.locator('[data-account-detail="agent-ci"]')).toContainText(LONG_LABEL);
+  const GET_PATH = "/api/operations/account.get";
+  /** Requests for a path recorded since a mark; a mark taken with a hold in place covers only held requests. */
+  const since = (mark: number, path: string) => fixture.requests.slice(mark).filter(request => request.path === path).map(request => request.body);
 
   // Permission lost: rows and the open detail are cleared, nothing privileged stays offered.
+  // The refresh reads the list and the open detail; both are held until each has
+  // reached the server, so neither request can still arrive after this step.
   ops.mode = "denied";
+  for (const path of [LIST_PATH, GET_PATH]) fixture.holds.add(path);
+  let mark = fixture.requests.length;
   await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
+  await expect.poll(() => since(mark, GET_PATH)).toEqual([{ accountId: "agent-ci" }]);
+  for (const path of [LIST_PATH, GET_PATH]) fixture.holds.delete(path);
+  await fixture.releaseHeld(LIST_PATH, forbidden());
   await expect(page.locator('[data-account-refusal="denied"]')).toContainText(en("accountAdmin.refusal.denied"));
+  // The detail read answered after the refusal is discarded: no detail comes back.
+  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: ops.accounts.get("agent-ci") } });
   await expect(rows(page)).toHaveCount(0);
   await expect(page.locator("[data-account-detail]")).toHaveCount(0);
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
@@ -1424,24 +1456,31 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   ops.mode = "allowed";
   await openAccounts(page);
   await expect(rows(page)).toHaveCount(20);
+  await expect(page.locator("[data-account-detail]")).toHaveCount(0);
 
   // Choosing another account cancels the pending detail; its late answer never renders.
-  fixture.holds.add("/api/operations/account.get");
+  fixture.holds.add(GET_PATH);
+  mark = fixture.requests.length;
   await row(page, "agent-ci").click();
-  await expect.poll(() => fixture.requests.filter(request => request.path === "/api/operations/account.get").length).toBe(2);
-  fixture.holds.delete("/api/operations/account.get");
+  // Exactly this selection's read is held before the switch.
+  await expect.poll(() => since(mark, GET_PATH)).toEqual([{ accountId: "agent-ci" }]);
+  await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
+  fixture.holds.delete(GET_PATH);
   await row(page, "human-reader").click();
   await expect(page.locator('[data-account-detail="human-reader"]')).toContainText(en("accountAdmin.enrollment.absent"));
-  await fixture.releaseHeld("/api/operations/account.get", { status: 200, json: { account: ops.accounts.get("agent-ci") } });
+  expect(since(mark, GET_PATH)).toEqual([{ accountId: "agent-ci" }, { accountId: "human-reader" }]);
+  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: ops.accounts.get("agent-ci") } });
   await expect(page.locator('[data-account-detail="agent-ci"]')).toHaveCount(0);
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
 
   // Leaving the view cancels a pending list read; returning starts a fresh one.
-  fixture.holds.add("/api/operations/account.list");
+  fixture.holds.add(LIST_PATH);
+  mark = fixture.requests.length;
   await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
   await page.getByRole("tab", { name: "Projects", exact: true }).click();
-  fixture.holds.delete("/api/operations/account.list");
-  await fixture.releaseHeld("/api/operations/account.list", { status: 200, json: { items: [], nextCursor: null } });
+  fixture.holds.delete(LIST_PATH);
+  await fixture.releaseHeld(LIST_PATH, { status: 200, json: { items: [], nextCursor: null } });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
 
   // The session ends server-side: the next account read returns to sign-in with the session notice.
