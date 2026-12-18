@@ -145,9 +145,9 @@ const accepting = port => new Promise((accept, reject) => { const socket = creat
  * body (over MCP, the JSON-RPC error of an invalid bearer token). A request that does not reach the
  * product throws, and any other status or body fails the step.
  */
-async function credentialRejected(url, token) {
+async function credentialRejected(url, token, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } }), text = await response.text();
-  assert.equal(response.status, 401, `A revoked or pre-upgrade credential must be rejected by authentication (${url}).`);
+  assert.equal(response.status, 401, `${message} (${url}).`);
   const body = JSON.parse(text);
   if (url === mcpURL) assert.deepEqual(body.error, { code: -32000, message: "A valid MCP bearer token is required." });
   else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
@@ -1188,7 +1188,7 @@ function assertInvalidTokenInput(reply, label) {
   return reply.body.error.reason;
 }
 /** D3-1c installed evidence for the report: what each step observed. Never a token or its secret part. */
-const tokenEvidence = { seeding: null, offline: [], issuedOffline: null, lifecycle: null, removed: null, leaks: [] };
+const tokenEvidence = { seeding: null, offline: [], issuedOffline: null, lifecycle: null, removed: null, leaks: [], modeBoundary: [] };
 /**
  * No delivered token, nor its secret part, is stored or written anywhere the fixture can read: the database file and
  * its WAL, a copy of the database, any retained record or audit row, or the controller's output.
@@ -2383,6 +2383,70 @@ try {
     return { ...value, projectId: knowledge.id, neighbourProjectId: neighbourKnowledge.id };
   });
   await stop();
+  /**
+   * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
+   * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
+   * account.token_issue in better-auth) authenticates nowhere. The legacy dashboard, the legacy MCP endpoint and the
+   * legacy Knowledge endpoint refuse it as they refuse a revoked credential, and the shared operations API and MCP
+   * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
+   * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
+   * The positive controls come after that comparison: the given installation token reads the dashboard, the restored or
+   * seeded task over legacy MCP and the legacy Knowledge endpoint, and is the installation on the operations API.
+   */
+  const tokenModeRefusesAccountTokens = async (tokens, installationToken, label) => {
+    assert(tokens.length > 0, `${label}: at least one account token is checked`);
+    assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "token", `${label}: the running controller is in token mode`);
+    const principals = [...new Set(tokens.map(entry => entry.accountId))];
+    const written = () => ({ usage: principals.map(id => credentialUsage(id)), tokens: tokenState() }), before = written();
+    const message = `${label}: an active account token must not authenticate in token mode`;
+    for (const { id, token, accountId } of tokens) {
+      assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
+        { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
+      await credentialRejected(endpoint + "/api/dashboard", token, message); await credentialRejected(mcpURL, token, message);
+      await knowledgeCredentialRejected(token, knowledge.id);
+      assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
+      const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "token-mode-account-token", version: "1" } } }) });
+      assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
+    }
+    assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
+    const dashboard = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installationToken}` } }); await dashboard.arrayBuffer();
+    assert.equal(dashboard.status, 200, `${label}: the installation token keeps the dashboard`);
+    const installed = await connect(installationToken);
+    const read = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+    assert(!read.isError, `${label}: the installation token reads the task over legacy MCP`);
+    const legacyKnowledge = await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${installationToken}` });
+    assert.equal(legacyKnowledge.status, 200, `${label}: the installation token reads the task on the legacy Knowledge endpoint`);
+    const described = await bearerCall(installationToken)("session.describe", {});
+    assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
+    return { tokens: tokens.map(entry => entry.id), dashboard: 401, legacyMcp: 401, knowledge: "invalid_credential", operationsApi: "credential_not_accepted_here",
+      operationsMcp: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
+      installation: { dashboard: 200, legacyMcpTaskRead: true, knowledgeTaskRead: true, operationsActor: "installation" } };
+  };
+  /**
+   * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
+   * grant. The operations API names the agent account; the legacy MCP knowledge_task tool answers the identity
+   * service's knowledge_forbidden (as the legacy Knowledge tools return a refusal: isError with the failure's code), and
+   * the legacy Knowledge endpoint answers 403 knowledge_forbidden. A failed connection, a protocol error or a rejected
+   * call is not a denial and fails the step.
+   */
+  const assertKnowledgeForbidden = async (token, message) => {
+    const client = await connect(token);
+    const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+    assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", message);
+  };
+  const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
+    assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "better-auth", `${label}: the running controller is in better-auth mode`);
+    assert.deepEqual(accountGrantRows(accountId), [], `${label}: the agent holds no account grant`);
+    assert.equal(observe(db => db.prepare("SELECT count(*) n FROM knowledge_project_grants WHERE principal_id=? AND revoked_at IS NULL").get(accountId).n), 0, `${label}: the agent holds no live legacy grant`);
+    const described = await bearerCall(token)("session.describe", {});
+    assert.equal(described.status, 200, `${label}: the account token authenticates in better-auth`);
+    assert.deepEqual([described.body.mode, described.body.listener, described.body.actor], ["better-auth", "api", { kind: "agent", accountId }], `${label}: the operations API names the agent account`);
+    await assertKnowledgeForbidden(token, `${label}: a credential without a grant must be refused by Knowledge authorization`);
+    assert.deepEqual(await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${token}` }),
+      { status: 403, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } }, `${label}: the legacy Knowledge endpoint refuses the task`);
+    return { accountId, operationsActor: "agent", legacyMcpKnowledgeTask: "knowledge_forbidden", knowledge: "403 knowledge_forbidden", accountGrants: 0, liveLegacyGrants: 0 };
+  };
   const continuity = () => observe(db => ({ schema: db.prepare("SELECT max(version) n FROM schema_migrations").get().n,
     principal: db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=?").get(humanId),
     grants: db.prepare("SELECT * FROM knowledge_project_grants ORDER BY principal_id,project_id").all(),
@@ -2550,10 +2614,11 @@ try {
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
     for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
     if (fresh) {
-      // No legacy grant exists in the candidate: the seeded agent token authenticates, and Knowledge authorization refuses it.
-      const agent = await connect(oldAgentCredential.token);
-      const result = await agent.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-      assert.equal(result.isError, true); assert.equal(JSON.parse(result.content[0].text).code, "knowledge_forbidden", "A token without a grant reads no Knowledge.");
+      // D3-1c, dispositions point 16: the seeded agent's one active token came from account.token_issue in better-auth,
+      // and the first token-mode start after its issue already refuses it on every path. Its better-auth use is proven
+      // in account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth.
+      tokenEvidence.modeBoundary.push({ label: "fresh seeded token, first token-mode start",
+        tokenMode: await tokenModeRefusesAccountTokens([{ id: oldAgentCredential.id, token: oldAgentCredential.token, accountId: oldAgent.id }], installation.token, "fresh seeded token") });
     }
     await stop();
   });
@@ -2576,7 +2641,7 @@ try {
       accountEvidence.retired = { identity: ["recover-owner", "bootstrap-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens"],
         provider: ["owner create", "human create", "human list", "human disable"], written: false };
       // The new agent credential of the upgraded agent comes from the operator's account.token_issue in better-auth
-      // mode (D3-1c), once the provider is configured; see upgraded-agent-account-token-denied-without-grant.
+      // mode (D3-1c), once the provider is configured; see account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth.
     });
   }
   await step("worker-installed-stored-credential-token-mode", async () => {
@@ -2759,23 +2824,26 @@ try {
     return { disposable: { id: created.disposable, token }, roleAgent: { id: created.role, token: roleToken.token, credentialId: roleToken.id }, renewed };
   });
   /**
-   * The upgraded lane: the token reset and the grant reset are separate, so the agent's new credential (the operator's
-   * account.token_issue above) authenticates on the legacy MCP endpoint in token mode and confers nothing there: the
-   * legacy re-grant (identity grant-knowledge) is removed in D3-1b, and authority comes back only through role.grant.
-   * The read answers "read", or the code of the product's tool-level refusal; a failed connection, a protocol error or a
-   * rejected call is not a denial and fails the step. The restore lanes use the same check on the restored task.
+   * D3-1c, dispositions point 16 (OPEN-19), in both lanes: the account tokens just issued in better-auth (the lane
+   * agent's one token: the fresh lane's seeded token or the upgraded agent's renewed one, and the two new agents'
+   * tokens) are refused on every path once token mode runs, with no credential use recorded, while the installation
+   * token keeps its access. Back in better-auth the lane agent's token authenticates again, and since the token reset
+   * and the grant reset are separate it confers nothing: the legacy re-grant (identity grant-knowledge) is removed in
+   * D3-1b, and authority comes back only through role.grant. Token mode is selected again for the next step.
    */
-  const assertKnowledgeForbidden = async (token, message) => {
-    const client = await connect(token);
-    const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-    assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", message);
-  };
-  if (!fresh) await step("upgraded-agent-account-token-denied-without-grant", async () => {
+  await step("account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth", async () => {
+    const lane = fresh ? oldAgentCredential : renewed;
+    const tokens = [{ id: lane.id, token: lane.token, accountId: oldAgent.id }, { id: disposable.token.id, token: disposable.token.token, accountId: disposable.id },
+      { id: roleAgent.credentialId, token: roleAgent.token, accountId: roleAgent.id }];
+    assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, "token", "The operator selected token mode again after the issues.");
+    let tokenMode, betterAuth;
     await start();
-    try {
-      await assertKnowledgeForbidden(renewed.token, "A new credential without a new grant must be refused by Knowledge authorization.");
-    } finally { await stop(); }
-    currentAgentCredential = renewed;
+    try { tokenMode = await tokenModeRefusesAccountTokens(tokens, installation.token, `${fresh ? "fresh" : "upgraded"} account tokens`); } finally { await stop(); }
+    await json(currentCli, ["auth", "mode", "set", "better-auth"]); await start();
+    try { betterAuth = await betterAuthAgentWithoutGrant(tokens[0], `${fresh ? "fresh seeded" : "upgraded renewed"} agent token`); } finally { await stop(); }
+    await json(currentCli, ["auth", "mode", "set", "token"]);
+    tokenEvidence.modeBoundary.push({ label: fresh ? "fresh" : "upgraded", tokenMode, betterAuth });
+    if (!fresh) currentAgentCredential = renewed;
   });
   roleFixture = { projectId: knowledge.id, neighbourId: neighbourKnowledge.id, agent: roleAgent, otherAgentId: oldAgent.id, usage: credentialUsage(roleAgent.id), offlineRevision: null };
   assert.deepEqual(roleFixture.usage.map(row => [row.id, row.status]), [[roleAgent.credentialId, "active"]], "The role agent holds exactly its one ordinary token.");
@@ -3128,12 +3196,15 @@ try {
          * D3-1c, the renewed agent on the restored data, with the controller stopped. The operator makes the real
          * provider ready on these directories: the existing installation keeps its protected authentication-provider.json
          * (a database restore neither brings nor removes it), the empty installation has none and is configured with a
-         * generated signing secret. The operator selects better-auth, issues the restored agent one token with
-         * account.token_issue under the controller lock and selects token mode again. The token authenticates on the
-         * legacy MCP endpoint and confers nothing on the restored task (the check of
-         * upgraded-agent-account-token-denied-without-grant). The operator then revokes it with account.token_revoke, so no
-         * live token remains. No grant, role, principal or earlier credential changes, every earlier token stays refused,
-         * the new installation token keeps its access, and no delivered token leaks.
+         * generated signing secret. The operator selects better-auth and issues the restored agent one token with
+         * account.token_issue under the controller lock. The restored data holds no enrolled human, which D3-1a allows:
+         * the controller still starts on loopback in better-auth, where the token authenticates and confers nothing on the
+         * restored task (the check of account-tokens-refused-in-token-mode-and-agent-denied-without-grant-in-better-auth).
+         * In token mode the same active token is then refused on every path with no credential use recorded, while the
+         * new installation token keeps its access. The operator revokes it offline in better-auth with
+         * account.token_revoke and selects token mode again, so no live token remains. No grant, role, principal or
+         * earlier credential changes, every earlier token stays refused, the new installation token keeps its access, and
+         * no delivered token leaks.
          */
         const lock = { actor: OPERATOR, method: "local_lock" };
         const providerConfiguration = (await json(currentCli, ["auth", "provider", "status"])).configuration;
@@ -3148,11 +3219,17 @@ try {
         assert.deepEqual(activeCredentials(oldAgent.id), [restoredToken.id], "The restored agent holds exactly its new token.");
         assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "active"));
         assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, restoredToken.id, 0)], "The restore's upgrade had revoked every earlier token: the issue replaced none.");
+        // D3-1a: no human of the restored data is enrolled with the provider (the restore brought no provider subject),
+        // and better-auth still starts on loopback with the configured provider.
+        assert.equal((await json(currentCli, ["account", "get", humanId])).account.enrollment, "absent", "The restored human is not enrolled.");
+        assert.equal(observe(db => db.prepare("SELECT count(*) n FROM authentication_provider_subjects").get().n), 0, "The restored data holds no provider subject.");
+        const restored = { id: restoredToken.id, token: restoredToken.token, accountId: oldAgent.id };
+        let betterAuth, tokenMode;
+        await start();
+        try { betterAuth = await betterAuthAgentWithoutGrant(restored, `${label} restored agent`); } finally { await stop(); }
         await json(currentCli, ["auth", "mode", "set", "token"]);
         await start();
-        try {
-          await assertKnowledgeForbidden(restoredToken.token, "A renewed agent credential gains no Knowledge access from the restore.");
-        } finally { await stop(); }
+        try { tokenMode = await tokenModeRefusesAccountTokens([restored], freshToken.token, `${label} restored agent`); } finally { await stop(); }
         await json(currentCli, ["auth", "mode", "set", "better-auth"]);
         assert.deepEqual(await json(currentCli, ["account", "token-revoke", oldAgent.id, restoredToken.id]), { accountId: oldAgent.id, tokenId: restoredToken.id, changed: true });
         assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "revoked"));
@@ -3187,9 +3264,10 @@ try {
         tokenEvidence.restored.push({ label, tokenModeIssue: "accounts_not_enabled", legacyIssuer: "unknown identity command", activeCredentials: 0, liveLegacyGrants: 0, roles: 0,
           earlierTokensRefused: true,
           provider: providerConfiguration === "missing" ? "configured offline with a generated signing secret" : "kept: the restore left authentication-provider.json as it was",
-          renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth, then token mode again)",
-            authenticated: "legacy MCP connection in token mode", revokedBy: "operator/local_lock (account.token_revoke)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
-          renewedAgentKnowledgeRead: "knowledge_forbidden", authorityUnchanged: true, installationTokenKept: true });
+          renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth)",
+            authenticated: "operations API and legacy MCP in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
+            revokedBy: "operator/local_lock (account.token_revoke in better-auth, then token mode again)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
+          enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.legacyMcpKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
       });
     };
     await restoreAndResume("existing-installation");
@@ -3200,11 +3278,12 @@ try {
   }
   await interruptedWriteAcceptance({ maintenanceBackups });
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
-  const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`, seededCredentialsKeepWorking: true,
+  const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`,
+      seededAccountToken: "refused in token mode, authenticates in better-auth (evidence.tokens.modeBoundary)",
       legacyKnowledgeGrants: "none: the candidate has no legacy grant writer (D3-1b); Knowledge content is seeded with the installation token" }
     : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, installationTokenKept: true,
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
-      ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the installation token issues and grants the new agent credential" };
+      ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
   assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 16, accountTools: true }, token: { caller: "installation", tools: 16, accountTools: true },
     "better-auth": { caller: "agent", tools: 5, accountTools: false } });
@@ -3241,7 +3320,20 @@ try {
     assert.deepEqual(tokenEvidence.restored?.map(entry => entry.label), ["existing-installation", "empty-installation"]);
     assert.deepEqual(tokenEvidence.restored.map(entry => [entry.renewedAgentKnowledgeRead, entry.renewed.liveTokensAfterRevoke]), [["knowledge_forbidden", 0], ["knowledge_forbidden", 0]]);
     assert.equal(new Set(tokenEvidence.restored.map(entry => entry.renewed.tokenId)).size, 2, "Each restore lane issued its own token.");
+    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.enrolledHumans, entry.renewed.betterAuth.operationsActor, entry.renewed.tokenMode.operationsApi,
+      entry.renewed.tokenMode.credentialUseRecorded, entry.renewed.tokenMode.tokens]), tokenEvidence.restored.map(entry => [0, "agent", "credential_not_accepted_here", false, [entry.renewed.tokenId]]),
+    "Each restore lane proved its renewed token in better-auth and refused it in token mode.");
   }
+  // D3-1c, dispositions point 16: the lane's account tokens were refused in token mode and the lane agent's token was
+  // proven in better-auth (and, in the fresh lane, already refused at the first token-mode start after its issue).
+  assert.deepEqual(tokenEvidence.modeBoundary.map(entry => entry.label), fresh ? ["fresh seeded token, first token-mode start", "fresh"] : ["upgraded"]);
+  for (const entry of tokenEvidence.modeBoundary) {
+    assert.deepEqual([entry.tokenMode.operationsApi, entry.tokenMode.operationsMcp, entry.tokenMode.knowledge, entry.tokenMode.credentialUseRecorded, entry.tokenMode.rowsWritten],
+      ["credential_not_accepted_here", "credential_not_accepted_here", "invalid_credential", false, false]);
+  }
+  const boundary = tokenEvidence.modeBoundary.at(-1);
+  assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
+  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.legacyMcpKnowledgeTask], [oldAgent.id, "knowledge_forbidden"]);
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
   }
