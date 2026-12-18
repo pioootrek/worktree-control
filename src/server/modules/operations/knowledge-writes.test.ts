@@ -503,8 +503,10 @@ describe("knowledge.create_thread: authorship (decision 8)", () => {
 
   it("an owner principal row cannot be written at the current schema, so no author can carry it", async () => {
     const { f } = await world("better-auth", { humans: true });
-    await expect(f.human("olive", [["operator", "project-a"]], "owner")).rejects.toThrow(/owner principals are retired/);
+    // The principal writer refuses the retired kind itself (D3-1a), before the schema's own guard could.
+    await expect(f.human("olive", [["operator", "project-a"]], "owner")).rejects.toThrow("Owner principals are historical and cannot be written.");
     expect(await f.admitted(() => f.store.knowledgeThreadWriter().principal("olive"))).toBeNull();
+    expect(await f.admitted(() => f.store.getPrincipal("olive"))).toBeNull();
   });
 
   it("agent: the account ID and agent_token", async () => {

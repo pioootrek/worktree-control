@@ -1,18 +1,22 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAccountCommand } from "@/cli/session-describe";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
+import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
+import { acquireControllerLock } from "@/server/controller-lock";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService } from "@/server/modules/authentication";
+import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
-import { createBoundaryDriver, operationRoute } from "@/server/modules/operations/http-boundary-driver";
+import { createBoundaryDriver, operationRoute, type Reply } from "@/server/modules/operations/http-boundary-driver";
 import { resolveAppPaths } from "@/server/paths";
+import { FRESH_LOGIN_WINDOW_MS } from "@/shared/contracts/operations";
 import { upgradedFormerOwner } from "./account-seeds";
 import { count, HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture";
 
@@ -24,56 +28,134 @@ import { count, HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./
  * account.disable ends that account's sessions, also for a request already
  * past its runner. Nothing here writes a grant, a credential or a session of
  * its own.
+ *
+ * Every started controller follows the production start: the controller lock,
+ * the store, account-mode preparation, the startup policy, browser
+ * authentication, then the operation retention (once per started store, and
+ * it must succeed) before the operations runtime is composed. All paths are
+ * synthetic and explicit, and no product variable is inherited.
  */
 let peers = 40;
 const closes: Array<() => Promise<unknown> | unknown> = [];
-afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
+/** Product variables that would otherwise choose directories or credentials from the caller's environment. */
+const PRODUCT_VARIABLES = ["DATA_DIR", "STATE_DIR", "TOKEN", "OWNER_TOKEN", "KNOWLEDGE_TOKEN"]
+  .flatMap(name => [`WORKTREE_CONTROL_${name}`, `WORKTREE_SWITCHER_${name}`]);
+beforeEach(() => { for (const name of PRODUCT_VARIABLES) vi.stubEnv(name, undefined); });
+afterEach(async () => {
+  try { for (const close of closes.splice(0).reverse()) await close(); }
+  finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+});
 const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
 const email = (name: string) => `${name}@fixture.invalid`;
 const SESSION = "__Secure-wtc.session_token=";
+/** A refusal of the operations boundary before any operation ran. */
+const refusal = (reason: string) => ({ error: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } });
+/** The session cookie a reply sets, ignoring a deletion. */
+const sessionSet = (reply: Reply) => (reply.headers["set-cookie"] ?? []).find(line => line.startsWith(SESSION) && !line.startsWith(`${SESSION};`)) ?? null;
+
+/** Runs every registered step in reverse order, all of them even when one fails. */
+function unwinder() {
+  const steps: Array<() => unknown> = [];
+  return {
+    push(step: () => unknown) { steps.push(step); },
+    async run() {
+      const errors: unknown[] = [];
+      for (const step of steps.splice(0).reverse()) { try { await step(); } catch (error) { errors.push(error); } }
+      if (errors.length) throw new AggregateError(errors, "Fixture cleanup failed.");
+    },
+  };
+}
 
 async function accountsFixture(seed: "none" | "former-owner") {
   const root = mkdtempSync(join(tmpdir(), "accounts-provider-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
-  const paths = resolveAppPaths(root);
+  // The upgrade fixture keeps its controller lock in `<data>/state`; the controller here uses the same state directory.
+  const paths = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
   const former = seed === "former-owner" ? await upgradedFormerOwner(paths.databasePath) : null;
-  let store = new SqliteStateStore(paths.databasePath);
-  const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
-  const installation = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
-  let authentication = new AuthenticationService(store);
-  let administration = createControllerAuthentication({ store, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
-  const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
-  await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
-  if (former) await administration.execute({ command: "auth-provider", action: "enroll", principalId: former.principalId, input: { email: email("former"), name: "Former owner", password: HUMAN_PASSWORD } });
-  const modeSet = await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
-  const status = await administration.execute({ command: "auth-provider", action: "status" });
-  await administration.dispose(); await store.closeAfterDrain();
 
-  // The restart: the configured better-auth mode becomes active.
-  let server: ReturnType<typeof createControllerServer> | undefined;
+  // The operator's offline setup under the controller lock: provider configuration, the former owner's
+  // enrollment, and the next-start selection of better-auth. Everything opened here is closed, also on failure.
+  const setup = await (async () => {
+    const undo = unwinder();
+    try {
+      const lock = acquireControllerLock(paths.controllerLockPath); undo.push(() => lock.release());
+      const store = new SqliteStateStore(paths.databasePath); undo.push(() => store.closeAfterDrain());
+      const offline = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+      const installation = offline.generateToken("fixture").token; offline.setMode("token", "fixture");
+      const authentication = new AuthenticationService(store);
+      const administration = createControllerAuthentication({ store, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
+      undo.push(() => administration.dispose());
+      const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
+      await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
+      if (former) await administration.execute({ command: "auth-provider", action: "enroll", principalId: former.principalId, input: { email: email("former"), name: "Former owner", password: HUMAN_PASSWORD } });
+      const modeSet = await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
+      const status = await administration.execute({ command: "auth-provider", action: "status" });
+      return { installation, modeSet, status };
+    } finally { await undo.run(); }
+  })();
+
+  // The runtime clock of the operations (and of their retention); a skew makes an existing login stale.
+  const clock = { skew: 0 };
+  const now = () => Date.now() + clock.skew;
+  const logs = { lines: [] as string[], controller(message: string) { logs.lines.push(message); } };
+  let store: SqliteStateStore | undefined;
+  let administration: ReturnType<typeof createControllerAuthentication> | undefined;
   let operations: ReturnType<typeof buildOperationsRuntime> | undefined;
+  let server: ReturnType<typeof createControllerServer> | undefined;
+  let running: ReturnType<typeof unwinder> | null = null;
+
+  /** One controller start on the configured better-auth mode, in the production order. */
   const start = async () => {
-    store = new SqliteStateStore(paths.databasePath, undefined, { admission: "strict" });
-    authentication = await store.admission.run(() => new AuthenticationService(store));
-    administration = createControllerAuthentication({ store, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
-    const built = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: () => Date.now(), logs: { controller() {} },
-      eligibility: administration, provider: administration.operationSessionAuthority(),
-      projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
-      requestBudget: administration.requestBudget, listeners: { api: () => http.server.listening } });
-    operations = built;
-    const options: Parameters<typeof createControllerServer>[0] = { service: {} as never, directoryBrowser: {} as never, events: new EventStream(),
-      mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: store.admission,
-      operations: built, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } };
-    const http = createControllerServer(options);
-    await new Promise<void>(resolve => http.server.listen(0, "127.0.0.1", resolve));
-    server = http;
-    options.browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(store, administration.identity) });
+    if (running) throw new Error("The fixture controller is already running.");
+    const undo = unwinder();
+    try {
+      const lock = acquireControllerLock(paths.controllerLockPath); undo.push(() => lock.release());
+      const owned = new SqliteStateStore(paths.databasePath, undefined, { admission: "strict" }); undo.push(() => owned.closeAfterDrain());
+      store = owned;
+      const authentication = await owned.admission.run(() => new AuthenticationService(owned));
+      const owner = createControllerAuthentication({ store: owned, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
+      undo.push(() => owner.dispose());
+      administration = owner;
+      expect(authentication.mode()).toBe("better-auth");
+      await authentication.prepareAccountMode();
+      await owned.admission.run(() => authentication.assertStartupPolicy());
+      const browserAuthentication = await owner.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(owned, owner.identity) });
+      // Once per opened store, before the runtime and any listener, as the controller does. It must succeed:
+      // without it every keyed request would be refused as idempotency_unavailable.
+      const retention = await initializeOperationRetention({ store: owned, now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });
+      if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logs.lines)}`);
+      const built = buildOperationsRuntime({ store: owned, activeMode: authentication.mode(), now, logs, retention,
+        eligibility: owner, provider: owner.operationSessionAuthority(), requestBudget: owner.requestBudget,
+        projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+        listeners: { api: () => http.server.listening } });
+      // The runner copied the fingerprint key; nothing outside it keeps the key's bytes.
+      retention.fingerprintKey.fill(0);
+      operations = built;
+      const http = createControllerServer({ service: {} as never, directoryBrowser: {} as never, events: new EventStream(),
+        mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
+        operations: built, publicOrigin: ORIGIN, browserAuthentication,
+        operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
+      undo.push(() => http.close());
+      // Shutdown fences new cookie work before the listener drains.
+      undo.push(() => owner.stop());
+      await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(0, "127.0.0.1", () => { http.server.off("error", reject); resolve(); }); });
+      server = http;
+      expect(logs.lines).not.toContain("operations.retention_unavailable");
+      running = undo;
+    } catch (error) {
+      server = undefined; operations = undefined;
+      await undo.run().catch(() => undefined);
+      throw error;
+    }
   };
-  const stop = async () => { administration.stop(); await server?.close(); await administration.dispose(); await store.closeAfterDrain(); server = undefined; };
-  closes.push(async () => { if (server) await stop(); });
+  const stop = async () => {
+    const current = running; running = null; server = undefined; operations = undefined;
+    await current?.run();
+  };
+  closes.push(stop);
 
   const driver = () => createBoundaryDriver({ kind: "api", localAddress: `127.0.0.${peers++}`, server: server!.server, close: () => server!.close(),
     legacyPath: "/api/auth/get-session", acceptedCredentials: ["cookie"] });
-  /** One browser with its own cookie jar on the real listener. */
+  /** One browser with its own cookie jar on the real listener; every request carries Host, Origin and its cookie. */
   const browser = () => {
     const d = driver(); let cookie = `${SESSION}unresolved`;
     const send = (path = operationRoute, body: unknown = {}, headers: Record<string, string> = {}) =>
@@ -86,6 +168,9 @@ async function accountsFixture(seed: "none" | "former-owner") {
     return { send, call, operation: (id: string, input: unknown = {}, headers: Record<string, string> = {}) => call(`/api/operations/${id}`, input, headers),
       login: (address: string, password = HUMAN_PASSWORD) => call("/api/auth/sign-in/email", { email: address, password }), cookie: () => cookie };
   };
+  /** A request with no browser context at all: no Cookie and no Origin header, and at most one bearer. */
+  const machine = (operation: string, input: unknown = {}, bearer?: string) => driver().send({ path: `/api/operations/${operation}`, body: JSON.stringify(input),
+    headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } }).reply;
   /** The trusted local operator's offline `account` command, lock-first under the controller lock. */
   const account = async (...args: string[]) => {
     const lines: string[] = [], errors: string[] = [];
@@ -93,10 +178,11 @@ async function accountsFixture(seed: "none" | "former-owner") {
     if (errors.length || lines.length !== 1) throw new Error(`Unexpected account command output: ${JSON.stringify({ lines, errors })}`);
     return JSON.parse(lines[0]!) as Record<string, unknown>;
   };
-  const enroll = (principalId: string, address: string) => administration.execute({ command: "auth-provider", action: "enroll", principalId,
+  const enroll = (principalId: string, address: string) => administration!.execute({ command: "auth-provider", action: "enroll", principalId,
     input: { email: address, name: "Fixture human", password: HUMAN_PASSWORD } });
-  return { root, paths, former, installation, status, modeSet, start, stop, browser, account, enroll,
-    store: () => store, operations: () => operations!, rows: (sql: string, ...values: unknown[]) => readCommitted(paths.databasePath, db => db.prepare(sql).all(...values)) };
+  const rows = (sql: string, ...values: unknown[]) => readCommitted(paths.databasePath, db => db.prepare(sql).all(...values));
+  return { root, paths, former, ...setup, start, stop, browser, machine, account, enroll, rows, logs,
+    skew: (ms: number) => { clock.skew = ms; }, store: () => store!, operations: () => operations! };
 }
 
 describe("D3-1a: better-auth without an owner, accounts through account operations", () => {
@@ -110,40 +196,52 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
 
     await f.start();
     const nobody = f.browser();
-    expect((await nobody.login(email("first"))).status).toBe(401);
-    expect((await nobody.operation("session.describe")).status).toBe(401);
-    // The installation token is no credential in better-auth mode; nothing signs anyone up.
-    expect((await nobody.operation("account.list", {}, { Cookie: "", Authorization: `Bearer ${f.installation}` })).status).toBeGreaterThanOrEqual(400);
-    expect((await nobody.call("/api/auth/sign-up/email", { email: email("first"), password: HUMAN_PASSWORD, name: "Signup" })).status).toBeGreaterThanOrEqual(400);
-    expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0);
+    const unknown = await nobody.login(email("first"));
+    expect(unknown.status).toBe(401); expect(unknown.body).toEqual({ code: "authentication_failed" }); expect(sessionSet(unknown)).toBeNull();
+    // Each refusal for its own cause: a cookie that resolves to no session, no credential at all, and the
+    // installation token alone, which is no credential in better-auth mode.
+    expect(await nobody.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect(await f.machine("session.describe")).toMatchObject({ status: 401, body: refusal("credential_required") });
+    expect(await f.machine("account.list", {}, f.installation)).toMatchObject({ status: 401, body: refusal("installation_token_in_account_mode") });
+    // Nothing signs anyone up: the native route is not allowlisted and is refused before the provider runs.
+    const signup = await nobody.call("/api/auth/sign-up/email", { email: email("first"), password: HUMAN_PASSWORD, name: "Signup" });
+    expect(signup.status).toBe(401); expect(signup.body).toEqual({ code: "invalid_credential" }); expect(sessionSet(signup)).toBeNull();
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind IN ('owner','human','agent')")).toEqual([{ n: 0 }]);
+    for (const table of ["authentication_ba_user", "authentication_ba_session"]) expect(count(f.paths.databasePath, table), table).toBe(0);
     await f.stop();
 
     // The trusted local operator creates the first human: an account with no role, token or enrollment.
-    const created = await f.account("create", "human") as { account: { accountId: string; kind: string; enrollment: unknown; tokens: unknown[] } };
-    expect(created.account).toMatchObject({ kind: "human", status: "active", tokens: [] });
+    const created = await f.account("create", "human") as { account: { accountId: string } };
+    expect(created.account).toMatchObject({ kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false });
     const first = created.account.accountId;
     expect(count(f.paths.databasePath, "account_grants")).toBe(0);
-    expect(f.rows("SELECT event_type FROM controller_audit_events WHERE event_type='account.created'")).toHaveLength(1);
+    expect(f.rows("SELECT actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type='account.created'"))
+      .toEqual([{ actor: OPERATOR_PRINCIPAL_ID, account: first, method: "local_lock" }]);
 
     await f.start();
     await f.enroll(first, email("first"));
     const human = f.browser();
     expect((await human.login(email("first"))).status).toBe(200);
     expect((await human.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first }, mode: "better-auth" });
-    // No implicit authority: the first human is not an admin.
+    // No implicit authority: the first human is not an admin, so it may neither read nor create accounts.
     const denied = await human.operation("account.list");
-    expect(denied.status).toBe(403); expect(denied.body).not.toHaveProperty("items");
-    expect((await human.operation("account.create", { kind: "human" })).status).toBe(403);
+    expect(denied).toMatchObject({ status: 403, body: { error: { category: "forbidden", status: 403, reason: "permission_denied", retry: "none" } } });
+    expect(denied.body).not.toHaveProperty("items");
+    expect(await human.operation("account.create", { kind: "human" }, { "Idempotency-Key": "d3-1a-first-human" }))
+      .toMatchObject({ status: 403, body: { error: { category: "forbidden", status: 403, reason: "permission_denied", retry: "none", effect: "not_started" } } });
+    expect(f.rows("SELECT count(*) n FROM operation_idempotency")).toEqual([{ n: 0 }]);
     expect(count(f.paths.databasePath, "account_grants")).toBe(0);
     expect(f.rows("SELECT kind,count(*) n FROM remote_principals WHERE kind IN ('owner','human','agent') GROUP BY kind")).toEqual([{ kind: "human", n: 1 }]);
   });
 
-  it("gives a former single owner installation admin only through the explicit upgrade, and disable ends a held session", async () => {
+  it("gives a former single owner installation admin only through the explicit upgrade, retains and re-decides its keyed calls, and disable ends a held session", async () => {
     const f = await accountsFixture("former-owner"), former = f.former!;
+    const ownerSessionId = former.ownerSession.slice(4, 40);
     // The upgrade, not a fixture write, converted the owner and granted admin; its owner session is revoked.
     expect(f.rows("SELECT id,kind,status FROM remote_principals WHERE id=?", former.principalId)).toEqual([{ id: former.principalId, kind: "human", status: "active" }]);
     expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: former.principalId, role: "admin", scope_kind: "installation", project_id: null }]);
-    expect(f.rows("SELECT kind,status FROM principal_credentials WHERE principal_id=?", former.principalId)).toEqual([{ kind: "owner_session", status: "revoked" }]);
+    expect(f.rows("SELECT id,kind,status,last_used_at FROM principal_credentials WHERE principal_id=?", former.principalId))
+      .toEqual([{ id: ownerSessionId, kind: "owner_session", status: "revoked", last_used_at: null }]);
     expect(f.modeSet).toMatchObject({ configuredMode: "better-auth" });
 
     await f.start();
@@ -154,19 +252,54 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     expect(listed.status).toBe(200);
     expect(listed.body.items).toEqual([expect.objectContaining({ accountId: former.principalId, kind: "human", status: "active", enrollment: "active" })]);
     expect((await admin.operation("account.get", { accountId: former.principalId })).body).toMatchObject({ account: { roles: { installation: ["admin"] } } });
-    // The retired owner session authenticates nothing.
-    expect((await f.browser().operation("session.describe", {}, { Cookie: "", Authorization: `Bearer ${former.ownerSession}` })).status).toBeGreaterThanOrEqual(400);
+    // The retired owner session authenticates nothing, presented alone as a bearer, and its row is not touched.
+    expect(await f.machine("session.describe", {}, former.ownerSession)).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect(await f.machine("account.list", {}, former.ownerSession)).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect(f.rows("SELECT status,last_used_at FROM principal_credentials WHERE id=?", ownerSessionId)).toEqual([{ status: "revoked", last_used_at: null }]);
 
-    const created = await admin.operation("account.create", { kind: "human" }, { "Idempotency-Key": "d3-1a-second-human" });
+    // A keyed create commits once; the same key replays the retained answer and writes nothing more.
+    const KEY = "d3-1a-second-human";
+    const facts = () => ({
+      humans: f.rows("SELECT count(*) n FROM remote_principals WHERE kind='human'"),
+      created: f.rows("SELECT count(*) n FROM controller_audit_events WHERE event_type='account.created'"),
+      records: f.rows("SELECT principal,state FROM operation_idempotency WHERE idempotency_key=?", KEY),
+    });
+    expect(facts()).toEqual({ humans: [{ n: 1 }], created: [{ n: 0 }], records: [] });
+    const created = await admin.operation("account.create", { kind: "human" }, { "Idempotency-Key": KEY });
     expect(created.status).toBe(200);
     const second = (created.body as { account: { accountId: string } }).account.accountId;
+    expect(created.body).toEqual({ account: { accountId: second, kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false } });
+    const committed = { humans: [{ n: 2 }], created: [{ n: 1 }], records: [{ principal: `account:${former.principalId}`, state: "completed" }] };
+    expect(facts()).toEqual(committed);
+    expect(f.rows("SELECT actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type='account.created'"))
+      .toEqual([{ actor: former.principalId, account: second, method: "provider_session" }]);
+    expect(await admin.operation("account.create", { kind: "human" }, { "Idempotency-Key": KEY })).toMatchObject({ status: 200, body: created.body });
+    expect(await admin.operation("account.create", { kind: "agent" }, { "Idempotency-Key": KEY }))
+      .toMatchObject({ status: 409, body: { error: { category: "conflict", status: 409, reason: "idempotency_conflict", retry: "none", effect: "not_started" } } });
+    expect(facts()).toEqual(committed);
+    // The replay is re-decided when it is released: once the admin's login is older than the fresh-login window
+    // the retained answer is refused like a new mutation, while reads still pass; back inside it, it is answered again.
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("account.create", { kind: "human" }, { "Idempotency-Key": KEY }))
+      .toMatchObject({ status: 403, body: { error: { category: "login_stale", status: 403, reason: "fresh_login_required", retry: "reauthenticate", effect: "not_started" } } });
+    expect((await admin.operation("account.get", { accountId: second })).status).toBe(200);
+    f.skew(0);
+    expect(await admin.operation("account.create", { kind: "human" }, { "Idempotency-Key": KEY })).toMatchObject({ status: 200, body: created.body });
+    expect(facts()).toEqual(committed);
+
     await f.enroll(second, email("second"));
     const member = f.browser();
     expect((await member.login(email("second"))).status).toBe(200);
     expect((await member.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: second } });
-    expect((await member.operation("account.list")).status).toBe(403);
-    // The last active admin cannot disable itself over the API.
-    expect((await admin.operation("account.disable", { accountId: former.principalId }, { "Idempotency-Key": "d3-1a-self" })).status).toBe(409);
+    expect(await member.operation("account.list")).toMatchObject({ status: 403, body: { error: { category: "forbidden", reason: "permission_denied" } } });
+    // The answer to a wrong password, for comparison with the disabled account's login below (another jar: no cookie is touched).
+    const wrong = await f.browser().login(email("second"), "fixture-wrong-password-1");
+    expect(wrong.status).toBe(401); expect(sessionSet(wrong)).toBeNull();
+    // The last active admin cannot disable itself over the API; nothing changes.
+    expect(await admin.operation("account.disable", { accountId: former.principalId }, { "Idempotency-Key": "d3-1a-self" }))
+      .toMatchObject({ status: 409, body: { error: { category: "conflict", status: 409, reason: "last_admin", retry: "none", effect: "not_started" } } });
+    expect(f.rows("SELECT status FROM remote_principals WHERE id=?", former.principalId)).toEqual([{ status: "active" }]);
+    expect(f.rows("SELECT count(*) n FROM controller_audit_events WHERE event_type='account.disabled'")).toEqual([{ n: 0 }]);
 
     // A request of the second human already past its runner waits; the admin disables that account meanwhile.
     const operations = f.operations(); if (!operations.supported) throw new Error("supported runtime required");
@@ -181,22 +314,33 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
       }
       return readRelease(operation, context, input, options);
     });
-    const pending = member.send(); await entered.promise;
-    let disabled;
-    try { disabled = await admin.operation("account.disable", { accountId: second }, { "Idempotency-Key": "d3-1a-disable" }); }
-    finally { release.open(); }
-    expect(disabled.status).toBe(200);
-    expect(disabled.body).toMatchObject({ account: { accountId: second, kind: "human", status: "disabled" }, changed: true });
+    const pending = member.send();
+    let disabled!: Reply;
+    try {
+      // Never wait on the barrier alone: a request that settles before the runner fails the test instead of hanging it.
+      const early = pending.reply.then(reply => { throw new Error(`The held request settled before its runner: ${reply.status} ${JSON.stringify(reply.body)}`); });
+      early.catch(() => undefined);
+      await Promise.race([entered.promise, early]);
+      disabled = await admin.operation("account.disable", { accountId: second }, { "Idempotency-Key": "d3-1a-disable" });
+    } finally { release.open(); }
+    expect(disabled).toMatchObject({ status: 200, body: { account: { accountId: second, kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: false } });
     const late = await pending.reply;
-    expect(late.status).toBeGreaterThanOrEqual(400); expect(late.body).not.toHaveProperty("actor");
-    // Stale cookie, replay and a fresh login of the disabled account are all refused.
-    const stale = await member.operation("session.describe");
-    expect(stale.status).toBe(401); expect(stale.body.error).toMatchObject({ category: "unauthenticated", reason: "invalid_credential" });
-    expect((await member.login(email("second"))).status).not.toBe(200);
-    expect((await member.operation("session.describe")).status).toBe(401);
+    expect(late).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", status: 401, reason: "credential_no_longer_valid", retry: "reauthenticate" } } });
+    expect(late.body).not.toHaveProperty("actor");
+    // The admin's replay of the disable is the retained answer; nothing is disabled or audited twice.
+    expect(await admin.operation("account.disable", { accountId: second }, { "Idempotency-Key": "d3-1a-disable" })).toMatchObject({ status: 200, body: disabled.body });
+    expect(f.rows("SELECT actor,json_extract(details_json,'$.accountId') account FROM controller_audit_events WHERE event_type='account.disabled'"))
+      .toEqual([{ actor: former.principalId, account: second }]);
+    // The disabled account's cookie authenticates nothing (neither a read nor an account operation), and its login fails as a wrong password does.
+    expect(await member.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect(await member.operation("account.list")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    const relogin = await member.login(email("second"));
+    expect(relogin.status).toBe(401); expect(relogin.body).toEqual(wrong.body); expect(sessionSet(relogin)).toBeNull();
+    expect(await member.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
     expect(f.rows("SELECT count(*) n FROM authentication_ba_session s JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?", second)).toEqual([{ n: 0 }]);
     // The admin keeps working; the disabled account stays a disabled human with its history.
     expect((await admin.operation("account.get", { accountId: second })).body).toMatchObject({ account: { accountId: second, status: "disabled" } });
     expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
+    expect(count(f.paths.databasePath, "account_grants")).toBe(1);
   });
 });

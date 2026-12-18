@@ -112,7 +112,9 @@ export async function knowledgeFixture(mode: StoredMode, setup: { retention?: bo
   };
   /**
    * A human account with a provider session (better-auth), and optional grants.
-   * `owner`: today's owner principal row, which the target model treats as a human account.
+   * `owner`: an attempt to write a retired owner principal row, which the
+   * principal writer refuses at the current schema (D3-1a); it throws before
+   * any grant or provider session exists.
    */
   const human = async (id: string, grants: ReadonlyArray<[role: string, projectId: string]> = [], kind: "human" | "owner" = "human") => {
     await admitted(() => {
