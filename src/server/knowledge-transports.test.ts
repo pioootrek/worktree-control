@@ -77,7 +77,9 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   };
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
-  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
+  // Historical agent tokens by the installation actor, on the setup clock (D3-1c removed the identity service's writers).
+  const tokens = accounts.agentTokens;
+  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
 }
 
 /**
@@ -306,7 +308,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     let now = "2026-01-01T12:00:00.000Z";
     const f = await setup(() => now);
     f.legacy.grant(f.agents[0], f.privateProject.id, ["knowledge:read"]);
-    const eventCredential = f.identity.issueAgentToken({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) }, f.installation);
+    const eventCredential = f.tokens.issue({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) });
     const eventToken = eventCredential.token;
     const used = vi.spyOn(f.store, "recordCredentialUsed");
     const abort = new AbortController();
@@ -330,7 +332,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
         f.legacy.role(f.agents[0], f.project.id, "reader", 0);
         f.legacy.revokeRole(f.agents[0], f.project.id, 1);
       }
-      else if (kind === "credential") f.identity.revokeCredential(eventCredential.credential.id, f.installation);
+      else if (kind === "credential") f.tokens.revoke(eventCredential.credential.id);
       else now = "2100-01-01T00:00:00.000Z";
       frames = "";
       f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);

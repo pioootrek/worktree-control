@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { legacyAgentTokens, type LegacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { legacyKnowledgeAccess, type LegacyKnowledgeAccess } from "@/server/legacy-knowledge-access-fixture";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgePermission } from "@/server/modules/identity";
@@ -14,11 +15,15 @@ import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPri
  *   its installation token, generated once and authenticated by the
  *   authentication service;
  * - agent accounts from the `account.create` store writer, attributed to the
- *   reserved local operator as the account operation records it, with tokens
- *   issued by the installation actor through the identity service and legacy
+ *   reserved local operator as the account operation records it, with
+ *   historical agent tokens issued by the installation actor through the
+ *   store's credential writer ({@link legacyAgentTokens}: the identity
+ *   service's agent token administration was removed in D3-1c) and legacy
  *   Knowledge grants written by the same actor through the store writer
  *   ({@link legacyKnowledgeAccess}: the grant administration was removed in
- *   D3-1b);
+ *   D3-1b). Both writers ask the identity service on every call whether the
+ *   actor is the current installation actor, so an actor from before a
+ *   restore or a token rotation writes nothing;
  * - account disable through the `account.disable` store writer, which revokes
  *   every active token of the account.
  *
@@ -38,6 +43,8 @@ export interface TokenModeInstallation {
   actor: CredentialAuthenticatedPrincipal;
   /** The legacy Knowledge grant rows, written by {@link actor} through the store writers. */
   legacy: LegacyKnowledgeAccess;
+  /** Historical agent tokens, issued and revoked by {@link actor} through the store writers, on the identity's clock. */
+  tokens: LegacyAgentTokens;
 }
 
 /** Generates the installation token of a fresh token-mode store and authenticates it. */
@@ -47,7 +54,11 @@ export function tokenModeInstallation(store: SqliteStateStore, clock?: () => str
   const actor = authentication.authenticateInstallation(token);
   if (!actor) throw new Error("The fixture database is not in token mode.");
   const identity = new IdentityService(store, clock, undefined, undefined, authentication);
-  return { authentication, identity, token, actor, legacy: legacyKnowledgeAccess(store, identity, actor, clock) };
+  return {
+    authentication, identity, token, actor,
+    legacy: legacyKnowledgeAccess(store, identity, actor, clock),
+    tokens: legacyAgentTokens(store, identity, actor, clock),
+  };
 }
 
 /** A new active agent account through the `account.create` writer; it holds no grant and no token. */
@@ -58,9 +69,15 @@ export function createAgentAccount(store: SqliteStateStore, id: string = randomU
 
 export interface IssuedAgent { token: string; actor: CredentialAuthenticatedPrincipal }
 
-/** A new agent token issued by the installation actor and authenticated as a bearer. */
-export function issueAgent(identity: IdentityService, installation: CredentialAuthenticatedPrincipal, principalId: string, label = "fixture"): IssuedAgent {
-  const issued = identity.issueAgentToken({ principalId, label }, installation);
+/**
+ * A new historical agent token issued by the installation actor through the
+ * test-only writer and authenticated as a bearer by the identity service.
+ * Give `clock` when the identity service was built with one, so the token's
+ * creation time and expiry check use the same time as its authentication.
+ */
+export function issueAgent(store: SqliteStateStore, identity: IdentityService, installation: CredentialAuthenticatedPrincipal, principalId: string,
+  label = "fixture", clock?: () => string): IssuedAgent {
+  const issued = legacyAgentTokens(store, identity, installation, clock).issue({ principalId, label });
   return { token: issued.token, actor: identity.authenticateBearer(issued.token) };
 }
 
@@ -68,10 +85,10 @@ export interface ScopedAgent extends IssuedAgent { id: string }
 
 /** An agent account with an optional Knowledge grant on one project and one token. */
 export function scopedAgent(store: SqliteStateStore, identity: IdentityService, installation: CredentialAuthenticatedPrincipal,
-  input: { projectId?: string; permissions?: KnowledgePermission[]; label?: string } = {}): ScopedAgent {
+  input: { projectId?: string; permissions?: KnowledgePermission[]; label?: string; clock?: () => string } = {}): ScopedAgent {
   const id = createAgentAccount(store);
-  if (input.projectId !== undefined) legacyKnowledgeAccess(store, identity, installation).grant(id, input.projectId, input.permissions ?? ["knowledge:read"]);
-  return { id, ...issueAgent(identity, installation, id, input.label) };
+  if (input.projectId !== undefined) legacyKnowledgeAccess(store, identity, installation, input.clock).grant(id, input.projectId, input.permissions ?? ["knowledge:read"]);
+  return { id, ...issueAgent(store, identity, installation, id, input.label, input.clock) };
 }
 
 /** Disables an agent account through the `account.disable` writer: status revoked and every active token revoked. */
