@@ -7,7 +7,7 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { trustedAuthor, verifyAuthorRow } from "./author";
 import { OperationError } from "./errors";
 import type { AdmittedCommitScope, MutationOperation, PhaseScope, ReadOperation } from "./operation";
-import { pick } from "./release";
+import { canonicalJson, pick } from "./release";
 import { installation, type OperationRequirement } from "./requirements";
 import { absorb, isThenable } from "./synchronous";
 
@@ -34,10 +34,12 @@ import { absorb, isThenable } from "./synchronous";
  * transaction that re-reads the same preconditions, with no await anywhere in
  * between, so no other writer can change them.
  *
- * Surfaces: the API on TCP and the unix socket (H) and the CLI (C). Never the
- * worker listener. MCP (`M†`, full authority only) is excluded until its
- * declaration is attached: in better-auth mode MCP accepts agent tokens only,
- * which `agents: false` refuses anyway.
+ * Surfaces: the API on TCP and the unix socket (H), MCP (`M†`) and the CLI
+ * (C). Never the worker listener. On MCP the request adapter lists and
+ * dispatches these tools for a full-authority caller only (dispositions 3.11,
+ * `M†`): in open and token mode that caller gets `accounts_not_enabled`; in
+ * better-auth mode MCP accepts agent tokens only, so no caller there sees or
+ * reaches them, and `agents: false` would refuse one anyway.
  */
 
 /** The store port. Synchronous; every answer is validated by the operation. */
@@ -287,8 +289,8 @@ const flag = (value: unknown): boolean => {
 
 const READ_REQUIREMENT: OperationRequirement = Object.freeze({ require: installation("accounts:manage"), agents: false });
 const MUTATION_REQUIREMENT: OperationRequirement = Object.freeze({ require: installation("accounts:manage"), agents: false, freshLogin: true });
-/** H and C only for now; never the worker listener. MCP waits for its M† declaration. */
-const EXCLUDED = Object.freeze(["worker", "mcp"] as const);
+/** Never the worker listener. MCP (`M†`) is filtered to full authority by its request adapter. */
+const EXCLUDED = Object.freeze(["worker"] as const);
 const NO_RESOURCES = () => Object.freeze({});
 
 interface ListInput { limit: number; cursor: AccountId | null }
@@ -446,19 +448,59 @@ function disableOperation(ports: AccountOperationPorts): MutationOperation<Accou
       },
     },
     publicKeys: DISABLE_KEYS,
-    project(result) {
-      const source = storedObject(result, DISABLE_KEYS, "invalid_account");
-      const account = storedObject(source.account, DISABLED_ACCOUNT_KEYS, "invalid_account");
-      const kind = account.kind, changed = source.changed, revoked = source.revokedTokens, reclaimed = source.reclaimedSessions, remaining = source.sessionsRemaining;
-      if (!isAccountKind(kind) || account.status !== "disabled" || typeof changed !== "boolean" || typeof remaining !== "boolean"
-        || !Number.isSafeInteger(revoked) || (revoked as number) < 0 || !Number.isSafeInteger(reclaimed) || (reclaimed as number) < 0
-        || (reclaimed as number) > ACCOUNT_DISABLE_SESSION_LIMIT) throw corrupt("invalid_account");
-      return pick({
-        account: pick({ accountId: storedAccountId(account.accountId, "invalid_account"), kind, status: "disabled" as const }, DISABLED_ACCOUNT_KEYS),
-        changed, revokedTokens: revoked as number, reclaimedSessions: reclaimed as number, sessionsRemaining: remaining,
-      }, DISABLE_KEYS);
-    },
+    project: disabledOf,
   };
+}
+
+/** The released disable outcome: exactly the named fields, each valid. */
+function disabledOf(result: unknown): AccountDisableResult {
+  const source = storedObject(result, DISABLE_KEYS, "invalid_account");
+  const account = storedObject(source.account, DISABLED_ACCOUNT_KEYS, "invalid_account");
+  const kind = account.kind, changed = source.changed, revoked = source.revokedTokens, reclaimed = source.reclaimedSessions, remaining = source.sessionsRemaining;
+  if (!isAccountKind(kind) || account.status !== "disabled" || typeof changed !== "boolean" || typeof remaining !== "boolean"
+    || !Number.isSafeInteger(revoked) || (revoked as number) < 0 || !Number.isSafeInteger(reclaimed) || (reclaimed as number) < 0
+    || (reclaimed as number) > ACCOUNT_DISABLE_SESSION_LIMIT) throw corrupt("invalid_account");
+  return pick({
+    account: pick({ accountId: storedAccountId(account.accountId, "invalid_account"), kind, status: "disabled" as const }, DISABLED_ACCOUNT_KEYS),
+    changed, revokedTokens: revoked as number, reclaimedSessions: reclaimed as number, sessionsRemaining: remaining,
+  }, DISABLE_KEYS);
+}
+
+/** The four account operation IDs, sorted. */
+export const ACCOUNT_OPERATION_IDS = Object.freeze(["account.create", "account.disable", "account.get", "account.list"] as const);
+export type AccountOperationId = typeof ACCOUNT_OPERATION_IDS[number];
+
+/** Strict validators of each released DTO, the same ones the projections apply. */
+const RELEASED: Readonly<Record<AccountOperationId, (value: unknown) => object>> = Object.freeze({
+  "account.list": (value: unknown) => {
+    const source = storedObject(value, LIST_KEYS, "invalid_account");
+    const items = source.items, cursor = source.nextCursor;
+    if (!Array.isArray(items) || items.length > ACCOUNT_LIST_LIMIT || (cursor !== null && (typeof cursor !== "string" || !ID.test(cursor)))) throw corrupt("invalid_account");
+    const copies = items.map(item => summaryOf(item));
+    // A cursor names the last item of a full page, and the page is in strictly ascending ID order.
+    for (let index = 1; index < copies.length; index++) if (copies[index].accountId <= copies[index - 1].accountId) throw corrupt("invalid_account");
+    if (cursor !== null && (copies.length === 0 || copies[copies.length - 1].accountId !== cursor)) throw corrupt("invalid_account");
+    return pick({ items: copies, nextCursor: cursor as string | null }, LIST_KEYS);
+  },
+  "account.get": (value: unknown) => pick({ account: detailOf(storedObject(value, GET_KEYS, "invalid_account").account) }, GET_KEYS),
+  "account.create": (value: unknown) => {
+    const account = summaryOf(storedObject(value, CREATE_KEYS, "invalid_account").account);
+    if (account.status !== "active" || account.tokens.length !== 0 || (account.enrollment !== null && account.enrollment !== "absent")) throw corrupt("invalid_account");
+    return pick({ account }, CREATE_KEYS);
+  },
+  "account.disable": (value: unknown) => disabledOf(value),
+});
+
+/**
+ * Whether `value` is exactly a DTO that `operation` releases: every field the
+ * contract names and nothing else, each one valid, as its projection would
+ * write it. For a client of the private socket (the CLI), which must neither
+ * echo nor accept a reply the operation could not have released.
+ */
+export function isReleasedAccountResult(operation: AccountOperationId, value: unknown): boolean {
+  const validate = Object.prototype.hasOwnProperty.call(RELEASED, operation) ? RELEASED[operation] : undefined;
+  if (!validate) return false;
+  try { return canonicalJson(validate(value)) === canonicalJson(value); } catch { return false; }
 }
 
 /** The four frozen definitions over bootstrap's ports. */

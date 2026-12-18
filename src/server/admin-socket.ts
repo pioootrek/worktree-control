@@ -140,7 +140,8 @@ export class AdminRequestError extends Error {
 /** Optional wire decoder for the operations mount; legacy /auth callers keep their envelope. */
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
-    | "/api/operations/knowledge.create_thread";
+    | "/api/operations/knowledge.create_thread"
+    | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable";
   decode(status: number | undefined, value: unknown): unknown;
   /** Sent as the singleton `Idempotency-Key` header; never generated here. */
   idempotencyKey?: string;

@@ -105,7 +105,7 @@ describe("account operations: definitions", () => {
     const { op } = await world();
     for (const id of ACCOUNT_OPERATIONS) {
       const operation = op(id);
-      expect(operation).toMatchObject({ id, requiresAccounts: true, excludedListeners: ["worker", "mcp"] });
+      expect(operation).toMatchObject({ id, requiresAccounts: true, excludedListeners: ["worker"] });
       const mutation = id === "account.create" || id === "account.disable";
       expect(operation.requirement).toEqual({ require: { kind: "installation", permission: "accounts:manage" }, agents: false, ...(mutation ? { freshLogin: true } : {}) });
       expect(operation.kind).toBe(mutation ? "mutation" : "read");
@@ -209,13 +209,22 @@ describe("account operations: better-auth only (OPEN-19)", () => {
     expect(await betterAuthOffline.run("account.create", await betterAuthOffline.offline(), { kind: "agent" }, "k")).toEqual(before("unavailable", 503, "idempotency_unavailable"));
   });
 
-  it("is not registered on MCP or the worker listener", async () => {
-    const { c } = await world();
+  it("is never registered on the worker listener; on MCP it is M†, which the request adapter filters, so the registry keeps it", async () => {
+    const { f, c, run, principals } = await world();
     for (const id of ACCOUNT_OPERATIONS) {
-      expect(c.registry.availableOn(id, "mcp"), id).toBe(false);
       expect(c.registry.availableOn(id, "worker"), id).toBe(false);
-      for (const listener of ["api", "unix", "offline"] as const) expect(c.registry.availableOn(id, listener), `${id} ${listener}`).toBe(true);
+      for (const listener of ["api", "unix", "mcp", "offline"] as const) expect(c.registry.availableOn(id, listener), `${id} ${listener}`).toBe(true);
     }
+    // A worker-listener context is refused as unregistered before its input is parsed, also with a key.
+    const minted = await c.mint("worker", await f.agent("worker-agent"), null, {});
+    if (!minted.ok) throw new Error(minted.error.reason);
+    const stored = await principals();
+    for (const id of ACCOUNT_OPERATIONS) {
+      expect(reasonOf(await run(id, minted.context, { invalid: true })), id).toMatchObject({ category: "not_found", reason: "operation_not_registered" });
+      expect(reasonOf(await run(id, minted.context, inputs[id], "worker-key")), id).toMatchObject({ category: "not_found", reason: "operation_not_registered" });
+    }
+    expect(await f.records()).toEqual([]);
+    expect(await principals()).toEqual(stored);
   });
 });
 

@@ -51,8 +51,8 @@ export {
   type KnowledgeThreadWriter, type KnowledgeWritePorts,
 } from "./knowledge-writes";
 export {
-  ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, createAccountOperations,
-  type AccountAdministrationStore, type AccountOperationPorts,
+  ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, ACCOUNT_OPERATION_IDS, createAccountOperations, isReleasedAccountResult,
+  type AccountAdministrationStore, type AccountOperationId, type AccountOperationPorts,
 } from "./accounts";
 export { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeDiscoveryLimits, type WorktreeGit } from "./adapters/worktree-discovery";
 export { InstallationVerifier, type InstallationPolicy, type InstallationPolicyReader, type InstallationVerifierOptions } from "./adapters/installation-verifier";

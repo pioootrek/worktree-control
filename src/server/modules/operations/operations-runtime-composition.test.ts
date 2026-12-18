@@ -497,9 +497,11 @@ describe("real operations composition under strict admission", () => {
     expect(get("session.another")).toBeUndefined();
     expect(ids()).toEqual(all);
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
-      // Project reads and the thread write are HTTP (API and unix), MCP and CLI operations; the worker listener serves describe only.
-      // Account administration is HTTP (API and unix) and CLI only until its MCP declarations land; never on the worker listener.
-      const expected = listener === "worker" ? ["session.describe"] : listener === "mcp" ? all.filter(id => !accounts.includes(id)) : all;
+      // Project reads, the thread write and account administration are HTTP (API and unix), MCP and CLI operations; the worker
+      // listener serves describe only. On MCP the account tools are M†: the request adapter lists and dispatches them for full
+      // authority only, so the registry does not exclude the listener.
+      const expected = listener === "worker" ? ["session.describe"] : all;
+      expect(accounts.every(id => all.includes(id))).toBe(true);
       expect(idsOn(listener)).toEqual(expected);
       for (const id of all) expect(availableOn(id, listener)).toBe(expected.includes(id));
       expect(availableOn("session.describe", listener)).toBe(true);

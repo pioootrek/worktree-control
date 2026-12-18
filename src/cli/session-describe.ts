@@ -12,7 +12,10 @@ import { retainAuthenticationOwnership } from "../server/bootstrap/authenticatio
 import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-request-budget";
 import { ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
-import { OperationError, publicError, releaseError, sessionDescribe, type AuthenticationContext, type ReadReleaseResult } from "../server/modules/operations";
+import {
+  isReleasedAccountResult, OperationError, publicError, releaseError, sessionDescribe,
+  type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
+} from "../server/modules/operations";
 import { authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, projectPermissions, retryDispositions,
   type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 
@@ -131,10 +134,14 @@ export function createThreadsCreateOutput(stdout: OutputStream = process.stdout,
   };
 }
 
-function replyDecoder(success: z.ZodType) {
+/** Whether a decoded reply is exactly a released DTO; never transforms it. */
+type Validator = (value: unknown) => boolean;
+const zodValidator = (schema: z.ZodType): Validator => value => schema.safeParse(value).success;
+
+function replyDecoder(success: Validator) {
   return (status: number | undefined, value: unknown): unknown => {
     if (status === 200) {
-      if (!success.safeParse(value).success) throw localFailure("admin_invalid_response");
+      if (!success(value)) throw localFailure("admin_invalid_response");
       return value; // Validate without transforming or adding fields to the released projection.
     }
     const parsed = failure.safeParse(value);
@@ -167,7 +174,7 @@ interface LockFirstRead {
   /** The operation's exact path on the private socket. */
   path: AdminSocketReply["path"];
   input: Record<string, unknown>;
-  success: z.ZodType;
+  success: Validator;
   /** Release through the offline runner; `commit` emits inside admission. */
   release(runtime: OfflineRuntime, context: AuthenticationContext, options: { eligible(): boolean; connected(): boolean; deadline: number; commit(value: unknown): void }): Promise<ReadReleaseResult>;
 }
@@ -175,7 +182,7 @@ interface LockFirstRead {
 /** Lock alone selects the path. A failed owner request can never become an offline invocation. */
 export async function runSessionDescribe(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   if (args.length !== 1 || args[0] !== "describe") throw new Error("Usage: session describe [--data-dir PATH] [--state-dir PATH]");
-  await runLockFirstRead({ path: "/api/operations/session.describe", input: {}, success: description,
+  await runLockFirstRead({ path: "/api/operations/session.describe", input: {}, success: zodValidator(description),
     release: (runtime, context, options) => runtime.runner.readRelease<Record<string, never>, SessionDescription, SessionDescription>(sessionDescribe, context, {}, options) }, paths, write);
 }
 
@@ -209,7 +216,7 @@ export function parseProjectsCommand(args: string[]): { operation: "project.list
 export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   const { operation, input } = parseProjectsCommand(args);
   const success = operation === "project.list" ? projectList : operation === "project.status" ? projectStatus : projectWorktrees;
-  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success: zodValidator(success), release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered) return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return registered.kind === "query" ? runtime.runner.queryRelease(registered, context, input, options) : runtime.runner.readRelease(registered, context, input, options);
@@ -367,10 +374,10 @@ const mutationFailure = z.object({ error: z.object({ category: z.enum(errorCateg
  * status matches its category and which satisfies the outcome invariants. The
  * read decoder, which requires `effect: null`, stays for the reads.
  */
-function mutationReplyDecoder(success: z.ZodType) {
+function mutationReplyDecoder(success: Validator) {
   return (status: number | undefined, value: unknown): unknown => {
     if (status === 200) {
-      if (!success.safeParse(value).success) throw Object.assign(new Error("Invalid admin response."), { code: "admin_invalid_response" });
+      if (!success(value)) throw Object.assign(new Error("Invalid admin response."), { code: "admin_invalid_response" });
       return value;
     }
     const parsed = mutationFailure.safeParse(value);
@@ -405,8 +412,33 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
   const paths = resolveAppPaths(command.dataDir, command.stateDir);
   // Bounded before the lock is taken.
   const body = "text" in command.body ? command.body.text : await readThreadBody(command.body.file, stdin);
-  const input = { projectId: command.projectId, title: command.title, body };
-  const key = command.idempotencyKey;
+  await runLockFirstMutation({ operation: "knowledge.create_thread", input: { projectId: command.projectId, title: command.title, body },
+    key: command.idempotencyKey, success: zodValidator(threadResult) }, paths, output, socketTimeoutMs);
+}
+
+/** One retained mutation of the lock-first CLI. */
+interface LockFirstMutation {
+  operation: "knowledge.create_thread" | "account.create" | "account.disable";
+  input: Record<string, unknown>;
+  /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
+  key?: string;
+  /** The strict decoder of a 200 reply on the private socket. */
+  success: Validator;
+}
+
+/**
+ * A retained mutation, lock-first like the reads. While a controller owns the
+ * lock the request goes to its private socket, with the key as the
+ * `Idempotency-Key` header; once it was submitted, a broken socket or a timeout
+ * is an unknown outcome, and nothing ever falls back to offline execution.
+ * Otherwise one offline store runs it under the lock without retention: a
+ * write without a key runs, a write with a key answers
+ * `unavailable`/`idempotency_unavailable` before any effect. No credential is
+ * read or sent on either path: the socket's peer and the held lock are the
+ * operator.
+ */
+async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths, output: ThreadsCreateOutput, socketTimeoutMs: number): Promise<void> {
+  const { operation, input, key } = mutation;
   // Header framing only: the runner validates the key itself.
   if (key !== undefined && !/^[\x21-\x7e]*$/.test(key)) throw notSubmitted("invalid_request", "invalid_idempotency_key");
   const emit = (value: unknown) => { output.write(JSON.stringify(value, null, 2)); };
@@ -417,17 +449,17 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
     let result: unknown;
     try {
       result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, 256 * 1024,
-        { path: "/api/operations/knowledge.create_thread", decode: mutationReplyDecoder(threadResult), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
       // The connection never opened: nothing was submitted.
       if (code === "ENOENT") throw notSubmitted("unavailable", "admin_socket_missing");
       if (code === "ECONNREFUSED") throw notSubmitted("unavailable", "admin_socket_refused");
-      // Submitted: the controller may have written the thread. Inspect before repeating; never run it offline.
+      // Submitted: the controller may have written. Inspect before repeating; never run it offline.
       throw new SessionDescribeError(publicError(new OperationError("outcome_unknown", "admin_outcome_unknown", { effect: "unknown" })));
     }
-    // The decoded success is the controller's committed thread: a failed write cannot hide that.
+    // The decoded success is the controller's committed outcome: a failed write cannot hide that.
     try { emit(result); } catch { throw committedOutputFailure(); }
     return;
   }
@@ -448,9 +480,9 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
-    const operation = runtime.registry.get("knowledge.create_thread");
-    if (!operation) throw new SessionDescribeError(publicError(new OperationError("not_found", "operation_not_found")));
-    const released = await runtime.runner.mutationRelease(operation, minted.context, input, {
+    const registered = runtime.registry.get(operation);
+    if (!registered) throw new SessionDescribeError(publicError(new OperationError("not_found", "operation_not_found")));
+    const released = await runtime.runner.mutationRelease(registered, minted.context, input, {
       eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000,
       ...(key !== undefined ? { idempotencyKey: key } : {}),
       // Both writes happen inside the admitted phase that established them. A failed write of the
@@ -471,4 +503,90 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
       throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
     }
   }
+}
+
+// account list, get, create and disable (D3-1a) ------------------------------
+
+const ACCOUNT_USAGE = "Usage: account list [--limit N] [--cursor ID] | account get ID | account create human|agent [--idempotency-key KEY]"
+  + " | account disable ID [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
+const ACCOUNT_FLAGS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  list: Object.freeze(["--limit", "--cursor"]), get: Object.freeze([]),
+  create: Object.freeze(["--idempotency-key"]), disable: Object.freeze(["--idempotency-key"]),
+});
+
+export interface AccountCommand {
+  operation: AccountOperationId;
+  input: Record<string, unknown>;
+  idempotencyKey?: string; dataDir?: string; stateDir?: string;
+}
+
+/**
+ * The arguments after `account`. `get`, `create` and `disable` take exactly
+ * one positional value first (an account ID, or the kind); every flag then
+ * takes exactly the next argument as its value, verbatim. A flag given twice,
+ * an unknown flag, a flag of another verb or a missing value is a usage error.
+ * `--limit` is 1 to 3 digits; every other value, the kind and the IDs
+ * included, is validated by the operation itself on every path.
+ */
+export function parseAccountCommand(args: string[]): AccountCommand {
+  const usage = () => new Error(ACCOUNT_USAGE);
+  const [verb, ...rest] = args;
+  if (verb === undefined || !Object.prototype.hasOwnProperty.call(ACCOUNT_FLAGS, verb)) throw usage();
+  const positional = verb === "list" ? undefined : rest.shift();
+  if (verb !== "list" && (positional === undefined || positional.startsWith("--"))) throw usage();
+  if (rest.length % 2 !== 0) throw usage();
+  const allowed = [...ACCOUNT_FLAGS[verb], "--data-dir", "--state-dir"];
+  const values = new Map<string, string>();
+  for (let index = 0; index < rest.length; index += 2) {
+    const flag = rest[index]!, value = rest[index + 1]!;
+    if (!allowed.includes(flag) || values.has(flag)) throw usage();
+    values.set(flag, value);
+  }
+  const input: Record<string, unknown> = {};
+  if (verb === "list") {
+    const limit = values.get("--limit"), cursor = values.get("--cursor");
+    if (limit !== undefined) {
+      if (!/^[0-9]{1,3}$/.test(limit)) throw usage();
+      input.limit = Number(limit);
+    }
+    if (cursor !== undefined) input.cursor = cursor;
+  } else if (verb === "create") input.kind = positional;
+  else input.accountId = positional;
+  return {
+    operation: `account.${verb}` as AccountOperationId, input,
+    ...(values.has("--idempotency-key") ? { idempotencyKey: values.get("--idempotency-key")! } : {}),
+    ...(values.has("--data-dir") ? { dataDir: values.get("--data-dir")! } : {}),
+    ...(values.has("--state-dir") ? { stateDir: values.get("--state-dir")! } : {}),
+  };
+}
+
+/** Whether `args` (after `account`) name a mutation, so its output reports a failed write as committed. */
+export function isAccountMutation(args: readonly string[]): boolean {
+  return args[0] === "create" || args[0] === "disable";
+}
+
+/**
+ * `account list|get|create|disable`, lock-first like `projects` and
+ * `knowledge threads create`: the private socket while a controller owns the
+ * lock, otherwise the offline store under the held lock. No credential is
+ * read, accepted or sent. A socket reply is accepted only as exactly a DTO the
+ * operation releases (the account projections' own validation) or an exact
+ * public error, and is never echoed otherwise. Outside better-auth mode every
+ * path answers `unavailable`/`accounts_not_enabled`; offline, a key is refused
+ * as `idempotency_unavailable` before any effect.
+ */
+export async function runAccountCommand(args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
+  const command = parseAccountCommand(args);
+  const paths = resolveAppPaths(command.dataDir, command.stateDir);
+  const { operation, input } = command;
+  const success: Validator = value => isReleasedAccountResult(operation, value);
+  if (operation === "account.create" || operation === "account.disable") {
+    await runLockFirstMutation({ operation, input, key: command.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    return;
+  }
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
+    const registered = runtime.registry.get(operation);
+    if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
+    return runtime.runner.readRelease(registered, context, input, options);
+  } }, paths, output.write);
 }

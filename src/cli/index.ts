@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createSessionDescribeOutput, createThreadsCreateOutput, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, runAccountCommand, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
@@ -106,7 +106,7 @@ function optionalPositiveNumber(value: string | undefined, label: string): numbe
   return parsed;
 }
 
-let sessionOutput: ReturnType<typeof createSessionDescribeOutput> | undefined;
+let sessionOutput: { write(line: string): void; reportError(line: string): void } | undefined;
 
 async function main(retainedLock?: ControllerLock): Promise<void> {
   const information = retainedLock ? null : cliInformation(process.argv.slice(2), packageJson.version);
@@ -123,6 +123,15 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // A failed standard output after the write is reported with effect committed.
     sessionOutput = createThreadsCreateOutput();
     await runThreadsCreateCommand(process.argv.slice(5), sessionOutput);
+    return;
+  }
+  if (command === "account") {
+    // Account administration (D3-1a), lock-first like the thread write and parsed here with its own path
+    // options. A mutation reports a failed standard output after its outcome with effect committed.
+    const args = process.argv.slice(3);
+    const output = isAccountMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    sessionOutput = output;
+    await runAccountCommand(args, output);
     return;
   }
   if (command === "upgrade") {

@@ -37,6 +37,8 @@ import { parseOperationsPath } from "@/server/transports/operations-path";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { createBoundaryDriver, assertCookieOrigin, assertCookieRequiredOrigin, assertCookieCapacity, assertCookieRelease, conform, ConformanceFailure, operationRoute, type BoundaryDriver, type Reply, type WireReply } from "./http-boundary-driver";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
+import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 
 /** Neighbour checklist from PR #161 (source lines at its mounting review).
  * Each row names an executable test below; controlled seams are labelled there.
@@ -74,10 +76,32 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 const route = operationRoute;
 const pause = () => { let done!: () => void; const promise = new Promise<void>(r => { done = r; }); return { promise, done }; };
 
-async function fixture(mode = "open", limits?: Parameters<typeof createOperationsHttp>[0]["limits"], fault?: "omit_guard" | "early_release" | "unmounted", cookieMount = false, storedSession = false) {
+/**
+ * A released installation whose single owner had a session the product issued
+ * at schema 49, then the operator's explicit upgrade to 57: the owner becomes a
+ * human account with the admin grant, and every owner session stays only as
+ * revoked history. Returns the retired session's secret and the account.
+ */
+async function upgradedFormerOwner(databasePath: string): Promise<{ secret: string; principalId: string }> {
+  const released = openStoreAt49(databasePath);
+  let issued: { secret: string; principalId: string };
+  try {
+    const identity = new IdentityService(released, undefined, undefined, undefined, undefined, released);
+    const secret = identity.bootstrapOwnerSession().token;
+    issued = { secret, principalId: identity.authenticateBearer(secret).principalId };
+  } finally { released.close(); }
+  await upgradeFixture(databasePath);
+  return issued;
+}
+
+async function fixture(mode = "open", limits?: Parameters<typeof createOperationsHttp>[0]["limits"], fault?: "omit_guard" | "early_release" | "unmounted", cookieMount = false, storedSession = false,
+  setup: { formerOwner?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "operations-http-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath, undefined, { admission: "strict", admissionTimeoutMs: 100 });
+  const databasePath = resolveAppPaths(join(root, "data")).databasePath;
+  // Only the dedicated case pays for the explicit upgrade: a released owner session issued at 49, then converted at 57.
+  const formerOwner = setup.formerOwner ? await upgradedFormerOwner(databasePath) : null;
+  const store = new SqliteStateStore(databasePath, undefined, { admission: "strict", admissionTimeoutMs: 100 });
   cleanups.push(() => store.close());
   // The getter normally returns a fresh forwarding facade. Pin ONE real facade
   // before composition/mounting so later admission spies observe their actual
@@ -87,8 +111,9 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const clock = { offset: 0 };
   const db = ownedFixtureDatabase(store), state = { maintenance: false, stopping: false, workerOpen: false, mcpOpen: false, configChanged: false, providerState: "ready" as "ready" | "not_loaded" | "failed" };
   const installation = token("wsi"), agent = token("wts"), credentialId = agent.slice(4, 40);
+  // Schema 57 retired the owner kind, so no fixture stores a live owner or owner session: the retired owner session is the
+  // separate upgraded case (`formerOwner`). The stored worker token and an unknown machine stay distinct controls.
   const storedLegacy = [
-    { principal: "owner", principalKind: "owner", kind: "owner_session", secret: token("wts") },
     { principal: "worker", principalKind: "worker", kind: "worker_token", secret: token("wts") },
   ] as const;
   const unknownMachine = token("wts");
@@ -181,7 +206,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   };
   const send = (listener: keyof typeof drivers, options?: Parameters<BoundaryDriver["send"]>[0]) => drivers[listener].send(options);
   const grant = () => store.admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, addProject, session, world, logs };
+  return { root, formerOwner, storedLegacy, unknownMachine, drivers, store, state, db, built, runtime, send, hooks, oldAuthentication, legacy, controller, admin, installation, agent, credentialId, grant, clock, socketPath, provider, addProject, session, world, logs };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const wire = (f: Fixture, listener: keyof Fixture["drivers"], ...args: Parameters<BoundaryDriver["wire"]>) => f.drivers[listener].wire(...args);
@@ -355,12 +380,12 @@ describe("raw operations namespace", () => {
 describe("real API and unix acceptance", () => {
   it.each(["open", "token", "better-auth", "legacy"])("full wire matrix in %s, with no old authentication or usage write", async mode => {
     const f = await fixture(mode);
-    const rows = ["none", "installation", "agent", "stored-owner", "stored-worker", "unknown-machine", "unknown", "cookie", "header"];
+    const rows = ["none", "installation", "agent", "stored-worker", "unknown-machine", "unknown", "cookie", "header"];
     for (const listener of ["api", "unix"] as const) for (const credential of rows) {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (credential === "cookie") headers.Cookie = "__Secure-wtc.session=synthetic";
       else if (credential === "header") headers["X-Worktree-Control-Token"] = "synthetic-pairing";
-      else if (credential !== "none") headers.Authorization = `Bearer ${credential === "installation" ? f.installation : credential === "agent" ? f.agent : credential === "stored-owner" ? f.storedLegacy[0].secret : credential === "stored-worker" ? f.storedLegacy[1].secret : credential === "unknown-machine" ? f.unknownMachine : "unrecognized"}`;
+      else if (credential !== "none") headers.Authorization = `Bearer ${credential === "installation" ? f.installation : credential === "agent" ? f.agent : credential === "stored-worker" ? f.storedLegacy[0].secret : credential === "unknown-machine" ? f.unknownMachine : "unrecognized"}`;
       const r = await f.send(listener, { headers }).reply;
       const accepted = f.drivers[listener].acceptedCredentials.includes(credential);
       if (accepted) {
@@ -382,7 +407,7 @@ describe("real API and unix acceptance", () => {
     });
   });
 
-  it.each(["owner", "worker"] as const)("stored %s credential is refused by committed kind, without a context or usage update", async principal => {
+  it.each(["worker"] as const)("stored %s credential is refused by committed kind, without a context or usage update", async principal => {
     const f = await fixture("better-auth"), row = f.storedLegacy.find(row => row.principal === principal)!;
     const before = await f.store.admission.run(() => {
       expect(f.store.getPrincipal(principal)).toMatchObject({ kind: principal, status: "active" });
@@ -400,6 +425,41 @@ describe("real API and unix acceptance", () => {
     }
     await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))).toEqual(before));
   });
+
+  it("refuses the retired owner session of an explicitly upgraded former owner on every listener, legacy MCP included, with no usage write", async () => {
+    const f = await fixture("better-auth", undefined, undefined, false, false, { formerOwner: true });
+    const { secret, principalId } = f.formerOwner!;
+    const credentialId = secret.slice(4, 40);
+    // The realistic 57 state: a human account with the single owner's admin grant, its session revoked history, its continuity member.
+    const stored = () => f.store.admission.run(() => ({
+      principal: f.db.prepare("SELECT kind,status FROM remote_principals WHERE id=?").get(principalId),
+      credential: f.db.prepare("SELECT principal_id,kind,status,revoked_at IS NOT NULL AS revoked,last_used_at FROM principal_credentials WHERE id=?").get(credentialId),
+      grants: f.db.prepare("SELECT role,scope_kind FROM account_grants WHERE account_id=?").all(principalId),
+      member: f.db.prepare("SELECT count(*) FROM owner_continuity_members WHERE principal_id=?").pluck().get(principalId),
+      owners: f.db.prepare("SELECT count(*) FROM remote_principals WHERE kind='owner'").pluck().get(),
+    }));
+    const before = await stored();
+    expect(before).toMatchObject({ principal: { kind: "human", status: "active" }, credential: { principal_id: principalId, kind: "owner_session", status: "revoked", revoked: 1 },
+      grants: [{ role: "admin", scope_kind: "installation" }], member: 1, owners: 0 });
+    const w = await workerFixture("better-auth", false, undefined, f), m = await mcpFixture("better-auth", undefined, f);
+    const mint = vi.spyOn(f.runtime, "mint");
+    for (const driver of Object.values(f.drivers)) {
+      const reply = await driver.send({ headers: auth(secret) }).reply;
+      expect(reply.status).toBe(401);
+      expect(reply.body).toEqual(refusal(driver.kind === "api" ? "invalid_credential" : "credential_on_local_listener"));
+    }
+    const worker = await w.driver.send({ headers: auth(secret) }).reply;
+    expect(worker.status).toBe(401); expect(worker.body).toEqual(refusal("invalid_credential"));
+    for (const body of [mcpCall, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "account_list", arguments: {} } }]) {
+      const reply = await m.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(body) }).reply;
+      expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_credential"));
+    }
+    for (const result of mint.mock.results) expect(await result.value).not.toHaveProperty("context");
+    // The legacy MCP endpoint, unchanged, does not accept it either.
+    await expect(m.client(true, secret)).rejects.toThrow();
+    expect(m.usage).not.toHaveBeenCalled(); expect(w.usage).not.toHaveBeenCalled();
+    expect(await stored()).toEqual(before);
+  }, 60_000);
 
   it("keeps real admin directory/socket permissions private", async () => {
     const f = await fixture();
@@ -1364,7 +1424,7 @@ describe("worker HTTPS boundary conformance", () => {
       expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull();
       for (const row of f.storedLegacy) expect(f.store.getCredentialForAuthentication(row.secret.slice(4, 40))?.lastUsedAt).toBe(iso(NOW - 1000));
     });
-    const headers = auth(f.storedLegacy[1].secret);
+    const headers = auth(f.storedLegacy[0].secret);
     expect((await f.driver.send({ path: f.driver.legacyPath, headers, body: '{"version":1,"workerId":"worker"}' }).reply).body).toEqual({ version: 1, assignments: [], cancellations: [] });
     expect((await f.driver.send({ path: "/remote-verification/v1/report", headers, body: JSON.stringify({ version: 1, workerId: "worker", report: { attemptId: "attempt", sequence: 1, phase: "running", localRunId: "run" } }) }).reply).body).toEqual({ version: 1, acceptedSequence: 1 });
     expect(f.authenticate).toHaveBeenCalledTimes(4); expect(f.poll).toHaveBeenCalledOnce(); expect(f.report).toHaveBeenCalledOnce(); expect(f.usage).toHaveBeenCalledTimes(4);
@@ -1605,8 +1665,8 @@ describe("MCP listener boundary conformance", () => {
   it.each(["open", "token", "better-auth", "legacy"])("stored matrix in %s on every method; unchanged legacy authentication", async mode => {
     const f = await mcpFixture(mode), mint = vi.spyOn(f.runtime, "mint");
     for (const message of [mcpInitialize, mcpNotification, mcpList, mcpCall]) {
-      for (const row of ["none", "installation", "agent", "owner", "worker", "unknown-machine", "unknown", "header", "cookie"]) {
-        const secret = row === "installation" ? f.installation : row === "agent" ? f.agent : row === "owner" ? f.storedLegacy[0].secret : row === "worker" ? f.storedLegacy[1].secret : row === "unknown-machine" ? f.unknownMachine : row === "unknown" ? "unrecognized" : undefined;
+      for (const row of ["none", "installation", "agent", "worker", "unknown-machine", "unknown", "header", "cookie"]) {
+        const secret = row === "installation" ? f.installation : row === "agent" ? f.agent : row === "worker" ? f.storedLegacy[0].secret : row === "unknown-machine" ? f.unknownMachine : row === "unknown" ? "unrecognized" : undefined;
         const headers = { ...mcpHeaders(secret), ...(row === "header" ? { "X-Worktree-Control-Token": "synthetic-mcp-secret" } : {}), ...(row === "cookie" ? { Cookie: "wtc.session=x" } : {}) };
         const reply = await f.driver.send({ headers, body: JSON.stringify(message) }).reply;
         const accepted = mode === "open" && row === "none" || mode === "token" && row === "installation" || mode === "better-auth" && row === "agent";
@@ -1631,15 +1691,13 @@ describe("MCP listener boundary conformance", () => {
     const legacy = await f.client(true, mode === "legacy" ? "synthetic-mcp-secret" : mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
     expect((await legacy.listTools()).tools.map(tool => tool.name)).toContain(mode === "better-auth" ? "get_identity" : "list_projects");
     expect(mint).toHaveBeenCalledTimes(calls);
-    if (mode === "token" || mode === "legacy") {
-      const scopedLegacy = await f.client(true, f.storedLegacy[0].secret);
-      expect((await scopedLegacy.listTools()).tools.length).toBeGreaterThan(0);
-    }
   });
 
   it.each(["open", "token", "better-auth"])("%s SDK sequential initialize/list/call has no session authority", async mode => {
     const f = await mcpFixture(mode), client = await f.client(false, mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    // M†: account tools for the full-authority installation of open and token mode only.
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual([...(mode === "better-auth" ? [] : ["account_create", "account_disable", "account_get", "account_list"]),
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     expect(f.authenticate).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
   });

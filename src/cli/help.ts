@@ -14,6 +14,8 @@ export const CLI_HELP = [
   "                     configure/enroll/recover require --input-stdin or --input-file ABSOLUTE_PATH (strict private JSON; no secret arguments)",
   "  session describe   Describe local operator authority as JSON (lock selects private socket or offline; --data-dir, --state-dir)",
   "  projects           Operator project reads as JSON, lock-first like session describe: list [--limit N --cursor C], status ID [--compact], worktrees ID",
+  "  account            Operator account administration as JSON, lock-first (better-auth mode only): list [--limit N --cursor ID], get ID,",
+  "                     create human|agent [--idempotency-key KEY], disable ID [--idempotency-key KEY]; offline, a key is refused before any write",
   "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project, user-cleanup",
   "  project            Registered projects: add <path>, list, remove <id>",
   "  doctor             Check Node.js, Git and the application state",
