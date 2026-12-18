@@ -534,10 +534,16 @@ worktree-control account enroll ID --input-file /private/enroll.json
 worktree-control account recover ID --input-file /private/recover.json
 ```
 
-Choose the command for the account's current state. Supply exactly one
-private JSON file or use `--input-stdin` with a pipe. Keep the file outside
-the repository, restrict access to its owner and delete it after use.
+Choose the command for the account's current state. Supply one UTF-8 JSON
+object of at most 8 KiB. Put the account ID only on the command line.
 Keep passwords out of command arguments and shell history.
+
+- With `--input-file`, use an absolute path outside Git working trees.
+  You must own the file and its parent directory. Make both private
+  (for example, file mode `0600` and directory mode `0700`). Avoid links
+  anywhere in the path. Delete the file after use.
+- With `--input-stdin`, pipe the object from a trusted source within ten
+  seconds. The CLI refuses input from an interactive terminal.
 
 | Action | JSON fields |
 | --- | --- |
