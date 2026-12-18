@@ -1649,6 +1649,13 @@ stops inspection before plan publication and stops application before
 reading the plan or taking a backup. The proposal checks the IDs again.
 This refusal is separate from the advisory report on Knowledge project IDs.
 
+SQLite returns at most 100 invalid IDs to the diagnostic pass. Each result
+includes the rowid, storage class and, for text, the byte length and at most
+804 bytes. This covers the 200 displayed code points plus one to detect
+truncation. The formatter escapes control characters and backslashes once.
+The pass checks the IDs that SQLite accepted one at a time against the
+shared validator and their stored bytes. It refuses a disagreement.
+
 The `accounts` domain in `account-upgrade-acts.ts` runs last. Its
 `convert_owners` act checks the source IDs and statuses, revocation of owner
 sessions and the exact installation grant decision again in the upgrade
@@ -2374,7 +2381,8 @@ An act domain supplies its decision keys, the strict schemas of its stored
 decisions and review, its act kinds (a strict payload and `execute`), one
 `propose` pass, and `describe`. The domains run in registry order, so the
 authority acts run after the mapping acts. A domain's `minimumTarget` decides
-at which targets it applies: mapping from 51, authority from 52. Adding the
+at which targets it applies. Mapping starts at 51, authority at 52, the
+reserved operator at 56 and owner conversion at 57. Adding the
 authority domain did not change the plan's envelope, which already carries
 decisions and a review per domain under the hash, so the format stays 2; no
 plan at target 52 was ever written by a release.
@@ -2393,9 +2401,9 @@ run through the mounted `upgrade` commands. The authority domain needs target
 the act kinds) and `authority-reset.ts` (the reset statements it shares with
 the quarantine), under `src/server/infrastructure/sqlite/`.
 
-The upgrade is one-way. It resets the authority of the old model and writes the
-first grant of the new one, as acts of the approved plan, after every mapping
-act. The domain takes no operator decision: any decision key for it is refused
+The upgrade is one-way. After the mapping acts, it resets the authority of
+the old model and checks whether a former owner qualifies for an installation
+admin grant. The domain takes no operator decision. Any decision key for it is refused
 as `upgrade_decisions_invalid`. Its acts, in this order:
 
 1. `revoke_old_grants` revokes the six tables with a revocation column in place
@@ -2423,9 +2431,11 @@ as `upgrade_decisions_invalid`. Its acts, in this order:
    runs with the controller stopped.
 4. `grant_admin` writes one `admin` grant on the installation for the owner,
    only when exactly one principal of kind `owner` exists and it is active.
-   Otherwise there is no such act, no account holds `admin` after the upgrade,
-   and the local operator creates the first admin later. The act checks the
-   rule again when it runs, and that no grant is stored yet.
+   The act checks this rule again when it runs and verifies that no grant
+   is stored yet. At target 57 the account then becomes a human with the same
+   ID. Otherwise the plan omits this act and the installation has no admin.
+   The local operator can manage accounts in `better-auth`. This build has
+   no command for assigning the first admin grant.
 
 Kept: the installation token and the authentication mode in
 `controller_settings`, accounts, passwords, factors, every table of the

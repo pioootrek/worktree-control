@@ -858,8 +858,11 @@ ASCII letters, digits, periods, underscores, colons or hyphens.
 
 If either command reports `upgrade_account_id_unsupported`, keep the database,
 its witness and backups together. Check `details.count` for the total and
-`details.findings` for up to 100 affected rows. A truncated list can omit
-rows. Arrange a reviewed migration of the affected IDs and their references
+`details.findings` for up to 100 affected rows. Each problem identifies
+the row by its SQLite rowid. The displayed ID may be escaped, shortened
+or replaced with the rowid if the stored bytes cannot be displayed as
+text. A truncated list can omit rows. Arrange a reviewed migration of
+the affected IDs and their references
 before running `upgrade inspect` again. The refusal leaves any existing plan
 in place. It takes no upgrade backup and changes no account.
 
