@@ -6,6 +6,7 @@ import { TestRunQueries } from "./test-run-queries";
 import { AuthenticationQueries } from "./authentication-queries";
 import { projectMappingViolation } from "./mapping-structure-migration";
 import { accountGrantsViolation } from "./account-grants-migration";
+import { operatorPrincipalViolation } from "./operator-principal-migration";
 
 export function validateDatabase(database: Database.Database, version: number): void {
   const integrity = database.pragma("integrity_check(1)") as Array<{ integrity_check: string }>;
@@ -40,6 +41,14 @@ export function validateDatabase(database: Database.Database, version: number): 
   // so one inconsistent row refuses only itself instead of stopping the installation.
   if (version >= 52) {
     const rule = accountGrantsViolation(database);
+    if (rule) fail(rule);
+  }
+  // Step 56: the reserved operator author exists exactly once, as written, whenever the
+  // upgrade marker is complete (a pending marker awaits the upgrade's act), and no
+  // authority row names it (see operator-principal-migration.ts). Nothing creates it here.
+  if (version >= 56) {
+    const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
+    const rule = operatorPrincipalViolation(database, marker);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (

@@ -52,11 +52,11 @@ describe("provider session history migration 39", () => {
   it("creates recognized fresh storage with provider storage revision 1 and honest history method", () => {
     const f = directory(), store = new SqliteStateStore(f.path);
     try {
-      expect(store.schemaVersion()).toBe(55);
+      expect(store.schemaVersion()).toBe(56);
       expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     } finally { store.close(); }
     raw(f.path, db => {
-      expect(inspectSchema(db)).toEqual({ version: 55, fresh: false });
+      expect(inspectSchema(db)).toEqual({ version: 56, fresh: false });
       expect(db.prepare("SELECT name,checksum FROM schema_migrations WHERE version=39").get())
         .toEqual({ name: providerSessionHistoryMigration.name, checksum: providerSessionHistoryChecksum });
       expect(db.prepare("SELECT sql FROM sqlite_master WHERE name='knowledge_history'").get()).toMatchObject({ sql: expect.stringContaining("'provider_session'") });
@@ -99,10 +99,12 @@ describe("provider session history migration 39", () => {
     restoreControllerBackup(join(backups, backup!), restoredPath);
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
-    try { expect(restored.schemaVersion()).toBe(55); } finally { restored.close(); }
+    try { expect(restored.schemaVersion()).toBe(56); } finally { restored.close(); }
     raw(restoredPath, db => {
       const after=preserved(db);
-      for(const table of ["knowledge_history","knowledge_tasks","remote_principals","authentication_provider_subjects"])expect(after[table]).toEqual(before.rows[table]);
+      for(const table of ["knowledge_history","knowledge_tasks","authentication_provider_subjects"])expect(after[table]).toEqual(before.rows[table]);
+      // The explicit upgrade to 56 writes the reserved operator author after every restored principal.
+      expect(after.remote_principals).toEqual([...before.rows.remote_principals,{id:"operator",kind:"operator",status:"active"}]);
       expect(after.knowledge_project_grants).toEqual(before.rows.knowledge_project_grants.map((grant:unknown)=>({...grant as object,revoked_at:expect.any(String)})));
       expect(after.principal_credentials).toEqual([]);
       expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").get()).toEqual({seq:99});
@@ -116,9 +118,10 @@ describe("provider session history migration 39", () => {
       else {
         const table = kind === "constraint" ? "knowledge_history" : "knowledge_import_batches";
         db.pragma("foreign_keys = OFF");
+        // Step 56 extends the column's list with the local provenance methods; the tamper still drops provider_session.
         if (kind === "constraint") rebuildTable(db, table,
-          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'provider_session'))",
-          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none'))");
+          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'provider_session', 'local_socket', 'local_lock'))",
+          "CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', 'local_socket', 'local_lock'))");
         else rebuildTable(db, table, "'legacy_unknown'))", "'legacy_unknown', 'provider_session'))");
       }
     });
@@ -161,7 +164,7 @@ describe("provider session history migration 39", () => {
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
     try {
-      expect(restored.schemaVersion()).toBe(55);
+      expect(restored.schemaVersion()).toBe(56);
       expect(restored.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { restored.close(); }
     const target = new SqliteStateStore(join(f.root, "logical.sqlite3"));

@@ -12,6 +12,8 @@ import { schemaTarget } from "./migration-registry";
 import { applyMappingQuarantine, planMappingQuarantine } from "./mapping-structure-migration";
 import { clearAccountGrants } from "./account-grants-migration";
 import { invalidateOperationIdempotency } from "./operation-idempotency-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
+import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
 import { takeBoundBackup, type MaintenanceBackup } from "./backup-binding";
 import type Database from "better-sqlite3";
@@ -127,9 +129,11 @@ const establishSchema=z.object({action:z.literal("establish"),expect:z.string().
  * `src/server/bootstrap/security-maintenance.ts`). Everything `maintainSqliteSecurityFence` does for establish
  * happens in the same order and through the same code: both locks and
  * ownership, the status, the `expect` comparison, `handoff.preflight`, the
- * trusted no-op (which takes no backup), `establishmentAllowed` and owner
- * continuity. Then `backup` runs on the owner's read-only connection and its
- * tree is accepted only as this run's bound copy of this source (see
+ * trusted no-op (which takes no backup), `establishmentAllowed`, the reserved
+ * operator collision at a target from step 56 on (which refuses the trusted
+ * no-op too) and owner continuity. Then `backup` runs on the owner's
+ * read-only connection and its tree is accepted only as this run's bound copy
+ * of this source (see
  * `takeBoundBackup`); then the preflight must equal `expect` again; only then
  * are the pending witness published, the structure migrated and the receipts
  * published.
@@ -196,13 +200,28 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
     // The operator's inspection also names the witness's phase, the refusal and the recovery it needs, as
     // bounded categories; it writes nothing. Establish and resume return the status without it.
-    if (command.action === "inspect") return {...status, witness: SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version)};
+    // At a target from step 56 on it also names a principal already holding the reserved operator
+    // ID (bounded, as the upgrade's refusal names it), which establish, resume and the upgrade
+    // refuse: the field is present only then, so every other status keeps its shape.
+    if (command.action === "inspect") {
+      const witness = SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version);
+      const collision = version >= OPERATOR_PRINCIPAL_VERSION ? operatorCollisionFindings(owner.database) : null;
+      return collision ? {...status, witness, operatorCollision: collision} : {...status, witness};
+    }
     if (command.expect !== status.preflight) throw new SecurityFenceError("security_fence_preflight_changed");
     // No incomplete move or operation may be acknowledged by this path. An executing
     // handoff is allowed only after the durable restore journal verifies its move.
     handoff.preflight(databasePath);
-    if (status.trusted) return {...status, changed:false};
+    // Step 56 rebuilds the principals: one already holding the reserved operator ID is
+    // refused before any backup, witness or write, never converted or replaced. A trusted
+    // fence is no exception: its no-op would report success and send the operator on to
+    // `upgrade inspect`, which refuses the same row. An untrusted establishment keeps its
+    // earlier refusal first.
+    const readOnly = owner.database;
+    const refuseCollision = () => { if (version >= OPERATOR_PRINCIPAL_VERSION && operatorCollision(readOnly)) throw new SecurityFenceError("security_fence_operator_collision"); };
+    if (status.trusted) { refuseCollision(); return {...status, changed:false}; }
     if (command.action === "establish" && !status.establishmentAllowed) throw new SecurityFenceError("security_fence_recovery_required");
+    refuseCollision();
     const ownerId=SecurityFence.assertOwnerContinuity(databasePath,owner.database);
     if (backup && command.action === "establish") {
       // The pre-establishment backup, before anything is written. A failure

@@ -6,6 +6,7 @@ import { accountGrantsChecksum, accountGrantsMigration } from "./account-grants-
 import { operationIdempotencyChecksum, operationIdempotencyMigration } from "./operation-idempotency-migration";
 import { fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration";
 import { idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
+import { OPERATOR_PRINCIPAL_VERSION, OPERATOR_REBUILT_TABLES, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
 import { humanConfigurationMigration, humanConfigurationChecksum } from "./human-configuration-migration";
 import { humanTestRunMigration, humanTestRunChecksum } from "./human-test-run-migration";
 import { humanRuntimeMigration, humanRuntimeChecksum } from "./human-runtime-migration";
@@ -122,6 +123,23 @@ const exactColumnSuffixes: Record<string, { version: number; suffix: string }> =
   projects: { version: PROJECT_MAPPING_VERSION, suffix: PROJECT_MAPPING_COLUMN_SUFFIX },
   remote_project_identities: { version: PROJECT_MAPPING_VERSION, suffix: PROJECT_MAPPING_COLUMN_SUFFIX },
 };
+/**
+ * Older tables that a step from EXACT_FROM on rebuilds whole, with the step:
+ * from that version on, the table's CREATE text must equal the reference
+ * byte for byte (the step writes one canonical text whatever the earlier
+ * lineage was); below it, the released comparison applies and nothing the
+ * step introduces may appear yet.
+ */
+const exactRebuilds: Record<string, number> = Object.fromEntries(OPERATOR_REBUILT_TABLES.map(table => [table, OPERATOR_PRINCIPAL_VERSION]));
+/**
+ * The step-56 constraints, normalised, as the released comparison sees them
+ * below step 56: the operator checks of `remote_principals`, the pairing
+ * check of `knowledge_history` (whose text has no leading field) and the two
+ * local methods in its method list.
+ */
+const operatorOnlyCheck = (table: string, check: string) => (table === "remote_principals" && check.includes("'operator'") && !check.startsWith("kindin("))
+  || (table === "knowledge_history" && check.startsWith("(authentication_methodin("));
+const LOCAL_METHODS_SQL = ",'local_socket','local_lock'";
 // Released recognition below EXACT_FROM: whitespace removed and lowercased, literals included.
 const normalizedSql = (sql: string) => sql.replace(/\s+/g, "").toLowerCase();
 const knownTables = (ceiling: number) => Object.fromEntries(Object.entries(tableVersions).filter(([, introduced]) => introduced <= ceiling));
@@ -218,6 +236,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 56 ? x.name !== operatorPrincipalMigration.name || x.checksum !== operatorPrincipalChecksum
       : x.version === 55 ? x.name !== idempotencyFenceMigration.name || x.checksum !== idempotencyFenceChecksum
       : x.version === 54 ? x.name !== fenceEpochMigration.name || x.checksum !== fenceEpochChecksum
       : x.version === 53 ? x.name !== operationIdempotencyMigration.name || x.checksum !== operationIdempotencyChecksum
@@ -240,6 +259,8 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     const expected = knownStructure(maximum).get(table)!;
     const tableSql = (database.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table) as {sql:string}).sql;
     if (introduced >= EXACT_FROM && tableSql !== expected.sql) refuse(`shape of ${table}`);
+    const rebuiltAt = exactRebuilds[table];
+    if (rebuiltAt !== undefined && version >= rebuiltAt && tableSql !== expected.sql) refuse(`shape of ${table}`);
     const exactColumns = exactColumnSuffixes[table];
     if (exactColumns && version >= exactColumns.version && !tableSql.endsWith(exactColumns.suffix)) refuse(`columns of ${table}`);
     const columns = database.prepare(`PRAGMA table_info("${table}")`).all() as Column[];
@@ -259,7 +280,12 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     const actualChecks = checks((database.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table) as {sql:string}).sql);
     if (table === "remote_principals" && version < 42
       && (actualChecks.some(check => check.includes("'human'")) || database.prepare("SELECT 1 FROM remote_principals WHERE kind='human' LIMIT 1").get())) refuse("human principal precedes migration 42");
-    if (table === "remote_principals") {
+    // Step 56 rebuilds both tables: nothing it introduces may precede it.
+    if (rebuiltAt !== undefined && version < rebuiltAt && actualChecks.some(check => check.includes("'operator'") || check.includes("'local_socket'") || check.includes("'local_lock'"))) {
+      refuse(`${table} constraint precedes migration ${rebuiltAt}`);
+    }
+    // From step 56 its exact text, compared above, is the principal constraints.
+    if (table === "remote_principals" && version < OPERATOR_PRINCIPAL_VERSION) {
       const kind = version >= 42 ? "kindin('owner','agent','worker','installation','human')" : "kindin('owner','agent','worker','installation')";
       if (actualChecks.length !== 2 || !actualChecks.includes("statusin('active','revoked')")
         || (!actualChecks.includes(kind) && !(version < 25 && actualChecks.includes("kindin('owner','agent','worker')")))) refuse("principal constraints");
@@ -268,6 +294,8 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     // A known historical expression must not hide additional, unknown CHECKs.
     if (historicalLease && (actualChecks.length !== (version >= 46 ? 3 : 2) || !actualChecks.includes("kindin('human','agent')"))) refuse("constraint in reservations: lease");
     for (let check of expected.checks) {
+      if (version < OPERATOR_PRINCIPAL_VERSION && operatorOnlyCheck(table, check)) continue;
+      if (table === "knowledge_history" && version < OPERATOR_PRINCIPAL_VERSION) check = check.replace(LOCAL_METHODS_SQL, "");
       if (table === "runtime_human_memberships" && version === 47) check = check.replace("between1and6", "between1and4");
       if (table === "runtime_human_memberships" && version === 46) check = check.replace("between1and6", "between1and3");
       if (table === "runtime_human_memberships" && version < 46) {
@@ -297,7 +325,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       // Earlier bootstrap DDL also supplied the migration-25 method set before
       // its registry entry. Preserve that recognized historical shape after 39.
       if (table === "knowledge_history" && field === "authentication_method" && version < 25
-        && actualChecks.includes(expected.checks.find(x => x.startsWith(field))!.replace(",'provider_session'", ""))) continue;
+        && actualChecks.includes(expected.checks.find(x => x.startsWith(field))!.replace(",'provider_session'", "").replace(LOCAL_METHODS_SQL, ""))) continue;
       // Bootstrap may have supplied the latest constraint before this migration.
       if (!actualChecks.includes(check) && !actualChecks.includes(expected.checks.find(x => x.startsWith(field ?? check)) ?? check)) refuse(`constraint in ${table}: ${field ?? "lease"}`);
     }

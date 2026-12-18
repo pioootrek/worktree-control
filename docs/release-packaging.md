@@ -146,8 +146,8 @@ separate temporary prefixes and drives only installed executables:
 
 | Baseline | Command | What it proves |
 | --- | --- | --- |
-| `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The registry `worktree-control@0.1.1` (schema 28, pinned sha256/sha512) seeds owner, agent grant, tokens and Knowledge history. The candidate refuses every ordinary opening before fence establishment, and after it with `upgrade_required`, writing nothing. `auth fence establish --backup-dir` and `upgrade apply --backup-dir` each take their backup, and the upgrade to schema 55 resets authority: every old grant and credential is revoked, only the owner gets the `admin` grant, and the installation token, mode, principals and history are kept. Old owner session and agent token are rejected; a newly issued agent token is refused until the owner grants it again. Token and open modes work without a provider; the installed provider closure equals the shipped lock; then provider enrollment of the existing owner, explicit RBAC selection, login, scoped MCP, revocation, TOTP replay, rollback fence, and protected recovery followed by the upgrade again |
-| `fresh` | `pnpm test:rbac-artifact:fresh` | The same account-mode flow on a new candidate installation at schema 55, whose fence is current without establishment and whose upgrade marker is complete; no upgrade runs, so its seeded grants and tokens keep working |
+| `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The registry `worktree-control@0.1.1` (schema 28, pinned sha256/sha512) seeds owner, agent grant, tokens and Knowledge history. The candidate refuses every ordinary opening before fence establishment, and after it with `upgrade_required`, writing nothing. `auth fence establish --backup-dir` and `upgrade apply --backup-dir` each take their backup, and the upgrade to schema 56 resets authority: every old grant and credential is revoked, only the owner gets the `admin` grant, and the installation token, mode, principals and history are kept. Old owner session and agent token are rejected; a newly issued agent token is refused until the owner grants it again. Token and open modes work without a provider; the installed provider closure equals the shipped lock; then provider enrollment of the existing owner, explicit RBAC selection, login, scoped MCP, revocation, TOTP replay, rollback fence, and protected recovery followed by the upgrade again |
+| `fresh` | `pnpm test:rbac-artifact:fresh` | The same account-mode flow on a new candidate installation at schema 56, whose fence is current without establishment and whose upgrade marker is complete; no upgrade runs, so its seeded grants and tokens keep working |
 | historical installed | `node scripts/package-rbac.mjs <input.json>` | An explicitly fingerprinted installed old package, such as the earlier schema-43 trial |
 
 Both package scripts test the exact `dist/provider-release/` directory. Pass
@@ -156,6 +156,17 @@ exact CI artifacts instead of packing the checkout; the CI job
 `package-rbac-acceptance` does this for both baselines. Each run writes
 `dist/rbac-artifacts/acceptance-<baseline>.json` unless `--report` is given. A
 schema-43 result does not prove an upgrade from the public `0.1.1` release.
+
+On the integration branch, `evidence.operatorProvenance` records the
+reserved author checks, upgrade decisions to create or retain the row,
+preservation of earlier history and the results for each access path.
+In open, token and account mode, the private socket and connected CLI
+record `operator` with `local_socket`. The offline CLI records `local_lock`
+and refuses a keyed write before any effect. Each successful write must
+match the returned author, the stored thread and exactly one creation
+event. A replay between the socket and CLI keeps that event. API and MCP
+installation requests keep `none` in open mode and `installation_token`
+in token mode. A project role named `operator` gives no local identity.
 
 On the integration branch, both baselines also exercise interrupted writes.
 The `fenceRecovery` report records an ordinary keyed write as a control,
@@ -173,19 +184,21 @@ the blocked controller returns `unexpected_failure` and changes nothing.
 Two offline inspections leave the prepared witness intact. The installed
 controller then starts without the fixture, confirms the committed checkpoint
 and retains authority. The same operator, key and input return the original
-thread without extending the record's expiry. Changed input and unauthorized
-callers are refused.
+thread without extending the record's expiry. The `fenceRecovery` report
+tracks `operator` and `local_socket` through the lost confirmation and the
+restart. Changed input and unauthorized callers are refused.
 
 The explicit restore case keeps both completed keys in the snapshot.
 Quarantine drops their retained results and marks both outcomes `unknown`.
 After upgrade and restart the same request returns HTTP 409 with reason
-`previous_attempt_outcome_unknown` and creates no second thread. A separate
+`previous_attempt_outcome_unknown` and creates no second thread. The two
+original threads and their creation events retain their authors. A separate
 interruption during a token command leaves only an announcement and the old
 checkpoint. Both startup and offline status refuse access until explicit
 recovery and upgrade.
 
 The table describes the script in this checkout, which on the
-`integration/auth-unification` branch targets the unreleased schema 55. The
+`integration/auth-unification` branch targets the unreleased schema 56. The
 `0.2.0` release was accepted with the earlier script, which migrated the
 public `0.1.1` installation to schema 49 at start and preserved its grants and
 tokens.

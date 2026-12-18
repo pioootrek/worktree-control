@@ -432,6 +432,18 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       relations: table("knowledge_relations"), history, attachments: table("knowledge_attachments"), importSources, requiredPrincipals: [...required].sort() };
   }
 
+  /**
+   * The first of `ids` with no `remote_principals` row, or null. Read-only:
+   * the logical import checks every historical author before it publishes an
+   * attachment, and the import transaction checks again. The reserved
+   * operator author (step 56) is found only as the row the schema admits.
+   */
+  missingKnowledgePrincipal(ids: readonly string[]): string | null {
+    const present = this.database.prepare("SELECT 1 FROM remote_principals WHERE id = ?");
+    for (const id of ids) if (!present.get(id)) return id;
+    return null;
+  }
+
   importKnowledgeProject(snapshot: KnowledgeProjectSnapshot): void {
     this.database.transaction(() => {
       const projectId = snapshot.project.id;

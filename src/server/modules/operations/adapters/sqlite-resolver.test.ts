@@ -215,6 +215,8 @@ describe("SQLite resolver: projects", () => {
       "src/server/infrastructure/sqlite/mapping-structure-migration.ts",
       "src/server/infrastructure/sqlite/mapping-upgrade-acts.ts",
       "src/server/infrastructure/sqlite/migrations.ts",
+      // S2-1: step 56 rebuilds knowledge_history with its foreign key to the table, copying rows; it never writes a project.
+      "src/server/infrastructure/sqlite/operator-principal-migration.ts",
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
       "src/server/infrastructure/sqlite/schema-inspection.ts",
       "src/server/infrastructure/sqlite/security-fence-migration.ts",

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { existsSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
-import { cleanupFactorRoots, Browser, fixtureSql, Authenticator, loadFactorProvider } from "./factor-fixture";
+import { cleanupFactorRoots, Browser, fixtureSql, Authenticator, loadFactorProvider, principalRows, REVOKE_MAPPED_PRINCIPALS, withRevoked, type PrincipalRow } from "./factor-fixture";
 import { newFactorControl, COOKIE } from "./factor-provider";
 import { OWNER_PASSWORD, SECRET } from "./fixture";
 import { gate } from "./strict-fixture";
@@ -30,6 +30,12 @@ async function assertion(f:PasskeyFixture,authenticator:PasskeyAuthenticator,inp
   return {browser,challenge,response:authenticator.assert(challenge,input)};
 }
 const complete = (browser:Browser,response:unknown,signal?:AbortSignal) => browser.post("/passkey/verify-authentication",{response},{signal});
+/** The principal change revoked exactly the mapped account under test; the reserved operator author and every other row are unchanged. */
+function revokedOnlyOwner(f:PasskeyFixture,before:PrincipalRow[],after:PrincipalRow[]) {
+  expect(before).toContainEqual({id:"operator",kind:"operator",status:"active"});
+  expect(before).toContainEqual({id:f.owner.principalId,kind:"owner",status:"active"});
+  expect(after).toEqual(withRevoked(before,[f.owner.principalId]));
+}
 async function owned(fn:(f:PasskeyFixture)=>Promise<void>, additionalEmails:string[] = []) {
   const f = await passkeyFixture(undefined,additionalEmails);
   try {await fn(f);} finally {await closePasskey(f);}
@@ -153,8 +159,10 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
   }));
   for(const mutation of ["mapping","principal","credential","trust","generation","replacement"] as const) test(`current ${mutation} revocation/replacement denies native assertion entry`,async()=>owned(async f=>{
     const {authenticator}=await enroll(f),a=await assertion(f,authenticator),entries=f.control.entries.length;
-    const changes={mapping:"UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-02T00:00:00Z'",principal:"UPDATE remote_principals SET status='revoked'",credential:"DELETE FROM authentication_ba_passkey",trust:"DELETE FROM passkey_fixture_trust",generation:"UPDATE passkey_fixture_generation SET generation=generation+1",replacement:'UPDATE authentication_ba_passkey SET "publicKey"=\'untrusted replacement\''};
+    const changes={mapping:"UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-02T00:00:00Z'",principal:REVOKE_MAPPED_PRINCIPALS,credential:"DELETE FROM authentication_ba_passkey",trust:"DELETE FROM passkey_fixture_trust",generation:"UPDATE passkey_fixture_generation SET generation=generation+1",replacement:'UPDATE authentication_ba_passkey SET "publicKey"=\'untrusted replacement\''};
+    const principals=await principalRows(f);
     await fixtureSql(f,changes[mutation]);denial(await complete(a.browser,a.response));expect(f.control.entries.length).toBe(entries);
+    if(mutation==="principal") revokedOnlyOwner(f,principals,await principalRows(f));
     expect((await passkeyState(f)).sessions.length).toBe(1);
   }));
   test("unmapped email/name cannot create an account and no management/trusted-device path is exposed",async()=>owned(async f=>{
@@ -309,8 +317,10 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
   for(const mutation of ["session","mapping","principal","credential","generation"] as const) test(`already issued native session loses passkey observation after ${mutation} revocation`,async()=>owned(async f=>{
     const {authenticator}=await enroll(f),a=await assertion(f,authenticator);success(await complete(a.browser,a.response));
     expect((await observePasskeySession(f,a.browser.cookieHeader()))?.method).toBe("passkey_uv");
-    const changes={session:"DELETE FROM authentication_ba_session",mapping:"UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-02T00:00:00Z'",principal:"UPDATE remote_principals SET status='revoked'",credential:"DELETE FROM authentication_ba_passkey",generation:"UPDATE passkey_fixture_generation SET generation=generation+1"};
+    const changes={session:"DELETE FROM authentication_ba_session",mapping:"UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-02T00:00:00Z'",principal:REVOKE_MAPPED_PRINCIPALS,credential:"DELETE FROM authentication_ba_passkey",generation:"UPDATE passkey_fixture_generation SET generation=generation+1"};
+    const principals=await principalRows(f);
     await fixtureSql(f,changes[mutation]);expect(await observePasskeySession(f,a.browser.cookieHeader())).toBeNull();
+    if(mutation==="principal") revokedOnlyOwner(f,principals,await principalRows(f));
   }));
   for(const operation of ["password","register-options","authenticate-options"] as const) for(const when of ["before","after"] as const) test(`${operation} ${when} actual COMMIT never falsely claims rollback`,async()=>owned(async f=>{
     const b=new Browser(f);if(operation==="register-options") success(await b.signIn());

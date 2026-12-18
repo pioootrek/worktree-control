@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
+import { taskCurrentStateSchema, type TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
 import { assessTaskState, OWNER_CONSENT_METHODS, taskStateSources, type TaskStateFacts } from "./task-state-assessment";
 
 const at = "2026-10-27T10:00:00.000Z";
@@ -88,6 +88,28 @@ describe("task state assessment", () => {
     expect(changedText).toMatchObject({ ownerConsent: "approval_invalidated", approvalMethod: null });
     expect(codes(changedText)).toEqual(["attention:consent_missing"]);
     expect(assessTaskState(task, state({ ownerDecision: { state: "needed", question: "A or B?" } }), facts())).toMatchObject({ ownerConsent: "needed" });
+  });
+
+  it("keeps owner consent closed: a local operator method is attribution, never an accepted approval", () => {
+    expect([...OWNER_CONSENT_METHODS].sort()).toEqual(["installation_token", "owner_session"]);
+    const recorded = state({ ownerDecision: { state: "recorded", decisionRef: { id: "m", revision: 2 } } });
+    for (const method of ["local_socket", "local_lock"] as const) {
+      const value = assessTaskState(task, recorded, facts({ decision: { approvedAtCurrentRevision: true, matchesReferencedRevision: true, approvalMethod: method, everApproved: true } }));
+      expect(value).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod: method });
+      expect(value.findings).toEqual([{ code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method } }]);
+    }
+  });
+
+  it("validates a stored writer's pairing with the reserved operator author in both directions", () => {
+    const parsed = (writtenBy: unknown) => taskCurrentStateSchema.safeParse({ ...state(), writtenBy }).success;
+    expect(parsed({ principalId: "operator", authenticationMethod: "local_socket" })).toBe(true);
+    expect(parsed({ principalId: "operator", authenticationMethod: "local_lock" })).toBe(true);
+    expect(parsed({ principalId: "agent", authenticationMethod: "agent_token" })).toBe(true);
+    for (const writtenBy of [{ principalId: "operator", authenticationMethod: "none" }, { principalId: "operator", authenticationMethod: "installation_token" },
+      { principalId: "agent", authenticationMethod: "local_socket" }, { principalId: "installation", authenticationMethod: "local_lock" },
+      { principalId: "operator", authenticationMethod: "operator" }, { principalId: "operator", authenticationMethod: "local_socket", via: "unix" }]) {
+      expect(parsed(writtenBy), JSON.stringify(writtenBy)).toBe(false);
+    }
   });
 
   it("lists unique sources in reading order", () => {

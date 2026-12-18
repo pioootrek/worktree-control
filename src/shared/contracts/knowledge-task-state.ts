@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "./operator-provenance";
 
 const id = z.string().trim().min(1).max(160);
 const text = (maximum: number) => z.string().trim().min(1).max(maximum);
@@ -78,14 +79,22 @@ export const taskStateInputSchema = z.strictObject({
   delivery: taskDeliverySchema,
 });
 
-const authenticationMethod = z.enum(["provider_session", "owner_session", "agent_token", "worker_token", "installation_token", "none"]);
+const authenticationMethod = z.enum(KNOWLEDGE_PROVENANCE_METHODS);
+/**
+ * Who wrote a stored state, as the server attributed it. The reserved
+ * operator author (schema 56) pairs only with its local methods and they only
+ * with it, in both directions; a state that breaks the pairing is unreadable,
+ * never relabelled.
+ */
+const writtenBy = z.strictObject({ principalId: id, authenticationMethod })
+  .refine(value => operatorProvenanceConsistent(value.principalId, value.authenticationMethod), { message: "The reserved operator author pairs only with its local methods." });
 /** The stored form adds server-owned fields. */
 export const taskCurrentStateSchema = taskStateInputSchema.safeExtend({
   formatVersion: z.literal(1),
   taskRevision: revision,
   statusAtWrite: z.enum(["open", "in_progress", "blocked", "done", "archived"]),
   writtenAt: time,
-  writtenBy: z.strictObject({ principalId: id, authenticationMethod }),
+  writtenBy,
 });
 
 export type TaskStateActor = z.infer<typeof taskStateActorSchema>;
@@ -94,6 +103,11 @@ export type TaskStateInput = z.infer<typeof taskStateInputSchema>;
 export type TaskCurrentState = z.infer<typeof taskCurrentStateSchema>;
 export type TaskDelivery = z.infer<typeof taskDeliverySchema>;
 export type TaskDeliveryStage = keyof TaskDelivery;
+/**
+ * A method a state or approval may record, the reserved author's local methods
+ * included. Recording one is attribution only: owner consent accepts its own
+ * closed set (`OWNER_CONSENT_METHODS`), which no local method joins.
+ */
 export type TaskStateAuthenticationMethod = z.infer<typeof authenticationMethod>;
 
 /** Serialized stored state, bounded independently of the 64 KiB request limit. */

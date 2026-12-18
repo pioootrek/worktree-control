@@ -19,6 +19,7 @@ import {
   accountGrantsViolation, applyAccountGrantsMigration, GRANT_ROLE_SCOPES, GRANT_ROLES,
 } from "./account-grants-migration";
 import { SECURITY_COVERAGE, schemaTriggersAt, securityTriggersAt, STEP_TRIGGERS } from "./security-coverage";
+import { operatorPrincipalTriggers } from "./operator-principal-migration";
 import { rewindAccountGrants, rewindProjectMapping } from "./fixtures/schema-rewind";
 import { openStoreAt, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { quarantineAuthority } from "./security-maintenance";
@@ -112,8 +113,8 @@ function contractRoleScopes(): Array<[string, string]> {
 
 describe("schema step 52: grants storage", () => {
   it("pins step 52 and its coverage, and leaves steps 49, 50 and 51 as they were", () => {
-    // Step 55 is the supported version; it is pinned in idempotency-fence-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
+    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
     expect(accountGrantsMigration).toMatchObject({ version: 52, name: "account-grants-structure" });
     // Pinned: a change to the step's text is a visible edit here.
     expect(accountGrantsChecksum).toBe("8a65a27c2243118bd3f14dba323df6f00e3e6b608351c5c23463997a36115cff");
@@ -128,7 +129,8 @@ describe("schema step 52: grants storage", () => {
     expect(SECURITY_COVERAGE.map(step => step.version)).toEqual([49, 50, 51, 52, 55]);
     expect(SECURITY_COVERAGE[3]).toEqual({ version: 52, tables: ACCOUNT_GRANTS_SECURITY_TABLES, triggers: accountGrantsFenceTriggers });
     expect(ACCOUNT_GRANTS_SECURITY_TABLES).toEqual(["account_grants"]);
-    expect(STEP_TRIGGERS.map(step => [step.version, step.triggers])).toEqual([[51, projectMappingTriggers], [52, accountGrantsTriggers]]);
+    // Step 56 appends the reserved operator's guards (operator-principal-migration.test.ts).
+    expect(STEP_TRIGGERS.map(step => [step.version, step.triggers])).toEqual([[51, projectMappingTriggers], [52, accountGrantsTriggers], [56, operatorPrincipalTriggers]]);
     // The expected triggers stay a function of the version: 51 is unchanged, 52 adds the step's own.
     expect(securityTriggersAt(51)).toEqual([...securityTriggers, ...upgradeMarkerTriggers, ...projectMappingFenceTriggers]);
     expect(securityTriggersAt(52)).toEqual([...securityTriggers, ...upgradeMarkerTriggers, ...projectMappingFenceTriggers, ...accountGrantsFenceTriggers]);
@@ -200,7 +202,7 @@ describe("schema step 52: grants storage", () => {
     expect(() => validateBackup(backup.root, parsed, false, TARGET)).not.toThrow();
     for (const ceiling of [49, 51]) expect(message(() => validateSnapshot(backup.path, parsed, ceiling))).toMatch(SCHEMA_REFUSAL);
     expect(() => validateSnapshot(backup.path, parsed)).not.toThrow();
-    expect(() => parseManifest(backup.manifest, 56)).toThrow("Unsupported schema target.");
+    expect(() => parseManifest(backup.manifest, 57)).toThrow("Unsupported schema target.");
   });
 
   it("applies step 52 fresh and from 49, 50 and 51 with one structure, on connections without the fence function, and writes no row", () => {

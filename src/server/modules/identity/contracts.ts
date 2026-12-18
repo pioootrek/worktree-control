@@ -1,8 +1,24 @@
 import type { KnowledgePermission, KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import type { KnowledgeProject } from "@/shared/contracts/knowledge";
 import type { RuntimeAccessEntry, RuntimeAction, RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
-/** `installation` is the single installation-wide authority; it never holds credentials or grants. */
+import type { OperatorPrincipalKind, OperatorProvenanceMethod } from "@/shared/contracts/operator-provenance";
+export {
+  OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS,
+  type OperatorPrincipalId, type OperatorPrincipalKind, type OperatorProvenanceMethod,
+} from "@/shared/contracts/operator-provenance";
+/**
+ * The kinds of an account principal. `installation` is the single
+ * installation-wide authority; it never holds credentials or grants. The
+ * reserved operator author is deliberately not one of them: see
+ * {@link StoredPrincipalKind}.
+ */
 export type PrincipalKind = "owner" | "human" | "agent" | "worker" | "installation";
+/**
+ * Every kind a `remote_principals` row may store from schema 56: the account
+ * kinds and the reserved operator author, which is provenance only. A value of
+ * this type never inhabits a credential-authenticated shape.
+ */
+export type StoredPrincipalKind = PrincipalKind | OperatorPrincipalKind;
 export type IdentityStatus = "active" | "revoked";
 
 export interface Principal {
@@ -14,6 +30,19 @@ export interface Principal {
 export type CredentialKind = "owner_session" | "agent_token" | "worker_token";
 /** Stored credentials, installation authority, or a distinct in-process provider session. */
 export type AuthenticationMethod = CredentialKind | "installation_token" | "none" | "provider_session";
+/**
+ * Every method a history row may record from schema 56: the authentication
+ * methods and the reserved author's two local provenance methods. The local
+ * methods are attribution only: no verifier accepts them, no mode is named
+ * after them and they are not owner-consent methods.
+ */
+export type ProvenanceMethod = AuthenticationMethod | OperatorProvenanceMethod;
+/**
+ * The closed unions of a credential-authenticated principal, spelled out so
+ * that a wider principal kind or provenance method can never widen them.
+ */
+export type CredentialAuthenticatedKind = "owner" | "agent" | "worker" | "installation";
+export type CredentialAuthenticationMethod = CredentialKind | "installation_token" | "none";
 
 export interface PrincipalCredential {
   id: string;
@@ -35,9 +64,9 @@ export interface CredentialAuthenticationRecord extends PrincipalCredential {
 
 export interface CredentialAuthenticatedPrincipal {
   principalId: string;
-  principalKind: Exclude<PrincipalKind, "human">;
+  principalKind: CredentialAuthenticatedKind;
   credentialId: string;
-  authenticationMethod: Exclude<AuthenticationMethod, "provider_session">;
+  authenticationMethod: CredentialAuthenticationMethod;
 }
 
 declare const providerSessionActor: unique symbol;

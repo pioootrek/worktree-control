@@ -3,6 +3,7 @@ import packageJson from "../../package.json";
 import { ProviderAdminError } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
 import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityMaintenanceCommand } from "../server/bootstrap/security-maintenance";
+import { OPERATOR_COLLISION_NEXT_STEP } from "../server/infrastructure/sqlite";
 
 /**
  * What the operator runs after a fence command. A trusted fence (after a
@@ -11,9 +12,12 @@ import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityM
  * says "current" when nothing is left to do. An inspection whose witness needs
  * `automatic` recovery (an exact prepared candidate at the current schema with
  * nothing pending) needs an ordinary start, which confirms it; the quarantine
- * of `auth fence resume` stays the step of an explicit recovery only.
+ * of `auth fence resume` stays the step of an explicit recovery only. An
+ * inspection that names a principal holding the reserved operator ID needs a
+ * reviewed migration of it first: establish, resume and the upgrade refuse it.
  */
-function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; witness?: { recovery: string } }): string {
+function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; witness?: { recovery: string }; operatorCollision?: unknown }): string {
+  if (status.operatorCollision) return OPERATOR_COLLISION_NEXT_STEP;
   if (status.trusted) return "upgrade inspect";
   if (status.witness?.recovery === "automatic") return "start the controller";
   return status.establishmentAllowed ? "auth fence establish" : "auth fence resume";

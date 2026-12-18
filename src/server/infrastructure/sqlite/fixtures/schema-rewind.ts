@@ -1,4 +1,7 @@
 import { rmSync } from "node:fs";
+import Sqlite from "better-sqlite3";
+import { initializeSchema } from "../migrations";
+import { OPERATOR_REBUILT_TABLES, operatorPrincipalTriggers, rebuildOperatorTables, type OperatorRebuiltTable } from "../operator-principal-migration";
 import { securityTriggers } from "../security-fence-migration";
 import { upgradeMarkerTriggers } from "../upgrade-marker-migration";
 import { MAPPED_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "../mapping-structure-migration";
@@ -24,11 +27,48 @@ export const WITHOUT_AUTHENTICATION_PROVIDER_STORAGE = `DROP TABLE authenticatio
   DROP TABLE "authentication_ba_verification"; DROP TABLE "authentication_ba_user";
   DELETE FROM schema_migrations WHERE version >= 38;`;
 
+/** The step-55 text of the tables step 56 rebuilds, from a fresh reference database: what a step-55 build writes. */
+function step55Definitions(): Record<OperatorRebuiltTable, string> {
+  const reference = new Sqlite(":memory:");
+  try {
+    initializeSchema(reference, true, undefined, { target: 55 });
+    return Object.fromEntries(OPERATOR_REBUILT_TABLES.map(table => {
+      const sql = reference.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").pluck().get(table) as string;
+      return [table, sql.slice(sql.indexOf("("))];
+    })) as Record<OperatorRebuiltTable, string>;
+  } finally { reference.close(); }
+}
+
 /**
- * Removes step 55 from a synthetic fixture; a no-op below it. Its triggers are
+ * Removes step 56 from a synthetic fixture; a no-op below it. Its guards are
+ * dropped, the reserved operator row is left out of the copy (a DELETE would
+ * fire the table's fence trigger) and both tables get their step-55 text
+ * back, with every other row, index, trigger and the watermark kept by the
+ * same rebuild the step uses. A fixture whose history or content names the
+ * reserved author cannot be rewound and is refused.
+ */
+export function rewindOperatorPrincipal(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=56").get()) return;
+  if (database.prepare("SELECT 1 FROM knowledge_history WHERE principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator history cannot be rewound below step 56.");
+  const definitions = step55Definitions();
+  const rewind = () => {
+    for (const guard of operatorPrincipalTriggers) database.exec(`DROP TRIGGER IF EXISTS ${guard.name}`);
+    rebuildOperatorTables(database, definitions, { where: { remote_principals: "id<>'operator'" } });
+    database.exec("DELETE FROM schema_migrations WHERE version=56");
+    if (database.prepare("PRAGMA foreign_key_check").get()) throw new Error("The rewound fixture still references the reserved operator author.");
+  };
+  if (database.inTransaction) { rewind(); return; }
+  const foreignKeys = database.pragma("foreign_keys", { simple: true });
+  database.pragma("foreign_keys=OFF");
+  try { database.transaction(rewind).immediate(); } finally { database.pragma(`foreign_keys=${foreignKeys ? "ON" : "OFF"}`); }
+}
+
+/**
+ * Removes step 55 (and 56 above it) from a synthetic fixture; a no-op below it. Its triggers are
  * dropped; the table and its rows stay as step 54 has them.
  */
 export function rewindIdempotencyFence(database: Database.Database): void {
+  rewindOperatorPrincipal(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=55").get()) return;
   for (const trigger of idempotencyFenceTriggers) database.exec(`DROP TRIGGER ${trigger.name}`);
   database.exec("DELETE FROM schema_migrations WHERE version=55");

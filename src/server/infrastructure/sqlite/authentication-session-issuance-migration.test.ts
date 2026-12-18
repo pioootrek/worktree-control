@@ -17,6 +17,8 @@ import { inspectSchema, SUPPORTED_SCHEMA_VERSION } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 const roots: string[] = [];
+/** The reserved operator author the explicit upgrade to 56 writes, after every existing principal. */
+const OPERATOR_ROW = { id: "operator", kind: "operator", status: "active" };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const POLICY = { sessionRows: 16, sessionReconcileBatch: 2 };
 const DEADLINE = "2099-01-01T00:00:00.000Z";
@@ -67,11 +69,11 @@ describe("authentication session issuance migration 41", { timeout: 30_000 }, ()
   it("creates recognized empty storage on a fresh database and bumps the storage revision", () => {
     const f = directory(), store = new SqliteStateStore(f.path);
     try {
-      expect(store.schemaVersion()).toBe(55);
+      expect(store.schemaVersion()).toBe(56);
       expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     } finally { store.close(); }
     raw(f.path, db => {
-      expect(inspectSchema(db)).toEqual({ version: 55, fresh: false });
+      expect(inspectSchema(db)).toEqual({ version: 56, fresh: false });
       expect(db.prepare("SELECT name, checksum FROM schema_migrations WHERE version=41").get()).toEqual({ name: authenticationSessionIssuanceMigration.name, checksum: authenticationSessionIssuanceChecksum });
       expect(db.prepare("SELECT name, checksum FROM schema_migrations WHERE version=40").get()).toEqual({ name: authenticationFactorMigration.name, checksum: authenticationFactorChecksum });
       // No token, cookie, password, actor or process identity has a column here.
@@ -97,8 +99,8 @@ describe("authentication session issuance migration 41", { timeout: 30_000 }, ()
     restoreControllerBackup(join(backups, backup), restoredPath);
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
-    try { expect(restored.schemaVersion()).toBe(55); } finally { restored.close(); }
-    raw(restoredPath, db => { expect(db.prepare("SELECT * FROM remote_principals ORDER BY rowid").all()).toEqual(before.rows.remote_principals); expect(db.prepare("SELECT * FROM authentication_totp_steps ORDER BY rowid").all()).toEqual(before.rows.authentication_totp_steps); expect(db.prepare("SELECT * FROM authentication_ba_session").all()).toEqual([]); });
+    try { expect(restored.schemaVersion()).toBe(56); } finally { restored.close(); }
+    raw(restoredPath, db => { expect(db.prepare("SELECT * FROM remote_principals ORDER BY rowid").all()).toEqual([...before.rows.remote_principals, OPERATOR_ROW]); expect(db.prepare("SELECT * FROM authentication_totp_steps ORDER BY rowid").all()).toEqual(before.rows.authentication_totp_steps); expect(db.prepare("SELECT * FROM authentication_ba_session").all()).toEqual([]); });
   });
 
   it("rolls every migration effect back when initialization fails after the new DDL", () => {
@@ -144,7 +146,8 @@ describe("authentication session issuance migration 41", { timeout: 30_000 }, ()
       expect(reopened.authenticationProviderStorage().sessionRecoveryComplete()).toBe(true);
     } finally { reopened.close(); }
     expect(bytes().markers).toEqual([]);
-    expect(bytes().rows.remote_principals).toEqual(before.rows.remote_principals);
+    // The explicit upgrade after the resume writes the reserved operator author after every restored row.
+    expect(bytes().rows.remote_principals).toEqual([...before.rows.remote_principals, OPERATOR_ROW]);
   });
 
   it("recovers an ordinary restart once, removing positively owned rows only", async () => {

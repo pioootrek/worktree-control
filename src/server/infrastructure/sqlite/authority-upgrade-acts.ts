@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { schemaTarget } from "./migration-registry";
 import { ACCOUNT_GRANTS_VERSION } from "./account-grants-migration";
+import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import {
   CANCELLED_ATTEMPT_PHASES, CANCELLED_REQUEST_PHASES, cancelRemoteWork, CREDENTIAL_KINDS, interruptTestRuns, INTERRUPTED_RUN_PHASES, OLD_GRANT_TABLES,
   releaseReservations, REVISED_GRANT_TABLES, revokeCredentials, revokeOldGrants, type OldGrantTable,
@@ -63,6 +64,8 @@ function grantId(value: unknown): value is string {
  */
 export const AUTHORITY_OWNER_LIMIT = 64;
 const PRINCIPAL_KINDS = ["owner", "human", "agent", "worker", "installation"] as const;
+/** The kinds a principal may have at a schema: from step 56 also the reserved operator author, which the reset leaves as it is. */
+const principalKinds = (schemaVersion: number): readonly string[] => schemaVersion >= OPERATOR_PRINCIPAL_VERSION ? [...PRINCIPAL_KINDS, "operator"] : PRINCIPAL_KINDS;
 const PRINCIPAL_STATUSES = ["active", "revoked"] as const;
 const REQUEST_PHASES = ["pending", "assigned", "completed", "cancelled"] as const;
 const ATTEMPT_PHASES = ["assigned", "preparing", "running", "succeeded", "failed", "cancel_requested", "cancelled", "uncertain"] as const;
@@ -315,7 +318,7 @@ export function proposeAuthority(database: Database.Database, context: UpgradePr
   //    (every such run listed here; the predictor's refusals below then cover
   //    the rest of what the recovery reads).
   const malformed = new FindingList();
-  rowsOf(database, "remote_principals", `SELECT id FROM remote_principals WHERE kind NOT IN (${PRINCIPAL_KINDS.map(kind => `'${kind}'`).join(",")}) OR status NOT IN ('active','revoked') ORDER BY id`,
+  rowsOf(database, "remote_principals", `SELECT id FROM remote_principals WHERE kind NOT IN (${principalKinds(context.schemaVersion).map(kind => `'${kind}'`).join(",")}) OR status NOT IN ('active','revoked') ORDER BY id`,
     "a principal of unknown kind or status", malformed);
   rowsOf(database, "principal_credentials", `SELECT id FROM principal_credentials WHERE kind NOT IN (${CREDENTIAL_KINDS.map(kind => `'${kind}'`).join(",")}) OR status NOT IN ('active','revoked') ORDER BY id`,
     "a credential of unknown kind or status", malformed);

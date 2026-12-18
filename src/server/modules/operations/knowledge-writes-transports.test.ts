@@ -250,11 +250,11 @@ describe("knowledge.create_thread on HTTP: carriage and refusals", () => {
     // The unix operator is its own principal: the same key runs fresh there, and replays there.
     const unix = await t.post("unix", "knowledge.create_thread", input(), { key: "k-1" }).reply;
     expect(unix.status).toBe(200);
-    expect((unix.body as { thread: Record<string, unknown> }).thread).toMatchObject({ createdBy: "installation" });
+    expect((unix.body as { thread: Record<string, unknown> }).thread).toMatchObject({ createdBy: "operator" });
     expect((await t.post("unix", "knowledge.create_thread", input(), { key: "k-1" }).reply).body).toEqual(unix.body);
     expect(await t.f.records()).toEqual(["k-1 account:agent completed", "k-1 operator completed"]);
     expect(await t.f.threads()).toHaveLength(2);
-    expect((await t.f.history()).map(row => [row.principal_id, row.authentication_method])).toEqual([["agent", "agent_token"], ["installation", "none"]]);
+    expect((await t.f.history()).map(row => [row.principal_id, row.authentication_method])).toEqual([["agent", "agent_token"], ["operator", "local_socket"]]);
     expect(t.published).toEqual(["project-a", "project-a"]);
     expect(await t.f.legacyIdempotency()).toBe(0);
   });

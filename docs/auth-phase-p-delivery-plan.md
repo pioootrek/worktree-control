@@ -223,7 +223,7 @@ past this checkpoint is implied by approving P.
 | Finding | Resolving step and proof |
 | --- | --- |
 | Unclean-stop fence (`13e00db3`) and hidden failure causes (`bed9dded`) | P(c), S1 matrix and safe cause preservation |
-| Operator writes recorded as installation/none | P(d), S2 provenance and stored/live distinction |
+| Local authorship of Knowledge threads | [P(d), S2](auth-phase-p-operator-plan.md) records `operator` with `local_socket` or `local_lock`. Verify history across replay and transfer, and keep historical authors separate from trusted requesters. |
 | No project grant writer / no installed authorized agent write | D3-1b, use the public new operation then the retained Knowledge write |
 | Project-ID grammar create/Hub import and manual nonconforming-ID migration | D3-2; inspect before release, explicit operator mapping, never silently rename |
 | Vault ciphertext embeds grants | D3-9: retained ciphertext grants have no authorization effect |

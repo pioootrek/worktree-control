@@ -160,8 +160,8 @@ const LOOSE_JOURNAL = "CREATE TABLE project_mapping_journal(sequence INTEGER PRI
 
 describe("schema step 51: project mapping structure", () => {
   it("pins step 51 and its coverage, and leaves steps 49 and 50 as they were", () => {
-    // Step 55 is the supported version; it is pinned in idempotency-fence-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
+    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
     expect(projectMappingMigration).toMatchObject({ version: 51, name: "project-mapping-structure" });
     // Pinned: a change to the step's text is a visible edit here.
     expect(projectMappingChecksum).toBe("1c0afefd54f82635da94be7361bbe412ec76bbe49ff50a335ed8a248ea50bc85");

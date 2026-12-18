@@ -1,18 +1,19 @@
 ---
 audience: "owner and implementers of auth unification"
-last_reviewed: "2026-12-04"
-source_of_truth: "P(d) operator authorship proposal under auth plan revision 5"
+last_reviewed: "2026-12-17"
+source_of_truth: "P(d) accepted operator authorship plan under auth plan revision 5"
 status: "reference"
 ---
 
 # P(d): durable operator authorship
 
-Proposal for S2, after accepted P(d) and S1. Baseline `fcaa3ea4`, schema 53.
-Revision 5 requires a distinct operator principal and authentication method.
-This page chooses their proposed representation; it does not mint authority
-or declare the migration implemented.
+The [phase P decision](auth-phase-p-plan.md#decisions-accepted-on-2026-12-16)
+accepted a reserved operator principal and two local methods. S2 starts
+from `ed344188`, schema 55 on `integration/auth-unification`, after S1.
+The structural change is provisional step 56. This page defines the design
+and acceptance checks for S2.
 
-## Source facts
+## Starting point at schema 55
 
 The operations contract already has a live `operator` actor, minted by the
 private unix boundary or a lock-held offline context. In
@@ -24,19 +25,18 @@ stored operator kind or operator authentication method. The constraints on
 readers; historical migrations 42 and 39 show those respective rebuilds.
 The stored-principal decision path is separate from live context minting.
 
-## Proposed representation and authority
+## Representation and authority
 
 - Add one reserved installation-local principal ID `operator`, kind
   `operator`, active, with no credential, provider subject or role binding.
-  The name is proposed; use exactly one canonical constant across stores and
-  public provenance contracts. An existing row with that ID and another kind
+  Use one canonical constant across stores and public provenance contracts.
+  An existing row with that ID and another kind
   is an explicit upgrade collision, never overwritten or inferred to be an
   operator. Inspection must surface it before any migration/data act.
 - Add provenance methods `local_socket` and `local_lock`. They distinguish
   online and offline operator writes while both map to the live actor kind
   `operator`. They are attribution values, not accepted network credential
-  types or new authentication modes. If the owner prefers one method, that is
-  a representational amendment to this proposal, not permission to use `none`.
+  types or new authentication modes.
 - Derive the method from the runner's trusted listener boundary. Reject caller
   supplied actor/method fields. The reserved principal row cannot authenticate:
   minting still requires the live private socket boundary or sticky lock
@@ -81,9 +81,8 @@ versioned schema where expressible; test direct writers as well as transports.
 
 ## Data transition
 
-Add a new provisional schema step after S1. It changes structural constraints,
-indexes/triggers as needed and versioned schema validation, not historical
-attribution. A separate explicit upgrade act ensures the reserved principal
+Step 56 changes structural constraints, indexes, triggers and versioned
+schema validation. A separate explicit upgrade act ensures the reserved principal
 exists; fresh creation uses its corresponding fresh-install initialization.
 Both run under the same controller-owned connection and established upgrade
 transaction/fence protocol. No independent connection is opened.
@@ -102,7 +101,13 @@ installation writes stay `installation_token` or `none` according to mode;
 human and agent attribution stays distinct. Other mutation families adopt this
 one author projection when moved; avoid a second ad-hoc mapping per transport.
 
-Historical business/history rows retain their authors. Idempotency results
+The two local paths share one author ID. The live operator's `via` field
+distinguishes `unix` from `offline`. A CLI request sent to a running
+controller uses `local_socket`. A CLI request that owns the database offline
+uses `local_lock`. The client cannot choose a method in its payload. The
+offline path still refuses a keyed write before any effect.
+
+Historical business and history rows retain their authors. Idempotency results
 do not survive S2 `upgrade apply` as replayable: the existing schema-53-or-later
 upgrade invalidates retained records to `unknown` and clears result/transition
 payloads. For a still-authenticated caller and a retained matching key, the
@@ -131,6 +136,15 @@ export/import validators, operations author projection and installed-artifact
 tests. Read their local guides before implementation. Apply the new projection
 to all already-mounted mutations (one at the baseline), and inventory every
 reader of principal kind/method before changing a closed union.
+
+For the installed build, compare each thread's returned `createdBy` with
+its stored `created_by` and the principal and method of its `created`
+history event. Check both local paths in each supported mode. Keep the
+network controls for installation and account callers. Replaying a socket
+write through the CLI must preserve the author and history count. Repeat
+the check after S1 recovery of a committed completion. After explicit
+quarantine and upgrade, the surviving key must have no replayable result
+and the original thread and its history must still have the same author.
 
 Required negative cases: network token with ID `operator`; imported author
 promoted to a trusted remote requester; import attempting to create an authenticated

@@ -20,6 +20,8 @@ import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerS
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
+import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
+import { refuseOperatorCollision } from "./operator-upgrade-acts";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
@@ -127,7 +129,7 @@ function fencedStep(path: string, database: Database.Database, schemaVersion: nu
  * and a database whose marker a quarantine or establishment set to pending. A
  * trusted database completed at an intermediate schema (from 50 to the one
  * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
- * target 55) was built
+ * target 55, 50 to 55 at target 56) was built
  * by an unreleased integration build: it is disposable, and the target-only
  * mapping and authority acts must not run on it a second time. It is refused
  * here, after recognition and before any proposal, plan file or backup. An
@@ -218,8 +220,14 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     const path = owner.canonicalPath, source = owner.inspection.version;
     const status = recognize(path, owner.database, source, version);
     if (status.state === "current") return { ...status, projectIds: inspectProjectIds(owner.database) };
+    // Step 56: a principal holding the reserved operator ID is reported here, before any
+    // plan, backup or witness, also when the database first needs the fence's establishment
+    // or resume, which would refuse it: the next step is its migration, not those commands.
+    if (version >= OPERATOR_PRINCIPAL_VERSION && (status.state === "pre_fence" || status.state === "fenced")) refuseOperatorCollision(owner.database, status.state);
     if (status.state !== "upgrade_needed") return status;
     refuseIntermediate(status);
+    // Step 56: a principal holding the reserved operator ID stops the plan before anything is proposed or written.
+    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     const header = {
       kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
@@ -313,6 +321,8 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     }
     if (status.state !== "upgrade_needed") throw new UpgradeError("upgrade_wrong_state", status.nextStep, false, status.state);
     refuseIntermediate(status);
+    // Before the plan, the backup or the witness: the same refusal as at inspect, nothing changed.
+    if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
     try { SecurityFence.assertOwnerContinuity(path, owner.database); } catch { throw new UpgradeError("upgrade_owner_changed", "auth fence resume", false, "fenced"); }
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");

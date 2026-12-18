@@ -46,16 +46,17 @@ const ROW = `INSERT INTO operation_idempotency(operation_id,principal,idempotenc
 const epoch = (database: Database.Database) => database.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get() as string;
 
 describe("schema step 55: fence coverage of the idempotency records", () => {
-  it("is the supported version: the default target, ceiling and upgrade target, with its name, checksum and structural step", () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(55);
+  it("is an explicit target below the supported 56, with its name, checksum and structural step", () => {
+    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
     expect(IDEMPOTENCY_FENCE_VERSION).toBe(55);
-    expect(schemaTarget()).toBe(55);
-    expect(upgradeTarget()).toBe(55);
+    expect(schemaTarget(55)).toBe(55);
+    expect(upgradeTarget(55)).toBe(55);
     expect(idempotencyFenceMigration.name).toBe("security-fence-operation-idempotency");
     expect(idempotencyFenceChecksum).toBe(createHash("sha256").update(`55\0security-fence-operation-idempotency\0${idempotencyFenceMigration.sql}`).digest("hex"));
     expect(structuralSteps(54, 55)).toEqual([{ version: 55, name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }]);
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
-    expect(() => schemaTarget(56)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(57)).toThrow("Unsupported schema target.");
   });
 
   it("adds exactly the three epoch triggers of the table, and changes no trigger of 54", () => {
@@ -74,7 +75,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     const fence54 = at54.filter(trigger => trigger.name.startsWith("security_")), other54 = at54.filter(trigger => !trigger.name.startsWith("security_"));
     expect(at55).toEqual([...fence54, ...idempotencyFenceTriggers.map(trigger => ({ ...trigger, step: 55 })), ...other54]);
     expect(securityTriggersAt(55)).toEqual([...securityTriggersAt(54), ...idempotencyFenceTriggers]);
-    expect(other54).toEqual(STEP_TRIGGERS.flatMap(step => step.triggers.map(trigger => ({ ...trigger, step: step.version }))));
+    expect(other54).toEqual(STEP_TRIGGERS.filter(step => step.version <= 55).flatMap(step => step.triggers.map(trigger => ({ ...trigger, step: step.version }))));
     // No historical inventory moves: the names below 55 never include the table.
     for (const version of [49, 50, 51, 52, 53, 54]) expect(schemaTriggersAt(version).some(trigger => NAMES.includes(trigger.name)), String(version)).toBe(false);
     // The step only creates; its text is the three statements, in order.
@@ -82,7 +83,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
   });
 
   it("is created fresh at 55 with exactly the effective triggers, and recorded with its checksum", () => {
-    const database = at();
+    const database = at(55);
     expect(inspectSchema(database)).toEqual({ version: 55, fresh: false });
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(55).map(trigger => [trigger.name, trigger.sql])));
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=55").get()).toEqual({ name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum });
@@ -94,9 +95,9 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     initializeSchema(database, true, current => { inspectSchema(current, 54); }, { target: 54 });
     database.prepare(ROW).run();
     const before = { epoch: epoch(database), rows: database.prepare("SELECT * FROM operation_idempotency").all() };
-    initializeSchema(database, false, current => { inspectSchema(current); });
+    initializeSchema(database, false, current => { inspectSchema(current, 55); }, { target: 55 });
     expect(inspectSchema(database)).toEqual({ version: 55, fresh: false });
-    expect(triggers(database)).toEqual(triggers(at()));
+    expect(triggers(database)).toEqual(triggers(at(55)));
     // DDL only: the checkpoint and the records are unchanged.
     expect({ epoch: epoch(database), rows: database.prepare("SELECT * FROM operation_idempotency").all() }).toEqual(before);
     applyIdempotencyFenceMigration(database);
@@ -109,7 +110,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
       expect(database.prepare("SELECT 1 FROM schema_migrations WHERE version=55").get(), String(target)).toBeUndefined();
       expect(triggers(database), String(target)).toEqual(new Map(schemaTriggersAt(target).map(trigger => [trigger.name, trigger.sql])));
     }
-    expect(refusal(() => inspectSchema(at(), 54))).toMatch(RECOGNITION);
+    expect(refusal(() => inspectSchema(at(55), 54))).toMatch(RECOGNITION);
   });
 
   it("refuses a missing, altered, disabled, extra or early trigger and a mis-recorded step", () => {

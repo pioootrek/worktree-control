@@ -61,13 +61,13 @@ const internal = (reason: string) => expect.objectContaining({ category: "intern
 const plain = (snapshot: GrantsSnapshot, id: string) => snapshot.grantsFor(A(id)).map(grant => ({ ...grant, scope: { ...grant.scope } }));
 
 describe("SQLite grants adapter: stored kinds", () => {
-  it("reports owner and human as human and agent as agent; worker, installation, revoked and unknown as null without grants", () => {
+  it("reports owner and human as human and agent as agent; worker, installation, the reserved operator, revoked and unknown as null without grants", () => {
     const { grants, projectA, projectB, database } = accounts();
     const snapshot = grants();
     expect(snapshot.accountKind(A("owner"))).toBe("human");
     expect(snapshot.accountKind(A("human-a"))).toBe("human");
     expect(snapshot.accountKind(A("agent-a"))).toBe("agent");
-    for (const id of ["worker-a", "installation", "agent-r", "nobody"]) {
+    for (const id of ["worker-a", "installation", "operator", "agent-r", "nobody"]) {
       expect(snapshot.accountKind(A(id)), id).toBeNull();
       expect(snapshot.grantsFor(A(id)), id).toEqual([]);
     }
@@ -78,6 +78,9 @@ describe("SQLite grants adapter: stored kinds", () => {
       { accountId: "human-a", role: "operator", scope: { kind: "project", projectId: projectA } },
       { accountId: "human-a", role: "reader", scope: { kind: "project", projectId: projectB } },
     ]);
+    // The reserved operator row, read from the database as the schema stores it, grants nothing.
+    const none = effectivePermissions({ kind: "human", accountId: A("operator") }, snapshot);
+    expect([none.installation.size, none.everyProject.size, none.project(projectA).size, none.visible(projectA)]).toEqual([0, 0, 0, false]);
     // Frozen values: a holder cannot add a grant to the snapshot.
     expect(Object.isFrozen(snapshot.grantsFor(A("human-a")))).toBe(true);
     expect(Object.isFrozen(snapshot.grantsFor(A("human-a"))[0].scope)).toBe(true);
@@ -190,6 +193,24 @@ describe("SQLite grants adapter: refusals", () => {
     for (const kind of ["superuser", "Owner", null, 1]) expect(ask(() => ({ ...ok, kind })), String(kind)).toThrowError(internal("invalid_stored_account"));
     for (const status of ["disabled", null]) expect(ask(() => ({ ...ok, status })), String(status)).toThrowError(internal("invalid_stored_account"));
     expect(ask(() => ({ ...ok, grants: null }))).toThrowError(internal("invalid_stored_account"));
+    // The operator kind is the reserved author only: under another ID, or holding any grant row, it is not a stored account.
+    expect(ask(() => ({ ...ok, kind: "operator" }))).toThrowError(internal("invalid_stored_account"));
+    const operatorWith = (grants: unknown[]) => () => sqliteGrants({ accountGrants: (() => ({ kind: "operator", status: "active", grants })) as AccountGrantsReader["accountGrants"] })().grantsFor(A("operator"));
+    expect(operatorWith([{ role: "reader", scopeKind: "project", projectId: "p" }])).toThrowError(internal("invalid_stored_account"));
+    expect(operatorWith([])()).toEqual([]);
+    // The reserved ID is the reserved kind only, and that row is active: any other kind or a revoked row under it is not a stored account.
+    const reservedAs = (stored: object) => () => sqliteGrants({ accountGrants: (() => stored) as AccountGrantsReader["accountGrants"] })().accountKind(A("operator"));
+    for (const kind of ["owner", "human", "agent", "worker", "installation"]) {
+      expect(reservedAs({ kind, status: "active", grants: [] }), kind).toThrowError(internal("invalid_stored_account"));
+      expect(reservedAs({ kind, status: "revoked", grants: [] }), `${kind} revoked`).toThrowError(internal("invalid_stored_account"));
+    }
+    expect(reservedAs({ kind: "human", status: "active", grants: [{ role: "operator", scopeKind: "project", projectId: "p" }] })).toThrowError(internal("invalid_stored_account"));
+    expect(reservedAs({ kind: "operator", status: "revoked", grants: [] })).toThrowError(internal("invalid_stored_account"));
+    expect(reservedAs({ kind: "operator", status: "active", grants: [] })()).toBeNull();
+    // The project role named operator is any other role for an ordinary account.
+    const roleHolder = sqliteGrants({ accountGrants: (() => ({ kind: "agent", status: "active", grants: [{ role: "operator", scopeKind: "project", projectId: "p" }] })) as AccountGrantsReader["accountGrants"] })();
+    expect(roleHolder.accountKind(A("agent-o"))).toBe("agent");
+    expect(plain(roleHolder, "agent-o")).toEqual([{ accountId: "agent-o", role: "operator", scope: { kind: "project", projectId: "p" } }]);
     expect(ask(() => ({ ...ok, grants: Array.from({ length: MAX_ACCOUNT_GRANTS + 1 }, () => ({ role: "reader", scopeKind: "project", projectId: "p" })) })))
       .toThrowError(internal("grants_limit_exceeded"));
     const badRows: unknown[] = [

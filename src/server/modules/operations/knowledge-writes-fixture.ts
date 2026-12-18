@@ -180,12 +180,18 @@ export async function knowledgeFixture(mode: StoredMode, setup: { retention?: bo
 
   /** Closes this owner and opens the next one on the same files: the next controller start, with its repair. */
   const reopen = async () => { current.store.close(); current = await open(); };
+  /**
+   * Closes this owner and runs `between` with no owner open (for example the
+   * explicit fence resume and upgrade, which own the files themselves), then
+   * opens the next owner on the same files.
+   */
+  const offlineThenReopen = async (between: () => unknown) => { current.store.close(); await between(); current = await open(); };
   const cleanup = () => { for (const close of closers.splice(0).reverse()) close(); rmSync(root, { recursive: true, force: true }); };
 
   return {
     root, paths, clock, logs, installationSecret, provider, providerState, agents, notifications,
     get store() { return current.store; }, get database() { return current.database; }, get retention() { return current.retention; },
-    admitted, agent, human, grant, revoke, setProjectStatus, runtimeOptions, operation, release, threads, history, legacyIdempotency, records, reopen, cleanup,
+    admitted, agent, human, grant, revoke, setProjectStatus, runtimeOptions, operation, release, threads, history, legacyIdempotency, records, reopen, offlineThenReopen, cleanup,
   };
 }
 export type KnowledgeFixture = Awaited<ReturnType<typeof knowledgeFixture>>;

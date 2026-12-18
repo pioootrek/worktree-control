@@ -360,8 +360,27 @@ same key with a different request refuses `idempotency_conflict` (409). Keys are
 1 to 128 characters of `A-Z a-z 0-9 . _ : -`. Keys are separate per caller and
 per surface family: a key used here never matches one used with the legacy
 `knowledge create_thread` command or tool. A human, an agent or the installation is
-recorded as the author as on the legacy write. The local operator is recorded as
-`installation` with method `none` in this integration build.
+recorded as the author as on the legacy write.
+
+From schema 56, a local write returns `createdBy: "operator"`. The thread
+and its creation event record the same author. History shows `local_socket`
+when the CLI uses the running controller's private socket and `local_lock`
+when it holds the controller lock offline. These values identify the access
+path. They cannot identify which person or process used the OS account.
+Earlier `installation` / `none` events retain their original labels.
+
+The reserved author cannot sign in, receive a token or hold a project role.
+The project role named `operator` still grants its usual project permissions
+to an account. A write using that account records the account's own ID.
+
+When you transfer a project with local authorship, use a reader that supports
+[Knowledge export format 2](architecture.md#knowledge-project-transfer-and-local-authorship).
+Format 2 requires a source database at schema 56 or later. A format 1
+project that uses the now-reserved ID `operator` for a historical principal
+is ambiguous. Import refuses it before copying attachments. For either
+format, the destination must already have every historical author,
+including each task-state writer. A missing writer or a writer ID with
+leading or trailing whitespace also stops the import.
 
 Over MCP the tool is `knowledge_create_thread`, with the key as the optional
 `idempotencyKey` argument. A refusal is a JSON-RPC error whose `data` is the
@@ -593,7 +612,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 55 is described in
+unreleased integration build's explicit upgrade to schema 56 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -651,14 +670,14 @@ an informational hint; every later operation must authorize again.
 
 
 This section describes `integration/auth-unification`, not a release. The
-build runs schema 55 and never migrates an existing database at an ordinary
+build runs schema 56 and never migrates an existing database at an ordinary
 start. An installation's database is in one of four states:
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 55, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 55 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 55 with the marker pending; then upgrade needed |
+| Current | trusted fence, schema 56, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 56 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 56 with the marker pending; then upgrade needed |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
@@ -667,12 +686,40 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 55 with the marker `complete`. A
-schema-55 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 56 with the marker `complete`. A
+schema-56 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 54 is upgrade needed, but
+integration build completed at schema 50 through 55 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
+
+### Operator ID collisions
+
+Schema 56 reserves the principal ID `operator` for local authorship.
+`upgrade inspect` tells you whether the upgrade will create this author or
+keep the existing reserved row. There is no decision to supply for it.
+The upgrade keeps all previous author labels, including `installation` with
+method `none`.
+
+If an older database already uses that ID, stop the upgrade. The
+`nextStep` value `"resolve the operator ID collision"` means the existing
+principal needs a reviewed migration. Keep the database, its witness and
+backups together. Neither command family renames or converts an account.
+Editing the live tables or deleting the witness can invalidate the security
+checkpoint.
+
+- `auth fence inspect` includes `operatorCollision` only when it finds a
+  conflict. The report retains the witness diagnostics. Resolve the ID
+  conflict first, even if `establishmentAllowed` is true.
+- `upgrade inspect` refuses with `upgrade_operator_collision` even when
+  the database still needs fence establishment or recovery. It writes no
+  plan. When the database is ready for upgrade, `upgrade apply` checks
+  again before taking a backup.
+- `auth fence establish` and `auth fence resume` report
+  `security_fence_operator_collision` even when the fence is already
+  trusted. They leave the database and witness unchanged.
+
+### Ordinary admission
 
 Every ordinary opening (the controller, the service and `service install`, and
 the offline `auth`, `auth provider`, `identity`, `knowledge`, `project`,
@@ -1823,9 +1870,10 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 55 with the upgrade marker `pending`. A fence already trusted
-returns at once with `changed: false`, takes no backup and writes nothing to the
-directory. After establishment, resume or a trusted no-op, `nextStep` is
+structure to schema 56 with the upgrade marker `pending`. For a trusted fence,
+the command checks for an [operator ID collision](#operator-id-collisions)
+before returning `changed: false`. It takes no backup and writes nothing to
+the directory. After establishment, resume or a trusted no-op, `nextStep` is
 `upgrade inspect`. Run the upgrade if inspection requires it. A fresh database
 uses its verified creation marker. A missing witness on an established
 database always requires investigation.
@@ -2017,14 +2065,14 @@ Release-candidate evidence, Linux x64 only:
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the same harness follows the reset: the
   `public-0.1.1` baseline is refused at an ordinary start as needing
-  establishment, `auth fence establish --backup-dir` brings it to schema 55 with
+  establishment, `auth fence establish --backup-dir` brings it to schema 56 with
   the marker pending, ordinary openings are refused with `upgrade_required`,
   `upgrade inspect` and `upgrade apply` complete it, every pre-upgrade owner and
   agent credential is rejected, a new credential without a new grant is denied,
   and the existing acceptance continues with an explicitly recovered owner and
   new, explicitly granted credentials. Every resume (raw rollback and both
   restore destinations) is followed by inspect and apply before credentials.
-  The `fresh` lane checks schema 55 with a complete marker and no upgrade.
+  The `fresh` lane checks schema 56 with a complete marker and no upgrade.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real
   controller and provider behind the HTTPS proxy fixture) passed during the

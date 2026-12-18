@@ -4,6 +4,7 @@ import { PROJECT_MAPPING_SECURITY_TABLES, projectMappingFenceTriggers, projectMa
 import { ACCOUNT_GRANTS_SECURITY_TABLES, accountGrantsFenceTriggers, accountGrantsTriggers } from "./account-grants-migration";
 import { FENCE_EPOCH_VERSION, fenceEpochTriggers } from "./fence-epoch-migration";
 import { IDEMPOTENCY_FENCE_TABLES, IDEMPOTENCY_FENCE_VERSION, idempotencyFenceTriggers } from "./idempotency-fence-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorPrincipalTriggers } from "./operator-principal-migration";
 
 type Trigger = { name: string; sql: string };
 
@@ -34,14 +35,18 @@ export const SECURITY_REPLACEMENTS: ReadonlyArray<{ version: number; triggers: R
 
 /**
  * Triggers other than the fence's, per schema step (none before 51): the
- * project-mapping stamping, immutability and append-only guards (51) and the
- * account grants' insert and immutability guards (52). Together
+ * project-mapping stamping, immutability and append-only guards (51), the
+ * account grants' insert and immutability guards (52) and the reserved
+ * operator author's singleton, immutability and no-authority guards (56). The
+ * step-56 rebuild re-creates the fence triggers of `remote_principals` with
+ * their step-54 text, so no fence definition moves. Together
  * with the effective fence coverage they are every trigger a database of that
  * version has, and recognition accepts no other.
  */
 export const STEP_TRIGGERS: ReadonlyArray<{ version: number; triggers: ReadonlyArray<Trigger> }> = [
   { version: 51, triggers: projectMappingTriggers },
   { version: 52, triggers: accountGrantsTriggers },
+  { version: OPERATOR_PRINCIPAL_VERSION, triggers: operatorPrincipalTriggers },
 ];
 
 /**

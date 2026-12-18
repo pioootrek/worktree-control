@@ -136,9 +136,9 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 55) answers at a point of the upgrade at the test target 50: a
+ * supported 56) answers at a point of the upgrade at the test target 50: a
  * fence refusal while the witness is pending, otherwise `upgrade_required`
- * (a database at 50 is never current at 55).
+ * (a database at 50 is never current at 56).
  */
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
@@ -299,7 +299,7 @@ describe("explicit offline upgrade: inspect", () => {
 
   it("refuses a plan at target 50 that contains an act or decisions: the first act domain (mapping) starts at 51", async () => {
     // Since C3a the authority domain follows the mapping domain, from 52.
-    expect(UPGRADE_ACT_DOMAINS.map(domain => [domain.name, domain.minimumTarget])).toEqual([["mapping", 51], ["authority", 52]]);
+    expect(UPGRADE_ACT_DOMAINS.map(domain => [domain.name, domain.minimumTarget])).toEqual([["mapping", 51], ["authority", 52], ["operator", 56]]);
     const paths = installation(), status = inspect(paths);
     const mapping = { kind: "attach_registration", payload: { registrationId: "r", projectId: "p", basis: "created_project" } };
     for (const payload of [{ ...status.plan!, acts: [{ kind: "fixture.note", payload: {} }] }, { ...status.plan!, acts: [mapping] },
@@ -338,13 +338,14 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(() => upgradePlanHash({ ...plan(), acts: new Array(1) as UpgradePlan["acts"] })).toThrowError(expect.objectContaining({ code: "upgrade_plan_invalid" }));
     expect(structuralSteps(50, 50)).toEqual([]);
     expect(() => structuralSteps(48, 50)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
-    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2 and step 55 since S1-4; a step above the highest known one is not.
+    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2, step 55 since S1-4 and step 56 since S2-1; a step above the highest known one is not.
     expect(structuralSteps(49, 51).map(step => step.version)).toEqual([50, 51]);
     expect(structuralSteps(49, 52).map(step => step.version)).toEqual([50, 51, 52]);
     expect(structuralSteps(49, 53).map(step => step.version)).toEqual([50, 51, 52, 53]);
     expect(structuralSteps(49, 54).map(step => step.version)).toEqual([50, 51, 52, 53, 54]);
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
-    expect(() => structuralSteps(49, 56)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
+    expect(structuralSteps(49, 56).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56]);
+    expect(() => structuralSteps(49, 57)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
   it("lets a registered domain propose, validate, execute and describe acts in order, every act, decision and review covered by the hash", () => {
     const executed: string[] = [];

@@ -25,6 +25,13 @@ export type {
   AuthenticatedIdentity,
   AuthenticationMethod,
   ControllerAuthentication,
+  CredentialAuthenticatedKind,
+  CredentialAuthenticationMethod,
+  ProvenanceMethod,
+  StoredPrincipalKind,
+  OperatorPrincipalId,
+  OperatorPrincipalKind,
+  OperatorProvenanceMethod,
   CredentialAuthenticationRecord,
   CredentialKind,
   IdentityStatus,
@@ -39,6 +46,9 @@ export type {
   PrincipalKind,
   RuntimeAccessStore,
 } from "./contracts";
+
+export { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "./contracts";
+export { assertNotReservedOperator, assertNotReservedOperatorId, isReservedOperator, ReservedOperatorPrincipalError } from "./reserved-operator";
 
 export { HumanAccountService, HumanAccountError, type HumanAccountStore } from "./human-account-service";
 

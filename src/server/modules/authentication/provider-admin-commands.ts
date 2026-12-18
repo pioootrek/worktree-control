@@ -43,6 +43,7 @@ const messages = {
   security_fence_pending: "Security checkpoint publication is unconfirmed; use protected offline auth fence inspect.",
   security_fence_preflight_changed: "Security preflight changed; inspect again before explicit recovery.",
   security_fence_backup_failed: "The pre-establishment backup failed; nothing was changed. Run auth fence inspect, then establish again.",
+  security_fence_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was changed. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before establishing or resuming.",
   invalid_input: "Invalid protected provider administration input.",
   recovery_unavailable: "The loaded authentication provider does not support explicit factor recovery.",
   provider_unavailable: "The authentication provider is unavailable.",

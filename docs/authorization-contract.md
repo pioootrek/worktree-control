@@ -1837,8 +1837,10 @@ published. A missed refresh never turns a durable thread into an `unknown`
 record. A replay notifies nothing.
 
 **Authorship.** `knowledge_threads.created_by` and
-`knowledge_history.principal_id` reference `remote_principals(id)`. No schema
-step is added:
+`knowledge_history.principal_id` reference `remote_principals(id)`.
+[Step 56](auth-phase-p-operator-plan.md) reserves one author for local
+operator writes. The shared operation derives the following values from
+the current admitted authority.
 
 | Actor | `created_by` / `principal_id` | `authentication_method` |
 | --- | --- | --- |
@@ -1846,14 +1848,24 @@ step is added:
 | agent | the account ID | `agent_token` |
 | installation, token mode | `installation` | `installation_token` |
 | installation, open mode | `installation` | `none` |
-| operator (unix or offline) | `installation` | `none` |
+| operator on the private unix socket, including the connected CLI | `operator` | `local_socket` |
+| operator with the offline controller lock | `operator` | `local_lock` |
 
-The first four rows equal the legacy attribution. The operator row is
-provisional (see [Accepted deviations](#accepted-deviations)). The
-idempotency namespace of the operator stays `operator`, independent of this
-attribution. History readers expose the stored principal and method verbatim.
+The first four rows retain their existing attribution. The operator's
+idempotency namespace stays `operator`. A replay returns the original
+author and creates no history event. The offline CLI still refuses keyed
+writes. History readers expose the stored principal and method verbatim.
 The upgrade's link-attribution query selects project link and unlink events
 only, so a thread creation cannot change that attribution.
+
+The runner supplies the admitted actor and listener to `trustedAuthor`.
+The operator's `via` and the listener must agree on `unix` or `offline`.
+An inconsistent boundary fails with `internal` / `author_unavailable`.
+The writer checks the active principal and its kind before crossing the
+commit point. A missing or mismatched row fails with `internal` /
+`author_unverified`. The same refusal applies to a human or agent claiming
+the reserved ID. Authorization still runs through release, including the
+checks for socket closure or loss of the offline lock.
 
 **Transports.** Each one releases the mutation through `mutationRelease` and
 validates only its own framing:
@@ -2521,6 +2533,12 @@ mode the operator and the installation are one principal).
 
 ### Remote requests and stored principals
 
+The reserved author in `remote_principals` records who wrote a Knowledge
+entry. A history row, an imported author, a local method or a project role
+named `operator` cannot establish a trusted requester. Only an admitted
+request can supply the authority from which to record that requester.
+The two local history methods are ineligible for owner consent.
+
 Delta 6, review F8. Resource kind `remote_request` carries its stored
 submitter. `request_submitter` holds when the caller's durable principal is
 the submitter, otherwise `forbidden`/`not_submitter`; full authority is not
@@ -2643,7 +2661,7 @@ implementation.
 | Run-origin comparison as a replacement for the I1 original-intent lookup | Wrong as stated; see below. |
 | Retention rule as a complete idempotency contract | Wrong as stated; replaced by [Idempotency](#idempotency). |
 | Idempotency records outside the security fence (D1b) | Applies only to schemas 53 and 54. [Step 55](architecture.md#idempotency-fence-schema-step-55-integration-branch-only) adds all three triggers. |
-| Operator thread writes attributed as `installation` with method `none` (D2b-2) | Provisional, for disposable integration fixtures only. Release item: the owner decides before the release candidate; see below. |
+| Operator thread writes attributed as `installation` with method `none` (D2b-2) | Historical through schema 55. [Step 56](auth-phase-p-operator-plan.md) distinguishes new local writes. |
 
 The `run_originating_session` predicate only compares the caller's
 coordination session with the run's recorded origin session and credential.
@@ -2652,13 +2670,9 @@ the I1 original-intent lookup. That lookup is the `intent_origin` predicate
 (see [Original intent](#original-intent)); the query operation that uses it is
 not implemented.
 
-`knowledge.create_thread` stores a thread written by the operator (unix or
-offline) with `created_by` and `principal_id` `installation` and
-`authentication_method` `none`, because schema 55 has no operator principal or
-method. Such a row is stored like an anonymous open-mode write, and the two
-can never be told apart later. The owner decides before the release candidate
-whether to keep this or to add an operator principal and method in a schema
-step. The idempotency namespace of the operator stays `operator`.
+Older `installation` / `none` history can describe either an anonymous
+open-mode write or a local operator write. The upgrade preserves both
+fields because those records cannot distinguish the two origins.
 
 From schema 55, ordinary opening refuses a database rolled back past an
 acknowledged completion while the later witness remains in place. Explicit
