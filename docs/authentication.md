@@ -563,7 +563,8 @@ Keep passwords out of command arguments and shell history.
 Use a password of 12 to 256 UTF-16 code units. Recovery ends all sessions
 for that account. It keeps existing factors by default. Choose
 `"factors": "reset"` only when you intend to remove the account's TOTP and
-passkey bindings. The person must then enroll new factors. If you recover
+passkey bindings. To use those factors again, the person must enroll them
+again after signing in. If you recover
 your own account, your session can end before the dashboard receives the
 confirmation. Sign in again with the new password.
 
@@ -579,8 +580,11 @@ supersede it. With a running controller you can supply
 identity, key and input. For example, if you omitted `factors`, leave it
 out again. Adding `"factors": "preserve"` changes the request and causes
 a key conflict even though it selects the default. An authorized retry
-returns the receipt while the result is retained. After retention
-expires, a retry can run again and end newer sessions.
+returns the receipt while the result is retained. If the original request
+never arrived or the record expired (24 hours after its last write), a
+retry can perform the change. Recovery can replace a newer password, end
+newer sessions and, with `"factors": "reset"`, remove factors added since
+the first attempt.
 Offline commands refuse keys. If the result is unknown, check enrollment
 and try signing in before intentionally requesting another reset.
 
@@ -2395,8 +2399,18 @@ A crash during recovery remains fenced; repeating explicit recovery can only
 quarantine again. The journal and restore-request history are never deleted or
 reclassified. Raw rollback after a successful receipt is fenced again.
 
-In token mode, issue a fresh token through the protected existing command. For
-accounts, restore the separate private provider configuration and use P3a
+**On the integration branch**, finish the explicit upgrade before restoring
+account access. Verify the separate provider configuration and select
+`better-auth`. The operator can [enroll or recover an active human
+account](#enroll-or-recover-a-human-account-integration-branch) even when
+nobody can sign in. Check the restored account's enrollment first. A backup
+can predate the original enrollment. Review roles before granting access
+again and [issue fresh agent tokens](#manage-agent-tokens-integration-branch)
+only for accounts that still need them.
+
+**On the release candidate**, in token mode, issue a fresh token through
+the protected existing command. For accounts, restore the separate private
+provider configuration and use P3a
 `auth provider recover` with a private new-password input for the existing active
 owner or chosen human. Reissue machine credentials and regrant access explicitly.
 Ordinary P3a password recovery still preserves selected factors by default.
