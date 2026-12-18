@@ -555,8 +555,41 @@ describe("agent token verifiers by installation mode (OPEN-19)", () => {
     expectCode(() => restarted.authorizeKnowledge(actor, "project-a", "knowledge:read"), "invalid_credential");
   });
 
-  it("gives an account agent no installation right on an inspection identity without an authority", () => {
-    // The remote recovery inspection composes the identity service with no authority: the historical verifier applies.
+  it("forgets only the oldest synthetic verification past 4096 credentials, refusing it until its token is presented again", () => {
+    const { service, credentials, grants } = fixture(modeAuthority("token"));
+    seedGrant(grants, "agent-1", "project-a", ["knowledge:read"]);
+    // The bound, restated here independently of the service. Credentials are generated deterministically in the fixture's map.
+    const LIMIT = 4096;
+    const tokens = Array.from({ length: LIMIT + 1 }, (_, n) => {
+      const id = `00000000-0000-4000-8000-${(0x10000 + n).toString(16).padStart(12, "0")}`;
+      const token = `wts_${id}_${"c".repeat(64)}`;
+      credentials.set(id, {
+        id, principalId: "agent-1", kind: "agent_token", label: "Codex", tokenPrefix: `wts_${id}`, verifierHash: syntheticHash(token),
+        status: "active", expiresAt: null, createdAt: NOW, revokedAt: null, lastUsedAt: null,
+      });
+      return token;
+    });
+    const read = (actor: AuthenticatedPrincipal) => service.authorizeKnowledge(actor, "project-a", "knowledge:read");
+    const [oldest, second] = tokens.slice(0, LIMIT).map(token => service.authenticateBearer(token));
+    // At the bound every verified credential is still recorded.
+    expect(() => read(oldest)).not.toThrow();
+    const stored = { ...credentials.get(oldest.credentialId)! };
+    const newest = service.authenticateBearer(tokens[LIMIT]);
+    // One past the bound only the oldest is forgotten: refused on every current check while its stored row stays unchanged.
+    expectCode(() => read(oldest), "invalid_credential");
+    expectCode(() => service.describeIdentity(oldest), "invalid_credential");
+    expect(credentials.get(oldest.credentialId)).toEqual(stored);
+    expect(() => read(second)).not.toThrow();
+    expect(() => read(newest)).not.toThrow();
+    // Presenting the same token again admits it within the bound, which now forgets the next oldest instead.
+    expect(service.authenticateBearer(tokens[0])).toEqual(oldest);
+    expect(() => read(oldest)).not.toThrow();
+    expectCode(() => read(second), "invalid_credential");
+  });
+
+  it("gives an account agent no installation right on a bare identity service without an authority", () => {
+    // Only the identity service composed with no installation authority, where the historical verifier applies. This is not
+    // the production inspection composition, whose read-only store no longer returns agent tokens.
     const { service, credentials } = fixture(null);
     const actor = service.authenticateBearer(withVerifier(credentials, hash(AGENT_TOKEN)));
     expectCode(() => service.requireOwnerSession(actor), "owner_authentication_required");
