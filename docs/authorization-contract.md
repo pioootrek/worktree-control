@@ -1,13 +1,16 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-11-22"
-source_of_truth: "authorization contract with session.describe mounted on API, unix, worker, MCP and lock-first CLI for the unreleased breaking auth unification; Knowledge task 040062b4"
+last_reviewed: "2026-12-18"
+source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Status: unreleased breaking change.** Four reads are mounted. `session.describe`
+**Unreleased breaking change.** The registry contains nine operations.
+The [Knowledge write](#knowledge-thread-write-d2b-2) and the four
+[account operations](#account-administration-d3-1a) run alongside the original
+four reads. Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
@@ -514,7 +517,7 @@ revalidates one (`isCurrentProviderSession`), the adapter makes these:
 
 - the provider is eligible, through the injected check above;
 - the session is read for the adapter's own provider ID;
-- the principal kind is `owner` or `human`;
+- the principal kind is `human`;
 - the principal ID is present and the mapping's link time is canonical;
 - the evidence belongs to this session and subject, and its authentication
   time parses;
@@ -541,8 +544,9 @@ nor the original deadline.
 
 **Answer.** A valid session yields:
 
-- the actor `{ kind: "human", accountId }` of the committed principal. An
-  owner principal is a human too, because the target has no owner sessions;
+- the actor `{ kind: "human", accountId }` of the committed human principal.
+  A former owner must first pass through the explicit schema 57 conversion.
+  The continuity record alone grants no access;
 - `ProviderEvidence.authenticatedAt`, which is `Date.parse` of the committed
   evidence's `authenticatedAt` and nothing else. A refresh or a session
   exchange does not change it. For `password_totp` it is the time of the
@@ -1069,8 +1073,9 @@ API, worker and unix session description.
 
 - `sqliteGrants` builds the runtime's `grants()`. Each call is one snapshot
   that reads each account at most once, together with its grants, in one
-  statement. `owner` and `human` accounts are `human`, `agent` accounts are
-  `agent`. Workers, the installation principal, revoked and unknown accounts
+  statement. Only active `human` and `agent` accounts can hold effective grants.
+  Legacy owners, workers, the installation principal, the reserved operator
+  author, revoked accounts and unknown IDs
   are `null` and hold no grant, even when their rows remain. Every stored row
   is returned, because revocation deletes the row; `effectivePermissions`
   still re-validates the recipient. A stored value outside the schema's
@@ -1279,10 +1284,10 @@ requirements with unknown permissions, predicates or slot names, empty
 conjunctions, invalid public keys, malformed effects, transition lists,
 secret hooks, wait bounds and listener exclusions. It registers a frozen copy
 whose requirement, allowlist, effect, transition list, wait bounds and
-exclusions are frozen. The real operations are `session.describe`, mounted on
-API, worker, private unix, MCP and the local CLI, and the three
-[project reads](#project-reads-d2a), mounted on the same surfaces except the
-worker listener. Every other operation in the tests is a fixture.
+exclusions are frozen. The registry also validates `requiresAccounts`.
+The only allowed value when present is `true`. This flag makes the runner
+check the current mode for each admitted phase of
+[account administration](#account-administration-d3-1a).
 
 `OperationRunner` runs a mutation as these admitted phases, built on
 `src/server/database-admission.ts`:
@@ -1406,8 +1411,9 @@ staged a value, and the work never runs again. A delivery combined with
 
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
 adapter (API and unix) calls it with the direct shape and the MCP adapter with
-the buffered shape, for the one mounted mutation,
-[`knowledge.create_thread`](#knowledge-thread-write-d2b-2). `run()` keeps its behaviour and still returns a mutation's
+the buffered shape. The mounted mutations are
+[`knowledge.create_thread`](#knowledge-thread-write-d2b-2),
+`account.create` and `account.disable`. `run()` keeps its behaviour and still returns a mutation's
 value or error without writing anything; it reads `signal` and
 `idempotencyKey` once, before planning, and uses that one snapshot throughout. An error can disclose project state
 (`not_found` against `forbidden`, `project_archived`, `request_in_progress`) or
@@ -1974,7 +1980,7 @@ uncertain write. A latched fence refuses both keyed and unkeyed calls.
 these rows over the real store and its content tables:
 
 - `knowledge-writes.test.ts`: bounds, round trip and size proof; grants;
-  authorship for every actor, an `owner` principal row of a human included; a
+  authorship for each eligible actor and rejection of a legacy owner row; a
   stored principal ID outside the ID grammar, refused at the production mint
   for an agent token and a provider session; a success and its replay; invalid
   input and key; denial; an archived project;
@@ -2015,6 +2021,61 @@ these rows over the real store and its content tables:
 - The cookie POST cases in `http-boundary-conformance.test.ts`, the request
   adapter's cases in `mcp-request-adapter.test.ts` and the CLI cases in
   `src/cli/session-describe.test.ts`.
+
+### Account administration (D3-1a)
+
+The four operations in `src/server/modules/operations/accounts.ts` share the
+rules in [section 3.11 of the dispositions](authorization-operation-dispositions.md#311-accounts-and-roles).
+The runner revalidates the caller and listener, then checks the live mode
+before looking up the target account, reserving a key or replaying a result.
+In `open` and `token` it returns `unavailable` / `accounts_not_enabled`,
+including for the local operator. Input and key validation keep their usual
+precedence. A keyed offline mutation still fails with `idempotency_unavailable`.
+
+In `better-auth`, a human needs installation permission `accounts:manage`.
+Both mutations require a login less than ten minutes old. Reads have no
+freshness requirement. Agents cannot administer accounts. A local operator
+with a live socket or controller lock can act without a provider session.
+The worker listener exposes none of these operations.
+
+| Operation | Input | Result |
+|---|---|---|
+| `account.list` | Optional `limit` from 1 to 20, default 20, and optional `cursor` | `items` in ascending ID order after the cursor, with `nextCursor` or `null` |
+| `account.get` | `accountId` | `account` with its summary and stored roles grouped by installation and project |
+| `account.create` | `kind` of `human` or `agent` | `account` with a generated ID and active status, without grants, enrollment or credentials |
+| `account.disable` | `accountId` | Disabled account ID, kind and status in `account`, plus `changed`, `revokedTokens`, `reclaimedSessions` and `sessionsRemaining` |
+
+A summary exposes `accountId`, `kind`, `status`, `enrollment`, `tokens` and
+`tokensTruncated`. Human enrollment reports the provider mapping as
+`absent`, `active` or `revoked`. An active mapping can survive disablement.
+Agent enrollment is `null`. Up to eight agent tokens appear, active first,
+then newest first with descending ID as the tie-breaker. Each entry contains
+only `tokenId`, `label`, `status`, `createdAt`, `expiresAt` and `revokedAt`.
+Neither read updates usage. Detail includes grants retained on a disabled
+account, which confer no authority. The store refuses a detail with more
+than 5001 grants. Workers, installation and the reserved operator author
+are absent from the list and cannot be selected as accounts.
+
+Both mutations support retained results. In one admitted phase the handler
+verifies the audit author and preconditions, records the declared commit
+point, then opens an immediate transaction on the same connection. The
+transaction rechecks the preconditions and writes the change and its audit
+entry together. A replay still requires current authorization. If a human
+disables their own account, the release check can refuse the response after
+the change has committed.
+
+**Last administrator.** Disabling the last active human with the installation
+`admin` grant fails with `conflict` / `last_admin`. The transaction repeats
+the check before changing the status. Only a live local operator can override
+it. A project role named `operator` gives no exception. See
+[last-admin recovery](authorization-operation-dispositions.md#48-accounts-last-admin-and-lost-admin-recovery).
+
+Disable revokes all active credentials and reclaims up to 4096 provider
+sessions across all subjects ever mapped to the account, including revoked
+mappings. It preserves grants, mappings and history. `changed` reports the
+status transition alone. If `sessionsRemaining` is true, issue another
+disable with a new key to continue cleanup. Reusing the first key replays
+its original result. A repeat with nothing to clean up adds no audit entry.
 
 ### Commit point
 
@@ -2854,17 +2915,18 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - Store adapters. Two SQLite adapters exist (see
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
   the `registration` and `project` kinds only. The store exposes their read
-  ports; production wires them for the one mounted read. Every other resource kind has
+  ports for the mounted operations. Every other resource kind has
   no resolver and answers `internal`. The SQLite idempotency store (D1b) is
-  composed by the controller only; `knowledge.create_thread` is the one mounted
-  operation that declares `retain`, and the offline CLI composes none. The installation-token, anonymous,
+  composed by the controller only. All three mounted mutations declare
+  `retain`. The offline CLI has no idempotency store. The installation-token, anonymous,
   agent-token and provider-session verifiers exist, with a composite that
   dispatches without fallback (see [Actors and authentication](#actors-and-authentication)
   and [Provider sessions](#provider-sessions)). The bootstrap
   `buildOperationsRuntime` composes those adapters, one clock, the store's own
   admission, a fresh grants factory, disposal diagnostics and a registry pinned
-  to `session.describe`, the three [project reads](#project-reads-d2a) and
-  [`knowledge.create_thread`](#knowledge-thread-write-d2b-2), exposed through a frozen read-only view with bound read
+  to `session.describe`, the three [project reads](#project-reads-d2a),
+  [`knowledge.create_thread`](#knowledge-thread-write-d2b-2) and
+  [account administration](#account-administration-d3-1a), exposed through a frozen read-only view with bound read
   methods and no registration method. Its explicit active mode fixes both
   installation verification and each served listener boundary. Unknown modes, including
   `legacy`, construct no boundary or verifier and answer `unauthenticated` /
