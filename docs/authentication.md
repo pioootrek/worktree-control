@@ -879,8 +879,10 @@ codes can also indicate other problems.
 In all these cases, stop the upgrade.
 Both `auth fence establish` and `auth fence resume` need the same owner
 identity and cannot repair it. Preserve the database, its witness and
-backups together. Have the stored IDs, their references and the conversion
-record reviewed before any repair. Truncating an ID or substituting a
+backups together. Before any repair, have a reviewer check the stored IDs,
+their references, the conversion record and its members. For each former
+owner session, check both the revocation status and its timestamp.
+Truncating an ID or substituting a
 character for invalid bytes can identify a different account.
 
 When the database reaches `upgrade_needed`, both `upgrade inspect` and
