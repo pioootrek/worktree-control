@@ -40,7 +40,7 @@ import { sessionDescribe } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, parseAccountCommand, parseProjectsCommand, parseRoleCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
@@ -1911,5 +1911,292 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
       : { category: "unavailable", status: 503, reason: "output_unavailable", retry: "none", effect: "committed" });
     expect(JSON.stringify([failure, errors])).not.toContain("wts_");
     expect(JSON.stringify([failure, errors])).not.toContain("b".repeat(64));
+  });
+});
+
+describe("account enroll and recover CLI mount (D3-1d)", () => {
+  const dirs = (f: ReturnType<typeof fixture>) => ["--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")];
+  const io = (f: ReturnType<typeof fixture>) => { const errors: string[] = []; return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } }; };
+  const SECRET = "s3cret-password-value";
+  const enrollment = { email: "person@example.test", name: "Person", password: SECRET };
+  const recovery = { newPassword: SECRET, factors: "reset" };
+  const REVISION = "0123456789abcdef0123456789abcdef";
+  const stdin = (body: unknown) => Readable.from([Buffer.from(typeof body === "string" ? body : JSON.stringify(body))]);
+  /** A pipe that records whether anything ever read it. */
+  const untouched = () => {
+    const pipe = new PassThrough();
+    cleanup.push(() => { pipe.destroy(); });
+    return { pipe, read: () => pipe.listenerCount("data") > 0 || pipe.readableFlowing !== null };
+  };
+  const notStarted = (reason: string, category = "invalid_request", status = 400) => ({ category, status, reason, retry: "none", effect: "not_started" });
+  const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+  /** The command's one public refusal, returned or reported; it never holds the supplied material. */
+  const refusal = async (f: ReturnType<typeof fixture>, args: string[], input: Readable = stdin(enrollment), timeout = 2_000) => {
+    const { output, errors } = io(f);
+    try { await runAccountCommand([...args, ...dirs(f)], output, timeout, { input }); }
+    catch (error) {
+      expect(errors).toEqual([]); expect(JSON.stringify(error)).not.toContain(SECRET); expect(String(error)).not.toContain(SECRET);
+      return (error as { error?: unknown }).error ?? error;
+    }
+    expect(errors).toHaveLength(1); expect(errors[0]).not.toContain(SECRET);
+    return (JSON.parse(errors[0]) as { error: unknown }).error;
+  };
+  const run = async (f: ReturnType<typeof fixture>, args: string[], input: Readable = stdin(enrollment)) => {
+    const { output, errors } = io(f);
+    await runAccountCommand([...args, ...dirs(f)], output, 2_000, { input });
+    expect(errors).toEqual([]); expect(f.lines).toHaveLength(1); expect(f.lines[0]).not.toContain(SECRET);
+    return JSON.parse(f.lines.pop()!) as unknown;
+  };
+  /** A fake controller socket answering `next` and recording what it was sent. */
+  const fakeSocket = async (f: ReturnType<typeof fixture>) => {
+    owner(f);
+    const state = { next: { status: 200, body: {} as unknown }, bodies: [] as string[], keys: [] as Array<string | undefined>, paths: [] as Array<string | undefined> };
+    const fake = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        state.bodies.push(Buffer.concat(chunks).toString("utf8")); state.keys.push(request.headers["idempotency-key"] as string | undefined); state.paths.push(request.url);
+        response.writeHead(state.next.status, { "Content-Type": "application/json" }); response.end(JSON.stringify(state.next.body));
+      });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    return state;
+  };
+  type Options = { commit(value: unknown): void; refuse(error: unknown): void; idempotencyKey?: string; deadline: number };
+  /**
+   * The offline composition with a fake runtime: the real store opens under the real lock, the provider
+   * administration is a recorded fake, and `behave` plays the runner's one delivery.
+   */
+  const offlineProvider = (f: ReturnType<typeof fixture>, behave: (options: Options) => { status: string; error?: unknown }, events: string[] = []) => {
+    const port = Object.freeze({ fake: "account-provider-port" });
+    const dispose = vi.fn(async () => { events.push("disposed"); });
+    const administration = { accountProviderPort: vi.fn(() => port), dispose };
+    const create = vi.spyOn(ownership, "createAuthenticationAdministration").mockImplementation((() => administration) as never);
+    const calls: Array<{ operation: string; input: unknown; options: Options }> = [];
+    const build = vi.spyOn(offline, "buildOfflineOperationsRuntime").mockImplementation(((config: Record<string, unknown>) => {
+      events.push("built");
+      expect(config.accountProvider).toBe(port);
+      return {
+        supported: true, eligible: () => true, mintOffline: async () => ({ ok: true, context: { offline: true } }),
+        registry: { get: (operation: string) => ({ operation, kind: "mutation" }) },
+        runner: { mutationRelease: async (registered: { operation: string }, _context: unknown, input: unknown, options: Options) => {
+          calls.push({ operation: registered.operation, input, options });
+          return behave(options);
+        } },
+      };
+    }) as never);
+    const close = RealStore.prototype.close;
+    vi.spyOn(RealStore.prototype, "close").mockImplementation(function (this: stores.SqliteStateStore) { events.push("closed"); close.call(this); });
+    const errors: string[] = [];
+    // Every answer records whether the controller lock was still held when it was written.
+    const output = { write: (line: string) => { events.push(existsSync(f.paths.controllerLockPath) ? "written-under-lock" : "written"); f.write(line); },
+      reportError: (line: string) => { events.push(existsSync(f.paths.controllerLockPath) ? "reported-under-lock" : "reported"); errors.push(line); } };
+    return { port, administration, dispose, create, build, calls, output, errors, events };
+  };
+
+  it("parses both verbs with exactly one protected source and refuses everything else before anything is read", () => {
+    expect(parseAccountCommand(["enroll", "acc-1", "--input-stdin"])).toEqual({ operation: "account.enroll", input: { accountId: "acc-1" }, source: { kind: "stdin" } });
+    expect(parseAccountCommand(["recover", "acc-1", "--idempotency-key", "k", "--input-file", "/private/in.json", "--data-dir", "/d", "--state-dir", "/s"]))
+      .toEqual({ operation: "account.recover", input: { accountId: "acc-1" }, source: { kind: "file", path: "/private/in.json" }, idempotencyKey: "k", dataDir: "/d", stateDir: "/s" });
+    for (const args of [["enroll"], ["enroll", "acc-1"], ["enroll", "--input-stdin"], ["enroll", "acc-1", "--input-stdin", "--input-stdin"],
+      ["enroll", "acc-1", "--input-stdin", "--input-file", "/p"], ["recover", "acc-1", "--input-file"], ["recover", "acc-1", "--input-file", "/p", "--input-file", "/q"],
+      ["enroll", "acc-1", "extra", "--input-stdin"], ["enroll", "acc-1", "--input-stdin", "extra"], ["enroll", "acc-1", "--input-stdin", "--idempotency-key"],
+      ["enroll", "acc-1", "--input-stdin", "--password", SECRET], ["recover", "acc-1", "--input-stdin", "--new-password", SECRET], ["enroll", "acc-1", "--input-stdin", "--email", "e"],
+      ["recover", "acc-1", "--input-stdin", "--factors", "reset"], ["enroll", "acc-1", "--input-stdin", "--principal-id", "p"], ["enroll", "acc-1", "--input-stdin", "--label", "l"],
+      ["enroll", "acc-1", "--input", "/p"], ["enrol", "acc-1", "--input-stdin"], ["recovery", "acc-1", "--input-stdin"]]) {
+      let message = "";
+      try { parseAccountCommand(args); } catch (error) { message = (error as Error).message; }
+      expect(message, args.join(" ")).toMatch(/^Usage: account list/);
+      expect(message, args.join(" ")).not.toContain(SECRET);
+    }
+    expect([["enroll", "a", "--input-stdin"], ["recover", "a", "--input-stdin"]].map(isAccountMutation)).toEqual([true, true]);
+    const usage = (() => { try { parseAccountCommand([]); } catch (error) { return (error as Error).message; } return ""; })();
+    expect(usage).toContain("account enroll|recover ACCOUNT_ID (--input-stdin | --input-file PATH) [--idempotency-key KEY]");
+  });
+
+  it("refuses arguments, the account ID and the key framing before reading the input, taking the lock or opening a store", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    for (const [args, expected] of [
+      [["enroll", "acc-1", "--input-stdin", "--password", SECRET], /^Usage: account list/],
+      [["enroll", "acc-1", "--input-stdin", "--input-file", "/p"], /^Usage: account list/],
+      [["enroll", "../x", "--input-stdin"], notStarted("invalid_account_id")],
+      [["recover", "acc-1", "--input-stdin", "--idempotency-key", "not a key"], notStarted("invalid_idempotency_key")],
+    ] as const) {
+      const input = untouched();
+      const result = await refusal(f, [...args], input.pipe);
+      if (expected instanceof RegExp) expect((result as Error).message, args.join(" ")).toMatch(expected);
+      else expect(result, args.join(" ")).toEqual(expected);
+      expect(input.read(), args.join(" ")).toBe(false);
+    }
+    expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it("reads one strict JSON object from a non-terminal standard input or a private file, without accountId, and never echoes it", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    const terminal = Object.assign(new PassThrough(), { isTTY: true });
+    cleanup.push(() => { terminal.destroy(); });
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"], terminal)).toEqual(notStarted("input_terminal"));
+    expect(terminal.listenerCount("data")).toBe(0); expect(terminal.readableFlowing).toBeNull();
+    const invalid = notStarted("invalid_input");
+    for (const [name, body] of [["an array", [enrollment]], ["a string", JSON.stringify(SECRET)], ["null", "null"], ["empty", ""],
+      ["the account ID in the body", { ...enrollment, accountId: "acc-1" }], ["another account ID in the body", { ...enrollment, accountId: "acc-2" }],
+      ["a duplicate key", `{"email":"a@example.test","name":"A","password":"${SECRET}","password":"${SECRET}-2"}`],
+      ["not JSON", `password=${SECRET}`], ["too deep", `${"[".repeat(9)}"${SECRET}"${"]".repeat(9)}`],
+      ["oversized", { ...enrollment, name: "n".repeat(9 * 1024) }]] as const) {
+      const result = await refusal(f, ["enroll", "acc-1", "--input-stdin"], stdin(body));
+      // Past the provider input limit the reader stops: unreadable. Everything else is not an acceptable object.
+      expect(result, name).toEqual(name === "oversized" ? notStarted("input_unreadable") : invalid);
+    }
+    const bad = Readable.from([Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d])]);
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"], bad)).toEqual(invalid);
+    // Fields the operation refuses are refused here, before the lock: nothing invalid is ever sent.
+    for (const [verb, body] of [["enroll", { ...enrollment, password: "short" }], ["enroll", { ...enrollment, role: "admin" }], ["enroll", { email: enrollment.email, password: SECRET }],
+      ["recover", { newPassword: SECRET, factors: "wipe" }], ["recover", { password: SECRET }], ["recover", { ...recovery, email: "e@example.test" }]] as const) {
+      expect(await refusal(f, [verb, "acc-1", "--input-stdin"], stdin(body)), JSON.stringify(body)).toEqual(invalid);
+    }
+    // A file must be absolute, private, regular and unaliased; its path is never echoed.
+    const privateDir = join(f.root, "input"); mkdirSync(privateDir, { mode: 0o700 });
+    const file = join(privateDir, "recover.json");
+    writeFileSync(file, JSON.stringify(recovery), { mode: 0o644 });
+    for (const path of [file, "relative/recover.json", `${privateDir}/../input/recover.json`, join(privateDir, "missing.json"), privateDir]) {
+      const result = await refusal(f, ["recover", "acc-1", "--input-file", path]);
+      expect(result, path).toEqual(notStarted("input_unreadable"));
+      expect(JSON.stringify(result)).not.toContain(privateDir);
+    }
+    expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it("through the private socket: exactly the input, the key as the header, and only the exact released answer of this request is printed", async () => {
+    const f = fixture("better-auth");
+    const socket = await fakeSocket(f), seen = observe();
+    const privateDir = join(f.root, "input"); mkdirSync(privateDir, { mode: 0o700 });
+    const file = join(privateDir, "recover.json"); writeFileSync(file, JSON.stringify(recovery), { mode: 0o600 });
+    socket.next = { status: 200, body: { accountId: "acc-1", revision: REVISION } };
+    expect(await run(f, ["enroll", "acc-1", "--input-stdin", "--idempotency-key", "k-1"])).toEqual({ accountId: "acc-1", revision: REVISION });
+    expect(await run(f, ["recover", "acc-1", "--input-file", file])).toEqual({ accountId: "acc-1", revision: REVISION });
+    expect(socket.paths).toEqual(["/api/operations/account.enroll", "/api/operations/account.recover"]);
+    expect(socket.keys).toEqual(["k-1", undefined]);
+    expect(socket.bodies.map(body => JSON.parse(body))).toEqual([{ accountId: "acc-1", ...enrollment }, { accountId: "acc-1", ...recovery }]);
+    // Any other 200 reply is an unknown outcome, sent once and never echoed.
+    const cases: ReadonlyArray<[string, unknown]> = [
+      ["another account", { accountId: "acc-2", revision: REVISION }], ["an uppercase revision", { accountId: "acc-1", revision: REVISION.toUpperCase() }],
+      ["a short revision", { accountId: "acc-1", revision: REVISION.slice(1) }], ["a numeric revision", { accountId: "acc-1", revision: 1 }],
+      ["no revision", { accountId: "acc-1" }], ["an echoed email", { accountId: "acc-1", revision: REVISION, email: enrollment.email }],
+      ["an echoed password", { accountId: "acc-1", revision: REVISION, password: SECRET }], ["removed factors", { accountId: "acc-1", revision: REVISION, factors: [] }],
+      ["an array", [{ accountId: "acc-1", revision: REVISION }]], ["null", null],
+    ];
+    for (const [name, body] of cases) {
+      socket.next = { status: 200, body };
+      const before = socket.bodies.length;
+      expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"]), name).toEqual(unknown);
+      expect(socket.bodies.length - before, name).toBe(1);
+    }
+    // An exact refusal is decoded as it was sent; a malformed one is an unknown outcome, never echoed.
+    socket.next = { status: 409, body: { error: { category: "conflict", status: 409, reason: "account_not_enrollable", retry: "none", effect: "not_started" } } };
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"])).toEqual({ category: "conflict", status: 409, reason: "account_not_enrollable", retry: "none", effect: "not_started" });
+    socket.next = { status: 409, body: { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started", detail: SECRET } } };
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"])).toEqual(unknown);
+    expect(f.lines).toEqual([]); expect(seen.opened).toHaveLength(0);
+  });
+
+  it("a missing socket is not_started after the input was read; a timeout after submission is an unknown outcome; neither falls back offline", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const seen = observe();
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"])).toEqual(notStarted("admin_socket_missing", "unavailable", 503));
+    const silent = createServer(request => { request.resume(); });
+    await new Promise<void>(resolve => silent.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { silent.closeAllConnections(); return new Promise<void>(resolve => silent.close(() => resolve())); });
+    expect(await refusal(f, ["recover", "acc-1", "--input-stdin", "--idempotency-key", "k"], stdin(recovery), 300)).toEqual(unknown);
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it("offline: the provider administration of auth provider serves the runner, and the answer is written only after disposal, close and release", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    const fake = offlineProvider(f, options => { options.commit({ accountId: "acc-1", revision: REVISION }); return { status: "committed" }; });
+    const loadProvider = vi.fn();
+    await runAccountCommand(["enroll", "acc-1", "--input-stdin", ...dirs(f)], fake.output, 2_000, { input: stdin(enrollment), provider: { loadProvider } as never });
+    expect(fake.events).toEqual(["built", "disposed", "closed", "written"]);
+    expect(JSON.parse(f.lines[0]!)).toEqual({ accountId: "acc-1", revision: REVISION }); expect(f.lines).toHaveLength(1); expect(fake.errors).toEqual([]);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]).toMatchObject({ operation: "account.enroll", input: { accountId: "acc-1", ...enrollment } });
+    expect(fake.calls[0]!.options.idempotencyKey).toBeUndefined();
+    const [composition] = fake.create.mock.calls[0]! as unknown as [Record<string, unknown>];
+    expect(composition).toMatchObject({ store: seen.opened[0], dataDirectory: f.paths.dataDirectory, actor: "local-cli", loadProvider });
+    expect(composition.authentication).toBeInstanceOf(AuthenticationService);
+    expect(fake.administration.accountProviderPort).toHaveBeenCalledTimes(1); expect(fake.dispose).toHaveBeenCalledTimes(1);
+    expect(seen.opened).toHaveLength(1); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("offline: the runner's refusal is reported once after cleanup, never on standard output; the key goes to the runner", async () => {
+    const f = fixture("better-auth");
+    const refused = notStarted("idempotency_unavailable", "unavailable", 503);
+    const fake = offlineProvider(f, options => { options.refuse(refused); return { status: "committed" }; });
+    await runAccountCommand(["recover", "acc-1", "--input-stdin", "--idempotency-key", "k", ...dirs(f)], fake.output, 2_000, { input: stdin(recovery) });
+    expect(fake.events).toEqual(["built", "disposed", "closed", "reported"]);
+    expect(fake.errors.map(line => JSON.parse(line))).toEqual([{ error: refused }]); expect(f.lines).toEqual([]);
+    expect(fake.calls[0]).toMatchObject({ operation: "account.recover", input: { accountId: "acc-1", ...recovery }, options: { idempotencyKey: "k" } });
+    // A refusal returned without a write is the command's one answer, also after cleanup.
+    const returned = notStarted("release_not_eligible", "unavailable", 503);
+    const again = offlineProvider(f, () => ({ status: "refused", error: returned }));
+    const error = await runAccountCommand(["recover", "acc-1", "--input-stdin", ...dirs(f)], again.output, 2_000, { input: stdin(recovery) }).then(() => null, (cause: unknown) => cause);
+    expect(error).toMatchObject({ error: returned }); expect(again.errors).toEqual([]); expect(f.lines).toEqual([]);
+    expect(again.events).toEqual(["built", "disposed", "closed"]);
+  });
+
+  it.each(["commit", "refuse-committed", "refuse-not-started", "returned"] as const)(
+    "offline %s: an unconfirmed disposal retains the store, the administration and the lock, writes no answer and reports cleanupConfirmed false", async outcome => {
+      const f = fixture("better-auth");
+      const fake = offlineProvider(f, options => {
+        if (outcome === "commit") options.commit({ accountId: "acc-1", revision: REVISION });
+        else if (outcome === "refuse-committed") options.refuse({ category: "unavailable", status: 503, reason: "audit_failed", retry: "none", effect: "committed" });
+        else if (outcome === "refuse-not-started") options.refuse(notStarted("account_not_found", "not_found", 404));
+        else return { status: "refused", error: notStarted("release_not_eligible", "unavailable", 503) };
+        return { status: "committed" };
+      });
+      fake.dispose.mockImplementation(async () => { fake.events.push("dispose-failed"); throw new Error(`private-${SECRET}`); });
+      const retain = vi.spyOn(ownership, "retainAuthenticationOwnership").mockImplementation(() => {});
+      const error = await runAccountCommand(["enroll", "acc-1", "--input-stdin", ...dirs(f)], fake.output, 2_000, { input: stdin(enrollment) })
+        .then(() => null, (cause: unknown) => cause);
+      const committed = outcome === "commit" || outcome === "refuse-committed";
+      expect(error).toMatchObject({ code: "disposal_unconfirmed", cleanupConfirmed: false, committed: committed ? true : undefined });
+      expect(String(error)).not.toContain(SECRET);
+      expect(f.lines).toEqual([]); expect(fake.errors).toEqual([]);
+      expect(fake.events).toEqual(["built", "dispose-failed"]);
+      expect(retain).toHaveBeenCalledTimes(1);
+      const [retained] = retain.mock.calls[0]! as unknown as [{ store: stores.SqliteStateStore; administration: unknown; lock: { release(): void } }];
+      expect(retained.administration).toBe(fake.administration);
+      expect(existsSync(f.paths.controllerLockPath)).toBe(true);
+      vi.restoreAllMocks();
+      await closeOwnership.closeOfflineStore(retained.store, retained.lock as never);
+    });
+
+  it("offline: a standard output failing after a confirmed cleanup reports the committed effect once", async () => {
+    const f = fixture("better-auth");
+    const fake = offlineProvider(f, options => { options.commit({ accountId: "acc-1", revision: REVISION }); return { status: "committed" }; });
+    const output = { write: () => { throw new Error("stdout closed"); }, reportError: fake.output.reportError };
+    const error = await runAccountCommand(["enroll", "acc-1", "--input-stdin", ...dirs(f)], output, 2_000, { input: stdin(enrollment) }).then(() => null, (cause: unknown) => cause);
+    expect(error).toMatchObject({ error: { category: "unavailable", status: 503, reason: "output_unavailable", retry: "none", effect: "committed" } });
+    expect(fake.errors).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("the other account commands never compose the provider administration offline", async () => {
+    const f = fixture("better-auth");
+    const create = vi.spyOn(ownership, "createAuthenticationAdministration");
+    const { output, errors } = io(f);
+    await runAccountCommand(["create", "agent", ...dirs(f)], output, 2_000);
+    expect(errors).toEqual([]); expect(f.lines).toHaveLength(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(["open", "token"])("offline %s with the real composition: a valid request answers accounts_not_enabled with no effect; a key is refused first", async mode => {
+    const f = fixture(mode);
+    const create = vi.spyOn(ownership, "createAuthenticationAdministration");
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin"])).toEqual(notStarted("accounts_not_enabled", "unavailable", 503));
+    expect(await refusal(f, ["recover", "acc-1", "--input-stdin"], stdin(recovery))).toEqual(notStarted("accounts_not_enabled", "unavailable", 503));
+    expect(await refusal(f, ["enroll", "acc-1", "--input-stdin", "--idempotency-key", "k"])).toEqual(notStarted("idempotency_unavailable", "unavailable", 503));
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(f.lines).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 });
