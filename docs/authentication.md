@@ -519,10 +519,20 @@ account tools. The worker listener has no account routes.
 ## Enroll or recover a human account (integration branch)
 
 In `better-auth`, open **Accounts** and select an active human account.
-You need `accounts:manage` and a fresh login. Enroll a person who has
-never signed in through the provider and has no enrollment history. For
-someone with an active enrollment, use recovery to set a new password.
-Neither action grants roles or starts a session.
+You need `accounts:manage` and a fresh login.
+
+- If the account has no enrollment history, choose **Set up sign-in**.
+  Enter the person's email address, name and initial password.
+- If the account has an active enrollment, choose **Set a new password**.
+  Keep the existing sign-in factors unless the person lost access to them.
+  To remove them, choose **Remove them** and type the account ID to confirm.
+- If the sign-in was revoked, neither action is available.
+
+Enter the password twice. Give it to the person through a secure channel.
+Neither action grants roles or starts a session. If the answer is lost,
+**Retry the same request** uses the original input and key while the
+dialog remains open. Editing the password or closing and reopening the
+dialog starts a new request.
 
 The local operator can do both without an existing administrator. Check
 the account ID and enrollment with `worktree-control account get ID`.
