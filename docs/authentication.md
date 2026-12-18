@@ -612,7 +612,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 56 is described in
+unreleased integration build's explicit upgrade to schema 57 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -669,15 +669,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-This section describes `integration/auth-unification`, not a release. The
-build runs schema 56 and never migrates an existing database at an ordinary
-start. An installation's database is in one of four states:
+The unreleased `integration/auth-unification` build runs schema 57. An
+ordinary start never migrates an existing database. Check which of these
+four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 56, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 56 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 56 with the marker pending; then upgrade needed |
+| Current | trusted fence, schema 57, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 57 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 57 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
@@ -686,12 +686,34 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 56 with the marker `complete`. A
-schema-56 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 57 with the marker `complete`. A
+schema-57 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 55 is upgrade needed, but
+integration build completed at schema 50 through 56 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
+
+### Owner accounts at upgrade
+
+Before approving the plan, check `review.accounts` in the output of
+`upgrade inspect`. When `conversion` is `convert`, the plan lists every
+owner ID and status. Only **one owner in total, with active status** qualifies
+for an installation `admin` grant. For example, an active owner and a revoked
+owner together qualify for no grant. A fresh installation has no initial admin.
+
+`upgrade apply` converts all owners to human accounts. It preserves their
+IDs, active or revoked status, provider mappings, passwords, factors and
+historical authorship. Old owner sessions stay revoked. An enrolled person
+can sign in through the configured provider if the account is active.
+
+**After quarantine of an already converted database, no admin grant
+returns automatically.** Look for `conversion: "recorded"` and the reason
+`already_converted`. The statuses listed there describe the accounts at
+conversion. The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
+lets the controller verify the database even after a former owner has
+been disabled. The local operator retains access through the private
+socket or offline under the controller lock. Grant administration is
+scheduled for D3-1b.
 
 ### Operator ID collisions
 
@@ -787,14 +809,12 @@ The upgrade resets the old authorization model and keeps everything else:
   interrupted.
 - **Kept.** The installation token and the mode, principals, provider
   accounts, passwords and factors, projects, Knowledge and history.
-- **Added.** One `admin` grant on the installation for the single active owner
-  in the new grants table, which nothing reads yet.
+- **Converted.** Each owner becomes a human account. Check the
+  [one-time admin decision](#owner-accounts-at-upgrade) before applying.
 
-Afterwards issue credentials and grant access again: `identity recover-owner`
-for a new owner session, then agent and runtime credentials, Knowledge grants
-and runtime delegations, and `auth provider recover` for accounts. A new
-credential confers nothing without a new grant. After a restore the order is
-resume, inspect, apply, then credentials.
+After a restore, run resume, inspect and apply in that order before
+recovering credentials. Recovery can clear authentication material that
+an ordinary upgrade would preserve. A new credential grants no roles.
 
 `pre-establishment-…` and `pre-upgrade-…` backups are plain trees that the
 operator removes; the catalogue protects them and never rotates them. A backup
@@ -1870,7 +1890,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 56 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 57 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
