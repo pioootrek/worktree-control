@@ -571,6 +571,14 @@ token that was already revoked. It leaves any replacement alone.
 An unknown token or one belonging to another account is refused.
 Use `account disable` to stop all access by the account.
 
+| Refusal | What to check |
+| --- | --- |
+| `invalid_token_recipient` | Select an agent. Human accounts use provider sign-in. |
+| `account_disabled` | This agent can no longer receive a token. Check its status before changing clients. |
+| `invalid_token_expiry` | For a new issue, use a real future instant in UTC with milliseconds. The dashboard converts local time to UTC. |
+| `token_not_found` | Check both IDs against the same agent. Keep the token secret out of the token ID field. |
+| `idempotency_conflict` | The key was used with different input. Review the earlier action before deciding whether to replace the token. |
+
 See the [token operation fields and access rules](authorization-contract.md#agent-tokens-d3-1c)
 for HTTP and MCP.
 
