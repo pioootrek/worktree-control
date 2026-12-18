@@ -2,6 +2,7 @@
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
+import { orderedRows } from "./fixtures/exact-rows";
 import { initializeSchema } from "./migrations";
 import { configureDurability } from "./database-validation";
 import { inspectSchema } from "./schema-inspection";
@@ -286,11 +287,15 @@ describe("durable SQLite initialization and migration", () => {
   });
 });
 
-/** Every table row and the whole catalogue, independent of WAL/header bytes. */
+/**
+ * Every table row and the whole catalogue, independent of WAL/header bytes.
+ * Rows are read in {@link orderedRows} order: by rowid, or by primary key in a
+ * `WITHOUT ROWID` table (role_revisions at the current version), which has no rowid.
+ */
 function contents(db: Database.Database, except: string[] = []) {
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as Array<{ name: string }>).map(({ name }) => name).filter(name => !except.includes(name));
   return { catalogue: db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").all(),
-    rows: Object.fromEntries(tables.map(name => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()])) };
+    rows: Object.fromEntries(tables.map(name => [name, orderedRows(db, name)])) };
 }
 function snapshot(path: string) { let result: ReturnType<typeof contents> | undefined; raw(path, db => { result = contents(db); }); return result!; }
 const version = (db: Database.Database) => (db.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: number }).version;
