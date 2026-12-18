@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -214,6 +214,63 @@ it("refuses offline inspect to every current credential without creating evidenc
   } finally { lock.release(); }
   expect(readFileSync(paths.databasePath)).toEqual(inspected);
   expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
+});
+
+it("refuses offline inspect to every agent token as an invalid credential, exactly as a wrong token, without output or change", async () => {
+  // No agent can authorize inspection, so the inspection-only lookup hides agent tokens before verification: a
+  // valid account token and a valid synthetic token get the refusal of a wrong or unknown token, never the later
+  // authority refusal that would tell a valid agent token from a wrong one.
+  const root = directory(), paths = resolveAppPaths(root);
+  const store = new SqliteStateStore(paths.databasePath), credentials = currentCredentials(store);
+  // An agent holding a token exactly as account.token_issue stores it: the `wts_` wire format, the plain SHA-256
+  // of the whole token, the same store writer, active and unexpired. Inspection has no installation authority, so
+  // without the filter this plain verifier would match.
+  const accountAgent = randomUUID(), tokenId = randomUUID(), accountToken = `wts_${tokenId}_${randomBytes(32).toString("hex")}`;
+  store.savePrincipal({ id: accountAgent, kind: "agent", status: "active" }, "fixture");
+  store.accountAdministration().issueToken({
+    accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
+    expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
+  });
+  store.remoteConnection.accept(legacyReceipt());
+  const stored = (reader: SqliteStateStore) => ({ account: reader.listPrincipalCredentials(accountAgent), synthetic: reader.listPrincipalCredentials("remote-caller") });
+  const credentialsBefore = stored(store);
+  store.close();
+  expect(credentialsBefore.account).toEqual([expect.objectContaining({ id: tokenId, kind: "agent_token", status: "active", lastUsedAt: null })]);
+  expect(credentialsBefore.synthetic).toEqual([expect.objectContaining({ kind: "agent_token", status: "active", lastUsedAt: null })]);
+  const wrongSecret = `wts_${tokenId}_${randomBytes(32).toString("hex")}`, unknown = `wts_${randomUUID()}_${randomBytes(32).toString("hex")}`;
+  const before = readFileSync(paths.databasePath), lines: string[] = [];
+  const refusal = async (token: string, args: string[]) => {
+    stubCredential(token);
+    const error = await runRemoteVerificationCommand(args, paths, line => lines.push(line)).then(() => null, (caught: unknown) => caught);
+    return error instanceof Error ? { name: error.name, code: (error as { code?: unknown }).code, message: error.message } : error;
+  };
+  for (const form of [["inspect"], ["inspect", "--attempt-id", "legacy-attempt"]]) {
+    const wrong = await refusal(unknown, form);
+    expect(wrong).toMatchObject({ name: "IdentityError", code: "invalid_credential" });
+    for (const token of [accountToken, credentials.agent, wrongSecret]) expect(await refusal(token, form)).toEqual(wrong);
+  }
+  expect(lines).toEqual([]);
+  expect(readFileSync(paths.databasePath)).toEqual(before);
+  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
+  // Below the CLI boundary: the inspection identity refuses both agent tokens at authentication, while a worker
+  // token, another credential kind, still authenticates and is refused only by the owner-only recovery check.
+  const lock = acquireControllerLock(paths.controllerLockPath);
+  try {
+    const inspection = openRemoteRecoveryInspection(paths.databasePath);
+    try {
+      for (const token of [accountToken, credentials.agent]) {
+        expect(() => inspection.identity.authenticateBearer(token)).toThrowError(expect.objectContaining({ code: "invalid_credential" }));
+      }
+      const worker = inspection.identity.authenticateBearer(credentials.worker);
+      expect(worker).toMatchObject({ principalKind: "worker", authenticationMethod: "worker_token" });
+      expect(() => new WorkerRecoveryService(inspection.connection, new LinuxWorkerRecoveryHost(paths.databasePath), inspection.identity).inspectAll(worker)).toThrow("owner_session_required");
+    } finally { inspection.close(); }
+  } finally { lock.release(); }
+  expect(readFileSync(paths.databasePath)).toEqual(before);
+  expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
+  const reopened = new SqliteStateStore(paths.databasePath);
+  try { expect(stored(reopened)).toEqual(credentialsBefore); }
+  finally { reopened.close(); }
 });
 
 it("rejects inspect and reconcile while the controller singleton lock is live", async () => {

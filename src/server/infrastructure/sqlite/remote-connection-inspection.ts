@@ -1,12 +1,25 @@
 import { SecurityFence } from "./security-fence";
 import { ExclusiveSqliteConnection } from "./exclusive-connection";
-import { IdentityService } from "@/server/modules/identity";
+import { IdentityService, type CredentialAuthenticationRecord } from "@/server/modules/identity";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { IdentityQueries } from "./identity-queries";
 import { RemoteConnectionQueries } from "./remote-connection-queries";
 
-/** Inspection authenticates without updating last-used timestamps or running migrations. */
+/**
+ * Inspection authenticates without updating last-used timestamps or running
+ * migrations. No agent can ever authorize inspection, so the inspection-only
+ * lookup hides every `agent_token` row before verification: an agent token,
+ * whatever its verifier (plain SHA-256 as `account.token_issue` stores it, or
+ * the synthetic token-mode one), is refused as `invalid_credential` exactly
+ * like an unknown or wrong token, and never reaches the installation-authority
+ * check whose different refusal would tell a valid token from a wrong one.
+ * Other credential kinds are read as before.
+ */
 class InspectionIdentityQueries extends IdentityQueries {
+  override getCredentialForAuthentication(id: string): CredentialAuthenticationRecord | null {
+    const record = super.getCredentialForAuthentication(id);
+    return record?.kind === "agent_token" ? null : record;
+  }
   override recordCredentialUsed(): void {}
 }
 /**
