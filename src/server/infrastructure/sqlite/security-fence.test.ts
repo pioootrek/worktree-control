@@ -1,6 +1,7 @@
 // test-tier: heavy (durable SQLite stores, child processes)
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { seedLegacyOwner } from "./fixtures/legacy-identity";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, linkSync } from "node:fs";
@@ -305,7 +306,7 @@ describe("external security checkpoint",()=>{
     else{expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   });
   it("rolls back the entire quarantine on SQL failure and reports no committed authority change",()=>{
-    const f=fixture(openStoreAt56);new IdentityService(f.store).bootstrapOwnerSession();f.store.close();rmSync(witness(f.paths.databasePath));
+    const f=fixture(openStoreAt56);seedLegacyOwner(ownedFixtureDatabase(f.store));f.store.close();rmSync(witness(f.paths.databasePath));
     const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});const before=db.prepare("SELECT * FROM principal_credentials").all();db.close();
     const exec=Database.prototype.exec;
     vi.spyOn(Database.prototype,"exec").mockImplementation(function(this:Database.Database,source){
@@ -405,7 +406,7 @@ describe("external security checkpoint",()=>{
     try{await expect(pending).rejects.toMatchObject({code:"security_fence_recovery_required"});expect(effects).toBe(0);}finally{f.store.close();}
   });
   it("preserves current token, mode and identity on clean restarts without rotating authority",()=>{
-    const f=fixture(openStoreAt56), id=new IdentityService(f.store,undefined,()=>"69849424-2aba-4fdd-b4fa-a394a77a193c").bootstrapOwnerSession().principalId;
+    const f=fixture(openStoreAt56), id=seedLegacyOwner(ownedFixtureDatabase(f.store),{principalId:"69849424-2aba-4fdd-b4fa-a394a77a193c"}).principalId;
     expect(id).toBe("69849424-2aba-4fdd-b4fa-a394a77a193c");
     const before=readFileSync(witness(f.paths.databasePath),"utf8");f.store.close();
     const reopened=openStoreAt(f.paths.databasePath,OWNER_TARGET);
@@ -476,7 +477,7 @@ describe("external security checkpoint",()=>{
     expect(resume(f.paths)).toMatchObject({trusted:true,quarantined:true});
   });
   it.each(["mode","credential","account","grant","native-password","native-session","native-factor"])("detects raw snapshot rollback after %s mutation and quarantines before resuming",async kind=>{
-    const f=fixture(openStoreAt56), identity=new IdentityService(f.store), owner=identity.bootstrapOwnerSession();
+    const f=fixture(openStoreAt56), owner=seedLegacyOwner(ownedFixtureDatabase(f.store));
     const s=f.store.authenticationProviderStorage();
     await sql(f.store,`INSERT INTO authentication_ba_user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('subject','Owner','a@fixture.invalid',0,0,0)`);
     await sql(f.store,`INSERT INTO authentication_provider_subjects VALUES('better-auth','subject','${owner.principalId}','active','2026-11-07T00:00:00.000Z',NULL)`);
@@ -485,7 +486,7 @@ describe("external security checkpoint",()=>{
     await sql(f.store,`INSERT INTO authentication_ba_two_factor(id,secret,backupCodes,userId) VALUES('f','old','old','subject')`);
     const snapshot=join(f.root,"snapshot.sqlite3");await f.store.backup(snapshot);
     if(kind==="mode")new AuthenticationService(f.store).setMode("open","local-cli");
-    if(kind==="credential")f.store.revokeCredential(owner.credential.id,new Date().toISOString(),"local-cli");
+    if(kind==="credential")f.store.revokeCredential(owner.credentialId,new Date().toISOString(),"local-cli");
     if(kind==="account")await sql(f.store,`UPDATE remote_principals SET status='revoked' WHERE id='${owner.principalId}'`);
     if(kind==="grant")await sql(f.store,`UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-07T01:00:00.000Z'`);
     if(kind==="native-password")await sql(f.store,`UPDATE authentication_ba_account SET password='new'`);

@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SecurityFence, SecurityFenceError, securityFenceRoot } from "./security-fence";
 import { maintainSqliteSecurityFence, quarantineAuthority } from "./security-maintenance";
@@ -158,15 +159,17 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
   const store = openStoreAt49(paths.databasePath);
   const ids = {} as Ids;
   try {
-    const identity = new IdentityService(store, () => PAST, undefined, undefined, { isCurrentInstallationActor: () => true }, store);
+    const identity = new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION, store);
     const registrationA = store.addProject({ name: "alpha", repositoryPath: "/code/alpha", port: 4801, executable: "node", args: [] }).id;
     const registrationB = store.addProject({ name: "beta", repositoryPath: "/code/beta", port: 4802, executable: "node", args: [] }).id;
     const registrationC = store.addProject({ name: "gamma", repositoryPath: "/code/gamma", port: 4803, executable: "node", args: [] }).id;
     Object.assign(ids, { registrationA, registrationB, registrationC });
     if (options.owner === false) return { paths, ids };
-    const bootstrapped = identity.bootstrapOwnerSession();
-    const owner: AuthenticatedPrincipal = identity.authenticateBearer(bootstrapped.token);
-    const agent = identity.createAgent(owner).id, agentB = identity.createAgent(owner).id;
+    // The owner and its session as the removed bootstrap wrote them (the test-only legacy seed: no product writer creates
+    // them since D3-1a); the administration that remains is the installation actor's, as the owner session's once was.
+    const bootstrapped = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
+    const owner: AuthenticatedPrincipal = LEGACY_INSTALLATION_ACTOR;
+    const agent = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId), agentB = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId);
     const activeAgentToken = identity.issueAgentToken({ principalId: agent, label: "active" }, owner).credential.id;
     const revokedAgentToken = identity.issueAgentToken({ principalId: agent, label: "revoked" }, owner).credential.id;
     identity.revokeCredential(revokedAgentToken, owner);
@@ -174,10 +177,11 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const workerToken = identity.issueWorkerToken({ principalId: workerPrincipal, label: "worker" }, owner).credential.id;
     store.saveRemoteWorker({ id: "worker-a", principalId: workerPrincipal, name: "Worker A", status: "active", lastContactAt: null }, "fixture");
     store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
-    // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked).
-    const knowledge = identity.createKnowledgeProject({ name: "Knowledge" }, owner).id;
-    for (const principalId of [bootstrapped.principalId, agent, agentB]) identity.setKnowledgeGrant({ principalId, projectId: knowledge, permissions: ["knowledge:read", "knowledge:write"] }, owner);
-    identity.setKnowledgeRole({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", expectedRevision: 0 }, owner);
+    // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked). The owner's grant and
+    // manager role are written as the owner-session administration wrote them (the service grants to agents only now).
+    const knowledge = seedLegacyOwnerKnowledge(store, bootstrapped.principalId, { name: "Knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id;
+    for (const principalId of [agent, agentB]) identity.setKnowledgeGrant({ principalId, projectId: knowledge, permissions: ["knowledge:read", "knowledge:write"] }, owner);
+    expect(store.saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
     identity.setKnowledgeRole({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 }, owner);
     identity.revokeKnowledgeRole({ principalId: agentB, projectId: knowledge, expectedRevision: 1 }, owner);
     identity.revokeKnowledgeGrant(agentB, knowledge, owner);
@@ -235,7 +239,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     }
     vi.useRealTimers();
     Object.assign(ids, { owner: bootstrapped.principalId, agent, agentB, worker: "worker-a", workerPrincipal, human: "human-a", knowledge, remote: "remote-a",
-      activeAgentToken, revokedAgentToken, scopedToken, workerToken, ownerSession: bootstrapped.credential.id });
+      activeAgentToken, revokedAgentToken, scopedToken, workerToken, ownerSession: bootstrapped.credentialId });
   } finally { store.close(); }
   tamper(paths, database => {
     const attempts = ["assigned", "preparing", "running", "succeeded", "failed", "cancel_requested", "cancelled", "uncertain"];

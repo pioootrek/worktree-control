@@ -250,7 +250,7 @@ export function executeUpgradeActs(database: Database.Database, plan: UpgradePla
 export function describeUpgradeActs(plan: UpgradePlan, domains: ReadonlyArray<UpgradeActDomain> = UPGRADE_ACT_DOMAINS): string[] {
   return upgradeDomains(plan.target, domains).flatMap(domain => {
     const own = new Set(domain.kinds.map(entry => entry.kind));
-    return domain.describe(plan.acts.filter(act => own.has(act.kind)), plan.review[domain.name]);
+    return domain.describe(plan.acts.filter(act => own.has(act.kind)), plan.review[domain.name], plan.target);
   });
 }
 

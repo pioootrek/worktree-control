@@ -1,5 +1,6 @@
 // test-tier: heavy (durable SQLite migrations)
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { rewindHumanRuntime } from "./fixtures/schema-rewind";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -22,9 +23,10 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "test-requester-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-  const agent = identity.createAgent(owner);
+  // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
+  const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
+  const owner = LEGACY_INSTALLATION_ACTOR;
+  const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3700, executable: "pnpm", args: [] });
   identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions: ["projects:read"], expectedRevision: 0 }, owner);
   const issued = identity.issueRuntimeCredential({ principalId: agent.id, label: "old", projects: [{ projectId: project.id, actions: ["projects:read"] }] }, owner);

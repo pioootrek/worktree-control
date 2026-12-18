@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DevVaultCommand } from "@/shared/contracts/dev-vault";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService } from "../../modules/identity";
@@ -16,6 +16,7 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./upgrade-maintenance";
 import { exact } from "./fixtures/exact-rows";
 import { openStoreAt49 } from "./fixtures/released-schema";
+import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 
 /**
  * Gate rows 10 and 11 of slice 3, on real Vault ciphertext.
@@ -134,13 +135,15 @@ function installation(): Installation {
   writeFileSync(keyFile, key, { mode: 0o600 }); chmodSync(keyFile, 0o600);
   const store = openStoreAt49(paths.databasePath);
   try {
-    const identity = new IdentityService(store, () => PAST);
-    const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+    // The owner and its session are the test-only legacy seed (no product writer creates them since D3-1a); the Knowledge and
+    // Vault services act as that owner session through the seed's stand-in for the retired owner-session check.
+    const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
+    const owner = legacyOwnerActor(seeded);
+    const identity = legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded);
     const knowledgeService = new KnowledgeService(store, identity, () => PAST);
     const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
     const alpha = register("alpha"), beta = register("beta");
-    const project = identity.createKnowledgeProject({ name: "Alpha knowledge" }, owner);
-    identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }, owner);
+    const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "Alpha knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST });
     knowledgeService.setRuntimeLink(project.id, alpha, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: randomUUID() }, owner);
     knowledgeService.createTask(project.id, { title: "Fixture task", description: "Fixture body" }, { idempotencyKey: randomUUID() }, owner);
 

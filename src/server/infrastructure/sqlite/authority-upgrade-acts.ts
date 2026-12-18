@@ -3,6 +3,7 @@ import { z } from "zod";
 import { schemaTarget } from "./migration-registry";
 import { ACCOUNT_GRANTS_VERSION } from "./account-grants-migration";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
+import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 import {
   CANCELLED_ATTEMPT_PHASES, CANCELLED_REQUEST_PHASES, cancelRemoteWork, CREDENTIAL_KINDS, interruptTestRuns, INTERRUPTED_RUN_PHASES, OLD_GRANT_TABLES,
   releaseReservations, REVISED_GRANT_TABLES, revokeCredentials, revokeOldGrants, type OldGrantTable,
@@ -413,8 +414,17 @@ const LABELS: Readonly<Record<string, string>> = { agent_token: "agent tokens", 
 /** What the upgrade keeps, stated in every plan. */
 export const AUTHORITY_KEPT = "Kept unchanged: the installation token, the authentication mode, accounts, passwords, factors and history.";
 
-/** The operator's lines for the authority acts and their review. */
-export function describeAuthority(acts: readonly UpgradeAct[], review: AuthorityReview): string[] {
+/**
+ * What the revocation of credentials asks of the operator. Below step 57 an
+ * owner could be issued a new owner session; from step 57 owner sessions are
+ * retired (no issuer or verifier exists), so the former owner signs in as a
+ * human account through the authentication provider instead.
+ */
+export const REISSUE_CREDENTIALS = "Every listed token stops working: agents, workers and owner sessions must be issued new credentials.";
+export const REISSUE_CREDENTIALS_RETIRED_OWNER = "Every listed token stops working: agents and workers must be issued new credentials. Owner sessions are never issued again: a former owner signs in as a human account through the authentication provider.";
+
+/** The operator's lines for the authority acts and their review, at the plan's `target` (the lines below step 57 are unchanged). */
+export function describeAuthority(acts: readonly UpgradeAct[], review: AuthorityReview, target: number = ACCOUNT_GRANTS_VERSION): string[] {
   const lines = [
     "This upgrade is one-way: it revokes every right and credential of the old authorization model, and nothing revoked here can be revived.",
   ];
@@ -431,7 +441,7 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
     for (const entry of review.credentials) {
       lines.push(`Revoke every one of the ${LABELS[entry.kind]}: ${entry.active} active, revoked by this plan; ${entry.revoked} already revoked${entry.revokedWithoutTime ? ` (${entry.revokedWithoutTime} without a revocation time, which this plan sets)` : ""}.`);
     }
-    lines.push("Every listed token stops working: agents, workers and owner sessions must be issued new credentials.");
+    lines.push(target >= OWNER_CONTINUITY_VERSION ? REISSUE_CREDENTIALS_RETIRED_OWNER : REISSUE_CREDENTIALS);
   }
   if (acts.some(act => act.kind === RELEASE_RUNNING_WORK)) {
     const requests = review.remoteRequests, attempts = review.remoteAttempts, runs = review.testRuns;

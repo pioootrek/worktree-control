@@ -17,10 +17,13 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * operator ID collision`: a principal already holds the reserved operator ID,
  * which no command of the fence or the upgrade converts or replaces; a
  * reviewed migration of that principal comes first, and inspecting again
- * changes nothing.
+ * changes nothing. `resolve the unsupported account IDs`: from target 57 an
+ * account whose ID the account operations cannot represent stops the plan;
+ * the upgrade never renames, drops or changes it, so a reviewed migration of
+ * those accounts comes first, and inspecting again changes nothing.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
-  | "start the controller" | "resolve the operator ID collision";
+  | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs";
 /**
  * The next step of every report of the reserved operator ID held by another
  * principal (`auth fence inspect`, the upgrade's refusal): a reviewed
@@ -28,6 +31,8 @@ export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "au
  * resume or upgrade, which would refuse it again.
  */
 export const OPERATOR_COLLISION_NEXT_STEP: UpgradeNextStep = "resolve the operator ID collision";
+/** The next step of the refusal of account IDs the account operations cannot represent (`upgrade_account_id_unsupported`). */
+export const UNSUPPORTED_ACCOUNT_ID_NEXT_STEP: UpgradeNextStep = "resolve the unsupported account IDs";
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"
@@ -36,7 +41,7 @@ export type UpgradeErrorCode =
   | "upgrade_decisions_invalid" | "upgrade_plan_unproposed" | "upgrade_plan_bounds"
   | "upgrade_mapping_collision" | "upgrade_mapping_dangling" | "upgrade_mapping_divergent" | "upgrade_mapping_unexpected"
   | "upgrade_mapping_journal" | "upgrade_mapping_malformed" | "upgrade_mapping_clock"
-  | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision"
+  | "upgrade_authority_malformed" | "upgrade_authority_unexpected" | "upgrade_operator_collision" | "upgrade_account_id_unsupported"
   | "upgrade_required" | "upgrade_intermediate_schema";
 const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_unsupported: "Unsupported schema target.",
@@ -69,6 +74,7 @@ const MESSAGES: Readonly<Record<UpgradeErrorCode, string>> = {
   upgrade_authority_malformed: "A stored value the authority reset depends on is malformed, of an unknown kind or status, or cannot advance; no plan was written.",
   upgrade_authority_unexpected: "Grants of the new model are stored although the upgrade is needed; no plan was written.",
   upgrade_operator_collision: "A principal already holds the reserved operator ID; it is never converted or replaced. Nothing was written. Keep the database, its witness and backups; resolve the conflict through a reviewed migration of that principal before the fence or the upgrade can continue.",
+  upgrade_account_id_unsupported: "An account's ID cannot be used by the account operations, which accept 1 to 160 characters of ASCII letters, digits, '.', '_', ':' and '-', beginning with a letter or digit. No account was renamed, dropped or changed, and no plan was written. Keep the database, its witness and backups; resolve those accounts through a reviewed migration before the upgrade can continue.",
   upgrade_required: "This database requires an explicit offline upgrade before ordinary access.",
   upgrade_intermediate_schema: "The database was completed at an unreleased intermediate schema; it is disposable and is not upgraded. Nothing was read or written.",
 };
@@ -255,7 +261,8 @@ export interface UpgradeActKind<Payload = unknown> {
  *   refusal (a stop or an invalid decision). `prior` is the act list of an
  *   earlier plan whose generated values may be reused; with `fresh` false
  *   nothing may be generated, so a replay of a plan reproduces it or refuses.
- * - `describe` gives the operator's lines from the acts and the review; it
+ * - `describe` gives the operator's lines from the acts and the review at
+ *   the plan's target (a later step may change what a line can promise); it
  *   carries no secret.
  */
 export interface UpgradeActDomain<Decisions = unknown, Review = unknown> {
@@ -267,5 +274,5 @@ export interface UpgradeActDomain<Decisions = unknown, Review = unknown> {
   readonly kinds: ReadonlyArray<UpgradeActKind>;
   normalise(input: Record<string, unknown>): Decisions;
   propose(database: Database.Database, context: UpgradeProposalContext, decisions: Decisions, prior: readonly UpgradeAct[] | null, fresh: boolean): { acts: UpgradeAct[]; review: Review };
-  describe(acts: readonly UpgradeAct[], review: Review): string[];
+  describe(acts: readonly UpgradeAct[], review: Review, target: number): string[];
 }

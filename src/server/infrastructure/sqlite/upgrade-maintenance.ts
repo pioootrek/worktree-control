@@ -22,6 +22,8 @@ import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import { refuseOperatorCollision } from "./operator-upgrade-acts";
+import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
+import { refuseUnsupportedAccountIds } from "./account-upgrade-acts";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
@@ -228,6 +230,8 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     refuseIntermediate(status);
     // Step 56: a principal holding the reserved operator ID stops the plan before anything is proposed or written.
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
+    // Step 57: an account ID the account operations cannot use (an owner's included, which becomes a human account) stops the plan the same way.
+    if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
     const header = {
       kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
@@ -323,6 +327,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     refuseIntermediate(status);
     // Before the plan, the backup or the witness: the same refusal as at inspect, nothing changed.
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
+    if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
     try { SecurityFence.assertOwnerContinuity(path, owner.database); } catch { throw new UpgradeError("upgrade_owner_changed", "auth fence resume", false, "fenced"); }
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");

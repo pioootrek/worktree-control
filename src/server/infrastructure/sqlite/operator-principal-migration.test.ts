@@ -20,6 +20,7 @@ import { inspectSchema } from "./schema-inspection";
 import { schemaTriggersAt, securityTriggersAt, SECURITY_COVERAGE, STEP_TRIGGERS } from "./security-coverage";
 import { structuralSteps, upgradeTarget } from "./upgrade-plan";
 import { rewindOperatorPrincipal } from "./fixtures/schema-rewind";
+import { seedLegacyOwner } from "./fixtures/legacy-identity";
 
 /**
  * Step 56 (S2-1): the reserved local operator author. The step's metadata and
@@ -435,8 +436,7 @@ describe("schema step 56: the reserved operator author", () => {
       ["savePrincipal (agent with the reserved ID)", () => identity.savePrincipal({ id: "operator", kind: "agent", status: "active" }, "local-cli")],
       ["savePrincipal (the reserved author)", () => identity.savePrincipal({ id: "operator", kind: "operator", status: "active" } as unknown as Principal, "local-cli")],
       ["savePrincipal (another ID with the reserved kind)", () => identity.savePrincipal({ id: "agent-9", kind: "operator", status: "active" } as unknown as Principal, "local-cli")],
-      ["createFirstOwnerPrincipal", () => identity.createFirstOwnerPrincipal({ id: "operator", kind: "owner", status: "active" }, "local-cli")],
-      ["createFirstOwner", () => identity.createFirstOwner({ id: "operator", kind: "owner", status: "active" }, { ...credential, kind: "owner_session" }, "local-cli")],
+      // The first-owner writers were retired with owner principals (D3-1a): no product writer can create an owner at all.
       ["saveCredential", () => identity.saveCredential(credential, "local-cli")],
       ["saveKnowledgeProjectGrant", () => identity.saveKnowledgeProjectGrant({ principalId: "operator" } as unknown as KnowledgeProjectGrant, "local-cli")],
       ["saveKnowledgeRoleBinding", () => identity.saveKnowledgeRoleBinding({ principalId: "operator", projectId: "project-a", role: "operator" } as unknown as KnowledgeRoleBinding, 0, "local-cli")],
@@ -466,8 +466,8 @@ describe("schema step 56: the reserved operator author", () => {
     const identity = new IdentityQueries(database), remote = new RemoteVerificationQueries(database);
     const credential = (id: string, principalId: string, kind: CredentialAuthenticationRecord["kind"], hash: string) => ({ id, principalId, kind, label: "x", tokenPrefix: "wtc_x", verifierHash: hash.repeat(64),
       status: "active", expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null }) as CredentialAuthenticationRecord;
-    // The first owner and its session credential, the credential called by the reserved ID.
-    expect(identity.createFirstOwner({ id: "owner-1", kind: "owner", status: "active" }, credential("operator", "owner-1", "owner_session", "d"), "local-cli")).toBe(true);
+    // The first owner and its session credential, the credential called by the reserved ID, as the retired bootstrap wrote them (test-only legacy seed).
+    expect(seedLegacyOwner(database, { principalId: "owner-1", credentialId: "operator", at: AT })).toMatchObject({ principalId: "owner-1", credentialId: "operator" });
     identity.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-cli");
     identity.saveCredential(credential("credential-operator", "agent-1", "agent_token", "e"), "local-cli");
     expect(database.prepare("SELECT id,principal_id FROM principal_credentials ORDER BY id").all())

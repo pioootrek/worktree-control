@@ -1,5 +1,6 @@
 // test-tier: heavy (durable SQLite migrations)
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { LEGACY_INSTALLATION_ACTOR, TRUSTED_INSTALLATION, legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwnerRecovery } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity, openProtectedUpgradeFixture } from "./fixtures/protected-security";
 import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -144,8 +145,9 @@ describe("provider session history migration 39", () => {
   it("round-trips provider history through full backup/restore and authorized logical export/import", async () => {
     const f = genuine38();
     establishFixtureSecurity(f.path);
-    const store = openStoreAt49(f.path), identity = new IdentityService(store);
-    const owner = identity.recoverOwnerSession(), actor = identity.authenticateBearer(owner.token);
+    // The released owner recovers a session (test-only legacy seed of the retired recovery) and writes as it, with its owner-session provenance.
+    const store = openStoreAt49(f.path), session = seedLegacyOwnerRecovery(ownedFixtureDatabase(store)), actor = legacyOwnerActor(session);
+    const identity = legacyOwnerAuthority(identityFor(store), session);
     const knowledge = new KnowledgeService(store, identity);
     const task = knowledge.createTask("kept", { title: "New", description: "Kept" }, { idempotencyKey: "new" }, actor);
     // The real-provider suite writes this method through the public application; here verify persistence formats.
@@ -154,9 +156,8 @@ describe("provider session history migration 39", () => {
     const reopened = openStoreAt49(f.path), backup = join(f.root, "new-backup");
     const exported = join(f.root, "logical-export");
     try {
-      const current = identityFor(reopened);
-      current.setKnowledgeGrant({ principalId: actor.principalId, projectId: "kept", permissions: ["knowledge:read", "knowledge:write", "knowledge:export", "attachments:read"] }, actor);
-      exportKnowledgeProject(reopened, current, "kept", exported, join(f.root, "attachments"), actor, { applicationVersion: "test" });
+      // The owner session held every Knowledge permission, export included, without a grant row.
+      exportKnowledgeProject(reopened, legacyOwnerAuthority(identityFor(reopened), session), "kept", exported, join(f.root, "attachments"), actor, { applicationVersion: "test" });
       await createControllerBackup(reopened, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { reopened.close(); }
     const restoredPath = join(f.root, "restored39", "state.sqlite3");
@@ -167,17 +168,17 @@ describe("provider session history migration 39", () => {
       expect(restored.schemaVersion()).toBe(57);
       expect(restored.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { restored.close(); }
-    // The importing installation's actor is an owner session: it is created at 56, the last schema with owners (step 57 retired them).
+    // The importing installation is at 56, the last schema whose principals may be owners (step 57 retired them); its installation actor imports.
     createFencedDatabase(join(f.root, "logical.sqlite3"), 56);
     const target = openStoreAt(join(f.root, "logical.sqlite3"), 56);
     try {
-      const targetIdentity = identityFor(target), token = targetIdentity.bootstrapOwnerSession();
-      // Logical import requires explicit existing historical IDs and creates no identities or grants.
-      target.savePrincipal({ id: "owner", kind: "owner", status: "revoked" }, "fixture");
+      const targetIdentity = identityFor(target);
+      // Logical import requires explicit existing historical IDs and creates no identities or grants. The owner row is written as a released build left it.
+      ownedFixtureDatabase(target).prepare("INSERT INTO remote_principals(id,kind,status) VALUES('owner','owner','revoked')").run();
       target.savePrincipal({ id: "agent", kind: "agent", status: "revoked" }, "fixture");
-      importKnowledgeProject(target, targetIdentity, exported, join(f.root, "target-attachments"), targetIdentity.authenticateBearer(token.token));
+      importKnowledgeProject(target, targetIdentity, exported, join(f.root, "target-attachments"), LEGACY_INSTALLATION_ACTOR);
       expect(target.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { target.close(); }
   });
 });
-const identityFor = (store: SqliteStateStore) => new IdentityService(store);
+const identityFor = (store: SqliteStateStore) => new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION);

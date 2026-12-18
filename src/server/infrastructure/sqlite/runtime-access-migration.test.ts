@@ -1,4 +1,5 @@
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -23,17 +24,17 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "runtime-access-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const ownerToken = identity.bootstrapOwnerSession().token;
-  const owner = identity.authenticateBearer(ownerToken);
+  // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
+  const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
+  const owner = LEGACY_INSTALLATION_ACTOR;
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3501, executable: "pnpm", args: ["run", "dev"] });
-  const agent = identity.createAgent(owner);
+  const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
   const generic = identity.issueAgentToken({ principalId: agent.id, label: "generic" }, owner).token;
   const lease = store.acquireReservation({
     projectId: project.id, worktreePath: "/code/kept", kind: "agent", owner: "agent:mcp:legacy", reason: "legacy",
     ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("legacy-secret"), idempotencyKey: "legacy",
   });
-  return { root, path, store, identity, owner, ownerToken, project, agent, generic, lease };
+  return { root, path, store, identity, owner, project, agent, generic, lease };
 }
 
 /** Recreates the exact version-35 shape: no runtime tables and no lease binding columns. */

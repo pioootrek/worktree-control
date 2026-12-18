@@ -1,10 +1,11 @@
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { accountId as operationsAccountId } from "@/shared/contracts/operations";
 import { schemaTarget } from "./migration-registry";
 import { OWNER_CONTINUITY_LIMIT, OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerIdentityOf, readOwnerIdentity } from "./owner-continuity-migration";
 import {
-  canonicalJson, escapeDisplay, FindingList, UPGRADE_FINDINGS_LIMIT, UpgradeError,
-  type UpgradeAct, type UpgradeActContext, type UpgradeActDomain, type UpgradeActKind, type UpgradeProposalContext,
+  canonicalJson, escapeDisplay, FindingList, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, UPGRADE_FINDINGS_LIMIT, UpgradeError,
+  type UpgradeAct, type UpgradeActContext, type UpgradeActDomain, type UpgradeActKind, type UpgradeProposalContext, type UpgradeState,
 } from "./upgrade-contract";
 
 /**
@@ -13,7 +14,14 @@ import {
  * human accounts, once, with the security fence's owner identity carried by
  * the continuity record of step 57 (`owner-continuity-migration.ts`).
  *
- * The domain takes no decision. Its proposal reads the principals of kind
+ * The domain takes no decision. Its proposal first refuses, as
+ * `upgrade_account_id_unsupported`, every account (a principal of kind
+ * `owner`, `human` or `agent`) whose ID the account operations cannot
+ * represent ({@link unsupportedAccountIds}): after the upgrade such an account
+ * could not be listed, read, disabled or signed in, and one row would make
+ * every `account.list` page fail. Nothing is renamed, dropped or changed; the
+ * refusal comes before any plan is written and, through the whole-plan
+ * validation, before the backup. It then reads the principals of kind
  * `owner` in SQLite's `ORDER BY id` order (the order the fence's identity has
  * always used) and, from 57, the continuity record:
  * - no record: one act, `convert_owners`, whose payload binds every owner by
@@ -29,7 +37,10 @@ import {
  * - the record already present (a converted database whose marker a
  *   quarantine set to pending): no act. Nothing is converted again and no
  *   admin grant is derived from the record: after a quarantine deleted every
- *   grant, the next upgrade grants none, because no owner exists any more;
+ *   grant, the next upgrade grants none, because no owner exists any more.
+ *   The review tells an earlier conversion (`recorded`) from the empty
+ *   record of an installation created at 57 (`fresh`), which never had an
+ *   owner;
  * - any owner principal beside the record, a member without one, or a record
  *   that does not match its members: `upgrade_authority_malformed` before any
  *   plan is written.
@@ -41,9 +52,58 @@ import {
 function gate(): void {
   try { schemaTarget(OWNER_CONTINUITY_VERSION); } catch { throw new UpgradeError("upgrade_unsupported", "none"); }
 }
-/** The ID rule of a member and of `account_grants.account_id`. */
-function accountId(value: unknown): value is string {
+/** The bounded ID rule of step 57's member column and of `account_grants.account_id`: what the tables can store. */
+function storableId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\u0000") && Buffer.byteLength(value, "utf8") <= 640 && [...value].length <= 160;
+}
+/** The account ID of the account operations (`shared/contracts/operations.ts`), a strict subset of {@link storableId}. */
+export function representableAccountId(value: unknown): value is string {
+  try { operationsAccountId(value); return true; } catch { return false; }
+}
+
+/** The principal kinds the account operations list and read: `owner` rows become `human` at the conversion. */
+export const ACCOUNT_KINDS = Object.freeze(["owner", "human", "agent"] as const);
+/**
+ * {@link representableAccountId} in SQL, over the column `id`: stored as
+ * text, 1 to 160 bytes, no NUL byte, a first character in [A-Za-z0-9] and no
+ * character outside [A-Za-z0-9._:-]. Without a NUL byte GLOB reads the whole
+ * value, and a value of those ASCII characters has as many characters as
+ * bytes, so a row passes here exactly when its ID passes the operations'
+ * pattern; `account-id-grammar` tests pin the agreement on the edge cases.
+ */
+const REPRESENTABLE_SQL = "typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 160 AND instr(CAST(id AS BLOB),X'00')=0"
+  + " AND id GLOB '[A-Za-z0-9]*' AND NOT id GLOB '*[^A-Za-z0-9._:-]*'";
+const UNSUPPORTED_WHERE = `kind IN (${ACCOUNT_KINDS.map(kind => `'${kind}'`).join(",")}) AND NOT (${REPRESENTABLE_SQL})`;
+const KIND_TEXT: Readonly<Record<string, string>> = { owner: "owner account, a human account after the upgrade,", human: "human account", agent: "agent account" };
+
+/**
+ * Every account whose ID the account operations cannot represent, as
+ * findings (the first {@link UPGRADE_FINDINGS_LIMIT} in `ORDER BY id` order,
+ * all counted). One indexed pass in SQLite; JavaScript checks only the rows
+ * returned, against the operations' own function, and fails closed on a
+ * disagreement. Read-only.
+ */
+export function unsupportedAccountIds(database: Database.Database): FindingList {
+  const found = new FindingList();
+  const rows = database.prepare(`SELECT id,kind FROM remote_principals WHERE ${UNSUPPORTED_WHERE} ORDER BY id LIMIT ${UPGRADE_FINDINGS_LIMIT + 1}`).all() as Array<{ id: unknown; kind: string }>;
+  for (const row of rows.slice(0, UPGRADE_FINDINGS_LIMIT)) {
+    if (representableAccountId(row.id)) throw new Error("The account ID rule of the upgrade disagrees with the account operations.");
+    found.add("remote_principals", escapeDisplay(row.id) ?? `<${typeof row.id}>`,
+      `the ${KIND_TEXT[row.kind] ?? "account"} has an ID the account operations cannot use; it is never renamed, dropped or changed`);
+  }
+  if (rows.length > UPGRADE_FINDINGS_LIMIT) found.more((database.prepare(`SELECT count(*) FROM remote_principals WHERE ${UNSUPPORTED_WHERE}`).pluck().get() as number) - UPGRADE_FINDINGS_LIMIT);
+  return found;
+}
+/**
+ * Refuses, before any plan, backup or write, every account ID the account
+ * operations cannot represent, as `upgrade_account_id_unsupported` with the
+ * accounts named (bounded) and {@link UNSUPPORTED_ACCOUNT_ID_NEXT_STEP}. The
+ * upgrade's inspect and apply call it at targets from 57 before the plan; the
+ * proposal calls it again, so a plan never validates over such an account.
+ */
+export function refuseUnsupportedAccountIds(database: Database.Database, state?: UpgradeState): void {
+  const found = unsupportedAccountIds(database);
+  if (found.count > 0) throw new UpgradeError("upgrade_account_id_unsupported", UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, false, state, found.details());
 }
 
 const decisionsSchema = z.object({}).strict();
@@ -59,20 +119,28 @@ export function normaliseAccountDecisions(input: Record<string, unknown>): Accou
 }
 
 export const CONVERT_OWNERS = "convert_owners";
-const owner = z.object({ id: z.string().refine(accountId), status: z.enum(["active", "revoked"]) }).strict();
-const convertPayload = z.object({ owners: z.array(owner).max(OWNER_CONTINUITY_LIMIT), admin: z.string().refine(accountId).nullable() }).strict();
+const owner = z.object({ id: z.string().refine(representableAccountId), status: z.enum(["active", "revoked"]) }).strict();
+const convertPayload = z.object({ owners: z.array(owner).max(OWNER_CONTINUITY_LIMIT), admin: z.string().refine(representableAccountId).nullable() }).strict();
 export type ConvertOwnersPayload = z.infer<typeof convertPayload>;
 const sessions = z.object({ active: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), revoked: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).strict();
 const reviewSchema = z.object({
-  /** `convert`: this plan converts the owners listed; `recorded`: an earlier upgrade converted the members listed. */
-  conversion: z.enum(["convert", "recorded"]),
-  /** The owners converted (their status now), or the recorded members (their status when converted), in `ORDER BY id` order. */
+  /**
+   * `convert`: this plan converts the owners listed; `recorded`: an earlier
+   * upgrade converted the members listed; `fresh`: the installation was
+   * created at 57 and its record names no owner.
+   */
+  conversion: z.enum(["convert", "recorded", "fresh"]),
+  /** The owners converted (their status now), or the recorded members (their status when converted), in `ORDER BY id` order; none when fresh. */
   owners: z.array(owner).max(OWNER_CONTINUITY_LIMIT),
   admin: z.union([
-    z.object({ decision: z.literal("grant"), accountId: z.string().refine(accountId) }).strict(),
+    z.object({ decision: z.literal("grant"), accountId: z.string().refine(representableAccountId) }).strict(),
     z.object({ decision: z.literal("none"), reason: z.enum(["no_owner", "owner_not_active", "several_owners", "already_converted"]) }).strict(),
   ]),
-  /** Owner sessions as stored before the plan: every one ends revoked and stays as history. */
+  /**
+   * Owner-session credentials as stored before the plan: the authority reset
+   * revokes the active ones; every one stays as revoked history and none is
+   * accepted or issued again.
+   */
   ownerSessions: sessions,
 }).strict();
 export type AccountReview = z.infer<typeof reviewSchema>;
@@ -110,11 +178,13 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
   }
   const malformed = new FindingList();
   for (const row of rows) {
-    if (!accountId(row.id) || (row.status !== "active" && row.status !== "revoked")) {
+    if (!storableId(row.id) || (row.status !== "active" && row.status !== "revoked")) {
       malformed.add("remote_principals", escapeDisplay(row.id) ?? `<${typeof row.id}>`, "an owner's ID or status cannot be kept by a human account");
     }
   }
   malformed.raise("upgrade_authority_malformed");
+  // Every account, not only the owners: a human or agent ID outside the operations' grammar blocks the listing as well.
+  refuseUnsupportedAccountIds(database);
   const list = rows as Array<{ id: string; status: "active" | "revoked" }>;
   const stored = ownerSessions(database);
   // Below step 57 neither table exists; from 57 (inside the schema transaction, or a pending database already at 57) both do.
@@ -133,6 +203,10 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
     try { readOwnerIdentity(database); } catch (error) { if (!(error instanceof OwnerContinuityError)) throw error; consistent = false; }
     if (!consistent && list.length === 0) refused.add("owner_continuity", "1", "the recorded owner conversion does not match its converted accounts");
     refused.raise("upgrade_authority_malformed");
+    // Consistent: a fresh record names no member, an upgrade's record its members.
+    if (database.prepare("SELECT origin FROM owner_continuity").pluck().get() === "fresh") {
+      return { acts: [], review: { conversion: "fresh", owners: [], admin: { decision: "none", reason: "no_owner" }, ownerSessions: stored } };
+    }
     return { acts: [], review: { conversion: "recorded", owners: members, admin: { decision: "none", reason: "already_converted" }, ownerSessions: stored } };
   }
   if (members.length > 0) {
@@ -182,20 +256,35 @@ const kinds: ReadonlyArray<UpgradeActKind> = Object.freeze([
 
 const ident = (value: string) => escapeDisplay(value) ?? "";
 const list = (entries: AccountReview["owners"]) => entries.length === 0 ? "none" : entries.map(entry => `${ident(entry.id)} (${entry.status})`).join(", ");
+const NO_ADMIN: Readonly<Record<string, string>> = {
+  no_owner: "no owner principal exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one owner principal exists",
+};
+/** The record never grants: stated for every database that already holds one. */
+export const ACCOUNT_RECORD_GRANTS_NOTHING = "No admin grant is derived from that record: an installation without an admin gets its first admin from the local operator.";
 /** The operator's lines for the act and its review. */
 export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountReview): string[] {
+  const sessions = review.ownerSessions;
+  if (review.conversion === "fresh") {
+    return [
+      "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.",
+      ACCOUNT_RECORD_GRANTS_NOTHING,
+    ];
+  }
   if (review.conversion === "recorded") {
     return [
       `Owner accounts were converted to human accounts by an earlier upgrade: ${list(review.owners)}. Nothing is converted again.`,
-      "No admin grant is derived from that record: an installation without an admin gets its first admin from the local operator.",
+      sessions.active === 0
+        ? `Owner-session credentials: ${sessions.revoked} stored, every one revoked and kept as history; none is accepted or issued again.`
+        : `Owner-session credentials: ${sessions.active} active and ${sessions.revoked} revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again.`,
+      ACCOUNT_RECORD_GRANTS_NOTHING,
     ];
   }
   return [
     `Convert every owner principal to an ordinary human account, keeping its ID, status, history, provider mapping, password and factors: ${list(review.owners)}.`,
-    `Owner sessions: ${review.ownerSessions.active} active and ${review.ownerSessions.revoked} revoked before the plan; all end revoked and stay readable as history. No owner principal or owner session exists afterwards.`,
+    `Owner-session credentials: ${sessions.active} active and ${sessions.revoked} revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again: a former owner signs in as a human account through the authentication provider. No principal of kind owner remains.`,
     review.admin.decision === "grant"
-      ? `The single active former owner ${ident(review.admin.accountId)} keeps the installation admin grant written by this plan.`
-      : "No former owner holds admin after the upgrade; the local operator creates the first admin.",
+      ? `The single active former owner ${ident(review.admin.accountId)} holds the installation admin grant this plan writes.`
+      : `No former owner holds admin after the upgrade (${review.admin.reason === "already_converted" ? "already converted" : NO_ADMIN[review.admin.reason]}); the local operator creates the first admin.`,
     "The security fence's owner identity is recorded once from these IDs. The record never grants a right, and no later upgrade or quarantine grants one from it.",
   ];
 }
