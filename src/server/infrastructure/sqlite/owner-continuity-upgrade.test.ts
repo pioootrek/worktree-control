@@ -85,6 +85,9 @@ function seed(owners: readonly Owner[]): string {
     ${first ? `INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,created_at,revoked_at) VALUES
       ('session-active','${first}','owner_session','Owner','wts_a','${"a".repeat(64)}','active','${AT}',NULL),
       ('session-revoked','${first}','owner_session','Owner','wts_b','${"b".repeat(64)}','revoked','${AT}','${AT}');
+    INSERT INTO authentication_ba_user(id,name,email,emailVerified,createdAt,updatedAt,twoFactorEnabled) VALUES('subject-1','Owner','owner@fixture.invalid',0,'now','now',1);
+    INSERT INTO authentication_ba_account(id,accountId,providerId,userId,password,accessToken,createdAt,updatedAt) VALUES('account-1','subject-1','credential','subject-1','password-hash','access','now','now');
+    INSERT INTO authentication_ba_two_factor(id,secret,backupCodes,userId,verified) VALUES('factor-1','ciphertext','codes','subject-1',1);
     INSERT INTO authentication_provider_subjects(provider_id,subject,principal_id,status,linked_at,revoked_at) VALUES('better-auth','subject-1','${first}','active','${AT}',NULL);
     INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');
     INSERT INTO knowledge_history(id,project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
@@ -98,7 +101,9 @@ const continuity = (paths: AppPaths) => raw(paths, database => ({
   members: database.prepare("SELECT principal_id,source_status FROM owner_continuity_members ORDER BY principal_id").all(),
 }));
 const sessions = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT id,principal_id,status,revoked_at IS NOT NULL AS revoked FROM principal_credentials WHERE kind='owner_session' ORDER BY id").all());
-const mappings = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT provider_id,subject,principal_id FROM authentication_provider_subjects ORDER BY subject").all());
+/** The provider mapping with the password and the second factor of its user, which the conversion keeps. */
+const mappings = (paths: AppPaths) => raw(paths, database => database.prepare(`SELECT s.provider_id,s.subject,s.principal_id,a.password,f.secret FROM authentication_provider_subjects s
+  LEFT JOIN authentication_ba_account a ON a.userId=s.subject LEFT JOIN authentication_ba_two_factor f ON f.userId=s.subject ORDER BY s.subject`).all());
 const ownerHistory = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT id,principal_id,authentication_method FROM knowledge_history WHERE authentication_method='owner_session' ORDER BY id").all());
 const markerState = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT state FROM upgrade_marker").pluck().get());
 const identity = (paths: AppPaths) => raw(paths, readOwnerIdentity);
@@ -128,6 +133,7 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     // IDs, rowids, statuses, mappings and history kept; only the kind changed.
     expect(principals(paths)).toEqual(converted(before.principals));
     expect(mappings(paths)).toEqual(before.mappings);
+    if (owners.length) expect(before.mappings).toEqual([{ provider_id: "better-auth", subject: "subject-1", principal_id: owners[0].id, password: "password-hash", secret: "ciphertext" }]);
     expect(ownerHistory(paths)).toEqual(before.history);
     expect(sessions(paths)).toEqual(owners.length ? [
       { id: "session-active", principal_id: owners[0].id, status: "revoked", revoked: 1 }, { id: "session-revoked", principal_id: owners[0].id, status: "revoked", revoked: 1 }] : []);
