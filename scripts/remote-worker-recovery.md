@@ -1,9 +1,21 @@
 # Full CLI crash and reboot acceptance
 
-**Do not run this procedure on the D3-1a integration build.** It depends on
-an owner session for worker recovery. That session has been retired and
-both inspection and reconciliation are unavailable pending D3-12. The
-procedure deliberately leaves an uncertain worker installation on disk.
+## Schema 57 integration build
+
+Only the local Linux crash test applies to D3-1a. Use the managed build and
+`node:test:integration:remote-recovery` presets described below, with fresh
+synthetic broker and worker installations. The installation token provisions
+the worker. A scoped agent submits the request. The test checks broker replay,
+worker quarantine and refusal of both recovery commands. While the worker is
+stopped, the fixture holds the controller lock and reads the journal through
+the inspection connection to verify that the refusals leave it unchanged.
+
+The worker's private directory stays on disk with an uncertain receipt.
+**Do not use it for the reboot continuation.** That procedure requires an
+owner session. After [owner sessions are retired](../docs/authentication.md#retire-owner-sessions-integration-branch),
+both CLI inspection and reconciliation remain unavailable pending D3-12.
+
+## Historical baseline and results
 
 This runbook covers the recovery gate in
 [the remote verification plan](../docs/remote-verification-plan.md). Its baseline
