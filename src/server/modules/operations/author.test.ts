@@ -30,7 +30,7 @@ describe("trusted author projection", () => {
       expect(outcome(() => trustedAuthor(authority({ kind: "operator", via: "offline" }, mode, "offline"))), mode)
         .toEqual({ principalId: OPERATOR_PRINCIPAL_ID, method: "local_lock", kinds: ["operator"] });
       expect(outcome(() => trustedAuthor(authority({ kind: "human", accountId: "ada" as AccountId }, mode, "api"))))
-        .toEqual({ principalId: "ada", method: "provider_session", kinds: ["owner", "human"] });
+        .toEqual({ principalId: "ada", method: "provider_session", kinds: ["human"] });
       expect(outcome(() => trustedAuthor(authority({ kind: "agent", accountId: "bot" as AccountId }, mode, "mcp"))))
         .toEqual({ principalId: "bot", method: "agent_token", kinds: ["agent"] });
     }
@@ -70,7 +70,10 @@ describe("trusted author projection", () => {
       { status: "active" }, Object.create({ kind: "operator", status: "active" }), Object.defineProperty({ status: "active" }, "kind", { get: () => "operator", enumerable: true })];
     for (const row of rows) expect(() => verifyAuthorRow(operator, row)).toThrowError(expect.objectContaining({ category: "internal", reason: "author_unverified" }));
     const human = trustedAuthor(authority({ kind: "human", accountId: "olive" as AccountId }, "better-auth", "api"));
-    expect(() => verifyAuthorRow(human, { kind: "owner", status: "active" })).not.toThrow();
+    expect(() => verifyAuthorRow(human, { kind: "human", status: "active" })).not.toThrow();
+    // Owner principals are retired at schema 57: a stored owner row fails closed.
+    expect(() => verifyAuthorRow(human, { kind: "owner", status: "active" })).toThrowError(expect.objectContaining({ category: "internal", reason: "author_unverified" }));
+    expect(() => verifyAuthorRow(human, { kind: "human", status: "revoked" })).toThrow();
     expect(() => verifyAuthorRow(human, { kind: "operator", status: "active" })).toThrow();
   });
 });

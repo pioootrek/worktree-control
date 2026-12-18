@@ -9,27 +9,28 @@ import { ProcessManager } from "@/server/process-manager";
 import { DevVaultService, Ed25519DevVaultOwnerVerifier } from "@/server/modules/dev-vault";
 import type { ProviderSqliteConnection } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { Client, loadProof, OWNER_EMAIL, OWNER_PASSWORD } from "./fixture";
+import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, strictProof } from "./strict-fixture";
+import { seedHumanKnowledge, seedKnowledgeProject, seedToken, seedWorker } from "./account-seeds";
 
 afterEach(cleanupStrictRoots);
 let ip = 100;
 async function fixture(faults: ProofFaultInjection = {}, options = {}, clock?: () => string) {
   const f = await strictProof(faults, options);
-  const { subject } = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL,
-    name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+  const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL,
+    name: "Human", password: HUMAN_PASSWORD, actor: "test" });
   const client = new Client(f.runtime, `198.51.100.${ip++}`);
   expect((await client.signIn()).status).toBe(200);
   const evidence = (await client.resolve())!;
   const actor = (await f.runtime.authenticate(new Headers({ cookie: client.cookieHeader() })))!;
   expect(actor).not.toBeNull();
   const identity = new IdentityService(f.store, clock, undefined, undefined, undefined, f.store, f.runtime);
-  const project = await f.run(() => f.identity.createKnowledgeProject({ name: "Granted" }, f.ownerActor));
+  const project = await f.run(() => seedKnowledgeProject(f.store, "Granted"));
   const changed = vi.fn();
   const knowledge = new KnowledgeService(f.store, identity, undefined, undefined, changed);
   const app = new ProviderKnowledgeApplication(f.store.admission, identity, knowledge);
-  const grant = () => f.run(() => f.identity.setKnowledgeGrant({ principalId: actor.principalId, projectId: project.id,
-    permissions: ["knowledge:read", "knowledge:write", "knowledge:approve", "knowledge:export"] }, f.ownerActor));
+  // A human's membership: the grant and its role binding, written together. Humans hold read/write at most.
+  const grant = () => f.run(() => seedHumanKnowledge(f.store, actor.principalId, project.id, ["knowledge:read", "knowledge:write"]));
   return { ...f, subject, client, sessionId: evidence.session.sessionId, actor, identity, project, changed, knowledge, app, grant };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -102,38 +103,36 @@ describe("runtime-issued provider-session Knowledge application", () => {
       await denied(f.app.execute({ operation: "approve_memory", input: { projectId: f.project.id,
         memoryId: "unavailable", expectedRevision: 1, idempotencyKey: "approval" } }, f.actor), "knowledge_forbidden");
       const result = await f.app.execute(write(f), f.actor);
-      expect(result).toMatchObject({ replayed: false, value: { createdBy: f.owner.principalId } });
+      expect(result).toMatchObject({ replayed: false, value: { createdBy: f.human.principalId } });
       expect(await f.app.execute(write(f), f.actor)).toMatchObject({ replayed: true });
       expect(f.changed).toHaveBeenCalledTimes(1);
       const metadata = await f.app.describeIdentity(f.actor);
-      expect(metadata).toMatchObject({ principal: { id: f.owner.principalId, kind: "owner" }, credential: null });
+      expect(metadata).toMatchObject({ principal: { id: f.human.principalId, kind: "human" }, credential: null });
       expect(metadata.knowledgeGrants[0]?.permissions).not.toContain("knowledge:approve");
       const history = await f.app.execute({ operation: "history", input: { projectId: f.project.id,
         recordKind: "task", recordId: (result as { value: { id: string } }).value.id } }, f.actor);
-      expect(history).toMatchObject({ items: [expect.objectContaining({ principalId: f.owner.principalId, authenticationMethod: "provider_session" })] });
+      expect(history).toMatchObject({ items: [expect.objectContaining({ principalId: f.human.principalId, authenticationMethod: "provider_session" })] });
       const publicData = JSON.stringify({ metadata, history, actor: f.actor, logs: f.evidence.logs });
-      for (const secret of [OWNER_EMAIL, OWNER_PASSWORD, f.client.cookieHeader(), f.sessionId, f.subject]) expect(publicData).not.toContain(secret);
+      for (const secret of [HUMAN_EMAIL, HUMAN_PASSWORD, f.client.cookieHeader(), f.sessionId, f.subject]) expect(publicData).not.toContain(secret);
       expect(Object.isFrozen(f.actor)).toBe(true);
       expect(f.actor.credentialId).toBeNull();
     } finally { await closeStrictProof(f); }
   });
 
-  it("keeps project and role ceilings and privileged approval separate from the mapped owner", async () => {
+  it("keeps project and role ceilings and privileged approval separate from the mapped human", async () => {
     const f = await fixture();
     try {
       await f.grant();
-      const other = await f.run(() => f.identity.createKnowledgeProject({ name: "Other" }, f.ownerActor));
+      const other = await f.run(() => seedKnowledgeProject(f.store, "Other"));
       await denied(f.app.execute({ operation: "tasks", input: { projectId: other.id } }, f.actor), "knowledge_forbidden");
-      await f.run(() => f.identity.setKnowledgeRole({ principalId: f.actor.principalId, projectId: f.project.id,
-        role: "reader", expectedRevision: 0 }, f.ownerActor));
+      await f.run(() => seedHumanKnowledge(f.store, f.actor.principalId, f.project.id, ["knowledge:read", "knowledge:write"], "reader"));
       expect(await f.app.execute(read(f), f.actor)).toMatchObject({ items: [] });
       await denied(f.app.execute(write(f), f.actor), "knowledge_forbidden");
       await f.run(() => {
         expect(() => f.identity.authorizeKnowledge(f.actor, f.project.id, "knowledge:approve")).toThrow(expect.objectContaining({ code: "knowledge_forbidden" }));
         for (const operation of [
-          () => f.identity.createAgent(f.actor),
           () => f.identity.issueAgentToken({ principalId: "missing", label: "forbidden" }, f.actor),
-          () => f.identity.renewOwnerSession({}, f.actor),
+          () => f.identity.createWorker(f.actor),
           () => f.identity.setRuntimeDelegation({}, f.actor),
           () => f.identity.issueRuntimeCredential({}, f.actor),
         ]) expect(operation).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
@@ -145,10 +144,13 @@ describe("runtime-issued provider-session Knowledge application", () => {
       expect(verifier.verify(command, f.actor, { issuedAt: new Date().toISOString(), signature: "invalid" }, new Date().toISOString())).toBe("invalid");
       const vault = new DevVaultService(f.store.devVault, { key: () => Buffer.alloc(32) }, f.identity, { verify: () => "valid" });
       await expect(f.run(() => vault.execute({ command }, f.actor))).rejects.toMatchObject({ code: "vault_denied" });
-      // Account mode and compatibility transports gain no session-cookie path.
-      expect(await f.run(() => resolveControllerAuthentication({ authentication: { mode: () => "better-auth",
-        authenticateInstallation: () => null, anonymousInstallation: () => null }, identity: f.identity },
-      { bearer: f.owner.token, legacySecretValid: () => true }))).toBeNull();
+      // Account mode and compatibility transports gain no session-cookie path, and a non-agent bearer stays refused.
+      const worker = await f.run(() => seedToken(f.store, seedWorker(f.store), "worker_token"));
+      for (const bearer of [f.client.cookieHeader(), worker.token]) {
+        expect(await f.run(() => resolveControllerAuthentication({ authentication: { mode: () => "better-auth",
+          authenticateInstallation: () => null, anonymousInstallation: () => null }, identity: f.identity },
+        { bearer, legacySecretValid: () => true }))).toBeNull();
+      }
     } finally { await closeStrictProof(f); }
   });
 
@@ -203,13 +205,13 @@ describe("runtime-issued provider-session Knowledge application", () => {
       const hold = await fence(f);
       let revocation: Promise<unknown>;
       if (kind === "session") revocation = f.runtime.revokeSession(f.sessionId);
-      else if (kind === "all") revocation = f.runtime.revokePrincipalSessions(f.owner.principalId);
-      else if (kind === "recovery") revocation = f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: "fixture-recovered-password-2", actor: "local-test" });
+      else if (kind === "all") revocation = f.runtime.revokePrincipalSessions(f.human.principalId);
+      else if (kind === "recovery") revocation = f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: "fixture-recovered-password-2", actor: "local-test" });
       else if (kind === "signout") revocation = f.client.call("/sign-out");
       else {
         // Reset delivery and its request are library operations, queued before the application.
         revocation = (async () => {
-          await f.client.call("/request-password-reset", { body: { email: OWNER_EMAIL } });
+          await f.client.call("/request-password-reset", { body: { email: HUMAN_EMAIL } });
           return f.client.call("/reset-password", { body: { token: f.evidence.resets[0]!.token, newPassword: "fixture-reset-password-2" } });
         })();
       }
@@ -234,8 +236,6 @@ describe("runtime-issued provider-session Knowledge application", () => {
     try {
       await f.grant();
       await f.app.execute(write(f), f.actor);
-      await f.run(() => f.identity.setKnowledgeRole({ principalId: f.actor.principalId, projectId: f.project.id,
-        role: "operator", expectedRevision: 0 }, f.ownerActor));
       const hold = await fence(f, connection => {
         if (kind === "mapping") connection.prepare("UPDATE authentication_provider_subjects SET status='revoked',revoked_at=? WHERE subject=?").run([new Date().toISOString(), f.subject]);
         if (kind === "principal") connection.prepare("UPDATE remote_principals SET status='revoked' WHERE id=?").run([f.actor.principalId]);
@@ -250,8 +250,8 @@ describe("runtime-issued provider-session Knowledge application", () => {
           connection.prepare('UPDATE authentication_ba_session SET userId=? WHERE id=?').run(["swapped", f.sessionId]);
         }
         if (kind === "principal-substitution") {
-          connection.prepare("INSERT INTO remote_principals VALUES('other-owner','owner','active')").run([]);
-          connection.prepare("UPDATE authentication_provider_subjects SET principal_id='other-owner' WHERE subject=?").run([f.subject]);
+          connection.prepare("INSERT INTO remote_principals VALUES('other-human','human','active')").run([]);
+          connection.prepare("UPDATE authentication_provider_subjects SET principal_id='other-human' WHERE subject=?").run([f.subject]);
         }
       });
       const pending = f.app.execute(write(f), f.actor);

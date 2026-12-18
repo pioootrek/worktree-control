@@ -6,11 +6,33 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
-import { AlertTriangle, KeyRound, LoaderCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, KeyRound, LoaderCircle } from "lucide-react";
 import { AccountApiError, passkeyOptions, passkeyVerify, signIn, totpVerify } from "./account-client";
+import type { SessionLostNotice } from "./account-dashboard";
 import { serializeAssertion, toCredentialRequestOptions, webAuthnAvailable } from "./webauthn";
 
 type Step = { kind: "password" } | { kind: "totp" };
+type NoticeTone = "success" | "caution" | "neutral";
+
+/**
+ * Only a confirmed effect is a success. A self-disable whose outcome is unknown
+ * asks the user to check before retrying, and a plain session loss is
+ * information. Every notice key must choose a tone here.
+ */
+const NOTICE_TONES = {
+  "account.totpEnrolled": "success",
+  "account.passkeyEnrolled": "success",
+  "accountAdmin.selfDisabled": "success",
+  "accountAdmin.selfDisableUncertain": "caution",
+  "account.sessionLost": "neutral",
+} as const satisfies Record<SessionLostNotice, NoticeTone>;
+
+const noticeTone = (key: string): NoticeTone => Object.hasOwn(NOTICE_TONES, key) ? NOTICE_TONES[key as SessionLostNotice] : "neutral";
+const NOTICE_PRESENTATION = {
+  success: { variant: "success", Icon: CheckCircle2 },
+  caution: { variant: "warning", Icon: AlertTriangle },
+  neutral: { variant: "default", Icon: Info },
+} as const;
 
 /**
  * The closed sign-in surface: email/password, the TOTP challenge that a
@@ -88,7 +110,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
           <h1 className="text-xl font-semibold">{t(step.kind === "totp" ? "account.totpTitle" : "account.title")}</h1>
           <p className="text-sm text-muted-foreground">{t(step.kind === "totp" ? "account.totpHelp" : "account.signInHelp")}</p>
         </div>
-        {notice && <Alert variant="success"><AlertDescription>{t(notice as Parameters<typeof t>[0])}</AlertDescription></Alert>}
+        {notice && <SignInNotice notice={notice} text={t(notice as Parameters<typeof t>[0])} />}
         {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
         {step.kind === "password" ? (
           <form className="space-y-4" onSubmit={submitPassword}>
@@ -129,4 +151,11 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
       </div>
     </div>
   );
+}
+
+/** The reason the session ended. It stays an alert because it replaces the work area the user was in. */
+function SignInNotice({ notice, text }: { notice: string; text: string }) {
+  const tone = noticeTone(notice);
+  const { variant, Icon } = NOTICE_PRESENTATION[tone];
+  return <Alert variant={variant} data-sign-in-notice={tone}><Icon aria-hidden /><AlertDescription>{text}</AlertDescription></Alert>;
 }

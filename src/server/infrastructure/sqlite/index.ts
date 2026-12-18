@@ -7,10 +7,10 @@ export { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restor
 export { BACKUP_RECORD_LIMIT, FINISHED_RESTORE_HANDOFF_STATES, parseBackupRecord, recordHash, restoreHandoffSchema, type RestoreHandoff } from "./restore-handoff-record";
 export { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 
-export { SecurityFence, SecurityFenceBackupError, SecurityFenceError, securityRecoveryBoundary } from "./security-fence";
+export { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceOwnerContinuityError, SecurityFenceOwnerContinuityOpeningError, securityRecoveryBoundary } from "./security-fence";
 export { loadOperationKey, OperationKeyError, operationKeyPath } from "./operation-fingerprint-key";
 export { OPERATION_IDEMPOTENCY_LIMITS, type OperationIdempotencyRepair } from "./operation-idempotency-queries";
 export { establishSqliteSecurityFence, maintainSqliteSecurityFence, type SecurityMaintenanceCommand, type SecurityMaintenanceResult } from "./security-maintenance";
 export type { MaintenanceBackup, MaintenanceBackupSource } from "./backup-binding";
 export { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeApplyResult, type UpgradeInspection, type UpgradeStatus } from "./upgrade-maintenance";
-export { OPERATOR_COLLISION_NEXT_STEP, UpgradeError, UPGRADE_PLAN_LIMITS, type UpgradeErrorCode, type UpgradeFindings, type UpgradeNextStep, type UpgradeState } from "./upgrade-contract";
+export { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_NEXT_STEP, OWNER_CONTINUITY_OPENING_GUIDANCE, UpgradeError, UpgradeOwnerContinuityOpeningError, UPGRADE_PLAN_LIMITS, type UpgradeErrorCode, type UpgradeFindings, type UpgradeNextStep, type UpgradeState } from "./upgrade-contract";

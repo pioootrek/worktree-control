@@ -19,7 +19,7 @@ import { schemaAt49 } from "./fixtures/released-schema";
 
 /**
  * Where the schema entry points may be used, now that the supported schema is
- * 56 and the upgrade, fence establishment with a backup and the ordinary
+ * 57 and the upgrade, fence establishment with a backup and the ordinary
  * admission are mounted. Successor of `provisional-schema.test.ts`, whose gate
  * no longer exists.
  *
@@ -28,7 +28,8 @@ import { schemaAt49 } from "./fixtures/released-schema";
  *
  * 1. Step modules: imports of the step modules (STEP_MODULES) are confined to
  *    the importer and module pairs of STEP_IMPORTS. Only the store imports
- *    the project directory and grants reader, exposing structural ports for
+ *    the project directory, the grants reader and the account administration
+ *    port, exposing structural ports for
  *    the still-unmounted operations adapters; the authority reset is
  *    imported only by the quarantine and the authority acts; the recovery's
  *    predictor only by the authority acts; the exact-text check only by the
@@ -62,13 +63,14 @@ const MARKER_STEP = `${SQLITE}/upgrade-marker-migration.ts`, COVERAGE = `${SQLIT
 const MAPPING_STEP = `${SQLITE}/mapping-structure-migration.ts`, DIRECTORY = `${SQLITE}/project-directory-queries.ts`;
 const MAPPING_ACTS = `${SQLITE}/mapping-upgrade-acts.ts`;
 const GRANTS_STEP = `${SQLITE}/account-grants-migration.ts`, AUTHORITY_ACTS = `${SQLITE}/authority-upgrade-acts.ts`;
-const GRANTS_READER = `${SQLITE}/account-grants-queries.ts`;
+const GRANTS_READER = `${SQLITE}/account-grants-queries.ts`, ACCOUNT_ADMIN = `${SQLITE}/account-administration-queries.ts`;
 const STORE = `${SQLITE}/sqlite-state-store.ts`;
 const FENCE_EPOCH_STEP = `${SQLITE}/fence-epoch-migration.ts`, IDEMPOTENCY_FENCE_STEP = `${SQLITE}/idempotency-fence-migration.ts`;
 const OPERATOR_STEP = `${SQLITE}/operator-principal-migration.ts`, OPERATOR_ACTS = `${SQLITE}/operator-upgrade-acts.ts`;
+const OWNER_STEP = `${SQLITE}/owner-continuity-migration.ts`, ACCOUNT_ACTS = `${SQLITE}/account-upgrade-acts.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
-  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS]);
+  STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, ACCOUNT_ADMIN]);
 /**
  * The only non-test importers of the step modules, each with the modules it may
  * import and why. The store exposes the directory and grants readers on its
@@ -76,51 +78,66 @@ const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTO
  */
 const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
   [STORE]: { [DIRECTORY]: "exposes synchronous project directory reads on the owned core connection",
-    [GRANTS_READER]: "exposes synchronous account grants reads on the owned core connection" },
+    [GRANTS_READER]: "exposes synchronous account grants reads on the owned core connection",
+    [ACCOUNT_ADMIN]: "exposes the account administration port (reads and the create and disable writes) on the owned core connection" },
   [COVERAGE]: { [MARKER_STEP]: "lists step 50's fence coverage", [MAPPING_STEP]: "lists step 51's fence coverage and its other triggers",
     [GRANTS_STEP]: "lists step 52's fence coverage and its other triggers", [FENCE_EPOCH_STEP]: "replaces the fence triggers by name at step 54",
-    [IDEMPOTENCY_FENCE_STEP]: "lists step 55's fence coverage of the idempotency records", [OPERATOR_STEP]: "lists step 56's reserved-operator guard triggers" },
+    [IDEMPOTENCY_FENCE_STEP]: "lists step 55's fence coverage of the idempotency records", [OPERATOR_STEP]: "lists step 56's reserved-operator guard triggers",
+    [OWNER_STEP]: "lists step 57's fence coverage of the owner continuity record and its guard triggers" },
   [`${SQLITE}/migrations.ts`]: { [MARKER_STEP]: "applies step 50 when initializeSchema is given the target", [MAPPING_STEP]: "applies step 51 when initializeSchema is given the target",
     [GRANTS_STEP]: "applies step 52 when initializeSchema is given the target", [FENCE_EPOCH_STEP]: "applies step 54 when initializeSchema is given the target",
-    [IDEMPOTENCY_FENCE_STEP]: "applies step 55 when initializeSchema is given the target", [OPERATOR_STEP]: "applies step 56 when initializeSchema is given the target" },
+    [IDEMPOTENCY_FENCE_STEP]: "applies step 55 when initializeSchema is given the target", [OPERATOR_STEP]: "applies step 56 when initializeSchema is given the target",
+    [OWNER_STEP]: "applies step 57 when initializeSchema is given the target" },
   [`${SQLITE}/schema-inspection.ts`]: { [MARKER_STEP]: "recognises step 50 by its text and checksum", [COVERAGE]: "builds the expected triggers of each version",
     [MAPPING_STEP]: "recognises step 51's tables, columns and checksum at ceiling 51", [GRANTS_STEP]: "recognises step 52's name and checksum at ceiling 52",
     [FENCE_EPOCH_STEP]: "recognises step 54's name and checksum at ceiling 54",
     [IDEMPOTENCY_FENCE_STEP]: "recognises step 55's name and checksum at ceiling 55",
-    [OPERATOR_STEP]: "recognises step 56's name, checksum and exact rebuilt tables at ceiling 56" },
+    [OPERATOR_STEP]: "recognises step 56's name, checksum and exact rebuilt tables at ceiling 56",
+    [OWNER_STEP]: "recognises step 57's name and checksum at ceiling 57" },
   [`${SQLITE}/fixtures/schema-rewind.ts`]: { [MARKER_STEP]: "rewinds synthetic step-50 fixtures", [MAPPING_STEP]: "rewinds synthetic step-51 fixtures", [GRANTS_STEP]: "rewinds synthetic step-52 fixtures",
     [FENCE_EPOCH_STEP]: "rewinds synthetic step-54 fixtures", [COVERAGE]: "restores the step-53 fence trigger definitions when it rewinds step 54",
-    [IDEMPOTENCY_FENCE_STEP]: "rewinds synthetic step-55 fixtures", [OPERATOR_STEP]: "rewinds synthetic step-56 fixtures with the step's own rebuild" },
+    [IDEMPOTENCY_FENCE_STEP]: "rewinds synthetic step-55 fixtures", [OPERATOR_STEP]: "rewinds synthetic step-56 fixtures with the step's own rebuild",
+    [OWNER_STEP]: "rewinds synthetic step-57 fixtures that converted no owner" },
   [`${SQLITE}/upgrade-plan.ts`]: { [MARKER_STEP]: "names step 50 and its checksum among the structural steps", [MAPPING_STEP]: "names step 51 and its checksum among the structural steps",
     [MAPPING_ACTS]: "registers the step-51 project-mapping act domain in the upgrade's registry", [GRANTS_STEP]: "names step 52 and its checksum among the structural steps",
     [AUTHORITY_ACTS]: "registers the step-52 authority act domain in the upgrade's registry, after the mapping domain",
     [FENCE_EPOCH_STEP]: "names step 54 and its checksum among the structural steps",
     [IDEMPOTENCY_FENCE_STEP]: "names step 55 and its checksum among the structural steps",
     [OPERATOR_STEP]: "names step 56 and its checksum among the structural steps",
-    [OPERATOR_ACTS]: "registers the step-56 operator act domain in the upgrade's registry, after the authority domain" },
-  [`${SQLITE}/security-fence.ts`]: { [FENCE_EPOCH_STEP]: "registers the step-54 epoch function and the legacy observer only below step 54" },
+    [OPERATOR_ACTS]: "registers the step-56 operator act domain in the upgrade's registry, after the authority domain",
+    [OWNER_STEP]: "names step 57 and its checksum among the structural steps",
+    [ACCOUNT_ACTS]: "registers the step-57 account act domain in the upgrade's registry, after the operator domain" },
+  [`${SQLITE}/security-fence.ts`]: { [FENCE_EPOCH_STEP]: "registers the step-54 epoch function and the legacy observer only below step 54",
+    [OWNER_STEP]: "reads the owner identity it binds through the versioned continuity reader of step 57" },
   [FENCE_EPOCH_STEP]: { [MARKER_STEP]: "replaces step 50's fence triggers by name", [MAPPING_STEP]: "replaces step 51's fence triggers by name",
     [GRANTS_STEP]: "replaces step 52's fence triggers by name" },
   [IDEMPOTENCY_FENCE_STEP]: { [FENCE_EPOCH_STEP]: "adds its triggers with step 54's transaction-epoch template" },
+  [OWNER_STEP]: { [FENCE_EPOCH_STEP]: "adds its fence triggers with step 54's transaction-epoch template" },
+  [ACCOUNT_ACTS]: { [OWNER_STEP]: "passes the step-57 gate, converts the owners and writes the continuity record the fence's reader checks" },
   [MAPPING_ACTS]: { [MAPPING_STEP]: "passes the step-51 gate with the step's version before reading the mapping columns",
     [STORED_TEXT]: "refuses every identifier it compares or an act writes back whose stored bytes do not read back exactly" },
   [AUTHORITY_ACTS]: { [GRANTS_STEP]: "passes the step-52 gate with the step's version before reading or writing the grants table",
     [AUTHORITY_RESET]: "runs the quarantine's reset statements as the upgrade's revoke and release acts",
     [RECOVERY_PREDICTION]: "refuses what the test-run recovery could fail on and checks the recovery's outcome against its prediction",
     [STORED_TEXT]: "refuses every principal ID whose stored bytes do not read back exactly, the owner's being written into the grant",
-    [OPERATOR_STEP]: "accepts the reserved operator kind in its unknown-kind check from step 56" },
+    [OPERATOR_STEP]: "accepts the reserved operator kind in its unknown-kind check from step 56",
+    [OWNER_STEP]: "states from target 57 that owner sessions are never issued again" },
   [OPERATOR_ACTS]: { [OPERATOR_STEP]: "passes the step-56 gate, refuses a collision and writes the reserved row with the step's own statement" },
-  [`${SQLITE}/upgrade-maintenance.ts`]: { [OPERATOR_STEP]: "reads the step-56 version before refusing a reserved-operator collision",
-    [OPERATOR_ACTS]: "refuses a reserved-operator collision in inspect (also before establishment or resume) and apply before any plan, backup or write" },
+  [`${SQLITE}/upgrade-maintenance.ts`]: { [OPERATOR_STEP]: "reads the step-56 version before refusing a reserved-operator collision, which outranks the owner continuity next step",
+    [OPERATOR_ACTS]: "refuses a reserved-operator collision in inspect (also before establishment or resume) and apply before any plan, backup or write",
+    [OWNER_STEP]: "reads the step-57 version before refusing account IDs the account operations cannot use",
+    [ACCOUNT_ACTS]: "refuses account IDs the account operations cannot use in inspect and apply before any plan, backup or write" },
   [RECOVERY_PREDICTION]: { [STORED_TEXT]: "refuses every identifier and ordered text it reads whose stored bytes do not read back exactly" },
   [`${SQLITE}/database-validation.ts`]: { [MAPPING_STEP]: "validates the step-51 clock, stamps, parents and journal at version 51",
-    [GRANTS_STEP]: "validates the shape of the step-52 grants at version 52", [OPERATOR_STEP]: "validates the reserved operator row and its absence from authority at version 56" },
+    [GRANTS_STEP]: "validates the shape of the step-52 grants at version 52", [OPERATOR_STEP]: "validates the reserved operator row and its absence from authority at version 56",
+    [OWNER_STEP]: "validates the owner continuity record, its members and the absence of usable owner sessions at version 57" },
   [`${SQLITE}/security-maintenance.ts`]: { [MAPPING_STEP]: "plans and applies the step-51 mapping quarantine at target 51",
     [GRANTS_STEP]: "deletes every step-52 grant in the quarantine at target 52", [AUTHORITY_RESET]: "runs the reset statements it shares with the upgrade, in the quarantine's order, at every target",
     [OPERATOR_STEP]: "refuses a reserved-operator collision before establishment or resume changes anything",
     [OPERATOR_ACTS]: "names a reserved-operator collision in auth fence inspect with the upgrade's bounded finding" },
   [DIRECTORY]: { [MAPPING_STEP]: "passes the step-51 gate with the step's version" },
   [GRANTS_READER]: { [GRANTS_STEP]: "passes the step-52 gate with the step's version before reading the grants table" },
+  [ACCOUNT_ADMIN]: { [OWNER_STEP]: "passes the step-57 gate with the step's version, where no owner principal can be written" },
 });
 
 const MARKER_TEXT = "account_grants";
@@ -132,8 +149,12 @@ const GRANTS_TEXT_FILES: Readonly<Record<string, string>> = Object.freeze({
   [`${SQLITE}/fixtures/schema-rewind.ts`]: "rewinds synthetic step-52 test fixtures",
   // Names the table and its account column only in step 56's guard against binding the reserved operator; it reads no grant.
   [OPERATOR_STEP]: "lists account_grants.account_id among the authority columns that never name the reserved operator",
+  // Checks, inside the upgrade transaction, that the authority acts left exactly the admin grant the plan bound before converting the owners.
+  [ACCOUNT_ACTS]: "compares the stored grants with the plan's admin decision before converting the owners",
   // The read side of the operations module's unmounted grants adapter. Rule 1 confines its importer to the store.
   [GRANTS_READER]: "reads one account and its stored grants through the store's structural read port",
+  // The storage side of the account administration operations; rule 1 confines its importer to the store.
+  [ACCOUNT_ADMIN]: "reads an account's stored grants for account.get and whether it or another active human holds installation admin for account.disable",
 });
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const TEST_FILE = /\.test\.[cm]?[jt]sx?$/;
@@ -370,7 +391,7 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: "src/cli/remote-verification.ts", kind: "SqliteStateStore.open", context: "body of runRemoteVerificationCommand", args: "paths.databasePath,lock", class: "ordinary", why: "remote provision and revoke-token" },
   { file: "src/cli/sandbox.ts", kind: "SqliteStateStore.open", context: "body of prepareSandboxInstallation", args: "paths.databasePath,lock", class: "ordinary", why: "the sandbox's fresh store" },
   { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of runLockFirstRead", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline session description and project reads after restore-handoff admission" },
-  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of runThreadsCreateCommand", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline thread write (D2b-2) after restore-handoff admission" },
+  { file: "src/cli/session-describe.ts", kind: "SqliteStateStore.open", context: "body of runLockFirstMutation", args: "paths.databasePath,lock", class: "ordinary", why: "lock-first offline write (thread D2b-2, accounts D3-1a) after restore-handoff admission" },
   { file: "src/server/controller-backup.ts", kind: "better-sqlite3", context: "body of createControllerBackup", args: "databaseFile,{fileMustExist:true}", class: "maintenance", why: "the backup's own snapshot copy" },
   { file: "src/server/controller-backup.ts", kind: "acquireDatabaseOwnership", context: "body of restoreControllerBackup", args: "databasePath", class: "maintenance", why: "offline restore" },
   { file: "src/server/controller-storage.ts", kind: "SqliteStateStore.open", context: "body of openControllerStore", args: "databasePath,controllerLock", class: "ordinary", why: "controller start" },
@@ -467,26 +488,26 @@ const HANDOFF = { preflight: () => undefined, acknowledge: () => undefined };
 const UNUSED_BACKUP = async (): Promise<never> => { throw new Error("fixture backup must not run"); };
 
 describe("schema entry points", () => {
-  it("supports 56, keeps the fence base at 49 and refuses 57 at every public entry point, before any lock or file", async () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
+  it("supports 57, keeps the fence base at 49 and refuses 58 at every public entry point, before any lock or file", async () => {
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
     expect(SECURITY_FENCE_SCHEMA_VERSION).toBe(49);
-    expect(schemaTarget()).toBe(56);
+    expect(schemaTarget()).toBe(57);
     const root = mkdtempSync(join(tmpdir(), "schema-entry-")); temporary.push(root);
     const paths = resolveAppPaths(join(root, "data"));
     const memory = new Database(":memory:");
     try {
       const refusals = {
-        schemaTarget: () => schemaTarget(57),
-        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 57 }),
-        inspectSchema: () => inspectSchema(memory, 57),
-        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 57),
-        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 57),
-        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 57),
-        parseManifest: () => parseManifest({}, 57),
-        upgradeTarget: () => upgradeTarget(57),
-        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 57),
-        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 57),
-        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 57),
+        schemaTarget: () => schemaTarget(58),
+        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 58 }),
+        inspectSchema: () => inspectSchema(memory, 58),
+        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 58),
+        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 58),
+        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 58),
+        parseManifest: () => parseManifest({}, 58),
+        upgradeTarget: () => upgradeTarget(58),
+        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 58),
+        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 58),
+        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 58),
       };
       for (const [entry, refusal] of Object.entries(refusals)) expect(message(refusal), entry).toBe(UNSUPPORTED);
       expect(memory.prepare("SELECT count(*) FROM sqlite_master").pluck().get()).toBe(0);
@@ -496,17 +517,17 @@ describe("schema entry points", () => {
     } finally { memory.close(); }
   });
 
-  it("finds no step-module import outside its listed pairs; only the store imports the directory and grants reader", () => {
+  it("finds no step-module import outside its listed pairs; only the store imports the directory, the grants reader and the account administration port", () => {
     const scanned = scan();
     expect(scanned.length).toBeGreaterThan(100);
     expect(scanned.flatMap(({ file, text, steps }) => stepFindings(file, text, steps).map(finding => `${file}: ${finding}`))).toEqual([]);
-    for (const stepModule of [DIRECTORY, GRANTS_READER]) {
+    for (const stepModule of [DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN]) {
       expect(Object.keys(STEP_IMPORTS).filter(file => Object.hasOwn(STEP_IMPORTS[file], stepModule))).toEqual([STORE]);
       expect(scanned.filter(({ steps }) => steps.some(entry => entry.module === stepModule)).map(({ file }) => file)).toEqual([STORE]);
     }
   }, 30_000); // One parse of every source file under src/: about a second here, growing with the tree.
 
-  it("keeps the new grants table out of every file but its step, the authority acts, the schema recognition, the rewind fixture, the operator guard and the unmounted reader", () => {
+  it("keeps the new grants table out of every file but its step, the authority acts, the schema recognition, the rewind fixture, the operator guard and the unmounted reader, and the account administration port", () => {
     const found = scan().filter(({ text }) => text.includes(MARKER_TEXT)).map(({ file }) => file).sort();
     expect(found).toEqual(Object.keys(GRANTS_TEXT_FILES).sort());
     for (const reason of Object.values(GRANTS_TEXT_FILES)) expect(reason.length).toBeGreaterThan(10);
@@ -708,7 +729,7 @@ describe("schema entry points", () => {
 
   it("allows only the store-reader pairs, refusing either reader elsewhere and every other step module from the store", () => {
     const strip = (findings: string[]) => findings.map(entry => entry.replace(/ at line \d+$/, ""));
-    for (const stepModule of [DIRECTORY, GRANTS_READER]) {
+    for (const stepModule of [DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN]) {
       const specifier = `@/${stepModule.slice(4, -3)}`;
       const source = `import * as reader from "${specifier}";`;
       expect(stepFindings(STORE, source)).toEqual([]);
@@ -717,7 +738,7 @@ describe("schema entry points", () => {
         expect(strip(stepFindings(file, source)), file).toEqual([`import of ${specifier} (${stepModule})`]);
       }
     }
-    for (const stepModule of STEP_MODULES.filter(module => module !== DIRECTORY && module !== GRANTS_READER)) {
+    for (const stepModule of STEP_MODULES.filter(module => module !== DIRECTORY && module !== GRANTS_READER && module !== ACCOUNT_ADMIN)) {
       const specifier = `@/${stepModule.slice(4, -3)}`;
       expect(strip(stepFindings(STORE, `import * as step from "${specifier}";`))).toEqual([`import of ${specifier} (${stepModule})`]);
     }

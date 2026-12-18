@@ -25,7 +25,7 @@ export class PasskeyAdmission {
   rows<T>(sql: string, args: readonly unknown[] = []) { return this.db.prepare(sql).all(args) as T[]; }
   run(sql: string, args: readonly unknown[] = []) { return this.db.prepare(sql).run(args); }
   current(subject: string) {
-    return this.rows(`SELECT 1 FROM authentication_provider_subjects m JOIN remote_principals p ON p.id=m.principal_id WHERE m.provider_id='better-auth' AND m.subject=? AND m.status='active' AND m.revoked_at IS NULL AND p.kind='owner' AND p.status='active'`, [subject]).length === 1;
+    return this.rows(`SELECT 1 FROM authentication_provider_subjects m JOIN remote_principals p ON p.id=m.principal_id WHERE m.provider_id='better-auth' AND m.subject=? AND m.status='active' AND m.revoked_at IS NULL AND p.kind='human' AND p.status='active'`, [subject]).length === 1;
   }
   generation(subject: string): number {
     this.capacity("passkey_fixture_generation");

@@ -1,13 +1,16 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-11-22"
-source_of_truth: "authorization contract with session.describe mounted on API, unix, worker, MCP and lock-first CLI for the unreleased breaking auth unification; Knowledge task 040062b4"
+last_reviewed: "2026-12-18"
+source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Status: unreleased breaking change.** Four reads are mounted. `session.describe`
+**Unreleased breaking change.** The registry contains nine operations.
+The [Knowledge write](#knowledge-thread-write-d2b-2) and the four
+[account operations](#account-administration-d3-1a) run alongside the original
+four reads. Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
@@ -514,7 +517,7 @@ revalidates one (`isCurrentProviderSession`), the adapter makes these:
 
 - the provider is eligible, through the injected check above;
 - the session is read for the adapter's own provider ID;
-- the principal kind is `owner` or `human`;
+- the principal kind is `human`;
 - the principal ID is present and the mapping's link time is canonical;
 - the evidence belongs to this session and subject, and its authentication
   time parses;
@@ -541,8 +544,9 @@ nor the original deadline.
 
 **Answer.** A valid session yields:
 
-- the actor `{ kind: "human", accountId }` of the committed principal. An
-  owner principal is a human too, because the target has no owner sessions;
+- the actor `{ kind: "human", accountId }` of the committed human principal.
+  A former owner must first pass through the explicit schema 57 conversion.
+  The continuity record alone grants no access;
 - `ProviderEvidence.authenticatedAt`, which is `Date.parse` of the committed
   evidence's `authenticatedAt` and nothing else. A refresh or a session
   exchange does not change it. For `password_totp` it is the time of the
@@ -804,11 +808,10 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-There is exactly one explicit descriptor, `session_describe`, mapped to
-`session.describe`. A test compares descriptors one to one with the registry's
-MCP operation IDs. The operation parses call arguments. SDK handlers do no
-asynchronous application work: an initial `readRelease` captures the current
-public DTO before SDK dispatch. The same DTO is an authorization witness for
+The adapter declares nine descriptors. A test compares them one to one with
+the registry's MCP operation IDs. Each operation parses its own arguments.
+For `session_describe`, an initial `readRelease` captures the current public
+DTO before SDK dispatch. The same DTO is an authorization witness for
 initialize, listing and notifications. Only an oversized-DTO refusal writes
 client bytes there.
 After SDK JSON construction, the adapter buffers the response, then invokes
@@ -1069,8 +1072,9 @@ API, worker and unix session description.
 
 - `sqliteGrants` builds the runtime's `grants()`. Each call is one snapshot
   that reads each account at most once, together with its grants, in one
-  statement. `owner` and `human` accounts are `human`, `agent` accounts are
-  `agent`. Workers, the installation principal, revoked and unknown accounts
+  statement. Only active `human` and `agent` accounts can hold effective grants.
+  Legacy owners, workers, the installation principal, the reserved operator
+  author, revoked accounts and unknown IDs
   are `null` and hold no grant, even when their rows remain. Every stored row
   is returned, because revocation deletes the row; `effectivePermissions`
   still re-validates the recipient. A stored value outside the schema's
@@ -1279,10 +1283,10 @@ requirements with unknown permissions, predicates or slot names, empty
 conjunctions, invalid public keys, malformed effects, transition lists,
 secret hooks, wait bounds and listener exclusions. It registers a frozen copy
 whose requirement, allowlist, effect, transition list, wait bounds and
-exclusions are frozen. The real operations are `session.describe`, mounted on
-API, worker, private unix, MCP and the local CLI, and the three
-[project reads](#project-reads-d2a), mounted on the same surfaces except the
-worker listener. Every other operation in the tests is a fixture.
+exclusions are frozen. The registry also validates `requiresAccounts`.
+The only allowed value when present is `true`. This flag makes the runner
+check the current mode for each admitted phase of
+[account administration](#account-administration-d3-1a).
 
 `OperationRunner` runs a mutation as these admitted phases, built on
 `src/server/database-admission.ts`:
@@ -1393,8 +1397,13 @@ returned. With it, the operation's own refusal is staged outside admission and
 committed only inside a fresh admitted phase of the same operation and input
 that reproduces the identical public error. The fresh phase repeats the step
 that refused: the read, the plan of step 1, the decision on the same resolution
-after a failed or timed-out work, or step 3. Input refusals repeat the
-authority and policy checks first. When the fresh phase answers anything else,
+after a failed or timed-out work, or step 3. For an input refusal, the fresh
+phase revalidates the credential and listener and checks eligibility, time,
+connection and cancellation. It preserves the input error without consulting
+the account mode, grants, project directory or retained records. Before
+committing any matching refusal the runner checks the release policy again,
+including when credential revalidation itself produced the refusal.
+When the fresh phase answers anything else,
 nothing staged is committed and the fresh answer is returned: another refusal
 as itself, a success as `conflict`/`release_payload_changed`. The release
 policy's own refusals (`release_not_eligible`, `release_timed_out`,
@@ -1406,8 +1415,9 @@ staged a value, and the work never runs again. A delivery combined with
 
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
 adapter (API and unix) calls it with the direct shape and the MCP adapter with
-the buffered shape, for the one mounted mutation,
-[`knowledge.create_thread`](#knowledge-thread-write-d2b-2). `run()` keeps its behaviour and still returns a mutation's
+the buffered shape. The mounted mutations are
+[`knowledge.create_thread`](#knowledge-thread-write-d2b-2),
+`account.create` and `account.disable`. `run()` keeps its behaviour and still returns a mutation's
 value or error without writing anything; it reads `signal` and
 `idempotencyKey` once, before planning, and uses that one snapshot throughout. An error can disclose project state
 (`not_found` against `forbidden`, `project_archived`, `request_in_progress`) or
@@ -1569,9 +1579,11 @@ Buffered (`stage`, for MCP):
   first-release value (also for a secret-bearing operation and for a call
   without a key). For a replay it keeps the validated record evidence (the
   stored resources, result and transitions).
-- `stage(value)` is called once, outside admission, and awaited until it
-  settles or the caller's `signal` aborts, whichever comes first. It may
-  prepare bytes only. There is no restaging and no retry of the effect.
+- If the caller's `signal` has already aborted when staging would begin,
+  the runner skips `stage` and returns `request_cancelled` with the current
+  effect. Otherwise it calls `stage(value)` once outside admission and waits
+  until it settles or the signal aborts, whichever comes first. The callback
+  may prepare bytes only. There is no restaging or retry of the effect.
 - The final phase is a reserved admission without side effects and without
   any store lookup. It repeats the applicable release logic: for an ordinary
   first release the current decision and the comparison of the current
@@ -1587,17 +1599,21 @@ Buffered (`stage`, for MCP):
 - A rejected `stage` discards the bytes and returns
   `internal`/`release_stage_failed`, classified with this invocation's effect.
   A cancellation during staging returns `request_cancelled` with that effect.
-  When the signal aborts while `stage` is still pending, the call returns
-  without waiting for `stage`, without a final phase and without a write; a
-  late settlement of that `stage` is absorbed and admits and writes nothing.
-  This holds for a call made outside admission, which is how a transport calls
-  `mutationRelease`. A call made from inside an admitted operation suspends
-  that admission while it stages, and after the abort it first waits to be
-  admitted again, for at most the gate's admission timeout. The release
-  deadline does not interrupt a pending `stage`: the runtime clock is read
-  inside admitted phases and no timer is added, so the final phase applies the
-  deadline after `stage` settles. A call without a signal waits for `stage` to
-  settle.
+  When the signal aborts while `stage` is pending, the runner returns
+  without waiting for it, entering a final phase or writing a response.
+  Late settlement causes no admission or write. A completed record remains
+  available for an authorized replay.
+- Transports call `mutationRelease` outside admission. A caller already
+  inside an admitted operation keeps admission if staging is skipped and
+  suspends it while staging runs. The SQLite gate checks cancellation before
+  immediate re-admission and during a queued wait (D3-1a, C7). A cancelled
+  waiter returns without acquiring admission, even while a provider still
+  holds the connection. Other waiters sharing its ticket keep their place.
+  The last cancellation withdraws the ticket. An abort after the gate grants
+  admission does not withdraw that grant.
+- The runtime clock is read inside admitted phases. The release deadline
+  adds no timer to a pending `stage`, so the final phase applies the deadline
+  after `stage` settles. A call without a signal waits for `stage` to settle.
 - A replay answered in phase 1 with `stage` projects there; the final phase
   commits it. A record that expires or is replaced during staging cannot cause
   a second reservation or effect, because the final phase reads no record.
@@ -1635,6 +1651,10 @@ delivery of a buffered replay, a secret-bearing staged release whose caller
 loses access during staging, option accessors that throw or change their
 answer, an `OperationError` whose fields were redefined as accessors, and the
 deadline crossed immediately before a final staged refusal.
+The C7 tests in `exclusive-connection.test.ts` and
+`runner.real-admission.test.ts` use the real gate. They check cancellation
+before staging, immediate and queued re-admission, independent cancellation
+of shared waiters, and replay after a committed effect with no response.
 
 ### Project reads (D2a)
 
@@ -1964,7 +1984,7 @@ uncertain write. A latched fence refuses both keyed and unkeyed calls.
 these rows over the real store and its content tables:
 
 - `knowledge-writes.test.ts`: bounds, round trip and size proof; grants;
-  authorship for every actor, an `owner` principal row of a human included; a
+  authorship for each eligible actor and rejection of a legacy owner row; a
   stored principal ID outside the ID grammar, refused at the production mint
   for an agent token and a provider session; a success and its replay; invalid
   input and key; denial; an archived project;
@@ -2005,6 +2025,89 @@ these rows over the real store and its content tables:
 - The cookie POST cases in `http-boundary-conformance.test.ts`, the request
   adapter's cases in `mcp-request-adapter.test.ts` and the CLI cases in
   `src/cli/session-describe.test.ts`.
+
+### Account administration (D3-1a)
+
+The four operations in `src/server/modules/operations/accounts.ts` share the
+rules in [section 3.11 of the dispositions](authorization-operation-dispositions.md#311-accounts-and-roles).
+The runner revalidates the caller and listener and checks the request's
+release policy. It then checks the live mode before reading grants,
+looking up the target account, reserving a key or replaying a result.
+In `open` and `token` it returns `unavailable` / `accounts_not_enabled`,
+including for the local operator. Input and key validation keep their usual
+precedence. A keyed offline mutation still fails with `idempotency_unavailable`.
+
+In `better-auth`, a human needs installation permission `accounts:manage`.
+Both mutations require a login less than ten minutes old. Reads have no
+freshness requirement. Agents cannot administer accounts. A local operator
+with a live socket or controller lock can act without a provider session.
+The worker listener exposes none of these operations.
+
+**HTTP and CLI.** The API and private unix socket accept a POST to the exact
+`/api/operations/<operation ID>` path. The CLI uses the socket when a
+controller holds the lock. Otherwise it runs under its own controller lock.
+The CLI validates the socket reply against the released fields before
+printing it. An invalid reply after submitting a mutation leaves its outcome
+unknown. The CLI never repeats the request offline. See the
+[account commands](authentication.md#manage-accounts-integration-branch).
+
+**MCP.** The adapter exposes `account_create`, `account_disable`,
+`account_get` and `account_list` only when the current `session.describe`
+witness reports `fullAuthority`. It applies this rule to both listing and
+direct calls. An agent's direct call returns the same
+`not_found` / `operation_not_found` as an unknown tool, without parsing
+account input or accessing a retained result. The installation can discover
+the tools in `open` and `token`, where account administration is disabled.
+MCP accepts only agent tokens in `better-auth`, so no current MCP caller can
+administer accounts.
+
+| Operation | Input | Result |
+|---|---|---|
+| `account.list` | Optional `limit` from 1 to 20, default 20, and optional `cursor` | `items` in ascending ID order after the cursor, with `nextCursor` or `null` |
+| `account.get` | `accountId` | `account` with its summary and stored roles grouped by installation and project |
+| `account.create` | `kind` of `human` or `agent` | `account` with a generated ID and active status, without grants, enrollment or credentials |
+| `account.disable` | `accountId` | Disabled account ID, kind and status in `account`, plus `changed`, `revokedTokens`, `reclaimedSessions` and `sessionsRemaining` |
+
+A summary exposes `accountId`, `kind`, `status`, `enrollment`, `tokens` and
+`tokensTruncated`. Human enrollment reports the provider mapping as
+`absent`, `active` or `revoked`. An active mapping can survive disablement.
+Agent enrollment is `null`. Up to eight agent tokens appear, active first,
+then newest first with descending ID as the tie-breaker. Each entry contains
+only `tokenId`, `label`, `status`, `createdAt`, `expiresAt` and `revokedAt`.
+Neither read updates usage. Detail includes grants retained on a disabled
+account, which confer no authority. The store refuses a detail with more
+than 5001 grants. Workers, installation and the reserved operator author
+are absent from the list and cannot be selected as accounts.
+
+Both mutations support retained results. In one admitted phase the handler
+verifies the audit author and preconditions, records the declared commit
+point, then opens an immediate transaction on the same connection. The
+transaction rechecks the preconditions and writes the change and its audit
+entry together. Both writes must finish synchronously. An asynchronous
+store result or an exception after the declared commit point leaves the
+outcome unknown. For example, a failed audit insert rolls back the account
+transaction, including any token and session changes. The runner has already
+recorded the attempt in a separate transaction. Once it records the outcome
+as `unknown`, the same key returns `previous_attempt_outcome_unknown` and
+cannot execute the write again. Inspect the account before deciding whether
+to submit a new request.
+
+A replay still requires current authorization. If a human disables their
+own account, the release check can refuse the response after the change
+has committed.
+
+**Last administrator.** Disabling the last active human with the installation
+`admin` grant fails with `conflict` / `last_admin`. The transaction repeats
+the check before changing the status. Only a live local operator can override
+it. A project role named `operator` gives no exception. See
+[last-admin recovery](authorization-operation-dispositions.md#48-accounts-last-admin-and-lost-admin-recovery).
+
+Disable revokes all active credentials and reclaims up to 4096 provider
+sessions across all subjects ever mapped to the account, including revoked
+mappings. It preserves grants, mappings and history. `changed` reports the
+status transition alone. If `sessionsRemaining` is true, issue another
+disable with a new key to continue cleanup. Reusing the first key replays
+its original result. A repeat with nothing to clean up adds no audit entry.
 
 ### Commit point
 
@@ -2844,17 +2947,18 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - Store adapters. Two SQLite adapters exist (see
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
   the `registration` and `project` kinds only. The store exposes their read
-  ports; production wires them for the one mounted read. Every other resource kind has
+  ports for the mounted operations. Every other resource kind has
   no resolver and answers `internal`. The SQLite idempotency store (D1b) is
-  composed by the controller only; `knowledge.create_thread` is the one mounted
-  operation that declares `retain`, and the offline CLI composes none. The installation-token, anonymous,
+  composed by the controller only. All three mounted mutations declare
+  `retain`. The offline CLI has no idempotency store. The installation-token, anonymous,
   agent-token and provider-session verifiers exist, with a composite that
   dispatches without fallback (see [Actors and authentication](#actors-and-authentication)
   and [Provider sessions](#provider-sessions)). The bootstrap
   `buildOperationsRuntime` composes those adapters, one clock, the store's own
   admission, a fresh grants factory, disposal diagnostics and a registry pinned
-  to `session.describe`, the three [project reads](#project-reads-d2a) and
-  [`knowledge.create_thread`](#knowledge-thread-write-d2b-2), exposed through a frozen read-only view with bound read
+  to `session.describe`, the three [project reads](#project-reads-d2a),
+  [`knowledge.create_thread`](#knowledge-thread-write-d2b-2) and
+  [account administration](#account-administration-d3-1a), exposed through a frozen read-only view with bound read
   methods and no registration method. Its explicit active mode fixes both
   installation verification and each served listener boundary. Unknown modes, including
   `legacy`, construct no boundary or verifier and answer `unauthenticated` /

@@ -8,6 +8,7 @@ import { acquireControllerLock } from "../server/controller-lock";
 import { calculateHubImportPlanHash, KnowledgeError, type HubImportMapping, type HubImportPlan } from "../server/modules/knowledge";
 import { resolveAppPaths } from "../server/paths";
 import { runAuthCommand } from "./auth-management";
+import { OWNER_CREDENTIAL_REQUIRED } from "./credentials";
 import { parseKnowledgeCommandArgs, runHubImportExecuteCommand, runHubImportPlanCommand } from "./knowledge-management";
 
 describe("knowledge CLI global paths", () => {
@@ -81,7 +82,7 @@ describe("knowledge execute-import CLI authentication", () => {
     database.close();
 
     await runAuthCommand(["mode", "set", "token"], paths, { write: () => {} });
-    expect(() => runHubImportExecuteCommand(args(file, "missing"), paths, { environment: {}, verifyPlan })).toThrow("WORKTREE_CONTROL_OWNER_TOKEN");
+    expect(() => runHubImportExecuteCommand(args(file, "missing"), paths, { environment: {}, verifyPlan })).toThrow(new Error(OWNER_CREDENTIAL_REQUIRED));
     expect(() => runHubImportExecuteCommand(args(file, "invalid"), paths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` }, verifyPlan })).toThrow("Nieprawidłowe lub nieaktywne");
     const tokenOutput: string[] = [];
     runHubImportExecuteCommand(args(file, "token"), paths, { environment: { WORKTREE_CONTROL_TOKEN: token }, verifyPlan, write: line => tokenOutput.push(line) });

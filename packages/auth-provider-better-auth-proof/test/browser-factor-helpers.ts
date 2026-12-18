@@ -1,7 +1,7 @@
 import { expect, vi } from "vitest";
 import { aroundBrowser, type BrowserClient, type BrowserFixture, type HttpResult } from "./browser-authentication-fixture";
 import { Authenticator } from "./factor-fixture";
-import { OWNER_PASSWORD } from "./fixture";
+import { HUMAN_PASSWORD } from "./fixture";
 import { advance, STEP } from "./integrated-fixture";
 import { PasskeyAuthenticator, type AuthenticatorInput, type CeremonyOptions } from "./passkey-authenticator";
 
@@ -30,7 +30,7 @@ export const strength = async (client: BrowserClient, method: string) => {
 };
 export const unauthenticated = async (client: BrowserClient) => { expect((await client.session()).body).toEqual({ authenticated: false }); };
 
-export async function enableTotp(client: BrowserClient, password = OWNER_PASSWORD) {
+export async function enableTotp(client: BrowserClient, password = HUMAN_PASSWORD) {
   const started = await post(client, "two-factor/enable", { password });
   expect(started).toMatchObject({ status: 200, body: { outcome: "enrollment", authorizing: false } });
   expect(Object.keys(started.body).sort()).toEqual(["authorizing", "outcome", "totpURI"]);

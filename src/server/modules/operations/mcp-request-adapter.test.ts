@@ -41,11 +41,13 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   cleanups.push(() => store.close());
   const admission = store.admission;
   vi.spyOn(store, "admission", "get").mockReturnValue(admission);
-  const db = ownedFixtureDatabase(store), installation = token("wsi"), agent = token("wts"), other = token("wts"), owner = token("wts"), worker = token("wts");
+  // Schema 57 retired the owner kind: no fixture can store a live owner or owner session. The retired-credential proof of an
+  // upgraded former owner is its own case in http-boundary-conformance.test.ts; the worker and an unknown machine stay controls here.
+  const db = ownedFixtureDatabase(store), installation = token("wsi"), agent = token("wts"), other = token("wts"), worker = token("wts");
   await admission.run(() => {
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode: mode as "open", token: { id: installation.slice(4, 40), prefix: installation.slice(0, 40), verifierHash: hash(installation), createdAt: iso(NOW) } }, "fixture", "fixture");
-    for (const [id, kind, secret, credentialKind] of [["agent", "agent", agent, "agent_token"], ["other", "agent", other, "agent_token"], ["owner", "owner", owner, "owner_session"], ["worker", "worker", worker, "worker_token"]] as const) {
+    for (const [id, kind, secret, credentialKind] of [["agent", "agent", agent, "agent_token"], ["other", "agent", other, "agent_token"], ["worker", "worker", worker, "worker_token"]] as const) {
       store.savePrincipal({ id, kind, status: "active" }, "fixture");
       store.saveCredential({ id: secret.slice(4, 40), principalId: id, kind: credentialKind, label: "fixture", tokenPrefix: secret.slice(0, 40), verifierHash: hash(secret), status: "active", expiresAt: null, createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
     }
@@ -103,7 +105,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   };
   const credential = mode === "token" ? installation : mode === "better-auth" ? agent : undefined;
   const grant = () => admission.run(() => db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('agent','reader','project','project-a',?)").run(iso(NOW)));
-  return { root, store, db, admission, state, built, runtime, minted, hooks, handles, adapter, server, driver, send, client, installation, agent, other, owner, worker, credential, used, legacy, grant };
+  return { root, store, db, admission, state, built, runtime, minted, hooks, handles, adapter, server, driver, send, client, installation, agent, other, worker, credential, used, legacy, grant };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const operationError = (reply: Awaited<ReturnType<Fixture["send"]>["reply"]>) => reply.body.error?.data ?? reply.body.error;
@@ -117,13 +119,16 @@ async function exactNegative(assertion: string, observed: unknown, expected: unk
 describe("request-scoped MCP adapter", () => {
   it.each(["open", "token", "better-auth"])("%s: real SDK sequential initialize, notification, list and call, with no usage writer", async mode => {
     const f = await fixture(mode), client = await f.client(f.credential);
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual(["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    // M†: the account tools are listed for full authority (open and token) and never for an agent (better-auth).
+    const full = mode !== "better-auth";
+    expect((await client.listTools()).tools.map(t => t.name)).toEqual([...(full ? ["account_create", "account_disable", "account_get", "account_list"] : []),
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toMatchObject({ mode, listener: "mcp", actor: { kind: mode === "better-auth" ? "agent" : "installation", accountId: mode === "better-auth" ? "agent" : null } });
     expect(f.minted).toHaveBeenCalledTimes(4);
     expect(f.minted.mock.calls.every(args => args[0] === "mcp")).toBe(true);
     expect(f.legacy).not.toHaveBeenCalled(); expect(f.used).not.toHaveBeenCalled();
-    expect(await f.admission.run(() => f.db.prepare("SELECT last_used_at FROM principal_credentials").all())).toEqual(Array(4).fill({ last_used_at: null }));
+    expect(await f.admission.run(() => f.db.prepare("SELECT last_used_at FROM principal_credentials").all())).toEqual(Array(3).fill({ last_used_at: null }));
     expect(OPERATIONS_MCP_TOOLS.map(t => t.operation)).toEqual(f.built.registry.idsOn("mcp"));
     expect(new Set(OPERATIONS_MCP_TOOLS.map(t => t.name)).size).toBe(OPERATIONS_MCP_TOOLS.length);
   });
@@ -131,11 +136,11 @@ describe("request-scoped MCP adapter", () => {
   it.each(["open", "token", "better-auth"])("%s: exact acceptance table on every JSON-RPC method", async mode => {
     const f = await fixture(mode);
     for (const message of [initialize, notification, list, call]) {
-      for (const secret of [undefined, f.installation, f.agent, f.owner, f.worker, "unrecognized", token("wts")]) {
+      for (const secret of [undefined, f.installation, f.agent, f.worker, "unrecognized", token("wts")]) {
         const wire = secret ? { bearers: [{ class: secret.startsWith("wsi_") ? "installation_token" as const : secret.startsWith("wts_") ? "agent_token" as const : "unrecognized" as const, secret }], providerSession: null, browserHeaders: false, legacySecret: false } : { bearers: [], providerSession: null, browserHeaders: false, legacySecret: false };
         const accepted = resolveAcceptance(mode, "mcp", wire);
         const reply = await f.send(message, secret).reply;
-        const invalid = secret === f.owner || secret === f.worker || (secret?.startsWith("wts_") && secret !== f.agent);
+        const invalid = secret === f.worker || (secret?.startsWith("wts_") && secret !== f.agent);
         const reason = !accepted.accepted ? accepted.reason : invalid ? "invalid_credential" : null;
         if (reason) expect(operationError(reply)).toMatchObject({ category: "unauthenticated", reason });
         else expect(reply.status).toBe(message === notification ? 202 : 200);
@@ -222,7 +227,8 @@ describe("request-scoped MCP adapter", () => {
     expect(Buffer.byteLength(JSON.stringify(http.body))).toBeLessThanOrEqual(MAX_DESCRIBED_BYTES);
     // initialize and notification use the same release witness as tools/call.
     const client = await f.client();
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["account_create", "account_disable", "account_get", "account_list",
+      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
     const sent = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, "send");
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toEqual(dto);

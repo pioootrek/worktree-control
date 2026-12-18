@@ -1,4 +1,4 @@
-import { assertDurability } from "./database-validation";
+import { assertDurability, OwnerContinuityInvariantError } from "./database-validation";
 import { hashFile, BACKUP_LIMITS } from "./backup-validation";
 import { AuthenticationProviderError, parseStrictProviderJson } from "../../modules/authentication";
 import { createHash, randomBytes } from "node:crypto";
@@ -15,6 +15,8 @@ import { statementControl, batchHasTransactionControl, savepointStatement, type 
 import { classifyFenceWitness, type FenceObservation, type FenceRefusal } from "./security-fence-classification";
 import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
+import { OWNER_CONTINUITY_VERSION, OwnerContinuityError, ownerContinuityFailure, readOwnerIdentity, type OwnerContinuityReason } from "./owner-continuity-migration";
+import { OWNER_CONTINUITY_OPENING_GUIDANCE } from "./upgrade-contract";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
@@ -85,6 +87,73 @@ export class SecurityFenceBackupError extends SecurityFenceError {
     this.name = "SecurityFenceBackupError";
   }
 }
+/**
+ * The public guidance of an owner continuity refusal (see
+ * {@link SecurityFenceOwnerContinuityError}): fixed text, no stored value. It
+ * says only that the requested establishment or resume was refused before a
+ * backup, witness or write of its own: the maintenance's ordinary ownership
+ * opened the database first and may already have completed an interrupted
+ * restore or adjusted file modes.
+ */
+export const OWNER_CONTINUITY_GUIDANCE = "The owner identity the security fence binds cannot be read exactly from the database; establish and resume refuse it. "
+  + "The requested establish or resume was refused before any backup, witness or write of its own. Keep the database, its witness and backups; "
+  + "resolve the owner continuity failure through a reviewed migration before establishing or resuming. auth fence inspect names its bounded category.";
+/**
+ * From target 57 (step 57's versioned owner reader), `auth fence establish`
+ * or `resume` refused because that reader refuses the database
+ * (`OwnerContinuityError`): no establishment or resume can bind an owner
+ * identity to it, so inspecting and running them again changes nothing. The
+ * public code stays `security_fence_recovery_required`; `ownerContinuity` is
+ * the reader's bounded category, and the first failure stays the `cause`.
+ * It is thrown after the preflight comparison, the handoff check and the
+ * reserved-operator refusal, before any backup, witness or write. Below
+ * target 57 the same failure keeps the plain refusal.
+ */
+export class SecurityFenceOwnerContinuityError extends SecurityFenceError {
+  constructor(readonly ownerContinuity: OwnerContinuityReason, cause: unknown) {
+    super("security_fence_recovery_required", undefined, undefined, cause);
+    this.message = `security_fence_recovery_required: ${OWNER_CONTINUITY_GUIDANCE}`;
+    this.name = "SecurityFenceOwnerContinuityError";
+  }
+}
+/**
+ * From target 57, `auth fence inspect`, `establish` or `resume` refused
+ * because the maintenance's own opening of the database threw step 57's typed
+ * `owner continuity` or `owner session` invariant
+ * (`OwnerContinuityInvariantError`), before any status, backup, witness or
+ * write of the requested action; its ordinary ownership may already have
+ * completed an interrupted restore or adjusted file modes. The public code stays `security_fence_pending`, with
+ * {@link OWNER_CONTINUITY_OPENING_GUIDANCE} in place of the generic text that
+ * sends the operator to `auth fence inspect`, which opens the database the
+ * same way. The invariant stays the `cause`. Nothing else throws it.
+ */
+export class SecurityFenceOwnerContinuityOpeningError extends SecurityFenceError {
+  constructor(cause: Error) {
+    super("security_fence_pending", undefined, undefined, cause);
+    this.message = `security_fence_pending: ${OWNER_CONTINUITY_OPENING_GUIDANCE}`;
+    this.name = "SecurityFenceOwnerContinuityOpeningError";
+  }
+}
+/**
+ * The error the fence maintenance throws when its own opening of the database
+ * failed with `error`: from target 57, step 57's typed `owner continuity` or
+ * `owner session` invariant becomes {@link SecurityFenceOwnerContinuityOpeningError}; any
+ * other error, and any error below 57, is returned unchanged. Only the
+ * maintenance's opening calls it, so no later failure is classified here.
+ */
+export function ownerContinuityOpeningFailure(error: unknown, target: number): unknown {
+  return target >= OWNER_CONTINUITY_VERSION && error instanceof OwnerContinuityInvariantError ? new SecurityFenceOwnerContinuityOpeningError(error) : error;
+}
+/**
+ * The shared, bounded owner continuity classification of the explicit offline
+ * commands (`upgrade inspect` and `apply`, `auth fence inspect`): from target
+ * 57, the category of the versioned owner reader's own refusal
+ * (`ownerContinuityFailure`), otherwise null. Below 57 it is always null, so
+ * those targets keep their earlier next steps. Read-only and bounded.
+ */
+export function ownerContinuityRefusal(database: Database.Database, target: number): OwnerContinuityReason | null {
+  return target >= OWNER_CONTINUITY_VERSION ? ownerContinuityFailure(database) : null;
+}
 export const securityFenceRoot = (database: string) => `${database}.security`;
 const witnessPath = (database: string) => join(securityFenceRoot(database), "witness.json");
 const fileIdentity=(database:string)=>{const stat=lstatSync(database);return {device:stat.dev,inode:stat.ino};};
@@ -101,11 +170,19 @@ const restore = (database: string) => getOwnedRestoreStatus(database)?.operation
 function checkpoint(database: Database.Database): { installation: string; epoch: string } {
   return database.prepare("SELECT installation,epoch FROM security_checkpoint WHERE singleton=1").get() as {installation:string;epoch:string};
 }
+/**
+ * The owner identity of every witness tuple (null, one ID, or the digest of up
+ * to 64 IDs), through the versioned reader of `owner-continuity-migration.ts`:
+ * the owner rows below step 57 and while they await the explicit upgrade, the
+ * immutable continuity record once they are converted. Both give the same
+ * value across the converting COMMIT. A record that does not match the
+ * database, or more than 64 owners, needs recovery: nothing is inferred.
+ */
 function ownerIdentity(database: Database.Database): string | null {
-  if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_principals'").get()) return null;
-  const rows=database.prepare("SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT 65").all() as Array<{id:string}>;
-  if(rows.length>64) throw new SecurityFenceError("security_fence_recovery_required");
-  return rows.length>1 ? hash(rows.map(row=>row.id)) : rows[0]?.id ?? null;
+  try { return readOwnerIdentity(database); } catch (error) {
+    if (error instanceof OwnerContinuityError) throw new SecurityFenceError("security_fence_recovery_required", undefined, undefined, error);
+    throw error;
+  }
 }
 function policy(database: Database.Database): Record["policy"] {
   const row = database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").get() as {value_json:string};
@@ -569,11 +646,23 @@ export class SecurityFence implements SqliteExecutionBoundary {
    * The owner a protected maintenance run keeps. An ordinary announcement or
    * preparation names the owner of its base and, once prepared, the final
    * owner of its transaction: the database holds one of the two.
+   *
+   * `target` is the maintenance's schema target (establish and resume pass
+   * it). From 57, a refusal of the versioned owner reader itself is
+   * {@link SecurityFenceOwnerContinuityError}; every other refusal, and every
+   * refusal without a target or below 57, is as it was.
    */
-  static assertOwnerContinuity(path:string,database:Database.Database):string|null {
+  static assertOwnerContinuity(path:string,database:Database.Database,target?:number):string|null {
+    const identity=():string|null => {
+      try { return ownerIdentity(database); } catch (error) {
+        const cause = error instanceof SecurityFenceError ? (error as { cause?: unknown }).cause : undefined;
+        if (target !== undefined && target >= OWNER_CONTINUITY_VERSION && cause instanceof OwnerContinuityError) throw new SecurityFenceOwnerContinuityError(cause.reason, cause);
+        throw error;
+      }
+    };
     let previous:WitnessPayload|null;
-    try {previous=readWitness(path);} catch {return ownerIdentity(database);} // Explicit preflight is the OS operator's decision when the witness is lost.
-    const current=ownerIdentity(database);
+    try {previous=readWitness(path);} catch {return identity();} // Explicit preflight is the OS operator's decision when the witness is lost.
+    const current=identity();
     const owners=!previous ? [] : previous.format===3 ? [previous.base.owner,...(previous.state==="prepared" ? [previous.owner] : [])] : [previous.owner];
     if(owners.some(owner=>owner!==null) && !owners.includes(current)) throw new SecurityFenceError("security_fence_recovery_required");
     return current;

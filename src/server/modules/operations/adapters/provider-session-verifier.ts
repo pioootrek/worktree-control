@@ -193,7 +193,8 @@ export class ProviderSessionVerifier implements CredentialVerifier {
     const authority = evaluateSessionAuthority(state, new Date(now).toISOString());
     if (!authority) return null;
     const evidence = authority.evidence;
-    if ((state.principalKind !== "owner" && state.principalKind !== "human") || !isText(state.principalId) || !canonicalInstant(state.mappingLinkedAt)
+    // A stored `owner` is retired at schema 57 and fails closed: never a human actor.
+    if (state.principalKind !== "human" || !isText(state.principalId) || !canonicalInstant(state.mappingLinkedAt)
       || evidence.sessionId !== sessionId || evidence.subject !== state.subject || !Number.isFinite(Date.parse(evidence.authenticatedAt))) return null;
     return { state, authority, generation: this.#fingerprint(sessionId, state, authority) };
   }
@@ -214,7 +215,7 @@ export class ProviderSessionVerifier implements CredentialVerifier {
     return createHash("sha256").update(text, "utf8").digest().readUIntBE(0, 6);
   }
 
-  /** A new object on every call; the boundary copies it again. The target has no owner sessions: both principal kinds are a human. */
+  /** A new object on every call; the boundary copies it again. Only a human principal reaches it. */
   #answer(sessionId: string, current: Current): VerifiedCredential {
     return {
       identity: { path: PATH, credentialId: sessionId, generation: current.generation },

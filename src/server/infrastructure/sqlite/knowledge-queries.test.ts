@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { SqliteStateStore } from "./sqlite-state-store";
+import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, type AuthenticatedPrincipal, type CredentialAuthenticationRecord } from "@/server/modules/identity";
 import { KnowledgeError, KnowledgeService } from "@/server/modules/knowledge";
 
@@ -28,20 +29,21 @@ function setup(ids: string[] = []) {
   store.saveKnowledgeProject({ id: "project-1", name: "Knowledge", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
   store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
   const actor: AuthenticatedPrincipal = { principalId: "agent-1", principalKind: "agent", credentialId: "credential-1", authenticationMethod: "agent_token" };
-  store.savePrincipal({ id: "owner-1", kind: "owner", status: "active" }, "test");
-  store.saveCredential({ ...credential, id: "owner-credential", principalId: "owner-1", kind: "owner_session", tokenPrefix: "wts_owner-credential", verifierHash: "b".repeat(64) }, "test");
-  store.saveKnowledgeProjectGrant({ principalId: "owner-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-  const owner: AuthenticatedPrincipal = { principalId: "owner-1", principalKind: "owner", credentialId: "owner-credential", authenticationMethod: "owner_session" };
+  // A fresh installation in token mode (the default): its installation token links runtime projects.
+  const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
+  const installation = authentication.authenticateInstallation(installationToken)!;
   let next = 0;
-  const installationAuthority = { isCurrentInstallationActor: (candidate: AuthenticatedPrincipal) => candidate.principalId === "installation" };
   const providerSessions = { isCurrentProviderSession: () => true };
-  const identity = new IdentityService(store, () => NOW, undefined, undefined, installationAuthority, undefined, providerSessions);
-  const service = new KnowledgeService(store, identity, () => NOW, () => ids[next++] ?? `id-${next}`);
-  return { directory, path, store, service, actor, owner };
-}
-
-function installationActor(authenticationMethod: "installation_token" | "none"): AuthenticatedPrincipal {
-  return { principalId: "installation", principalKind: "installation", credentialId: "installation", authenticationMethod };
+  const knowledge = (authority: AuthenticationService) => new KnowledgeService(store,
+    new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions), () => NOW, () => ids[next++] ?? `id-${next}`);
+  const service = knowledge(authentication);
+  /** The same installation restarted in open mode, where every caller is the anonymous installation. */
+  const openMode = () => {
+    authentication.setMode("open", "test");
+    const open = new AuthenticationService(store);
+    return { anonymous: open.anonymousInstallation()!, service: knowledge(open) };
+  };
+  return { directory, path, store, service, actor, installation, openMode };
 }
 
 /** An ordinary human with an active operator membership that includes knowledge:write. */
@@ -130,9 +132,9 @@ describe("knowledge service SQLite flow", () => {
   });
 
   it("preserves knowledge when its linked runtime project is removed", () => {
-    const { store, service, actor, owner } = setup(["thread-1"]);
+    const { store, service, actor, installation } = setup(["thread-1"]);
     const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-runtime", port: 4321, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "link" }, owner);
+    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "link" }, installation);
     service.createThread("project-1", { title: "Durable", body: "Keep me" }, { idempotencyKey: "thread" }, actor);
 
     store.removeProject(runtime.id, "test");
@@ -143,13 +145,13 @@ describe("knowledge service SQLite flow", () => {
   });
 
   it("archives by revision and can explicitly relink an existing knowledge project", () => {
-    const { store, service, actor, owner } = setup();
+    const { store, service, actor, installation } = setup();
     const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-runtime-first", port: 4322, executable: "pnpm", args: ["run", "dev"] });
     const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-runtime-second", port: 4323, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "link-first" }, owner);
-    expect(() => service.setRuntimeLink("project-1", second.id, 1, { idempotencyKey: "stale-link" }, owner))
+    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "link-first" }, installation);
+    expect(() => service.setRuntimeLink("project-1", second.id, 1, { idempotencyKey: "stale-link" }, installation))
       .toThrowError(expect.objectContaining({ code: "revision_conflict", currentRevision: 2 }));
-    expect(service.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "link-second" }, owner).value.link.runtimeProjectId).toBe(second.id);
+    expect(service.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "link-second" }, installation).value.link.runtimeProjectId).toBe(second.id);
 
     const archived = service.archiveProject("project-1", 3, { idempotencyKey: "archive" }, actor);
     expect(archived.value).toMatchObject({ status: "archived", revision: 4 });
@@ -164,26 +166,25 @@ describe("knowledge service SQLite flow", () => {
   });
 
   it("maps invalid runtime links to knowledge errors", () => {
-    const { store, service, owner } = setup();
-    expect(() => service.setRuntimeLink("project-1", "missing", 1, { idempotencyKey: "missing" }, owner))
+    const { store, service, installation } = setup();
+    expect(() => service.setRuntimeLink("project-1", "missing", 1, { idempotencyKey: "missing" }, installation))
       .toThrowError(expect.objectContaining<Partial<KnowledgeError>>({ code: "not_found" }));
 
     const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-runtime-shared", port: 4324, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "first-link" }, owner);
+    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "first-link" }, installation);
     store.saveKnowledgeProject({ id: "project-2", name: "Second", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
-    store.saveKnowledgeProjectGrant({ principalId: "owner-1", projectId: "project-2", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-    expect(() => service.setRuntimeLink("project-2", runtime.id, 1, { idempotencyKey: "duplicate-link" }, owner))
+    expect(() => service.setRuntimeLink("project-2", runtime.id, 1, { idempotencyKey: "duplicate-link" }, installation))
       .toThrowError(expect.objectContaining<Partial<KnowledgeError>>({ code: "invalid_request" }));
     store.close();
   });
 
   it("refuses an agent with knowledge:write to link, re-point or unlink a runtime project", () => {
-    const { store, service, actor, owner } = setup();
+    const { store, service, actor, installation } = setup();
     const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-agent-first", port: 4325, executable: "pnpm", args: ["run", "dev"] });
     const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-agent-second", port: 4326, executable: "pnpm", args: ["run", "dev"] });
     store.saveKnowledgeProject({ id: "project-2", name: "Unlinked", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
     store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-2", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "owner-link" }, owner);
+    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "installation-link" }, installation);
     const snapshot = () => ({
       projects: ["project-1", "project-2"].map(id => store.getKnowledgeProject(id)),
       links: ["project-1", "project-2"].map(id => store.getKnowledgeProjectRuntimeLink(id)),
@@ -238,25 +239,29 @@ describe("knowledge service SQLite flow", () => {
     store.close();
   });
 
-  it("lets the owner and the installation in token and open mode link, re-point and unlink with history", () => {
-    const { store, service, owner } = setup();
+  it("lets the installation in token and open mode link, re-point and unlink with history", () => {
+    const { store, service, installation, openMode } = setup();
     const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-allowed-first", port: 4329, executable: "pnpm", args: ["run", "dev"] });
     const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-allowed-second", port: 4330, executable: "pnpm", args: ["run", "dev"] });
 
-    expect(service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "owner-link" }, owner).value.link.runtimeProjectId).toBe(first.id);
-    expect(service.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "token-re-point" }, installationActor("installation_token")).value.link.runtimeProjectId).toBe(second.id);
-    expect(service.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, installationActor("none")).value.link).toMatchObject({ runtimeProjectId: null, unlinkedAt: NOW });
-    expect(service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: first.id, expectedRevision: 4, idempotencyKey: "owner-relink" } }, owner))
+    expect(service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "token-link" }, installation).value.link.runtimeProjectId).toBe(first.id);
+    expect(service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: second.id, expectedRevision: 2, idempotencyKey: "token-re-point" } }, installation))
+      .toMatchObject({ value: { link: { runtimeProjectId: second.id }, project: { revision: 3 } } });
+    const open = openMode();
+    // The open-mode controller does not take the token-mode actor; it takes the anonymous installation.
+    expect(() => open.service.setRuntimeLink("project-1", null, 3, { idempotencyKey: "stale-token-unlink" }, installation)).toThrow();
+    expect(open.service.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, open.anonymous).value.link).toMatchObject({ runtimeProjectId: null, unlinkedAt: NOW });
+    expect(open.service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: first.id, expectedRevision: 4, idempotencyKey: "open-relink" } }, open.anonymous))
       .toMatchObject({ value: { link: { runtimeProjectId: first.id }, project: { revision: 5 } } });
 
     expect(store.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
     const history = store.listHistory("project-1", "project", "project-1", 25, 0).items;
     expect(history.map(({ operation, revision, principalId, authenticationMethod }) => ({ operation, revision, principalId, authenticationMethod }))
       .sort((left, right) => left.revision - right.revision)).toEqual([
-      { operation: "linked", revision: 2, principalId: "owner-1", authenticationMethod: "owner_session" },
+      { operation: "linked", revision: 2, principalId: "installation", authenticationMethod: "installation_token" },
       { operation: "linked", revision: 3, principalId: "installation", authenticationMethod: "installation_token" },
       { operation: "unlinked", revision: 4, principalId: "installation", authenticationMethod: "none" },
-      { operation: "linked", revision: 5, principalId: "owner-1", authenticationMethod: "owner_session" },
+      { operation: "linked", revision: 5, principalId: "installation", authenticationMethod: "none" },
     ]);
     store.close();
   });

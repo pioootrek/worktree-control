@@ -11,6 +11,7 @@ import { AuthenticationService } from "@/server/modules/authentication";
 import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
+import { revokeSeededToken, seedAgentWithToken, seedScopedRuntimeAgent } from "./account-seeds";
 
 afterEach(cleanupStrictRoots);
 /** Manual session timers only: real gate deadlines and real SQLite remain untouched. */
@@ -32,15 +33,13 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
       authentication.setMode("token", "fixture");
       return authentication.authenticateInstallation(issued.token)!;
     }
-    const agent = f.identity.createAgent(f.ownerActor);
     if (scoped) {
-      const actions = ["projects:read", "claims:manage", "runtime:control"] as const;
-      f.identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions: [...actions], expectedRevision: 0 }, f.ownerActor);
-      const issued = f.identity.issueRuntimeCredential({ principalId: agent.id, label: "MCP fixture", expiresAt, projects: [{ projectId: project.id, actions: [...actions] }] }, f.ownerActor);
+      // No caller can issue a scoped runtime credential since D3-1a: the delegation and credential are synthetic
+      // rows under an active human sponsor, which the runtime policy accepts, so these cases keep the stored grant.
+      const issued = seedScopedRuntimeAgent(f.store, project.id, ["projects:read", "claims:manage", "runtime:control"], f.human.principalId, "MCP fixture", expiresAt ?? null);
       return f.identity.authenticateBearer(issued.token);
     }
-    const issued = f.identity.issueAgentToken({ principalId: agent.id, label: "MCP fixture" }, f.ownerActor);
-    return f.identity.authenticateBearer(issued.token);
+    return f.identity.authenticateBearer(seedAgentWithToken(f.store, "MCP fixture").token);
   });
   const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const processes = new ProcessManager();
@@ -129,7 +128,7 @@ describe("strict in-memory MCP protocol admission", () => {
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const revoke = f.run(() => f.identity.revokeCredential(mcp.actor.credentialId, f.ownerActor));
+      const revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
       const pending = mcp.client.callTool({ name: "get_identity", arguments: {} });
       hold.resume(); await hold.pending; await revoke;
       const result = await pending;
@@ -151,7 +150,7 @@ describe("strict in-memory MCP protocol admission", () => {
       await vi.waitFor(() => expect(mcp.diagnostic).toHaveBeenCalledWith("mcp.claim_auto_renew_deferred", expect.objectContaining({ reason: "database-busy" })));
       expect(mcp.session.claims.size).toBe(1);
       let revoke: Promise<unknown> | undefined;
-      if (mode === "revoke") revoke = f.run(() => f.identity.revokeCredential(mcp.actor.credentialId, f.ownerActor));
+      if (mode === "revoke") revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
       if (mode === "expiry") now += 2000;
       // The retried callback must recheck session and current authority after admission.
       mcp.clock.advance(1_000);
@@ -185,7 +184,7 @@ describe("strict in-memory MCP protocol admission", () => {
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const revoked = f.run(() => f.identity.revokeCredential(mcp.actor.credentialId, f.ownerActor));
+      const revoked = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
       ready.open(); await sleep(20); expect(start).toHaveBeenCalledOnce();
       hold.resume(); await hold.pending; await revoked;
       const result = await operation;

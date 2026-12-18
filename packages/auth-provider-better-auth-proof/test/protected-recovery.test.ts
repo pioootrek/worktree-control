@@ -1,5 +1,4 @@
 import { fileURLToPath } from "node:url";
-import { HumanAccountService } from "@/server/modules/identity";
 import { readFileSync, writeFileSync } from "node:fs";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
@@ -11,14 +10,15 @@ import { loadProof, readyIssuance, ISSUANCE } from "./fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { integrated, enrollTotp, enrollPasskey, passkeyLogin, passkeyOptions, pendingLogin, protectionState, select, sql, factorOptions, stagePasskey, fence, advance, STEP, verify, type Integrated } from "./integrated-fixture";
 import { closeStrictProof, cleanupStrictRoots, gate } from "./strict-fixture";
-import { OWNER_EMAIL, OWNER_PASSWORD, Client, readCommitted } from "./fixture";
+import { HUMAN_EMAIL, HUMAN_PASSWORD, Client, readCommitted } from "./fixture";
 import { onlineCliFixture, cliFixture } from "./cli-provider-fixture";
 import type { ProofFaultInjection } from "../src/index";
+import { disableSeededAccount, seedHuman } from "./account-seeds";
 
 const nextPassword = "fixture-protected-recovery-2";
 const opened: Integrated[] = [];
 const create = async (faults: ProofFaultInjection = {}) => { const f = await integrated(faults); opened.push(f); return f; };
-const recover = (f: Integrated, factors?: "reset" | "preserve") => f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: nextPassword, actor: "local-cli", ...(factors ? { factors } : {}) });
+const recover = (f: Integrated, factors?: "reset" | "preserve") => f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: nextPassword, actor: "local-cli", ...(factors ? { factors } : {}) });
 beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-07T12:00:05Z")); });
 afterEach(async () => { vi.useRealTimers(); for (const f of opened.splice(0)) await closeStrictProof(f); cleanupStrictRoots(); vi.restoreAllMocks(); });
 const snapshot = async (f: Integrated) => {
@@ -76,7 +76,7 @@ describe("protected real provider factor-loss recovery", () => {
       expect((await passkeyLogin(f, passkey)).result.status).toBeGreaterThanOrEqual(400);
     }
     const fresh = f.browser(); expect((await fresh.signIn(nextPassword)).status).toBe(200);
-    const current = await f.authenticate(fresh); expect(current?.principalId).toBe(f.owner.principalId); await expect(f.read(current!)).resolves.toBeDefined();
+    const current = await f.authenticate(fresh); expect(current?.principalId).toBe(f.human.principalId); await expect(f.read(current!)).resolves.toBeDefined();
     const replacement = await enrollPasskey(f, fresh);
     expect((await passkeyLogin(f, replacement)).result.status).toBe(200);
     if (passkey) expect((await passkeyLogin(f, passkey)).result.status).toBeGreaterThanOrEqual(400);
@@ -157,22 +157,32 @@ describe("protected real provider factor-loss recovery", () => {
   it("rechecks disabled mapping after the hashing await without changing any credential", async () => {
     const faults: ProofFaultInjection = {}, f = await create(faults);
     const before = await select(f, "SELECT * FROM authentication_ba_account");
-    faults.beforeRecoveryHash = async () => { f.storage.runControllerOperation(() => f.store.savePrincipal({ id: f.owner.principalId, kind: "owner", status: "revoked" }, "fixture")); };
+    faults.beforeRecoveryHash = async () => { f.storage.runControllerOperation(() => disableSeededAccount(f.store, f.human.principalId)); };
     await expect(recover(f, "reset")).rejects.toMatchObject({ code: "principal_unavailable" });
     expect(await select(f, "SELECT * FROM authentication_ba_account")).toEqual(before);
   });
 
-  it.each(["agent", "worker", "missing", "unlinked", "disabled", "revoked-mapping", "ambiguous-owner"])("refuses %s without changing recovery state", async kind => {
-    const f = await create(); let principalId = f.owner.principalId;
+  it.each(["agent", "worker", "missing", "unlinked", "disabled", "revoked-mapping", "retired-owner"])("refuses %s without changing recovery state", async kind => {
+    const f = await create(); let principalId = f.human.principalId;
     if (kind === "agent" || kind === "worker") {
       principalId = "unrecoverable-principal";
       await f.run(() => f.store.savePrincipal({ id: principalId, kind, status: "active" }, "fixture"));
     }
-    if (kind === "unlinked") principalId = (await f.run(() => new HumanAccountService(f.store.humanAccounts(), "local-cli").create())).id;
+    if (kind === "unlinked") principalId = await f.run(() => seedHuman(f.store));
     if (kind === "missing") principalId = "missing-principal";
-    if (kind === "disabled") await f.run(() => f.store.savePrincipal({ id: principalId, kind: "owner", status: "revoked" }, "fixture"));
+    if (kind === "disabled") await f.run(() => disableSeededAccount(f.store, principalId));
     if (kind === "revoked-mapping") await sql(f, "UPDATE authentication_provider_subjects SET status='revoked', revoked_at=?", [new Date().toISOString()]);
-    if (kind === "ambiguous-owner") await f.run(() => f.store.savePrincipal({ id: "second-owner", kind: "owner", status: "active" }, "fixture"));
+    // A retired owner can neither be written nor recovered. The principal writer refuses the owner kind itself, before
+    // any statement reaches schema 57's owner guard, and writes nothing (no principal row, no audit row).
+    if (kind === "retired-owner") {
+      principalId = "second-owner";
+      const unwritten = await snapshot(f);
+      const refused = await f.run(() => f.store.savePrincipal({ id: principalId, kind: "owner", status: "active" }, "fixture")).then(() => null, (error: unknown) => error);
+      expect(refused).toBeInstanceOf(Error);
+      expect((refused as Error).message).toBe("Owner principals are historical and cannot be written.");
+      expect(await select(f, "SELECT id FROM remote_principals WHERE id=?", [principalId])).toEqual([]);
+      expect(await snapshot(f)).toEqual(unwritten);
+    }
     const before = await snapshot(f);
     await expect(f.runtime.recoverLocal({ principalId, newPassword: nextPassword, factors: "reset", actor: "local-cli" })).rejects.toBeDefined();
     expect(await snapshot(f)).toEqual(before);
@@ -183,9 +193,9 @@ describe("protected real provider factor-loss recovery", () => {
     const old = await loadProof(f.store, undefined, fileURLToPath(new URL("./loader-fixtures/password-only-recovery.ts", import.meta.url)));
     try {
       expect(old.runtime.supportsLocalFactorReset).toBe(false);
-      await expect(old.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: nextPassword, factors: "reset", actor: "local-cli" })).rejects.toMatchObject({ code: "recovery_unavailable" });
+      await expect(old.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: nextPassword, factors: "reset", actor: "local-cli" })).rejects.toMatchObject({ code: "recovery_unavailable" });
       expect(await snapshot(f)).toEqual(before);
-      await old.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: nextPassword, actor: "local-cli" });
+      await old.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: nextPassword, actor: "local-cli" });
     } finally { await old.runtime.dispose(); }
   });
 
@@ -199,7 +209,7 @@ describe("protected real provider factor-loss recovery", () => {
 
   it("rechecks a principal disabled while recovery waits for its actual borrow", async () => {
     const f = await create(), before = await select(f, "SELECT * FROM authentication_ba_account");
-    const held = await fence(f, db => { db.prepare("UPDATE remote_principals SET status='revoked' WHERE id=?").run([f.owner.principalId]); });
+    const held = await fence(f, db => { db.prepare("UPDATE remote_principals SET status='revoked' WHERE id=?").run([f.human.principalId]); });
     const pending = recover(f, "reset").catch(error => error);
     held.release(); await held.pending;
     expect(await pending).toMatchObject({ code: "principal_unavailable" });
@@ -237,8 +247,8 @@ describe("protected CLI ordinary-human recovery", () => {
     let closeProvider: (() => Promise<void>) | undefined;
     try {
       if (!online) await f.configure();
-      const id = online ? ((await f.run(["human", "create"])).principal as { id: string }).id : await f.create();
-      await f.run(["enroll", "--principal-id", id, ...f.input({ email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD })]);
+      const id = await f.create();
+      await f.run(["enroll", "--principal-id", id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
       const open = async () => {
         const store = new SqliteStateStore(f.paths.databasePath), config = new FileProviderConfiguration(join(f.paths.dataDirectory, "authentication-provider.json")).read()!;
         await readyIssuance(store);
@@ -254,7 +264,7 @@ describe("protected CLI ordinary-human recovery", () => {
       expect((await b.post("/passkey/verify-confirmation", { response: key.assert(await passkeyOptions(b, "confirm"), { counter: 0 }) })).status).toBe(200);
       const login = new Browser({ runtime });
       expect((await login.post("/passkey/verify-authentication", { response: key.assert(await passkeyOptions(login, "authenticate")) })).status).toBe(200);
-      const started = await login.post("/two-factor/enable", { password: OWNER_PASSWORD });
+      const started = await login.post("/two-factor/enable", { password: HUMAN_PASSWORD });
       const seed = new Authenticator(started.json!.totpURI as string);
       expect((await verify(login, seed.code())).status).toBe(200);
       if (online) {
@@ -282,7 +292,7 @@ describe("protected CLI ordinary-human recovery", () => {
   it("refuses maintenance entered during hashing before any recovery write", async () => {
     const faults: ProofFaultInjection = {}, f = await onlineCliFixture({ faults });
     try {
-      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD })]);
+      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
       const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all());
       faults.beforeRecoveryHash = async () => { f.maintenance(); };
       await expect(f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: nextPassword, factors: "reset" })])).rejects.toMatchObject({ code: "maintenance" });
@@ -293,7 +303,7 @@ describe("protected CLI ordinary-human recovery", () => {
   it("refuses configuration drift during hashing without replacing the password", async () => {
     const faults: ProofFaultInjection = {}, f = await onlineCliFixture({ faults });
     try {
-      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD })]);
+      await f.run(["enroll", "--principal-id", f.principalId, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
       const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account").all());
       faults.beforeRecoveryHash = async () => {
         const path = join(f.paths.dataDirectory, "authentication-provider.json");
@@ -310,8 +320,8 @@ describe("protected CLI ordinary-human recovery", () => {
     const f = online ?? cliFixture();
     try {
       if (transport === "offline") await f.configure();
-      const principal = (await f.run(["human", "create"])).principal as { id: string };
-      await f.run(["enroll", "--principal-id", principal.id, ...f.input({ email: OWNER_EMAIL, name: "Human", password: OWNER_PASSWORD })]);
+      const principal = { id: await f.create() };
+      await f.run(["enroll", "--principal-id", principal.id, ...f.input({ email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD })]);
       const before = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM remote_principals ORDER BY id").all());
       expect(await f.run(["recover", "--principal-id", principal.id, ...f.input({ newPassword: nextPassword, factors: "reset" })])).toEqual({ principalId: principal.id, recovered: true, factors: "reset", removed: { totp: false, passkeys: 0 } });
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM remote_principals ORDER BY id").all())).toEqual(before);
@@ -319,7 +329,8 @@ describe("protected CLI ordinary-human recovery", () => {
         const c = new Client(online.runtime()); expect((await c.signIn(nextPassword)).status).toBe(200);
         expect((await online.runtime().authenticate(new Headers({ cookie: c.cookieHeader() })))?.principalId).toBe(principal.id);
       }
-      await f.run(["human", "disable", "--principal-id", principal.id]);
+      await expect(f.run(["human", "disable", "--principal-id", principal.id])).rejects.toMatchObject({ code: "invalid_input" });
+      await f.disable(principal.id);
       await expect(f.run(["recover", "--principal-id", principal.id, ...f.input({ newPassword: nextPassword, factors: "reset" })])).rejects.toMatchObject({ code: "principal_unavailable" });
     } finally { if (online) await online.close(); else f.remove(); }
   });

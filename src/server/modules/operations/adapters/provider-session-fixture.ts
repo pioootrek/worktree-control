@@ -22,6 +22,7 @@ export const PROVIDER_ID = "better-auth";
 export const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface SessionRow { subject: string; createdAt: string; expiresAt: string }
+/** `owner` only as a stored retired row (before schema 57) for negative proofs; it never resolves. */
 interface PrincipalRow { kind: "owner" | "human" | "agent"; status: "active" | "disabled" }
 interface MappingRow { principalId: string; status: "active" | "revoked"; linkedAt: string }
 interface NativeUser { twoFactorEnabled: boolean; totp: { id: string; secret: string; verified: boolean } | null }
@@ -32,9 +33,9 @@ const copy = <T>(value: T): T => structuredClone(value);
 /**
  * In-memory rows for one provider. Mirrors the SQLite projection of
  * `AuthenticationProtectionQueries.sessionState`: a session counts only while
- * its subject's mapping and principal are active and the principal is an owner
- * or human; `consistent` and `currentBinding` are derived from native rows as
- * there.
+ * its subject's mapping and principal are active and the principal is a
+ * human (a stored retired owner never counts); `consistent` and
+ * `currentBinding` are derived from native rows as there.
  */
 export class MemoryProviderStore implements ProtectionStore {
   readonly sessions = new Map<string, SessionRow>();
@@ -65,7 +66,8 @@ export class MemoryProviderStore implements ProtectionStore {
   activePrincipal(subject: string): string | null {
     const mapping = this.mappings.get(subject);
     const principal = mapping && this.principals.get(mapping.principalId);
-    return mapping?.status === "active" && principal?.status === "active" && (principal.kind === "owner" || principal.kind === "human") ? mapping.principalId : null;
+    // As the controller's storage resolves it: only a current active human. A stored retired owner row (schema 57) is never an account.
+    return mapping?.status === "active" && principal?.status === "active" && principal.kind === "human" ? mapping.principalId : null;
   }
   account(subject: string) { const row = this.accounts.get(subject); return row ? { ...row } : null; }
   createAccount(subject: string): void { this.accounts.set(subject, { generation: 1, policyRevision: 1, totpSelected: false, passkeySelected: false }); }
@@ -85,10 +87,9 @@ export class MemoryProviderStore implements ProtectionStore {
     const session = this.sessions.get(sessionId);
     const mapping = session && this.mappings.get(session.subject);
     if (!session || !mapping || this.activePrincipal(session.subject) !== mapping.principalId) return null;
-    const principal = this.principals.get(mapping.principalId)!;
     const evidence = this.evidence(sessionId), account = this.account(session.subject), native = this.native(session.subject);
     const consistent = !!account && account.totpSelected === (native.twoFactorEnabled && native.totp?.verified === true) && account.passkeySelected === (native.trusted > 0);
-    return { principalKind: principal.kind as "owner" | "human", mappingLinkedAt: mapping.linkedAt, subject: session.subject, principalId: mapping.principalId,
+    return { principalKind: "human", mappingLinkedAt: mapping.linkedAt, subject: session.subject, principalId: mapping.principalId,
       createdAt: session.createdAt, expiresAt: session.expiresAt, evidence, account: account && { ...account, consistent },
       currentBinding: evidence ? this.#binding(evidence, native) : null };
   }

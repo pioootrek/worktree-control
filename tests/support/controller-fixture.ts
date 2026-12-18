@@ -29,6 +29,8 @@ export interface ControllerFixture {
   /** New installations run in token mode; this installation token authorizes every transport. */
   installationToken: string;
   userBackupProjectId?: string;
+  /** Active agents seeded before the first start when `agents` is set; they hold no credential or grant. */
+  agentPrincipalIds: readonly string[];
   request<T>(path: string, init?: RequestInit): Promise<T>;
   requestResult<T>(path: string, init?: RequestInit): Promise<HttpResult<T>>;
   mcp(token?: string): Promise<FixtureMcpClient>;
@@ -107,7 +109,9 @@ async function createRepository(base: string, name: string, kind: FixtureProject
   return { main, alternate };
 }
 
-export async function startControllerFixture(projectCount = 3, projectKinds: FixtureProjectKind[] = [], options: { backups?: boolean; userBackups?: boolean; startupArguments?: string[]; nodeArguments?: string[]; restoredInstallation?: { data: string; state: string; token: string }; artifact?: { cli: string; webRoot: string } } = {}): Promise<ControllerFixture> {
+export async function startControllerFixture(projectCount = 3, projectKinds: FixtureProjectKind[] = [], options: { backups?: boolean; userBackups?: boolean; startupArguments?: string[]; nodeArguments?: string[]; restoredInstallation?: { data: string; state: string; token: string }; artifact?: { cli: string; webRoot: string }; agents?: number } = {}): Promise<ControllerFixture> {
+  // Seeding opens the source store, so it needs the database this tree's build creates in fresh directories.
+  if (options.agents !== undefined && (options.restoredInstallation || options.artifact)) throw new Error("Synthetic agents need a fresh installation of the built tree.");
   const artifactCli = options.artifact?.cli ?? join(repositoryRoot, "dist/cli/index.js");
   const artifactWeb = options.artifact?.webRoot ?? join(repositoryRoot, "out");
   const runtimeEnvironment = options.artifact ? { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" as const, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) } : process.env;
@@ -131,6 +135,13 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
       cwd: repositoryRoot, env: { ...runtimeEnvironment, WORKTREE_CONTROL_TOKEN: token, WORKTREE_CONTROL_DATA_DIR: data, WORKTREE_CONTROL_STATE_DIR: state }, timeout: 30000,
     });
     userBackupProjectId = (JSON.parse(created.stdout) as { project: { id: string } }).project.id;
+  }
+  let agentPrincipalIds: readonly string[] = [];
+  if (options.agents !== undefined) {
+    try {
+      const { seedSyntheticAgents } = await import("./synthetic-agents");
+      agentPrincipalIds = Object.freeze(seedSyntheticAgents(data, state, options.agents));
+    } catch (error) { await rm(base, { recursive: true, force: true }); throw error; }
   }
   const start = async (extraArguments: string[] = []) => {
     let output = "";
@@ -177,7 +188,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
       const result = await request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name, repositoryPath: repositories[index]!.main, port: ports[index], launchPreset: kinds[index] }) });
       projects.push({ id: result.project.id, name, port: ports[index]!, kind: kinds[index]!, ...repositories[index]! });
     }
-    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, installationToken: token, userBackupProjectId,
+    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, installationToken: token, userBackupProjectId, agentPrincipalIds,
       paths: { base, data, state },
       processState: () => ({ pid: lastProcess?.pid, code: lastProcess?.exitCode ?? null, signal: lastProcess?.signalCode ?? null }),
       signal(signal) { if (!child?.kill(signal)) throw new Error("Fixture controller signal was not delivered."); },

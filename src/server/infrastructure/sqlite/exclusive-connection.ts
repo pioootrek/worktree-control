@@ -68,8 +68,16 @@ interface Borrow { kind: "provider"; active: boolean; authorized: number; iterat
  */
 interface Participant {
   kind: "core"; admitted: boolean; ended: boolean; suspensions: number; pending: number;
-  readmitting: Promise<void> | null; iterators: Set<IterableIterator<unknown>>;
+  readmitting: Readmission | null; iterators: Set<IterableIterator<unknown>>;
 }
+/**
+ * One queued re-admission of a participant, shared by its idle calls that
+ * finish together. The ticket carries no caller's signal: each waiter is
+ * cancelled by its own signal, and the ticket leaves the queue only once no
+ * waiter remains, so one caller's abort never refuses another's wait. Once
+ * granted, an abort changes nothing, as for a granted root ticket.
+ */
+interface Readmission { promise: Promise<void>; waiters: number; granted: boolean; cancel: AbortController }
 /** Context of work running inside `idle`: it may not use SQL and never joins its suspended parent. */
 interface Suspended { kind: "suspended" }
 type Context = Borrow | Participant | Suspended;
@@ -225,11 +233,21 @@ export class ExclusiveSqliteConnection {
    * the same operation must not use SQL meanwhile. Branches that idle
    * independently take their own `runDetached` admission. Every idle call
    * returns re-admitted.
+   *
+   * Inside an admitted operation `signal` covers the whole call: already
+   * aborted on entry, the call is refused (`cancelled`) without running
+   * `operation` and without releasing admission; aborted by the time the work
+   * settles or while waiting for re-admission, the re-admission is refused
+   * (`cancelled`) at once, never taken by the immediate path and never waited
+   * for until its timeout. The caller then stays unadmitted: its later SQL
+   * needs a fresh admission. Another idle call of the same operation that
+   * shares the re-admission keeps waiting under its own signal.
    */
   async idle<T>(operation: () => Promise<T>, options: AdmissionRequestOptions = {}): Promise<T> {
     const current = this.#context.getStore();
     if (current?.kind === "provider") throw this.#providerContextError(current);
     if (current?.kind !== "core" || current.ended) return operation();
+    if (options.signal?.aborted) throw fail("cancelled", "The database operation was cancelled before admission.");
     const release = current.admitted && current.suspensions === 0;
     current.suspensions++;
     if (release) { current.admitted = false; this.#coreActive--; this.#grantNext(); }
@@ -439,16 +457,57 @@ export class ExclusiveSqliteConnection {
     if (participant.pending === 0) this.#endParticipant(participant);
   }
 
-  /** One re-admission per participant, shared by idle calls that finish together. */
+  /**
+   * One re-admission per participant, shared by idle calls that finish
+   * together. The same order as a root: state, then the caller's abort, both
+   * before any admission. The shared ticket's timeout and queue reserve are
+   * those of the call that created it.
+   */
   #readmit(participant: Participant, options: AdmissionRequestOptions): Promise<void> {
     if (this.#state === "closed") return Promise.reject(fail("closed", "The database connection is closed."));
     if (this.#state === "poisoned") return Promise.reject(fail("poisoned", "The database connection is unusable after a failed provider rollback."));
-    if (participant.readmitting) return participant.readmitting;
-    if (!this.#active && this.#queue.length === 0) { this.#admitCore(participant); return Promise.resolve(); }
-    const readmitting = this.#enqueue("core", () => this.#admitCore(participant), options)
-      .finally(() => { participant.readmitting = null; });
-    participant.readmitting = readmitting;
-    return readmitting;
+    if (options.signal?.aborted) return Promise.reject(fail("cancelled", "The database operation was cancelled before admission."));
+    let shared = participant.readmitting;
+    if (!shared) {
+      if (!this.#active && this.#queue.length === 0) { this.#admitCore(participant); return Promise.resolve(); }
+      const cancel = new AbortController();
+      const readmission: Readmission = { waiters: 0, granted: false, cancel, promise: Promise.resolve() };
+      readmission.promise = this.#enqueue("core", () => { readmission.granted = true; this.#admitCore(participant); },
+        { admissionTimeoutMs: options.admissionTimeoutMs, reserved: options.reserved, signal: cancel.signal })
+        .finally(() => { if (participant.readmitting === readmission) participant.readmitting = null; });
+      participant.readmitting = shared = readmission;
+    }
+    return this.#awaitReadmission(shared, participant, options.signal);
+  }
+
+  /**
+   * One waiter of a shared re-admission. Its abort refuses only this waiter;
+   * the last waiter to abort withdraws the ticket, so no admission is granted
+   * to a participant nobody waits for and no later idle call joins it.
+   */
+  #awaitReadmission(shared: Readmission, participant: Participant, signal: AbortSignal | undefined): Promise<void> {
+    shared.waiters++;
+    return new Promise<void>((resolve, reject) => {
+      let done = false;
+      const leave = (): boolean => {
+        if (done) return false;
+        done = true;
+        shared.waiters--;
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const onAbort = () => {
+        // Granted already (the caller is admitted again): the settlement below resolves it.
+        if (shared.granted || !leave()) return;
+        if (shared.waiters === 0) {
+          if (participant.readmitting === shared) participant.readmitting = null;
+          shared.cancel.abort();
+        }
+        reject(fail("cancelled", "The database operation was cancelled before admission."));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      shared.promise.then(() => { if (leave()) resolve(); }, (error: unknown) => { if (leave()) reject(error); });
+    });
   }
 
   /** Ends a participant: closes cursors it left open, then frees its share of admission. */

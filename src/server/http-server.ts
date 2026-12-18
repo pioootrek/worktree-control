@@ -511,42 +511,8 @@ export function createControllerServer(options: {
           }
           return;
         }
-        if (url.pathname === "/api/identity/bootstrap") {
-          if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-            return;
-          }
-          // Owner bootstrap belongs to legacy mode; token mode starts from the installation authority.
-          if (authenticateRuntime(request)?.kind !== "legacy") {
-            json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
-            return;
-          }
-          if (request.method !== "POST") {
-            response.setHeader("Allow", "POST");
-            json(response, 405, { error: "Method not allowed." });
-            return;
-          }
-          if (!options.identity) {
-            json(response, 503, { error: "Identity service is unavailable." });
-            return;
-          }
-          const value = strictRecord(await readJson(request), ["label", "sessionLifetimeSeconds"]);
-          const lifetime = value.sessionLifetimeSeconds;
-          if (lifetime !== undefined && typeof lifetime !== "number") throw new Error("Nieprawidłowe pole sessionLifetimeSeconds.");
-          try {
-            json(response, 200, options.identity.bootstrapOwnerSession({
-              label: optionalString(value, "label", 120),
-              sessionLifetimeSeconds: lifetime,
-            }));
-          } catch (error) {
-            if (error instanceof IdentityError && error.code === "owner_already_initialized") {
-              json(response, 409, { code: error.code, error: localizeServerMessage(error.message, locale) });
-              return;
-            }
-            throw error;
-          }
-          return;
-        }
+        // `/api/identity/bootstrap` was removed with owner sessions (D3-1a);
+        // it is an unknown endpoint behind runtime authentication below.
         if (url.pathname === "/api/identity/admin") {
           if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
             json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });

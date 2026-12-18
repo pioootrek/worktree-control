@@ -1,8 +1,6 @@
 export {
   IdentityError,
   IdentityService,
-  type BootstrapOwnerInput,
-  type BootstrappedOwner,
   type CreateKnowledgeProjectInput,
   type IdentityErrorCode,
   type IssueAgentTokenInput,

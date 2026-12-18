@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { ProviderRuntimeReadApplication } from "@/server/modules/authentication";
 import { cliFixture } from "./cli-provider-fixture";
-import { runtimeReaderFixture, EXISTING_OWNER, SECRET } from "./runtime-reader-fixture";
-import { OWNER_PASSWORD, readCommitted } from "./fixture";
+import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
+import { HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 
 const list = { operation: "list-projects" };
@@ -11,16 +11,17 @@ const route = "/api/runtime/read";
 type Fixture = Awaited<ReturnType<typeof runtimeReaderFixture>>;
 async function login(f: Fixture) {
   await f.enroll(); const http = await f.listen();
-  expect((await http.owner.login()).status).toBe(200);
-  expect((await http.human.login(OWNER_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await http.existing.login()).status).toBe(200);
+  expect((await http.human.login(HUMAN_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
   return http;
 }
 describe("real shared provider human runtime reader", () => {
   it("uses protected offline CLI and private IPC for explicit membership without loading any provider", async () => {
     const f = cliFixture();
     try {
-      // Offline workflow owns its ordinary singleton store. No provider configuration exists.
-      const human = (await f.run(["human", "create"])).principal as { id: string };
+      // Offline workflow owns its ordinary singleton store. No provider configuration exists. The human comes from the
+      // account.create writer under the controller lock (the retired provider human writer is refused since D3-1a).
+      const human = { id: await f.create() };
       const { SqliteStateStore } = await import("@/server/sqlite-store");
       const store = new SqliteStateStore(f.paths.databasePath);
       const p = store.addProject({ name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }); store.close();
@@ -32,28 +33,28 @@ describe("real shared provider human runtime reader", () => {
     } finally { f.remove(); }
     const online = await runtimeReaderFixture();
     try {
-      await online.set(EXISTING_OWNER); expect(online.load).not.toHaveBeenCalled();
-      expect(await online.run(["runtime-access", "list", "--principal-id", EXISTING_OWNER])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
-      await expect(online.set(EXISTING_OWNER)).rejects.toMatchObject({ code: "membership_revision_conflict" });
-      expect(await online.revoke(EXISTING_OWNER)).toMatchObject({ revision: 2, revokedAt: expect.any(String) });
-      await expect(online.set(EXISTING_OWNER, online.a.id, 1)).rejects.toMatchObject({ code: "membership_revision_conflict" });
-      expect(await online.set(EXISTING_OWNER, online.a.id, 2)).toMatchObject({ revision: 3, revokedAt: null });
+      await online.set(EXISTING_HUMAN); expect(online.load).not.toHaveBeenCalled();
+      expect(await online.run(["runtime-access", "list", "--principal-id", EXISTING_HUMAN])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      await expect(online.set(EXISTING_HUMAN)).rejects.toMatchObject({ code: "membership_revision_conflict" });
+      expect(await online.revoke(EXISTING_HUMAN)).toMatchObject({ revision: 2, revokedAt: expect.any(String) });
+      await expect(online.set(EXISTING_HUMAN, online.a.id, 1)).rejects.toMatchObject({ code: "membership_revision_conflict" });
+      expect(await online.set(EXISTING_HUMAN, online.a.id, 2)).toMatchObject({ revision: 3, revokedAt: null });
       expect(online.load).not.toHaveBeenCalled();
     } finally { await online.close(); }
   });
 
-  it("filters two real cookies, preserves the existing owner/history, and exposes only safe read fields with no own lease", async () => {
+  it("filters two real cookies, preserves the existing human/history, and exposes only safe read fields with no own lease", async () => {
     const f = await runtimeReaderFixture();
     try {
-      const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_OWNER), grants: f.store.listKnowledgeProjectGrants(EXISTING_OWNER), credentials: f.store.listPrincipalCredentials(EXISTING_OWNER) }));
+      const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
-      const http = await login(f), owner = await f.actor(http.owner), human = await f.actor(http.human);
-      for (const client of [http.owner, http.human]) expect(await client.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
+      const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
+      for (const client of [http.existing, http.human]) expect(await client.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
       await f.run(["knowledge-access", "set", ...f.input({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 })]);
       expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
-      await f.set(EXISTING_OWNER); await f.set(f.human, f.b.id);
-      expect(await f.app.execute(list, owner)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
-      expect(await http.owner.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.a.id }] } });
+      await f.set(EXISTING_HUMAN); await f.set(f.human, f.b.id);
+      expect(await f.app.execute(list, existing)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
+      expect(await http.existing.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.a.id }] } });
       expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.b.id }] } });
       expect((await f.app.execute(list, human) as { projects: unknown[] }).projects).toHaveLength(1);
       const hidden = await http.human.call(route, { body: { operation: "project-status", projectId: f.a.id } });
@@ -68,10 +69,11 @@ describe("real shared provider human runtime reader", () => {
       expect(JSON.stringify([status.body, trees.body, await f.core(() => f.composition.identity.describeIdentity(human))])).not.toContain(SECRET);
       // Even a caller supplying an agent's real owner string cannot make a provider actor own it.
       expect(await f.core(() => f.service.scopedProjectStatus(human, { owner: `agent:mcp:${SECRET}` }, f.a.id))).toMatchObject({ claim: "other", ownClaim: null });
-      expect(await f.core(() => f.composition.identity.describeIdentity(owner))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
-      expect(await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_OWNER), grants: f.store.listKnowledgeProjectGrants(EXISTING_OWNER), credentials: f.store.listPrincipalCredentials(EXISTING_OWNER) }))).toEqual(before);
+      expect(await f.core(() => f.composition.identity.describeIdentity(existing))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
+      expect(await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
-      expect(await f.core(() => f.store.listPrincipals("owner"))).toEqual([before.principal]);
+      expect(await f.core(() => f.store.listPrincipals("owner"))).toEqual([]);
+      expect(await f.core(() => f.store.listPrincipals("human"))).toContainEqual(before.principal);
       expect(f.load).toHaveBeenCalledOnce();
       const agentStatus = await f.core(() => f.service.scopedProjectStatus(f.agentActor, { owner: `agent:mcp:${SECRET}` }, f.a.id));
       expect(agentStatus).toMatchObject({ claim: "own", ownClaim: { worktreePath: "/code/a" }, actions: ["projects:read", "claims:manage", "tests:run"] });
@@ -81,7 +83,7 @@ describe("real shared provider human runtime reader", () => {
   it("never lets a reader mutate or use copied, foreign, missing-authority or bearer-owner actors", async () => {
     const f = await runtimeReaderFixture(), other = await runtimeReaderFixture();
     try {
-      const http = await login(f); await f.set(EXISTING_OWNER); await f.set(f.human);
+      const http = await login(f); await f.set(EXISTING_HUMAN); await f.set(f.human);
       const actor = await f.actor(http.human);
       for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run"] as const) {
         await expect(f.core(() => f.composition.identity.authorizeRuntime(actor, f.a.id, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
@@ -93,12 +95,12 @@ describe("real shared provider human runtime reader", () => {
       await expect(f.core(() => f.service.claimScopedProject(actor, { owner: `agent:mcp:${SECRET}` }, { projectId: f.a.id, worktreePath: "/code/a", reason: "spoof", idempotencyKey: "spoof" }))).rejects.toMatchObject({ code: "project_access_denied" });
       await expect(f.app.execute(list, { ...actor } as ProviderSessionActor)).rejects.toMatchObject({ code: "invalid_credential" });
       await expect(other.app.execute(list, actor)).rejects.toMatchObject({ code: "invalid_credential" });
-      await login(other); await other.set(EXISTING_OWNER);
+      await login(other); await other.set(EXISTING_HUMAN);
       // Both loaded runtimes contain this same stable owner ID. Object ownership still differs.
-      await expect(other.app.execute(list, await f.actor(http.owner))).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(other.app.execute(list, await f.actor(http.existing))).rejects.toMatchObject({ code: "invalid_credential" });
       const identityWithoutAuthority = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, undefined, f.store.runtimeMemberships());
       await expect(new ProviderRuntimeReadApplication(f.store.admission, identityWithoutAuthority, f.service).execute(list, actor)).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(f.core(() => f.composition.identity.authorizeRuntime(f.oldOwner, f.a.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
+      await expect(f.core(() => f.composition.identity.authorizeRuntime(f.legacyBearer, f.a.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
       for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read/unknown"]) {
         expect((await http.human.call(path, { body: {}, headers: { authorization: `Bearer ${f.installationToken}` } })).status).toBe(401);
       }
@@ -110,23 +112,23 @@ describe("real shared provider human runtime reader", () => {
     } finally { await f.close(); await other.close(); }
   });
 
-  it.each(["revoke", "disable", "logout", "recovery", "factor-reset", "expiry", "role", "permissions", "membership-delete", "subject-revoke", "owner-disable", "permissions-malformed"] as const)("suppresses the HTTP and direct retained result after %s during Git discovery", async reason => {
+  it.each(["revoke", "disable", "logout", "recovery", "factor-reset", "expiry", "role", "permissions", "membership-delete", "subject-revoke", "existing-disable", "permissions-malformed"] as const)("suppresses the HTTP and direct retained result after %s during Git discovery", async reason => {
     const f = await runtimeReaderFixture(), entered = gate(), resume = gate();
     let pending: Promise<unknown> | undefined;
     try {
-      const http = await login(f), ownerRead = reason === "recovery" || reason === "owner-disable";
-      const principalId = ownerRead ? EXISTING_OWNER : f.human, client = ownerRead ? http.owner : http.human;
+      const http = await login(f), ownerRead = reason === "recovery" || reason === "existing-disable";
+      const principalId = ownerRead ? EXISTING_HUMAN : f.human, client = ownerRead ? http.existing : http.human;
       await f.set(principalId); const actor = await f.actor(client);
       f.hooks.git = async () => { entered.open(); await resume.opened; };
       pending = client.call(route, { body: { operation: "list-worktrees", projectId: f.a.id } });
       await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
       if (reason === "revoke") await f.revoke(f.human);
-      if (reason === "disable") await f.run(["human", "disable", "--principal-id", f.human]);
+      if (reason === "disable") await f.disable(f.human);
       if (reason === "logout") expect((await http.human.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
-      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_OWNER, ...f.input({ newPassword: "replacement-human-password-1" })]);
+      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_HUMAN, ...f.input({ newPassword: "replacement-human-password-1" })]);
       if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
-      if (reason === "owner-disable") await f.sql("UPDATE remote_principals SET status='revoked' WHERE id=?", [EXISTING_OWNER]);
+      if (reason === "existing-disable") await f.sql("UPDATE remote_principals SET status='revoked' WHERE id=?", [EXISTING_HUMAN]);
       if (reason === "expiry") await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?', [new Date(Date.now() - 60_000).toISOString()]);
       if (reason === "membership-delete") await f.sql("DELETE FROM runtime_human_memberships WHERE principal_id=?", [f.human]);
       if (reason === "subject-revoke") await f.sql("UPDATE authentication_provider_subjects SET status='revoked',revoked_at=? WHERE principal_id=?", [new Date().toISOString(), f.human]);

@@ -17,6 +17,7 @@ import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./
 import { upgradePlanPath } from "./upgrade-plan";
 import type { UpgradeError } from "./upgrade-contract";
 import { CREATE_OPERATOR_PRINCIPAL } from "./operator-upgrade-acts";
+import { CONVERT_OWNERS } from "./account-upgrade-acts";
 import { providerAdminErrorBody } from "../../modules/authentication";
 import { runSecurityFenceCommand } from "@/cli/security-fence";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
@@ -28,7 +29,9 @@ import { createFencedAt49, createFencedDatabase } from "./fixtures/released-sche
  * inspect and apply and by the fence's establishment and resume before any
  * plan, backup, witness or write; a quarantine keeps the reserved author and
  * its history, and the next upgrade finds it present. Idempotency records
- * that survive the recovery answer unknown, as before.
+ * that survive the recovery answer unknown, as before. Since step 57 the
+ * upgrade runs at the supported target 57: the operator act still follows
+ * every mapping and authority act, and only the account act follows it.
  */
 const CYCLE = 30_000;
 const AT = "2026-12-01T00:00:00.000Z";
@@ -121,9 +124,9 @@ describe("the reserved operator author through the explicit upgrade", () => {
     const before = { principals: principals(paths), history: history(paths), watermark: watermark(paths) };
     expect(before.watermark).toBe(20);
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 56, marker: "absent" });
-    // The operator's act is the plan's last, after every mapping and authority act, with its review and lines.
-    expect(inspection.plan!.acts.at(-1)).toEqual({ kind: CREATE_OPERATOR_PRINCIPAL, payload: { principalId: "operator" } });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 57, marker: "absent" });
+    // The operator's act follows every mapping and authority act, with its review and lines; only the account act (step 57, no owner here) follows it.
+    expect(inspection.plan!.acts.slice(-2)).toEqual([{ kind: CREATE_OPERATOR_PRINCIPAL, payload: { principalId: "operator" } }, { kind: CONVERT_OWNERS, payload: { owners: [], admin: null } }]);
     expect(inspection.plan!.acts.filter(act => act.kind === CREATE_OPERATOR_PRINCIPAL)).toHaveLength(1);
     expect(inspection.review).toMatchObject({ operator: { principal: "create" } });
     expect(inspection.acts).toEqual(expect.arrayContaining([
@@ -132,7 +135,7 @@ describe("the reserved operator author through the explicit upgrade", () => {
     ]));
     // Inspect writes the plan, not the row.
     expect(principals(paths)).toEqual(before.principals);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(calls.count).toBe(1);
     expect(principals(paths)).toEqual([...before.principals, OPERATOR_ROW]);
     expect(history(paths)).toEqual(before.history);
@@ -155,10 +158,10 @@ describe("the reserved operator author through the explicit upgrade", () => {
     expect(resumeAt(paths, 55)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
     const before = { principals: principals(paths), history: history(paths) };
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 55, target: 56, marker: "pending" });
-    expect(inspection.plan!.steps.map(step => step.version)).toEqual([56]);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 55, target: 57, marker: "pending" });
+    expect(inspection.plan!.steps.map(step => step.version)).toEqual([56, 57]);
     expect(inspection.plan!.acts.filter(act => act.kind === CREATE_OPERATOR_PRINCIPAL)).toEqual([{ kind: CREATE_OPERATOR_PRINCIPAL, payload: { principalId: "operator" } }]);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(principals(paths)).toEqual([...before.principals, OPERATOR_ROW]);
     expect(history(paths)).toEqual(before.history);
     new SqliteStateStore(paths.databasePath).close();
@@ -166,34 +169,34 @@ describe("the reserved operator author through the explicit upgrade", () => {
 
   it("keeps it and its history through a quarantine; the next upgrade finds it present and writes no second row", async () => {
     const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 56);
+    createFencedDatabase(paths.databasePath, 57);
     write(paths, `INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES('project-a','A','active',1,'${AT}','${AT}');
       INSERT INTO knowledge_history(project_id,record_kind,record_id,operation,previous_json,principal_id,authentication_method,revision,created_at) VALUES
         ('project-a','project','project-a','created',NULL,'operator','local_lock',1,'${AT}'),('project-a','project','project-a','updated','{}','operator','local_socket',2,'${AT}');`);
     const before = { principals: principals(paths), history: history(paths) };
     expect(before.principals.filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
-    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 56 });
+    expect(resumeAt(paths)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
     expect(markerState(paths)).toBe("pending");
     expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
     expect(() => new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({ code: "upgrade_required" }));
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 56, target: 56, marker: "pending" });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 57, target: 57, marker: "pending" });
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CREATE_OPERATOR_PRINCIPAL);
     expect(inspection.review).toMatchObject({ operator: { principal: "present" } });
     expect(inspection.acts).toContain("The reserved local operator author operator exists and stays as it is.");
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 57 });
     expect({ principals: principals(paths), history: history(paths) }).toEqual(before);
     new SqliteStateStore(paths.databasePath).close();
   }, CYCLE);
 
   it("answers unknown for an idempotency record that survives the recovery and the upgrade", async () => {
     const paths = installation(), calls = { count: 0 };
-    createFencedDatabase(paths.databasePath, 56);
+    createFencedDatabase(paths.databasePath, 57);
     write(paths, `INSERT INTO operation_idempotency(operation_id,principal,idempotency_key,attempt,key_id,fingerprint,state,resources_json,result_json,transitions_json,
       charged_bytes,created_at,updated_at,expires_at) VALUES('fixture.write','operator','k-1','attempt-1','${"0".repeat(32)}','hmac-sha256:v1:${"e".repeat(64)}','completed','{}','1',NULL,2,1,1,${Date.now() + 3_600_000})`);
     resumeAt(paths);
     const inspection = inspectSqliteUpgrade(paths);
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(raw(paths, database => database.prepare("SELECT idempotency_key,state,result_json FROM operation_idempotency").all()))
       .toEqual([{ idempotency_key: "k-1", state: "unknown", result_json: null }]);
     expect(principals(paths).filter(row => (row as { kind: string }).kind === "operator")).toEqual([OPERATOR_ROW]);
@@ -201,7 +204,7 @@ describe("the reserved operator author through the explicit upgrade", () => {
 });
 
 describe("a principal already holding the reserved operator ID", () => {
-  it("is refused by the fence resume at 56, and by the upgrade's inspect and apply, before any plan, backup or write", async () => {
+  it("is refused by the fence resume at 57, and by the upgrade's inspect and apply, before any plan, backup or write", async () => {
     const paths = installation(), calls = { count: 0 };
     createFencedDatabase(paths.databasePath, 55);
     write(paths, `${SEED} INSERT INTO remote_principals(id,kind,status) VALUES('operator','agent','active');`);
@@ -235,7 +238,7 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(resumed.committed).not.toBe(true);
     expect(bytes(paths)).toEqual(unchanged);
     expect(existsSync(witnessFile)).toBe(false);
-    // At 55 the resume knows no reserved ID; the upgrade to 56 then refuses it.
+    // At 55 the resume knows no reserved ID; the upgrade to 57 then refuses it.
     expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 55).preflight, mode: "token" }, HANDOFF, 55))
       .toMatchObject({ trusted: true, quarantined: true, schemaVersion: 55 });
     const quarantined = bytes(paths);
@@ -280,8 +283,8 @@ describe("a principal already holding the reserved operator ID", () => {
     expect(bytes(paths)).toEqual(unchanged.database);
   }, CYCLE);
 
-  it("leaves the trusted no-op of establish and resume as it was without a collision, below 56 and with the reserved author at 56", async () => {
-    for (const version of [55, 56]) {
+  it("leaves the trusted no-op of establish and resume as it was without a collision, below 56 and with the reserved author at 56 and 57", async () => {
+    for (const version of [55, 56, 57]) {
       const paths = installation();
       createFencedDatabase(paths.databasePath, version);
       write(paths, SEED);
@@ -335,7 +338,7 @@ describe("a principal already holding the reserved operator ID", () => {
 });
 
 describe("a pre-fence installation recorded below step 14, which has no principals table", () => {
-  it("has no collision: inspection keeps its status, establishment reaches 56 and the upgrade creates the reserved author", async () => {
+  it("has no collision: inspection keeps its status, establishment reaches 57 and the upgrade creates the reserved author", async () => {
     const paths = installation(), calls = { count: 0 };
     mkdirSync(paths.dataDirectory, { recursive: true, mode: 0o700 });
     const database = unmanagedFixtureDatabase(paths.databasePath);
@@ -346,11 +349,11 @@ describe("a pre-fence installation recorded below step 14, which has no principa
     const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
     expect(status).toMatchObject({ code: "security_fence_establishment_required", trusted: false, establishmentAllowed: true });
     expect(status).not.toHaveProperty("operatorCollision");
-    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, changed: true, schemaVersion: 56 });
+    expect(maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF)).toMatchObject({ trusted: true, changed: true, schemaVersion: 57 });
     expect(markerState(paths)).toBe("pending");
     const inspection = inspectSqliteUpgrade(paths);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 56, target: 56, review: { operator: { principal: "create" } } });
-    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 56 });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 57, target: 57, review: { operator: { principal: "create" } } });
+    expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths, calls))).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(principals(paths).filter(row => (row as { id: string }).id === "operator")).toEqual([OPERATOR_ROW]);
   }, CYCLE);
 });

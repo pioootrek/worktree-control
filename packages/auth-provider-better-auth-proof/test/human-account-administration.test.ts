@@ -1,4 +1,5 @@
-import { requestAdminSocket } from "@/server/admin-socket";
+import { AdminRequestError, requestAdminSocket } from "@/server/admin-socket";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeIsolatedBrowserAuthentication } from "@/server/bootstrap/authentication";
@@ -7,24 +8,28 @@ import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
-import { HumanAccountQueries } from "@/server/infrastructure/sqlite/human-account-queries";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { ProviderAdminError } from "@/server/modules/authentication";
 import { HumanAccountService, type ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { knowledgePermissions } from "@/shared/contracts/authorization";
 import { runtimeActions } from "@/shared/contracts/runtime-access";
 import { aroundBrowser, BrowserClient, TRANSPORT_LIMITS } from "./browser-authentication-fixture";
 import { cliFixture, onlineCliFixture } from "./cli-provider-fixture";
-import { count, ORIGIN, OWNER_PASSWORD, readCommitted } from "./fixture";
+import { count, ORIGIN, HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { enrollTotp, enrollPasskey, passkeyLogin } from "./browser-factor-helpers";
 import { factorOptions, STEP } from "./integrated-fixture";
 import { gate } from "./strict-fixture";
+import { disableSeededAccount, SEED_AUTHOR, seedHuman } from "./account-seeds";
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 let peer = 1;
 const email = (n: number) => `human${n}@fixture.invalid`;
-const enroll = (n: number) => ({ email: email(n), name: `Human ${n}`, password: OWNER_PASSWORD });
-const create = async (f: Awaited<ReturnType<typeof onlineCliFixture>>) => ((await f.run(["human", "create"])).principal as { id: string }).id;
+const enroll = (n: number) => ({ email: email(n), name: `Human ${n}`, password: HUMAN_PASSWORD });
+// Humans come from the account.create writer (D3-1a); provider administration no longer creates, lists or disables them.
+const create = (f: Awaited<ReturnType<typeof onlineCliFixture>>) => f.runCore(() => seedHuman(f.store));
+const disable = (f: Awaited<ReturnType<typeof onlineCliFixture>>, id: string) => f.runCore(() => disableSeededAccount(f.store, id));
+const retired = [["human", "create"], ["human", "list"], ["human", "list", "--limit", "1"], ["human", "disable", "--principal-id", "p"], ["owner", "create"]];
 async function project(f: Awaited<ReturnType<typeof onlineCliFixture>>, id: string) {
   await f.runCore(() => f.store.saveKnowledgeProject({ id, name: id, status: "active", revision: 1,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture"));
@@ -51,8 +56,8 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   const path = join(f.root, "human-browser.sock");
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(path, resolve); });
   const a = new BrowserClient(path), b = new BrowserClient(path);
-  expect(await a.login(OWNER_PASSWORD, email(1))).toMatchObject({ status: 200, body: { authenticated: true } });
-  expect(await b.login(OWNER_PASSWORD, email(2))).toMatchObject({ status: 200, body: { authenticated: true } });
+  expect(await a.login(HUMAN_PASSWORD, email(1))).toMatchObject({ status: 200, body: { authenticated: true } });
+  expect(await b.login(HUMAN_PASSWORD, email(2))).toMatchObject({ status: 200, body: { authenticated: true } });
   expect(await a.session()).toMatchObject({ status: 200, body: { principal: { id: h1, kind: "human" } } });
   expect(await b.session()).toMatchObject({ status: 200, body: { principal: { id: h2, kind: "human" } } });
   const actor = async (client: BrowserClient) => { const value = await f.runtime().authenticate(new Headers({ cookie: client.cookie })); expect(value).not.toBeNull(); return value!; };
@@ -66,18 +71,35 @@ async function sql(f: Awaited<ReturnType<typeof onlineCliFixture>>, sql: string,
   try { await storage.borrow(async () => { connection.prepare(sql).run(values); }); } finally { connection.close(); }
 }
 
+/** The exact status and JSON body the legacy admin channel writes, bounded by a deadline. */
+function rawAdmin(socketPath: string, body: unknown, timeoutMs: number) {
+  return new Promise<{ status: number | undefined; body: unknown }>((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const call = httpRequest({ socketPath, path: "/auth", method: "POST", timeout: timeoutMs,
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk)); response.on("error", reject);
+      response.on("end", () => {
+        try { resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }); } catch (error) { reject(error); }
+      });
+    });
+    call.on("timeout", () => call.destroy(Error("raw admin request timed out")));
+    call.on("error", reject); call.end(payload);
+  });
+}
+
 describe("protected ordinary humans and real isolated Knowledge cookies", () => {
   it("shares offline/private-IPC lifecycle and membership operations without importing a provider", async () => {
     const f = cliFixture();
     try {
-      const human = (await f.run(["human", "create"])).principal as { id: string; kind: string };
+      const human = { id: await f.create() };
       const store = new SqliteStateStore(f.paths.databasePath), now = new Date().toISOString();
       store.saveKnowledgeProject({ id: "k", name: "k", status: "active", revision: 1, createdAt: now, updatedAt: now }, "fixture");
       await store.closeAfterDrain();
       expect(await f.run(["knowledge-access", "set", ...f.input(membership(human.id, "k"))])).toMatchObject({ revision: 1 });
-      expect(await f.run(["human", "list", "--limit", "1"])).toMatchObject({ items: [{ id: human.id, kind: "human", enrollment: "absent" }], nextAfter: null });
-      expect(await f.run(["human", "disable", "--principal-id", human.id])).toMatchObject({ changed: true });
-      expect(await f.run(["human", "disable", "--principal-id", human.id])).toMatchObject({ changed: false });
+      expect(await f.run(["knowledge-access", "list", "--principal-id", human.id])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      expect(await f.run(["status", "--principal-id", human.id])).toMatchObject({ principal: { id: human.id, kind: "human", status: "active", enrollment: "absent" } });
+      for (const args of retired) await expect(f.run(args)).rejects.toMatchObject({ code: "invalid_input" });
       expect(count(f.paths.databasePath, "principal_credentials")).toBe(0); expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0);
     } finally { f.remove(); }
     const online = await onlineCliFixture({ beforeLoad: async () => { throw Error("must not load"); } });
@@ -86,7 +108,9 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       await set(online, membership(id, k));
       expect(await online.run(["knowledge-access", "list", "--principal-id", id])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
       await online.run(["knowledge-access", "revoke", ...online.input({ principalId: id, scope: { kind: "knowledge-project", id: k }, expectedRevision: 1 })]);
-      await online.run(["human", "disable", "--principal-id", id]);
+      for (const args of retired) await expect(online.run(args)).rejects.toMatchObject({ code: "invalid_input" });
+      await disable(online, id);
+      await expect(online.run(["knowledge-access", "set", ...online.input(membership(id, k, 2))])).rejects.toMatchObject({ code: "principal_unavailable" });
       expect(online.loads()).toBe(0);
     } finally { await online.close(); }
   });
@@ -116,7 +140,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       expect(await content(f.b, "create_task", task(f.k2, "read-only"))).toMatchObject({ status: 403 });
       const metadata = await f.providerKnowledge.describeIdentity(await f.actor(f.a));
       expect(metadata).toMatchObject({ principal: { kind: "human" }, credential: null, knowledgeGrants: [{ projectId: f.k1, permissions: ["knowledge:read"] }] });
-      const text = JSON.stringify(metadata); for (const privateValue of [email(1), OWNER_PASSWORD, f.a.cookie]) expect(text).not.toContain(privateValue);
+      const text = JSON.stringify(metadata); for (const privateValue of [email(1), HUMAN_PASSWORD, f.a.cookie]) expect(text).not.toContain(privateValue);
     } finally { await f.close(); }
   });
 
@@ -154,7 +178,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
           const humans = new HumanAccountService(f.store.humanAccounts(), "local-admin");
           if (action === "narrow") humans.set(membership(f.h1, f.k1, 1, "reader"));
           else if (action === "revoke") humans.revoke({ principalId: f.h1, scope: { kind: "knowledge-project", id: f.k1 }, expectedRevision: 1 });
-          else humans.disable(f.h1);
+          else disableSeededAccount(f.store, f.h1);
         });
         entered.open(); await release.opened;
       });
@@ -170,37 +194,40 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { release.open(); await held; await f.close(); }
   });
 
-  it("recovers global session capacity after disabling a non-owner and preserves other humans", async () => {
+  it("recovers global session capacity after account.disable and preserves other humans", async () => {
     const f = await setup({ sessionPolicy: { sessionRows: 3, sessionReconcileBatch: 1 } });
     try {
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a);
-      expect((await f.a.login(OWNER_PASSWORD, email(1))).status).toBe(200);
+      expect((await f.a.login(HUMAN_PASSWORD, email(1))).status).toBe(200);
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(3);
-      expect((await f.b.login(OWNER_PASSWORD, email(2))).status).toBe(503);
-      expect(await f.run(["human", "disable", "--principal-id", f.h1])).toMatchObject({ changed: true });
+      expect((await f.b.login(HUMAN_PASSWORD, email(2))).status).toBe(503);
+      expect(await disable(f, f.h1)).toMatchObject({ changed: true, reclaimedSessions: 2, sessionsRemaining: false });
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(1);
       await expect(f.providerKnowledge.describeIdentity(actor)).rejects.toMatchObject({ code: "invalid_credential" });
       expect((await f.a.session()).body).toEqual({ authenticated: false });
       expect((await f.b.session()).status).toBe(200);
-      expect((await f.b.login(OWNER_PASSWORD, email(2))).status).toBe(200);
-      expect((await f.a.login(OWNER_PASSWORD, email(1))).status).toBeGreaterThanOrEqual(400);
+      expect((await f.b.login(HUMAN_PASSWORD, email(2))).status).toBe(200);
+      expect((await f.a.login(HUMAN_PASSWORD, email(1))).status).toBeGreaterThanOrEqual(400);
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(2);
-      expect(await f.run(["human", "disable", "--principal-id", f.h1])).toMatchObject({ changed: false });
+      expect(await disable(f, f.h1)).toMatchObject({ changed: false, reclaimedSessions: 0 });
     } finally { await f.close(); }
   });
 
-  it("reports committed revocation on interrupted reclamation and resumes on a repeated disable", async () => {
+  it("reports committed revocation on bounded reclamation and finishes it on a repeated disable", async () => {
     const f = await setup();
     try {
-      expect((await f.a.login(OWNER_PASSWORD, email(1))).status).toBe(200);
-      const interrupted = vi.spyOn(HumanAccountQueries.prototype, "removeDisabledHumanSession").mockImplementationOnce(() => { throw Error("fixture interrupted reclamation"); });
-      await expect(f.run(["human", "disable", "--principal-id", f.h1])).rejects.toMatchObject({ code: "provider_failed", committed: true });
-      interrupted.mockRestore();
+      expect((await f.a.login(HUMAN_PASSWORD, email(1))).status).toBe(200);
+      expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(3);
+      const bounded = (sessionLimit: number) => f.runCore(() => f.store.accountAdministration().disable(f.h1,
+        { protectLastAdmin: false, at: new Date().toISOString(), sessionLimit, author: SEED_AUTHOR }));
+      expect(await bounded(1)).toMatchObject({ kind: "human", changed: true, reclaimedSessions: 1, sessionsRemaining: true });
       expect((await f.a.session()).body).toEqual({ authenticated: false });
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(2);
-      expect(await f.run(["human", "disable", "--principal-id", f.h1])).toMatchObject({ changed: false });
+      expect(await bounded(1)).toMatchObject({ changed: false, reclaimedSessions: 1, sessionsRemaining: false });
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(1);
-      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='identity.human_disabled'").get())).toEqual({ n: 1 });
+      expect((await f.b.session()).status).toBe(200);
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='account.disabled'").get())).toEqual({ n: 2 });
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='identity.human_disabled'").get())).toEqual({ n: 0 });
     } finally { await f.close(); }
   });
 
@@ -210,9 +237,9 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const original = f.runtime().browser.bind(f.runtime());
       vi.spyOn(f.runtime(), "browser").mockImplementation((...args) => args[0] !== "sign-in" ? original(...args) : aroundBrowser(async () => {
         const lifetime = original(...args); await lifetime.result;
-        await f.run(["human", "disable", "--principal-id", f.h1]); return lifetime;
+        await disable(f, f.h1); return lifetime;
       }));
-      const result = await f.a.login(OWNER_PASSWORD, email(1));
+      const result = await f.a.login(HUMAN_PASSWORD, email(1));
       expect(result.status).toBeGreaterThanOrEqual(400);
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(1);
       expect((await f.b.session()).body).toMatchObject({ authenticated: true });
@@ -242,7 +269,8 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       for (const forged of [{ ...actor }, structuredClone(actor), { ...actor, principalKind: "owner" }, await other.actor(other.a)]) {
         await expect(f.providerKnowledge.describeIdentity(forged as ProviderSessionActor)).rejects.toMatchObject({ code: "invalid_credential" });
       }
-      await sql(f, "UPDATE remote_principals SET kind='owner' WHERE id=?", [f.h1]);
+      await expect(sql(f, "UPDATE remote_principals SET kind='owner' WHERE id=?", [f.h1])).rejects.toThrow(/owner principals are retired/);
+      await sql(f, "UPDATE remote_principals SET kind='agent' WHERE id=?", [f.h1]);
       await expect(f.providerKnowledge.describeIdentity(actor)).rejects.toMatchObject({ code: "invalid_credential" });
       await sql(f, "UPDATE remote_principals SET kind='human' WHERE id=?", [f.h1]);
       await sql(f, "UPDATE authentication_provider_subjects SET linked_at='2026-11-01T00:00:00.000Z' WHERE principal_id=?", [f.h1]);
@@ -261,13 +289,15 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
           input: { newPassword: "fixture-reset-denied-123", factors: "reset" } } })).status).not.toBe(200);
       }
       for (const action of runtimeActions) await expect(f.runCore(() => f.identity.authorizeRuntime(actor, f.k1, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      for (const effect of [() => f.identity.createAgent(actor), () => f.identity.issueAgentToken({ principalId: "agent", label: "denied" }, actor),
+      for (const effect of [() => f.identity.issueAgentToken({ principalId: "agent", label: "denied" }, actor),
         () => f.identity.createWorker(actor), () => f.identity.requireOwnerSession(actor)]) await expect(f.runCore(effect)).rejects.toMatchObject({ code: "owner_authentication_required" });
       for (const path of ["/api/identity/admin", "/api/projects", "/api/backups", "/api/dev-vault", "/api/remote-verification", "/api/events"]) {
-        expect((await f.a.call(path, { body: { command: "auth-provider", action: "human-create", actor: "local-cli" } })).status).toBe(401);
+        for (const action of ["human-create", "owner-create", "recover"]) {
+          expect((await f.a.call(path, { body: { command: "auth-provider", action, actor: "local-cli" } })).status).toBe(401);
+        }
       }
       const password = "fixture-human-self-changed-123";
-      expect(await f.a.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: password } })).toMatchObject({ status: 200 });
+      expect(await f.a.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: password } })).toMatchObject({ status: 200 });
       expect(await new BrowserClient(f.a.socketPath).login(password, email(1))).toMatchObject({ status: 200 });
     } finally { await f.close(); }
   });
@@ -287,7 +317,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       expect(await content(fresh, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200 });
       expect(await content(fresh, "create_task", task(f.k1))).toMatchObject({ status: 403 });
       expect(await f.run(["knowledge-access", "list", "--principal-id", f.h1])).toEqual(prior);
-      expect((await new BrowserClient(f.a.socketPath).login(OWNER_PASSWORD, email(1))).status).toBe(401);
+      expect((await new BrowserClient(f.a.socketPath).login(HUMAN_PASSWORD, email(1))).status).toBe(401);
     } finally { await f.close(); }
   });
 
@@ -312,12 +342,12 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       if (method === "totp") {
         const authenticator = await enrollTotp(f.a);
         vi.setSystemTime(Date.now() + STEP * 2);
-        expect(await f.a.login(OWNER_PASSWORD, email(1))).toMatchObject({ status: 200, body: { authenticated: false, outcome: "challenge" } });
+        expect(await f.a.login(HUMAN_PASSWORD, email(1))).toMatchObject({ status: 200, body: { authenticated: false, outcome: "challenge" } });
         expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 401 });
         expect(await f.a.call("/api/auth/two-factor/verify-totp", { body: { code: authenticator.code() } })).toMatchObject({ status: 200, body: { authenticated: true } });
       } else {
         const authenticator = await enrollPasskey(f.a);
-        expect(await f.a.login(OWNER_PASSWORD, email(1))).toMatchObject({ status: 401 });
+        expect(await f.a.login(HUMAN_PASSWORD, email(1))).toMatchObject({ status: 401 });
         expect(await passkeyLogin(f.a, authenticator, { counter: 1 })).toMatchObject({ status: 200, body: { authenticated: true } });
       }
       expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200 });
@@ -333,16 +363,16 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const id = await create(first);
       const pending = first.run(["enroll", "--principal-id", id, ...first.input(enroll(1))]).catch(error => error);
       await vi.waitFor(() => expect(first.loads()).toBe(1));
-      await first.run(["human", "disable", "--principal-id", id]); wait.open();
+      await disable(first, id); wait.open();
       expect(await pending).toMatchObject({ code: "principal_unavailable" });
       expect(count(first.paths.databasePath, "authentication_ba_user")).toBe(0);
     } finally { wait.open(); await first.close(); }
-    let disable: (() => void) | undefined, calls = 0;
+    let disableLate: (() => void) | undefined, calls = 0;
     const provisioned = vi.fn(async () => undefined);
-    const late = await onlineCliFixture({ faults: { afterProvisionedUser: provisioned }, beforeProviderTransaction: () => { if (disable) { const op = disable; disable = undefined; calls++; op(); } } });
+    const late = await onlineCliFixture({ faults: { afterProvisionedUser: provisioned }, beforeProviderTransaction: () => { if (disableLate) { const op = disableLate; disableLate = undefined; calls++; op(); } } });
     try {
       const id = await create(late);
-      disable = () => new HumanAccountService(late.store.humanAccounts(), "local-admin").disable(id);
+      disableLate = () => { disableSeededAccount(late.store, id); };
       await expect(late.run(["enroll", "--principal-id", id, ...late.input(enroll(1))])).rejects.toMatchObject({ code: "principal_unavailable" });
       expect(calls).toBe(1); expect(provisioned).toHaveBeenCalledOnce();
       expect(await late.runCore(() => late.store.getPrincipal(id))).toMatchObject({ status: "revoked" });
@@ -350,23 +380,31 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { await late.close(); }
   });
 
-  it("settles an accepted human creation after IPC response timeout without automatic replay", async () => {
+  it("refuses retired human and owner creation at the socket at once, even while provider storage is held", async () => {
     const f = await onlineCliFixture(), entered = gate(), release = gate();
     let holding: Promise<unknown> | undefined;
     try {
       const storage = f.store.authenticationProviderStorage();
+      const principals = () => readCommitted(f.paths.databasePath, db => db.prepare("SELECT id,kind,status FROM remote_principals ORDER BY id").all());
+      const before = principals();
       holding = storage.borrow(async () => { entered.open(); await release.opened; });
       await entered.opened;
-      const result = await requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action: "human-create" }, 15, 16 * 1024).catch(error => error);
-      expect(result).toMatchObject({ code: "admin_timeout" }); expect(result).not.toHaveProperty("committed");
+      const refusal = new ProviderAdminError("invalid_input").message;
+      for (const action of ["human-create", "owner-create", "human-list", "human-disable"]) {
+        // The trusted wire reply is exactly code and message: it asserts neither a commit nor unconfirmed cleanup.
+        expect(await rawAdmin(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000))
+          .toEqual({ status: 400, body: { code: "invalid_input", error: refusal } });
+        // The client error always declares both fields; a refusal leaves them undefined.
+        const result = await requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000, 16 * 1024).catch(error => error);
+        expect(result).toBeInstanceOf(AdminRequestError);
+        if (!(result instanceof AdminRequestError)) throw new Error(`expected AdminRequestError for ${action}`);
+        expect(result).toMatchObject({ code: "invalid_input", message: refusal });
+        expect(result.committed).toBeUndefined(); expect(result.cleanupConfirmed).toBeUndefined();
+      }
       release.open(); await holding;
-      await vi.waitFor(() => expect(count(f.paths.databasePath, "remote_principals")).toBe(4)); // installation, legacy owner, reserved operator author, one human
-      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT kind,count(*) n FROM remote_principals GROUP BY kind ORDER BY kind").all()))
-        .toEqual([{ kind: "human", n: 1 }, { kind: "installation", n: 1 }, { kind: "operator", n: 1 }, { kind: "owner", n: 1 }]);
-      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT id,kind,status FROM remote_principals WHERE id='operator' OR kind='operator'").all()))
-        .toEqual([{ id: "operator", kind: "operator", status: "active" }]);
-      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='identity.human_created'").get())).toEqual({ n: 1 });
-      expect(await f.run(["human", "list"])).toMatchObject({ items: [{ kind: "human" }], nextAfter: null });
+      expect(principals()).toEqual(before);
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM remote_principals WHERE kind='owner'").get())).toEqual({ n: 0 });
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type IN ('identity.human_created','identity.owner_created')").get())).toEqual({ n: 0 });
       expect(f.loads()).toBe(0);
     } finally { release.open(); await holding; await f.close(); }
   });
@@ -378,7 +416,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a); fail = true;
       await expect(f.runtime().revokeSubject({ principalId: f.h1, actor: "fixture" })).rejects.toMatchObject({ code: "invalidation_failed", committed: true });
       await expect(f.providerKnowledge.describeIdentity(actor)).rejects.toMatchObject({ code: "invalid_credential" });
-      await f.run(["human", "disable", "--principal-id", f.h1]);
+      await disable(f, f.h1);
       expect(await f.runCore(() => f.store.getPrincipal(f.h1))).toMatchObject({ status: "revoked" });
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT status FROM authentication_provider_subjects WHERE principal_id=?").get(f.h1))).toEqual({ status: "revoked" });
     } finally { await f.close(); }

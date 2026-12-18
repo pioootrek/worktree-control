@@ -4,6 +4,7 @@ import { EventStream } from "@/server/events";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupRoots } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, strictProof } from "./strict-fixture";
+import { revokeAgentKnowledgeGrant, revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 
 afterEach(() => { cleanupRoots(); cleanupStrictRoots(); });
 
@@ -13,12 +14,11 @@ describe("Knowledge delivery and queued revocation", () => {
     const events = new EventStream(f.store.admission);
     let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
-      const agent = await f.run(() => f.identity.createAgent(f.ownerActor));
-      const issued = await f.run(() => f.identity.issueAgentToken({ principalId: agent.id, label: "event-reader" }, f.ownerActor));
+      const issued = await f.run(() => seedAgentWithToken(f.store, "event-reader")), agent = { id: issued.agentId };
       const actor = await f.run(() => f.identity.authenticateBearer(issued.token));
       const project = await f.run(() => {
-        const project = f.identity.createKnowledgeProject({ name: "Private activity" }, f.ownerActor);
-        f.identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, f.ownerActor);
+        const project = seedKnowledgeProject(f.store, "Private activity");
+        seedAgentKnowledgeGrant(f.store, agent.id, project.id, ["knowledge:read"]);
         return project;
       });
       const order: string[] = [], writes: string[] = [], admittedWrites: boolean[] = [];
@@ -40,8 +40,8 @@ describe("Knowledge delivery and queued revocation", () => {
       events.publishKnowledge(project.id);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       const revoked = f.run(() => {
-        if (kind === "grant") f.identity.revokeKnowledgeGrant(agent.id, project.id, f.ownerActor);
-        else f.identity.revokeCredential(issued.credential.id, f.ownerActor);
+        if (kind === "grant") revokeAgentKnowledgeGrant(f.store, agent.id, project.id);
+        else revokeSeededToken(f.store, issued.credential.id);
         order.push("revocation");
       });
       expect(f.store.admissionSnapshot().queuedCore).toBe(2);

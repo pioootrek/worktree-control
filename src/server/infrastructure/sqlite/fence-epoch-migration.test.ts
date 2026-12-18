@@ -26,16 +26,16 @@ const triggers = (database: Database.Database) => new Map((database.prepare("SEL
 const RECOGNITION = /Unsupported or unrecognized database schema/;
 
 describe("schema step 54: transaction epoch triggers", () => {
-  it("is an explicit target below the supported 56, with its name, checksum and structural step", () => {
-    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
+  it("is an explicit target below the supported 57, with its name, checksum and structural step", () => {
+    // Step 57 is the supported version; it is pinned in owner-continuity-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
     expect(FENCE_EPOCH_VERSION).toBe(54);
     expect(schemaTarget(54)).toBe(54);
     expect(upgradeTarget(54)).toBe(54);
     expect(fenceEpochMigration.name).toBe("security-fence-transaction-epoch");
     expect(fenceEpochChecksum).toBe(createHash("sha256").update(`54\0security-fence-transaction-epoch\0${fenceEpochMigration.sql}`).digest("hex"));
     expect(structuralSteps(53, 54)).toEqual([{ version: 54, name: fenceEpochMigration.name, checksum: fenceEpochChecksum }]);
-    expect(() => schemaTarget(57)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(58)).toThrow("Unsupported schema target.");
   });
 
   it("replaces exactly every fence trigger of 53 by name, with one body that asks the transaction owner for its epoch", () => {
@@ -141,7 +141,7 @@ describe("schema step 54: transaction epoch triggers", () => {
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(53).map(trigger => [trigger.name, trigger.sql])));
   });
 
-  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers, from 54 and from the default 56", () => {
+  it("is rewound by the synthetic fixture to a database recognised at 53 with the historical triggers, from 54 and from the default 57", () => {
     const at54 = at(54);
     rewindFenceEpoch(at54);
     expect(inspectSchema(at54, 53)).toEqual({ version: 53, fresh: false });

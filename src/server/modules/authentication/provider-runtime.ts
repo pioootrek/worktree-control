@@ -59,10 +59,10 @@ export class AuthenticationProviderError extends Error {
 export interface ProviderSubjectStore extends ProviderSubjectRegistry {
   /** Current native local account, with consistent selected protection. Core admission only. */
   hasLocalEnrollment(principalId: string): boolean;
-  isActiveOwner(principalId: string): boolean;
-  activeAccountKind(principalId: string): "owner" | "human" | null;
+  /** "human" only for a current active human account. A retired owner row is never an account. */
+  activeAccountKind(principalId: string): "human" | null;
   hasSubjectHistory(principalId: string): boolean;
-  /** The mapped principal when the mapping is active and the principal is a current active owner or human. */
+  /** The mapped principal when the mapping is active and the principal is a current active human. */
   resolveActivePrincipal(subject: string): string | null;
   revoke(input: { subject: string; actor: string }): ProviderSubjectMapping;
 }
@@ -119,10 +119,10 @@ export interface ProviderPrincipalResolution {
   principalId: string;
 }
 /** Only a supported combination carries committed evidence, and only that issues an actor. */
-type ActorResolution = ProviderPrincipalResolution & { evidence?: ProviderSessionEvidence; principalKind?: "owner" | "human"; mappingLinkedAt?: string };
+type ActorResolution = ProviderPrincipalResolution & { evidence?: ProviderSessionEvidence; principalKind?: "human"; mappingLinkedAt?: string };
 
 interface ActorEvidence {
-  principalKind: "owner" | "human";
+  principalKind: "human";
   mappingLinkedAt: string;
   sessionId: string;
   subject: string;
@@ -500,7 +500,8 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
 
   #issueActor(resolution: ActorResolution): ProviderSessionActor | null {
     const { session, principalId, principalKind, mappingLinkedAt, evidence } = resolution;
-    if ((principalKind !== "owner" && principalKind !== "human") || !mappingLinkedAt || !canonicalInstant(mappingLinkedAt) || session.providerId !== this.#input.providerId || !evidence || evidence.sessionId !== session.sessionId || evidence.subject !== session.subject
+    // Only a current human issues an actor; a stored retired owner never does.
+    if (principalKind !== "human" || !mappingLinkedAt || !canonicalInstant(mappingLinkedAt) || session.providerId !== this.#input.providerId || !evidence || evidence.sessionId !== session.sessionId || evidence.subject !== session.subject
       || !session.sessionId || !session.subject || !principalId || !canonicalInstant(session.createdAt)
       || !canonicalInstant(session.expiresAt) || session.createdAt >= session.expiresAt) return null;
     const actor = Object.freeze({ principalId, principalKind, credentialId: null, authenticationMethod: "provider_session" }) as ProviderSessionActor;
@@ -916,7 +917,7 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
     }
     return this.#run(async () => {
       const state = this.#input.storage.runControllerOperation(() => ({
-        active: this.#subjects.activeAccountKind(input.principalId) !== null, history: this.#subjects.hasSubjectHistory(input.principalId),
+        active: this.#subjects.activeAccountKind(input.principalId) === "human", history: this.#subjects.hasSubjectHistory(input.principalId),
       }));
       if (!state.active) throw new AuthenticationProviderError("principal_unavailable", "Only an existing active account principal can be linked.");
       if (state.history) {
@@ -943,7 +944,7 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
       const assertCurrent = (phase?: "commit") => this.#input.storage.runControllerOperation(() => {
         this.#input.assertAvailable?.(phase);
         const kind = this.#subjects.activeAccountKind(input.principalId);
-        if (!kind || (kind === "owner" && !this.#subjects.isActiveOwner(input.principalId)) || this.#subjects.resolveActivePrincipal(linked.subject) !== input.principalId
+        if (kind !== "human" || this.#subjects.resolveActivePrincipal(linked.subject) !== input.principalId
           || this.#subjects.findByPrincipal(input.principalId)?.linkedAt !== linked.linkedAt) {
           throw new AuthenticationProviderError("principal_unavailable", "The active account principal is unavailable.");
         }

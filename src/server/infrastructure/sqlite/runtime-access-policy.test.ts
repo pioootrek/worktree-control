@@ -3,10 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { IdentityError, IdentityService, type AuthenticatedPrincipal } from "@/server/modules/identity";
+import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
+import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 // Real SQLite and the real IdentityService: every decision re-reads persisted
 // credential, agent, delegation, credential ceiling and sponsor state.
+//
+// No live issuer of runtime delegations or scoped credentials exists since
+// D3-1a: those administration methods refuse every caller. The rows here are
+// synthetic, written through the store writers by the test-only fixture and
+// sponsored by an active human account, which the policy accepts as a sponsor.
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -18,25 +25,27 @@ function fixture() {
   const clock = () => new Date(now).toISOString();
   const installation = { isCurrentInstallationActor: () => true };
   const identity = new IdentityService(store, clock, undefined, undefined, installation, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+  const authority = syntheticRuntimeAuthority(store, clock);
   const add = (name: string, port: number) => store.addProject({ name, repositoryPath: `/code/${name}`, port, executable: "pnpm", args: ["run", "dev"] });
   const a = add("alpha", 3401);
   const b = add("beta", 3402);
-  const agent = identity.createAgent(owner);
-  const delegate = (projectId: string, actions: string[], expectedRevision = 0, expiresAt?: string, principalId = agent.id) =>
-    identity.setRuntimeDelegation({ principalId, projectId, actions, expectedRevision, ...(expiresAt ? { expiresAt } : {}) }, owner);
-  const issue = (projects: Array<{ projectId: string; actions: string[] }>, expiresAt?: string, principalId = agent.id) => {
-    const issued = identity.issueRuntimeCredential({ principalId, label: "runtime", projects, ...(expiresAt ? { expiresAt } : {}) }, owner);
+  const agent = authority.agent();
+  const delegate = (projectId: string, actions: RuntimeAction[], expectedRevision = 0, expiresAt?: string | null, principalId = agent.id, sponsorId?: string) =>
+    authority.delegate({ principalId, projectId, actions, expectedRevision, ...(expiresAt !== undefined ? { expiresAt } : {}), ...(sponsorId ? { sponsorId } : {}) });
+  const issue = (projects: Array<{ projectId: string; actions: RuntimeAction[] }>, expiresAt?: string, principalId = agent.id, requireDelegation = true) => {
+    const issued = authority.issue({ principalId, label: "runtime", projects, ...(expiresAt ? { expiresAt } : {}) }, { requireDelegation });
     return { issued, actor: identity.authenticateBearer(issued.token) };
   };
-  const allowed = (actor: AuthenticatedPrincipal, projectId: string, action: "projects:read" | "claims:manage" | "runtime:control") => {
+  const allowed = (actor: AuthenticatedPrincipal, projectId: string, action: RuntimeAction) => {
     try { identity.authorizeRuntime(actor, projectId, action); return true; } catch { return false; }
   };
   const installationActor: AuthenticatedPrincipal = { principalId: "installation", principalKind: "installation", credentialId: "installation", authenticationMethod: "installation_token" };
-  return { root, store, identity, owner, a, b, agent, delegate, issue, allowed, installationActor, advance: (ms: number) => { now += ms; }, clock };
+  const database = (store as unknown as { database: { prepare(sql: string): { get(): unknown } } }).database;
+  const audits = () => (database.prepare("SELECT count(*) AS n FROM controller_audit_events").get() as { n: number }).n;
+  return { root, store, identity, authority, a, b, agent, delegate, issue, allowed, installationActor, audits, advance: (ms: number) => { now += ms; }, clock };
 }
 
-const all = ["projects:read", "claims:manage", "runtime:control"];
+const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 
 describe("scoped runtime authorization", () => {
   it("intersects the exact credential ceiling with the per-project delegation and denies every other subject", () => {
@@ -55,40 +64,101 @@ describe("scoped runtime authorization", () => {
       ["runtime_forbidden", errors[0]!.message], ["runtime_forbidden", errors[0]!.message],
     ]);
     // A generic agent token of the same principal keeps no runtime access.
-    const generic = f.identity.authenticateBearer(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.owner).token);
+    const generic = f.identity.authenticateBearer(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).token);
     expect(f.allowed(generic, f.a.id, "projects:read")).toBe(false);
     expect(f.identity.describeIdentity(generic).runtimeAccess).toEqual([]);
-    // Another agent cannot borrow the delegation, and humans/installation get nothing from this policy.
-    const other = f.identity.createAgent(f.owner);
-    expect(() => f.issue([{ projectId: f.a.id, actions: ["projects:read"] }], undefined, other.id)).toThrow(/no active delegation/);
-    expect(f.allowed(f.owner, f.a.id, "projects:read")).toBe(false);
+    // Another agent cannot borrow the delegation: its own ceiling on the same
+    // project, which no delegation of its own covers, authorizes nothing.
+    const other = f.authority.agent();
+    const borrowed = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }], undefined, other.id, false);
+    expect(f.allowed(borrowed.actor, f.a.id, "projects:read")).toBe(false);
+    expect(f.identity.runtimeAccessFor(borrowed.actor)).toEqual([]);
+    // Installation authority gets nothing from this policy.
     expect(f.allowed(f.installationActor, f.a.id, "projects:read")).toBe(false);
     expect(f.identity.describeIdentity(actor).runtimeAccess).toEqual([{ projectId: f.a.id, actions: ["projects:read", "claims:manage"], expiresAt: null }]);
     f.store.close();
   });
 
-  it("allows only an owner session to sponsor and refuses unsupported actions, workers and other principal kinds", () => {
+  it("refuses retired runtime administration to every caller on the service path and writes nothing", () => {
     const f = fixture();
     f.delegate(f.a.id, ["projects:read"]);
-    const { actor } = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
-    for (const subject of [f.installationActor, actor]) {
-      expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0 }, subject))
-        .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
-      expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.a.id, actions: ["projects:read"] }] }, subject)).toThrow(IdentityError);
-      expect(() => f.identity.listRuntimeAccess({ principalId: f.agent.id }, subject)).toThrow(IdentityError);
+    const { actor, issued } = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
+    const generic = f.identity.authenticateBearer(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).token);
+    const before = {
+      delegations: f.store.listRuntimeDelegations(f.agent.id),
+      credentials: f.store.listPrincipalCredentials(f.agent.id),
+      scopes: f.store.listRuntimeCredentialScopes(issued.credential.id),
+      audits: f.audits(),
+    };
+    const refused = expect.objectContaining({ code: "owner_authentication_required" });
+    for (const subject of [f.installationActor, actor, generic]) {
+      expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0 }, subject)).toThrow(refused);
+      expect(() => f.identity.revokeRuntimeDelegation({ principalId: f.agent.id, projectId: f.a.id, expectedRevision: 1 }, subject)).toThrow(refused);
+      expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.a.id, actions: ["projects:read"] }] }, subject)).toThrow(refused);
+      expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id }, subject)).toThrow(refused);
+      expect(() => f.identity.listRuntimeAccess({ principalId: f.agent.id }, subject)).toThrow(refused);
     }
-    for (const unsupported of ["tests:launch", "logs:write", "env:read", "env:use", "knowledge:read"]) {
-      expect(() => f.delegate(f.b.id, ["projects:read", unsupported])).toThrow(/Unsupported runtime action/);
-    }
-    expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0, sponsorId: "someone" }, f.owner)).toThrow(/Invalid runtime delegation/);
-    const worker = f.identity.createWorker(f.owner);
-    expect(() => f.delegate(f.a.id, all, 0, undefined, worker.id)).toThrow(/active agent/);
-    expect(() => f.delegate(f.a.id, all, 0, undefined, f.owner.principalId)).toThrow(/active agent/);
-    expect(() => f.delegate("00000000-0000-4000-8000-00000000dead", all)).toThrow(/not found/);
+    expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
+    expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(before.credentials);
+    expect(f.store.listRuntimeCredentialScopes(issued.credential.id)).toEqual(before.scopes);
+    expect(f.audits()).toBe(before.audits);
+    // The stored scope keeps working: refusal changed nothing.
+    expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
+    // A revoked caller is refused as unauthenticated, before the retired check.
+    f.authority.revokeCredential(generic.credentialId);
+    const afterRevocation = f.audits();
+    expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0 }, generic))
+      .toThrow(expect.objectContaining({ code: "invalid_credential" }));
+    expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
+    expect(f.audits()).toBe(afterRevocation);
     // Generic issuance remains available and unchanged.
     expect(f.identity.issueAgentToken({ principalId: f.agent.id, label: "generic" }, f.installationActor).credential.kind).toBe("agent_token");
-    // The sponsor is derived from the authenticated owner, never from input.
-    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)?.sponsorId).toBe(f.owner.principalId);
+    f.store.close();
+  });
+
+  it("accepts only an active human sponsor and never authorizes workers or unknown stored actions", () => {
+    const f = fixture();
+    f.delegate(f.a.id, all);
+    const { actor } = f.issue([{ projectId: f.a.id, actions: all }]);
+    expect(f.allowed(actor, f.a.id, "runtime:control")).toBe(true);
+    // The stored sponsor is re-read at every decision; only an active human sponsors.
+    const otherAgent = f.authority.agent();
+    const worker = { id: "00000000-0000-4000-8000-0000000000aa", kind: "worker" as const, status: "active" as const };
+    f.store.savePrincipal(worker, "test");
+    const disabledHuman = f.authority.human();
+    f.authority.disableAccount(disabledHuman.id);
+    let revision = 1;
+    for (const sponsorId of [otherAgent.id, worker.id, "installation", disabledHuman.id]) {
+      f.delegate(f.a.id, all, revision++, undefined, f.agent.id, sponsorId);
+      expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)?.sponsorId).toBe(sponsorId);
+      expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
+      expect(f.identity.runtimeAccessFor(actor)).toEqual([]);
+    }
+    const secondHuman = f.authority.human();
+    f.delegate(f.a.id, all, revision++, undefined, f.agent.id, secondHuman.id);
+    expect(f.allowed(actor, f.a.id, "runtime:control")).toBe(true);
+
+    // A worker with a stored delegation and ceiling is an executor, never an operator.
+    const workerToken = f.authority.credentialRecord(worker.id, "worker");
+    f.store.saveRuntimeDelegation({ principalId: worker.id, projectId: f.b.id, sponsorId: f.authority.sponsor.id, actions: all, revision: 1,
+      expiresAt: null, updatedAt: f.clock(), revokedAt: null }, 0, "test");
+    f.store.issueScopedCredential({ ...workerToken.record, kind: "worker_token" }, [{ credentialId: workerToken.record.id, projectId: f.b.id, actions: all, createdAt: f.clock() }], "test");
+    const workerActor = f.identity.authenticateBearer(workerToken.token);
+    expect(workerActor.principalKind).toBe("worker");
+    expect(f.allowed(workerActor, f.b.id, "projects:read")).toBe(false);
+    expect(f.identity.runtimeAccessFor(workerActor)).toEqual([]);
+
+    // Unknown stored actions are dropped on read, never widened into another permission.
+    const unknown = ["projects:read", "env:read", "tests:launch", "logs:write"] as unknown as RuntimeAction[];
+    expect(f.store.saveRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, sponsorId: f.authority.sponsor.id, actions: unknown, revision: 1,
+      expiresAt: null, updatedAt: f.clock(), revokedAt: null }, 0, "test")).toBe(true);
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.b.id)?.actions).toEqual(["projects:read"]);
+    const loose = f.authority.credentialRecord(f.agent.id, "unknown");
+    f.store.issueScopedCredential(loose.record, [{ credentialId: loose.record.id, projectId: f.b.id, actions: unknown, createdAt: f.clock() }], "test");
+    expect(f.store.listRuntimeCredentialScopes(loose.record.id)).toEqual([{ credentialId: loose.record.id, projectId: f.b.id, actions: ["projects:read"], createdAt: f.clock() }]);
+    const looseActor = f.identity.authenticateBearer(loose.token);
+    expect(f.identity.runtimeAccessFor(looseActor)).toEqual([{ projectId: f.b.id, actions: ["projects:read"], expiresAt: null }]);
+    for (const action of ["claims:manage", "runtime:control", "tests:run", "logs:read"] as const) expect(f.allowed(looseActor, f.b.id, action)).toBe(false);
     f.store.close();
   });
 
@@ -113,73 +183,93 @@ describe("scoped runtime authorization", () => {
     expect(f.allowed(unbounded.actor, f.b.id, "runtime:control")).toBe(true);
     const late = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
     expect(f.allowed(late.actor, f.a.id, "projects:read")).toBe(true);
+    expect(f.identity.runtimeAccessFor(late.actor)).toEqual([{ projectId: f.a.id, actions: ["projects:read"], expiresAt: delegationExpiry }]);
     f.advance(hour);
     expect(f.allowed(late.actor, f.a.id, "projects:read")).toBe(false);
-    expect(() => f.issue([{ projectId: f.a.id, actions: ["projects:read"] }])).toThrow(/no active delegation/);
-    expect(() => f.delegate(f.b.id, all, 1, f.clock())).toThrow(/future/);
+    // A ceiling written after the delegation expired authorizes nothing either.
+    const afterExpiry = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }], undefined, f.agent.id, false);
+    expect(f.allowed(afterExpiry.actor, f.a.id, "projects:read")).toBe(false);
+    expect(f.identity.runtimeAccessFor(afterExpiry.actor)).toEqual([]);
     f.store.close();
   });
 
-  it("preserves an omitted delegation expiry on updates, including an already expired bound", () => {
+  it("denies at an expired delegation bound across revisions until a revision clears it", () => {
     const f = fixture();
     const expiry = new Date(Date.parse(f.clock()) + 60_000).toISOString();
     f.delegate(f.a.id, all, 0, expiry);
     const { actor } = f.issue([{ projectId: f.a.id, actions: all }]);
     expect(f.delegate(f.a.id, ["projects:read"], 1).expiresAt).toBe(expiry);
+    expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
     f.advance(60_000);
     expect(f.delegate(f.a.id, ["projects:read"], 2).expiresAt).toBe(expiry);
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)).toMatchObject({ revision: 3, expiresAt: expiry });
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
-    const cleared = f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.a.id, actions: ["projects:read"], expectedRevision: 3, expiresAt: null }, f.owner);
+    const cleared = f.delegate(f.a.id, ["projects:read"], 3, null);
     expect(cleared.expiresAt).toBeNull();
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)).toMatchObject({ revision: 4, expiresAt: null });
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
     f.store.close();
   });
 
-  it("applies CAS revocation tombstones, credential revocation and sponsor disablement immediately", () => {
+  it("applies CAS revocation tombstones, credential revocation, sponsor and agent disablement immediately", () => {
     const f = fixture();
     f.delegate(f.a.id, all);
     const { actor, issued } = f.issue([{ projectId: f.a.id, actions: all }]);
-    expect(() => f.identity.revokeRuntimeDelegation({ principalId: f.agent.id, projectId: f.a.id, expectedRevision: 0 }, f.owner))
-      .toThrow(expect.objectContaining({ code: "runtime_revision_conflict" }));
-    expect(() => f.delegate(f.a.id, ["projects:read"], 0)).toThrow(expect.objectContaining({ code: "runtime_revision_conflict" }));
-    const tombstone = f.identity.revokeRuntimeDelegation({ principalId: f.agent.id, projectId: f.a.id, expectedRevision: 1 }, f.owner);
+    // The store writer refuses a stale or skipped revision and writes nothing.
+    const current = f.store.getRuntimeDelegation(f.agent.id, f.a.id)!;
+    const audits = f.audits();
+    expect(f.store.saveRuntimeDelegation({ ...current, revision: 1, updatedAt: f.clock(), revokedAt: f.clock() }, 0, "test")).toBe(false);
+    expect(f.store.saveRuntimeDelegation({ ...current, actions: ["projects:read"], revision: 1 }, 0, "test")).toBe(false);
+    expect(f.store.saveRuntimeDelegation({ ...current, actions: ["projects:read"], revision: 3 }, 1, "test")).toBe(false);
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)).toEqual(current);
+    expect(f.audits()).toBe(audits);
+    const tombstone = f.authority.revokeDelegation({ principalId: f.agent.id, projectId: f.a.id, expectedRevision: 1 });
     expect(tombstone).toMatchObject({ revision: 2, revokedAt: expect.any(String) });
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)).toEqual(tombstone);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
-    expect(f.identity.listRuntimeAccess({ principalId: f.agent.id }, f.owner)).toMatchObject({
-      delegations: [{ projectId: f.a.id, revision: 2, revokedAt: expect.any(String) }],
-      credentials: [{ credential: { id: issued.credential.id }, scopes: [{ projectId: f.a.id, actions: all }], effective: [] }],
-    });
+    // The tombstone is kept; the credential's ceiling row stays and yields nothing.
+    expect(f.store.listRuntimeDelegations(f.agent.id)).toMatchObject([{ projectId: f.a.id, revision: 2, revokedAt: expect.any(String) }]);
+    expect(f.store.listRuntimeCredentialScopes(issued.credential.id)).toMatchObject([{ projectId: f.a.id, actions: all }]);
+    expect(f.identity.runtimeAccessFor(actor)).toEqual([]);
     // Re-delegation is a new revision; the unchanged ceiling limits it again.
     f.delegate(f.a.id, ["projects:read"], 2);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
     expect(f.allowed(actor, f.a.id, "runtime:control")).toBe(false);
-    // Sponsor disablement blocks the delegation without rewriting it.
-    const ownerPrincipal = f.store.getPrincipal(f.owner.principalId)!;
-    f.store.savePrincipal({ ...ownerPrincipal, status: "revoked" }, "test");
+    // Disabling the sponsor blocks the delegation without rewriting it; a new
+    // revision under another active human sponsor restores it.
+    const sponsored = f.store.getRuntimeDelegation(f.agent.id, f.a.id)!;
+    f.authority.disableSponsor();
+    expect(f.store.getPrincipal(f.authority.sponsor.id)?.status).toBe("revoked");
+    expect(f.store.getRuntimeDelegation(f.agent.id, f.a.id)).toEqual(sponsored);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
-    f.store.savePrincipal(ownerPrincipal, "test");
+    f.delegate(f.a.id, ["projects:read"], 3, undefined, f.agent.id, f.authority.human().id);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(true);
-    f.identity.revokeAgent(f.agent.id, f.owner);
-    expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
-    f.store.savePrincipal({ ...f.agent, status: "active" }, "test");
-    f.identity.revokeCredential(issued.credential.id, f.owner);
+    // Revoking one credential denies it alone.
+    const second = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
+    f.authority.revokeCredential(issued.credential.id);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
     expect(() => f.identity.describeIdentity(actor)).toThrow(IdentityError);
+    expect(f.allowed(second.actor, f.a.id, "projects:read")).toBe(true);
+    // Disabling the agent account denies every credential it holds.
+    f.authority.disableAccount(f.agent.id);
+    expect(f.allowed(second.actor, f.a.id, "projects:read")).toBe(false);
+    expect(() => f.identity.authenticateBearer(second.issued.token)).toThrow(IdentityError);
     f.store.close();
   });
 
-  it("rotates atomically, keeps or narrows scope and expiry, and never copies credential-bound grants", () => {
+  it("rotates atomically through the store writer, keeps or narrows the ceiling and never copies credential-bound grants", () => {
     const f = fixture();
     const expiry = new Date(Date.parse(f.clock()) + 3_600_000).toISOString();
     f.delegate(f.a.id, all);
     f.delegate(f.b.id, all);
     const { issued, actor } = f.issue([{ projectId: f.a.id, actions: all }, { projectId: f.b.id, actions: ["projects:read"] }], expiry);
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id, projects: [{ projectId: f.b.id, actions: all }] }, f.owner)).toThrow(/narrow/);
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id, expiresAt: new Date(Date.parse(expiry) + 1000).toISOString() }, f.owner)).toThrow(/extend/);
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id }, actor)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+    // The fixture keeps the retired rotation rules, so it cannot widen a ceiling or extend an expiry.
+    expect(() => f.authority.rotate({ credentialId: issued.credential.id, projects: [{ projectId: f.b.id, actions: all }] })).toThrow(/narrow/);
+    expect(() => f.authority.rotate({ credentialId: issued.credential.id, expiresAt: new Date(Date.parse(expiry) + 1000).toISOString() })).toThrow(/extend/);
     expect(f.allowed(actor, f.a.id, "runtime:control")).toBe(true);
-    const rotated = f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id, projects: [{ projectId: f.a.id, actions: ["projects:read", "claims:manage"] }] }, f.owner);
+    const rotated = f.authority.rotate({ credentialId: issued.credential.id, projects: [{ projectId: f.a.id, actions: ["projects:read", "claims:manage"] }] });
     expect(rotated).toMatchObject({ replacedCredentialId: issued.credential.id, credential: { expiresAt: expiry, label: "runtime" } });
+    expect(f.store.getCredentialForAuthentication(issued.credential.id)).toMatchObject({ status: "revoked", revokedAt: expect.any(String) });
     expect(() => f.identity.authenticateBearer(issued.token)).toThrow(IdentityError);
     expect(f.allowed(actor, f.a.id, "projects:read")).toBe(false);
     const next = f.identity.authenticateBearer(rotated.token);
@@ -189,8 +279,13 @@ describe("scoped runtime authorization", () => {
     // (old) credential ID inside encrypted vault state and are therefore not carried over.
     expect(rotated.credential.id).not.toBe(issued.credential.id);
     expect(f.store.listRuntimeCredentialScopes(rotated.credential.id)).toHaveLength(1);
-    // The replaced credential cannot be rotated twice.
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id }, f.owner)).toThrow(/active scoped runtime credential/);
+    // The writer's own guard: a replaced credential cannot be rotated twice, and nothing is written.
+    const again = f.authority.credentialRecord(f.agent.id, "again", expiry);
+    expect(f.store.rotateScopedCredential(issued.credential.id, f.clock(), again.record,
+      [{ credentialId: again.record.id, projectId: f.a.id, actions: ["projects:read"], createdAt: f.clock() }], "test")).toBe(false);
+    expect(f.store.getCredentialForAuthentication(again.record.id)).toBeNull();
+    expect(f.store.listRuntimeCredentialScopes(again.record.id)).toEqual([]);
+    expect(() => f.identity.authenticateBearer(again.token)).toThrow(IdentityError);
     f.store.close();
   });
 

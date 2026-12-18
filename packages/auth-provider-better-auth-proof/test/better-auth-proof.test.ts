@@ -10,7 +10,8 @@ import { maintainSecurityFence } from "@/server/bootstrap/security-maintenance";
 import { resolveAppPaths } from "@/server/paths";
 import { AuthenticationProviderError, AuthenticationService, resolveControllerAuthentication } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { cleanupRoots, Client, count, loadProof, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, proofFixture, readCommitted, SESSION_POLICY, storeFixture } from "./fixture";
+import { seedAgent, seedAgentWithToken, seedKnowledgeProject, seedToken, seedWorker } from "./account-seeds";
+import { cleanupRoots, Client, count, loadProof, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, proofFixture, readCommitted, SESSION_POLICY, storeFixture } from "./fixture";
 
 afterEach(() => { vi.useRealTimers(); cleanupRoots(); });
 
@@ -27,7 +28,7 @@ function gate() {
 }
 async function provisioned(faultInjection?: ProofFaultInjection) {
   const f = await proofFixture(faultInjection);
-  const { subject } = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "local-bootstrap" });
+  const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "local-bootstrap" });
   return { ...f, subject };
 }
 const packageVersion = (directory: string, name: string) => JSON.parse(readFileSync(join(realpathSync(join(directory, "node_modules", name)), "package.json"), "utf8")).version;
@@ -46,9 +47,11 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(f.runtime.readiness).toEqual({ providerId: "better-auth", implementationVersion: "0.0.0-proof.5", library: { name: "better-auth", version: "1.7.14" }, schema: "verified", localFactorReset: "v1" });
       const authentication = new AuthenticationService(f.store);
       expect(() => authentication.setMode("better-auth", "test")).toThrow(expect.objectContaining({ code: "auth_provider_unavailable" }));
+      // A valid stored legacy bearer that is not an agent token never authenticates in better-auth.
+      const worker = seedToken(f.store, seedWorker(f.store), "worker_token");
       expect(resolveControllerAuthentication(
         { authentication: { mode: () => "better-auth", authenticateInstallation: () => null, anonymousInstallation: () => null }, identity: f.identity },
-        { bearer: f.owner.token, legacySecretValid: () => true },
+        { bearer: worker.token, legacySecretValid: () => true },
       )).toBeNull();
       expect(count(f.path, "authentication_provider_subjects")).toBe(0);
     } finally { await f.runtime.dispose(); f.store.close(); }
@@ -81,7 +84,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     try {
       expect(await errorCode(() => loadProof(f.store, undefined, fixtureModule("legacy-contract-3.mjs")))).toBe("provider_unavailable");
       expect(probe.__legacyProviderCreated).toBeUndefined();
-      // A refused module did not consume or poison the owner's provider facade.
+      // A refused module did not consume or poison the controller's provider facade.
       const { runtime: current } = await loadProof(f.store);
       expect(current.implementationVersion).toBe("0.0.0-proof.5");
       await current.dispose();
@@ -152,13 +155,13 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       });
       expect(count(f.path, "authentication_ba_session")).toBe(101);
       const originalIds = readCommitted(f.path, db => db.prepare("SELECT id FROM authentication_ba_session").all() as Array<{ id: string }>);
-      if (operation === "admin") await f.runtime.revokePrincipalSessions(f.owner.principalId);
-      else if (operation === "recovery") await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
+      if (operation === "admin") await f.runtime.revokePrincipalSessions(f.human.principalId);
+      else if (operation === "recovery") await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
       else if (operation === "reset-password") {
-        expect((await client.call("/request-password-reset", { body: { email: OWNER_EMAIL } })).status).toBe(200);
+        expect((await client.call("/request-password-reset", { body: { email: HUMAN_EMAIL } })).status).toBe(200);
         expect((await client.call("/reset-password", { body: { token: f.evidence.resets[0]!.token, newPassword: NEW_PASSWORD } })).status).toBe(200);
       } else if (operation === "change-password") {
-        expect((await client.call("/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true } })).status).toBe(200);
+        expect((await client.call("/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true } })).status).toBe(200);
       } else expect((await client.call("/revoke-sessions", { body: {} })).status).toBe(200);
       const remaining = readCommitted(f.path, db => db.prepare("SELECT id FROM authentication_ba_session").all() as Array<{ id: string }>);
       expect(remaining).toHaveLength(operation === "change-password" ? 1 : 0);
@@ -192,16 +195,16 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
         mappings: db.prepare("SELECT provider_id, subject, principal_id, status FROM authentication_provider_subjects").all(),
         audit: db.prepare("SELECT actor, details_json FROM controller_audit_events WHERE event_type = 'authentication.provider.account_provisioned'").all(),
       }));
-      expect(rows.users).toEqual([{ id: f.subject, email: OWNER_EMAIL }]);
+      expect(rows.users).toEqual([{ id: f.subject, email: HUMAN_EMAIL }]);
       expect(rows.accounts).toEqual([{ userId: f.subject, providerId: "credential", accountId: f.subject, password: expect.any(String) }]);
-      expect(rows.accounts[0]!.password).not.toContain(OWNER_PASSWORD);
-      expect(rows.mappings).toEqual([{ provider_id: "better-auth", subject: f.subject, principal_id: f.owner.principalId, status: "active" }]);
-      expect(rows.audit).toEqual([{ actor: "local-bootstrap", details_json: JSON.stringify({ providerId: "better-auth", subject: f.subject, principalId: f.owner.principalId }) }]);
+      expect(rows.accounts[0]!.password).not.toContain(HUMAN_PASSWORD);
+      expect(rows.mappings).toEqual([{ provider_id: "better-auth", subject: f.subject, principal_id: f.human.principalId, status: "active" }]);
+      expect(rows.audit).toEqual([{ actor: "local-bootstrap", details_json: JSON.stringify({ providerId: "better-auth", subject: f.subject, principalId: f.human.principalId }) }]);
       const client = new Client(f.runtime);
       const signUp = await client.call("/sign-up/email", { body: { email: "new@fixture.invalid", password: NEW_PASSWORD, name: "New" } });
       expect(signUp.status).toBeGreaterThanOrEqual(400);
       expect(count(f.path, "authentication_ba_user")).toBe(1);
-      expect(await errorCode(() => f.runtime.provisionLocal({ principalId: f.owner.principalId, email: "again@fixture.invalid", name: "Again", password: NEW_PASSWORD, actor: "test" }))).toBe("subject_conflict");
+      expect(await errorCode(() => f.runtime.provisionLocal({ principalId: f.human.principalId, email: "again@fixture.invalid", name: "Again", password: NEW_PASSWORD, actor: "test" }))).toBe("subject_conflict");
     } finally { await f.runtime.dispose(); f.store.close(); }
   });
 
@@ -209,14 +212,14 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const faults: ProofFaultInjection = {};
     const f = await proofFixture(faults);
     try {
-      const agent = f.identity.createAgent(f.ownerActor);
+      const agent = { id: seedAgent(f.store) };
       expect(await errorCode(() => f.runtime.provisionLocal({ principalId: agent.id, email: "agent@fixture.invalid", name: "Agent", password: NEW_PASSWORD, actor: "test" }))).toBe("principal_unavailable");
       faults.afterProvisionedUser = async () => { throw new Error("library failure after user write"); };
-      expect(await errorCode(() => f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" }))).toBe("provider_failed");
+      expect(await errorCode(() => f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" }))).toBe("provider_failed");
       for (const table of ["authentication_ba_user", "authentication_ba_account", "authentication_provider_subjects"]) expect(count(f.path, table)).toBe(0);
       expect(readCommitted(f.path, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type LIKE 'authentication.provider.%'").get())).toEqual({ n: 0 });
       faults.afterProvisionedUser = undefined;
-      await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+      await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
       expect(count(f.path, "authentication_provider_subjects")).toBe(1);
     } finally { await f.runtime.dispose(); f.store.close(); }
   });
@@ -235,7 +238,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(cookie).toMatch(/^__Secure-wtc\.session_token=[^;]+; Max-Age=28800; Path=\/; HttpOnly; Secure; SameSite=Strict$/);
       const resolved = await client.resolve();
       expect(resolved).toEqual({
-        principalId: f.owner.principalId,
+        principalId: f.human.principalId,
         session: { providerId: "better-auth", sessionId: expect.any(String), subject: f.subject, createdAt: expect.any(String), expiresAt: expect.any(String), authentication: { method: "password", factors: 1 } },
       });
       const session = await client.call("/get-session", { method: "GET" });
@@ -267,7 +270,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       await f.runtime.revokeSession(sessionB);
       expect(await b!.resolve()).toBeNull();
       expect(await c!.resolve()).not.toBeNull();
-      await f.runtime.revokePrincipalSessions(f.owner.principalId);
+      await f.runtime.revokePrincipalSessions(f.human.principalId);
       expect(await c!.resolve()).toBeNull();
       expect(await d!.resolve()).toBeNull();
       expect(count(f.path, "authentication_ba_session")).toBe(0);
@@ -294,11 +297,11 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     } finally { vi.useRealTimers(); await f.runtime.dispose(); f.store.close(); }
   });
 
-  it("denies a retained cookie once the mapping or the owner principal is no longer current", async () => {
+  it("denies a retained cookie once the mapping or the human principal is no longer current", async () => {
     const f = await provisioned();
     const client = new Client(f.runtime);
     await client.signIn();
-    await f.runtime.revokeSubject({ principalId: f.owner.principalId, actor: "test" });
+    await f.runtime.revokeSubject({ principalId: f.human.principalId, actor: "test" });
     expect(await client.resolve()).toBeNull();
     expect(f.evidence.events[0]).toEqual({ kind: "subject", providerId: "better-auth", subject: f.subject });
     expect(readCommitted(f.path, db => db.prepare("SELECT status FROM authentication_provider_subjects").get())).toEqual({ status: "revoked" });
@@ -308,9 +311,9 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const retained = new Client(g.runtime);
     await retained.signIn();
     await g.runtime.dispose(); g.store.close();
-    // Revoke the owner offline, as no current controller operation revokes owners.
+    // Disable the human directly while no runtime is loaded; the retained cookie must not come back.
     const offline = new SqliteStateStore(g.path);
-    try { (offline as unknown as {database:Database.Database}).database.prepare("UPDATE remote_principals SET status='revoked' WHERE id=?").run(g.owner.principalId); } finally { offline.close(); }
+    try { (offline as unknown as {database:Database.Database}).database.prepare("UPDATE remote_principals SET status='revoked' WHERE id=?").run(g.human.principalId); } finally { offline.close(); }
     const reopened = new SqliteStateStore(g.path);
     const reloaded = await loadProof(reopened);
     try {
@@ -326,11 +329,11 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       const a = new Client(f.runtime, "203.0.113.31"), b = new Client(f.runtime, "203.0.113.32");
       await a.signIn(); await b.signIn();
       const change = (client: Client, body: Record<string, unknown>) => client.call("/change-password", { body });
-      expect((await change(a, { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(400);
-      expect((await change(a, { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: false })).status).toBe(400);
+      expect((await change(a, { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(400);
+      expect((await change(a, { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: false })).status).toBe(400);
       expect((await change(a, { currentPassword: "wrong-current-password", newPassword: NEW_PASSWORD, revokeOtherSessions: true })).status).toBe(400);
       faults.beforePasswordWrite = async () => { throw new Error("password write failure"); };
-      expect((await change(a, { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true })).status).toBeGreaterThanOrEqual(500);
+      expect((await change(a, { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true })).status).toBeGreaterThanOrEqual(500);
       faults.beforePasswordWrite = undefined;
       // Every failed attempt left both sessions and the old password intact, and announced nothing.
       expect(f.evidence.events).toEqual([]);
@@ -338,7 +341,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(await b.resolve()).not.toBeNull();
       expect((await new Client(f.runtime, "203.0.113.33").signIn()).status).toBe(200);
       const retainedA = a.cookieHeader();
-      const changed = await change(a, { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true });
+      const changed = await change(a, { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true });
       expect(changed.status).toBe(200);
       expect(a.cookieHeader()).not.toBe(retainedA);
       expect(await a.resolve(retainedA)).toBeNull();
@@ -347,7 +350,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect((await new Client(f.runtime, "203.0.113.34").signIn()).status).toBe(401);
       expect((await new Client(f.runtime, "203.0.113.35").signIn(NEW_PASSWORD)).status).toBe(200);
       expect((await a.call("/update-user", { body: { name: "Renamed Owner" } })).status).toBe(200);
-      expect(await a.resolve()).toMatchObject({ principalId: f.owner.principalId, session: { subject: f.subject } });
+      expect(await a.resolve()).toMatchObject({ principalId: f.human.principalId, session: { subject: f.subject } });
     } finally { await f.runtime.dispose(); f.store.close(); }
   });
 
@@ -355,17 +358,16 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const faults: ProofFaultInjection = {};
     const f = await provisioned(faults);
     try {
-      const agent = f.identity.createAgent(f.ownerActor);
-      const agentToken = f.identity.issueAgentToken({ principalId: agent.id, label: "worker" }, f.ownerActor).token;
+      const seeded = seedAgentWithToken(f.store, "worker"), agent = { id: seeded.agentId }, agentToken = seeded.token;
       const client = new Client(f.runtime);
       await client.signIn();
       faults.beforeRecoveryCommit = async () => { throw new Error("recovery failure"); };
-      expect(await errorCode(() => f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "local-recovery" }))).toBe("provider_failed");
+      expect(await errorCode(() => f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "local-recovery" }))).toBe("provider_failed");
       expect(await client.resolve()).not.toBeNull();
       expect(f.evidence.events).toEqual([]);
       expect(readCommitted(f.path, db => db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type='authentication.provider.password_recovered'").get())).toEqual({ n: 0 });
       faults.beforeRecoveryCommit = undefined;
-      await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "local-recovery" });
+      await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "local-recovery" });
       expect(await client.resolve()).toBeNull();
       expect((await new Client(f.runtime, "203.0.113.41").signIn()).status).toBe(401);
       expect((await new Client(f.runtime, "203.0.113.42").signIn(NEW_PASSWORD)).status).toBe(200);
@@ -374,10 +376,10 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
         { kind: "session", providerId: "better-auth", sessionId: expect.any(String), subject: f.subject },
       ]);
       expect(f.identity.authenticateBearer(agentToken).principalId).toBe(agent.id);
-      expect(f.identity.authenticateBearer(f.owner.token).principalId).toBe(f.owner.principalId);
+      expect(f.store.getPrincipal(f.human.principalId)).toEqual({ id: f.human.principalId, kind: "human", status: "active" });
       const unlinked = storeFixture();
       const other = await loadProof(unlinked.store);
-      try { expect(await errorCode(() => other.runtime.recoverLocal({ principalId: unlinked.owner.principalId, newPassword: NEW_PASSWORD, actor: "test" }))).toBe("not_linked"); }
+      try { expect(await errorCode(() => other.runtime.recoverLocal({ principalId: unlinked.human.principalId, newPassword: NEW_PASSWORD, actor: "test" }))).toBe("not_linked"); }
       finally { await other.runtime.dispose(); unlinked.store.close(); }
     } finally { await f.runtime.dispose(); f.store.close(); }
   });
@@ -388,7 +390,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     try {
       const signedIn = new Client(f.runtime, "203.0.113.50");
       await signedIn.signIn();
-      const request = async (ip: string, email = OWNER_EMAIL) => (await new Client(f.runtime, ip).call("/request-password-reset", { body: { email } })).status;
+      const request = async (ip: string, email = HUMAN_EMAIL) => (await new Client(f.runtime, ip).call("/request-password-reset", { body: { email } })).status;
       const reset = (ip: string, token: string, newPassword = NEW_PASSWORD) => new Client(f.runtime, ip).call("/reset-password", { body: { token, newPassword } });
       expect(await request("203.0.113.51", "nobody@fixture.invalid")).toBe(200);
       expect(f.evidence.resets).toEqual([]);
@@ -429,10 +431,10 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect((await client.call("/sign-out", { body: {}, origin: "https://evil.invalid" })).status).toBe(403);
       expect((await client.call("/sign-out", { body: {}, origin: null })).status).toBe(403);
       expect(await client.resolve()).not.toBeNull();
-      expect((await client.call("/sign-in/email", { body: { email: OWNER_EMAIL, password: OWNER_PASSWORD }, url: "https://other.invalid/api/auth/sign-in/email" })).status).toBe(421);
+      expect((await client.call("/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD }, url: "https://other.invalid/api/auth/sign-in/email" })).status).toBe(421);
       const navigation = new Client(f.runtime, "203.0.113.71");
-      expect((await navigation.call("/sign-in/email", { body: { email: OWNER_EMAIL, password: OWNER_PASSWORD }, origin: null, headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } })).status).toBe(403);
-      const redirect = await new Client(f.runtime, "203.0.113.74").call("/sign-in/email", { body: { email: OWNER_EMAIL, password: OWNER_PASSWORD, callbackURL: "https://evil.invalid/collect" } });
+      expect((await navigation.call("/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD }, origin: null, headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } })).status).toBe(403);
+      const redirect = await new Client(f.runtime, "203.0.113.74").call("/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD, callbackURL: "https://evil.invalid/collect" } });
       expect(redirect.status).toBe(403);
       expect(redirect.headers.getSetCookie()).toEqual([]);
       expect(count(f.path, "authentication_ba_session")).toBe(1);
@@ -480,17 +482,18 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const f = await proofFixture(faults);
     try {
       const earlier = f.store.addProject({ name: "earlier", repositoryPath: join(f.root, "earlier"), port: 3711, executable: "node", args: [] });
+      const machine = seedAgentWithToken(f.store, "competing core work");
       const prepared = (f.store as unknown as { database: { prepare(sql: string): { get(): unknown } } }).database.prepare("SELECT count(*) n FROM projects");
       const paused = gate(), resume = gate();
       let failAfterResume = true;
       faults.afterProvisionedUser = async () => { paused.open(); await resume.opened; if (failAfterResume) throw new Error("abort after write"); };
-      const pending = f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" }).catch((error: unknown) => error);
+      const pending = f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" }).catch((error: unknown) => error);
       await paused.opened;
       const attempts = {
         read: (() => { try { f.store.listProjects(); } catch (error) { return (error as { code?: string }).code; } })(),
         write: (() => { try { f.store.addProject({ name: "competing", repositoryPath: join(f.root, "c"), port: 3712, executable: "node", args: [] }); } catch (error) { return (error as { code?: string }).code; } })(),
         prepared: (() => { try { prepared.get(); } catch (error) { return (error as { code?: string }).code; } })(),
-        identity: (() => { try { f.identity.authenticateBearer(f.owner.token); } catch (error) { return (error as { code?: string }).code; } })(),
+        identity: (() => { try { f.identity.authenticateBearer(machine.token); } catch (error) { return (error as { code?: string }).code; } })(),
         backup: await errorCode(() => createControllerBackup(f.store, join(f.root, "blocked"), { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") })),
       };
       expect(attempts).toEqual({ read: "busy", write: "busy", prepared: "busy", identity: "busy", backup: "busy" });
@@ -502,7 +505,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       failAfterResume = false;
       const second = gate(), release = gate();
       faults.afterProvisionedUser = async () => { second.open(); await release.opened; };
-      const committing = f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+      const committing = f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
       await second.opened;
       expect(count(f.path, "authentication_ba_user")).toBe(0);
       release.open();
@@ -517,12 +520,12 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
     const f = await provisioned(faults);
     const client = new Client(f.runtime);
     await client.signIn();
-    const knowledge = f.identity.createKnowledgeProject({ name: "Separate" }, f.ownerActor);
+    const knowledge = seedKnowledgeProject(f.store, "Separate");
     const backup = join(f.root, "backup");
     try {
       const inFlight = gate(), finish = gate();
       faults.beforePasswordWrite = async () => { inFlight.open(); await finish.opened; };
-      const changing = client.call("/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true } });
+      const changing = client.call("/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: true } });
       await inFlight.opened;
       // These operations enter the runtime before disposal but wait behind its active borrow.
       const queuedSignIn = new Client(f.runtime, "203.0.113.81").signIn(NEW_PASSWORD);
@@ -541,7 +544,7 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       f.store.addProject({ name: "after-disposal", repositoryPath: join(f.root, "after"), port: 3721, executable: "node", args: [] });
       const exported = JSON.stringify(f.store.exportKnowledgeProject(knowledge.id));
-      for (const secret of ["authentication_ba", OWNER_EMAIL, f.subject]) expect(exported).not.toContain(secret);
+      for (const secret of ["authentication_ba", HUMAN_EMAIL, f.subject]) expect(exported).not.toContain(secret);
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     expect(existsSync(`${f.path}.owner.lock`)).toBe(false);
@@ -564,11 +567,11 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       try {
         expect(await new Client(reloaded).resolve(client.cookieHeader())).toBeNull();
         expect((await new Client(reloaded, "203.0.113.80").signIn(NEW_PASSWORD)).status).toBe(401);
-        expect(restored.getPrincipal(f.owner.principalId)).toMatchObject({id:f.owner.principalId,kind:"owner",status:"active"});
-        await reloaded.recoverLocal({principalId:f.owner.principalId,newPassword:"fixture-restored-owner-password-3",actor:"local-cli"});
+        expect(restored.getPrincipal(f.human.principalId)).toMatchObject({id:f.human.principalId,kind:"human",status:"active"});
+        await reloaded.recoverLocal({principalId:f.human.principalId,newPassword:"fixture-restored-owner-password-3",actor:"local-cli"});
         const fresh=new Client(reloaded,"203.0.113.82");
         expect((await fresh.signIn("fixture-restored-owner-password-3")).status).toBe(200);
-        expect((await fresh.resolve())?.principalId).toBe(f.owner.principalId);
+        expect((await fresh.resolve())?.principalId).toBe(f.human.principalId);
       } finally { await reloaded.dispose(); }
     } finally { restored.close(); }
   });
@@ -581,17 +584,17 @@ describe("Better Auth 1.7.14 proof on the controller-owned SQLite connection", (
       const signedIn = await client.signIn();
       const sessionToken = (await signedIn.json()).token as string;
       await new Client(f.runtime, "203.0.113.91").signIn("a-wrong-secret-password");
-      await new Client(f.runtime, "203.0.113.92").call("/request-password-reset", { body: { email: OWNER_EMAIL } });
+      await new Client(f.runtime, "203.0.113.92").call("/request-password-reset", { body: { email: HUMAN_EMAIL } });
       const errors: string[] = [];
       faults.beforeRecoveryCommit = async () => { throw new Error(`leak ${NEW_PASSWORD}`); };
-      await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "local" }).catch((error: Error) => errors.push(error.message));
+      await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "local" }).catch((error: Error) => errors.push(error.message));
       faults.beforeRecoveryCommit = undefined;
-      await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "local" });
+      await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "local" });
       await client.call("/sign-out", { body: {}, origin: "https://evil.invalid" });
       const audit = readCommitted(f.path, db => JSON.stringify(db.prepare("SELECT * FROM controller_audit_events").all()));
       const haystack = [...f.evidence.logs, ...errors, audit, JSON.stringify(f.evidence.events)].join("\n");
       const cookie = client.cookies.get("__Secure-wtc.session_token")!;
-      for (const secret of [OWNER_PASSWORD, NEW_PASSWORD, "a-wrong-secret-password", sessionToken, cookie, decodeURIComponent(cookie), f.evidence.resets[0]!.token, OWNER_EMAIL]) {
+      for (const secret of [HUMAN_PASSWORD, NEW_PASSWORD, "a-wrong-secret-password", sessionToken, cookie, decodeURIComponent(cookie), f.evidence.resets[0]!.token, HUMAN_EMAIL]) {
         expect(haystack).not.toContain(secret);
       }
       expect(errors).toEqual(["The authentication provider operation failed."]);

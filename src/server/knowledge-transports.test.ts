@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
-import { IdentityService } from "./modules/identity";
+import { scopedAgent, tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledge";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
@@ -34,19 +34,17 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   writeFileSync(join(directory, "index.html"), "<title>Knowledge</title>");
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   cleanups.push(() => store.close());
-  const identity = new IdentityService(store, clock);
-  const ownerSession = identity.bootstrapOwnerSession();
-  const owner = identity.authenticateBearer(ownerSession.token);
-  const project = identity.createKnowledgeProject({ name: "Knowledge without runtime" }, owner);
-  const privateProject = identity.createKnowledgeProject({ name: "Private" }, owner);
-  identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"] }, owner);
+  // A token-mode installation: its installation token administers and writes without a grant;
+  // the two scoped agents are established through the store, granted and issued through the service.
+  const accounts = tokenModeIdentity(store, clock), { identity, authentication, installation, installationToken } = accounts;
+  const project = identity.createKnowledgeProject({ name: "Knowledge without runtime" }, installation);
+  const privateProject = identity.createKnowledgeProject({ name: "Private" }, installation);
   const agentTokens: string[] = [];
   const agents: string[] = [];
   for (const label of ["first", "second"]) {
-    const agent = identity.createAgent(owner);
+    const agent = scopedAgent(store, accounts, { id: `agent-${label}`, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"], label });
     agents.push(agent.id);
-    identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write"] }, owner);
-    agentTokens.push(identity.issueAgentToken({ principalId: agent.id, label }, owner).token);
+    agentTokens.push(agent.token);
   }
   const events = new EventStream();
   cleanups.push(() => events.close());
@@ -55,8 +53,8 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   const git = { list: vi.fn(() => { throw new Error("Knowledge must not scan Git"); }) };
   const processes = new ProcessManager();
   const service = new ControlService(store, git as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, knowledge);
-  const web = createControllerServer({ service, identity, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
-  const mcp = createMcpControllerServer({ service, identity, port: 0, accessToken: "legacy" });
+  const web = createControllerServer({ service, identity, authentication, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy" });
   for (const controller of [web, mcp]) {
     await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => controller.close());
@@ -69,7 +67,7 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
     await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     clients.push(client); cleanups.push(() => client.close());
   }
-  const http = (operation: string, input: unknown, token = ownerSession.token, origin?: string) => fetch(`${base}/api/knowledge`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) }, body: JSON.stringify({ operation, input }) });
+  const http = (operation: string, input: unknown, token = installationToken, origin?: string) => fetch(`${base}/api/knowledge`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) }, body: JSON.stringify({ operation, input }) });
   const call = async (index: number, operation: string, input: Record<string, unknown>) => {
     const result = await clients[index].callTool({ name: `knowledge_${operation}`, arguments: input });
     const text = (result.content as Array<{ text: string }>)[0].text;
@@ -77,7 +75,7 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   };
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
-  return { store, identity, ownerToken: ownerSession.token, owner, project, privateProject, agents, agentTokens, clients, base, http, call, paths, git, service, events, databasePath: join(directory, "state.sqlite3") };
+  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, call, paths, git, service, events, databasePath: join(directory, "state.sqlite3") };
 }
 
 describe("real knowledge HTTP, MCP and CLI", () => {
@@ -85,7 +83,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     const f = await setup(), projectId = f.project.id, principalId = f.agents[0];
     const input = { projectId, title: "Before downgrade", description: "test", idempotencyKey: "role-retry" };
     expect((await f.call(0, "create_task", input)).value.value.title).toBe(input.title);
-    const admin = (body: unknown, token = f.ownerToken) => fetch(`${f.base}/api/identity/admin`, {
+    const admin = (body: unknown, token = f.installationToken) => fetch(`${f.base}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const role = { action: "set-knowledge-role", principalId, projectId, role: "reader", expectedRevision: 0 };
@@ -105,11 +103,11 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     await expect(runKnowledgeCommand(["create_task", "--json", JSON.stringify(input)], f.paths, cli)).rejects.toThrow();
     expect((await f.call(0, "project", { projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
     await runIdentityCommand(["revoke-knowledge-role", "--principal-id", principalId, "--project-id", projectId, "--expected-revision", "1"], f.paths,
-      { environment: { WORKTREE_CONTROL_OWNER_TOKEN: f.ownerToken }, write: () => {} });
+      { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: () => {} });
     expect((await f.call(0, "projects", {})).value.items).toEqual([]);
     expect((await f.http("project", { projectId }, f.agentTokens[0])).status).toBe(403);
     await expect(runKnowledgeCommand(["project", "--json", JSON.stringify({ projectId })], f.paths, cli)).rejects.toThrow();
-    f.identity.setKnowledgeGrant({ principalId, projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.owner);
+    f.identity.setKnowledgeGrant({ principalId, projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.installation);
     const page = (await f.call(0, "projects", { limit: 1 })).value;
     expect(page).toMatchObject({ items: [expect.objectContaining({ id: f.privateProject.id, writable: false })], nextOffset: null });
     // Another caller's authority and existing MCP session are unaffected.
@@ -123,8 +121,8 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     const taskId = importedRecordId(projectId, sourceId, sourcePath, "task");
     const ids = [threadId, taskId, importedRecordId(projectId, sourceId, sourcePath, "task-thread")];
     const knowledge = new KnowledgeService(f.store, f.identity, () => "2026-10-27T09:00:00.000Z", () => ids.shift()!);
-    knowledge.createThread(projectId, { title: "Discussion", body: "Context" }, { idempotencyKey: "legacy-thread" }, f.owner);
-    knowledge.createTaskFromThread(projectId, threadId, { title: "Task", description: "Deliver" }, { idempotencyKey: "legacy-task" }, f.owner);
+    knowledge.createThread(projectId, { title: "Discussion", body: "Context" }, { idempotencyKey: "legacy-thread" }, f.installation);
+    knowledge.createTaskFromThread(projectId, threadId, { title: "Task", description: "Deliver" }, { idempotencyKey: "legacy-task" }, f.installation);
     const db = ownedFixtureDatabase(f.store);
     db.prepare(`INSERT INTO knowledge_import_sources
       (id,project_id,source_id,source_repository,source_commit,source_path,legacy_id,source_sha256,mapping_version,target_kind,target_id,created_at,target_revision)
@@ -147,14 +145,13 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.call(0, "search", input)).value.code).toBe("knowledge_forbidden");
     await expect(runKnowledgeCommand(["search", "--json", JSON.stringify(input)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] } })).rejects.toThrow();
     const project = f.store.getKnowledgeProject(projectId)!;
-    knowledge.archiveProject(projectId, project.revision, { idempotencyKey: "archive-legacy-project" }, f.owner);
+    knowledge.archiveProject(projectId, project.revision, { idempotencyKey: "archive-legacy-project" }, f.installation);
     expect(await search({ projectId, legacyId: "A" })).toMatchObject({ items: [{ id: taskId }, { id: threadId }] });
   });
 
   it("shares opt-in supersession history and fingerprint checks across HTTP, MCP and CLI", async () => {
     const f = await setup(), projectId = f.project.id;
-    f.identity.setKnowledgeGrant({ principalId: f.owner.principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:approve", "knowledge:export"] }, f.owner);
-    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }, f.owner);
+    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }, f.installation);
     const task = (await f.call(0, "create_task", { projectId, title: "Task", description: "History", idempotencyKey: "history-task" })).value.value;
     const memory = { projectId, body: "Decision body", category: "decision", tags: [], legacyId: null, sources: [{ kind: "task", id: task.id, revision: task.revision }] };
     const a = (await f.call(0, "create_memory", { ...memory, title: "A", idempotencyKey: "a" })).value.value;
@@ -180,7 +177,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.http("task_context", { ...input, includeSuperseded: "true" })).status).toBe(400);
     expect((await f.call(0, "task_context", { ...input, projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
     expect((await f.call(1, "export_context", { ...input, format: "json" })).value.code).toBe("knowledge_forbidden");
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.owner);
+    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
     expect((await f.call(0, "task_context", input)).value.code).toBe("knowledge_forbidden");
   });
 
@@ -250,7 +247,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.call(0, "create_attachment", rejected)).value).toEqual(failure);
     await expect(runKnowledgeCommand(["create_attachment", "--json", JSON.stringify(rejected)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] } })).rejects.toThrow(JSON.stringify(failure));
     expect(failure.details.violations.map((item: { constraint: string }) => item.constraint)).toEqual(["projectBytes", "projectFiles"]);
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.owner);
+    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
     expect((await f.call(0, "attachment_policy", { projectId })).value.code).toBe("knowledge_forbidden");
     expect((await f.call(0, "check_attachment_batch", input)).value.code).toBe("knowledge_forbidden");
   });
@@ -264,12 +261,12 @@ describe("real knowledge HTTP, MCP and CLI", () => {
   it.each(["grant", "role", "credential", "expiry"] as const)("filters SSE with current %s state without recording passive credential usage", async kind => {
     let now = "2026-01-01T12:00:00.000Z";
     const f = await setup(() => now);
-    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.owner);
-    const eventCredential = f.identity.issueAgentToken({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) }, f.owner);
+    f.identity.setKnowledgeGrant({ principalId: f.agents[0], projectId: f.privateProject.id, permissions: ["knowledge:read"] }, f.installation);
+    const eventCredential = f.identity.issueAgentToken({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) }, f.installation);
     const eventToken = eventCredential.token;
     const used = vi.spyOn(f.store, "recordCredentialUsed");
     const abort = new AbortController();
-    const response = await fetch(`${f.base}/api/events`, { headers: { "X-Worktree-Control-Token": "pairing", Authorization: `Bearer ${eventToken}` }, signal: abort.signal });
+    const response = await fetch(`${f.base}/api/events`, { headers: { "X-Worktree-Control-Token": f.installationToken, Authorization: `Bearer ${eventToken}` }, signal: abort.signal });
     expect(response.status).toBe(200);
     expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(1);
     used.mockClear();
@@ -284,13 +281,13 @@ describe("real knowledge HTTP, MCP and CLI", () => {
       f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);
       await vi.waitFor(() => expect(frames).toContain(`"projectIds":["${f.project.id}","${f.privateProject.id}"]`));
       expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(0);
-      if (kind === "grant") f.identity.revokeKnowledgeGrant(f.agents[0], f.project.id, f.owner);
+      if (kind === "grant") f.identity.revokeKnowledgeGrant(f.agents[0], f.project.id, f.installation);
       else if (kind === "role") {
         const target = { principalId: f.agents[0], projectId: f.project.id };
-        f.identity.setKnowledgeRole({ ...target, role: "reader", expectedRevision: 0 }, f.owner);
-        f.identity.revokeKnowledgeRole({ ...target, expectedRevision: 1 }, f.owner);
+        f.identity.setKnowledgeRole({ ...target, role: "reader", expectedRevision: 0 }, f.installation);
+        f.identity.revokeKnowledgeRole({ ...target, expectedRevision: 1 }, f.installation);
       }
-      else if (kind === "credential") f.identity.revokeCredential(eventCredential.credential.id, f.owner);
+      else if (kind === "credential") f.identity.revokeCredential(eventCredential.credential.id, f.installation);
       else now = "2100-01-01T00:00:00.000Z";
       frames = "";
       f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);
@@ -304,7 +301,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     } finally { abort.abort(); await read; used.mockRestore(); }
   });
 
-  it("shares an owner and two agent sessions, retries once and leaves runtime untouched", async () => {
+  it("shares the installation token and two agent sessions, retries once and leaves runtime untouched", async () => {
     const f = await setup();
     const projectId = f.project.id;
     const threadInput = { projectId, title: "Finding", body: "Evidence", idempotencyKey: "thread-key" };
@@ -345,7 +342,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.http("update_task", { ...edit, expectedRevision: undefined })).status).toBe(400);
     expect((await f.http("tasks", { projectId, author: "human:owner" })).status).toBe(400);
     expect((await f.http("create_task", { ...input, description: "ą".repeat(33000) })).status).toBe(413);
-    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.owner);
+    f.identity.revokeKnowledgeGrant(f.agents[0], projectId, f.installation);
     const replay = await f.call(0, "create_task", input);
     expect(replay.result.isError).toBe(true); expect(replay.value.code).toBe("knowledge_forbidden");
     expect((await f.call(0, "projects", {})).value.items).toEqual([]);

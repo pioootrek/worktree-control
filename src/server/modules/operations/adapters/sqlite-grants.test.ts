@@ -38,17 +38,17 @@ function freshInstall() {
   return { store, database, project, grant, revokeGrant, reader, grants: sqliteGrants(reader) };
 }
 
-/** Owner, human, agent, worker, the installation principal, and a revoked agent, with grants on project A. */
+/** An installation admin human, a human, an agent, a worker, the installation principal and a revoked agent, with grants on project A. */
 function accounts() {
   const install = freshInstall();
   const { store, project, grant } = install;
   const projectA = project("project-a"), projectB = project("project-b");
-  store.saveRemotePrincipal({ id: "owner", kind: "owner", status: "active" }, "fixture");
+  store.humanAccounts().createHumanPrincipal({ id: "admin-h", kind: "human", status: "active" }, "fixture");
   store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
   store.saveRemotePrincipal({ id: "agent-a", kind: "agent", status: "active" }, "fixture");
   store.saveRemotePrincipal({ id: "agent-r", kind: "agent", status: "revoked" }, "fixture");
   store.saveRemotePrincipal({ id: "worker-a", kind: "worker", status: "active" }, "fixture");
-  grant("owner", "admin", null);
+  grant("admin-h", "admin", null);
   grant("human-a", "operator", projectA); grant("human-a", "reader", projectB);
   grant("agent-a", "executor", projectA);
   grant("agent-r", "reader", projectA);
@@ -61,10 +61,10 @@ const internal = (reason: string) => expect.objectContaining({ category: "intern
 const plain = (snapshot: GrantsSnapshot, id: string) => snapshot.grantsFor(A(id)).map(grant => ({ ...grant, scope: { ...grant.scope } }));
 
 describe("SQLite grants adapter: stored kinds", () => {
-  it("reports owner and human as human and agent as agent; worker, installation, the reserved operator, revoked and unknown as null without grants", () => {
+  it("reports human as human and agent as agent; worker, installation, the reserved operator, revoked and unknown as null without grants", () => {
     const { grants, projectA, projectB, database } = accounts();
     const snapshot = grants();
-    expect(snapshot.accountKind(A("owner"))).toBe("human");
+    expect(snapshot.accountKind(A("admin-h"))).toBe("human");
     expect(snapshot.accountKind(A("human-a"))).toBe("human");
     expect(snapshot.accountKind(A("agent-a"))).toBe("agent");
     for (const id of ["worker-a", "installation", "operator", "agent-r", "nobody"]) {
@@ -73,7 +73,7 @@ describe("SQLite grants adapter: stored kinds", () => {
     }
     // The rows of the null accounts are still stored: the adapter, not the table, withholds them.
     expect(database.prepare("SELECT count(*) FROM account_grants WHERE account_id IN ('worker-a','installation','agent-r')").pluck().get()).toBe(3);
-    expect(plain(snapshot, "owner")).toEqual([{ accountId: "owner", role: "admin", scope: { kind: "installation" } }]);
+    expect(plain(snapshot, "admin-h")).toEqual([{ accountId: "admin-h", role: "admin", scope: { kind: "installation" } }]);
     expect(plain(snapshot, "human-a")).toEqual([
       { accountId: "human-a", role: "operator", scope: { kind: "project", projectId: projectA } },
       { accountId: "human-a", role: "reader", scope: { kind: "project", projectId: projectB } },
@@ -86,21 +86,36 @@ describe("SQLite grants adapter: stored kinds", () => {
     expect(Object.isFrozen(snapshot.grantsFor(A("human-a"))[0].scope)).toBe(true);
   });
 
-  it("gives the owner exactly the admin role's permissions, and none to a revoked owner whose grant row remains", () => {
-    const { grants, store, database, projectA } = accounts();
-    const owner = { kind: "human" as const, accountId: A("owner") };
+  it("gives an installation admin exactly the admin role's permissions, and none once revoked while its grant row remains", () => {
+    const { grants, database, projectA } = accounts();
+    const owner = { kind: "human" as const, accountId: A("admin-h") };
     const permissions = effectivePermissions(owner, grants());
     const admin = roleDefinitions.admin.permissions;
     expect([...permissions.installation].sort()).toEqual(admin.filter(permission => permissionScope(permission) === "installation").sort());
     expect([...permissions.everyProject].sort()).toEqual(admin.filter(permission => permissionScope(permission) === "project" && !permission.startsWith("secrets:")).sort());
     expect(permissions.visible(projectA)).toBe(true);
-    store.saveRemotePrincipal({ id: "owner", kind: "owner", status: "revoked" }, "fixture");
+    database.prepare("UPDATE remote_principals SET status='revoked' WHERE id='admin-h'").run();
     const after = grants();
-    expect(after.accountKind(A("owner"))).toBeNull();
-    expect(after.grantsFor(A("owner"))).toEqual([]);
+    expect(after.accountKind(A("admin-h"))).toBeNull();
+    expect(after.grantsFor(A("admin-h"))).toEqual([]);
     const none = effectivePermissions(owner, after);
     expect([none.installation.size, none.everyProject.size, none.project(projectA).size, none.visible(projectA)]).toEqual([0, 0, 0, false]);
-    expect(database.prepare("SELECT count(*) FROM account_grants WHERE account_id='owner'").pluck().get()).toBe(1);
+    expect(database.prepare("SELECT count(*) FROM account_grants WHERE account_id='admin-h'").pluck().get()).toBe(1);
+  });
+
+  it("cannot store an owner principal at the current schema, and an owner row a reader still answers fails closed with no authority", () => {
+    const { store, grants } = accounts();
+    expect(() => store.saveRemotePrincipal({ id: "legacy-owner", kind: "owner", status: "active" }, "fixture")).toThrow(new Error("Owner principals are historical and cannot be written."));
+    expect(grants().accountKind(A("legacy-owner"))).toBeNull();
+    // A database awaiting its upgrade could still answer an owner row with an installation admin grant: it is not a human.
+    const legacy = sqliteGrants({ accountGrants: () => ({ kind: "owner", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] }) })();
+    expect(legacy.accountKind(A("legacy-owner"))).toBeNull();
+    expect(legacy.grantsFor(A("legacy-owner"))).toEqual([]);
+    const none = effectivePermissions({ kind: "human", accountId: A("legacy-owner") }, legacy);
+    expect([none.installation.size, none.everyProject.size]).toEqual([0, 0]);
+    // A corrupt row under an owner is still refused, never silently ignored.
+    const corrupt = sqliteGrants({ accountGrants: () => ({ kind: "owner", status: "active", grants: [{ role: "admin", scopeKind: "project", projectId: "p" }] }) })();
+    expect(() => corrupt.accountKind(A("legacy-owner"))).toThrowError(internal("invalid_stored_grant"));
   });
 });
 

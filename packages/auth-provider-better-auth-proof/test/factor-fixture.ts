@@ -9,10 +9,10 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ExclusiveConnectionOptions } from "@/server/infrastructure/sqlite/exclusive-connection";
 import { loadAuthenticationProvider } from "@/server/modules/authentication";
 import type { ProviderSqliteConnection } from "../../../src/server/modules/authentication/provider-contract";
-import { IdentityService } from "@/server/modules/identity";
-import { BASE_URL, IP_HEADER, ISSUANCE, loadProof, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, readyIssuance, SECRET, type ProviderEvidence } from "./fixture";
+import { BASE_URL, IP_HEADER, ISSUANCE, loadProof, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, readyIssuance, SECRET, type ProviderEvidence } from "./fixture";
 import { EVIDENCE_TABLE, factorLibraryOptions, FACTOR_MODEL, newFactorControl, type FactorControl, type FactorMode } from "./factor-provider";
 import { ADMISSION_DDL } from "./factor-admission";
+import { seedHuman } from "./account-seeds";
 
 const FACTOR_ENTRY = fileURLToPath(new URL("./factor-provider.ts", import.meta.url));
 const SETTINGS = { baseURL: BASE_URL, secret: SECRET, clientIpHeader: IP_HEADER };
@@ -25,28 +25,23 @@ export async function factorStore(connectionOptions: ExclusiveConnectionOptions 
   const root = mkdtempSync(join(tmpdir(), "auth-provider-factor-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path, undefined, connectionOptions);
-  const identity = new IdentityService(store);
-  const owner = await store.admission.run(() => identity.bootstrapOwnerSession());
+  // A synthetic human account from the account.create writer (no owner exists at schema 57).
+  const human = { principalId: await store.admission.run(() => seedHuman(store)) };
   store.requireAdmission();
   try {
     const password = await loadProof(store);
     try {
       const { subject } = await password.runtime.provisionLocal({
-        principalId: owner.principalId, email: OWNER_EMAIL, name: "Owner",
-        password: OWNER_PASSWORD, actor: "local-bootstrap",
+        principalId: human.principalId, email: HUMAN_EMAIL, name: "Human",
+        password: HUMAN_PASSWORD, actor: "local-bootstrap",
       });
       const subjects = [subject];
       for (const email of additionalEmails) {
-        // Fixture-only second owner. Public multi-user provisioning is outside A3-I13.
-        const principalId = randomUUID();
-        const storage = store.authenticationProviderStorage();
-        await storage.borrow(async () => {
-          const connection = storage.createProviderConnection();
-          try { connection.prepare("INSERT INTO remote_principals (id, kind, status) VALUES (?, 'owner', 'active')").run([principalId]); } finally { connection.close(); }
-        });
-        subjects.push((await password.runtime.provisionLocal({ principalId, email, name: "Additional fixture subject", password: OWNER_PASSWORD, actor: "local-bootstrap" })).subject);
+        // Fixture-only second human, through the same account.create writer.
+        const principalId = await store.admission.run(() => seedHuman(store, randomUUID()));
+        subjects.push((await password.runtime.provisionLocal({ principalId, email, name: "Additional fixture subject", password: HUMAN_PASSWORD, actor: "local-bootstrap" })).subject);
       }
-      return { root, path, store, owner, subject, subjects, storage: store.authenticationProviderStorage() };
+      return { root, path, store, human, subject, subjects, storage: store.authenticationProviderStorage() };
     } finally { await password.runtime.dispose(); }
   } catch (error) { await store.closeAfterDrain(); throw error; }
 }
@@ -267,7 +262,7 @@ export class Browser {
     return { status: response.status, json, setCookie };
   }
 
-  signIn(password = OWNER_PASSWORD) { return this.post("/sign-in/email", { email: OWNER_EMAIL, password }); }
+  signIn(password = HUMAN_PASSWORD) { return this.post("/sign-in/email", { email: HUMAN_EMAIL, password }); }
 
   resolve(cookie = this.cookieHeader()) { return this.f.runtime.resolve(new Headers(cookie ? { cookie } : {})); }
 }

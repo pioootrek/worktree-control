@@ -1,5 +1,11 @@
 # Angular cross-host acceptance
 
+**Use the recorded WTC revision for this trial.** Provisioning and the MCP
+client depend on an owner session. The [schema 57 integration build](../docs/authentication.md#retire-owner-sessions-integration-branch)
+cannot issue that credential. Its Linux crash test uses a scoped agent and
+checks that worker recovery is refused. That local test supplies no cross-host
+or reboot evidence.
+
 The finite Angular trial completed on two Linux machines on 2026-10-26. It
 exercised failed/fixed commits, real disconnection, offline cancellation and
 terminal replay through an actual MCP SDK client. Controller-crash, reboot

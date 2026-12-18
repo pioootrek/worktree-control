@@ -8,28 +8,50 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { waitFor } from "./controller-fixture";
-import type { WorkerRecoveryProvenance } from "../../src/server/modules/remote-verification/recovery-contracts";
+import type { WorkerRecoveryAudit, WorkerRecoveryProvenance } from "../../src/server/modules/remote-verification/recovery-contracts";
 
 export const recoveryRepository = resolve(import.meta.dirname, "../..");
 const cliEntry = join(recoveryRepository, "dist/cli/index.js");
 const DEADLINE = 15_000;
 type Exit = { code: number | null; signal: NodeJS.Signals | null };
-type OwnedChild = { child: ChildProcess; closed: Promise<Exit>; output: () => string; stdout: () => string };
+type OwnedChild = { child: ChildProcess; closed: Promise<Exit>; output: () => string; stdout: () => string; stderr: () => string };
 export type ProcessIdentity = { pid: number; start: string };
 export type CommandEvent = { role: "launcher" | "descendant"; event: "start" | "exit"; sha: string; boot: string; attemptId: string; process: ProcessIdentity; parent: ProcessIdentity; group: ProcessIdentity; reason?: string };
-export type Inspection = { attemptId: string; localRunId: string; workerId: string; lastPhase: string; cleanup: string | null; blocked: boolean; code: string; recoverable: boolean; provenance: WorkerRecoveryProvenance; recovery: unknown };
+/** Durable worker recovery evidence, read without any credential while the worker controller is stopped. */
+export type RecoveryJournal = { attemptId: string; localRunId: string; workerId: string; lastPhase: string | null; cleanup: string | null;
+  reportCount: number; acknowledgedSequence: number; cancellationRequested: boolean; blocked: boolean; code: string;
+  recoverable: boolean; reconciled: boolean; provenance: WorkerRecoveryProvenance; audit: WorkerRecoveryAudit | null; journal: unknown; anchorSha256: string };
+/** The exact current refusals of the retired owner-only recovery CLI (D3-1a; replacement authority is D3-12). */
+export const RECOVERY_INSPECT_REFUSAL = "Nieprawidłowe lub nieaktywne poświadczenie.";
+export const RECOVERY_RECONCILE_REFUSAL = "owner_session_required";
+
+/**
+ * Source modules for the credential-free journal read and the synthetic agent seed.
+ * They need the `@/` alias of the integration config; fail with a fixture code, never a skip.
+ */
+async function sourceModules() {
+  try {
+    const [paths, lock, inspection, host, worker, agents] = await Promise.all([
+      import("../../src/server/paths"), import("../../src/server/controller-lock"),
+      import("../../src/server/infrastructure/sqlite/remote-connection-inspection"), import("../../src/server/infrastructure/git/remote-worker-recovery"),
+      import("../../src/server/modules/remote-verification/remote-worker"), import("./synthetic-agents")]);
+    return { resolveAppPaths: paths.resolveAppPaths, acquireControllerLock: lock.acquireControllerLock, openRemoteRecoveryInspection: inspection.openRemoteRecoveryInspection,
+      LinuxWorkerRecoveryHost: host.LinuxWorkerRecoveryHost, hasUnconfirmedRemoteExecution: worker.hasUnconfirmedRemoteExecution, seedSyntheticAgents: agents.seedSyntheticAgents };
+  } catch { throw new Error("fixture_source_modules_unavailable_check_vitest_alias"); }
+}
 
 // Only signal live handles created here. A timeout is a failure even if KILL works.
 function owned(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): OwnedChild {
   const child = spawn(executable, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "", stdout = "";
+  let output = "", stdout = "", stderr = "";
   const capture = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-16_000); };
-  child.stdout!.on("data", (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-16_000); capture(chunk); }); child.stderr!.on("data", capture);
+  child.stdout!.on("data", (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-16_000); capture(chunk); });
+  child.stderr!.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-16_000); capture(chunk); });
   const closed = new Promise<Exit>(resolveExit => {
     child.once("error", () => { output += "\nfixture_spawn_failed"; });
     child.once("close", (code, signal) => resolveExit({ code, signal }));
   });
-  return { child, closed, output: () => output, stdout: () => stdout };
+  return { child, closed, output: () => output, stdout: () => stdout, stderr: () => stderr };
 }
 async function drain(handle: OwnedChild, signal: NodeJS.Signals): Promise<Exit> {
   if (handle.child.exitCode === null && handle.child.signalCode === null) handle.child.kill(signal);
@@ -46,12 +68,12 @@ async function boundedClose(handle: OwnedChild, milliseconds: number): Promise<E
     return await Promise.race([handle.closed, new Promise<null>(resolveTimeout => { timer = setTimeout(() => resolveTimeout(null), milliseconds); })]);
   } finally { clearTimeout(timer); }
 }
-export async function recoveryCommand(executable: string, args: string[], cwd = recoveryRepository, env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" }): Promise<{ stdout: string; code: number | null; sameBootRefused: boolean; privateOutput: string }> {
+export async function recoveryCommand(executable: string, args: string[], cwd = recoveryRepository, env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" }): Promise<{ stdout: string; stderr: string; code: number | null; privateOutput: string }> {
   const handle = owned(executable, args, cwd, env);
   const exit = await boundedClose(handle, DEADLINE);
   if (!exit) { await drain(handle, "SIGKILL"); throw new Error("fixture_command_deadline_preserve_root"); }
   if (exit.signal) throw new Error("fixture_command_signal_preserve_root");
-  return { stdout: handle.stdout(), code: exit.code, sameBootRefused: handle.output().includes("recovery_same_boot_unconfirmed"), privateOutput: handle.output() };
+  return { stdout: handle.stdout(), stderr: handle.stderr(), code: exit.code, privateOutput: handle.output() };
 }
 export async function identityEnded(identity: ProcessIdentity): Promise<boolean> {
   try {
@@ -80,20 +102,23 @@ export class RecoveryMcp {
 }
 
 export class RecoveryInstallation {
-  owner = "";
-  ownerPrincipalId = "";
   installationToken = "";
+  /** Broker only: the synthetic scoped agent that submits and reads; it holds no installation authority. */
+  agentPrincipalId = "";
+  private agentToken = "";
   projectId = "";
   private current?: OwnedChild;
   private generation = 0;
   private failures = 0;
+  private refusals = 0;
   private stopping?: Promise<void>;
   private clients: RecoveryMcp[] = [];
   constructor(readonly root: string, readonly httpPort: number, readonly mcpPort: number, private readonly fixture: RemoteCliRecoveryFixture) {}
   private environment(): NodeJS.ProcessEnv {
     return { PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, NODE_ENV: "production", LANG: "C.UTF-8", HOME: join(this.root, "home"),
       WORKTREE_CONTROL_DATA_DIR: join(this.root, "data"), WORKTREE_CONTROL_STATE_DIR: join(this.root, "state"),
-      WORKTREE_CONTROL_OWNER_TOKEN: this.owner || undefined, WORKTREE_CONTROL_TOKEN: this.installationToken || undefined };
+      // Owner sessions are retired (D3-1a): the retired owner variable is never set.
+      WORKTREE_CONTROL_TOKEN: this.installationToken || undefined };
   }
   async cli(args: string[], allowedFailure = false) {
     const result = await recoveryCommand(process.execPath, [cliEntry, ...args], recoveryRepository, this.environment());
@@ -103,23 +128,50 @@ export class RecoveryInstallation {
     }
     return result;
   }
-  async provision(principalId?: string) {
+  /** A CLI call expected to fail: exit 1, nothing on stdout and exactly `expected` as the final stderr line. */
+  async refusal(args: string[], expected: string): Promise<{ code: number | null; exact: boolean }> {
+    const result = await this.cli(args, true);
+    // Raw output stays private in the retained root; the assertion sees only the comparison.
+    await this.fixture.save(join(this.root, `refusal-${++this.refusals}.json`), { args, code: result.code, output: result.privateOutput });
+    const lines = result.stderr.split("\n").map(line => line.trim()).filter(Boolean);
+    return { code: result.code, exact: result.stdout === "" && lines.at(-1) === expected };
+  }
+  /**
+   * Token mode with the installation token only (D3-1a). The installation provisions
+   * as the already supported installation authority. The broker also gets one
+   * synthetic agent, seeded into its fresh store before any other principal, whose
+   * token the installation issues and to which provisioning grants only remote
+   * submit/read. The worker imports the broker's worker principal without callers.
+   */
+  async provision(workerPrincipalId?: string) {
     await mkdir(this.root, { mode: 0o700 }); await mkdir(join(this.root, "home"), { mode: 0o700 });
-    const owner = JSON.parse((await this.cli(["identity", "bootstrap-owner", "--label", "CLI recovery fixture", "--lifetime-seconds", "3600"])).stdout);
-    this.owner = owner.token; this.ownerPrincipalId = owner.principalId;
-    this.installationToken = JSON.parse((await this.cli(["auth", "token", "generate"])).stdout).token;
-    await writeFile(join(this.root, "owner.token"), this.owner, { mode: 0o600, flag: "wx" });
-    await this.cli(["auth", "mode", "set", "token"]);
+    const generated = JSON.parse((await this.cli(["auth", "token", "generate"])).stdout) as { token?: unknown };
+    if (typeof generated.token !== "string" || !generated.token.startsWith("wsi_")) throw new Error("fixture_installation_token_missing");
+    this.installationToken = generated.token;
+    const mode = JSON.parse((await this.cli(["auth", "mode", "set", "token"])).stdout) as { configuredMode?: unknown };
+    if (mode.configuredMode !== "token") throw new Error("fixture_token_mode_required");
+    if (!workerPrincipalId) {
+      const { seedSyntheticAgents } = await sourceModules();
+      const [agentPrincipalId] = seedSyntheticAgents(join(this.root, "data"), join(this.root, "state"), 1);
+      if (!agentPrincipalId) throw new Error("fixture_agent_seed_failed");
+      this.agentPrincipalId = agentPrincipalId;
+      const issued = JSON.parse((await this.cli(["identity", "issue-agent-token", "--principal-id", this.agentPrincipalId, "--label", "CLI recovery submitter"])).stdout) as
+        { token?: unknown; credential?: { principalId?: unknown; kind?: unknown } };
+      if (typeof issued.token !== "string" || issued.credential?.principalId !== this.agentPrincipalId || issued.credential.kind !== "agent_token") throw new Error("fixture_agent_token_mismatch");
+      this.agentToken = issued.token;
+    }
     await this.cli(["project", "add", this.fixture.human, "--name", "Recovery fixture", "--preset", "none", "--port", String(this.httpPort)]);
     const projects = JSON.parse((await this.cli(["project", "list", "--json"])).stdout);
     if (projects.length !== 1 || projects[0].launchPreset !== "none") throw new Error("fixture_registration_mismatch");
     this.projectId = projects[0].id;
     const input = { project: { id: "recovery-project", name: "Recovery fixture", sourceRemote: "origin" },
-      worker: { id: "recovery-worker", name: "Recovery worker", ...(principalId ? { principalId } : {}) }, localProjectId: this.projectId,
-      presetIds: ["node:test"], callerPrincipalIds: principalId ? [] : [this.ownerPrincipalId],
-      ...(!principalId ? { workerTokenFile: join(this.root, "worker.token") } : {}) };
+      worker: { id: "recovery-worker", name: "Recovery worker", ...(workerPrincipalId ? { principalId: workerPrincipalId } : {}) }, localProjectId: this.projectId,
+      presetIds: ["node:test"], callerPrincipalIds: workerPrincipalId ? [] : [this.agentPrincipalId],
+      ...(!workerPrincipalId ? { workerTokenFile: join(this.root, "worker.token") } : {}) };
     await this.fixture.save(join(this.root, "provision.json"), input);
-    return JSON.parse((await this.cli(["remote-verification", "provision", "--file", join(this.root, "provision.json")])).stdout) as { workerPrincipalId: string };
+    const provisioned = JSON.parse((await this.cli(["remote-verification", "provision", "--file", join(this.root, "provision.json")])).stdout) as { workerPrincipalId: string; credentialId: string | null };
+    if (workerPrincipalId ? provisioned.workerPrincipalId !== workerPrincipalId || provisioned.credentialId !== null : !provisioned.credentialId) throw new Error("fixture_provision_mismatch");
+    return provisioned;
   }
   async start(remote = true) {
     if (this.fixture.closing) throw new Error("fixture_closing");
@@ -150,15 +202,44 @@ export class RecoveryInstallation {
       throw error;
     }
   }
-  async mcp(installation = false) {
+  /** The installation (local runtime and queue) or, on the broker, the scoped submitting agent. */
+  async mcp(as: "installation" | "agent" = "installation") {
+    if (as === "agent" && !this.agentToken) throw new Error("fixture_agent_unavailable");
     const client = new Client({ name: "full-cli-recovery-fixture", version: "1" });
     const mcp = new RecoveryMcp(client); this.clients.push(mcp);
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}/mcp`), {
-      requestInit: { headers: { Authorization: `Bearer ${installation ? this.installationToken : this.owner}` } },
+      requestInit: { headers: { Authorization: `Bearer ${as === "agent" ? this.agentToken : this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    if (!names.includes(installation ? "run_test" : "get_identity")) throw new Error("fixture_mcp_tools_missing");
+    if (!names.includes(as === "agent" ? "submit_remote_verification" : "run_test")) throw new Error("fixture_mcp_tools_missing");
     return mcp;
+  }
+  /**
+   * Safe read-only observation of the durable recovery journal: only while this
+   * controller is stopped, under its singleton lock, through the inspection-only
+   * opening and the Linux host assessment. No credential, actor or recovery
+   * operation is involved, and nothing is written (the anchor is never created).
+   */
+  async journal(attemptId: string): Promise<RecoveryJournal> {
+    if (this.current) throw new Error("fixture_journal_requires_stopped_controller");
+    const source = await sourceModules();
+    const paths = source.resolveAppPaths(join(this.root, "data"), join(this.root, "state"), { environment: {} });
+    const lock = source.acquireControllerLock(paths.controllerLockPath);
+    try {
+      const inspection = source.openRemoteRecoveryInspection(paths.databasePath);
+      try {
+        const receipt = inspection.connection.receipts().find(item => item.assignment.attemptId === attemptId);
+        if (!receipt) throw new Error("fixture_worker_receipt_missing");
+        const assessment = new source.LinuxWorkerRecoveryHost(paths.databasePath).assess(receipt);
+        if (!assessment.provenance) throw new Error("fixture_worker_provenance_missing");
+        return { attemptId, localRunId: receipt.localRunId, workerId: receipt.assignment.workerId, lastPhase: receipt.lastPhase, cleanup: receipt.cleanup,
+          reportCount: receipt.reportCount, acknowledgedSequence: receipt.acknowledgedSequence, cancellationRequested: receipt.cancellationRequested,
+          blocked: source.hasUnconfirmedRemoteExecution([receipt], () => null, () => assessment.reconciled), code: assessment.code,
+          recoverable: assessment.recoverable, reconciled: assessment.reconciled, provenance: assessment.provenance, audit: assessment.audit,
+          journal: receipt.recovery ?? null,
+          anchorSha256: createHash("sha256").update(await readFile(`${await realpath(paths.databasePath)}.worker-recovery-key`)).digest("hex") };
+      } finally { inspection.close(); }
+    } finally { lock.release(); }
   }
   async stop(crash = false) {
     if (this.stopping) return this.stopping;

@@ -1,5 +1,6 @@
 // test-tier: heavy (TypeScript compiler)
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -53,7 +54,11 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
   "scripts/package-smoke.test.mjs": "imports a copy of package-smoke.mjs from a temporary directory",
 });
 
-/** Exact production and mounted-provider proof consumers. No legacy handler imports the module. */
+/**
+ * Exact production and mounted-provider proof consumers. No legacy handler
+ * imports the module. Each entry covers both the module and the contract, so
+ * the narrower D3-1a entries are also held to {@link NARROW_IMPORTERS}.
+ */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
   "src/cli/session-describe.ts": "mounts the one offline CLI read and validates private socket DTOs and public failures",
@@ -68,6 +73,23 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/bootstrap/operation-retention.recovery.test.ts": "recovery tests drive the real runner over restored and quarantined stores; not a production importer",
   "src/server/transports/operations-mcp.ts": "mounted request adapter uses public release and error policy and receives the runtime as a value",
   "src/server/transports/operations-http.ts": "uses the public classifier and error serializer to avoid duplicating wire and failure policy; receives the runtime as a value",
+  "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": "D3-1a provider proof drives the real controller listener through the mounted boundary driver and reads the contract's fresh-login window; not a production importer",
+  "src/features/account-admin/account-admin-client.ts": "D3-1a browser account client validates requests and replies against the shared account contract only; never the module or a server path",
+  "src/server/infrastructure/sqlite/account-upgrade-acts.ts": "D3-1a upgrade refuses account IDs outside the shared contract's accountId grammar, so the SQL rule cannot drift from the operations",
+  "src/server/infrastructure/sqlite/account-id-grammar.test.ts": "pins the upgrade's account ID rule against the shared contract's accountId validator; not a production importer",
+});
+/**
+ * The D3-1a entries of {@link APPROVED_IMPORTERS}, each limited to exactly
+ * the files listed here: the shared contract and, for the provider proof,
+ * the test-only boundary driver. None may reach the module's implementation
+ * (runner, operations, adapters), and the browser client may reach no server
+ * or CLI path at all.
+ */
+const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
+  "src/features/account-admin/account-admin-client.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/infrastructure/sqlite/account-upgrade-acts.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/infrastructure/sqlite/account-id-grammar.test.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 
@@ -165,6 +187,17 @@ function createGuard(root: string, composition = false, target?: string) {
     return false;
   }
 
+  /** The real path of the file a literal specifier names, else its lexical base; null for a bare package or builtin. */
+  function fileOf(fromFile: string, specifier: string): string | null {
+    const base = specifierBase(fromFile, specifier);
+    if (!base) return null;
+    const withoutExtension = base.replace(/\.(?:[cm]?js|jsx)$/, "");
+    for (const candidate of [...RESOLVE_EXTENSIONS.map(suffix => base + suffix), ...[".ts", ".tsx", ".mts", ".cts"].map(suffix => withoutExtension + suffix)]) {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return realOrSelf(candidate);
+    }
+    return base;
+  }
+
   const exempt = (file: string) => (composition || target) ? /\.(test|spec)\.[cm]?[jt]sx?$/.test(file)
     : file === join(root, "src/shared/contracts/operations.ts") || file.startsWith(moduleBase + sep);
 
@@ -240,7 +273,38 @@ function createGuard(root: string, composition = false, target?: string) {
         ? [] : [`${name}: approved importer must be a real inventory file importing the module`];
     });
   }
-  return { reaches, inventory, violations, invalidImporters };
+  return { reaches, fileOf, inventory, violations, invalidImporters };
+}
+
+/** Browser code, as `src/architecture.test.ts` names it. */
+const BROWSER = /^src\/(app|features|components|i18n)\//;
+
+/**
+ * Each narrow importer reaches the module or contract, and only through the
+ * listed files; browser code among them also imports no builtin and no
+ * server or CLI path, through the contract or otherwise.
+ */
+function narrowViolations(root: string, narrow: Readonly<Record<string, readonly string[]>>): string[] {
+  const guard = createGuard(root), real = realOrSelf(root), found: string[] = [];
+  const local = (file: string | null) => file === null ? null : relative(real, realOrSelf(file)).split(sep).join("/");
+  for (const [name, allowed] of Object.entries(narrow)) {
+    const path = join(root, name);
+    if (!existsSync(path)) { found.push(`${name}: missing`); continue; }
+    const literals = analyse(path, readFileSync(path, "utf8")).literals;
+    const reaching = literals.filter(specifier => guard.reaches(path, specifier));
+    if (reaching.length === 0) found.push(`${name}: reaches none of ${allowed.join(", ")}`);
+    for (const specifier of reaching) {
+      const file = local(guard.fileOf(path, specifier));
+      if (file === null || !allowed.includes(file)) found.push(`${name}: reaches ${specifier} beyond ${allowed.join(", ")}`);
+    }
+    if (BROWSER.test(name)) {
+      for (const specifier of literals) {
+        const file = local(guard.fileOf(path, specifier));
+        if (isBuiltin(specifier) || (file !== null && /^src\/(server|cli)\//.test(file))) found.push(`${name}: browser code imports ${specifier}`);
+      }
+    }
+  }
+  return found;
 }
 
 const repository = resolve(".");
@@ -262,6 +326,37 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.violations(ALLOWLIST, APPROVED_IMPORTERS)).toEqual([]);
     expect(guard.invalidImporters(APPROVED_IMPORTERS)).toEqual([]);
   }, 30_000);
+
+  it("keeps the D3-1a importers to their listed targets and the browser account client off server paths", () => {
+    for (const name of Object.keys(NARROW_IMPORTERS)) expect(Object.prototype.hasOwnProperty.call(APPROVED_IMPORTERS, name), name).toBe(true);
+    expect(narrowViolations(repository, NARROW_IMPORTERS)).toEqual([]);
+  }, 30_000);
+
+  it("would catch a narrow importer reaching the module, browser code importing a server path, and a missing or unused entry", () => {
+    const root = mkdtempSync(join(tmpdir(), "narrow-importers-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    write("src/server/modules/operations/runner.ts", "export const r = 1;\n");
+    write("src/shared/contracts/operations.ts", "export const y = 1;\n");
+    write("src/server/paths.ts", "export const p = 1;\n");
+    const client = "src/features/account-admin/account-admin-client.ts", acts = "src/server/infrastructure/sqlite/account-upgrade-acts.ts";
+    const contract = "src/shared/contracts/operations.ts", narrow = { [client]: [contract], [acts]: [contract] };
+    write(client, 'import { y } from "@/shared/contracts/operations";\n');
+    // Server code may import a builtin; only browser code may not.
+    write(acts, 'import { y } from "../../../shared/contracts/operations";\nimport "node:fs";\n');
+    expect(narrowViolations(root, narrow)).toEqual([]);
+    write(acts, 'import { r } from "../../modules/operations/runner";\n');
+    expect(narrowViolations(root, narrow)).toEqual([`${acts}: reaches ../../modules/operations/runner beyond ${contract}`]);
+    write(acts, "export {};\n");
+    expect(narrowViolations(root, narrow)).toEqual([`${acts}: reaches none of ${contract}`]);
+    write(acts, 'import { y } from "../../../shared/contracts/operations";\n');
+    write(client, 'import { y } from "@/shared/contracts/operations";\nimport "@/server/paths";\nimport "node:fs";\n');
+    expect(narrowViolations(root, narrow)).toEqual([`${client}: browser code imports @/server/paths`, `${client}: browser code imports node:fs`]);
+    write(client, 'import "@/server/modules/operations";\n');
+    expect(narrowViolations(root, narrow)).toEqual([
+      `${client}: reaches @/server/modules/operations beyond ${contract}`, `${client}: browser code imports @/server/modules/operations`,
+    ]);
+    expect(narrowViolations(root, { "src/features/missing.ts": [contract] })).toEqual(["src/features/missing.ts: missing"]);
+  });
 
   it("allows only the separate MCP listener to mount the request adapter, including indirect production importers", () => {
     const target = "src/server/transports/operations-mcp.ts";

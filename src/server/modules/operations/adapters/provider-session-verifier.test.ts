@@ -124,11 +124,62 @@ describe("slice 2 gate 1: three login methods", () => {
     expect((await run(context)).result).toMatchObject({ ok: true });
   });
 
-  it("an owner principal is a human actor too", () => {
-    const { provider, world, mint } = setup();
-    const subject = provider.account("root", "owner");
+  it("a stored owner principal (retired at schema 57) fails closed; a human with the same evidence passes", () => {
+    const { provider, world, mint, mintFailure } = setup();
+    // The grants say human, so every refusal below comes from the stored principal kind, not from the grants.
+    const owner = provider.account("root", "owner");
     world.grants.account(A("root"), "human");
-    expect(mint(provider.passwordLogin(subject)).revalidate().actor).toEqual({ kind: "human", accountId: "root" });
+    // The real protection refuses the password login itself: the native row stays without evidence, so there is no session to stage.
+    const sessionsBefore = new Set(provider.store.sessions.keys());
+    expect(() => provider.passwordLogin(owner)).toThrow(new Error("password login refused"));
+    const refused = [...provider.store.sessions.keys()].filter(sessionId => !sessionsBefore.has(sessionId));
+    expect(refused).toHaveLength(1);
+    expect(provider.store.evidenceRows.has(refused[0]!)).toBe(false);
+    expect(provider.store.currentSession(PROVIDER_ID, refused[0]!)).toBeNull();
+
+    // A valid human session first authenticates (positive control)...
+    const subject = provider.account("rita", "human");
+    world.grants.account(A("rita"), "human");
+    const session = provider.passwordLogin(subject);
+    const before = mint(session);
+    expect(before.revalidate().actor).toEqual({ kind: "human", accountId: "rita" });
+    expect(mintFailure(session)).toBe("minted");
+    // ...then its stored kind becomes owner, with its session, mapping and evidence untouched: the verifier refuses it.
+    provider.store.principals.get("rita")!.kind = "owner";
+    expect(provider.store.evidenceRows.has(session.sessionId)).toBe(true);
+    expect(provider.store.mappings.get(subject)?.status).toBe("active");
+    expect(mintFailure(session)).toBe("unauthenticated:invalid_credential");
+    expect(() => before.revalidate()).toThrow("unauthenticated: credential_no_longer_valid");
+    // Restoring the kind restores the same credential: the refusal came from the kind alone.
+    provider.store.principals.get("rita")!.kind = "human";
+    expect(before.revalidate().actor).toEqual({ kind: "human", accountId: "rita" });
+    expect(mintFailure(session)).toBe("minted");
+
+    // Another human with the same kind of evidence passes (positive control).
+    const human = provider.account("sam", "human");
+    world.grants.account(A("sam"), "human");
+    expect(mintFailure(provider.passwordLogin(human))).toBe("minted");
+  });
+
+  it("a reader reporting an owner principal kind for an otherwise valid session fails closed in the verifier itself (defensive: the SQLite projection answers only humans)", () => {
+    let reportOwner = false;
+    const { person, provider, mint, mintFailure } = setup({
+      reader: store => ({
+        currentSession: (providerId, sessionId): ProviderSessionState | null => {
+          const state = store.currentSession(providerId, sessionId);
+          return state && reportOwner ? { ...state, principalKind: "owner" } as unknown as ProviderSessionState : state;
+        },
+      }),
+    });
+    const session = provider.passwordLogin(person());
+    const before = mint(session);
+    expect(before.revalidate().actor).toEqual({ kind: "human", accountId: "alice" });
+    reportOwner = true;
+    expect(mintFailure(session)).toBe("unauthenticated:invalid_credential");
+    expect(() => before.revalidate()).toThrow("unauthenticated: credential_no_longer_valid");
+    reportOwner = false;
+    expect(before.revalidate().actor).toEqual({ kind: "human", accountId: "alice" });
+    expect(mintFailure(session)).toBe("minted");
   });
 });
 

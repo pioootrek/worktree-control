@@ -1,14 +1,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectId } from "@/shared/contracts/operations";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import type { IdleCommitScope, MutationOperation, PhaseScope, QueryOperation } from "./operation";
 import { createWorld, MemoryIdempotency, P } from "./operations-fixture";
 import { onProject } from "./requirements";
 import { sessionDescribe } from "./session-describe";
-import { OperationRunner, type RunResult } from "./runner";
+import { OperationRunner, type MutationReleaseOptions, type RunResult } from "./runner";
+import { admittedWrite, answer, setup } from "./runner-fixture";
 
 /**
  * The runner on the real connection gate (`SqliteStateStore.admission` over a
@@ -272,4 +273,104 @@ describe("operation runner on the real admission gate", () => {
     expect(commits).toBe(0);
   });
 
+});
+
+describe("buffered mutation release from inside admission on the real gate (amendment C7)", () => {
+  type Value = { value: number };
+  /** Strict admission: SQL outside an admitted operation is refused, so `sql()` shows whether the caller is still admitted. */
+  function buffered(admissionTimeoutMs: number) {
+    const root = mkdtempSync(join(tmpdir(), "operations-c7-")); roots.push(root);
+    const store = new SqliteStateStore(join(root, "state.sqlite3"), undefined, { admission: "strict", admissionTimeoutMs });
+    cleanups.push(() => store.close());
+    const { world, alice, idempotency } = setup();
+    const runner = new OperationRunner({ ...world.runtime({ idempotency }), admission: store.admission });
+    const writes: { kind: "commit" | "refuse"; value: unknown }[] = [];
+    const delivery = (extra: Partial<MutationReleaseOptions<Value>>): MutationReleaseOptions<Value> => ({
+      eligible: () => true, connected: () => true, deadline: world.clock.now + 60_000,
+      commit(value: Value) { writes.push({ kind: "commit", value }); },
+      refuse(error) { writes.push({ kind: "refuse", value: error }); },
+      ...extra,
+    });
+    const sql = (): string => { try { store.listProjects(); return "admitted"; } catch (error) { return (error as { code?: string }).code ?? "other"; } };
+    return { store, storage: store.authenticationProviderStorage(), world, alice, idempotency, runner, writes, delivery, sql };
+  }
+  const cancelledCommitted = answer("unavailable", 503, "request_cancelled", "none", "committed");
+
+  it.each(["aborted", "control"] as const)("re-admission behind a provider after stage: %s", async mode => {
+    // The gate's timeout is far beyond the test's: a refusal that waited for it could not settle while the provider holds.
+    const f = buffered(60_000);
+    const { operation, counts } = admittedWrite(f.world);
+    const controller = new AbortController();
+    const entered = gate(), release = gate();
+    let provider: Promise<void> = Promise.resolve();
+    cleanups.push(async () => { release.open(); await provider.catch(() => undefined); });
+    const stage = vi.fn(async () => {
+      // While the caller is suspended, a provider takes the connection and keeps it.
+      provider = f.storage.borrow(async () => { entered.open(); await release.opened; });
+      await entered.opened;
+    });
+    const call = f.store.admission.run(async () => {
+      const result = await f.runner.mutationRelease(operation, f.alice.context, { n: 1 }, f.delivery({ idempotencyKey: "k-1", stage, signal: controller.signal }));
+      return { result, after: f.sql() };
+    });
+    // Barrier: the stage settled and the caller's re-admission is queued behind the provider.
+    await vi.waitFor(() => expect(f.store.admissionSnapshot()).toMatchObject({ providerActive: true, queuedCore: 1, coreActive: 0 }));
+    if (mode === "aborted") {
+      controller.abort();
+      // Settles while the provider still holds the connection: refused at the abort, its ticket withdrawn.
+      expect(await call).toEqual({ result: { status: "refused", error: cancelledCommitted }, after: "unadmitted" });
+      expect(f.store.admissionSnapshot()).toMatchObject({ providerActive: true, queuedCore: 0, coreActive: 0 });
+      expect(f.writes).toEqual([]);
+      release.open(); await provider;
+    } else {
+      release.open(); await provider;
+      expect(await call).toEqual({ result: { status: "committed" }, after: "admitted" });
+      expect(f.writes).toEqual([{ kind: "commit", value: { value: 1 } }]);
+    }
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(counts.runs).toBe(1);
+    // The completion ran before staging: the known outcome is retained either way.
+    expect(f.idempotency.states()).toEqual(["completed"]);
+    expect(f.store.admissionSnapshot()).toMatchObject({ coreActive: 0, queuedCore: 0, queuedProviders: 0, providerActive: false });
+    // The retained record answers a later call with the same key: one replay, no second effect.
+    f.writes.length = 0;
+    expect(await f.runner.mutationRelease(operation, f.alice.context, { n: 1 }, f.delivery({ idempotencyKey: "k-1" }))).toEqual({ status: "committed" });
+    expect(f.writes).toEqual([{ kind: "commit", value: { value: 1 } }]);
+    expect(counts.runs).toBe(1);
+  });
+
+  it("an abort inside stage, with no contention, refuses re-admission instead of taking the immediate path", async () => {
+    const f = buffered(60_000);
+    const { operation, counts } = admittedWrite(f.world);
+    const controller = new AbortController();
+    const stage = vi.fn(async () => { controller.abort(); });
+    const observed = await f.store.admission.run(async () => {
+      const result = await f.runner.mutationRelease(operation, f.alice.context, { n: 1 }, f.delivery({ idempotencyKey: "k-1", stage, signal: controller.signal }));
+      // A provider is admitted while this operation still runs, so it holds no admission (an admitted caller would time it out).
+      const provider = await f.store.admission.outside(() => f.storage.borrow(async () => "provider", { admissionTimeoutMs: 200 }));
+      return { result, after: f.sql(), provider };
+    });
+    expect(observed).toEqual({ result: { status: "refused", error: cancelledCommitted }, after: "unadmitted", provider: "provider" });
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(f.writes).toEqual([]);
+    expect(counts.runs).toBe(1);
+    expect(f.idempotency.states()).toEqual(["completed"]);
+  });
+
+  it("a signal aborted after the decision to stage: stage never runs and the caller keeps its admission", async () => {
+    const f = buffered(60_000);
+    const controller = new AbortController();
+    // The step 5 projection runs after that phase's release check passed; the abort lands between it and staging.
+    const { operation, counts } = admittedWrite(f.world, { project: result => { controller.abort(); return { value: result.n }; } });
+    const stage = vi.fn(async () => undefined);
+    const observed = await f.store.admission.run(async () => {
+      const result = await f.runner.mutationRelease(operation, f.alice.context, { n: 1 }, f.delivery({ idempotencyKey: "k-1", stage, signal: controller.signal }));
+      return { result, after: f.sql(), active: f.store.admissionSnapshot().coreActive };
+    });
+    expect(observed).toEqual({ result: { status: "refused", error: cancelledCommitted }, after: "admitted", active: 1 });
+    expect(stage).not.toHaveBeenCalled();
+    expect(f.writes).toEqual([]);
+    expect(counts).toMatchObject({ runs: 1, projections: 1 });
+    expect(f.idempotency.states()).toEqual(["completed"]);
+  });
 });

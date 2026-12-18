@@ -132,8 +132,8 @@ describe("protected provider input", () => {
 
 describe("human protected command grammar", () => {
   it("parses bounded lists and strict typed membership input without caller authority", async () => {
-    expect(await providerCommandFromArgs(["provider", "human", "list", "--limit", "2", "--after", "p"]))
-      .toEqual({ command: "auth-provider", action: "human-list", input: { limit: 2, after: "p" } });
+    expect(await providerCommandFromArgs(["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "2", "--after", "q"]))
+      .toEqual({ command: "auth-provider", action: "knowledge-access-list", input: { principalId: "p", limit: 2, after: "q" } });
     expect(await providerCommandFromArgs(["provider", "knowledge-access", "list", "--principal-id", "p"]))
       .toEqual({ command: "auth-provider", action: "knowledge-access-list", input: { principalId: "p", limit: 20 } });
     const input = { principalId: "p", scope: { kind: "knowledge-project", id: "k" }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
@@ -145,13 +145,32 @@ describe("human protected command grammar", () => {
     }
   });
   it.each([
-    ["provider", "human", "create", "--principal-id", "p"],
-    ["provider", "human", "disable"], ["provider", "human", "list", "--limit", "21"],
-    ["provider", "human", "list", "--limit", "0"], ["provider", "human", "list", "--limit", "01"],
+    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "21"],
+    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "0"],
+    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "01"],
+    ["provider", "knowledge-access", "list", "--limit", "2"],
     ["provider", "knowledge-access", "set", "--principal-id", "p", "--input-stdin"],
-    ["provider", "human", "disable", "--principal-id", "p", "--input-stdin"],
   ])("refuses malformed new flags before ownership: %j", (...args) => {
     expect(() => parseProviderArguments(args)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
+  });
+});
+
+describe("retired provider account actions (D3-1a)", () => {
+  it.each([
+    ["provider", "owner", "create"],
+    ["provider", "human", "create"], ["provider", "human", "list"], ["provider", "human", "list", "--limit", "2"],
+    ["provider", "human", "disable", "--principal-id", "p"],
+  ])("refuses %j as an unknown action before reading input or taking ownership", (...args) => {
+    expect(() => parseProviderArguments(args)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
+  });
+
+  it.each([
+    { command: "auth-provider", action: "owner-create" },
+    { command: "auth-provider", action: "human-create" },
+    { command: "auth-provider", action: "human-list", input: { limit: 20 } },
+    { command: "auth-provider", action: "human-disable", principalId: "p" },
+  ])("refuses the retired protected body %j at the shared parser (CLI, admin socket and offline alike)", body => {
+    expect(() => parseProviderAdminCommand(body)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
   });
 });
 

@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import type { ProviderSqliteConnection } from "../../../src/server/modules/authentication/provider-contract";
 import { Browser, cleanupFactorRoots, fixtureSql, principalRows, readPrincipals, REVOKE_MAPPED_PRINCIPALS, withRevoked } from "./factor-fixture";
 import { COOKIE } from "./factor-provider";
-import { OWNER_PASSWORD } from "./fixture";
+import { HUMAN_PASSWORD } from "./fixture";
 import { PasskeyAdmission, PASSKEY_BOUNDS } from "./passkey-admission";
 import { PasskeyAuthenticator, type AuthenticatorInput, type CeremonyOptions } from "./passkey-authenticator";
 import { closePasskey, loadPasskey, observePasskeySession, passkeyFixture, passkeyState, type PasskeyFixture } from "./passkey-fixture";
@@ -76,7 +76,7 @@ describe("A3-I15 staged fmt:none enrollment, real native signed UV confirmation"
   }));
   for(const sameSubject of [true,false]) test(`confirmation requires exact original session, same subject=${sameSubject}`,async()=>owned(async f=>{
     const {b,a}=await stage(f),o=await options(b,"confirm"),other=new Browser(f);
-    ok(sameSubject?await other.signIn():await other.post("/sign-in/email",{email:"second@fixture.invalid",password:OWNER_PASSWORD}));
+    ok(sameSubject?await other.signIn():await other.post("/sign-in/email",{email:"second@fixture.invalid",password:HUMAN_PASSWORD}));
     other.cookies.set(PASSKEY_COOKIE,b.cookies.get(PASSKEY_COOKIE)!);const before=await passkeyState(f),entries=f.control.entries.length;
     refused(await confirm(other,a.assert(o)));await pristine(f,before);expect(f.control.entries.length).toBe(entries);
     refused(await other.post("/passkey/generate-confirm-options",{},{method:"GET"}));
@@ -109,11 +109,11 @@ describe("A3-I15 staged fmt:none enrollment, real native signed UV confirmation"
     refused(await confirm(b,a.assert(o)));f.control.pause=undefined;
     if(name==="principal"){
       // The account under test was actually revoked when the change ran; the reserved operator author and every other row stayed as they were.
-      expect(changed).toBe(1);expect(revoked).toEqual(withRevoked(principals,[f.owner.principalId]));
+      expect(changed).toBe(1);expect(revoked).toEqual(withRevoked(principals,[f.human.principalId]));
       expect(principals).toContainEqual({id:"operator",kind:"operator",status:"active"});
-      if(phase==="before-admission") expect(await principalRows(f)).toEqual(withRevoked(principals,[f.owner.principalId]));
+      if(phase==="before-admission") expect(await principalRows(f)).toEqual(withRevoked(principals,[f.human.principalId]));
     }
-    expect((await principalRows(f)).filter(row=>row.id!==f.owner.principalId)).toEqual(principals.filter(row=>row.id!==f.owner.principalId));
+    expect((await principalRows(f)).filter(row=>row.id!==f.human.principalId)).toEqual(principals.filter(row=>row.id!==f.human.principalId));
     const after=await passkeyState(f);expect(after.trusted.length).toBe(0);expect(after.staged.length).toBe(1);
     expect(after.evidence.some(e=>e.method==="passkey_uv")).toBe(false);expect(after.sessions.length<=before.sessions.length).toBe(true);expect(after.credentials[0]?.counter).toBe(0);expect(f.evidence.events.length).toBe(0);
   }));

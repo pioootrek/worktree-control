@@ -9,7 +9,6 @@ import { AccessPanel } from "./access-panel";
 import { AuditPanel } from "./audit-panel";
 import { ProfilesPanel } from "./profiles-panel";
 import type { useOwnerSession } from "./use-owner-session";
-import { listAgentCredentials, type AgentCredentialSummary } from "./vault-client";
 import { vaultErrorMessage } from "./vault-messages";
 import type { RunVault } from "./owner-session";
 import { VaultClientError, vaultListSchema, vaultRequestsSchema, type VaultErrorCode, type VaultSnapshot } from "./vault-model";
@@ -29,11 +28,10 @@ export function ProjectVault({ projectId, owner }: { projectId: string; owner: O
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<VaultErrorCode | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [agents, setAgents] = useState<Record<string, AgentCredentialSummary[] | null>>({});
   const [now, setNow] = useState(() => Date.now());
   const heading = useRef<HTMLHeadingElement>(null);
   const generation = useRef(0);
-  const { run: runOwner, ownerToken, lock } = owner;
+  const { run: runOwner, lock } = owner;
 
   const run = useCallback<RunVault>((intent, operation) => runOwner(projectId, intent, operation), [projectId, runOwner]);
   const refresh = useCallback(async () => {
@@ -47,13 +45,6 @@ export function ProjectVault({ projectId, owner }: { projectId: string; owner: O
       setSnapshot({ profiles, requests, grants, loadedAt: Date.now() });
       setNow(Date.now());
       setError(null);
-      const token = ownerToken();
-      const missing = [...new Set(requests.map(request => request.agentId))];
-      if (token && missing.length) {
-        // Labels are owner-assigned identity metadata; vault authority never depends on them.
-        const entries = await Promise.all(missing.slice(0, 64).map(async agentId => [agentId, await listAgentCredentials(token, agentId)] as const));
-        if (generation.current === started) setAgents(Object.fromEntries(entries));
-      }
     } catch (cause) {
       if (generation.current !== started) return;
       const code = cause instanceof VaultClientError ? cause.code : "vault_unavailable";
@@ -61,7 +52,7 @@ export function ProjectVault({ projectId, owner }: { projectId: string; owner: O
     } finally {
       if (generation.current === started) setLoading(false);
     }
-  }, [ownerToken, run]);
+  }, [run]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void refresh(), 0);
@@ -102,7 +93,7 @@ export function ProjectVault({ projectId, owner }: { projectId: string; owner: O
       ) : (
         <>
           <ProfilesPanel profiles={snapshot.profiles} run={run} changed={changed} focusFallback={focusFallback} />
-          <AccessPanel snapshot={snapshot} agents={agents} now={now} run={run} changed={changed} focusFallback={focusFallback} />
+          <AccessPanel snapshot={snapshot} now={now} run={run} changed={changed} focusFallback={focusFallback} />
           <AuditPanel run={run} />
         </>
       )}

@@ -12,6 +12,7 @@ import { resolveAppPaths } from "@/server/paths";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { runAuthCommand } from "./auth-management";
 import { runBackupCommand } from "./backup-management";
+import { OWNER_CREDENTIAL_REQUIRED } from "./credentials";
 import { runUpgradeCommand } from "./upgrade";
 const roots:string[]=[]; afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 it("creates and restores a controller backup through the offline owner CLI seam",async()=>{
@@ -56,7 +57,7 @@ it("exports and imports a logical project in open mode without token variables a
   database.close();
 
   await runAuthCommand(["mode","set","token"],source,{write:()=>{}});
-  await expect(runBackupCommand(["export-project",projectId,join(root,"missing")],source,"test",()=>{},{})).rejects.toThrow("WORKTREE_CONTROL_OWNER_TOKEN");
+  await expect(runBackupCommand(["export-project",projectId,join(root,"missing")],source,"test",()=>{},{})).rejects.toThrow(new Error(OWNER_CREDENTIAL_REQUIRED));
   await expect(runBackupCommand(["export-project",projectId,join(root,"invalid")],source,"test",()=>{},{WORKTREE_CONTROL_TOKEN:`${token}0`})).rejects.toThrow("Nieprawidłowe lub nieaktywne");
   await runBackupCommand(["export-project",projectId,join(root,"token")],source,"test",()=>{},{WORKTREE_CONTROL_TOKEN:token});
 });

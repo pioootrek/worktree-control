@@ -263,12 +263,19 @@ interface MutationDelivery<P> {
 /** The release policy of one admitted phase; `passed` once it allowed this phase. */
 interface PhaseGuard { passed: boolean; check(now: number): void }
 
-/** What every decision point of one operation checks besides its resources. */
-interface Gate { requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined }
+/**
+ * What every decision point of one operation checks besides its resources.
+ * `accounts`: the operation administers better-auth accounts (OPEN-19).
+ */
+interface Gate { requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined; accounts: boolean }
 
-function gateOf(operation: { requirement: OperationRequirement; excludedListeners?: readonly ListenerKind[] }): Gate {
-  return { requirement: operation.requirement, excluded: operation.excludedListeners };
+function gateOf(operation: { requirement: OperationRequirement; excludedListeners?: readonly ListenerKind[]; requiresAccounts?: true }): Gate {
+  // Anything but the literal `true` (which `sealed` alone lets through) is no account operation.
+  return { requirement: operation.requirement, excluded: operation.excludedListeners, accounts: operation.requiresAccounts === true };
 }
+
+/** OPEN-19: an account operation outside better-auth mode. */
+const accountsNotEnabled = () => new OperationError("unavailable", "accounts_not_enabled");
 
 /** A read's or query's parsed input and references: everything before its first admitted phase. */
 interface Planned<I> { input: I; refs: Readonly<Record<string, ResourceRef>>; gate: Gate }
@@ -557,21 +564,51 @@ export class OperationRunner {
   }
 
   /**
-   * Must run inside an admitted phase. Decision Y: everything that can fail
-   * independently of the referenced resources runs first: authority
-   * revalidation (and the listener exclusion), the clock, the grants snapshot,
-   * the effective permissions (every `GrantsSnapshot` call) and, for an
-   * `any_project` requirement, the current project list.
+   * The live part of every admitted phase, in this order: authority
+   * revalidation (a forged, revoked or disabled credential is
+   * `unauthenticated`), the listener exclusion, the clock and the release
+   * policy. A request no longer eligible, connected or in time gets the
+   * policy's refusal here, which is never staged or written, before anything
+   * the operation decides on. Must run inside an admitted phase.
    */
-  private prepare(context: AuthenticationContext, gate: Gate, check?: (now: number) => void): Prepared {
+  private live(context: AuthenticationContext, gate: Gate, check?: (now: number) => void) {
     const { authority, credential } = currentAuthorityWithCredential(context);
     if (!listenerAllowed({ excludedListeners: gate.excluded }, authority.listener)) throw notRegistered();
     const now = synchronous(this.runtime.now(), "runtime_not_synchronous");
     check?.(now);
+    return { authority, credential, now };
+  }
+
+  /**
+   * Must run inside an admitted phase. Decision Y: everything that can fail
+   * independently of the referenced resources runs first: the live checks
+   * (`live`), the account-mode gate, the grants snapshot, the effective
+   * permissions (every `GrantsSnapshot` call) and, for an `any_project`
+   * requirement, the current project list.
+   */
+  private prepare(context: AuthenticationContext, gate: Gate, check?: (now: number) => void): Prepared {
+    const { authority, credential, now } = this.live(context, gate, check);
+    // OPEN-19 on the live, revalidated authority of this phase, after its release policy and before
+    // the grants, any resolution, decision, record lookup, reservation or replay. Every actor, the
+    // operator and the installation included, gets the same answer outside better-auth mode.
+    if (gate.accounts && authority.mode !== "better-auth") throw accountsNotEnabled();
     const grants: GrantsSnapshot = synchronous(this.runtime.grants(), "runtime_not_synchronous");
     const permissions = effectivePermissions(authority.actor, grants);
     const projects = usesAnyProject(gate.requirement.require) ? this.projects() : undefined;
     return { authority, credential, permissions, grants, projects, now };
+  }
+
+  /**
+   * The fresh phase that reproduces a refusal found before any admitted phase
+   * (input, key, registration), as `mutationRelease` revalidates its early
+   * refusals: only the live checks, then the caller throws the same refusal.
+   * Neither the account-mode gate (input and key validation precede it,
+   * OPEN-19) nor the grants, a resolution or a record: a request refused for
+   * its input gets that refusal on every transport, buffered or not, in every
+   * mode. Must run inside an admitted phase.
+   */
+  private revalidate(context: AuthenticationContext, gate: Gate, check: (now: number) => void): void {
+    this.live(context, gate, check);
   }
 
   /** The pure decision on resources already resolved. Throws a typed denial. */
@@ -811,9 +848,14 @@ export class OperationRunner {
       const refused = failure(error, null, signal);
       if (!refusal || !gate || !check) return { status: "refused", error: refused };
       const read = operation as ReadOperation<I, R, P>, policy = check, ready = planned, frozenGate = gate;
-      // Reproduced in a fresh phase: the full read when its input parsed, otherwise the authority and policy checks before the same input refusal.
-      return this.releaseRefusal(refusal, refused, signal, deadline, () => {
-        if (!ready) { this.prepare(context, frozenGate, policy); throw error; }
+      // Reproduced in a fresh phase: the full read when its input parsed, otherwise the authority,
+      // listener and policy checks (never the account-mode gate, which input refusals precede)
+      // before the same input refusal.
+      return this.releaseRefusal(refusal, refused, signal, deadline, policy, () => {
+        if (!ready) {
+          this.revalidate(context, frozenGate, policy);
+          throw error;
+        }
         this.readPhase(read, context, ready, signal, policy);
       });
     }
@@ -859,10 +901,15 @@ export class OperationRunner {
    * Buffered delivery of an operation's refusal: `stage` outside admission,
    * then a fresh admitted phase that runs `reproduce` (which throws the
    * operation's current refusal) and commits the staged refusal only when the
-   * fresh public error is identical. Never throws.
+   * fresh public error is identical and the release policy still holds. The
+   * policy is applied once more after the match, whatever step refused: a
+   * refusal raised before `reproduce` reached the policy (a revoked
+   * credential, a closed listener, the account-mode gate in an earlier
+   * order) is never written to a caller who left, became ineligible or ran
+   * out of time while it was staged. Never throws.
    */
   private async releaseRefusal(refusal: RefusalRelease, error: PublicOperationError, signal: AbortSignal | undefined, deadline: number,
-    reproduce: () => void): Promise<ReadReleaseResult> {
+    policy: (now: number) => void, reproduce: () => void): Promise<ReadReleaseResult> {
     if (signal?.aborted || RELEASE_POLICY_REASONS.includes(error.reason)) return { status: "refused", error };
     try {
       const expected = canonicalJson(error);
@@ -873,6 +920,9 @@ export class OperationRunner {
         try { reproduce(); } catch (thrown) { fresh = failure(thrown, null, signal); }
         if (fresh === null) throw new OperationError("conflict", "release_payload_changed");
         if (canonicalJson(fresh) !== expected) return { status: "refused", error: fresh };
+        // A clock without a finite answer is the deadline itself: eligibility first, then `release_timed_out`.
+        const now = this.policyClock();
+        policy(Number.isFinite(now) ? now : deadline);
         return this.commitRelease(refusal, refusal.commit, error, deadline);
       }, { signal });
     } catch (thrown) {
@@ -1024,7 +1074,7 @@ export class OperationRunner {
       if (!refusal || !check || progress.step === "staged") return { status: "refused", error: refused };
       const policy = check, { step, planned, resources } = progress, done = worked;
       // Reproduced by the step that refused, in a fresh admitted phase; the work never runs again.
-      return this.releaseRefusal(refusal, refused, signal, deadline, () => {
+      return this.releaseRefusal(refusal, refused, signal, deadline, policy, () => {
         if (step === "release" && done) { this.queryPhase(query, context, done, signal, policy); return; }
         if (step === "plan" && planned) { this.queryStart(query, context, planned, signal, policy); return; }
         if (step === "work" && planned && resources) {
@@ -1033,8 +1083,8 @@ export class OperationRunner {
           if (!sameResolution(resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
           throw error;
         }
-        // Input refusals: the authority and policy checks, then the same refusal.
-        this.prepare(context, gateOf(query), policy);
+        // Input refusals: the authority, listener and policy checks (not the account-mode gate), then the same refusal.
+        this.revalidate(context, gateOf(query), policy);
         throw error;
       });
     }
@@ -1721,8 +1771,12 @@ export class OperationRunner {
    * stage is `internal`/`release_stage_failed`, a cancellation during staging
    * `request_cancelled`, both classified with `effect` and returned. An abort
    * ends the wait even while `stage` is pending: no final phase follows, and a
-   * late settlement of that `stage` admits and writes nothing. The deadline
-   * does not interrupt a pending `stage`; the final phase checks it. Never throws.
+   * late settlement of that `stage` admits and writes nothing. A signal
+   * already aborted when staging begins means `stage` is never called. Called
+   * from inside an admitted operation, an abort also refuses the caller's
+   * re-admission at once instead of waiting for it (amendment C7); the caller
+   * then returns unadmitted. The deadline does not interrupt a pending
+   * `stage`; the final phase checks it. Never throws.
    */
   private async staged<P>(delivery: MutationDelivery<P>, value: P, effect: EffectState, again: (guard: PhaseGuard) => P): Promise<void> {
     const { admission } = this.runtime;
@@ -1731,6 +1785,9 @@ export class OperationRunner {
     try { expected = canonicalJson(value); } catch { delivery.outcome = stageFailed(); return; }
     const stage = delivery.stage!;
     const signal = delivery.signal;
+    const cancelledNow = (): MutationReleaseResult => ({ status: "refused", error: failure(cancelled(), effect, undefined) });
+    // Aborted since the phase that decided to stage: `stage` is never called, inside admission or not.
+    if (signal?.aborted) { delivery.outcome = cancelledNow(); return; }
     let rejected = false, abandoned = false;
     try {
       await admission.idle(async () => {
@@ -1740,9 +1797,10 @@ export class OperationRunner {
         try { pending = Promise.resolve(Reflect.apply(stage, delivery.receiver, [value])); } catch (error) { pending = Promise.reject(error); }
         if (!signal) { await pending; return; }
         if (await untilAbort(pending, signal) === null) abandoned = true;
-      });
+        // The signal also bounds the re-admission of a caller inside admission (amendment C7).
+      }, { signal });
     } catch { rejected = true; }
-    if (abandoned || signal?.aborted) { delivery.outcome = { status: "refused", error: failure(cancelled(), effect, undefined) }; return; }
+    if (abandoned || signal?.aborted) { delivery.outcome = cancelledNow(); return; }
     if (rejected) { delivery.outcome = stageFailed(); return; }
     try {
       await admission.run(() => {

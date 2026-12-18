@@ -34,12 +34,12 @@ import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/relea
 import { OwnedSqliteDatabase } from "../server/infrastructure/sqlite/owned-database";
 import { ownedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
 import { hash, token, presentedBearer, none } from "../server/modules/operations/adapters/credential-verifier-fixture";
-import { FRESH_LOGIN_WINDOW_MS } from "../shared/contracts/operations";
+import { FRESH_LOGIN_WINDOW_MS, type AccountCreateResult, type AccountDisableResult, type AccountGetResult, type AccountListResult } from "../shared/contracts/operations";
 import { createProviderWorld } from "../server/modules/operations/adapters/provider-session-fixture";
 import { sessionDescribe } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
-import { createSessionDescribeOutput, createThreadsCreateOutput, parseProjectsCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, parseAccountCommand, parseProjectsCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
 import { Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
 
@@ -989,5 +989,241 @@ describe("knowledge threads create CLI mount (D2b-2)", () => {
     await runThreadsCreateCommand([...threadInput, "--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")], output);
     expect(errors.map(line => JSON.parse(line))).toEqual([{ error: { category: "conflict", status: 409, reason: "project_archived", retry: "none", effect: "not_started" } }]);
     expect(rows(f).threads).toEqual([]);
+  });
+});
+
+describe("account CLI mount (D3-1a)", () => {
+  const dirs = (f: ReturnType<typeof fixture>) => ["--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")];
+  const io = (f: ReturnType<typeof fixture>) => { const errors: string[] = []; return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } }; };
+  /** The command's public refusal, whether it was returned (rejected) or reported inside admission. */
+  const refusal = async (f: ReturnType<typeof fixture>, args: string[]) => {
+    const { output, errors } = io(f);
+    try { await runAccountCommand([...args, ...dirs(f)], output, 2_000); }
+    catch (error) { expect(errors).toEqual([]); return (error as { error: unknown }).error; }
+    expect(errors).toHaveLength(1);
+    return (JSON.parse(errors[0]) as { error: unknown }).error;
+  };
+  /** The released answer of each account command; the assertions check its values. */
+  type AccountAnswers = { list: AccountListResult; get: AccountGetResult; create: AccountCreateResult; disable: AccountDisableResult };
+  const run = async <C extends keyof AccountAnswers>(f: ReturnType<typeof fixture>, args: readonly [C, ...string[]]): Promise<AccountAnswers[C]> => {
+    const { output, errors } = io(f);
+    await runAccountCommand([...args, ...dirs(f)], output, 2_000);
+    expect(errors).toEqual([]);
+    return JSON.parse(f.lines.pop()!) as AccountAnswers[C];
+  };
+  const rows = (f: ReturnType<typeof fixture>, store?: stores.SqliteStateStore) => {
+    const read = (db: ReturnType<typeof ownedFixtureDatabase>) => ({
+      principals: (db.prepare("SELECT id, kind, status FROM remote_principals WHERE kind IN ('human','agent') ORDER BY id").all() as Array<Record<string, unknown>>).map(row => `${row.id} ${row.kind} ${row.status}`),
+      records: (db.prepare("SELECT idempotency_key, principal, state FROM operation_idempotency ORDER BY idempotency_key").all() as Array<Record<string, unknown>>)
+        .map(row => `${row.idempotency_key} ${row.principal} ${row.state}`),
+    });
+    if (store) return store.admission.run(() => read(ownedFixtureDatabase(store)));
+    const owned = new RealStore(f.paths.databasePath);
+    try { return Promise.resolve(read(ownedFixtureDatabase(owned))); } finally { owned.close(); }
+  };
+  const notEnabled = (effect: string | null) => ({ category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect });
+  /** A controller owning the lock, with its real admin socket over a retained composition in `mode`. */
+  const controller = async (f: ReturnType<typeof fixture>, mode: string) => {
+    owner(f);
+    const store = new stores.SqliteStateStore(f.paths.databasePath);
+    cleanup.push(() => store.closeAfterDrain());
+    const retention = await initializeOperationRetention({ store, now: Date.now, logs: { controller: vi.fn() } });
+    const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...options(store, mode), retention }));
+    cleanup.push(() => server.close());
+    return store;
+  };
+
+  it("parses the four verbs, passes values through verbatim and refuses everything else before the lock", () => {
+    expect(parseAccountCommand(["list"])).toEqual({ operation: "account.list", input: {} });
+    expect(parseAccountCommand(["list", "--limit", "20", "--cursor", "--x", "--data-dir", "/d"])).toEqual({ operation: "account.list", input: { limit: 20, cursor: "--x" }, dataDir: "/d" });
+    expect(parseAccountCommand(["get", "acc-1", "--state-dir", "/s"])).toEqual({ operation: "account.get", input: { accountId: "acc-1" }, stateDir: "/s" });
+    // The kind and IDs are the operation's to validate, on every path.
+    expect(parseAccountCommand(["create", "robot", "--idempotency-key", "--k"])).toEqual({ operation: "account.create", input: { kind: "robot" }, idempotencyKey: "--k" });
+    expect(parseAccountCommand(["disable", "acc-1", "--idempotency-key", "k"])).toEqual({ operation: "account.disable", input: { accountId: "acc-1" }, idempotencyKey: "k" });
+    for (const args of [[], ["show"], ["get"], ["get", "--data-dir", "/d"], ["create"], ["disable"], ["list", "extra"], ["list", "--limit"], ["list", "--limit", "0x1"],
+      ["list", "--limit", "1000"], ["list", "--limit", "-1"], ["list", "--limit", "1", "--limit", "2"], ["list", "--idempotency-key", "k"], ["get", "a", "--limit", "1"],
+      ["get", "a", "b"], ["create", "human", "--cursor", "c"], ["disable", "a", "--idempotency-key", "k", "--idempotency-key", "k"], ["create", "human", "--token", "t"],
+      ["list", "--password", "p"]]) {
+      expect(() => parseAccountCommand(args), args.join(" ")).toThrow(/^Usage: account list/);
+    }
+    expect([["create", "human"], ["disable", "a"], ["list"], ["get", "a"], []].map(isAccountMutation)).toEqual([true, true, false, false, false]);
+  });
+
+  it("refuses a usage error before taking the lock or opening a store", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    const { output, errors } = io(f);
+    const error = await runAccountCommand(["create", "human", "--token", "secret-value", ...dirs(f)], output).then(() => null, (cause: Error) => cause);
+    expect(error?.message).toMatch(/^Usage: account list/); expect(error?.message).not.toContain("secret-value");
+    expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0);
+    expect(errors).toEqual([]); expect(f.lines).toEqual([]);
+  });
+
+  it("offline better-auth: the operator creates, lists, gets and disables under the held lock; a key is refused before any effect", async () => {
+    const f = fixture("better-auth");
+    const before = (await rows(f)).principals;
+    const seen = observe();
+    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
+    const human = (await run(f, ["create", "human"])).account;
+    expect(human).toMatchObject({ kind: "human", status: "active", tokens: [], tokensTruncated: false });
+    expect(["absent", null]).toContain(human.enrollment);
+    const agent = (await run(f, ["create", "agent"])).account;
+    expect(agent).toMatchObject({ kind: "agent", status: "active", enrollment: null, tokens: [] });
+    const listed = await run(f, ["list", "--limit", "20"]);
+    expect(listed.items.map((item: { accountId: string }) => item.accountId)).toEqual(expect.arrayContaining([human.accountId, agent.accountId]));
+    expect((await run(f, ["get", agent.accountId])).account).toMatchObject({ accountId: agent.accountId, kind: "agent", status: "active", roles: { installation: [], projects: [] } });
+    expect(await run(f, ["disable", agent.accountId])).toMatchObject({ account: { accountId: agent.accountId, kind: "agent", status: "disabled" }, changed: true, revokedTokens: 0 });
+    expect((await run(f, ["get", agent.accountId])).account.status).toBe("disabled");
+    const after = (await rows(f)).principals;
+    // A key offline: no retention, so the write is refused before any reservation or account.
+    for (const args of [["create", "human", "--idempotency-key", "k"], ["disable", human.accountId, "--idempotency-key", "k"]]) {
+      expect(await refusal(f, args), args.join(" ")).toEqual({ category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" });
+    }
+    // Invalid input is the operation's refusal, with no effect.
+    expect(await refusal(f, ["create", "robot"])).toMatchObject({ category: "invalid_request", status: 400, effect: "not_started" });
+    expect(await refusal(f, ["get", "missing-account"])).toMatchObject({ category: "not_found", status: 404, reason: "account_not_found" });
+    expect(await refusal(f, ["list", "--limit", "0"])).toMatchObject({ category: "invalid_request", status: 400 });
+    expect(f.lines).toEqual([]);
+    vi.restoreAllMocks();
+    expect(await rows(f)).toEqual({ principals: after, records: [] });
+    expect(after).toHaveLength(before.length + 2);
+    expect(after).toEqual(expect.arrayContaining([`${human.accountId} human active`, `${agent.accountId} agent revoked`]));
+    expect(seen.open.mock.calls.length).toBeGreaterThan(0);
+    expect(usage).not.toHaveBeenCalled();
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it.each(["open", "token"])("offline %s: every valid account command answers accounts_not_enabled with no effect; input and key refusals come first", async mode => {
+    const f = fixture(mode);
+    const before = await rows(f);
+    expect(await refusal(f, ["list"])).toEqual(notEnabled(null));
+    expect(await refusal(f, ["get", "acc-1"])).toEqual(notEnabled(null));
+    for (const args of [["create", "human"], ["disable", "acc-1"]]) expect(await refusal(f, args), args.join(" ")).toEqual(notEnabled("not_started"));
+    // No retention offline: a key is refused before the mode gate, as is an invalid input.
+    const invalid = (reason: string, effect: string | null) => ({ category: "invalid_request", status: 400, reason, retry: "none", effect });
+    expect(await refusal(f, ["create", "agent", "--idempotency-key", "k"]))
+      .toEqual({ category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" });
+    expect(await refusal(f, ["create", "robot"])).toEqual(invalid("invalid_account_kind", "not_started"));
+    expect(await refusal(f, ["get", "../x"])).toEqual(invalid("invalid_account_id", null));
+    expect(await refusal(f, ["list", "--limit", "21"])).toEqual(invalid("invalid_limit", null));
+    expect(f.lines).toEqual([]);
+    expect(await rows(f)).toEqual(before);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("through the private socket in better-auth: the key is the header, a replay is the same DTO, a conflict is refused, and nothing runs offline", async () => {
+    const f = fixture("better-auth");
+    const store = await controller(f, "better-auth");
+    const seen = observe();
+    const created = await run(f, ["create", "human", "--idempotency-key", "k-1"]);
+    expect(await run(f, ["create", "human", "--idempotency-key", "k-1"])).toEqual(created);
+    expect(await refusal(f, ["create", "agent", "--idempotency-key", "k-1"])).toEqual({ category: "conflict", status: 409, reason: "idempotency_conflict", retry: "none", effect: "not_started" });
+    const id = created.account.accountId as string;
+    expect((await run(f, ["get", id])).account).toMatchObject({ accountId: id, kind: "human", status: "active" });
+    expect((await run(f, ["list"])).items.map((item: { accountId: string }) => item.accountId)).toContain(id);
+    const disabled = await run(f, ["disable", id, "--idempotency-key", "k-2"]);
+    expect(disabled).toMatchObject({ account: { accountId: id, kind: "human", status: "disabled" }, changed: true });
+    expect(await run(f, ["disable", id, "--idempotency-key", "k-2"])).toEqual(disabled);
+    // Invalid input and a key that cannot be framed as a header: no effect.
+    expect(await refusal(f, ["create", "robot", "--idempotency-key", "k-3"])).toMatchObject({ category: "invalid_request", status: 400, effect: "not_started" });
+    expect(await refusal(f, ["create", "human", "--idempotency-key", "not a key"])).toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+    expect(await refusal(f, ["get", "missing-account"])).toMatchObject({ category: "not_found", status: 404, reason: "account_not_found" });
+    expect(f.lines).toEqual([]);
+    expect(seen.opened).toHaveLength(0);
+    const state = await rows(f, store);
+    expect(state.records).toEqual(["k-1 operator completed", "k-2 operator completed"]);
+    // A disabled account is stored as a revoked principal.
+    expect(state.principals).toContain(`${id} human revoked`);
+  });
+
+  it("through the private socket in token mode: every account command answers accounts_not_enabled", async () => {
+    const f = fixture("token");
+    const store = await controller(f, "token");
+    const before = await rows(f, store);
+    expect(await refusal(f, ["list"])).toEqual(notEnabled(null));
+    expect(await refusal(f, ["get", "acc-1"])).toEqual(notEnabled(null));
+    expect(await refusal(f, ["create", "human", "--idempotency-key", "k"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, ["disable", "acc-1"])).toEqual(notEnabled("not_started"));
+    // Input and key refusals precede the mode gate on the socket too.
+    const invalid = (reason: string, effect: string | null) => ({ category: "invalid_request", status: 400, reason, retry: "none", effect });
+    expect(await refusal(f, ["get", "../x"])).toEqual(invalid("invalid_account_id", null));
+    expect(await refusal(f, ["create", "robot", "--idempotency-key", "k"])).toEqual(invalid("invalid_account_kind", "not_started"));
+    expect(await refusal(f, ["disable", "acc-1", "--idempotency-key", "bad/key"])).toEqual(invalid("invalid_idempotency_key", "not_started"));
+    expect(f.lines).toEqual([]);
+    expect(await rows(f, store)).toEqual(before);
+  });
+
+  it("a missing socket is not_started and never an offline fallback", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const seen = observe();
+    for (const args of [["list"], ["get", "acc-1"], ["create", "human"], ["disable", "acc-1", "--idempotency-key", "k"]]) {
+      expect(await refusal(f, args), args.join(" ")).toMatchObject({ category: "unavailable", reason: "admin_socket_missing" });
+    }
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it("a malformed or unsafe socket reply is never echoed: reads are admin_invalid_response, writes an unknown outcome", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    let next: { status: number; body: unknown } = { status: 200, body: {} };
+    const fake = createServer((request, response) => {
+      request.resume();
+      request.on("end", () => { response.writeHead(next.status, { "Content-Type": "application/json" }); response.end(JSON.stringify(next.body)); });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    const seen = observe();
+    const summary = (accountId: string) => ({ accountId, kind: "agent", status: "active", enrollment: null, tokens: [], tokensTruncated: false });
+    const detail = { ...summary("acc-1"), roles: { installation: [], projects: [] } };
+    const disabled = { account: { accountId: "acc-1", kind: "agent", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 0, sessionsRemaining: false };
+    const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+    const invalid = { category: "unavailable", reason: "admin_invalid_response" };
+    const cases: ReadonlyArray<[name: string, args: string[], status: number, body: unknown, expected: Record<string, unknown>]> = [
+      ["a list with an extra field", ["list"], 200, { items: [], nextCursor: null, secret: "s3cret-value" }, invalid],
+      ["a list item with a secret", ["list"], 200, { items: [{ ...summary("acc-1"), token: "s3cret-value" }], nextCursor: null }, invalid],
+      ["a list out of order", ["list"], 200, { items: [summary("acc-2"), summary("acc-1")], nextCursor: null }, invalid],
+      ["a cursor that is not the last item", ["list"], 200, { items: [summary("acc-1"), summary("acc-2")], nextCursor: "acc-1" }, invalid],
+      ["a get without roles", ["get", "acc-1"], 200, { account: summary("acc-1") }, invalid],
+      ["a read error with an effect", ["get", "acc-1"], 404, { error: { category: "not_found", status: 404, reason: "x", retry: "none", effect: "committed" } }, invalid],
+      ["a create with a token", ["create", "agent"], 200, { account: { ...summary("acc-1"), tokens: [{ tokenId: "0".repeat(36), label: "l", status: "active", createdAt: "2026-01-01T00:00:00.000Z", expiresAt: null, revokedAt: null }] } }, unknown],
+      ["a create that is disabled", ["create", "agent"], 200, { account: { ...summary("acc-1"), status: "disabled" } }, unknown],
+      ["a create with a secret", ["create", "agent"], 200, { account: summary("acc-1"), secret: "s3cret-value" }, unknown],
+      ["a disable that is still active", ["disable", "acc-1"], 200, { ...disabled, account: { ...disabled.account, status: "active" } }, unknown],
+      ["a disable with a negative count", ["disable", "acc-1"], 200, { ...disabled, revokedTokens: -1 }, unknown],
+      ["a write error with an extra field", ["disable", "acc-1"], 409, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started", detail: "s3cret-value" } }, unknown],
+      ["a write error whose status is not its category's", ["create", "human"], 500, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started" } }, unknown],
+    ];
+    for (const [name, args, status, body, expected] of cases) {
+      next = { status, body };
+      const error = await refusal(f, args);
+      expect(error, name).toMatchObject(expected);
+      expect(JSON.stringify(error), name).not.toContain("s3cret");
+    }
+    expect(f.lines).toEqual([]);
+    // The exact released DTOs pass, unchanged.
+    for (const [args, body] of [[["list"], { items: [summary("acc-1"), summary("acc-2")], nextCursor: "acc-2" }], [["get", "acc-1"], { account: detail }],
+      [["create", "agent"], { account: summary("acc-1") }], [["disable", "acc-1"], disabled]] as const) {
+      next = { status: 200, body };
+      expect(await run(f, [...args])).toEqual(body);
+    }
+    // A controller's exact refusal is decoded as it was sent.
+    next = { status: 503, body: { error: notEnabled("not_started") } };
+    expect(await refusal(f, ["create", "human"])).toEqual(notEnabled("not_started"));
+    next = { status: 503, body: { error: notEnabled(null) } };
+    expect(await refusal(f, ["list"])).toEqual(notEnabled(null));
+    expect(seen.opened).toHaveLength(0);
+  });
+
+  it("a socket timeout after a write was submitted is an unknown outcome, never an offline fallback", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const silent = createServer(request => { request.resume(); });
+    await new Promise<void>(resolve => silent.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { silent.closeAllConnections(); return new Promise<void>(resolve => silent.close(() => resolve())); });
+    const seen = observe();
+    const { output } = io(f);
+    await expect(runAccountCommand(["create", "agent", ...dirs(f)], output, 300))
+      .rejects.toMatchObject({ error: { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" } });
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
   });
 });

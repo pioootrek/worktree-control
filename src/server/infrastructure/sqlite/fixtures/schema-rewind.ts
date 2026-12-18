@@ -8,6 +8,7 @@ import { MAPPED_TABLES, projectMappingFenceTriggers, projectMappingTriggers } fr
 import { accountGrantsFenceTriggers, accountGrantsTriggers } from "../account-grants-migration";
 import { fenceEpochTriggers } from "../fence-epoch-migration";
 import { idempotencyFenceTriggers } from "../idempotency-fence-migration";
+import { ownerContinuityFenceTriggers, ownerContinuityTriggers } from "../owner-continuity-migration";
 import { securityTriggersAt } from "../security-coverage";
 import type Database from "better-sqlite3";
 import { rebuildTable } from "../verification-project-migration";
@@ -40,7 +41,22 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
 }
 
 /**
- * Removes step 56 from a synthetic fixture; a no-op below it. Its guards are
+ * Removes step 57 from a synthetic fixture; a no-op below it. Its triggers go
+ * first, then its two tables (a fresh installation's record goes with them).
+ * A fixture whose owners an upgrade converted cannot be rewound (its owner
+ * accounts and sessions would no longer be what step 56 allows) and is refused.
+ */
+export function rewindOwnerContinuity(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=57").get()) return;
+  if (database.prepare("SELECT 1 FROM owner_continuity_members LIMIT 1").get() || database.prepare("SELECT 1 FROM owner_continuity WHERE origin<>'fresh'").get()) {
+    throw new Error("A fixture with converted owners cannot be rewound below step 57.");
+  }
+  for (const trigger of [...ownerContinuityTriggers, ...ownerContinuityFenceTriggers]) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+  database.exec("DROP TABLE owner_continuity_members; DROP TABLE owner_continuity; DELETE FROM schema_migrations WHERE version=57");
+}
+
+/**
+ * Removes step 56 (and 57 above it) from a synthetic fixture; a no-op below it. Its guards are
  * dropped, the reserved operator row is left out of the copy (a DELETE would
  * fire the table's fence trigger) and both tables get their step-55 text
  * back, with every other row, index, trigger and the watermark kept by the
@@ -48,6 +64,7 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
  * reserved author cannot be rewound and is refused.
  */
 export function rewindOperatorPrincipal(database: Database.Database): void {
+  rewindOwnerContinuity(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=56").get()) return;
   if (database.prepare("SELECT 1 FROM knowledge_history WHERE principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator history cannot be rewound below step 56.");
   const definitions = step55Definitions();

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DevVaultCommand } from "@/shared/contracts/dev-vault";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService } from "../../modules/identity";
@@ -16,6 +16,7 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./upgrade-maintenance";
 import { exact } from "./fixtures/exact-rows";
 import { openStoreAt49 } from "./fixtures/released-schema";
+import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 
 /**
  * Gate rows 10 and 11 of slice 3, on real Vault ciphertext.
@@ -51,7 +52,7 @@ import { openStoreAt49 } from "./fixtures/released-schema";
  * Fixtures are synthetic: a new schema-49 database and its own key, data,
  * witness and backup paths in temporary directories.
  */
-const TARGET = 56;
+const TARGET = 57;
 const KEY_ENV = "WORKTREE_CONTROL_DEV_VAULT_KEY_FILE";
 const AAD_DOMAIN = "wtc-dev-vault-v1";
 /** Historical clock of every fixture write that takes one. */
@@ -134,13 +135,15 @@ function installation(): Installation {
   writeFileSync(keyFile, key, { mode: 0o600 }); chmodSync(keyFile, 0o600);
   const store = openStoreAt49(paths.databasePath);
   try {
-    const identity = new IdentityService(store, () => PAST);
-    const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+    // The owner and its session are the test-only legacy seed (no product writer creates them since D3-1a); the Knowledge and
+    // Vault services act as that owner session through the seed's stand-in for the retired owner-session check.
+    const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
+    const owner = legacyOwnerActor(seeded);
+    const identity = legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded);
     const knowledgeService = new KnowledgeService(store, identity, () => PAST);
     const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
     const alpha = register("alpha"), beta = register("beta");
-    const project = identity.createKnowledgeProject({ name: "Alpha knowledge" }, owner);
-    identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }, owner);
+    const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "Alpha knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST });
     knowledgeService.setRuntimeLink(project.id, alpha, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: randomUUID() }, owner);
     knowledgeService.createTask(project.id, { title: "Fixture task", description: "Fixture body" }, { idempotencyKey: randomUUID() }, owner);
 
@@ -172,7 +175,7 @@ function installation(): Installation {
 async function upgrade(paths: AppPaths, decisions?: unknown) {
   const inspection = inspectSqliteUpgrade(paths, TARGET, decisions);
   expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 49 });
-  expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), TARGET)).toMatchObject({ state: "current", schemaVersion: 56 });
+  expect(await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), TARGET)).toMatchObject({ state: "current", schemaVersion: 57 });
   return inspection.plan!.acts.filter(act => act.kind === "attach_registration").map(act => act.payload as { registrationId: string; projectId: string; basis: string });
 }
 const parents = (paths: AppPaths) => read(paths, database => Object.fromEntries((database.prepare("SELECT id,parent_project_id AS parent FROM projects").all() as Array<{ id: string; parent: string | null }>)
@@ -180,7 +183,7 @@ const parents = (paths: AppPaths) => read(paths, database => Object.fromEntries(
 /** The tables whose rows carry the IDs, provenance and history of the installation. */
 const IDENTITY_TABLES = ["dev_environment_vaults", "projects", "knowledge_projects", "knowledge_project_runtime_links", "knowledge_history", "knowledge_tasks"] as const;
 
-describe("the Vault across the upgrade from schema 49 to 56", () => {
+describe("the Vault across the upgrade from schema 49 to 57", () => {
   it("keeps IDs, provenance, history, the Vault's bytes and the inputs of its AAD, and the same key still decrypts every entry", async () => {
     const { paths, key, keyFile, alpha, beta, knowledge, expected } = installation();
     const before = { rows: vaultRows(paths), exact: read(paths, exact) };
@@ -278,13 +281,13 @@ describe("the Vault across the upgrade from schema 49 to 56", () => {
     expect(attached.map(act => act.basis).sort()).toEqual(["accepted_link", "created_project"]);
     expect(() => missing().key(), "the key was still missing after the upgrade").toThrow("vault_unavailable");
 
-    // 3. The ciphertext rows are byte-identical, as read raw and through the ordinary store's own Vault reader at 56.
+    // 3. The ciphertext rows are byte-identical, as read raw and through the ordinary store's own Vault reader at 57.
     const rows = vaultRows(paths);
     expect(rows).toEqual(before.rows);
     expect(read(paths, exact).dev_environment_vaults).toEqual(before.exact.dev_environment_vaults);
     const store = new SqliteStateStore(paths.databasePath);
     try {
-      expect(store.schemaVersion()).toBe(56);
+      expect(store.schemaVersion()).toBe(57);
       for (const row of before.rows) expect(store.devVault.load(row.project_id)).toEqual({ version: row.version, ciphertext: row.ciphertext });
     } finally { store.close(); }
 

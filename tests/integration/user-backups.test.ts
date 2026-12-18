@@ -21,20 +21,19 @@ describe("S4u in built controller", () => {
   let fixture: ControllerFixture | undefined;
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
   it("defaults off and installation credentials cannot become a schedule owner", async () => {
-    fixture = await startControllerFixture(0);
-    const f = fixture;
+    fixture = await startControllerFixture(0, [], { agents: 1 });
+    const f = fixture, [principalId] = f.agentPrincipalIds;
     expect((await f.requestResult("/api/user-backups", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(403);
     const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-    const { principal } = await admin<{ principal: { id: string } }>({ action: "create-agent" });
-    const owner = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "default-off owner" });
+    const owner = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "default-off owner" });
     const overview = await f.request<UserScheduleOverview>("/api/user-backups", { headers: { Authorization: `Bearer ${owner.token}` } });
     expect(overview.policy.enabled).toBe(false); expect(overview.targets).toEqual([]);
   });
   it("exports through the shared executor across restart and revalidates after actual SQLite rollback", async () => {
-    fixture = await startControllerFixture(0, [], { userBackups: true, backups: true });
-    const f = fixture, projectId = f.userBackupProjectId!;
+    // The schedule owner is a synthetic agent seeded before the start, so every backup below contains it.
+    fixture = await startControllerFixture(0, [], { userBackups: true, backups: true, agents: 1 });
+    const f = fixture, projectId = f.userBackupProjectId!, principal = { id: f.agentPrincipalIds[0]! };
     const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-    const { principal } = await admin<{ principal: { id: string } }>({ action: "create-agent" });
     const issued = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "schedule owner" });
     await admin({ action: "grant-knowledge", principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] });
     const api = <T>(input?: unknown, token = issued.token) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });

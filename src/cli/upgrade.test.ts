@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { createFencedAt49, openStoreAt49 } from "../server/infrastructure/sqlite/fixtures/released-schema";
 import { SecurityFenceBackupError, SecurityFenceError } from "../server/infrastructure/sqlite/security-fence";
-import { boundedFindings, UpgradeError } from "../server/infrastructure/sqlite/upgrade-contract";
+import { boundedFindings, OWNER_CONTINUITY_OPENING_GUIDANCE, UpgradeError, UpgradeOwnerContinuityOpeningError } from "../server/infrastructure/sqlite/upgrade-contract";
+import { OwnerContinuityInvariantError } from "../server/infrastructure/sqlite/database-validation";
 import { ProviderAdminError } from "../server/modules/authentication";
 import * as composition from "../server/bootstrap/upgrade-maintenance";
 import { projectIdNotice } from "../server/infrastructure/sqlite/upgrade-project-ids";
-import { parseUpgradeArguments, runUpgradeCommand, terminalSafeJson, UPGRADE_DECISIONS_FILE_BYTES, UPGRADE_FAILED, upgradeErrorBody } from "./upgrade";
+import { parseUpgradeArguments, runUpgradeCommand, terminalSafeJson, UPGRADE_DECISIONS_FILE_BYTES, UPGRADE_FAILED, UPGRADE_OWNER_CONTINUITY_OPENING_FAILED, upgradeErrorBody } from "./upgrade";
 
 // Spyable `node:fs`, for the descriptor open of the decisions reader.
 vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
@@ -22,7 +23,7 @@ vi.mock("../server/bootstrap/upgrade-maintenance", async original => {
 });
 const inspectUpgrade = vi.mocked(composition.inspectUpgrade), applyUpgrade = vi.mocked(composition.applyUpgrade);
 
-const TARGET = 56;
+const TARGET = 57;
 const HASH = "a".repeat(64);
 const roots: string[] = [];
 beforeEach(() => { inspectUpgrade.mockClear(); applyUpgrade.mockClear(); });
@@ -265,6 +266,25 @@ describe("upgrade CLI runner: error bodies", () => {
     expect(upgradeErrorBody(new SecurityFenceError("security_fence_pending", true))).toEqual({ code: "security_fence_pending",
       error: "Security checkpoint publication is unconfirmed; use protected offline auth fence inspect.", committed: true });
     expect(upgradeErrorBody(new ProviderAdminError("invalid_input"))).toEqual({ code: "invalid_input", error: "Invalid protected provider administration input." });
+  });
+
+  it.each(["owner continuity", "owner session"] as const)("gives only the opening's typed %s refusal its reviewed-migration guidance, under the generic code", rule => {
+    const invariant = new OwnerContinuityInvariantError(rule);
+    expect(invariant.message).toBe(`SQLite application invariant failed (${rule}); startup stopped.`);
+    expect(invariant.name).toBe("Error");
+    expect(upgradeErrorBody(new UpgradeOwnerContinuityOpeningError(invariant))).toEqual({
+      code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" });
+    expect({ ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED }).toEqual({ code: UPGRADE_FAILED.code, error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" });
+    // The invariant outside an opening, and an untyped error with its text, stay generic.
+    expect(upgradeErrorBody(invariant)).toEqual({ ...UPGRADE_FAILED });
+    expect(upgradeErrorBody(new Error(invariant.message))).toEqual({ ...UPGRADE_FAILED });
+    expect(upgradeErrorBody(Object.assign(new Error(invariant.message), { name: "UpgradeOwnerContinuityOpeningError" }))).toEqual({ ...UPGRADE_FAILED });
+  });
+
+  it("states that the requested action did not proceed instead of promising that nothing changed", () => {
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("The requested upgrade or fence action did not proceed.");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("the stored revocation of a retired owner session is missing or incomplete");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).not.toMatch(/nothing was changed/i);
   });
 
   it("gives any other error a fixed body without its message", () => {

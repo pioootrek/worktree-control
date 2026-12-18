@@ -6,7 +6,7 @@ import { TOTP_SETTINGS } from "../src/totp-step";
 import { ADMISSION, factorBinding, FixtureAdmission } from "./factor-admission";
 import { Authenticator, Browser, cleanupFactorRoots, closeFactor, factorFixture, factorState, fixtureSql, loadFactorProvider, principalRows, readPrincipals, REVOKE_MAPPED_PRINCIPALS, withRevoked, type FactorFixture, type PrincipalRow } from "./factor-fixture";
 import { COOKIE, FACTOR_MODEL } from "./factor-provider";
-import { OWNER_EMAIL, OWNER_PASSWORD, SECRET } from "./fixture";
+import { HUMAN_EMAIL, HUMAN_PASSWORD, SECRET } from "./fixture";
 
 const fixtures: FactorFixture[] = [];
 const create = async () => { const f = await factorFixture("admitted"); fixtures.push(f); return f; };
@@ -27,9 +27,9 @@ const reauthContext = async (b: Browser) => {
   return result.json!.context as string;
 };
 const reauth = (b: Browser, context: string, code: string, init: Parameters<Browser["post"]>[2] = {}) => b.post("/two-factor/reauthenticate-totp", { context, code }, init);
-const setup = async (f: FactorFixture, confirm = true, email = OWNER_EMAIL) => {
-  const browser = new Browser(f); expect((await browser.post("/sign-in/email", { email, password: OWNER_PASSWORD })).status).toBe(200);
-  const enabled = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+const setup = async (f: FactorFixture, confirm = true, email = HUMAN_EMAIL) => {
+  const browser = new Browser(f); expect((await browser.post("/sign-in/email", { email, password: HUMAN_PASSWORD })).status).toBe(200);
+  const enabled = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
   expect(enabled.status).toBe(200);
   const app = new Authenticator(enabled.json!.totpURI as string);
   // Enroll on the previous window step, leaving the current step unconsumed.
@@ -38,8 +38,8 @@ const setup = async (f: FactorFixture, confirm = true, email = OWNER_EMAIL) => {
   if (confirm) expect((await verify(browser, enrollment!)).status).toBe(200);
   return { browser, app, enrollment: enrollment!, recovery: enabled.json!.backupCodes as string[] };
 };
-const pending = async (f: FactorFixture, email = OWNER_EMAIL) => {
-  const browser = new Browser(f); expect((await browser.post("/sign-in/email", { email, password: OWNER_PASSWORD })).status).toBe(200);
+const pending = async (f: FactorFixture, email = HUMAN_EMAIL) => {
+  const browser = new Browser(f); expect((await browser.post("/sign-in/email", { email, password: HUMAN_PASSWORD })).status).toBe(200);
   expect(browser.cookies.has(COOKIE.challenge)).toBe(true); expect(browser.cookies.has(COOKIE.session)).toBe(false);
   return browser;
 };
@@ -91,7 +91,7 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
 
   it("native issues the exact settings shared with the step observer", async () => {
     const f = await create(); const browser = new Browser(f); expect((await browser.signIn()).status).toBe(200);
-    const enabled = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const enabled = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     const uri = new URL(enabled.json!.totpURI as string);
     expect([uri.searchParams.get("period"), uri.searchParams.get("digits")]).toEqual([String(TOTP_SETTINGS.period), String(TOTP_SETTINGS.digits)]);
   });
@@ -165,13 +165,13 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
     expect(await rows(f, `SELECT capability FROM ${ADMISSION.contexts} WHERE purpose='reauthentication' AND used=0`)).toHaveLength(1);
     expect((await reauth(browser, first, app.code())).status).toBe(401);
     const other = new Browser(f);
-    expect((await other.post("/sign-in/email", { email, password: OWNER_PASSWORD })).status).toBe(200);
-    const enabled = await other.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    expect((await other.post("/sign-in/email", { email, password: HUMAN_PASSWORD })).status).toBe(200);
+    const enabled = await other.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     expect(enabled.status).toBe(200);
     const secondApp = new Authenticator(enabled.json!.totpURI as string);
     expect((await verify(other, secondApp.code())).status).toBe(200);
     const login = new Browser(f);
-    expect((await login.post("/sign-in/email", { email, password: OWNER_PASSWORD })).status).toBe(200);
+    expect((await login.post("/sign-in/email", { email, password: HUMAN_PASSWORD })).status).toBe(200);
     expect(login.cookies.has(COOKIE.challenge)).toBe(true);
     expect((await reauth(browser, newest, app.code())).status).toBe(200);
   });
@@ -356,7 +356,7 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
     // supported enable operation. Neither flag changes the stored counter.
     await fixtureSql(f, `UPDATE ${FACTOR_MODEL} SET verified=0`);
     await fixtureSql(f, 'UPDATE authentication_ba_user SET "twoFactorEnabled"=0');
-    const replacement = await a.browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const replacement = await a.browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     expect(replacement.status).toBe(200);
     const app = new Authenticator(replacement.json!.totpURI as string);
     const [current] = await rows<{ credential: string }>(f, `SELECT credential FROM ${ADMISSION.contexts} WHERE purpose='enrollment' AND used=0`);
@@ -486,8 +486,8 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
   const mutations = ["mapping", "principal", "session", "generation", "factor", "verified", "enabled", "origin", "context"] as const;
   const mutate = (kind: typeof mutations[number], db: Parameters<NonNullable<FactorFixture["control"]["admission"]["pause"]>>[1]) => {
     if (kind === "mapping") {
-      db.prepare("INSERT INTO remote_principals (id,kind,status) VALUES ('different-active-owner','owner','active')").run([]);
-      db.prepare("UPDATE authentication_provider_subjects SET principal_id='different-active-owner'").run([]);
+      db.prepare("INSERT INTO remote_principals (id,kind,status) VALUES ('different-active-human','human','active')").run([]);
+      db.prepare("UPDATE authentication_provider_subjects SET principal_id='different-active-human'").run([]);
     }
     if (kind === "principal") { const before = readPrincipals(db), changes = Number(db.prepare(REVOKE_MAPPED_PRINCIPALS).run([]).changes); return { before, changes, after: readPrincipals(db) }; }
     if (kind === "session") db.prepare('DELETE FROM authentication_ba_session').run([]);
@@ -503,8 +503,8 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
   const revokedOnlyOwner = (f: FactorFixture, revocation: { before: PrincipalRow[]; changes: number; after: PrincipalRow[] } | undefined) => {
     expect(revocation?.changes).toBe(1);
     expect(revocation?.before).toContainEqual({ id: "operator", kind: "operator", status: "active" });
-    expect(revocation?.before).toContainEqual({ id: f.owner.principalId, kind: "owner", status: "active" });
-    expect(revocation?.after).toEqual(withRevoked(revocation!.before, [f.owner.principalId]));
+    expect(revocation?.before).toContainEqual({ id: f.human.principalId, kind: "human", status: "active" });
+    expect(revocation?.after).toEqual(withRevoked(revocation!.before, [f.human.principalId]));
   };
   it.each(mutations)("current %s changes before reauthentication entry refuse without evaluation", async kind => {
     const f = await create(); const { browser, app } = await setup(f); const context = await reauthContext(browser), retained = await stepRows(f), entries = f.control.admission.entries.length;
@@ -706,7 +706,7 @@ describe("A3-I17 TOTP step consumption, actual native verifier", () => {
     const plaintext = await symmetricDecrypt({ key: SECRET, data: secretRow.secret });
     const report = JSON.stringify({ trace: f.control.trace, entries: f.control.admission.entries, logs: f.evidence.logs, events: f.evidence.events,
       steps: await stepRows(f), contexts: await rows(f, `SELECT * FROM ${ADMISSION.contexts}`), receipts: await rows(f, `SELECT * FROM ${ADMISSION.receipts}`), evidence: await rows(f, `SELECT * FROM ${ADMISSION.evidence}`) });
-    for (const value of [code, plaintext, OWNER_PASSWORD, SECRET]) expect(report.includes(value)).toBe(false);
+    for (const value of [code, plaintext, HUMAN_PASSWORD, SECRET]) expect(report.includes(value)).toBe(false);
     expect(f.control.trace.some(row => row.sql.includes(`INSERT INTO ${ADMISSION.steps}`) && row.inTransaction)).toBe(true);
     expect((await stepRows(f)).every(row => Number.isSafeInteger(row.last_step))).toBe(true);
   });

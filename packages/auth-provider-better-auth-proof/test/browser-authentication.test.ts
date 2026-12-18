@@ -4,7 +4,7 @@ import { createMcpControllerServer } from "@/server/mcp-http-server";
 import type { ControlService } from "@/server/control-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderSessionActor } from "@/server/modules/identity";
-import { ORIGIN, OWNER_PASSWORD, OWNER_EMAIL, count, readCommitted } from "./fixture";
+import { ORIGIN, HUMAN_PASSWORD, HUMAN_EMAIL, count, readCommitted } from "./fixture";
 import { aroundBrowser, BrowserClient, browserFixture, write, type BrowserFixture } from "./browser-authentication-fixture";
 import { cleanupStrictRoots, gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
@@ -25,7 +25,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       expect(Object.keys(login.body)).toEqual(["authenticated"]);
       expect(client.cookie).toMatch(/^__Secure-wtc.session_token=/);
       const session = await client.session();
-      expect(session).toMatchObject({ status: 200, body: { authenticated: true, principal: { id: f.owner.principalId, kind: "owner" }, authentication: { method: "password", factors: 1 } } });
+      expect(session).toMatchObject({ status: 200, body: { authenticated: true, principal: { id: f.human.principalId, kind: "human" }, authentication: { method: "password", factors: 1 } } });
       expect(Object.keys(session.body).sort()).toEqual(["authenticated", "authentication", "expiresAt", "principal"]);
       expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
       await f.grant();
@@ -39,7 +39,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const native = readCommitted(f.path, db => db.prepare('SELECT token FROM authentication_ba_session LIMIT 1').get() as { token: string });
       const audit = readCommitted(f.path, db => db.prepare("SELECT * FROM controller_audit_events").all());
       const serialized = JSON.stringify({ login: login.body, session: session.body, logs: f.evidence.logs, audit });
-      for (const secret of [OWNER_PASSWORD, OWNER_EMAIL, client.cookie, native.token, f.root]) expect(serialized).not.toContain(secret);
+      for (const secret of [HUMAN_PASSWORD, HUMAN_EMAIL, client.cookie, native.token, f.root]) expect(serialized).not.toContain(secret);
     } finally { await f.close(); }
   });
 
@@ -76,7 +76,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       await f.run(() => { f.authentication.generateToken("local-cli"); f.authentication.setMode("token", "local-cli"); });
       const status = await production.call("/api/auth/status", { method: "GET" });
       expect(status.status).toBe(200); expect(status.body).toEqual({ mode: "open", loginAvailable: false });
-      expect((await production.call("/api/auth/sign-in/email", { body: { email: OWNER_EMAIL, password: OWNER_PASSWORD } })).status).toBe(401);
+      expect((await production.call("/api/auth/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD } })).status).toBe(401);
       expect((await production.call("/api/knowledge", { body: write(f) })).status).toBe(401);
       expect((await production.call("/api/projects", { method: "GET" })).status).toBe(401);
       expect(browserCalls).not.toHaveBeenCalled();
@@ -101,8 +101,8 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     try {
       const wrong = await client.login("sentinel-wrong-password");
       if (state === "unmapped") await sql(f, "DELETE FROM authentication_provider_subjects");
-      else if (state === "revoked-mapping") await f.runtime.revokeSubject({ principalId: f.owner.principalId, actor: "test" });
-      else await sql(f, "UPDATE remote_principals SET status='revoked' WHERE id=?", [f.owner.principalId]);
+      else if (state === "revoked-mapping") await f.runtime.revokeSubject({ principalId: f.human.principalId, actor: "test" });
+      else await sql(f, "UPDATE remote_principals SET status='revoked' WHERE id=?", [f.human.principalId]);
       const denied = await client.login();
       expect(denied.status).toBe(401); expect(denied.body).toEqual(wrong.body);
       expect(denied.headers["set-cookie"]).toBeUndefined(); expect(client.cookie).toBe("");
@@ -118,7 +118,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       }
       for (const method of ["GET", "PUT", "OPTIONS", "DELETE"]) expect((await client.call("/api/auth/sign-in/email", { method })).status).toBe(405);
       for (const extra of [{ callbackURL: "https://sentinel.invalid" }, { rememberMe: true }, { revokeOtherSessions: false }]) {
-        expect((await client.call("/api/auth/sign-in/email", { body: { email: OWNER_EMAIL, password: OWNER_PASSWORD, ...extra } })).status).toBe(400);
+        expect((await client.call("/api/auth/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD, ...extra } })).status).toBe(400);
       }
       expect(invoke).not.toHaveBeenCalled();
     } finally { await f.close(); }
@@ -142,7 +142,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     const f = await browserFixture(), client = f.client(), invoke = vi.spyOn(f.runtime, "browser");
     try {
       let last;
-      for (let i = 0; i < 6; i++) last = await client.call("/api/auth/sign-in/email", { body: { email: OWNER_EMAIL, password: "sentinel-password-wrong" },
+      for (let i = 0; i < 6; i++) last = await client.call("/api/auth/sign-in/email", { body: { email: HUMAN_EMAIL, password: "sentinel-password-wrong" },
         headers: { "x-worktree-control-client-ip": `203.0.113.${i}`, "x-forwarded-for": `203.0.113.${i}`, forwarded: `for=203.0.113.${i}`, authorization: "Bearer sentinel-token", "x-worktree-control-token": "sentinel-token" } });
       expect(last).toMatchObject({ status: 429, headers: { "retry-after": "60" }, body: { code: "rate_limited" } });
       const native = invoke.mock.calls[0][1];
@@ -161,9 +161,9 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
       expect(await client.login()).toMatchObject({ status: 503, body: { code: "database_busy" } });
       expect(await f.run(() => f.store.listProjects())).toEqual([]);
-      held.send(JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }));
+      held.send(JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }));
       expect((await held.completed).status).toBe(200);
-      const overflow = await client.call("/api/auth/sign-in/email", { raw: JSON.stringify({ email: OWNER_EMAIL, password: "x".repeat(5000) }) });
+      const overflow = await client.call("/api/auth/sign-in/email", { raw: JSON.stringify({ email: HUMAN_EMAIL, password: "x".repeat(5000) }) });
       expect(overflow.status).toBe(413);
     } finally { held.abort(); await f.close(); }
   });
@@ -175,7 +175,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(200);
       const dispatch = vi.spyOn(f.adapter, "handle"), held = client.start("/api/knowledge");
       await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
-      await f.run(() => f.identity.revokeKnowledgeGrant(f.owner.principalId, f.project.id, f.ownerActor));
+      await f.revokeGrant();
       held.send(JSON.stringify(write(f)));
       expect((await held.completed).status).toBe(403);
       expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
@@ -223,12 +223,12 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     try {
       const old = one.cookie;
       await f.run(() => { f.authentication.generateToken("local-cli"); f.authentication.setMode("token", "local-cli"); });
-      expect(await one.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } })).toMatchObject({ status: 200, body: { changed: true } });
+      expect(await one.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } })).toMatchObject({ status: 200, body: { changed: true } });
       expect(one.cookie).not.toBe(old);
       expect(await one.call("/api/auth/get-session", { method: "GET", cookie: old })).toMatchObject({ body: { authenticated: false } });
       expect(await two.session()).toMatchObject({ body: { authenticated: false } });
       expect(await one.session()).toMatchObject({ body: { authenticated: true } });
-      await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: "fixture-recovered-password-3", actor: "local-cli" });
+      await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: "fixture-recovered-password-3", actor: "local-cli" });
       expect(await one.session()).toMatchObject({ body: { authenticated: false } });
       expect((await f.client().login("fixture-recovered-password-3")).status).toBe(200);
       expect(await f.run(() => f.authentication.status())).toMatchObject({ activeMode: "open", configuredMode: "token", restartRequired: true });
@@ -242,7 +242,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const original = await client.session();
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 2 * 60 * 60_000);
-      const changed = await client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+      const changed = await client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
       expect(changed.status).toBe(200); expect(changed.body).toEqual({ changed: true });
       const cookies = changed.headers["set-cookie"];
       expect(Array.isArray(cookies)).toBe(true);
@@ -263,8 +263,8 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const dispatch = vi.spyOn(f.adapter, "handle");
       const held = client.start("/api/auth/change-password");
       await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
-      await f.runtime.revokePrincipalSessions(f.owner.principalId);
-      held.send(JSON.stringify({ currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" }));
+      await f.runtime.revokePrincipalSessions(f.human.principalId);
+      held.send(JSON.stringify({ currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" }));
       expect((await held.completed).status).toBe(401); expect(wrote).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
@@ -278,11 +278,11 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     vi.spyOn(f.runtime, "browser").mockImplementation((...args) => aroundBrowser(async () => {
       hold = f.run(async () => { entered.open(); await release.opened; });
       await entered.opened;
-      revoke = f.runtime.revokePrincipalSessions(f.owner.principalId);
+      revoke = f.runtime.revokePrincipalSessions(f.human.principalId);
       return original(...args);
     }));
     try {
-      const mutation = client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+      const mutation = client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
       await entered.opened;
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(2));
       release.open(); await hold; await revoke;
@@ -301,7 +301,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       await lifetime.result;
       hold = f.run(async () => { entered.open(); await release.opened; });
       await entered.opened;
-      revoke = f.runtime.revokePrincipalSessions(f.owner.principalId);
+      revoke = f.runtime.revokePrincipalSessions(f.human.principalId);
       return lifetime;
     }));
     try {
@@ -321,7 +321,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     const wrote = vi.fn(); faults.beforePasswordWrite = async () => { wrote(); };
     try {
       f.evidence.failInvalidation = true;
-      const result = await client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+      const result = await client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
       expect(result).toMatchObject({ status: 500, body: { code: "committed_notification_failed", committed: true } });
       expect(result.headers["set-cookie"]).toBeUndefined(); expect(wrote).toHaveBeenCalledOnce();
       expect(stderr).not.toHaveBeenCalled();

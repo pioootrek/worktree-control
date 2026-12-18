@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { FileProviderConfiguration, validateProviderEntry } from "../authentication-provider-configuration";
-import { IdentityService, IdentityError, HumanAccountService, RuntimeMembershipService } from "../modules/identity";
+import { IdentityService, HumanAccountService, RuntimeMembershipService } from "../modules/identity";
 import {
   ProviderAdminApplication, ProviderAdminError, AuthenticationProviderError, loadAuthenticationProvider,
   type AuthenticationProviderRuntime, type AuthenticationProviderStorage, type AuthenticationService,
@@ -261,13 +261,18 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
     },
   };
 
+  /**
+   * Readiness of the provider itself: the protected configuration this boot
+   * pinned, the loaded production runtime and its storage, under the guard
+   * (maintenance, stopping, changed configuration). It does not depend on
+   * any account, enrollment or grant: an installation may enter better-auth
+   * with zero accounts, and its operator creates the first human through
+   * account.create. Nothing here grants, enrolls or signs anyone up.
+   */
   const assertAccountReady = () => {
     guard();
     const current = configuration.read();
-    const owner = identity.ownerPrincipalStatus();
-    if (!current || changed(current) || !storage.available() || state !== "ready" || !runtime?.supportsProductionAccounts
-      || owner.state !== "single" || owner.principal?.status !== "active"
-      || !storage.subjects("better-auth").hasLocalEnrollment(owner.principal.id)) {
+    if (!current || changed(current) || !storage.available() || state !== "ready" || !runtime?.supportsProductionAccounts) {
       throw new AuthenticationProviderError("provider_unavailable", "Account authentication is unavailable.");
     }
   };
@@ -287,14 +292,6 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
     runtimeMemberships: new RuntimeMembershipService(d.store.runtimeMemberships(), d.actor),
     admission: d.store.admission, authentication: d.authentication, configuration, maintenance, actor: d.actor,
     identity: {
-      ownerStatus: () => identity.ownerPrincipalStatus(),
-      createOwner: actor => {
-        try { return identity.createFirstOwnerPrincipal(actor); }
-        catch (error) {
-          if (error instanceof IdentityError && error.code === "owner_already_initialized") throw new ProviderAdminError("owner_already_initialized");
-          throw error;
-        }
-      },
       principal: id => {
         const principal = d.store.getPrincipal(id);
         if (!principal) return null;

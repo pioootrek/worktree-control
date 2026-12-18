@@ -7,6 +7,7 @@ import { loadAuthenticationProvider, type AuthenticationProviderRuntime, type Pr
 import { IdentityService } from "@/server/modules/identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ProofFaultInjection } from "../src/index";
+import { seedHuman } from "./account-seeds";
 
 export const PROVIDER_ENTRY = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 export const ORIGIN = "https://controller.test";
@@ -14,8 +15,8 @@ export const BASE_URL = `${ORIGIN}/api/auth`;
 /** Fixture-only secret; never an installation credential. */
 export const SECRET = "fixture-only-better-auth-proof-secret-0123456789";
 export const IP_HEADER = "x-worktree-control-client-ip";
-export const OWNER_EMAIL = "owner@fixture.invalid";
-export const OWNER_PASSWORD = "fixture-owner-password-1";
+export const HUMAN_EMAIL = "human@fixture.invalid";
+export const HUMAN_PASSWORD = "fixture-human-password-1";
 
 const roots: string[] = [];
 export function cleanupRoots(): void { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); }
@@ -25,8 +26,9 @@ export function storeFixture() {
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
   const identity = new IdentityService(store);
-  const owner = identity.bootstrapOwnerSession();
-  return { root, path, store, identity, owner, ownerActor: identity.authenticateBearer(owner.token) };
+  // A synthetic human account (account.create writer): no owner, credential, grant or enrollment.
+  const human = { principalId: seedHuman(store) };
+  return { root, path, store, identity, human };
 }
 
 export interface ProviderEvidence { events: ProviderInvalidation[]; logs: string[]; resets: Array<{ subject: string; token: string }>; failInvalidation: boolean }
@@ -36,7 +38,7 @@ export const UNRELEASED_SESSIONS = 16;
 /** Finite row bounds, large enough for ordinary tests. Not a product default either. */
 export const SESSION_POLICY = { sessionRows: 1024, sessionReconcileBatch: 16 };
 export const ISSUANCE = { unreleasedSessions: UNRELEASED_SESSIONS, ...SESSION_POLICY };
-/** What an owner boot does before any issuer may load. Once per store, whoever asks. */
+/** What a controller (database owner) boot does before any issuer may load. Once per store, whoever asks. */
 export const readyIssuance = async (store: SqliteStateStore, policy = SESSION_POLICY) => { await store.recoverIssuedSessions(policy); return policy; };
 export async function loadProof(store: SqliteStateStore, faultInjection?: ProofFaultInjection, entry = PROVIDER_ENTRY, factors?: ProviderFactorOptions, unreleasedSessions = UNRELEASED_SESSIONS, sessionPolicy = SESSION_POLICY) {
   await readyIssuance(store, sessionPolicy);
@@ -100,7 +102,7 @@ export class Client {
     return response;
   }
 
-  signIn(password = OWNER_PASSWORD, email = OWNER_EMAIL) { return this.call("/sign-in/email", { body: { email, password } }); }
+  signIn(password = HUMAN_PASSWORD, email = HUMAN_EMAIL) { return this.call("/sign-in/email", { body: { email, password } }); }
 
   resolve(cookie = this.cookieHeader()) { return this.runtime.resolve(new Headers(cookie ? { cookie } : {})); }
 }

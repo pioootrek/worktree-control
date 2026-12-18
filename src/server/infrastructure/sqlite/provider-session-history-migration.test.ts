@@ -1,7 +1,8 @@
 // test-tier: heavy (durable SQLite migrations)
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { LEGACY_INSTALLATION_ACTOR, TRUSTED_INSTALLATION, legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwnerRecovery } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity, openProtectedUpgradeFixture } from "./fixtures/protected-security";
-import { openStoreAt49 } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -52,11 +53,11 @@ describe("provider session history migration 39", () => {
   it("creates recognized fresh storage with provider storage revision 1 and honest history method", () => {
     const f = directory(), store = new SqliteStateStore(f.path);
     try {
-      expect(store.schemaVersion()).toBe(56);
+      expect(store.schemaVersion()).toBe(57);
       expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     } finally { store.close(); }
     raw(f.path, db => {
-      expect(inspectSchema(db)).toEqual({ version: 56, fresh: false });
+      expect(inspectSchema(db)).toEqual({ version: 57, fresh: false });
       expect(db.prepare("SELECT name,checksum FROM schema_migrations WHERE version=39").get())
         .toEqual({ name: providerSessionHistoryMigration.name, checksum: providerSessionHistoryChecksum });
       expect(db.prepare("SELECT sql FROM sqlite_master WHERE name='knowledge_history'").get()).toMatchObject({ sql: expect.stringContaining("'provider_session'") });
@@ -99,12 +100,12 @@ describe("provider session history migration 39", () => {
     restoreControllerBackup(join(backups, backup!), restoredPath);
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
-    try { expect(restored.schemaVersion()).toBe(56); } finally { restored.close(); }
+    try { expect(restored.schemaVersion()).toBe(57); } finally { restored.close(); }
     raw(restoredPath, db => {
       const after=preserved(db);
       for(const table of ["knowledge_history","knowledge_tasks","authentication_provider_subjects"])expect(after[table]).toEqual(before.rows[table]);
-      // The explicit upgrade to 56 writes the reserved operator author after every restored principal.
-      expect(after.remote_principals).toEqual([...before.rows.remote_principals,{id:"operator",kind:"operator",status:"active"}]);
+      // The explicit upgrade writes the reserved operator author after every restored principal (56) and converts the owner to a human account with its ID (57).
+      expect(after.remote_principals).toEqual([...(before.rows.remote_principals as Array<{kind:string}>).map(row=>row.kind==="owner"?{...row,kind:"human"}:row),{id:"operator",kind:"operator",status:"active"}]);
       expect(after.knowledge_project_grants).toEqual(before.rows.knowledge_project_grants.map((grant:unknown)=>({...grant as object,revoked_at:expect.any(String)})));
       expect(after.principal_credentials).toEqual([]);
       expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='knowledge_history'").get()).toEqual({seq:99});
@@ -144,8 +145,9 @@ describe("provider session history migration 39", () => {
   it("round-trips provider history through full backup/restore and authorized logical export/import", async () => {
     const f = genuine38();
     establishFixtureSecurity(f.path);
-    const store = openStoreAt49(f.path), identity = new IdentityService(store);
-    const owner = identity.recoverOwnerSession(), actor = identity.authenticateBearer(owner.token);
+    // The released owner recovers a session (test-only legacy seed of the retired recovery) and writes as it, with its owner-session provenance.
+    const store = openStoreAt49(f.path), session = seedLegacyOwnerRecovery(ownedFixtureDatabase(store)), actor = legacyOwnerActor(session);
+    const identity = legacyOwnerAuthority(identityFor(store), session);
     const knowledge = new KnowledgeService(store, identity);
     const task = knowledge.createTask("kept", { title: "New", description: "Kept" }, { idempotencyKey: "new" }, actor);
     // The real-provider suite writes this method through the public application; here verify persistence formats.
@@ -154,9 +156,8 @@ describe("provider session history migration 39", () => {
     const reopened = openStoreAt49(f.path), backup = join(f.root, "new-backup");
     const exported = join(f.root, "logical-export");
     try {
-      const current = identityFor(reopened);
-      current.setKnowledgeGrant({ principalId: actor.principalId, projectId: "kept", permissions: ["knowledge:read", "knowledge:write", "knowledge:export", "attachments:read"] }, actor);
-      exportKnowledgeProject(reopened, current, "kept", exported, join(f.root, "attachments"), actor, { applicationVersion: "test" });
+      // The owner session held every Knowledge permission, export included, without a grant row.
+      exportKnowledgeProject(reopened, legacyOwnerAuthority(identityFor(reopened), session), "kept", exported, join(f.root, "attachments"), actor, { applicationVersion: "test" });
       await createControllerBackup(reopened, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { reopened.close(); }
     const restoredPath = join(f.root, "restored39", "state.sqlite3");
@@ -164,18 +165,20 @@ describe("provider session history migration 39", () => {
     await resumeFixtureSecurity(restoredPath);
     const restored = new SqliteStateStore(restoredPath);
     try {
-      expect(restored.schemaVersion()).toBe(56);
+      expect(restored.schemaVersion()).toBe(57);
       expect(restored.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { restored.close(); }
-    const target = new SqliteStateStore(join(f.root, "logical.sqlite3"));
+    // The importing installation is at 56, the last schema whose principals may be owners (step 57 retired them); its installation actor imports.
+    createFencedDatabase(join(f.root, "logical.sqlite3"), 56);
+    const target = openStoreAt(join(f.root, "logical.sqlite3"), 56);
     try {
-      const targetIdentity = identityFor(target), token = targetIdentity.bootstrapOwnerSession();
-      // Logical import requires explicit existing historical IDs and creates no identities or grants.
-      target.savePrincipal({ id: "owner", kind: "owner", status: "revoked" }, "fixture");
+      const targetIdentity = identityFor(target);
+      // Logical import requires explicit existing historical IDs and creates no identities or grants. The owner row is written as a released build left it.
+      ownedFixtureDatabase(target).prepare("INSERT INTO remote_principals(id,kind,status) VALUES('owner','owner','revoked')").run();
       target.savePrincipal({ id: "agent", kind: "agent", status: "revoked" }, "fixture");
-      importKnowledgeProject(target, targetIdentity, exported, join(f.root, "target-attachments"), targetIdentity.authenticateBearer(token.token));
+      importKnowledgeProject(target, targetIdentity, exported, join(f.root, "target-attachments"), LEGACY_INSTALLATION_ACTOR);
       expect(target.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { target.close(); }
   });
 });
-const identityFor = (store: SqliteStateStore) => new IdentityService(store);
+const identityFor = (store: SqliteStateStore) => new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION);

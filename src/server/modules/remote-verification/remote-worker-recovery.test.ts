@@ -10,6 +10,7 @@ import { emptyTelemetry } from "@/server/modules/verification";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { IdentityService } from "@/server/modules/identity";
+import { scopedAgent, tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { remotePollResultSchema, remoteReportSchema, type RemoteAssignment } from "@/shared/contracts/remote-verification";
 import { RemoteVerificationController } from "./remote-verification-controller";
 import { RemoteVerificationAttemptService } from "./remote-verification-attempt-service";
@@ -23,20 +24,23 @@ function fixture() {
   const path = join(root, "controller.sqlite3"), workerPath = join(root, "worker.sqlite3");
   const store = new SqliteStateStore(path);
   const local = store.addProject({ name: "Fixture", repositoryPath: root, port: 3199, executable: "", args: [], launchPreset: "none" });
-  const identity = new IdentityService(store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-  const principal = identity.createWorker(owner);
-  const issued = identity.issueWorkerToken({ principalId: principal.id, label: "fixture" }, owner);
+  // Current actors (D3-1a): the installation token provisions the worker, as it
+  // may in token mode, and a scoped agent with a remote grant submits. Owner
+  // sessions are retired and no other actor stands in for one.
+  const { identity, installation } = tokenModeIdentity(store);
+  const principal = identity.createWorker(installation);
+  const issued = identity.issueWorkerToken({ principalId: principal.id, label: "fixture" }, installation);
+  const submitter = scopedAgent(store, { identity, installation }, { id: "remote-submitter" }).actor;
   store.saveRemoteProjectIdentity({ id: "project", name: "Fixture", sourceRemote: "origin", status: "active" }, "fixture");
   store.saveRemoteWorker({ id: "worker", principalId: principal.id, name: "Fixture", status: "active", lastContactAt: null }, "fixture");
   store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "project", localProjectId: local.id, presetIds: ["node:test"], revokedAt: null }, "fixture");
-  store.saveRemotePrincipalProjectGrant({ principalId: owner.principalId, projectId: "project", permissions: ["submit", "read"], revokedAt: null }, "fixture");
+  store.saveRemotePrincipalProjectGrant({ principalId: submitter.principalId, projectId: "project", permissions: ["submit", "read"], revokedAt: null }, "fixture");
   const controller = new RemoteVerificationController(store, store.remoteConnection, identity);
-  const request = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40), idempotencyKey: "once" }, owner);
+  const request = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40), idempotencyKey: "once" }, submitter);
   const actor = identity.authenticateBearer(issued.token);
   const assignment = controller.poll("worker", actor).assignments[0];
   const receipt: WorkerReceipt = { assignment, localRunId: "stable-run", cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
-  return { path, workerPath, store, identity, controller, request, owner, actor, receipt };
+  return { path, workerPath, store, identity, controller, request, submitter, actor, receipt };
 }
 const report = (assignment: RemoteAssignment, sequence: number, phase: "preparing" | "running" | "succeeded") => remoteReportSchema.parse({ attemptId: assignment.attemptId, sequence, phase, localRunId: "stable-run", ...(phase !== "preparing" ? { executedCommitSha: assignment.commitSha, presetFingerprint: "b".repeat(64), environmentFingerprint: "c".repeat(64), ...(phase === "succeeded" ? { exitCode: 0, execution: { queuedAt: "2026-10-23T00:00:00.000Z", startedAt: "2026-10-23T00:00:01.000Z", finishedAt: "2026-10-23T00:00:02.000Z", termination: "exit", cleanup: "confirmed" }, source: { attribution: "observed_match", finishCommitSha: assignment.commitSha, queueComparison: "match", executionComparison: "match", reasonCodes: [] } } : {}) } : {}) });
 
@@ -57,7 +61,7 @@ it("persists acceptance before enqueue and never reexecutes unknown work after b
     expect(controller.recover()).toBe(1);
     expect(controller.poll("worker", f.actor).assignments).toEqual([]);
     await worker.tick();
-    expect(controller.status(f.request.id, f.owner).attempt?.phase).toBe("uncertain");
+    expect(controller.status(f.request.id, f.submitter).attempt?.phase).toBe("uncertain");
     expect(reopened.remoteConnection.receipt(f.receipt.assignment.attemptId)).toMatchObject({ localRunId: "stable-run", reports: [{ phase: "uncertain" }] });
     expect(enqueue).not.toHaveBeenCalled(); expect(resolve).not.toHaveBeenCalled();
     expect(blockAdmission).toHaveBeenCalledWith("remote_execution_cleanup_unconfirmed");
@@ -81,7 +85,7 @@ it("reopens and replays a durable terminal outbox after an ACK is lost, preservi
   try {
     controller.recover(); await worker.tick();
     expect(uploaded).toHaveBeenCalledExactlyOnceWith(succeeded);
-    expect(controller.status(f.request.id, f.owner).attempt?.phase).toBe("succeeded");
+    expect(controller.status(f.request.id, f.submitter).attempt?.phase).toBe("succeeded");
     expect(reopened.remoteConnection.receipt(f.receipt.assignment.attemptId)).toMatchObject({ acknowledgedSequence: 3, cancellationRequested: true });
     expect(enqueue).not.toHaveBeenCalled(); expect(resolve).not.toHaveBeenCalled();
     expect(() => controller.report("worker", { ...running, sequence: 4 }, f.actor)).toThrow("stale_report");
@@ -125,7 +129,7 @@ it.each(["confirmed", "not_required", "unknown"] as const)("retains %s cleanup i
   const restarted = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, id => workerStore.getTestRun(id), execution, transport);
   try {
     await restarted.tick();
-    expect(f.controller.status(f.request.id, f.owner).attempt?.phase).toBe("uncertain");
+    expect(f.controller.status(f.request.id, f.submitter).attempt?.phase).toBe("uncertain");
     if (cleanup === "unknown") expect(jobs.blockAdmission).toHaveBeenCalledWith("remote_execution_cleanup_unconfirmed");
     else expect(jobs.blockAdmission).not.toHaveBeenCalled();
     expect(jobs.enqueue).not.toHaveBeenCalled();
@@ -139,7 +143,7 @@ it("retries a rejected attempt independently after its preset grant is revoked",
   const old = f.receipt.assignment;
   const grant = f.store.getRemoteWorkerProjectGrant("worker", "project")!;
   f.store.saveRemoteWorkerProjectGrant({ ...grant, presetIds: ["node:build"] }, "fixture");
-  const next = f.controller.submit({ projectId: "project", workerId: "worker", presetId: "node:build", commitSha: "d".repeat(40), idempotencyKey: "next" }, f.owner);
+  const next = f.controller.submit({ projectId: "project", workerId: "worker", presetId: "node:build", commitSha: "d".repeat(40), idempotencyKey: "next" }, f.submitter);
   const assignment = f.controller.poll("worker", f.actor).assignments[0];
   for (const item of [old, assignment]) workerStore.remoteConnection.accept({ ...f.receipt, assignment: item,
     reports: [report(item, 1, "preparing"), report(item, 2, "running"), report(item, 3, "succeeded")],
@@ -153,7 +157,7 @@ it("retries a rejected attempt independently after its preset grant is revoked",
     // The rejected upload consumes one of the three slots; finish the later
     // attempt on the next tick rather than draining the entire backlog at once.
     await expect(worker.tick()).rejects.toThrow("project_forbidden");
-    expect(f.controller.status(next.id, f.owner).attempt?.phase).toBe("succeeded");
+    expect(f.controller.status(next.id, f.submitter).attempt?.phase).toBe("succeeded");
     expect(workerStore.remoteConnection.receipt(assignment.attemptId)?.acknowledgedSequence).toBe(3);
     expect(JSON.stringify(workerStore.remoteConnection.receipt(old.attemptId))).toBe(rejectedEvidence);
     uploaded.mockClear();
@@ -192,7 +196,7 @@ it.each([
   try {
     await expect(worker.tick()).rejects.toThrow(error);
     expect(uploaded.mock.calls.map(([input]) => input)).toEqual(reports);
-    expect(f.controller.status(f.request.id, f.owner).attempt?.phase).toBe("succeeded");
+    expect(f.controller.status(f.request.id, f.submitter).attempt?.phase).toBe("succeeded");
     expect(workerStore.remoteConnection.receipt(assignment.attemptId)).toMatchObject({ reports, acknowledgedSequence: 3 });
     uploaded.mockClear();
     await expect(worker.tick()).rejects.toThrow(error);
@@ -209,10 +213,10 @@ it("advances bounded delivery pages past more than 100 revoked presets without d
   const controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity, () => new Date(clock++).toISOString());
   const pending = Array.from({ length: 120 }, (_, index) => controller.submit({
     projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40), idempotencyKey: `revoked-${index}`,
-  }, f.owner));
+  }, f.submitter));
   const grant = f.store.getRemoteWorkerProjectGrant("worker", "project")!;
   f.store.saveRemoteWorkerProjectGrant({ ...grant, presetIds: ["node:build"] }, "fixture");
-  const next = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:build", commitSha: "d".repeat(40), idempotencyKey: "authorized-later" }, f.owner);
+  const next = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:build", commitSha: "d".repeat(40), idempotencyKey: "authorized-later" }, f.submitter);
   const pages = vi.spyOn(f.store.remoteConnection, "pendingRequests");
   try {
     expect(controller.poll("worker", f.actor).assignments).toEqual([]);
@@ -229,7 +233,7 @@ it("advances bounded delivery pages past more than 100 revoked presets without d
     f.store.saveRemoteWorkerProjectGrant({ ...grant, presetIds: ["node:build"] }, "fixture");
     expect(controller.recover()).toBe(2);
     for (let index = 0; index < 3; index++) expect(controller.poll("worker", f.actor).assignments).toEqual([]);
-    expect(controller.status(next.id, f.owner).attempt).toMatchObject({ id: assignment.attemptId, phase: "uncertain" });
+    expect(controller.status(next.id, f.submitter).attempt).toMatchObject({ id: assignment.attemptId, phase: "uncertain" });
   } finally { f.store.close(); }
 });
 
@@ -238,15 +242,15 @@ function staleCancellations(f: ReturnType<typeof fixture>) {
   const now = () => "2030-01-01T00:00:00.000Z";
   const controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity, now);
   const attempts = new RemoteVerificationAttemptService(f.store, now);
-  controller.cancel(f.request.id, f.owner);
+  controller.cancel(f.request.id, f.submitter);
   // This is historical pagination data, not the crash boundary under test.
   // Commit the full >100-item backlog once, using the real operations and
   // fence. Recovery and all delivery/reopen assertions run after this commit.
   const stale = f.store.remoteConnection.atomic(() => Array.from({ length: 120 }, (_, index) => {
     const request = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test",
-      commitSha: "a".repeat(40), idempotencyKey: `stale-cancel-${index}` }, f.owner);
+      commitSha: "a".repeat(40), idempotencyKey: `stale-cancel-${index}` }, f.submitter);
     const attempt = attempts.assign({ requestId: request.id, workerId: "worker" }, f.actor);
-    controller.cancel(request.id, f.owner);
+    controller.cancel(request.id, f.submitter);
     return attempt.id;
   }));
   controller.recover();
@@ -269,7 +273,7 @@ it("rotates bounded cancellation pages across uncertain work, wraps and reopens 
   expect(connection.cancellationAttempts("worker")).toEqual(wrappedFirst);
   expect(connection.cancellationAttempts("worker")).toEqual(wrappedSecond);
   expect(connection.cancellationAttempts("other-worker")).toEqual([]);
-  expect(() => f.controller.poll("worker", f.owner)).toThrow("worker_forbidden");
+  expect(() => f.controller.poll("worker", f.submitter)).toThrow("worker_forbidden");
   for (const id of stale) expect(f.store.getRemoteVerificationAttempt(id)?.finishedAt).toBeNull();
   f.store.close();
   const reopened = new SqliteStateStore(f.path);
@@ -292,7 +296,7 @@ it("delivers a live running cancellation beyond 100 stale cancels after controll
   staleCancellations(f);
   let controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity, () => "2031-01-01T00:00:00.000Z");
   const request = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test",
-    commitSha: "d".repeat(40), idempotencyKey: "live-after-stale-cancels" }, f.owner);
+    commitSha: "d".repeat(40), idempotencyKey: "live-after-stale-cancels" }, f.submitter);
   let run: TestRun | null = null;
   const jobs = { enqueue: vi.fn((input: EnqueueTestInput) => {
     run = localRun("local-project", "/fixture", { id: input.runId!, phase: "running", finishedAt: null,
@@ -310,19 +314,19 @@ it("delivers a live running cancellation beyond 100 stale cancels after controll
   try {
     for (let index = 0; index < 3 && !jobs.enqueue.mock.calls.length; index++) await worker.tick();
     expect(jobs.enqueue).toHaveBeenCalledOnce();
-    expect(controller.status(request.id, f.owner).attempt?.phase).toBe("running");
+    expect(controller.status(request.id, f.submitter).attempt?.phase).toBe("running");
     controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity);
     controller.recover();
-    controller.cancel(request.id, f.owner);
+    controller.cancel(request.id, f.submitter);
     for (let index = 0; index < 3 && !jobs.cancel.mock.calls.length; index++) await worker.tick();
     const receipt = workerStore.remoteConnection.receipts()[0];
     expect(jobs.cancel).toHaveBeenCalledExactlyOnceWith(receipt.localRunId, "remote-worker:worker");
     expect(receipt.cancellationRequested).toBe(true);
-    expect(controller.status(request.id, f.owner).attempt).toMatchObject({ phase: "uncertain", finishedAt: null });
+    expect(controller.status(request.id, f.submitter).attempt).toMatchObject({ phase: "uncertain", finishedAt: null });
     // The controller never infers process exit from cancellation delivery.
     run = localRun("local-project", "/fixture", { id: receipt.localRunId });
     await worker.tick();
-    expect(controller.status(request.id, f.owner).attempt?.phase).toBe("cancelled");
+    expect(controller.status(request.id, f.submitter).attempt?.phase).toBe("cancelled");
     expect(workerStore.remoteConnection.receipt(receipt.assignment.attemptId)?.reports.at(-1)).toMatchObject({ phase: "cancelled", execution: { cleanup: "confirmed" } });
     await worker.close();
     restarted = new RemoteVerificationWorker("worker", workerStore.remoteConnection, jobs, () => run, execution, transport);
@@ -338,9 +342,9 @@ it("attaches durable cancellation to an assignment outside the general page and 
   const stale = staleCancellations(f);
   const controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity, () => "2031-01-01T00:00:00.000Z");
   const request = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test",
-    commitSha: "d".repeat(40), idempotencyKey: "cancel-before-accept-after-stale" }, f.owner);
+    commitSha: "d".repeat(40), idempotencyKey: "cancel-before-accept-after-stale" }, f.submitter);
   const attempt = new RemoteVerificationAttemptService(f.store).assign({ requestId: request.id, workerId: "worker" }, f.actor);
-  controller.cancel(request.id, f.owner);
+  controller.cancel(request.id, f.submitter);
   // Assignment delivery has advanced while the independent cancellation cursor has not.
   expect(f.store.remoteConnection.pendingRequests("worker")).toEqual([]);
   const pages = vi.spyOn(f.store.remoteConnection, "cancellationAttempts");
@@ -361,7 +365,7 @@ it("attaches durable cancellation to an assignment outside the general page and 
   let restarted: RemoteVerificationWorker | null = null;
   try {
     await worker.tick(); await worker.tick();
-    expect(controller.status(request.id, f.owner).attempt?.phase).toBe("cancelled");
+    expect(controller.status(request.id, f.submitter).attempt?.phase).toBe("cancelled");
     const saved = workerStore.remoteConnection.receipt(attempt.id);
     expect(saved).toMatchObject({ cancellationRequested: true, acknowledgedSequence: 2, reports: [{ phase: "preparing" }, { phase: "cancelled" }] });
     await worker.close();
@@ -417,7 +421,7 @@ it("keeps a compact 1000-receipt replay index and reads only an unacknowledged r
     expect(JSON.stringify([...retained.values()])).not.toContain("history-must-stay-on-disk");
     expect(enqueue).not.toHaveBeenCalled(); expect(resolve).not.toHaveBeenCalled();
     expect(() => reopened.remoteConnection.accept({ ...f.receipt, assignment: { ...duplicate, attemptId: "over-capacity" } })).toThrow("worker_receipt_capacity_exhausted");
-    // Full immutable evidence is still available for owner diagnostics/replay.
+    // Full immutable evidence is still available for local diagnostics/replay.
     expect(reopened.remoteConnection.receipt("history-999")?.reports.at(-1)?.logs).toEqual(logs);
   } finally { await worker.close(); reopened.close(); f.store.close(); }
 }, 15_000);
@@ -442,7 +446,7 @@ it("merges an ACK with execution evidence appended while the upload was in fligh
     });
     await worker.tick();
     expect(workerStore.remoteConnection.receipt(f.receipt.assignment.attemptId)?.acknowledgedSequence).toBe(2);
-    expect(f.controller.status(f.request.id, f.owner).attempt?.phase).toBe("running");
+    expect(f.controller.status(f.request.id, f.submitter).attempt?.phase).toBe("running");
     expect(enqueue).toHaveBeenCalledOnce();
   } finally { await worker.close(); workerStore.close(); f.store.close(); }
 });

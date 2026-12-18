@@ -10,8 +10,9 @@ import { resolveControllerAuthentication } from "@/server/modules/authentication
 import { StatusService } from "@/server/modules/status";
 import { TestJobManager } from "@/server/test-job-manager";
 import type { ProofFaultInjection } from "../src/index";
-import { cleanupRoots, count, OWNER_EMAIL, OWNER_PASSWORD, readCommitted } from "./fixture";
+import { cleanupRoots, count, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { cleanupStrictRoots, gate, pauseProvisioning, pauseThenExpire, sleep, strictProof } from "./strict-fixture";
+import { revokeAgentKnowledgeGrant, revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 
 /**
  * Live coexistence of the real pinned provider with admitted controller work on
@@ -135,8 +136,7 @@ describe("live admission of controller work beside the real provider", () => {
     const faults: ProofFaultInjection = {};
     const f = await strictProof(faults);
     try {
-      const agent = await f.run(() => f.identity.createAgent(f.ownerActor));
-      const issued = await f.run(() => f.identity.issueAgentToken({ principalId: agent.id, label: "fixture" }, f.ownerActor));
+      const issued = await f.run(() => seedAgentWithToken(f.store, "fixture"));
       const dependencies = { identity: f.identity };
       const credentials = { bearer: issued.token, legacySecretValid: () => false };
       expect((await f.run(() => resolveControllerAuthentication(dependencies, credentials)))?.kind).toBe("principal");
@@ -145,7 +145,7 @@ describe("live admission of controller work beside the real provider", () => {
       // Contention is never disguised as an invalid credential.
       expect(() => resolveControllerAuthentication(dependencies, credentials)).toThrow(expect.objectContaining({ name: "ExclusiveConnectionError" }));
       // FIFO: the revocation was admitted first, so the later authentication sees it.
-      const revoked = f.run(() => f.identity.revokeCredential(issued.credential.id, f.ownerActor));
+      const revoked = f.run(() => revokeSeededToken(f.store, issued.credential.id));
       const authenticated = f.run(() => resolveControllerAuthentication(dependencies, credentials));
       hold.resume();
       expect(await hold.pending).toBe("committed");
@@ -159,19 +159,18 @@ describe("live admission of controller work beside the real provider", () => {
     const f = await strictProof(faults);
     const events = new EventStream(f.store.admission);
     try {
-      const agent = await f.run(() => f.identity.createAgent(f.ownerActor));
-      const issued = await f.run(() => f.identity.issueAgentToken({ principalId: agent.id, label: "reader" }, f.ownerActor));
+      const issued = await f.run(() => seedAgentWithToken(f.store, "reader")), agent = { id: issued.agentId };
       const actor = await f.run(() => f.identity.authenticateBearer(issued.token));
       const [kept, revoked] = await f.run(() => ["Kept", "Revoked"].map(name => {
-        const project = f.identity.createKnowledgeProject({ name }, f.ownerActor);
-        f.identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, f.ownerActor);
+        const project = seedKnowledgeProject(f.store, name);
+        seedAgentKnowledgeGrant(f.store, agent.id, project.id, ["knowledge:read"]);
         return project.id;
       }));
       const { client, writes } = fakeClient();
       events.add(client, projectId => { f.identity.authorizeKnowledge(actor, projectId, "knowledge:read"); });
       const hold = pauseProvisioning(f, faults, "commit");
       await hold.paused;
-      const revocation = f.run(() => f.identity.revokeKnowledgeGrant(agent.id, revoked, f.ownerActor));
+      const revocation = f.run(() => revokeAgentKnowledgeGrant(f.store, agent.id, revoked));
       events.publishKnowledge(kept);
       events.publishKnowledge(revoked);
       await sleep(400);
@@ -197,7 +196,7 @@ describe("live admission of controller work beside the real provider", () => {
       let settled = false;
       const waiting = f.run(() => status.wait({ kind: "project", id: project.id }, initial.cursor, "session", 600)).finally(() => { settled = true; });
       await sleep(20);
-      const provisioned = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+      const provisioned = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
       expect(provisioned.subject).toBeTruthy();
       expect(settled).toBe(false);
       expect(await waiting).toMatchObject({ changed: false });

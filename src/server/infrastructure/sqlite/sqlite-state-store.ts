@@ -9,6 +9,7 @@ import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import { HumanAccountQueries } from "./human-account-queries";
+import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange } from "./account-administration-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
@@ -983,6 +984,26 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   accountGrantsReader(): AccountGrantsQueries { return new AccountGrantsQueries(this.database); }
 
   /**
+   * The account administration port of the operations surface (D3-1a) on
+   * this owner's core connection: bounded account, token and grant reads,
+   * the disable preconditions, and the create and disable transactions. Call
+   * within an admitted core phase; validation and every refusal before a
+   * commit point belong to the operation.
+   */
+  accountAdministration() {
+    const queries = new AccountAdministrationQueries(this.database);
+    return {
+      principal: (id: string) => queries.principal(id),
+      page: (after: string | null, limit: number, tokens: number) => queries.page(after, limit, tokens),
+      account: (id: string, tokens: number) => queries.account(id, tokens),
+      grants: (id: string) => queries.grants(id),
+      disableFacts: (id: string) => queries.disableFacts(id),
+      create: (id: string, kind: "human" | "agent", at: string, author: AccountAuditAuthor) => queries.create(id, kind, at, author),
+      disable: (id: string, change: AccountDisableChange) => queries.disable(id, change),
+    };
+  }
+
+  /**
    * The step-53 idempotency records on this owner's core connection: the
    * SQLite side of the operations idempotency store. Call within an admitted
    * core phase; only the controller's retention initialization composes it.
@@ -1041,15 +1062,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.identity.getPrincipal(id);
   }
 
-  getOwnerPrincipal(): Principal | null {
-    return this.identity.getOwnerPrincipal();
-  }
-
-  ownerPrincipals(): Principal[] { return this.identity.ownerPrincipals(); }
-  createFirstOwnerPrincipal(principal: Principal, actor: string): boolean {
-    return this.identity.createFirstOwnerPrincipal(principal, actor);
-  }
-
   hasAuthenticationProviderData(): boolean {
     return Boolean(this.database.prepare(`SELECT 1 WHERE
       EXISTS(SELECT 1 FROM authentication_provider_subjects) OR
@@ -1071,10 +1083,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
 
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void {
     this.identity.saveCredential(credential, actor);
-  }
-
-  createFirstOwner(principal: Principal, credential: CredentialAuthenticationRecord, actor: string): boolean {
-    return this.identity.createFirstOwner(principal, credential, actor);
   }
 
   listPrincipalCredentials(principalId: string): PrincipalCredential[] {

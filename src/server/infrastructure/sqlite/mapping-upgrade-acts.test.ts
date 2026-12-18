@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
@@ -30,6 +30,7 @@ import {
 import { parseKnowledgeProjectSnapshot } from "../../modules/knowledge/project-transfer-schema";
 import { exact, plain } from "./fixtures/exact-rows";
 import { openStoreAt49 } from "./fixtures/released-schema";
+import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 
 const TARGET = 51;
 const roots: string[] = [];
@@ -113,22 +114,23 @@ interface World {
   task(project: string): void;
 }
 let ports = 5200;
-/** A schema-49 installation built through the product's own write paths (confirmed witness, historical clock). */
+/**
+ * A schema-49 installation built through the product's own write paths (confirmed witness, historical clock). Its owner
+ * and owner session are the test-only legacy seed, since no product writer creates them any more (D3-1a); the Knowledge
+ * service writes as that owner session through the seed's stand-in for the retired owner-session check, so every row
+ * keeps the owner provenance an installation of schema 49 recorded.
+ */
 function installation(build?: (world: World) => void): AppPaths {
   const paths = resolveAppPaths(join(temporary(), "data"));
   const store = openStoreAt49(paths.databasePath);
   try {
-    const identity = new IdentityService(store, () => PAST);
-    const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
-    const knowledge = new KnowledgeService(store, identity, () => PAST);
+    const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
+    const owner = legacyOwnerActor(seeded);
+    const knowledge = new KnowledgeService(store, legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded), () => PAST);
     const world: World = {
       store, owner, knowledge,
       register: name => store.addProject({ name, repositoryPath: `${SECRET_PATH}/${name}-${ports}`, port: ports++, executable: "node", args: [] }).id,
-      project: name => {
-        const project = identity.createKnowledgeProject({ name }, owner);
-        identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }, owner);
-        return project.id;
-      },
+      project: name => seedLegacyOwnerKnowledge(store, owner.principalId, { name, permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id,
       link: (project, registration) => { knowledge.setRuntimeLink(project, registration, store.getKnowledgeProject(project)!.revision, { idempotencyKey: randomUUID() }, owner); },
       remote: (id, name = `Remote ${id}`) => { store.saveRemoteProjectIdentity({ id, name, sourceRemote: SECRET_REMOTE, status: "active" }, "local-cli"); return id; },
       worker: (id, status = "active") => {

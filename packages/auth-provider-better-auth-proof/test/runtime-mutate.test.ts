@@ -10,9 +10,10 @@ import { describe, expect, it, vi } from "vitest";
 import { ControlService } from "@/server/control-service";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { runtimeReaderFixture, EXISTING_OWNER, SECRET } from "./runtime-reader-fixture";
-import { OWNER_PASSWORD, readCommitted } from "./fixture";
+import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
+import { HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
+import { seedHuman } from "./account-seeds";
 
 const route = "/api/runtime/mutate";
 const all = ["projects:read", "claims:manage", "runtime:control"];
@@ -24,10 +25,10 @@ async function fixture() {
   const f = await runtimeReaderFixture({mutations:true});
   await f.core(() => f.store.releaseReservation(f.a.id, "local-user", true));
   await f.enroll(); const http = await f.listen();
-  expect((await http.owner.login()).status).toBe(200);
-  expect((await http.human.login(OWNER_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await http.existing.login()).status).toBe(200);
+  expect((await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
   const second = new BrowserClient(http.human.socketPath);
-  expect((await second.login(OWNER_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await second.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
   return {...f,http,second};
 }
 const claim = (f:F, key = "claim", extra = {}) => ({operation:"claim",projectId:f.a.id,worktreePath:"/code/a",reason:"Finite fixture",idempotencyKey:key,...extra});
@@ -43,7 +44,7 @@ describe("real provider human runtime mutations", () => {
     try {
       await assign(f,f.human,["claims:manage"]);
       expect(f.load).not.toHaveBeenCalled();
-      await f.enroll(); const http=await f.listen(); await http.human.login(OWNER_PASSWORD,"runtime-human@fixture.invalid");
+      await f.enroll(); const http=await f.listen(); await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid");
       const actor=await f.actor(http.human);
       expect((await f.core(()=>f.composition.identity.describeIdentity(actor))).runtimeAccess).toEqual([{projectId:f.a.id,actions:["claims:manage"],expiresAt:null}]);
       for(const action of ["projects:read","runtime:control","profiles:select","config:write","tests:run"] as const) {
@@ -59,7 +60,7 @@ describe("real provider human runtime mutations", () => {
   it("claims without starting, proves exact own status, controls and renews a finite lease, then releases idempotently", async () => {
     const f=await fixture();
     try {
-      await assign(f); await assign(f,EXISTING_OWNER,all,0,f.b.id);
+      await assign(f); await assign(f,EXISTING_HUMAN,all,0,f.b.id);
       const id=await take(f); expect(f.start).not.toHaveBeenCalled();
       const status=await f.http.human.call("/api/runtime/read",{body:{operation:"project-status",projectId:f.a.id}});
       expect(status).toMatchObject({status:200,body:{status:{claim:"own",ownClaim:{reservationId:id}}}});
@@ -77,8 +78,8 @@ describe("real provider human runtime mutations", () => {
       expect(await f.http.human.call(route,{body:body("release",f,id)})).toMatchObject({status:200,body:{released:true}});
       expect(await f.http.human.call(route,{body:body("release",f,id)})).toMatchObject({status:200,body:{released:true,replayed:true}});
       expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();
-      expect(await f.http.owner.call(route,{body:claim(f,"owner-b",{projectId:f.b.id,worktreePath:"/code/b"})})).toMatchObject({status:200});
-      expect(await f.core(()=>f.store.getPrincipal(EXISTING_OWNER))).toEqual({id:EXISTING_OWNER,kind:"owner",status:"active"});
+      expect(await f.http.existing.call(route,{body:claim(f,"owner-b",{projectId:f.b.id,worktreePath:"/code/b"})})).toMatchObject({status:200});
+      expect(await f.core(()=>f.store.getPrincipal(EXISTING_HUMAN))).toEqual({id:EXISTING_HUMAN,kind:"human",status:"active"});
       expect(JSON.stringify([status.body,lease])).not.toContain(SECRET);
     } finally {await f.close();}
   });
@@ -103,9 +104,9 @@ describe("real provider human runtime mutations", () => {
       await expect(f.core(()=>missing.resolveHumanRuntimeAuthority(actor,f.a.id,["claims:manage"]))).rejects.toMatchObject({code:"invalid_credential"});
       for(const operation of ["renew","release","start","restart","stop"]) expect((await f.second.call(route,{body:body(operation,f,id)})).status).toBe(409);
       await expect(f.service.mutateHumanRuntime(f.agentActor as never,body("start",f,id))).rejects.toMatchObject({code:"invalid_credential"});
-      const human2=(await f.composition.execute({command:"auth-provider",action:"human-create"}) as {principal:{id:string}}).principal.id;
-      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:human2,input:{email:"other@fixture.invalid",name:"Other",password:OWNER_PASSWORD}});
-      await assign(f,human2);const other=new BrowserClient(f.http.human.socketPath);await other.login(OWNER_PASSWORD,"other@fixture.invalid");
+      const human2=await f.core(()=>seedHuman(f.store));
+      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:human2,input:{email:"other@fixture.invalid",name:"Other",password:HUMAN_PASSWORD}});
+      await assign(f,human2);const other=new BrowserClient(f.http.human.socketPath);await other.login(HUMAN_PASSWORD,"other@fixture.invalid");
       expect((await other.call(route,{body:body("stop",f,id)})).status).toBe(409);
       const own=await f.core(()=>f.store.getActiveReservation(f.a.id));
       for(const binding of [undefined,{principalId:f.human,credentialId:"supplied"}]) await expect(f.core(()=>f.store.authorizeReservation(f.a.id,own!.owner,"a".repeat(64),binding))).rejects.toMatchObject({code:"claim_stale"});
@@ -130,17 +131,17 @@ describe("real provider human runtime mutations", () => {
   it.each(["revoke","disable","logout","recovery","factor-reset","expiry","generation","permissions","regrant"] as const)("rechecks original authority after Git wait: %s",async reason=>{
     const f=await fixture(),entered=gate(),resume=gate();let pending:Promise<unknown>|undefined;
     try {
-      const principalId=reason==="recovery"?EXISTING_OWNER:f.human;
-      const client=reason==="recovery"?f.http.owner:f.http.human;
+      const principalId=reason==="recovery"?EXISTING_HUMAN:f.human;
+      const client=reason==="recovery"?f.http.existing:f.http.human;
       await assign(f,principalId);const claimed=await client.call(route,{body:claim(f)});expect(claimed.status).toBe(200);
       const id=(claimed.body.claim as {reservationId:string}).reservationId;
       f.hooks.git=async()=>{entered.open();await resume.opened;};
       pending=client.call(route,{body:body("restart",f,id)});await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
       if(reason==="revoke"||reason==="regrant") {await f.revoke(f.human);if(reason==="regrant")await assign(f,f.human,all,2);}
-      if(reason==="disable")await f.run(["human","disable","--principal-id",f.human]);
+      if(reason==="disable")await f.disable(f.human);
       if(reason==="logout")await f.http.human.call("/api/auth/sign-out",{body:{}});
-      if(reason==="recovery")await f.run(["recover","--principal-id",EXISTING_OWNER,...f.input({newPassword:"replacement-runtime-password-1"})]);
+      if(reason==="recovery")await f.run(["recover","--principal-id",EXISTING_HUMAN,...f.input({newPassword:"replacement-runtime-password-1"})]);
       if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
       if(reason==="expiry")await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?',[new Date(Date.now()-60_000).toISOString()]);
       if(reason==="generation")await f.sql("UPDATE authentication_account_policies SET generation=generation+1");
@@ -283,7 +284,7 @@ describe("real provider human runtime mutations", () => {
   it("denies an old lease after a new login even with the same principal and idempotency key",async()=>{
     const f=await fixture();
     try {await assign(f);const id=await take(f);await f.http.human.call(route,{body:body("start",f,id)});
-      await f.http.human.call("/api/auth/sign-out",{body:{}});expect((await f.http.human.login(OWNER_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
+      await f.http.human.call("/api/auth/sign-out",{body:{}});expect((await f.http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
       for(const operation of ["renew","release","start","restart","stop"])expect((await f.http.human.call(route,{body:body(operation,f,id)})).status).toBe(409);
       expect(f.start).toHaveBeenCalledOnce();
     }finally{await f.close();}

@@ -8,8 +8,9 @@ import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService, type AuthenticationProviderRuntime, type ProviderFactorOptions } from "@/server/modules/authentication";
 import { composeIsolatedBrowserAuthentication } from "@/server/bootstrap/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, type SESSION_POLICY } from "./fixture";
+import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, type SESSION_POLICY } from "./fixture";
 import { closeStrictProof, strictProof } from "./strict-fixture";
+import { seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
 let peerSequence = 1;
 /** Explicit local test inputs, with no fixture value acting as product policy. */
@@ -25,7 +26,7 @@ export function aroundBrowser(run: () => Promise<BrowserLifetimeOf>): BrowserLif
 }
 export async function browserFixture(faults: ProofFaultInjection = {}, options = {}, maxInFlight = 8, factors?: ProviderFactorOptions, transport: typeof TRANSPORT_LIMITS = TRANSPORT_LIMITS, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
   const f = await strictProof(faults, options, undefined, factors, unreleasedSessions, sessionPolicy);
-  const { subject } = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+  const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
   // Open is the frozen product boot mode; optional proof composition grants cookies ONLY converted Knowledge access.
   // No production selector, env switch or alternate product mode exists.
   await f.run(() => new AuthenticationService(f.store).setMode("open", "local-cli"));
@@ -44,11 +45,12 @@ export async function browserFixture(faults: ProofFaultInjection = {}, options =
   const http = createControllerServer(httpOptions);
   const socketPath = join(f.root, "browser.sock");
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(socketPath, resolve); });
-  const project = await f.run(() => f.identity.createKnowledgeProject({ name: "Browser grant" }, f.ownerActor));
-  const grant = () => f.run(() => f.identity.setKnowledgeGrant({ principalId: f.owner.principalId, projectId: project.id,
-    permissions: ["knowledge:read", "knowledge:write"] }, f.ownerActor));
+  const project = await f.run(() => seedKnowledgeProject(f.store, "Browser grant"));
+  // A human reads and writes Knowledge only through its explicit membership (grant and role binding together).
+  const grant = () => f.run(() => seedHumanKnowledge(f.store, f.human.principalId, project.id, ["knowledge:read", "knowledge:write"]));
+  const revokeGrant = () => f.run(() => seedHumanKnowledge(f.store, f.human.principalId, project.id, "revoke"));
   const client = () => new BrowserClient(socketPath);
-  return { ...f, storage: f.store.authenticationProviderStorage(), subject, httpOptions, peer, authentication, identity, app, adapter, http, project, grant, client, setMaintenance: () => { maintenance = true; },
+  return { ...f, storage: f.store.authenticationProviderStorage(), subject, httpOptions, peer, authentication, identity, app, adapter, http, project, grant, revokeGrant, client, setMaintenance: () => { maintenance = true; },
     close: async () => { await http.close(); await closeStrictProof(f); } };
 }
 export type BrowserFixture = Awaited<ReturnType<typeof browserFixture>>;
@@ -88,7 +90,7 @@ export class BrowserClient {
   async call(path: string, init: Parameters<BrowserClient["start"]>[1] = {}) {
     const call = this.start(path, init); call.send(init.raw ?? (init.body === undefined ? "" : JSON.stringify(init.body))); return call.completed;
   }
-  login(password = OWNER_PASSWORD, email = OWNER_EMAIL) { return this.call("/api/auth/sign-in/email", { body: { email, password } }); }
+  login(password = HUMAN_PASSWORD, email = HUMAN_EMAIL) { return this.call("/api/auth/sign-in/email", { body: { email, password } }); }
   session() { return this.call("/api/auth/get-session", { method: "GET" }); }
   async authenticated() { expect(await this.login()).toMatchObject({ status: 200, body: { authenticated: true } }); return this; }
 }

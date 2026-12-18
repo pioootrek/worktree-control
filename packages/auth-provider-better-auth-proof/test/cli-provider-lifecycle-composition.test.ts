@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -13,29 +12,29 @@ import { IdentityService, type ProviderSessionActor } from "@/server/modules/ide
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, PROVIDER_ENTRY, count, readCommitted } from "./fixture";
+import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, count, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
+import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
-const EXISTING_OWNER = "69849424-2aba-4fdd-b4fa-a394a77a193c";
+const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 let peerSequence = 1;
-const enrollment = { email: OWNER_EMAIL, name: "Existing owner", password: OWNER_PASSWORD };
+const enrollment = { email: HUMAN_EMAIL, name: "Existing human", password: HUMAN_PASSWORD };
 afterEach(() => vi.restoreAllMocks());
 
 async function compositionFixture(options: { beforeLoad?(): Promise<void>; afterLoad?(): Promise<void>; faults?: ProofFaultInjection; configure?: boolean } = {}) {
   const files = cliFixture(), peer = `198.18.2.${peerSequence++}`;
   const lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
-  let firstId = true;
-  const existingIdentity = new IdentityService(store, undefined, () => {
-    if (firstId) { firstId = false; return EXISTING_OWNER; }
-    return randomUUID();
-  });
-  // An existing account, credential, grant and authored history predate provider enrollment.
-  const existing = existingIdentity.bootstrapOwnerSession(), ownerActor = existingIdentity.authenticateBearer(existing.token);
-  const project = existingIdentity.createKnowledgeProject({ name: "Existing project" }, ownerActor);
-  existingIdentity.setKnowledgeGrant({ principalId: EXISTING_OWNER, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }, ownerActor);
+  const existingIdentity = new IdentityService(store);
+  // An existing human account and its Knowledge membership, and history authored by an agent bearer, predate provider
+  // enrollment. Synthetic schema-57 seeds: no owner exists.
+  seedHuman(store, EXISTING_HUMAN);
+  const project = seedKnowledgeProject(store, "Existing project");
+  seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);
+  const author = seedAgentWithToken(store, "history author"), legacyBearer = existingIdentity.authenticateBearer(author.token);
+  seedAgentKnowledgeGrant(store, author.agentId, project.id, ["knowledge:read", "knowledge:write"]);
   new KnowledgeService(store, existingIdentity).execute({ operation: "create_task", input: { projectId: project.id,
-    title: "Before enrollment", description: "Preserved history", idempotencyKey: "before-provider" } }, ownerActor);
+    title: "Before enrollment", description: "Preserved history", idempotencyKey: "before-provider" } }, legacyBearer);
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
   const token = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
   const authentication = new AuthenticationService(store);
@@ -55,7 +54,7 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const knowledge = new KnowledgeService(store, composition.identity);
   const app = new ProviderKnowledgeApplication(store.admission, composition.identity, knowledge);
   const run = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
-  const command = (action: "enroll" | "recover", input: unknown = enrollment, principalId = EXISTING_OWNER) => composition.execute({ command: "auth-provider", action, principalId, input });
+  const command = (action: "enroll" | "recover", input: unknown = enrollment, principalId = EXISTING_HUMAN) => composition.execute({ command: "auth-provider", action, principalId, input });
   const browser = () => composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge });
   const listen = async () => {
     const socket = join(files.root, "composition.sock");
@@ -77,7 +76,7 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     await store.closeAfterDrain(); lock.release(); releases.forEach(release => release()); files.remove();
   };
   if (options.configure !== false) await configure(ORIGIN, "generate");
-  return { ...files, configure, store, lock, existing, ownerActor, project, authentication, token, composition, knowledge, app, load, run, command, browser, listen, activeRuntime, stop, cleanup };
+  return { ...files, configure, store, lock, legacyBearer, project, authentication, token, composition, knowledge, app, load, run, command, browser, listen, activeRuntime, stop, cleanup };
 }
 type Fixture = Awaited<ReturnType<typeof compositionFixture>>;
 const mutation = (f: Fixture, key = "provider-composition") => ({ operation: "create_task", input: {
@@ -90,15 +89,16 @@ async function actor(f: Fixture, client: BrowserClient): Promise<ProviderSession
 
 // Included by the existing managed node:test:auth-provider-cli preset.
 describe("production shared provider composition", () => {
-  it("enrolls the existing owner without changing identity/grants/history, then login and recovery use the shared authority", async () => {
+  it("enrolls the existing human without changing identity/grants/history, then login and recovery use the shared authority", async () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
-      const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_OWNER), grants: f.store.listKnowledgeProjectGrants(EXISTING_OWNER), credentials: f.store.listPrincipalCredentials(EXISTING_OWNER) }));
+      const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
-      await expect(f.command("enroll")).resolves.toMatchObject({ principalId: EXISTING_OWNER, enrolled: true });
-      expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_OWNER), grants: f.store.listKnowledgeProjectGrants(EXISTING_OWNER), credentials: f.store.listPrincipalCredentials(EXISTING_OWNER) }))).toEqual(before);
+      await expect(f.command("enroll")).resolves.toMatchObject({ principalId: EXISTING_HUMAN, enrolled: true });
+      expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
-      expect(await f.run(() => f.store.listPrincipals("owner"))).toEqual([before.principal]);
+      expect(await f.run(() => f.store.listPrincipals("owner"))).toEqual([]);
+      expect(await f.run(() => f.store.listPrincipals("human"))).toEqual([before.principal]);
       http = await f.listen(); expect(await http.client.login()).toMatchObject({ status: 200, body: { authenticated: true } });
       const retained = await actor(f, http.client);
       expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: before.principal, credential: null });
@@ -121,7 +121,7 @@ describe("production shared provider composition", () => {
       const enrollment = f.command("enroll"), prepared = f.browser();
       await entered.opened;
       expect(f.load).toHaveBeenCalledOnce();
-      expect(await f.run(() => f.store.listPrincipals("owner"))).toHaveLength(1);
+      expect(await f.run(() => f.store.listPrincipals("human"))).toHaveLength(1);
       resume.open(); await enrollment; const adapter = await prepared;
       expect(f.load.mock.calls[0]![0]).toMatchObject({ unreleasedSessions: CONTROLLER_AUTHENTICATION_POLICY.unreleasedSessions,
         sessionRows: CONTROLLER_AUTHENTICATION_POLICY.sessionRows, sessionReconcileBatch: CONTROLLER_AUTHENTICATION_POLICY.sessionReconcileBatch });
@@ -144,7 +144,7 @@ describe("production shared provider composition", () => {
       }).catch(error => error);
       await waiting.opened;
       if (reason === "logout") expect((await http.client.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
-      if (reason === "revoke") await f.activeRuntime().revokeSubject({ principalId: EXISTING_OWNER, actor: "test" });
+      if (reason === "revoke") await f.activeRuntime().revokeSubject({ principalId: EXISTING_HUMAN, actor: "test" });
       if (reason === "expiry") {
         const storage = f.store.authenticationProviderStorage(), connection = storage.createProviderConnection();
         try { await storage.borrow(async () => { connection.prepare('UPDATE authentication_ba_session SET "expiresAt"=?').run([new Date(Date.now() - 60_000).toISOString()]); }); }
@@ -158,14 +158,16 @@ describe("production shared provider composition", () => {
     } finally { resume.open(); await http?.close(); await f.cleanup(); }
   });
 
-  it("human-disable revokes actors through the same identity without invalidation notifications", async () => {
+  it("account.disable revokes actors through the same identity without invalidation notifications", async () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
-      const human = await f.composition.execute({ command: "auth-provider", action: "human-create" }) as { principal: { id: string } };
+      const human = { principal: { id: await f.run(() => seedHuman(f.store)) } };
       await f.command("enroll", enrollment, human.principal.id); http = await f.listen(); await http.client.authenticated();
       const retained = await actor(f, http.client);
       expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: { kind: "human" } });
-      await f.composition.execute({ command: "auth-provider", action: "human-disable", principalId: human.principal.id });
+      await expect(f.composition.execute({ command: "auth-provider", action: "human-disable", principalId: human.principal.id })).rejects.toMatchObject({ code: "invalid_input" });
+      expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: { kind: "human" } });
+      await f.run(() => disableSeededAccount(f.store, human.principal.id));
       await expect(f.app.describeIdentity(retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect(await http.client.session()).toMatchObject({ status: 200, body: { authenticated: false } });
     } finally { await http?.close(); await f.cleanup(); }
@@ -224,7 +226,7 @@ describe("production shared provider composition", () => {
       await f.command("enroll");
       const execution = f.activeRuntime().browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, {
         method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-worktree-control-client-ip": `198.18.3.${peerSequence++}` },
-        body: JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }),
+        body: JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }),
       }));
       // An accepted result whose listener never publishes a cookie or calls discard.
       await execution.result; await execution.settled;

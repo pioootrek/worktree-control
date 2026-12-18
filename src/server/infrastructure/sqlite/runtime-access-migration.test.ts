@@ -1,4 +1,5 @@
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -10,6 +11,8 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { finishBackupHandoff } from "@/server/modules/backups";
 import { IdentityService } from "@/server/modules/identity";
 import { leaseTokenHash } from "@/server/modules/lifecycle";
+import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
+import type { RuntimeCredentialScope } from "@/shared/contracts/runtime-access";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
@@ -23,17 +26,17 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "runtime-access-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const ownerToken = identity.bootstrapOwnerSession().token;
-  const owner = identity.authenticateBearer(ownerToken);
+  // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
+  const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
+  const owner = LEGACY_INSTALLATION_ACTOR;
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3501, executable: "pnpm", args: ["run", "dev"] });
-  const agent = identity.createAgent(owner);
+  const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
   const generic = identity.issueAgentToken({ principalId: agent.id, label: "generic" }, owner).token;
   const lease = store.acquireReservation({
     projectId: project.id, worktreePath: "/code/kept", kind: "agent", owner: "agent:mcp:legacy", reason: "legacy",
     ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("legacy-secret"), idempotencyKey: "legacy",
   });
-  return { root, path, store, identity, owner, ownerToken, project, agent, generic, lease };
+  return { root, path, store, identity, owner, project, agent, generic, lease };
 }
 
 /** Recreates the exact version-35 shape: no runtime tables and no lease binding columns. */
@@ -106,10 +109,18 @@ describe("runtime access migration 36", () => {
   it("restores scope rows without reviving the credentials a full restore revokes", async () => {
     const f = fixture();
     const backup = join(f.root, "backup");
-    let scopedToken = "";
+    let scopedToken = "", sponsorId = "", scopes: RuntimeCredentialScope[] = [];
     try {
-      f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 }, f.owner);
-      scopedToken = f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] }, f.owner).token;
+      // No product path issues a delegation or a scoped credential since D3-1a (the runtime administration refuses every
+      // caller, the installation included) and no owner exists from step 57: these are synthetic rows written through the
+      // store's compare-and-swap and scoped issuance writers, sponsored by an active human account.
+      const authority = syntheticRuntimeAuthority(f.store);
+      sponsorId = authority.sponsor.id;
+      authority.delegate({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 });
+      const issued = authority.issue({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] });
+      scopedToken = issued.token; scopes = issued.scopes;
+      // Positive control: before the backup the credential authenticates and its scope authorizes, so the denials below come from the restore.
+      expect(() => f.identity.authorizeRuntime(f.identity.authenticateBearer(scopedToken), f.project.id, "projects:read")).not.toThrow();
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");
@@ -119,11 +130,11 @@ describe("runtime access migration 36", () => {
     try {
       expect(()=>finishBackupHandoff(path, { authentication: restored.getAuthenticationPolicy() } as unknown as Parameters<typeof finishBackupHandoff>[1], restored)).toThrow(/security_fence/);
       const identity = new IdentityService(restored, undefined, undefined, undefined, undefined, restored);
-      expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)?.actions).toEqual(["projects:read"]);
+      expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
       expect(() => identity.authenticateBearer(scopedToken)).toThrow();
       // Even a forged actor for the surviving scope row is denied: its credential is revoked.
       const credentialId = scopedToken.split("_")[1]!;
-      expect(restored.listRuntimeCredentialScopes(credentialId)).toHaveLength(1);
+      expect(restored.listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
       expect(() => identity.authorizeRuntime({ principalId: f.agent.id, principalKind: "agent", credentialId, authenticationMethod: "agent_token" },
         f.project.id, "projects:read")).toThrow();
     } finally { restored.close(); }

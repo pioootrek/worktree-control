@@ -1,14 +1,15 @@
 // test-tier: heavy (durable SQLite migrations)
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner, seedLegacyOwnerKnowledge, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SecurityFence, SecurityFenceError, securityFenceRoot } from "./security-fence";
 import { maintainSqliteSecurityFence, quarantineAuthority } from "./security-maintenance";
@@ -22,16 +23,17 @@ import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { canonicalJson, normaliseUpgradeDecisions, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan } from "./upgrade-plan";
 import {
-  AUTHORITY_ACT_DOMAIN, AUTHORITY_KEPT, AUTHORITY_OWNER_LIMIT, AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, GRANT_ADMIN, normaliseAuthorityDecisions, proposeAuthority, RELEASE_RUNNING_WORK,
-  RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
+  AUTHORITY_ACT_DOMAIN, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
+  normaliseAuthorityDecisions, proposeAuthority, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER, RELEASE_RUNNING_WORK, RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
 } from "./authority-upgrade-acts";
 import { CREDENTIAL_KINDS, INSTANT_CHARACTERS, OLD_GRANT_TABLES, resetInstant, REVISED_GRANT_TABLES } from "./authority-reset";
 import { exact, plain } from "./fixtures/exact-rows";
-import { openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
+import { createFencedAt49, openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
 import { emptyTelemetry } from "../../modules/verification";
 import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
+import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -145,11 +147,14 @@ interface Ids {
 }
 /**
  * A schema-49 installation with authority of every old kind, built through
- * the product's write paths (owner session, agents and tokens, a worker and
- * its token, a human account; Knowledge grants and role bindings; runtime
- * delegations, a scoped credential and a membership; remote principal and
- * worker grants; reservations; remote requests), some already revoked or
- * released, all with historical times. Raw rows only where no product path
+ * the product's write paths (agent and worker tokens, a worker, a human
+ * account; agent Knowledge grants and role bindings; a runtime membership;
+ * remote principal and worker grants; reservations; remote requests), some
+ * already revoked or released, all with historical times. What only the
+ * retired owner session wrote comes from the test-only legacy seed (the owner,
+ * its session, agents) or the store's own writers with the owner as author
+ * (its Knowledge grant and manager role; the owner-sponsored runtime
+ * delegations and the scoped credential). Raw rows only where no product path
  * writes them: remote attempts in arbitrary phases, test runs with their
  * requesters, and the authentication provider's tables.
  */
@@ -158,15 +163,17 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
   const store = openStoreAt49(paths.databasePath);
   const ids = {} as Ids;
   try {
-    const identity = new IdentityService(store, () => PAST, undefined, undefined, { isCurrentInstallationActor: () => true }, store);
+    const identity = new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION, store);
     const registrationA = store.addProject({ name: "alpha", repositoryPath: "/code/alpha", port: 4801, executable: "node", args: [] }).id;
     const registrationB = store.addProject({ name: "beta", repositoryPath: "/code/beta", port: 4802, executable: "node", args: [] }).id;
     const registrationC = store.addProject({ name: "gamma", repositoryPath: "/code/gamma", port: 4803, executable: "node", args: [] }).id;
     Object.assign(ids, { registrationA, registrationB, registrationC });
     if (options.owner === false) return { paths, ids };
-    const bootstrapped = identity.bootstrapOwnerSession();
-    const owner: AuthenticatedPrincipal = identity.authenticateBearer(bootstrapped.token);
-    const agent = identity.createAgent(owner).id, agentB = identity.createAgent(owner).id;
+    // The owner and its session as the removed bootstrap wrote them (the test-only legacy seed: no product writer creates
+    // them since D3-1a); the administration that remains is the installation actor's, as the owner session's once was.
+    const bootstrapped = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
+    const owner: AuthenticatedPrincipal = LEGACY_INSTALLATION_ACTOR;
+    const agent = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId), agentB = seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId);
     const activeAgentToken = identity.issueAgentToken({ principalId: agent, label: "active" }, owner).credential.id;
     const revokedAgentToken = identity.issueAgentToken({ principalId: agent, label: "revoked" }, owner).credential.id;
     identity.revokeCredential(revokedAgentToken, owner);
@@ -174,18 +181,26 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     const workerToken = identity.issueWorkerToken({ principalId: workerPrincipal, label: "worker" }, owner).credential.id;
     store.saveRemoteWorker({ id: "worker-a", principalId: workerPrincipal, name: "Worker A", status: "active", lastContactAt: null }, "fixture");
     store.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
-    // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked).
-    const knowledge = identity.createKnowledgeProject({ name: "Knowledge" }, owner).id;
-    for (const principalId of [bootstrapped.principalId, agent, agentB]) identity.setKnowledgeGrant({ principalId, projectId: knowledge, permissions: ["knowledge:read", "knowledge:write"] }, owner);
-    identity.setKnowledgeRole({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", expectedRevision: 0 }, owner);
+    // Knowledge: grants of the owner and both agents (one revoked), role bindings (one revoked). The owner's grant and
+    // manager role are written as the owner-session administration wrote them (the service grants to agents only now).
+    const knowledge = seedLegacyOwnerKnowledge(store, bootstrapped.principalId, { name: "Knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST }).id;
+    for (const principalId of [agent, agentB]) identity.setKnowledgeGrant({ principalId, projectId: knowledge, permissions: ["knowledge:read", "knowledge:write"] }, owner);
+    expect(store.saveKnowledgeRoleBinding({ principalId: bootstrapped.principalId, projectId: knowledge, role: "manager", revision: 1, updatedAt: PAST, revokedAt: null }, 0, bootstrapped.principalId)).toBe(true);
     identity.setKnowledgeRole({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 }, owner);
     identity.revokeKnowledgeRole({ principalId: agentB, projectId: knowledge, expectedRevision: 1 }, owner);
     identity.revokeKnowledgeGrant(agentB, knowledge, owner);
-    // Runtime: delegations (one revoked), a scoped credential naming registration A, a human membership.
-    identity.setRuntimeDelegation({ principalId: agent, projectId: registrationA, actions: ["projects:read", "claims:manage"], expectedRevision: 0 }, owner);
-    identity.setRuntimeDelegation({ principalId: agent, projectId: registrationB, actions: ["projects:read"], expectedRevision: 0 }, owner);
-    identity.revokeRuntimeDelegation({ principalId: agent, projectId: registrationB, expectedRevision: 1 }, owner);
-    const scopedToken = identity.issueRuntimeCredential({ principalId: agent, label: "scoped", projects: [{ projectId: registrationA, actions: ["projects:read"] }] }, owner).credential.id;
+    // Runtime: delegations (one revoked), a scoped credential naming registration A, a human membership. The owner session
+    // sponsored and wrote the delegations and the scoped credential; no product path issues them since D3-1a (the runtime
+    // administration refuses every caller, the installation included), so they are the store's own compare-and-swap and
+    // scoped issuance writers with the owner as sponsor and author, at the historical time, as the old builds wrote them.
+    const delegate = (projectId: string, actions: RuntimeDelegation["actions"], revision: number, revokedAt: string | null = null) => expect(store.saveRuntimeDelegation(
+      { principalId: agent, projectId, sponsorId: bootstrapped.principalId, actions, revision, expiresAt: null, updatedAt: PAST, revokedAt }, revision - 1, bootstrapped.principalId)).toBe(true);
+    delegate(registrationA, ["projects:read", "claims:manage"], 1);
+    delegate(registrationB, ["projects:read"], 1);
+    delegate(registrationB, ["projects:read"], 2, PAST);
+    const scopedToken = randomUUID(), scopedBearer = `wts_${scopedToken}_${randomBytes(32).toString("hex")}`;
+    store.issueScopedCredential({ id: scopedToken, principalId: agent, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedToken}`, verifierHash: sha(scopedBearer),
+      status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, [{ credentialId: scopedToken, projectId: registrationA, actions: ["projects:read"], createdAt: PAST }], bootstrapped.principalId);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationA }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", PAST);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, expectedRevision: 1 }, "fixture", PAST);
@@ -235,7 +250,7 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     }
     vi.useRealTimers();
     Object.assign(ids, { owner: bootstrapped.principalId, agent, agentB, worker: "worker-a", workerPrincipal, human: "human-a", knowledge, remote: "remote-a",
-      activeAgentToken, revokedAgentToken, scopedToken, workerToken, ownerSession: bootstrapped.credential.id });
+      activeAgentToken, revokedAgentToken, scopedToken, workerToken, ownerSession: bootstrapped.credentialId });
   } finally { store.close(); }
   tamper(paths, database => {
     const attempts = ["assigned", "preparing", "running", "succeeded", "failed", "cancel_requested", "cancelled", "uncertain"];
@@ -510,6 +525,144 @@ describe("authority acts: the admin rule", () => {
       expect(grantsOf(database)).toEqual([{ account_id: "owner-a", role: "admin", scope_kind: "installation", project_id: null, granted_at: PAST }]);
     } finally { database.close(); }
   });
+});
+
+describe("authority acts: the operator's lines by target", () => {
+  /** A fixed review: every count distinct where a line prints it, so a swapped or dropped value changes the text. */
+  const fixedReview = (owners: AuthorityReview["owners"], admin: AuthorityReview["admin"]): AuthorityReview => ({
+    grantTables: OLD_GRANT_TABLES.map(table => ({ table, rows: 2, alreadyRevoked: 1, revokes: 1, revisionAdvances: REVISED_GRANT_TABLES.includes(table) })),
+    credentialScopes: { rows: 1, inert: 1, credentials: { before: { active: 1, revoked: 0, missing: 0 }, after: { active: 0, revoked: 1, missing: 0 } } },
+    credentials: [
+      { kind: "agent_token", active: 2, revoked: 1, revokedWithoutTime: 0, revokes: 2 },
+      { kind: "owner_session", active: 1, revoked: 0, revokedWithoutTime: 0, revokes: 1 },
+      { kind: "worker_token", active: 0, revoked: 1, revokedWithoutTime: 1, revokes: 0 },
+    ],
+    reservations: { active: 3, released: 1, releases: 3 },
+    remoteRequests: { phases: { pending: 1, assigned: 1, completed: 1, cancelled: 1 }, cancels: 2 },
+    remoteAttempts: { phases: { assigned: 1, preparing: 1, running: 1, succeeded: 1, failed: 1, cancel_requested: 1, cancelled: 1, uncertain: 1 }, cancels: 3 },
+    testRuns: { queued: 1, running: 1, unfinishedSummaries: 1, interrupts: 3, trimmed: 3 },
+    owners, admin,
+  });
+  const resetActs: UpgradeAct[] = [
+    { kind: REVOKE_OLD_GRANTS, payload: RESET_PAYLOADS[REVOKE_OLD_GRANTS] },
+    { kind: REVOKE_CREDENTIALS, payload: RESET_PAYLOADS[REVOKE_CREDENTIALS] },
+    { kind: RELEASE_RUNNING_WORK, payload: RESET_PAYLOADS[RELEASE_RUNNING_WORK] },
+  ];
+  const GRANTED = fixedReview([{ id: "owner-a", status: "active" }], { decision: "grant", accountId: "owner-a" });
+  const GRANTED_ACTS: UpgradeAct[] = [...resetActs, { kind: GRANT_ADMIN, payload: { accountId: "owner-a" } }];
+  const NONE = fixedReview([], { decision: "none", reason: "no_owner" });
+  /** The lines every target prints alike, around the credential, owner, admin and kept lines; written out, not built from the module's constants. */
+  const lines = (reissue: string, owners: string, admin: string, kept: string) => [
+    "This upgrade is one-way: it revokes every right and credential of the old authorization model, and nothing revoked here can be revived.",
+    "Revoke knowledge_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Revoke knowledge_role_bindings: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke runtime_delegations: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke runtime_human_memberships: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke remote_principal_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Revoke remote_worker_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Credential scopes: 1 row(s) stay as inert rows; they name 1 credential(s) (before: 1 active, 0 revoked; after: 0 active, 1 revoked).",
+    "Revoke every one of the agent tokens: 2 active, revoked by this plan; 1 already revoked.",
+    "Revoke every one of the owner-session credentials: 1 active, revoked by this plan; 0 already revoked.",
+    "Revoke every one of the worker tokens: 0 active, revoked by this plan; 1 already revoked (1 without a revocation time, which this plan sets).",
+    reissue,
+    "Running work is interrupted: 3 active claim(s) or reservation(s) released (1 already released); 2 remote request(s) cancelled (pending 1, assigned 1); 3 remote attempt(s) set to cancel_requested (assigned 1, preparing 1, running 1).",
+    "Test runs: 3 interrupted (1 queued, 1 running, 1 with an unfinished summary); history trimming then deletes 3 old run(s).",
+    "Attribution and history stay. Interrupting work here does not prove that a remote process stopped.",
+    owners,
+    admin,
+    "Rights must be granted again: no old grant, role binding, delegation, membership or worker binding is carried over or rebuilt.",
+    kept,
+  ];
+  const HISTORICAL_REISSUE = "Every listed token stops working: agents, workers and owner sessions must be issued new credentials.";
+  const HISTORICAL_KEPT = "Kept unchanged: the installation token, the authentication mode, accounts, passwords, factors and history.";
+  const HISTORICAL_GRANTED = lines(HISTORICAL_REISSUE, "Owner principals: owner-a (active).", "Grant admin on the installation to owner account owner-a.", HISTORICAL_KEPT);
+  const HISTORICAL_NONE = lines(HISTORICAL_REISSUE, "Owner principals: none.", "No account will hold admin after the upgrade: no principal of kind owner exists. The first admin is created later by the local operator.", HISTORICAL_KEPT);
+  const CONVERTED_REISSUE = "Every listed token stops working: agents and workers must be issued new credentials. Owner sessions are never issued again: a former owner signs in as a human account through the authentication provider.";
+  const CONVERTED_KEPT = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
+    + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+  const NO_GRANT = "No operation of this release grants admin: an installation without an admin keeps none until a later release adds admin grants.";
+
+  it.each([52, 53, 54, 55, 56])("prints exactly the historical lines at target %s", target => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(HISTORICAL_GRANTED);
+    expect(describeAuthority(resetActs, NONE, target)).toEqual(HISTORICAL_NONE);
+  });
+
+  it("prints the historical lines without a target", () => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED)).toEqual(HISTORICAL_GRANTED);
+    expect(describeAuthority(resetActs, NONE)).toEqual(HISTORICAL_NONE);
+  });
+
+  it.each([57, 58])("at target %s names the admin as the converted human account, promises no first admin and no longer keeps accounts unchanged", target => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: owner-a (active).",
+      "Grant admin on the installation to account owner-a, the single active owner principal, which this upgrade converts to a human account.", CONVERTED_KEPT));
+    expect(describeAuthority(resetActs, NONE, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: none.",
+      `No account will hold admin after the upgrade: no principal of kind owner exists. ${NO_GRANT}`, CONVERTED_KEPT));
+    for (const [owners, reason] of [
+      [[{ id: "owner-a", status: "revoked" }], "the only owner principal is not active"],
+      [[{ id: "owner-a", status: "active" }, { id: "owner-b", status: "revoked" }], "more than one principal of kind owner exists"],
+    ] as const) {
+      const text = describeAuthority(resetActs, fixedReview([...owners], { decision: "none", reason: owners.length === 1 ? "owner_not_active" : "several_owners" }), target);
+      expect(text).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
+      expect(text.join("\n")).not.toMatch(/first admin|local operator|Grant admin/);
+    }
+  });
+
+  it("keeps the exported constants equal to the written-out lines", () => {
+    expect([REISSUE_CREDENTIALS, AUTHORITY_KEPT, REISSUE_CREDENTIALS_RETIRED_OWNER, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT])
+      .toEqual([HISTORICAL_REISSUE, HISTORICAL_KEPT, CONVERTED_REISSUE, CONVERTED_KEPT, NO_GRANT]);
+  });
+
+  type Owner = { id: string; status: "active" | "revoked" };
+  /** A fenced released 49 with the given owners, a human beside them and the installation principal; synthetic only. */
+  const ownersAt49 = (owners: readonly Owner[]) => {
+    const paths = resolveAppPaths(join(temporary(), "data"));
+    createFencedAt49(paths.databasePath);
+    tamper(paths, database => database.exec(`INSERT OR IGNORE INTO remote_principals(id,kind,status) VALUES('installation','installation','active');
+      INSERT INTO remote_principals(id,kind,status) VALUES ${[...owners.map(owner => `('${owner.id}','owner','${owner.status}')`), "('human-1','human','active')"].join(",")};`));
+    return paths;
+  };
+  const kindsOf = (paths: AppPaths) => read(paths, database => database.prepare("SELECT id,kind,status FROM remote_principals WHERE id IN ('owner-1','owner-2','human-1') ORDER BY id").all());
+
+  it("in the composed review at 57 names the sole active owner's grant as the converted human account and agrees with the account lines and the outcome", async () => {
+    const paths = ownersAt49([{ id: "owner-1", status: "active" }]);
+    const inspection = inspectSqliteUpgrade(paths, 57);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(review(inspection).admin).toEqual({ decision: "grant", accountId: "owner-1" });
+    const acts = inspection.acts!;
+    expect(acts).toContain("Grant admin on the installation to account owner-1, the single active owner principal, which this upgrade converts to a human account.");
+    expect(acts).toContain(CONVERTED_KEPT);
+    expect(acts).toContain(CONVERTED_REISSUE);
+    expect(acts).not.toContain(HISTORICAL_KEPT);
+    expect(acts).not.toContain("Grant admin on the installation to owner account owner-1.");
+    expect(acts.join("\n")).not.toMatch(/first admin|No account will hold admin/);
+    // The account domain states the same conversion and the same single grant.
+    expect(acts.some(line => line.startsWith("Convert every owner principal to an ordinary human account") && line.endsWith(": owner-1 (active)."))).toBe(true);
+    expect(acts).toContain("The single active former owner owner-1 holds the installation admin grant this plan writes.");
+    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), 57);
+    read(paths, database => expect(grantsOf(database)).toEqual([expect.objectContaining({ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null })]));
+    expect(kindsOf(paths)).toEqual([{ id: "human-1", kind: "human", status: "active" }, { id: "owner-1", kind: "human", status: "active" }]);
+  }, 30_000);
+
+  it.each([
+    ["no owner", [], "no principal of kind owner exists"],
+    ["one revoked owner", [{ id: "owner-1", status: "revoked" }], "the only owner principal is not active"],
+    ["several owners, one active", [{ id: "owner-2", status: "active" }, { id: "owner-1", status: "revoked" }], "more than one principal of kind owner exists"],
+  ] as const)("in the composed review at 57 with %s grants nothing and names no grant command", async (_name, owners, reason) => {
+    const paths = ownersAt49(owners);
+    const inspection = inspectSqliteUpgrade(paths, 57);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(review(inspection).admin.decision).toBe("none");
+    expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
+    const acts = inspection.acts!;
+    expect(acts).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
+    expect(acts).toContain(CONVERTED_KEPT);
+    expect(acts).not.toContain(HISTORICAL_KEPT);
+    expect(acts.join("\n")).not.toMatch(/first admin is created|creates the first admin|Grant admin on the installation/);
+    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), 57);
+    read(paths, database => expect(grantsOf(database)).toEqual([]));
+    const converted = [...(owners as readonly Owner[])].sort((a, b) => a.id < b.id ? -1 : 1).map(owner => ({ id: owner.id, kind: "human", status: owner.status }));
+    expect(kindsOf(paths)).toEqual([{ id: "human-1", kind: "human", status: "active" }, ...converted]);
+  }, 30_000);
 });
 
 describe("authority acts: the same reset as the quarantine", () => {
@@ -964,10 +1117,44 @@ describe("authority acts: stops write no plan and change nothing", () => {
 
 /** The reviewers' scenario: the only owner, active, whose ID is stored as the bytes 6f 80 (text, not UTF-8). */
 const INVALID_OWNER = "INSERT INTO remote_principals(id,kind,status) VALUES(CAST(x'6f80' AS TEXT),'owner','active')";
+/**
+ * A raw write outside any owner, with no witness confirmed for the result. The
+ * fence's owner identity reads each owner ID exactly or not at all, so no
+ * witness can be confirmed for an owner stored as invalid UTF-8 (`tamper`
+ * refuses): the fence trusts nothing, and the upgrade's own refusal of the ID
+ * is reached only by its pass called directly.
+ */
+const corrupt = (paths: AppPaths, operation: (database: Database.Database) => void) => {
+  const database = unmanagedFixtureDatabase(paths.databasePath);
+  try { operation(database); } finally { database.close(); }
+};
+const ownerRowid = (database: Database.Database) => database.prepare("SELECT rowid FROM remote_principals WHERE kind='owner'").pluck().get() as number;
+/** The refusal of such an ID: one finding naming the row by its rowid, no stored byte in it. */
+const unreadable = (rowid: number) => ({ count: 1, truncated: false, findings: [{ table: "remote_principals", id: `rowid ${rowid}`, problem: "id is not valid UTF-8 text" }] });
+/**
+ * Inspect and apply at 52 of a database whose owner the fence cannot read: inspect reports it fenced with no plan or
+ * review, apply with the genuine plan is refused at recognition, before the plan is read or a backup taken, and
+ * nothing changes (the database, its WAL, the witness and the plan file in place).
+ */
+async function fencedAt52(paths: AppPaths, planHash: string) {
+  const before = files(paths), calls: string[] = [];
+  expect(JSON.parse(before.plan).sha256).toBe(planHash);
+  const inspected = inspect(paths);
+  expect(inspected).toMatchObject({ state: "fenced", nextStep: "auth fence resume", schemaVersion: 49, target: TARGET });
+  for (const key of ["plan", "planHash", "acts", "review", "decisions", "projectIds"]) expect(inspected).not.toHaveProperty(key);
+  expect(files(paths)).toEqual(before);
+  const refusal = await failure(() => apply(paths, planHash, backups(paths, calls)));
+  expect(refusal).toEqual({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: "auth fence resume", committed: false, state: "fenced", details: undefined });
+  expect(calls).toEqual([]);
+  expect(files(paths)).toEqual(before);
+  read(paths, database => expect(database.prepare("SELECT max(version) FROM schema_migrations").pluck().get()).toBe(49));
+}
 describe("authority acts: identifiers that do not read back exactly", () => {
-  it("refuses an owner stored as CAST(x'6f80' AS TEXT) at inspect: no plan, nothing written, and the pass itself proposes nothing", async () => {
+  it("refuses an owner stored as CAST(x'6f80' AS TEXT): fenced at inspect and apply with nothing written, and the pass itself refuses the ID by its rowid", async () => {
     const { paths } = authorityWorld({ owner: false });
-    tamper(paths, database => database.exec(INVALID_OWNER));
+    const genuine = inspect(paths);
+    expect(genuine.state).toBe("upgrade_needed");
+    corrupt(paths, database => database.exec(INVALID_OWNER));
     read(paths, database => {
       // What the plan would have granted: the string read back, whose UTF-8 is other bytes and names no principal.
       const row = database.prepare("SELECT id,hex(id) AS bytes FROM remote_principals WHERE kind='owner'").get() as { id: string; bytes: string };
@@ -975,16 +1162,12 @@ describe("authority acts: identifiers that do not read back exactly", () => {
       expect(Buffer.from(row.id, "utf8").toString("hex")).toBe("6fefbfbd");
       expect(database.prepare("SELECT count(*) FROM remote_principals WHERE id=?").pluck().get(row.id)).toBe(0);
     });
-    const before = files(paths);
-    const refusal = await failure(() => inspect(paths));
-    expect(refusal).toMatchObject({ name: "UpgradeError", code: "upgrade_authority_malformed", nextStep: "upgrade inspect", committed: false });
-    expect(refusal.details).toEqual({ count: 1, truncated: false, findings: [{ table: "remote_principals", id: BY_ROWID, problem: "id is not valid UTF-8 text" }] });
-    expect(files(paths)).toEqual(before);
-    expect(before.plan).toBe("missing");
+    await fencedAt52(paths, genuine.planHash!);
     const database = unmanagedFixtureDatabase(copy(paths));
     try {
       const context = { schemaVersion: 49, source: 49, target: TARGET };
-      expect(() => proposeAuthority(database, context, {}, null, true)).toThrowError(expect.objectContaining({ code: "upgrade_authority_malformed" }));
+      expect(await failure(() => proposeAuthority(database, context, {}, null, true))).toEqual({
+        name: "UpgradeError", code: "upgrade_authority_malformed", nextStep: "upgrade inspect", committed: false, state: undefined, details: unreadable(ownerRowid(database)) });
       // The same spelling stored as its own UTF-8 reads back exactly, and is the account granted.
       database.prepare("UPDATE remote_principals SET id=? WHERE kind='owner'").run("o\uFFFD");
       const proposal = proposeAuthority(database, context, {}, null, true);
@@ -993,38 +1176,46 @@ describe("authority acts: identifiers that do not read back exactly", () => {
     } finally { database.close(); }
   });
 
-  it("refuses a plan written before such an owner appears, at the validation before the backup, with nothing changed", async () => {
+  it("refuses a plan written before such an owner appears: fenced at apply with nothing changed, and the validation before the backup refuses it by the owner's rowid", async () => {
     const { paths } = authorityWorld({ owner: false });
-    const genuine = inspect(paths).plan!;
-    expect(genuine.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
-    tamper(paths, database => database.exec(INVALID_OWNER));
-    const payload = { ...genuine, base: maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, TARGET).preflight };
-    const hash = sha(canonicalJson(payload));
-    writeFileSync(planFile(paths), JSON.stringify({ payload, sha256: hash }), { mode: 0o600 });
-    const before = files(paths), calls: string[] = [];
-    const refusal = await failure(() => apply(paths, hash, backups(paths, calls)));
-    expect(refusal).toMatchObject({ code: "upgrade_plan_unproposed", nextStep: "upgrade inspect", committed: false,
-      details: { findings: [{ table: "remote_principals", id: BY_ROWID, problem: "id is not valid UTF-8 text" }] } });
-    expect(calls).toEqual([]);
-    expect(files(paths)).toEqual(before);
+    const genuine = inspect(paths);
+    expect(genuine.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
+    // The control: the same validation accepts the plan on the database it was written for.
+    const control = unmanagedFixtureDatabase(copy(paths));
+    try { expect(() => validateUpgradeProposal(control, genuine.plan!, 49)).not.toThrow(); } finally { control.close(); }
+    corrupt(paths, database => database.exec(INVALID_OWNER));
+    await fencedAt52(paths, genuine.planHash!);
+    // The validation apply runs at the source before the backup, reached only on a trusted fence, called directly.
+    const database = unmanagedFixtureDatabase(copy(paths));
+    try {
+      expect(await failure(() => validateUpgradeProposal(database, genuine.plan!, 49))).toEqual({
+        name: "UpgradeError", code: "upgrade_plan_unproposed", nextStep: "upgrade inspect", committed: false, state: undefined, details: unreadable(ownerRowid(database)) });
+    } finally { database.close(); }
   });
 
   it("refuses an owner with credentials and grants whose ID no longer reads back in its own pass (ownership's foreign-key validation refuses it first)", async () => {
     const { paths, ids } = authorityWorld();
+    const genuine = inspect(paths);
+    expect(genuine.state).toBe("upgrade_needed");
+    const append = (database: Database.Database) => {
+      database.pragma("foreign_keys = OFF");
+      database.prepare("UPDATE remote_principals SET id=CAST(CAST(id AS BLOB) || x'80' AS TEXT) WHERE id=?").run(ids.owner);
+    };
     const database = unmanagedFixtureDatabase(copy(paths));
     try {
-      database.pragma("foreign_keys = OFF");
-      database.prepare("UPDATE remote_principals SET id=CAST(CAST(id AS BLOB) || x'80' AS TEXT) WHERE id=?").run(ids.owner);
+      append(database);
       expect(database.prepare("PRAGMA foreign_key_check").all()).not.toEqual([]);
-      expect(() => proposeAuthority(database, { schemaVersion: 49, source: 49, target: TARGET }, {}, null, true)).toThrowError(expect.objectContaining({
-        code: "upgrade_authority_malformed", details: expect.objectContaining({ findings: [{ table: "remote_principals", id: BY_ROWID, problem: "id is not valid UTF-8 text" }] }) }));
+      expect(await failure(() => proposeAuthority(database, { schemaVersion: 49, source: 49, target: TARGET }, {}, null, true))).toEqual({
+        name: "UpgradeError", code: "upgrade_authority_malformed", nextStep: "upgrade inspect", committed: false, state: undefined, details: unreadable(ownerRowid(database)) });
     } finally { database.close(); }
-    tamper(paths, database => {
-      database.pragma("foreign_keys = OFF");
-      database.prepare("UPDATE remote_principals SET id=CAST(CAST(id AS BLOB) || x'80' AS TEXT) WHERE id=?").run(ids.owner);
-    });
-    const before = files(paths);
+    corrupt(paths, append);
+    const before = files(paths), calls: string[] = [];
+    expect(JSON.parse(before.plan).sha256).toBe(genuine.planHash);
+    // The opening's validation runs before the fence's verdict: inspect and apply both stop there, with no backup.
     expect(() => inspect(paths)).toThrow(/foreign key check failed/);
+    expect(files(paths)).toEqual(before);
+    await expect(apply(paths, genuine.planHash!, backups(paths, calls))).rejects.toThrow(/foreign key check failed/);
+    expect(calls).toEqual([]);
     expect(files(paths)).toEqual(before);
   });
 

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeAttachmentService, executeHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./index";
@@ -44,15 +45,18 @@ describe("attachment publication process interruption", () => {
       if(!status.trusted)await resumeFixtureSecurity(databasePath);
       const store = new SqliteStateStore(databasePath);
       try {
-        const identity = new IdentityService(store);
-        if(!status.trusted)expect(()=>identity.authenticateBearer(metadata.token)).toThrow();
-        const owner=identity.authenticateBearer(status.trusted?metadata.token:identity.recoverOwnerSession().token);
+        const authentication = new AuthenticationService(store), identity = new IdentityService(store, undefined, undefined, undefined, authentication);
+        // The quarantine removed the restored installation token; only the
+        // explicit protected issuance of a fresh one restores authority.
+        if(!status.trusted)expect(authentication.authenticateInstallation(metadata.token)).toBeNull();
+        const installation=authentication.authenticateInstallation(status.trusted?metadata.token:authentication.generateToken("fixture").token)!;
+        expect(installation).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
         const target = operation === "hub" ? "imported" : metadata.projectId;
         expect(store.exportKnowledgeProject(target)?.attachments ?? []).toHaveLength(0);
         const bytes = Buffer.from("process interruption attachment");
-        if (operation === "upload") new KnowledgeAttachmentService(store, identity, directory).upload(target, "task", metadata.taskId, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, owner);
-        if (operation === "hub") executeHubImport(store, identity, owner, { plan: JSON.parse(readFileSync(join(root, "plan.json"), "utf8")) as HubImportPlan, targetProjectId: target, targetProjectName: "Imported", attachmentDirectory: directory, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
-        if (operation === "project") importKnowledgeProject(store, identity, join(root, "export"), directory, owner);
+        if (operation === "upload") new KnowledgeAttachmentService(store, identity, directory).upload(target, "task", metadata.taskId, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);
+        if (operation === "hub") executeHubImport(store, identity, installation, { plan: JSON.parse(readFileSync(join(root, "plan.json"), "utf8")) as HubImportPlan, targetProjectId: target, targetProjectName: "Imported", attachmentDirectory: directory, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
+        if (operation === "project") importKnowledgeProject(store, identity, join(root, "export"), directory, installation);
         expect(store.exportKnowledgeProject(target)?.attachments).toHaveLength(1);
         expect(readFileSync(path)).toEqual(bytes);
       } finally { store.close(); }

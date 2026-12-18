@@ -14,6 +14,7 @@ import { createMcpControllerServer, type McpControllerServer } from "../../mcp-h
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
 import { IdentityService } from "../../modules/identity";
 import type { ProcessManager } from "../../process-manager";
+import { syntheticRuntimeAuthority } from "../../scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "../../sqlite-store";
 
 // Real application service and SQLite reservations in a temporary directory,
@@ -112,7 +113,8 @@ describe("scoped agent claims", () => {
     const store = new SqliteStateStore(join(directory, "state.sqlite3"));
     cleanups.push(() => store.close());
     const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-    const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+    // Synthetic delegation and scoped credential sponsored by an active human account (no live issuer since D3-1a).
+    const authority = syntheticRuntimeAuthority(store);
     const project = store.addProject({ name: "Scoped", repositoryPath: "/code/scoped", port: 3292, executable: "pnpm", args: ["run", "dev"] });
     store.updateProjectEnvironment(project.id, { SECRET_VALUE: "env-sentinel" }, "test");
     const worktree: Worktree = { path: "/code/scoped", head: "abc", shortHead: "abc", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
@@ -126,9 +128,9 @@ describe("scoped agent claims", () => {
     const service = new ControlService(store, { list: vi.fn(async () => [worktree]) } as unknown as GitWorktreeReader, processes, undefined,
       { resolve: () => ({ preset: "node", executable: "pnpm", args: ["run", "dev"], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) },
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, identity);
-    const agent = identity.createAgent(owner);
-    identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], expectedRevision: 0 }, owner);
-    const issued = identity.issueRuntimeCredential({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"] }] }, owner);
+    const agent = authority.agent();
+    authority.delegate({ principalId: agent.id, projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], expectedRevision: 0 });
+    const issued = authority.issue({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"] }] });
     const diagnostics: Array<[string, Record<string, unknown> | undefined]> = [];
     const controller = createMcpControllerServer({ service, port: 0, accessToken: token, identity, sessionClock: clock, onDiagnostic: (message, details) => diagnostics.push([message, details]) });
     cleanups.push(() => controller.close());
@@ -168,7 +170,7 @@ describe("scoped agent claims", () => {
 
     clock.advance(10 * MINUTE); // authorized renewal
     await poll(() => store.getActiveReservation(project.id)?.expiresAt).toBe("2026-10-07T12:40:00.000Z");
-    identity.revokeRuntimeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: 1 }, owner);
+    authority.revokeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: 1 });
     await client.callTool({ name: "get_identity", arguments: {} }); // keep the session active: only authority stops renewal
     clock.advance(10 * MINUTE);
     await poll(() => diagnostics.some(([message]) => message === "mcp.claim_auto_renew_failed")).toBe(true);

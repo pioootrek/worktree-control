@@ -3,7 +3,7 @@ import { ProviderAdminError } from "../../modules/authentication";
 import { randomUUID } from "node:crypto";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError } from "../../controller-lock";
-import { SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "./security-fence";
+import { ownerContinuityOpeningFailure, ownerContinuityRefusal, SecurityFence, SecurityFenceBackupError, SecurityFenceError } from "./security-fence";
 import { OwnedSqliteDatabase } from "./owned-database";
 import { configureDurability, assertDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
@@ -195,7 +195,10 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
   let committed = false;
   let receipt: string | undefined;
   try {
-    owner = new OwnedSqliteDatabase(paths.databasePath, false, version);
+    // From target 57, step 57's `owner continuity` or `owner session` invariant refusing this opening
+    // (and only those, only here, before the requested action's status, backup, witness or write) names
+    // its own guidance; every other failure of the opening, and every later one, is reported as before.
+    try { owner = new OwnedSqliteDatabase(paths.databasePath, false, version); } catch (error) { throw ownerContinuityOpeningFailure(error, version); }
     const databasePath = owner.canonicalPath;
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);
     // The operator's inspection also names the witness's phase, the refusal and the recovery it needs, as
@@ -203,10 +206,15 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     // At a target from step 56 on it also names a principal already holding the reserved operator
     // ID (bounded, as the upgrade's refusal names it), which establish, resume and the upgrade
     // refuse: the field is present only then, so every other status keeps its shape.
+    // At a target from step 57 on an untrusted fence also names, as `ownerContinuity`, the bounded
+    // category of the versioned owner reader's own refusal, which establish and resume refuse
+    // until a reviewed migration resolves it; present only then, never with a stored value.
     if (command.action === "inspect") {
       const witness = SecurityFence.inspectWitness(databasePath, owner.database, owner.inspection.version, version);
       const collision = version >= OPERATOR_PRINCIPAL_VERSION ? operatorCollisionFindings(owner.database) : null;
-      return collision ? {...status, witness, operatorCollision: collision} : {...status, witness};
+      const inspected = collision ? {...status, witness, operatorCollision: collision} : {...status, witness};
+      const continuity = status.trusted ? null : ownerContinuityRefusal(owner.database, version);
+      return continuity ? {...inspected, ownerContinuity: {reason: continuity}} : inspected;
     }
     if (command.expect !== status.preflight) throw new SecurityFenceError("security_fence_preflight_changed");
     // No incomplete move or operation may be acknowledged by this path. An executing
@@ -222,7 +230,9 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
     if (status.trusted) { refuseCollision(); return {...status, changed:false}; }
     if (command.action === "establish" && !status.establishmentAllowed) throw new SecurityFenceError("security_fence_recovery_required");
     refuseCollision();
-    const ownerId=SecurityFence.assertOwnerContinuity(databasePath,owner.database);
+    // From target 57 a refusal of the versioned owner reader is its own error (the public code stays
+    // recovery required), before any backup, witness or write: no resume or establishment can succeed.
+    const ownerId=SecurityFence.assertOwnerContinuity(databasePath,owner.database,version);
     if (backup && command.action === "establish") {
       // The pre-establishment backup, before anything is written. A failure
       // leaves the database, its WAL and the absent witness as they were.

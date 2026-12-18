@@ -4,9 +4,9 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../../controller-lock";
-import { SecurityFence, securityFenceBinding } from "./security-fence";
+import { ownerContinuityRefusal, SecurityFence, securityFenceBinding } from "./security-fence";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError, UnfinishedRestoreError } from "./owned-database";
-import { assertDurability, configureDurability, validateDatabase } from "./database-validation";
+import { assertDurability, configureDurability, OwnerContinuityInvariantError, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { BACKUP_LIMITS, hashFile } from "./backup-validation";
@@ -16,12 +16,15 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
+import { OWNER_CONTINUITY_NEXT_STEP, UpgradeOwnerContinuityOpeningError } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
-import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { refuseOperatorCollision } from "./operator-upgrade-acts";
+import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
+import { refuseUnsupportedAccountIds } from "./account-upgrade-acts";
 
 /**
  * The explicit offline upgrade: `upgrade inspect` writes the plan the operator
@@ -118,18 +121,31 @@ function recognize(path: string, database: Database.Database, schemaVersion: num
  * `automatic` recovery: no pending restore, handoff or upgrade, the current
  * schema with a complete marker) needs that start, never the quarantine of
  * `auth fence resume`; every other fenced state keeps the explicit recovery.
- * The inspection is read-only and never throws.
+ *
+ * From target 57, a pre-fence or fenced database whose owner identity the
+ * versioned owner reader refuses (`ownerContinuityRefusal`) can be neither
+ * established nor resumed: its next step is {@link OWNER_CONTINUITY_NEXT_STEP}.
+ * A reserved-operator collision keeps its priority (inspect refuses it after
+ * recognition, and `auth fence resume` or `establish` refuses it first), as
+ * does a collision that cannot be checked. The state itself is the fence's.
+ * Both inspections are read-only and bounded, and never throw.
  */
 function fencedStep(path: string, database: Database.Database, schemaVersion: number, target: number, state: UpgradeState): UpgradeNextStep {
   if (state === "fenced" && SecurityFence.inspectWitness(path, database, schemaVersion, target).recovery === "automatic") return "start the controller";
+  if ((state === "pre_fence" || state === "fenced") && !collisionPossible(database, target) && ownerContinuityRefusal(database, target)) return OWNER_CONTINUITY_NEXT_STEP;
   return UPGRADE_NEXT_STEP[state];
+}
+/** Whether a reserved-operator collision exists at a target from step 56 on, or cannot be ruled out because the check failed. */
+function collisionPossible(database: Database.Database, target: number): boolean {
+  if (target < OPERATOR_PRINCIPAL_VERSION) return false;
+  try { return operatorCollision(database) !== null; } catch { return true; }
 }
 /**
  * The supported sources of an upgrade to step 53 or above are the released 49
  * and a database whose marker a quarantine or establishment set to pending. A
  * trusted database completed at an intermediate schema (from 50 to the one
  * below the target: 50 to 52 at target 53, 50 to 53 at target 54, 50 to 54 at
- * target 55, 50 to 55 at target 56) was built
+ * target 55, 50 to 55 at target 56, 50 to 56 at target 57) was built
  * by an unreleased integration build: it is disposable, and the target-only
  * mapping and authority acts must not run on it a second time. It is refused
  * here, after recognition and before any proposal, plan file or backup. An
@@ -149,7 +165,9 @@ function checkpoint(database: Database.Database): { installation: string; epoch:
  * on the database: nothing is recovered or normalised. An unfinished restore is
  * refused as `fenced`; `auth fence inspect` completes it (its ordinary ownership
  * recovers the restore) and reports the preflight for the resume that follows.
- * The caller releases.
+ * From target 57, step 57's `owner continuity` or `owner session` invariant
+ * refusing this opening is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
+ * opening, and every later one, is as it was. The caller releases.
  */
 function ownership(paths: AppPaths, target: number): { lock: ControllerLock; owner: OwnedSqliteDatabase } {
   let lock: ControllerLock;
@@ -161,6 +179,7 @@ function ownership(paths: AppPaths, target: number): { lock: ControllerLock; own
     lock.release();
     if (error instanceof ControllerAlreadyRunningError) throw new UpgradeError("upgrade_owner_running", "stop the controller");
     if (error instanceof UnfinishedRestoreError) throw new UpgradeError("upgrade_restore_unfinished", "auth fence inspect", false, "fenced");
+    if (target >= OWNER_CONTINUITY_VERSION && error instanceof OwnerContinuityInvariantError) throw new UpgradeOwnerContinuityOpeningError(error);
     throw error;
   }
 }
@@ -228,6 +247,8 @@ export function inspectSqliteUpgrade(paths: AppPaths, target?: number, decisions
     refuseIntermediate(status);
     // Step 56: a principal holding the reserved operator ID stops the plan before anything is proposed or written.
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
+    // Step 57: an account ID the account operations cannot use (an owner's included, which becomes a human account) stops the plan the same way.
+    if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
     const header = {
       kind: UPGRADE_PLAN_KIND, format: UPGRADE_PLAN_FORMAT, binding: securityFenceBinding(path), installation: checkpoint(owner.database).installation,
       base: status.preflight, source, target: version, steps: structuralSteps(source, version), decisions: normalised,
@@ -323,6 +344,7 @@ async function applyUpgrade(paths: AppPaths, expect: string, backup: UpgradeBack
     refuseIntermediate(status);
     // Before the plan, the backup or the witness: the same refusal as at inspect, nothing changed.
     if (version >= OPERATOR_PRINCIPAL_VERSION) refuseOperatorCollision(owner.database, status.state);
+    if (version >= OWNER_CONTINUITY_VERSION) refuseUnsupportedAccountIds(owner.database, status.state);
     try { SecurityFence.assertOwnerContinuity(path, owner.database); } catch { throw new UpgradeError("upgrade_owner_changed", "auth fence resume", false, "fenced"); }
     const { plan, hash } = readUpgradePlan(path);
     if (hash !== expect) throw new UpgradeError("upgrade_plan_mismatch", "upgrade inspect");

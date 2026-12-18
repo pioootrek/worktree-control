@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, JSONRPCRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
-import type { PublicOperationError } from "@/shared/contracts/operations";
+import { ACCOUNT_LIST_LIMIT, type PublicOperationError } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
@@ -25,12 +25,48 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
  * that is not a call of such a tool must still fit `bodyBytes`.
  */
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
+const ACCOUNT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
+const ACCOUNTS_NOTE = "Listed for full authority only. Account administration acts on better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
 /**
  * Explicit descriptors, sorted by operation ID and checked against
  * registry.idsOn("mcp") in conformance. The schema only advertises the input;
  * the registered operation's parse is the one validation on every transport.
+ *
+ * `fullAuthorityOnly` marks an `M†` tool (dispositions 3.11): it is listed and
+ * dispatched only for a caller whose witnessed session description has full
+ * authority. Any other caller sees no such tool, and a direct call of it gets
+ * the answer of an unknown tool; neither reaches the operation.
  */
 export const OPERATIONS_MCP_TOOLS = Object.freeze([
+  Object.freeze({
+    name: "account_create", operation: "account.create", fullAuthorityOnly: true as const,
+    description: `Create an active human or agent account with a new ID; it holds no token, role or enrollment. Requires installation accounts:manage and a fresh login; humans only. Without idempotencyKey, repeating an uncertain call can create a second account. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["kind"]),
+      properties: Object.freeze({
+        kind: Object.freeze({ type: "string" as const, enum: Object.freeze(["human", "agent"]) }),
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA,
+      }) }),
+  }),
+  Object.freeze({
+    name: "account_disable", operation: "account.disable", fullAuthorityOnly: true as const,
+    description: `Disable an account: revokes its tokens and reclaims its sessions. The last active admin is refused. Requires installation accounts:manage and a fresh login; humans only. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId"]),
+      properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
+  }),
+  Object.freeze({
+    name: "account_get", operation: "account.get", fullAuthorityOnly: true as const,
+    description: `Read one account with its bounded token metadata and every role it holds. Requires installation accounts:manage; humans only. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId"]),
+      properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA }) }),
+  }),
+  Object.freeze({
+    name: "account_list", operation: "account.list", fullAuthorityOnly: true as const,
+    description: `List accounts in ID order with bounded token metadata, at most ${ACCOUNT_LIST_LIMIT} per page; pass nextCursor as cursor. Requires installation accounts:manage; humans only. ${ACCOUNTS_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, properties: Object.freeze({
+      limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: ACCOUNT_LIST_LIMIT }),
+      cursor: ACCOUNT_ID_SCHEMA,
+    }) }),
+  }),
   Object.freeze({
     name: "knowledge_create_thread", operation: "knowledge.create_thread",
     description: "Create a Knowledge thread in a project. title and body are trimmed: 1 to 200 and 1 to 65536 UTF-8 bytes. Requires knowledge:write and knowledge:read on the project; an archived project refuses. Refusals are JSON-RPC errors whose data is the public error. Without idempotencyKey, repeating an uncertain call can create a second thread.",
@@ -68,6 +104,14 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
   }),
 ]);
 type ToolDescriptor = typeof OPERATIONS_MCP_TOOLS[number];
+/** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
+export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
+  return (tool as { fullAuthorityOnly?: unknown }).fullAuthorityOnly === true;
+}
+/** The descriptors a caller sees: every tool, or without the `M†` tools when its witnessed description lacks full authority. */
+export function operationsMcpCatalogue(fullAuthority: boolean): ToolDescriptor[] {
+  return OPERATIONS_MCP_TOOLS.filter(tool => fullAuthority || !isFullAuthorityTool(tool));
+}
 
 /**
  * A mutation tool's arguments without the reserved key: a copy of every other
@@ -93,6 +137,7 @@ type ToolResult = { readonly ok: true; readonly serialized: string; readonly can
  * Routes a body that names a project tool away from the describe witness. Only a
  * routing hint: the SDK stays the protocol authority, and project work starts
  * only when the SDK dispatches that tool's call. Session describe keeps its own path.
+ * The hint is never identity: an `M†` tool named here is still gated by the witness.
  */
 function projectToolHint(body: Record<string, unknown>): ToolDescriptor | null {
   const own = (value: unknown, key: string): unknown => {
@@ -237,13 +282,16 @@ export function createOperationsMcp(options: {
       // never runs application work: the request's own release supplies the answer.
       let answer: (name: string, args: unknown) => Promise<ToolResult> = async () => { throw new OperationError("not_found", "operation_not_found"); };
       let dispatched = false;
+      // Set only from a witness snapshot: whether the listing may include the `M†` tools.
+      let listedFullAuthority = false;
       /** Opens this request's one SDK pair and hands it the body. Resolves with the SDK's Response, bounded at send. */
       const dispatch = async (engageOnConnect: boolean): Promise<Response> => {
         if (dispatched) throw new OperationError("internal", "invalid_operation");
         dispatched = true;
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
         server = new Server({ name: "worktree-control-operations", version: "1" }, { capabilities: { tools: {} } });
-        server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: OPERATIONS_MCP_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }));
+        // The catalogue of this caller: `M†` tools only for the full authority of the witnessed description.
+        server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: operationsMcpCatalogue(listedFullAuthority).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }));
         server.setRequestHandler(CallToolRequestSchema, async call => {
           try {
             const result = await answer(call.params.name, call.params.arguments);
@@ -304,8 +352,9 @@ export function createOperationsMcp(options: {
        * answers without dispatching a project tool are written only after a final
        * readRelease reproduces it. An oversized DTO commits one refusal here, as on HTTP.
        */
-      const witness = async (): Promise<{ readonly serialized: string; readonly canonical: string } | undefined> => {
-        let snapshot: { readonly serialized: string; readonly canonical: string } | undefined;
+      type Witness = { readonly serialized: string; readonly canonical: string; readonly fullAuthority: boolean };
+      const witness = async (): Promise<Witness | undefined> => {
+        let snapshot: Witness | undefined;
         const initial = await runtime.runner.readRelease(operation, minted.context, {}, { ...releaseOptions,
           commit(dto) {
             const serialized = JSON.stringify(dto);
@@ -313,7 +362,8 @@ export function createOperationsMcp(options: {
               // Throwing here would be remapped to release_commit_failed by the runner.
               operationsFailure(response, failure("payload_too_large", "response_too_large")); return;
             }
-            snapshot = Object.freeze({ serialized, canonical: canonicalJson(dto) });
+            // The released description itself, never a client hint: its canonical text is reproduced before any write.
+            snapshot = Object.freeze({ serialized, canonical: canonicalJson(dto), fullAuthority: (dto as { fullAuthority?: unknown }).fullAuthority === true });
           } });
         if (initial.status !== "committed") { refuse(initial.error); return undefined; }
         return snapshot;
@@ -325,10 +375,19 @@ export function createOperationsMcp(options: {
       };
       const hint = projectToolHint(message);
       const tool = hint ? runtime.registry.get(hint.operation) : undefined;
-      if (!hint || !tool) {
+      // An `M†` tool is decided by the witness first: without full authority it is answered as an unknown
+      // tool under that witness, and neither the operation nor its parse runs. The actor of a minted context
+      // never changes, and the final release reproduces the same description before anything is written.
+      let gate: Witness | undefined;
+      if (hint && tool && isFullAuthorityTool(hint)) {
+        gate = await witness();
+        if (!gate) return;
+      }
+      if (!hint || !tool || (gate && !gate.fullAuthority)) {
         // Initialize, listing, notifications and session_describe: the witness precedes SDK dispatch.
-        const snapshot = await witness();
+        const snapshot = gate ?? await witness();
         if (!snapshot) return;
+        listedFullAuthority = snapshot.fullAuthority;
         answer = async (name, args) => {
           if (name !== "session_describe") throw new OperationError("not_found", "operation_not_found");
           // Delegate input validation to the registered operation, not a transport schema.
@@ -361,6 +420,7 @@ export function createOperationsMcp(options: {
         // parameter refusal, or a notification): no project work, describe witness.
         const snapshot = await witness();
         if (!snapshot) return;
+        listedFullAuthority = snapshot.fullAuthority;
         engage();
         await releaseWitnessed(snapshot, await collect(first.answered));
         return;

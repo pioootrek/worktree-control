@@ -9,7 +9,7 @@ import { libraryOptions } from "../src/library";
 import { issuedCookie } from "../src/factor-ceremonies";
 import type { ProofFaultInjection } from "../src/index";
 import { Authenticator, Browser } from "./factor-fixture";
-import { ISSUANCE, OWNER_EMAIL, OWNER_PASSWORD, readyIssuance } from "./fixture";
+import { ISSUANCE, HUMAN_EMAIL, HUMAN_PASSWORD, readyIssuance } from "./fixture";
 import { advance, AuthenticationProviderError, BASE_URL, enrollPasskey, enrollTotp, factorOptions, fence, integrated, invalidCredential, IP_HEADER, LIMITS, loadAuthenticationProvider, loadProof, passkeyLogin, passkeyOptions, pendingLogin, protectionState, PROVIDER_ENTRY, refusedWithoutCookies, SECRET, select, sql, SqliteStateStore, stagePasskey, STEP, totpLogin, verify, type Integrated } from "./integrated-fixture";
 import { PasskeyAuthenticator } from "./passkey-authenticator";
 import { cleanupStrictRoots, closeStrictProof } from "./strict-fixture";
@@ -86,7 +86,7 @@ describe("password evidence", () => {
     expect((await f.run(() => f.runtime.browserSession(actor))).expiresAt).toBe(deadline);
     // Let the next native middleware refresh be due during replacement itself.
     advance(2 * 60 * 60_000);
-    expect((await browser.post("/change-password", { currentPassword: OWNER_PASSWORD, newPassword: "fixture-owner-password-2", revokeOtherSessions: true })).status).toBe(200);
+    expect((await browser.post("/change-password", { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-human-password-2", revokeOtherSessions: true })).status).toBe(200);
     const replaced = (await protectionState(f)).evidence;
     expect(replaced).toHaveLength(1);
     expect(replaced[0]).toMatchObject({ original_deadline: deadline, method: "password" });
@@ -101,7 +101,7 @@ describe("password evidence", () => {
 });
 
 describe("password replacement settlement", () => {
-  const replacementPassword = "fixture-owner-password-2";
+  const replacementPassword = "fixture-human-password-2";
   const passwordSession = async (f: Integrated, method: "password" | "password_totp" | "passkey_uv") => {
     if (method === "password_totp") {
       const { authenticator } = await enrollTotp(f);
@@ -146,7 +146,7 @@ describe("password replacement settlement", () => {
       };
       if (failure.endsWith("native")) faults.beforePasswordWrite = invalidate;
       else faults.factorPause = async stage => { if (stage === "before-commit") await invalidate(); };
-      const result = await browser.post("/change-password", { currentPassword: OWNER_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true }, { signal: abort.signal });
+      const result = await browser.post("/change-password", { currentPassword: HUMAN_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true }, { signal: abort.signal });
       faults.beforePasswordWrite = undefined; faults.factorPause = undefined;
       expect(reached).toBe(true);
       expect(result.status).toBe(failure.startsWith("expire") ? 401 : 409);
@@ -167,7 +167,7 @@ describe("password replacement settlement", () => {
     const actor = (await f.authenticate(browser))!, original = (await evidenceRows(f))[0]!;
     // Native emits both an old-session refresh and its replacement cookie.
     advance(2 * 60 * 60_000);
-    const result = await browser.post("/change-password", { currentPassword: OWNER_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true });
+    const result = await browser.post("/change-password", { currentPassword: HUMAN_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true });
     expect(result.status).toBe(200);
     expect(result.setCookie.filter(line => line.startsWith(`${SESSION}=`)).length).toBe(1);
     const replaced = await evidenceRows(f);
@@ -194,7 +194,7 @@ describe("password replacement settlement", () => {
           : 'UPDATE authentication_ba_two_factor SET id = id || \'-replaced\' WHERE "userId" = ?';
       connection.prepare(mutation).run([f.subject]);
     };
-    const result = await browser.post("/change-password", { currentPassword: OWNER_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true });
+    const result = await browser.post("/change-password", { currentPassword: HUMAN_PASSWORD, newPassword: replacementPassword, revokeOtherSessions: true });
     faults.factorPause = undefined;
     expect(reached).toBe(true); expect(result.status).toBe(401); expect(result.setCookie.length).toBe(0);
     expect(await protectionState(f)).toEqual(before); expect(await evidenceRows(f)).toEqual(evidence);
@@ -293,7 +293,7 @@ describe("TOTP selected protection", () => {
 
   it("does not let a password recovery or a password change remove the protection", async () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
-    await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: "fixture-recovered-password-1", actor: "test" });
+    await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: "fixture-recovered-password-1", actor: "test" });
     const browser = f.browser();
     const result = await browser.signIn("fixture-recovered-password-1");
     expect(result.json).toEqual({ outcome: "challenge" });
@@ -329,7 +329,7 @@ describe("TOTP selected protection", () => {
   it.each(["after-native", "observer-pending", "before-commit"] as const)("cancelled enrollment at %s selects nothing and keeps the old session", async stage => {
     const faults: ProofFaultInjection = {}, f = await create(faults), browser = f.browser();
     expect((await browser.signIn()).status).toBe(200);
-    const started = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const started = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     const authenticator = new Authenticator(started.json!.totpURI as string);
     const before = await protectionState(f);
     refusedWithoutCookies(await verifyAborted(f, faults, stage, browser, authenticator.code()));
@@ -494,7 +494,7 @@ describe("both optional methods", () => {
 });
 
 describe("authority never exceeds the existing actor", () => {
-  it("strength grants no role, owner credential or vault action", async () => {
+  it("strength grants no role, administration credential or vault action", async () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
     advance(STEP);
     const actor = (await f.authenticate(await totpLogin(f, authenticator)))!;
@@ -529,7 +529,7 @@ describe("authority never exceeds the existing actor", () => {
   it.each([
     ["evidence", "DELETE FROM authentication_session_evidence"],
     ["mapping", "UPDATE authentication_provider_subjects SET status = 'revoked', revoked_at = '2026-11-02T00:00:00.000Z'"],
-    ["principal", "UPDATE remote_principals SET status = 'revoked' WHERE kind = 'owner'"],
+    ["principal", "UPDATE remote_principals SET status = 'revoked' WHERE kind = 'human'"],
     ["policy", "UPDATE authentication_account_policies SET policy_revision = policy_revision + 1"],
     ["generation", "UPDATE authentication_account_policies SET generation = generation + 1"],
     ["credential", 'UPDATE "authentication_ba_two_factor" SET "secret" = "secret" || \'x\''],
@@ -569,7 +569,7 @@ describe("authority never exceeds the existing actor", () => {
     expect((await browser.signIn()).status).toBe(200);
     await f.grant();
     const actor = (await f.authenticate(browser))!;
-    const started = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const started = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     const authenticator = new Authenticator(started.json!.totpURI as string);
     f.evidence.failInvalidation = true;
     await expect(verify(browser, authenticator.code())).rejects.toMatchObject({ code: "invalidation_failed", committed: true });
@@ -607,7 +607,7 @@ describe("closed surface and configuration", () => {
     const f = await create();
     await enrollTotp(f);
     const request = new Request(`${BASE_URL}/sign-in/email`, { method: "POST", headers: { origin: new URL(BASE_URL).origin, "content-type": "application/json", [IP_HEADER]: "203.0.113.77" },
-      body: JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }) });
+      body: JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }) });
     const { result, settled } = f.runtime.browser("sign-in", request);
     const release = await result;
     await settled;
@@ -632,7 +632,7 @@ describe("closed surface and configuration", () => {
     try {
       const closed = new Browser({ runtime: unconfigured.runtime });
       refusedWithoutCookies(await closed.signIn());
-      expect((await closed.post("/two-factor/enable", { password: OWNER_PASSWORD })).status).toBe(404);
+      expect((await closed.post("/two-factor/enable", { password: HUMAN_PASSWORD })).status).toBe(404);
       expect((await closed.post("/passkey/generate-authenticate-options", {}, { method: "GET" })).status).toBe(404);
     } finally { await unconfigured.runtime.dispose(); }
     const invalid = factorOptions({ ...LIMITS, capacity: 0 });
@@ -667,7 +667,7 @@ describe("close and reopen", () => {
       const reopened = { storage: store.authenticationProviderStorage() };
       expect(await protectionState(reopened)).toMatchObject({ policy: before.policy, step: before.step, evidence: before.evidence });
       const replay = new Browser({ runtime });
-      expect((await replay.post("/sign-in/email", { email: OWNER_EMAIL, password: OWNER_PASSWORD })).json).toEqual({ outcome: "challenge" });
+      expect((await replay.post("/sign-in/email", { email: HUMAN_EMAIL, password: HUMAN_PASSWORD })).json).toEqual({ outcome: "challenge" });
       refusedWithoutCookies(await replay.post("/two-factor/verify-totp", { code }));
       await sql(reopened, "UPDATE authentication_account_policies SET generation = generation + 1");
       expect(await runtime.authenticate(new Headers({ cookie }))).toBeNull();

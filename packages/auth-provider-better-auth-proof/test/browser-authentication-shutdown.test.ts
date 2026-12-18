@@ -5,7 +5,7 @@ import { acquireControllerLock } from "@/server/controller-lock";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { browserFixture } from "./browser-authentication-fixture";
-import { OWNER_PASSWORD } from "./fixture";
+import { HUMAN_PASSWORD } from "./fixture";
 import { cleanupStrictRoots, gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 
@@ -24,7 +24,7 @@ describe("owning shutdown with the mounted optional browser provider", () => {
       controller: f.http, adminSocket: { close() {} }, authenticationProvider: f.runtime, removeServiceAccess: removed, controllerLock: lock });
     let closing: Promise<void> | undefined;
     try {
-      const response = client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+      const response = client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
       await entered.opened;
       closing = shutdown(); const failed = closing.catch(error => error);
       expect(shutdown()).toBe(closing);

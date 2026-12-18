@@ -3,18 +3,21 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
+import { AuthenticationService } from "../../../modules/authentication";
 import { IdentityService } from "../../../modules/identity";
 import { KnowledgeAttachmentService, KnowledgeService, executeHubImport, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
 const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: true }), store = new SqliteStateStore(database, owned);
-const identity = new IdentityService(store), token = identity.bootstrapOwnerSession().token, owner = identity.authenticateBearer(token);
-const project = identity.createKnowledgeProject({ name: "Original" }, owner);
-identity.setKnowledgeGrant({ principalId: owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export", "attachments:read", "attachments:write"] }, owner);
+// A fresh installation in token mode: the installation token is the only
+// authority that creates projects and imports, as on a real first run.
+const authentication = new AuthenticationService(store), token = authentication.generateToken("fixture").token;
+const identity = new IdentityService(store, undefined, undefined, undefined, authentication), installation = authentication.authenticateInstallation(token)!;
+const project = identity.createKnowledgeProject({ name: "Original" }, installation);
 const knowledge = new KnowledgeService(store, identity);
-const task = knowledge.createTask(project.id, { title: "Target", description: "Test", priority: "later" }, { idempotencyKey: "task" }, owner).value;
+const task = knowledge.createTask(project.id, { title: "Target", description: "Test", priority: "later" }, { idempotencyKey: "task" }, installation).value;
 const bytes = Buffer.from("process interruption attachment"), sha256 = createHash("sha256").update(bytes).digest("hex");
-const upload = () => new KnowledgeAttachmentService(store, identity, attachments).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, owner);
+const upload = () => new KnowledgeAttachmentService(store, identity, attachments).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);
 let run: () => unknown = upload;
 if (operation === "hub") {
   const plan: HubImportPlan = {
@@ -29,14 +32,14 @@ if (operation === "hub") {
   };
   plan.planHash = calculateHubImportPlanHash(plan); plan.planId = `hub:fixture:${plan.source.commit}:${plan.planHash.slice(0, 16)}`;
   fs.writeFileSync(join(root, "plan.json"), JSON.stringify(plan), { mode: 0o600 });
-  run = () => executeHubImport(store, identity, owner, { plan, targetProjectId: "imported", targetProjectName: "Imported", attachmentDirectory: attachments, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
+  run = () => executeHubImport(store, identity, installation, { plan, targetProjectId: "imported", targetProjectName: "Imported", attachmentDirectory: attachments, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
 } else if (operation === "project") {
   upload();
-  exportKnowledgeProject(store, identity, project.id, join(root, "export"), attachments, owner, { applicationVersion: "test" });
+  exportKnowledgeProject(store, identity, project.id, join(root, "export"), attachments, installation, { applicationVersion: "test" });
   // Use a separate isolated target with the same principals, without the project.
   (store as unknown as {database:import("better-sqlite3").Database}).database.exec("DELETE FROM knowledge_idempotency; DELETE FROM knowledge_attachments; DELETE FROM knowledge_history; DELETE FROM knowledge_tasks; DELETE FROM knowledge_project_grants; DELETE FROM knowledge_projects; DELETE FROM knowledge_idempotency;");
   fs.rmSync(attachments, { recursive: true });
-  run = () => importKnowledgeProject(store, identity, join(root, "export"), attachments, owner);
+  run = () => importKnowledgeProject(store, identity, join(root, "export"), attachments, installation);
 }
 fs.writeFileSync(join(root, "fixture.json"), JSON.stringify({ token, projectId: project.id, taskId: task.id, sha256, size: bytes.length }), { mode: 0o600 });
 function hold() {

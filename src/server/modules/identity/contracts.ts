@@ -10,7 +10,9 @@ export {
  * The kinds of an account principal. `installation` is the single
  * installation-wide authority; it never holds credentials or grants. The
  * reserved operator author is deliberately not one of them: see
- * {@link StoredPrincipalKind}.
+ * {@link StoredPrincipalKind}. `owner` remains only as a historical stored
+ * kind: no writer creates it, and no credential or provider session of an
+ * owner authenticates (D3-1a).
  */
 export type PrincipalKind = "owner" | "human" | "agent" | "worker" | "installation";
 /**
@@ -27,6 +29,10 @@ export interface Principal {
   status: IdentityStatus;
 }
 
+/**
+ * Stored credential kinds. `owner_session` is historical: its rows stay
+ * readable, but no issuer writes one and no verifier accepts one.
+ */
 export type CredentialKind = "owner_session" | "agent_token" | "worker_token";
 /** Stored credentials, installation authority, or a distinct in-process provider session. */
 export type AuthenticationMethod = CredentialKind | "installation_token" | "none" | "provider_session";
@@ -74,7 +80,7 @@ declare const providerSessionActor: unique symbol;
 export interface ProviderSessionActor {
   readonly [providerSessionActor]: true;
   readonly principalId: string;
-  readonly principalKind: "owner" | "human";
+  readonly principalKind: "human";
   readonly credentialId: null;
   readonly authenticationMethod: "provider_session";
 }
@@ -147,15 +153,10 @@ export interface KnowledgeProjectRuntimeLink {
 
 export interface IdentityStore {
   getPrincipal(id: string): Principal | null;
-  getOwnerPrincipal(): Principal | null;
-  /** Bounded first-owner inspection, including revoked owners. */
-  ownerPrincipals(): Principal[];
-  createFirstOwnerPrincipal(principal: Principal, actor: string): boolean;
   listPrincipals(kind?: PrincipalKind): Principal[];
   savePrincipal(principal: Principal, actor: string): void;
   getCredentialForAuthentication(id: string): CredentialAuthenticationRecord | null;
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void;
-  createFirstOwner(principal: Principal, credential: CredentialAuthenticationRecord, actor: string): boolean;
   listPrincipalCredentials(principalId: string): PrincipalCredential[];
   revokeCredential(id: string, revokedAt: string, actor: string): boolean;
   recordCredentialUsed(id: string, usedAt: string): void;

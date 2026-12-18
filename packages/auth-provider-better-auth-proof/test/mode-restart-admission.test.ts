@@ -22,6 +22,7 @@ import { resolveAppPaths, type AppPaths } from "@/server/paths";
 import { ProcessManager } from "@/server/process-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { loadProof } from "./fixture";
+import { seedHuman } from "./account-seeds";
 import { pauseProvisioning } from "./strict-fixture";
 
 const roots: string[] = [];
@@ -67,7 +68,6 @@ async function boot(root: string, paths: AppPaths) {
   try { store = new SqliteStateStore(paths.databasePath); authentication = new AuthenticationService(store); authentication.assertStartupPolicy(); }
   catch (error) { store?.close(); controllerLock.release(); throw error; }
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
-  const owner = store.getOwnerPrincipal() ? identity.recoverOwnerSession() : identity.bootstrapOwnerSession(), ownerActor = identity.authenticateBearer(owner.token);
   store.requireAdmission();
   const run = <T>(op: () => T | Promise<T>) => store.admission.run(op);
   const faults: ProofFaultInjection = {}, { runtime, evidence } = await loadProof(store, faults);
@@ -93,7 +93,7 @@ async function boot(root: string, paths: AppPaths) {
     removeServiceAccess: () => removeServiceAccess(paths.serviceAccessPath), controllerLock });
   const rpc = (token: string | undefined, method: string, params = {}, session?: string) => call(mcpPath, "/mcp", token, { jsonrpc: "2.0", id: 1, method, params }, session);
   const initialize = (token?: string) => rpc(token, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mode-proof", version: "1" } });
-  return { root, path: paths.databasePath, paths, store, authentication, identity, owner, ownerActor, runtime, evidence, run, faults, httpPath, mcpPath,
+  return { root, path: paths.databasePath, paths, store, authentication, identity, runtime, evidence, run, faults, httpPath, mcpPath,
     disconnect, closeSessions, publish, shutdown, rpc, initialize, maintenance: () => { maintenance = true; } };
 }
 
@@ -167,7 +167,9 @@ describe("restart-only CLI mode selection across real private/public listeners",
 
   it("selects after a queued rotation using its fresh verifier and generation", async () => {
     const f = await fixture("token"), live = await boot(f.root, f.paths);
-    const hold = pauseProvisioning(live, live.faults, "rollback");
+    // A real human account (account.create writer) whose provider provisioning is held.
+    const human = { principalId: await live.run(() => seedHuman(live.store)) };
+    const hold = pauseProvisioning({ runtime: live.runtime, human }, live.faults, "rollback");
     try {
       await hold.paused;
       const rotation = live.run(() => live.authentication.rotateToken("fixture"));
@@ -202,7 +204,9 @@ describe("restart-only CLI mode selection across real private/public listeners",
   it("refuses a queued selector after maintenance starts, preserving fresh rotated credentials", async () => {
     const f = await fixture("token"), live = await boot(f.root, f.paths);
     const save = vi.spyOn(live.store, "saveAuthenticationPolicy");
-    const hold = pauseProvisioning(live, live.faults, "rollback");
+    // A real human account (account.create writer) whose provider provisioning is held.
+    const human = { principalId: await live.run(() => seedHuman(live.store)) };
+    const hold = pauseProvisioning({ runtime: live.runtime, human }, live.faults, "rollback");
     try {
       await hold.paused;
       const rotation = live.run(() => live.authentication.rotateToken("fixture"));

@@ -6,7 +6,6 @@ import { useI18n } from "@/i18n/provider";
 import { Ban, Check, LoaderCircle, Search, X } from "lucide-react";
 import { useId, useState } from "react";
 import type { RunVault } from "./owner-session";
-import type { AgentCredentialSummary } from "./vault-client";
 import { VaultActionDialog } from "./vault-action-dialog";
 import { vaultErrorMessage } from "./vault-messages";
 import {
@@ -14,12 +13,7 @@ import {
   type GrantState, type RequestState, type VaultGrant, type VaultSnapshot, type VaultLifetime, type VaultProfile, type VaultRequest,
 } from "./vault-model";
 
-type Agents = Record<string, AgentCredentialSummary[] | null>;
-interface PanelProps { run: RunVault; changed: (message: string) => Promise<void>; focusFallback: () => void; now: number; agents: Agents }
-
-function credentialOf(agents: Agents, request: VaultRequest) {
-  return agents[request.agentId]?.find(credential => credential.id === request.credentialId) ?? null;
-}
+interface PanelProps { run: RunVault; changed: (message: string) => Promise<void>; focusFallback: () => void; now: number }
 
 export function AccessPanel({ snapshot, ...props }: PanelProps & { snapshot: VaultSnapshot }) {
   const { t } = useI18n();
@@ -44,10 +38,12 @@ export function AccessPanel({ snapshot, ...props }: PanelProps & { snapshot: Vau
   );
 }
 
-/** Exact identity, profile revision and timing for one request; shared by list rows and the approval dialog. */
-function RequestFacts({ request, profiles, agents }: { request: VaultRequest; profiles: VaultProfile[]; agents: Agents }) {
+/**
+ * Exact identity, profile revision and timing for one request; shared by list rows and the approval dialog.
+ * Credential labels are not looked up: the owner session has no account administration read (D3-1a).
+ */
+function RequestFacts({ request, profiles }: { request: VaultRequest; profiles: VaultProfile[] }) {
   const { t, locale } = useI18n();
-  const credential = credentialOf(agents, request);
   const current = profiles.find(profile => profile.profileId === request.profileId);
   const date = (value: string) => new Date(value).toLocaleString(locale);
   return (
@@ -55,10 +51,7 @@ function RequestFacts({ request, profiles, agents }: { request: VaultRequest; pr
       <dt className="text-muted-foreground">{t("vault.operation")}</dt><dd className="font-medium">{t(`vault.permission.${request.permission}`)}</dd>
       <dt className="text-muted-foreground">{t("vault.agent")}</dt><dd className="break-all font-mono text-xs">{request.agentId}</dd>
       <dt className="text-muted-foreground">{t("vault.credential")}</dt>
-      <dd className="min-w-0"><span className="break-all font-mono text-xs">{request.credentialId}</span>
-        {credential ? <span className="block text-xs">{t("vault.credentialLabel", { label: credential.label })}{credential.status === "revoked" ? ` · ${t("vault.credentialRevoked")}` : ""}</span>
-          : <span className="block text-xs text-muted-foreground">{t("vault.credentialUnknown")}</span>}
-      </dd>
+      <dd className="min-w-0"><span className="break-all font-mono text-xs">{request.credentialId}</span></dd>
       <dt className="text-muted-foreground">{t("vault.profileId")}</dt><dd className="break-all font-mono text-xs">{request.profileId}</dd>
       <dt className="text-muted-foreground">{t("vault.requestedRevision")}</dt>
       <dd>{t("vault.revisionComparison", { requested: request.revision, current: current ? String(current.revision) : t("vault.unknown") })}</dd>
@@ -83,22 +76,21 @@ function StateBadge({ state, kind }: { state: RequestState | GrantState; kind: "
   return <Badge variant={good ? "secondary" : "outline"}>{kind === "request" ? t(`vault.requestState.${state as RequestState}`) : t(`vault.grantState.${state as GrantState}`)}</Badge>;
 }
 
-function RequestItem({ request, profiles, agents, now, run, changed, focusFallback }: PanelProps & { request: VaultRequest; profiles: VaultProfile[] }) {
+function RequestItem({ request, profiles, now, run, changed, focusFallback }: PanelProps & { request: VaultRequest; profiles: VaultProfile[] }) {
   const { t } = useI18n();
   const state = requestState(request, profiles, now);
   const reasonId = useId();
-  const credential = credentialOf(agents, request);
-  const actionable = state === "pending" && credential?.status !== "revoked";
+  // A revoked credential is refused by the server at approval and use; the list no longer reads credential status.
+  const actionable = state === "pending";
   return (
     <li className="grid gap-3 rounded-lg border border-border p-3" data-vault-request={request.id}>
       <div className="flex flex-wrap items-center gap-2"><StateBadge state={state} kind="request" /><span className="break-all font-mono text-xs text-muted-foreground">{request.id}</span></div>
-      <RequestFacts request={request} profiles={profiles} agents={agents} />
+      <RequestFacts request={request} profiles={profiles} />
       {request.permission === "use" && <p className="max-w-prose text-xs text-muted-foreground">{t("vault.useUnavailable")}</p>}
       {state !== "pending" && <p id={reasonId} className="max-w-prose text-sm">{t(`vault.requestReason.${state}`)}</p>}
-      {state === "pending" && credential?.status === "revoked" && <p id={reasonId} className="max-w-prose text-sm">{t("vault.credentialRevokedReason")}</p>}
       {request.status === "pending" && <div className="flex flex-wrap gap-2">
-        <ApproveDialog request={request} profiles={profiles} agents={agents} disabled={!actionable} reasonId={actionable ? undefined : reasonId}
-          reason={actionable ? null : state === "pending" ? t("vault.credentialRevokedReason") : t(`vault.requestReason.${state}`)} run={run} changed={changed} focusFallback={focusFallback} />
+        <ApproveDialog request={request} profiles={profiles} disabled={!actionable} reasonId={actionable ? undefined : reasonId}
+          reason={actionable ? null : t(`vault.requestReason.${state}`)} run={run} changed={changed} focusFallback={focusFallback} />
         <VaultActionDialog
           trigger={{ label: t("vault.reject"), icon: <X aria-hidden />, disabled: state === "expired" }}
           title={t("vault.rejectTitle")}
@@ -110,15 +102,15 @@ function RequestItem({ request, profiles, agents, now, run, changed, focusFallba
             return t("vault.rejected", { request: request.id });
           }}
           changed={changed} focusFallback={focusFallback}
-        ><RequestFacts request={request} profiles={profiles} agents={agents} /></VaultActionDialog>
+        ><RequestFacts request={request} profiles={profiles} /></VaultActionDialog>
       </div>}
     </li>
   );
 }
 
 /** Approval binds the exact request and its revision; a write patch must be inspected under owner proof first. */
-function ApproveDialog({ request, profiles, agents, disabled, reasonId, reason, run, changed, focusFallback }: {
-  request: VaultRequest; profiles: VaultProfile[]; agents: Agents; disabled: boolean; reasonId?: string; reason: string | null;
+function ApproveDialog({ request, profiles, disabled, reasonId, reason, run, changed, focusFallback }: {
+  request: VaultRequest; profiles: VaultProfile[]; disabled: boolean; reasonId?: string; reason: string | null;
   run: RunVault; changed: (message: string) => Promise<void>; focusFallback: () => void;
 }) {
   const { t } = useI18n();
@@ -159,7 +151,7 @@ function ApproveDialog({ request, profiles, agents, disabled, reasonId, reason, 
       changed={changed} focusFallback={focusFallback}
     >
       <div className="grid max-h-[55dvh] gap-4 overflow-y-auto pr-1">
-        <RequestFacts request={request} profiles={profiles} agents={agents} />
+        <RequestFacts request={request} profiles={profiles} />
         {reason && <p role="alert" className="max-w-prose text-sm font-medium text-destructive">{reason}</p>}
         {request.permission === "use" && <p className="max-w-prose text-sm">{t("vault.useUnavailable")}</p>}
         {write && <div className="grid gap-2">
@@ -197,14 +189,14 @@ function ApproveDialog({ request, profiles, agents, disabled, reasonId, reason, 
   );
 }
 
-function GrantItem({ grant, request, profiles, agents, now, run, changed, focusFallback }: PanelProps & { grant: VaultGrant; request: VaultRequest | undefined; profiles: VaultProfile[] }) {
+function GrantItem({ grant, request, profiles, now, run, changed, focusFallback }: PanelProps & { grant: VaultGrant; request: VaultRequest | undefined; profiles: VaultProfile[] }) {
   const { t, locale } = useI18n();
   const state = grantState(grant, request, profiles, now);
   const date = (value: string) => new Date(value).toLocaleString(locale);
   return (
     <li className="grid gap-3 rounded-lg border border-border p-3" data-vault-grant={grant.id}>
       <div className="flex flex-wrap items-center gap-2"><StateBadge state={state} kind="grant" /><span className="break-all font-mono text-xs text-muted-foreground">{grant.id}</span></div>
-      {request ? <RequestFacts request={request} profiles={profiles} agents={agents} /> : <p className="text-sm text-muted-foreground">{t("vault.grantRequestMissing")}</p>}
+      {request ? <RequestFacts request={request} profiles={profiles} /> : <p className="text-sm text-muted-foreground">{t("vault.grantRequestMissing")}</p>}
       <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
         <dt className="text-muted-foreground">{t("vault.lifetimeLegend")}</dt><dd>{t(`vault.lifetime.${grant.lifetime}`)}</dd>
         <dt className="text-muted-foreground">{t("vault.grantedAt")}</dt><dd>{date(grant.createdAt)}</dd>

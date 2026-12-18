@@ -68,11 +68,13 @@ function grantOf(accountId: AccountId, row: unknown): StoredGrant {
 
 /**
  * The account as decisions see it. The stored kind is never a request claim:
- * `owner` is reported as a plain `human` (today's owner principal carries no
- * extra authority in the target model; its authority is its grants), `human`
- * as `human`, `agent` as `agent`. A `worker` or `installation` principal, a
- * revoked account and an unknown ID are `null` and hold no grant, whatever
- * rows remain stored for them. The reserved operator author is provenance,
+ * `human` is `human` and `agent` is `agent`. A `worker` or `installation`
+ * principal, a revoked account and an unknown ID are `null` and hold no
+ * grant, whatever rows remain stored for them. So is a stored `owner`: the
+ * kind is retired at schema 57 (the explicit upgrade converts every owner to
+ * a human with its ID, and the step's guards refuse a new one), so a row of
+ * it is a database awaiting its upgrade and fails closed with no authority,
+ * never as a human. The reserved operator author is provenance,
  * not an account: its row answers `null` with no grant, and only as the
  * schema stores it (reserved ID, reserved kind, active, no grant row). The
  * reserved ID with another kind, the reserved kind under another ID, a
@@ -92,7 +94,7 @@ function accountOf(accountId: AccountId, stored: unknown): Account {
   if (rows.length > MAX_ACCOUNT_GRANTS) throw new OperationError("internal", "grants_limit_exceeded");
   // Every row is validated, also for an account that holds none of them, so a corrupt row is never silently ignored.
   const grants = Object.freeze(rows.map(row => grantOf(accountId, row)));
-  const visibleKind = status !== "active" ? null : kind === "owner" || kind === "human" ? "human" : kind === "agent" ? "agent" : null;
+  const visibleKind = status !== "active" ? null : kind === "human" ? "human" : kind === "agent" ? "agent" : null;
   return visibleKind === null ? UNKNOWN : Object.freeze({ kind: visibleKind, grants });
 }
 

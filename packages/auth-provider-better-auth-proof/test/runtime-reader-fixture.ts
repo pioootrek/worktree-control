@@ -1,11 +1,10 @@
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
-import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { ControlService } from "@/server/control-service";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
 import { listenAdminSocket } from "@/server/admin-socket";
@@ -19,28 +18,36 @@ import type { ProcessManager } from "@/server/process-manager";
 import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, PROVIDER_ENTRY } from "./fixture";
+import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY } from "./fixture";
+import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
 
-export const EXISTING_OWNER = "69849424-2aba-4fdd-b4fa-a394a77a193c";
+/** An existing human account with a Knowledge membership, predating provider enrollment. */
+export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 export const SECRET = "sentinel-foreign-lease-env-command-log";
 let peers = 1;
 export async function runtimeReaderFixture(options: { mutations?: boolean; verification?: boolean; configuration?: boolean } = {}) {
   const files = cliFixture(), lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const repoA = options.verification ? join(files.root,"a") : "/code/a", repoB = options.verification ? join(files.root,"b") : "/code/b";
   if (options.verification) { mkdirSync(repoA); mkdirSync(repoB); }
-  let first = true;
-  const oldIdentity = new IdentityService(store, undefined, () => { if (first) { first = false; return EXISTING_OWNER; } return randomUUID(); }, undefined, undefined, store);
-  const oldOwner = oldIdentity.authenticateBearer(oldIdentity.bootstrapOwnerSession().token);
+  // Synthetic schema-57 accounts (no owner exists): the existing human, a second human and machine callers.
+  const oldIdentity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
+  seedHuman(store, EXISTING_HUMAN);
+  const principal = { id: seedHuman(store) };
   const a = store.addProject({ name: "Runtime A", repositoryPath: repoA, port: 3721, executable: "node", args: [SECRET] });
   const b = store.addProject({ name: "Runtime B", repositoryPath: repoB, port: 3722, executable: "node", args: [SECRET] });
   store.updateProjectEnvironment(a.id, { SECRET }, "fixture");
   // Same text ID in different namespaces. Neither membership nor a link grants the other.
   store.saveKnowledgeProject({ id: a.id, name: "Knowledge A", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
-  oldIdentity.setKnowledgeGrant({ principalId: EXISTING_OWNER, projectId: a.id, permissions: ["knowledge:read", "knowledge:write"] }, oldOwner);
-  new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, oldOwner);
-  const agent = oldIdentity.createAgent(oldOwner);
-  oldIdentity.setRuntimeDelegation({ principalId: agent.id, projectId: a.id, actions: ["projects:read", "claims:manage", "tests:run"], expectedRevision: 0 }, oldOwner);
-  const agentActor = oldIdentity.authenticateBearer(oldIdentity.issueRuntimeCredential({ principalId: agent.id, label: "unchanged agent", projects: [{ projectId: a.id, actions: ["projects:read", "claims:manage", "tests:run"] }] }, oldOwner).token);
+  seedHumanKnowledge(store, EXISTING_HUMAN, a.id, ["knowledge:read", "knowledge:write"]);
+  // Prior authored history comes from an agent bearer with a legacy Knowledge grant: the unscoped legacy bearer caller.
+  const author = seedAgentWithToken(store, "history author");
+  seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
+  const legacyBearer = oldIdentity.authenticateBearer(author.token);
+  new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, legacyBearer);
+  // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
+  // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
+  const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent");
+  const agent = { id: scoped.agentId }, agentActor = oldIdentity.authenticateBearer(scoped.token);
   store.acquireReservation({ projectId: a.id, worktreePath: repoA, kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET, ttlSeconds: 600,
     maximumLifetimeSeconds: 3600, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-lease", binding: { principalId: agent.id, credentialId: agentActor.credentialId! } });
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
@@ -82,22 +89,33 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const admin = await listenAdminSocket(files.paths.adminSocketPath, body => composition.execute(body));
   const entry = join(files.root, "runtime-provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
   await composition.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
-  const principal = (await composition.execute({ command: "auth-provider", action: "human-create" }) as { principal: { id: string } }).principal;
   const peer = `198.19.1.${peers++}`;
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {
     const adapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge, runtimeReads: service, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
     http = createServer((request, response) => { void adapter.handle(request, response); });
     const socket = join(files.root, "runtime-reader.sock"); await new Promise<void>(resolve => http!.listen(socket, resolve));
-    return { owner: new BrowserClient(socket), human: new BrowserClient(socket), adapter };
+    return { existing: new BrowserClient(socket), human: new BrowserClient(socket), adapter };
   };
   const enroll = async () => {
-    await composition.execute({ command: "auth-provider", action: "enroll", principalId: EXISTING_OWNER, input: { email: OWNER_EMAIL, name: "Existing owner", password: OWNER_PASSWORD } });
-    await composition.execute({ command: "auth-provider", action: "enroll", principalId: principal.id, input: { email: "runtime-human@fixture.invalid", name: "Human", password: OWNER_PASSWORD } });
+    await composition.execute({ command: "auth-provider", action: "enroll", principalId: EXISTING_HUMAN, input: { email: HUMAN_EMAIL, name: "Existing human", password: HUMAN_PASSWORD } });
+    await composition.execute({ command: "auth-provider", action: "enroll", principalId: principal.id, input: { email: "runtime-human@fixture.invalid", name: "Human", password: HUMAN_PASSWORD } });
   };
   const set = (principalId: string, projectId = a.id, expectedRevision = 0) => files.run(["runtime-access", "set", ...files.input({ principalId, scope: { kind: "runtime-project", id: projectId }, role: "reader", permissions: ["projects:read"], expectedRevision })]);
   const revoke = (principalId: string, expectedRevision = 1) => files.run(["runtime-access", "revoke", ...files.input({ principalId, scope: { kind: "runtime-project", id: a.id }, expectedRevision })]);
   const core = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
+  /**
+   * Disables one enrolled, signed-in human through the account.disable writer in an admitted core phase, as the
+   * trusted operator would (D3-1a). The retired `auth provider human disable` writer is refused, and the live
+   * operator's account operations are not enabled in this fixture's token mode. The writer revokes the account,
+   * its tokens and every provider session of its subjects; this asserts it actually did.
+   */
+  const disable = async (principalId: string) => {
+    const outcome = await core(() => disableSeededAccount(store, principalId));
+    expect(outcome).toMatchObject({ kind: "human", changed: true, revokedTokens: 0, sessionsRemaining: false });
+    expect(outcome.reclaimedSessions).toBeGreaterThan(0);
+    return outcome;
+  };
   const actor = async (client: BrowserClient): Promise<ProviderSessionActor> => {
     const result = await runtime!.authenticate(new Headers({ cookie: client.cookie })); if (!result) throw new Error("Missing fixture actor"); return result;
   };
@@ -113,6 +131,6 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     await manager?.shutdown(); await admin.close(); await composition.dispose(); await store.closeAfterDrain(); lock.release();
   };
   const close = async () => { await detach(); files.remove(); };
-  return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, oldOwner, agentActor,
-    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, enroll, listen, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
+  return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, legacyBearer, agentActor,
+    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, listen, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

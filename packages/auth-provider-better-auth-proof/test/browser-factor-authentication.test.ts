@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +6,11 @@ import type { ProviderFactorLimits } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
 import { aroundBrowser, browserFixture, TRANSPORT_LIMITS, write, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
 import { betweenResultAndRelease, deleted, enableTotp, enrollPasskey, enrollTotp, get, live, options, P, passkeyLogin, post, refused, S, signIn, stage, strength, T, totpLogin, unauthenticated } from "./browser-factor-helpers";
-import { count, ORIGIN, OWNER_PASSWORD } from "./fixture";
+import { count, ORIGIN, HUMAN_PASSWORD } from "./fixture";
 import { advance, factorOptions, LIMITS, protectionState, select, sql, STEP } from "./integrated-fixture";
 import { PasskeyAuthenticator, type AuthenticatorInput } from "./passkey-authenticator";
 import { cleanupStrictRoots, closeStrictProof, gate, sleep } from "./strict-fixture";
+import { seedHuman, seedKnowledgeProject } from "./account-seeds";
 
 const OTHER_EMAIL = "second@fixture.invalid";
 const opened: BrowserFixture[] = [];
@@ -22,10 +22,9 @@ const create = async ({ faults = {}, connection = {}, maxInFlight = 8, limits = 
 };
 /** The real test of "ended": the old client's actual cookie no longer resolves. */
 const allSessionsEnded = async (f: BrowserFixture) => { expect((await protectionState(f)).sessions).toEqual([]); };
-const addOwner = async (f: BrowserFixture) => {
-  const principalId = randomUUID();
-  await sql(f, "INSERT INTO remote_principals (id, kind, status) VALUES (?, 'owner', 'active')", [principalId]);
-  const { subject } = await f.runtime.provisionLocal({ principalId, email: OTHER_EMAIL, name: "Second", password: OWNER_PASSWORD, actor: "test" });
+const addHuman = async (f: BrowserFixture) => {
+  const principalId = await f.run(() => seedHuman(f.store));
+  const { subject } = await f.runtime.provisionLocal({ principalId, email: OTHER_EMAIL, name: "Second", password: HUMAN_PASSWORD, actor: "test" });
   return { principalId, subject };
 };
 /** Bytes Node's client would refuse to send, written straight to the actual listener. */
@@ -36,7 +35,7 @@ const rawRequest = (socketPath: string, text: string) => new Promise<string>((re
 });
 const secretFree = (f: BrowserFixture, ...values: unknown[]) => {
   const text = JSON.stringify({ values, logs: f.evidence.logs });
-  for (const secret of [OWNER_PASSWORD, "owner@fixture.invalid", f.root]) expect(text).not.toContain(secret);
+  for (const secret of [HUMAN_PASSWORD, "human@fixture.invalid", f.root]) expect(text).not.toContain(secret);
 };
 
 beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-02T12:00:05Z")); });
@@ -82,14 +81,14 @@ describe("optional factors through the actual HTTP controller", () => {
 
   it("gives the setup URI only to the enrolling account, with no contact data, and never logs it", async () => {
     const f = await create(), client = await f.client().authenticated();
-    const started = await post(client, "two-factor/enable", { password: OWNER_PASSWORD }), uri = new URL(started.body.totpURI as string);
+    const started = await post(client, "two-factor/enable", { password: HUMAN_PASSWORD }), uri = new URL(started.body.totpURI as string);
     expect(uri.protocol).toBe("otpauth:");
     expect(decodeURIComponent(uri.pathname)).toBe("/Worktree Control:account");
     expect([...uri.searchParams.keys()].sort()).toEqual(["digits", "issuer", "period", "secret"]);
     expect(started.body.totpURI).not.toContain("fixture.invalid");
     expect(started.headers["set-cookie"]).toBeUndefined();
     expect(JSON.stringify(f.evidence.logs)).not.toContain(uri.searchParams.get("secret"));
-    refused(await post(f.client(), "two-factor/enable", { password: OWNER_PASSWORD }));
+    refused(await post(f.client(), "two-factor/enable", { password: HUMAN_PASSWORD }));
     refused(await post(client, "two-factor/enable", { password: "fixture-wrong-password" }));
     await strength(client, "password");
   });
@@ -224,9 +223,9 @@ describe("signed WebAuthn evidence over HTTP", () => {
   });
 
   it("refuses swapped credentials and cookies between two accounts", async () => {
-    const f = await create(); await addOwner(f);
+    const f = await create(); await addHuman(f);
     const one = await f.client().authenticated(), two = f.client();
-    expect((await two.login(OWNER_PASSWORD, OTHER_EMAIL)).status).toBe(200);
+    expect((await two.login(HUMAN_PASSWORD, OTHER_EMAIL)).status).toBe(200);
     const firstKey = await stage(one), secondKey = await stage(two);
     const oneOptions = await options(one, "confirm");
     refused(await post(two, "passkey/verify-confirmation", { response: firstKey.assert(oneOptions, { counter: 0 }) }));
@@ -276,7 +275,7 @@ describe("native failures after passkey verification", () => {
 });
 
 describe("final release against current state", () => {
-  const revoke = (f: BrowserFixture) => () => f.runtime.revokeSubject({ principalId: f.owner.principalId, actor: "test" });
+  const revoke = (f: BrowserFixture) => () => f.runtime.revokeSubject({ principalId: f.human.principalId, actor: "test" });
   it("withholds a challenge whose mapping ended before release", async () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = await enrollTotp(client);
     advance(STEP * 2);
@@ -287,18 +286,18 @@ describe("final release against current state", () => {
   });
   it("withholds a TOTP setup and registration options once their session ended", async () => {
     const f = await create(), client = await f.client().authenticated();
-    betweenResultAndRelease(f, "totp-enable", () => f.runtime.revokePrincipalSessions(f.owner.principalId));
-    const result = await post(client, "two-factor/enable", { password: OWNER_PASSWORD });
+    betweenResultAndRelease(f, "totp-enable", () => f.runtime.revokePrincipalSessions(f.human.principalId));
+    const result = await post(client, "two-factor/enable", { password: HUMAN_PASSWORD });
     refused(result); expect(JSON.stringify(result.body)).not.toContain("otpauth");
     const second = await create(), other = await second.client().authenticated();
-    betweenResultAndRelease(second, "passkey-register-options", () => second.runtime.revokePrincipalSessions(second.owner.principalId));
+    betweenResultAndRelease(second, "passkey-register-options", () => second.runtime.revokePrincipalSessions(second.human.principalId));
     refused(await get(other, "passkey/generate-register-options"));
     expect(other.jar.has(P)).toBe(false);
   });
   it("withholds staging once its original session ended, and confirmation cannot use that stage", async () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = new PasskeyAuthenticator();
     const created = await options(client, "register");
-    betweenResultAndRelease(f, "passkey-registration", () => f.runtime.revokePrincipalSessions(f.owner.principalId));
+    betweenResultAndRelease(f, "passkey-registration", () => f.runtime.revokePrincipalSessions(f.human.principalId));
     refused(await post(client, "passkey/verify-registration", { response: authenticator.register(created, { attestationNone: true }) }));
     refused(await get(client, "passkey/generate-confirm-options"));
   });
@@ -321,7 +320,7 @@ describe("final release against current state", () => {
     await f.grant();
     await totpLogin(client, authenticator);
     expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(200);
-    await f.runtime.revokePrincipalSessions(f.owner.principalId);
+    await f.runtime.revokePrincipalSessions(f.human.principalId);
     expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
   });
@@ -340,10 +339,10 @@ describe("authority ceilings", () => {
     await totpLogin(client, authenticator);
     expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
     await f.grant();
-    const foreign = await f.run(() => f.identity.createKnowledgeProject({ name: "Other" }, f.ownerActor));
+    const foreign = await f.run(() => seedKnowledgeProject(f.store, "Other"));
     const input = write(f, "foreign"); input.input.projectId = foreign.id;
     expect(await client.call("/api/knowledge", { body: input })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
-    await f.run(() => f.identity.revokeKnowledgeGrant(f.owner.principalId, f.project.id, f.ownerActor));
+    await f.revokeGrant();
     expect((await client.call("/api/knowledge", { body: write(f, "after") })).status).toBe(403);
     for (const path of ["/api/dashboard", "/api/projects/x/start", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/mcp"]) {
       expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
@@ -355,7 +354,7 @@ describe("authority ceilings", () => {
     const f = await create(), client = await f.client().authenticated(), other = await create();
     const headers = new Headers({ cookie: client.cookie, origin: ORIGIN });
     const actor = (await f.runtime.authenticate(headers))!;
-    const request = (path: string) => new Request(`${ORIGIN}/api/auth/${path}`, { method: "POST", headers, body: JSON.stringify({ password: OWNER_PASSWORD }) });
+    const request = (path: string) => new Request(`${ORIGIN}/api/auth/${path}`, { method: "POST", headers, body: JSON.stringify({ password: HUMAN_PASSWORD }) });
     await expect(other.runtime.browser("totp-enable", request("two-factor/enable"), { actor }).result).rejects.toMatchObject({ code: "invalid_session" });
     await expect(f.runtime.browser("totp-enable", request("two-factor/enable"), { actor: Object.freeze({ ...actor }) as typeof actor }).result).rejects.toMatchObject({ code: "invalid_session" });
     expect((await protectionState(f)).policy).toMatchObject({ totp_selected: 0 });
@@ -386,14 +385,14 @@ describe("request boundary", () => {
   });
   it("counts bytes, not characters, across split multibyte chunks with no Content-Length", async () => {
     const f = await create(), client = f.client();
-    const text = Buffer.from(JSON.stringify({ email: "owner@fixture.invalid", password: "ż".repeat(100) }));
+    const text = Buffer.from(JSON.stringify({ email: "human@fixture.invalid", password: "ż".repeat(100) }));
     const call = client.start("/api/auth/sign-in/email");
     const split = text.indexOf(Buffer.from("ż")) + 1;
     call.write(text.subarray(0, split)); await sleep(5); call.write(text.subarray(split));
     call.send("");
     refused(await call.completed);
     const oversized = client.start("/api/auth/sign-in/email");
-    oversized.send(JSON.stringify({ email: "owner@fixture.invalid", password: "ż".repeat(2100) }));
+    oversized.send(JSON.stringify({ email: "human@fixture.invalid", password: "ż".repeat(2100) }));
     expect((await oversized.completed).status).toBe(413);
   });
   it("refuses malformed UTF-8, compressed bodies, lying lengths, duplicate JSON and excess nesting before the provider", async () => {
@@ -403,7 +402,7 @@ describe("request boundary", () => {
     expect((await invalid.completed).status).toBe(400);
     expect((await client.call("/api/auth/sign-in/email", { raw: "{}", headers: { "content-encoding": "gzip" } })).status).toBe(400);
     expect((await client.call("/api/auth/sign-in/email", { raw: "{}", headers: { "content-length": "9999999" } })).status).toBe(413);
-    expect((await client.call("/api/auth/two-factor/enable", { raw: `{"password":"a","password":"${OWNER_PASSWORD}"}` })).status).toBe(400);
+    expect((await client.call("/api/auth/two-factor/enable", { raw: `{"password":"a","password":"${HUMAN_PASSWORD}"}` })).status).toBe(400);
     expect((await client.call("/api/auth/two-factor/enable", { raw: `{"password":"a","p\\u0061ssword":"b"}` })).status).toBe(400);
     expect((await client.call("/api/auth/sign-in/email", { raw: `${"[".repeat(9)}${"]".repeat(9)}` })).status).toBe(400);
     expect((await client.call("/api/auth/sign-in/email", { raw: "not-json" })).status).toBe(400);
@@ -412,7 +411,7 @@ describe("request boundary", () => {
   it("refuses extra fields, wrong types, aliases, methods and malformed WebAuthn before the provider", async () => {
     const f = await create(), client = await f.client().authenticated(), browser = vi.spyOn(f.runtime, "browser");
     const enrolled = f.client(); enrolled.jar.set(S, client.jar.get(S)!); enrolled.jar.set(P, "fixture");
-    for (const body of [{ password: OWNER_PASSWORD, method: "totp" }, { password: 1 }, [], null, { password: "" }]) expect((await post(client, "two-factor/enable", body)).status).toBe(400);
+    for (const body of [{ password: HUMAN_PASSWORD, method: "totp" }, { password: 1 }, [], null, { password: "" }]) expect((await post(client, "two-factor/enable", body)).status).toBe(400);
     for (const code of ["12345", "1234567", "12a456", " 123456", "１２３４５６"]) expect((await post(client, "two-factor/verify-totp", { code })).status).toBe(400);
     for (const extra of [{ trustDevice: true }, { method: "totp" }]) expect((await post(client, "two-factor/verify-totp", { code: "123456", ...extra })).status).toBe(400);
     const base = { id: "AAAA", rawId: "AAAA", type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: "AAAA", authenticatorData: "AAAA", signature: "AAAA", userHandle: "AAAA" } };
@@ -453,7 +452,7 @@ describe("request boundary", () => {
     await client.call("/api/auth/get-session", { method: "GET", cookie: `theme=dark; __Secure-wtc.trust_device=forged; ${T}=stale; ${P}=stale; ${session}` });
     expect(browser.mock.calls[0]![1].headers.get("cookie")).toBe(session);
     browser.mockClear();
-    await client.call("/api/auth/sign-in/email", { body: { email: "owner@fixture.invalid", password: "fixture-wrong-password" }, cookie: `${session}; ${T}=stale; __Secure-wtc.trust_device=forged` });
+    await client.call("/api/auth/sign-in/email", { body: { email: "human@fixture.invalid", password: "fixture-wrong-password" }, cookie: `${session}; ${T}=stale; __Secure-wtc.trust_device=forged` });
     expect(browser.mock.calls[0]![1].headers.has("cookie")).toBe(false);
     browser.mockClear();
     const mixed = await client.call("/api/auth/two-factor/verify-totp", { body: { code: "123456" }, cookie: `${session}; ${T}=fixture` });
@@ -473,7 +472,7 @@ describe("deadlines", () => {
     const held = other.start("/api/auth/two-factor/enable");
     await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
     advance(8 * 60 * 60_000 + 1);
-    held.send(JSON.stringify({ password: OWNER_PASSWORD }));
+    held.send(JSON.stringify({ password: HUMAN_PASSWORD }));
     refused(await held.completed);
     expect((await protectionState(slow)).policy).toMatchObject({ totp_selected: 0 });
   });
@@ -495,10 +494,10 @@ describe("current state during provider work", () => {
     vi.spyOn(f.runtime, "browser").mockImplementation((...args) => aroundBrowser(async () => {
       hold = f.run(async () => { entered.open(); await release.opened; });
       await entered.opened;
-      revoke = f.runtime.revokePrincipalSessions(f.owner.principalId);
+      revoke = f.runtime.revokePrincipalSessions(f.human.principalId);
       return original(...args);
     }));
-    const pending = post(client, "two-factor/enable", { password: OWNER_PASSWORD });
+    const pending = post(client, "two-factor/enable", { password: HUMAN_PASSWORD });
     await entered.opened;
     await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(2));
     release.open(); await hold; await revoke;
@@ -556,7 +555,7 @@ describe("cookie state", () => {
     await totpLogin(client, authenticator);
     const before = await client.session(), old = client.cookie;
     advance(2 * 60 * 60_000);
-    const changed = await client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+    const changed = await client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
     expect(changed).toMatchObject({ status: 200, body: { changed: true } });
     expect(changed.headers["set-cookie"]!.filter(line => line.startsWith(`${S}=`))).toHaveLength(1);
     expect(client.cookie).not.toBe(old);
@@ -614,7 +613,7 @@ describe("actual socket abort", () => {
     await entered.opened;
     const call = client.start("/api/auth/sign-in/email");
     call.completed.catch(() => undefined);
-    call.send(JSON.stringify({ email: "owner@fixture.invalid", password: OWNER_PASSWORD }));
+    call.send(JSON.stringify({ email: "human@fixture.invalid", password: HUMAN_PASSWORD }));
     await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(1));
     call.abort();
     await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(0));
@@ -627,7 +626,7 @@ describe("actual socket abort", () => {
     faults.beforePasswordWrite = async () => { entered.open(); await release.opened; };
     const probe = f.client(), call = client.start("/api/auth/change-password"), writes = vi.spyOn(ServerResponse.prototype, "writeHead");
     call.completed.catch(() => undefined);
-    call.send(JSON.stringify({ currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" }));
+    call.send(JSON.stringify({ currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" }));
     await entered.opened;
     call.abort();
     await sleep(30);
@@ -690,10 +689,10 @@ describe("actual socket abort", () => {
     const f = await create(), client = await f.client().authenticated(), call = client.start("/api/auth/change-password");
     call.completed.catch(() => undefined);
     betweenResultAndRelease(f, "password", async () => { call.abort(); await sleep(30); });
-    call.send(JSON.stringify({ currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" }));
+    call.send(JSON.stringify({ currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" }));
     await vi.waitFor(async () => { expect((await protectionState(f)).evidence).toEqual([]); });
     advance(61_000);
-    expect((await f.client().login(OWNER_PASSWORD)).status).toBe(401);
+    expect((await f.client().login(HUMAN_PASSWORD)).status).toBe(401);
     expect((await f.client().login("fixture-new-password-2")).status).toBe(200);
   });
   it("after a known COMMIT, a lost enrollment response keeps the selection", async () => {
@@ -717,7 +716,7 @@ describe("actual socket abort", () => {
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(1));
     });
     const writes = vi.spyOn(ServerResponse.prototype, "writeHead");
-    call.send(JSON.stringify({ email: "owner@fixture.invalid", password: OWNER_PASSWORD }));
+    call.send(JSON.stringify({ email: "human@fixture.invalid", password: HUMAN_PASSWORD }));
     await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
     expect(count(f.path, "authentication_ba_session")).toBe(1);
     call.abort();
@@ -731,7 +730,7 @@ describe("actual socket abort", () => {
     const faults: ProofFaultInjection = {}, f = await create({ faults, connection: { borrowTimeoutMs: 1000 }, maxInFlight: 1 });
     const client = await f.client().authenticated(), probe = f.client(), entered = gate(), release = gate();
     faults.beforePasswordWrite = async () => { entered.open(); await release.opened; };
-    const pending = client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: "fixture-new-password-2" } });
+    const pending = client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: "fixture-new-password-2" } });
     await entered.opened;
     const result = await pending;
     expect(result).toMatchObject({ status: 503, body: { code: "completion_unconfirmed" } });
@@ -870,7 +869,7 @@ describe("commit, notification and cleanup outcomes", () => {
   it("disposal itself ends a session whose response never finished", async () => {
     const f = await create(), headers = new Headers({ origin: ORIGIN, "content-type": "application/json", "x-worktree-control-client-ip": "198.18.2.3" });
     await f.runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers,
-      body: JSON.stringify({ email: "owner@fixture.invalid", password: OWNER_PASSWORD }) })).result;
+      body: JSON.stringify({ email: "human@fixture.invalid", password: HUMAN_PASSWORD }) })).result;
     expect(count(f.path, "authentication_ba_session")).toBe(1);
     opened.splice(opened.indexOf(f), 1);
     await f.http.close();
@@ -882,7 +881,7 @@ describe("commit, notification and cleanup outcomes", () => {
     const faults: ProofFaultInjection = {}, f = await create({ faults });
     const headers = new Headers({ origin: ORIGIN, "content-type": "application/json", "x-worktree-control-client-ip": "198.18.2.2" });
     const release = await f.runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers,
-      body: JSON.stringify({ email: "owner@fixture.invalid", password: OWNER_PASSWORD }) })).result;
+      body: JSON.stringify({ email: "human@fixture.invalid", password: HUMAN_PASSWORD }) })).result;
     expect(release.outcome).toBe("session");
     faults.beforeSessionDelete = async () => { throw new Error("fixture cleanup failure"); };
     opened.splice(opened.indexOf(f), 1);

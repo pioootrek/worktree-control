@@ -1,6 +1,7 @@
 // test-tier: heavy (durable SQLite stores, child processes)
 import { openRemoteRecoveryInspection } from "./remote-connection-inspection";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { seedLegacyOwner } from "./fixtures/legacy-identity";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, linkSync } from "node:fs";
@@ -29,7 +30,7 @@ import { initializeSchema } from "./migrations";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { UPGRADE_MARKER_VERSION } from "./upgrade-marker-migration";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
-import { openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { upgradeFixture } from "./fixtures/protected-security";
 import { schemaTriggersAt } from "./security-coverage";
 
@@ -44,6 +45,23 @@ function fixture(open:(path:string)=>SqliteStateStore=path=>new SqliteStateStore
   const store=open(paths.databasePath), auth=new AuthenticationService(store);
   const token=auth.generateToken("local-cli").token;
   return {root,paths,store,token};
+}
+/**
+ * Step 57 retired owner principals and owner sessions: a test that writes them
+ * through the historical owner writers builds its store at 56, the last schema
+ * with owners, and the default-target maintenance then converts them as an
+ * operator's upgrade does (the owner becomes a human account with its ID).
+ */
+const OWNER_TARGET=56;
+const openStoreAt56=(path:string)=>{createFencedDatabase(path,OWNER_TARGET);return openStoreAt(path,OWNER_TARGET);};
+/** An agent and its token, written on the store's own guarded handle: from step 57 no owner session exists to issue one. */
+function agentToken(store:SqliteStateStore):string {
+  const id=randomUUID(),token=`wts_${id}_${"d".repeat(64)}`;
+  const database=(store as unknown as {database:Database.Database}).database;
+  database.prepare("INSERT INTO remote_principals(id,kind,status) VALUES('remote-agent','agent','active')").run();
+  database.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+    VALUES(?,'remote-agent','agent_token','fixture',?,?,'active',NULL,?,NULL,NULL)`).run(id,`wts_${id}`,createHash("sha256").update(token,"utf8").digest("hex"),new Date().toISOString());
+  return token;
 }
 const witness=(path:string)=>join(securityFenceRoot(path),"witness.json");
 const inspect=(paths:ReturnType<typeof resolveAppPaths>)=>maintainSecurityFence(paths,{action:"inspect"});
@@ -108,9 +126,12 @@ const HISTORICAL_EVENT_AT="2026-01-01T00:00:00.000Z";
  * JSON text bytes and a JSONB BLOB (another receipt each) stay as stored; the integer becomes
  * text by column affinity; NULL is refused by NOT NULL. */
 const MALFORMED_DETAILS=["'{receipt:'","x'ff00133780'",`CAST('{"receipt":"historical-blob"}' AS BLOB)`,`jsonb('{"receipt":"historical-jsonb"}')`,"42"];
-/** A current-schema store whose authority was written outside its owner, so it needs resume.
+/** A store at the last schema with owners (56) whose authority was written outside its owner, so it needs resume.
  * `malformed` adds the older quarantine events of MALFORMED_DETAILS. */
-function current49(malformed=false) { return outsideWrites(fixture(),malformed); }
+function current49(malformed=false) { return outsideWrites(fixture(openStoreAt56),malformed); }
+/** `auth fence resume` at 56, the fixture's own (current) schema. */
+const resume56=(paths:ReturnType<typeof resolveAppPaths>)=>maintainSqliteSecurityFence(paths,{action:"resume",
+  expect:maintainSqliteSecurityFence(paths,{action:"inspect"},HANDOFF,OWNER_TARGET).preflight,mode:"token"},HANDOFF,OWNER_TARGET);
 /** The same at the released schema 49 (not whatever this release creates): the source of the provisional steps. */
 function released49(malformed=false) { return outsideWrites(fixture(openStoreAt49),malformed); }
 function outsideWrites(f:ReturnType<typeof fixture>,malformed:boolean) {
@@ -234,7 +255,8 @@ describe("external security checkpoint",()=>{
     expect(resume(paths)).toMatchObject({trusted:true,quarantined:true});
     const recovered=await upgraded(paths);
     try{
-      expect(recovered.getPrincipal("historical-owner")).toEqual({id:"historical-owner",kind:"owner",status:"active"});
+      // The upgrade converted the one active owner to a human account with its ID.
+      expect(recovered.getPrincipal("historical-owner")).toEqual({id:"historical-owner",kind:"human",status:"active"});
       const raw=unmanagedFixtureDatabase(paths.databasePath,{readonly:true});
       try{expect(raw.prepare("SELECT status FROM principal_credentials WHERE id='historical-credential'").get()).toEqual({status:"revoked"});}finally{raw.close();}
     }finally{recovered.close();}
@@ -284,7 +306,7 @@ describe("external security checkpoint",()=>{
     else{expect(()=>new SqliteStateStore(f.paths.databasePath)).toThrow(/security_fence/);expect(resume(f.paths).trusted).toBe(true);}
   });
   it("rolls back the entire quarantine on SQL failure and reports no committed authority change",()=>{
-    const f=fixture();new IdentityService(f.store).bootstrapOwnerSession();f.store.close();rmSync(witness(f.paths.databasePath));
+    const f=fixture(openStoreAt56);seedLegacyOwner(ownedFixtureDatabase(f.store));f.store.close();rmSync(witness(f.paths.databasePath));
     const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});const before=db.prepare("SELECT * FROM principal_credentials").all();db.close();
     const exec=Database.prototype.exec;
     vi.spyOn(Database.prototype,"exec").mockImplementation(function(this:Database.Database,source){
@@ -324,7 +346,7 @@ describe("external security checkpoint",()=>{
   });
   it.each([["quarantine",false,false],["quarantine",false,true],["validation",false,false],["validation",false,true],["post-commit",true,false],["post-commit",true,true],["handoff",true,false],["confirmed-receipt",true,false]] as const)
   ("reports a resume fault at %s on a current-schema database as committed=%s (malformed older event: %s) and recovers to the same quarantine",async(stage,committed,malformed)=>{
-    const paths=current49(malformed),twin=current49(malformed);resume(twin);
+    const paths=current49(malformed),twin=current49(malformed);resume56(twin);
     const expected=read(twin,quarantine),initial=read(paths,counters),before=read(paths,quarantine);
     expect(expected).toMatchObject({removed:[0,0,0,0,0,0,0,0],runs:RECOVERED_RUNS,summaries:RECOVERED_SUMMARIES,
       // Requester rows of trimmed runs (history-00, history-01) go with them; those of kept runs stay.
@@ -339,7 +361,7 @@ describe("external security checkpoint",()=>{
       runs:[...history.map(id=>({id,phase:"passed",queue_position:null,finished:0})),{id:"queued-run",phase:"queued",queue_position:1,finished:0},{id:"running-run",phase:"running",queue_position:null,finished:0}],
       requesters:[{run_id:"history-00",principal_id:"agent",credential_id:"agent-credential"},{run_id:"history-50",principal_id:"agent",credential_id:"agent-credential"}],
       humanRequesters:[{run_id:"history-01",principal_id:"human",fingerprint:"c".repeat(64)},{run_id:"running-run",principal_id:"human",fingerprint:"c".repeat(64)}]});
-    const fault=injectResumeFault(stage,paths);
+    const fault=injectResumeFault(stage,paths,OWNER_TARGET);
     expect(fault.run).toThrowError(expect.objectContaining({code:"security_fence_pending",committed}));
     expect(fault.injected()).toBe(true);vi.restoreAllMocks();
     // At the current version only the quarantine itself can prove the commit.
@@ -347,7 +369,7 @@ describe("external security checkpoint",()=>{
     expect(read(paths,counters)).toEqual(committed?{generation:initial.generation+1,policy:initial.policy+1,events:initial.events+1}:initial);
     expect(witnessState(paths)).toBe("pending");
     expect(()=>new SqliteStateStore(paths.databasePath)).toThrow(/security_fence/);
-    expect(resume(paths)).toMatchObject({trusted:true,quarantined:true});
+    expect(resume56(paths)).toMatchObject({trusted:true,quarantined:true});
     expect(read(paths,quarantine)).toEqual(expected);
     const runs=committed?2:1;
     expect(read(paths,counters)).toEqual({generation:initial.generation+runs,policy:initial.policy+runs,events:initial.events+runs});
@@ -362,10 +384,10 @@ describe("external security checkpoint",()=>{
     try{
       a.pragma("foreign_keys = ON");b.pragma("foreign_keys = ON");
       // (a) the resume path: acts of the schema transaction, enforcement off, checked before commit.
-      initializeSchema(a,false,inspectSchema,{acts:database=>quarantineAuthority(database,"receipt","token")});
+      initializeSchema(a,false,current=>{inspectSchema(current,OWNER_TARGET);},{target:OWNER_TARGET,acts:database=>quarantineAuthority(database,"receipt","token",OWNER_TARGET)});
       // (b) the two-transaction behaviour: the same statements with every ON DELETE action enforced.
       expect(b.pragma("foreign_keys",{simple:true})).toBe(1);
-      b.transaction(()=>quarantineAuthority(b,"receipt","token")).immediate();
+      b.transaction(()=>quarantineAuthority(b,"receipt","token",OWNER_TARGET)).immediate();
       // The checkpoint epoch is random on every covered write; everything else is compared table by table.
       const tables=(db:Database.Database)=>{const {catalogue,rows}=all(db);delete rows.security_checkpoint;return {catalogue,rows};};
       const left=tables(a),right=tables(b);
@@ -384,19 +406,19 @@ describe("external security checkpoint",()=>{
     try{await expect(pending).rejects.toMatchObject({code:"security_fence_recovery_required"});expect(effects).toBe(0);}finally{f.store.close();}
   });
   it("preserves current token, mode and identity on clean restarts without rotating authority",()=>{
-    const f=fixture(), id=new IdentityService(f.store,undefined,()=>"69849424-2aba-4fdd-b4fa-a394a77a193c").bootstrapOwnerSession().principalId;
+    const f=fixture(openStoreAt56), id=seedLegacyOwner(ownedFixtureDatabase(f.store),{principalId:"69849424-2aba-4fdd-b4fa-a394a77a193c"}).principalId;
     expect(id).toBe("69849424-2aba-4fdd-b4fa-a394a77a193c");
     const before=readFileSync(witness(f.paths.databasePath),"utf8");f.store.close();
-    const reopened=new SqliteStateStore(f.paths.databasePath);
+    const reopened=openStoreAt(f.paths.databasePath,OWNER_TARGET);
     try { expect(new AuthenticationService(reopened).verifyInstallationToken(f.token)).toBe(true);expect(reopened.getPrincipal(id)?.kind).toBe("owner"); }
     finally { reopened.close(); }
     expect(readFileSync(witness(f.paths.databasePath),"utf8")).toBe(before);
   });
   it("fences credential-based remote recovery inspection before authentication and on retained reads",async()=>{
-    const f=fixture(),issued=new IdentityService(f.store).bootstrapOwnerSession(),snapshot=join(f.root,"old.sqlite3");
+    const f=fixture(),token=agentToken(f.store),snapshot=join(f.root,"old.sqlite3");
     await f.store.backup(snapshot);f.store.close();
     const inspection=openRemoteRecoveryInspection(f.paths.databasePath);
-    const actor=inspection.identity.authenticateBearer(issued.token);
+    const actor=inspection.identity.authenticateBearer(token);
     rmSync(witness(f.paths.databasePath));
     try{expect(()=>inspection.identity.describeIdentity(actor)).toThrow(/security_fence/);}finally{inspection.close();}
     expect(()=>openRemoteRecoveryInspection(f.paths.databasePath)).toThrow(/security_fence/);
@@ -455,7 +477,7 @@ describe("external security checkpoint",()=>{
     expect(resume(f.paths)).toMatchObject({trusted:true,quarantined:true});
   });
   it.each(["mode","credential","account","grant","native-password","native-session","native-factor"])("detects raw snapshot rollback after %s mutation and quarantines before resuming",async kind=>{
-    const f=fixture(), identity=new IdentityService(f.store), owner=identity.bootstrapOwnerSession();
+    const f=fixture(openStoreAt56), owner=seedLegacyOwner(ownedFixtureDatabase(f.store));
     const s=f.store.authenticationProviderStorage();
     await sql(f.store,`INSERT INTO authentication_ba_user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('subject','Owner','a@fixture.invalid',0,0,0)`);
     await sql(f.store,`INSERT INTO authentication_provider_subjects VALUES('better-auth','subject','${owner.principalId}','active','2026-11-07T00:00:00.000Z',NULL)`);
@@ -464,7 +486,7 @@ describe("external security checkpoint",()=>{
     await sql(f.store,`INSERT INTO authentication_ba_two_factor(id,secret,backupCodes,userId) VALUES('f','old','old','subject')`);
     const snapshot=join(f.root,"snapshot.sqlite3");await f.store.backup(snapshot);
     if(kind==="mode")new AuthenticationService(f.store).setMode("open","local-cli");
-    if(kind==="credential")f.store.revokeCredential(owner.credential.id,new Date().toISOString(),"local-cli");
+    if(kind==="credential")f.store.revokeCredential(owner.credentialId,new Date().toISOString(),"local-cli");
     if(kind==="account")await sql(f.store,`UPDATE remote_principals SET status='revoked' WHERE id='${owner.principalId}'`);
     if(kind==="grant")await sql(f.store,`UPDATE authentication_provider_subjects SET status='revoked',revoked_at='2026-11-07T01:00:00.000Z'`);
     if(kind==="native-password")await sql(f.store,`UPDATE authentication_ba_account SET password='new'`);
@@ -477,7 +499,8 @@ describe("external security checkpoint",()=>{
     try {
       expect(new AuthenticationService(restored).verifyInstallationToken(f.token)).toBe(false);
       expect(()=>new IdentityService(restored).authenticateBearer(owner.token)).toThrow();
-      expect(restored.getPrincipal(owner.principalId)).toEqual({id:owner.principalId,kind:"owner",status:"active"});
+      // The upgrade converted the owner to a human account with its ID and status.
+      expect(restored.getPrincipal(owner.principalId)).toEqual({id:owner.principalId,kind:"human",status:"active"});
       const db=unmanagedFixtureDatabase(f.paths.databasePath,{readonly:true});try {
         expect(db.prepare("SELECT password FROM authentication_ba_account").get()).toEqual({password:null});
         expect(db.prepare("SELECT count(*) n FROM authentication_ba_session").get()).toEqual({n:0});
@@ -597,7 +620,7 @@ describe("the upgrade marker under the security fence (target 50)",()=>{
     read(paths,db=>{expect(db.prepare("SELECT max(version) FROM schema_migrations").pluck().get()).toBe(49);expect(upgradeMarker(db)).toBe("absent");});
     expect(resume50(paths)).toMatchObject({trusted:true,quarantined:true});
     read(paths,db=>{expect(upgradeMarker(db)).toEqual(["pending"]);expect(effects(db)).toEqual(expected);});
-    // The ordinary store at the supported 56 sends it to the upgrade.
+    // The ordinary store at the supported 57 sends it to the upgrade.
     expect(()=>new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({code:"upgrade_required"}));
   });
 

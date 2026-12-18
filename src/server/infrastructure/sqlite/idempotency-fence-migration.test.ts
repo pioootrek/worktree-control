@@ -46,9 +46,9 @@ const ROW = `INSERT INTO operation_idempotency(operation_id,principal,idempotenc
 const epoch = (database: Database.Database) => database.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get() as string;
 
 describe("schema step 55: fence coverage of the idempotency records", () => {
-  it("is an explicit target below the supported 56, with its name, checksum and structural step", () => {
-    // Step 56 is the supported version; it is pinned in operator-principal-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(56);
+  it("is an explicit target below the supported 57, with its name, checksum and structural step", () => {
+    // Step 57 is the supported version; it is pinned in owner-continuity-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
     expect(IDEMPOTENCY_FENCE_VERSION).toBe(55);
     expect(schemaTarget(55)).toBe(55);
     expect(upgradeTarget(55)).toBe(55);
@@ -56,7 +56,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     expect(idempotencyFenceChecksum).toBe(createHash("sha256").update(`55\0security-fence-operation-idempotency\0${idempotencyFenceMigration.sql}`).digest("hex"));
     expect(structuralSteps(54, 55)).toEqual([{ version: 55, name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }]);
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
-    expect(() => schemaTarget(57)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(58)).toThrow("Unsupported schema target.");
   });
 
   it("adds exactly the three epoch triggers of the table, and changes no trigger of 54", () => {
@@ -67,7 +67,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
       expect(trigger.sql).toBe(`CREATE TRIGGER ${trigger.name} BEFORE ${event.toUpperCase()} ON operation_idempotency BEGIN UPDATE security_checkpoint SET epoch=${FENCE_EPOCH_FUNCTION}(epoch) WHERE singleton=1; END`);
     }
     // The coverage gains one step at 55; the step-54 replacement neither names nor replaces it.
-    expect(SECURITY_COVERAGE.at(-1)).toEqual({ version: 55, tables: IDEMPOTENCY_FENCE_TABLES, triggers: idempotencyFenceTriggers });
+    expect(SECURITY_COVERAGE.find(step => step.version === 55)).toEqual({ version: 55, tables: IDEMPOTENCY_FENCE_TABLES, triggers: idempotencyFenceTriggers });
     expect(SECURITY_REPLACEMENTS).toEqual([{ version: 54, triggers: fenceEpochTriggers }]);
     expect(FENCE_EPOCH_TABLES).not.toContain("operation_idempotency");
     // The effective set at 55 is that of 54 followed by the three additions (fence coverage first), each with step 55.

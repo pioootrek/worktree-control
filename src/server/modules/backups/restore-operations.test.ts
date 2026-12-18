@@ -12,6 +12,7 @@ import { BackupOperations } from "./backup-operations";
 import { backupPolicySchema } from "./policy";
 import { RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted } from "./restore-operations";
 import { writeRecord } from "./records";
+import { scopedAgent } from "./fixtures/backup-accounts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(restartFailure?: string) {
@@ -19,8 +20,10 @@ async function fixture(restartFailure?: string) {
   const store = new SqliteStateStore(database), authentication = new AuthenticationService(store);
   const oldToken = authentication.generateToken("fixture").token;
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
-  const owner = identity.bootstrapOwnerSession();
   const actor = authentication.authenticateInstallation(oldToken)!;
+  // A live agent account and its token, issued by the installation actor before the copy (owner sessions are retired,
+  // D3-1a): the restore must not let a credential captured in the copy authenticate again.
+  const agent = scopedAgent(store, identity, actor, { label: "captured in the copy" });
   store.addProject({ name: "Before", repositoryPath: root, port: 4400, executable: "node", args: [] });
   const policy = backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: ["create", "restore"] });
   let maintenance = false;
@@ -34,7 +37,7 @@ async function fixture(restartFailure?: string) {
   const restores = new RestoreOperations(backups, database, attachments, { authentication: () => store.getAuthenticationPolicy(), executionMode: () => authentication.mode(), enterMaintenance: () => { maintenance = true; }, restart: async execute => { if (restartFailure) throw new Error(restartFailure); work = execute; }, failure });
   cleanups.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close());
   const input = { action: "restore", backupId: backup.backupId, idempotencyKey: "restore-one", confirmation: "replace-entire-installation" };
-  return { root, database, attachments, store, policy, backups, restores, current, input, authentication, oldToken, newToken, owner, failure, execute: () => { if (!work) throw new Error("No handoff"); work(); } };
+  return { root, database, attachments, store, policy, backups, restores, current, input, authentication, oldToken, newToken, agent, failure, execute: () => { if (!work) throw new Error("No handoff"); work(); } };
 }
 describe("operator restore orchestration", () => {
   it("does not turn an older S3b receipt into a new handoff after admission closes", async () => {
@@ -101,7 +104,8 @@ describe("operator restore orchestration", () => {
       const auth = new AuthenticationService(restored), identity = new IdentityService(restored, undefined, undefined, undefined, auth);
       expect(auth.authenticateInstallation(f.oldToken)).toBeNull();
       expect(auth.authenticateInstallation(f.newToken)).toBeNull();
-      expect(() => identity.authenticateBearer(f.owner.token)).toThrow();
+      expect(() => identity.authenticateBearer(f.agent.token)).toThrow();
+      expect(restored.getPrincipal(f.agent.id)).toMatchObject({ kind: "agent" });
       expect(restored.listProjects().map(p => p.name)).toEqual(["Before"]);
       restored.addProject({ name: "Post-restore", repositoryPath: join(f.root, "post"), port: 4402, executable: "node", args: [] });
     } finally { restored.close(); }

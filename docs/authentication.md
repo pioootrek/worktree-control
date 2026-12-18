@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-11-22"
+last_reviewed: "2026-12-18"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -13,6 +13,12 @@ account mode and the protected recovery commands. For upgrading a `0.1.1`
 installation, read [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020)
 first. Implementation history and internal contracts are kept in the
 [authentication reference](https://github.com/pioootrek/worktree-control/blob/v0.2.0/docs/authentication-reference.md).
+
+Sections marked **integration branch** describe the unreleased authorization
+changes. On that branch, use [account administration](#manage-accounts-integration-branch)
+for people and agents. The [upgrade](#owner-accounts-at-upgrade) converts old
+owners to human accounts. Instructions for creating or using an owner session
+in the release candidate do not apply after conversion.
 
 ## Describe local authority (integration branch)
 
@@ -196,7 +202,9 @@ JSON
 ```
 
 Replies retain JSON-RPC `id`. Initialize returns `result.protocolVersion` and
-server capabilities; list returns only `session_describe` in `result.tools`.
+server capabilities. The list includes `session_describe`, the three project
+reads and `knowledge_create_thread`. The installation also sees four
+[account tools](#manage-accounts-integration-branch).
 Call returns the DTO in `result.structuredContent`, plus its JSON text in
 `result.content`, with `listener: "mcp"`. Missing credentials refuse
 `credential_required` before SDK dispatch (installed `describe-rpc-${mode}`).
@@ -304,8 +312,8 @@ unix socket is the local operator, with full authority, so it reads the same
 worktrees there but is no scoped reader. The installed admin and the zero-role
 agent do not replace that check.
 
-Over MCP, `tools/list` returns `project_list`, `project_status`,
-`project_worktrees` and `session_describe`. Call a project tool with the same
+Over MCP, `tools/list` includes `project_list`, `project_status` and
+`project_worktrees`. Call a project tool with the same
 arguments as the HTTP body:
 
 ```bash
@@ -412,6 +420,130 @@ before repeating the write. If standard output fails after the thread was
 written, the CLI exits 1 with an error whose `effect` is `committed`: the thread
 exists, so do not repeat the write. The legacy `knowledge create_thread` command, tool and
 route are unchanged.
+
+## Manage accounts (integration branch)
+
+### Set up the first account
+
+On a fresh integration installation, configure the provider and its HTTPS
+origin before creating any accounts. Follow the [provider configuration
+instructions](#turn-on-account-mode) for the private input and the matching
+`--public-url`. Skip the release candidate's owner bootstrap and enrollment
+steps. The integration build checks the configured provider, its storage and
+its ability to serve production accounts even when the account list is empty.
+
+1. As the local operator, run `worktree-control auth mode set better-auth`
+   and restart the controller with the configured HTTPS origin. Check that
+   `worktree-control auth status` reports `activeMode: better-auth`.
+2. Run `worktree-control account create human` and save the returned
+   `account.accountId`.
+3. Use that ID with `worktree-control auth provider enroll --principal-id ID --input-file /private/enroll.json`.
+   Keep the private enrollment file outside the repository and delete it
+   after use. Sign in at the configured origin.
+
+Enrollment enables sign-in. A fresh installation has **no administrator**.
+The first grant command is still pending, so the local operator manages
+accounts until an administrator can be appointed. On an upgraded installation
+check the [one-time admin decision](#owner-accounts-at-upgrade) before creating
+another account for someone who already has one.
+
+### Use the CLI
+
+Use the local CLI in `better-auth` mode. It takes no credential. With a
+running controller it uses the private socket. Otherwise it holds the
+controller lock for the entire command. Use the same `--data-dir` and
+`--state-dir` as the controller if you selected custom directories.
+
+```bash
+worktree-control account list --limit 20
+worktree-control account create human
+worktree-control account create agent
+```
+
+Each create returns an `account.accountId`. Creating a human leaves enrollment
+to a separate step. Creating an agent issues no token. Both accounts start
+without roles.
+
+Use `account list --cursor ID` with the previous page's `nextCursor`
+until it is `null`. Use `account get ID` to see the account's stored roles.
+For agents, both commands show metadata for up to eight tokens. Check
+`tokensTruncated` before assuming the list is complete.
+
+**Disabling an account** with `account disable ID` ends access and revokes
+active credentials. If `sessionsRemaining` is true, repeat the command
+with a new key or without a key to finish removing provider sessions.
+The account keeps its history, enrollment mappings and stored roles.
+An active mapping alone does not let a disabled person sign in.
+Only the local operator can disable the last active installation admin.
+Doing so can leave the installation without a human administrator.
+
+With a running controller, add `--idempotency-key KEY` to `create` or
+`disable` to let the same operator retrieve the original result by repeating
+the same request. Use a distinct key for each new action. Offline, the CLI
+refuses a key with `idempotency_unavailable` before writing. If the socket
+fails after submission, the CLI reports `admin_outcome_unknown` and never
+retries offline. If you get `previous_attempt_outcome_unknown`, the controller
+has kept the attempt but cannot return a confirmed result. Reusing the key
+will not repeat the write. Inspect the accounts first. Using a different
+key or omitting the key can create a second account.
+
+### Use the dashboard
+
+In account mode, open **Accounts** to select a person or agent and inspect
+their roles, enrollment and token metadata. A person without permission to
+manage accounts can still use their other views. In `open` and `token`,
+**System → Accounts** explains why account administration is unavailable.
+
+To disable an account, select it and type its full ID in the confirmation
+dialog. Disabling your own account ends your session. If a change requires
+a fresh login, sign in again. If the result is uncertain, check the account
+list before submitting another request. **Retry the same request** reuses
+the current dialog's key. Closing the dialog and opening a new one starts a
+new request.
+
+### Use HTTP and MCP
+
+The HTTP operations are `POST /api/operations/account.list`, `account.get`,
+`account.create` and `account.disable` under the same prefix. A signed-in
+human needs installation permission `accounts:manage` and a login less
+than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
+In `open` and `token`, valid account requests return `accounts_not_enabled`.
+The MCP installation sees `account_list`, `account_get`, `account_create`
+and `account_disable` in those modes and gets the same refusal. In
+`better-auth`, MCP accepts agents only. Agents cannot see or call the
+account tools. The worker listener has no account routes.
+
+## Retire owner sessions (integration branch)
+
+After the [account upgrade](#owner-accounts-at-upgrade), sign in as a human
+through the configured provider or use the local `account` commands.
+The old session cannot authenticate the converted account. The upgrade keeps
+the original author IDs on historical records.
+
+Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
+`WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
+The legacy identity CLI still selects the owner variable before
+`WORKTREE_CONTROL_TOKEN`. The Knowledge CLI first checks
+`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. In protected modes a rejected credential
+ends the request without trying another variable. In `open`, legacy identity
+commands run as the anonymous installation even if a credential is present.
+The shared operations reject credentials in that mode.
+
+The following changes apply to scripts using the release candidate.
+
+| Former entry point | Action on the integration branch |
+| --- | --- |
+| `auth provider owner create` and `auth provider human create`, `list` or `disable` | Use the shared `account` commands. Provider maintenance still handles enrollment and recovery for active humans. |
+| `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
+| `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
+| Token issue and revocation for existing agents, Knowledge projects and grants | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
+
+The upgrade revokes the old runtime delegations and the credentials they
+depended on, even if the former sponsor retains an active human account.
+Operations that required a live owner session for runtime delegation,
+Vault owner proof or worker recovery remain unavailable until their respective
+authorization changes land. Creating a human or holding the controller lock
+does not supply that proof.
 
 ## What this release provides
 
@@ -612,7 +744,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 56 is described in
+unreleased integration build's explicit upgrade to schema 57 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -669,16 +801,21 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-This section describes `integration/auth-unification`, not a release. The
-build runs schema 56 and never migrates an existing database at an ordinary
-start. An installation's database is in one of four states:
+The unreleased `integration/auth-unification` build runs schema 57. An
+ordinary start never migrates an existing database. Check which of these
+four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 56, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 56 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>`, which brings the structure to 56 with the marker pending; then upgrade needed |
+| Current | trusted fence, schema 57, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 57 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 57 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
+
+Check the inspection's `nextStep` before using the command in the table.
+An [operator ID collision](#operator-id-collisions) or an
+[unreadable owner identity](#unsupported-account-ids) requires intervention
+before the controller can establish or resume the fence.
 
 An ordinary start can [finish confirmation after a crash](#after-an-unclean-stop-or-a-storage-failure)
 before admitting a current installation. Until then, `upgrade inspect` reports
@@ -686,12 +823,82 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 56 with the marker `complete`. A
-schema-56 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 57 with the marker `complete`. A
+schema-57 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 55 is upgrade needed, but
+integration build completed at schema 50 through 56 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
+
+### Owner accounts at upgrade
+
+Before approving the plan, check `review.accounts` in the output of
+`upgrade inspect`. When `conversion` is `convert`, the plan lists every
+owner ID and status. Only **one owner in total, with active status** qualifies
+for an installation `admin` grant. For example, an active owner and a revoked
+owner together qualify for no grant. A fresh installation has no initial admin.
+
+`upgrade apply` converts all owners to human accounts. It preserves their
+IDs, active or revoked status, provider mappings, passwords, factors and
+historical authorship. Old owner sessions stay revoked. An enrolled person
+can sign in through the configured provider if the account is active.
+
+**After quarantine of an already converted database, no admin grant
+returns automatically.** Look for `conversion: "recorded"` and the reason
+`already_converted`. The statuses listed there describe the accounts at
+conversion. If the installation started at schema 57, the review instead
+shows `conversion: "fresh"` and `no_owner`. Neither case creates a grant.
+The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
+lets the controller verify the database even after a former owner has
+been disabled. The local operator retains access through the private
+socket or offline under the controller lock. Grant administration is
+scheduled for D3-1b.
+
+### Unsupported account IDs
+
+The fence first checks whether the database still matches the recorded
+owners. An oversized or unreadable historical owner ID can stop the upgrade
+at this check, before an account report is available. If inspection returns
+a pre-fence or fenced state with the next step `resolve the owner continuity
+failure`, look for `ownerContinuity.reason` in the output of
+`auth fence inspect`.
+
+- `owner_id` means the reader cannot recover an exact historical owner ID.
+- `owner_count` means the database has more than 64 owners.
+- `record` means the reader found inconsistent conversion data.
+
+After conversion at schema 57, the database cannot open if its conversion
+record is missing or inconsistent, or if an old owner session lacks a
+recorded revocation. No inspection result or reason field is available.
+`upgrade inspect` and `upgrade apply` return `upgrade_failed` with the next
+step `resolve the owner continuity failure`. The three `auth fence` commands
+(`inspect`, `establish` and `resume`) return `security_fence_pending`.
+Check the accompanying message for the owner continuity failure. Both
+codes can also indicate other problems.
+
+In all these cases, stop the upgrade.
+Both `auth fence establish` and `auth fence resume` need the same owner
+identity and cannot repair it. Preserve the database, its witness and
+backups together. Before any repair, have a reviewer check the stored IDs,
+their references, the conversion record and its members. For each former
+owner session, check both the revocation status and its timestamp.
+Truncating an ID or substituting a
+character for invalid bytes can identify a different account.
+
+When the database reaches `upgrade_needed`, both `upgrade inspect` and
+`upgrade apply` check all owner, human and agent IDs, including revoked
+accounts. IDs must start with an ASCII letter or digit and contain 1 to 160
+ASCII letters, digits, periods, underscores, colons or hyphens.
+
+If either command reports `upgrade_account_id_unsupported`, keep the database,
+its witness and backups together. Check `details.count` for the total and
+`details.findings` for up to 100 affected rows. Each problem identifies
+the row by its SQLite rowid. The displayed ID may be escaped, shortened
+or replaced with the rowid if the stored bytes cannot be displayed as
+text. A truncated list can omit rows. Arrange a reviewed migration of
+the affected IDs and their references
+before running `upgrade inspect` again. The refusal leaves any existing plan
+in place. It takes no upgrade backup and changes no account.
 
 ### Operator ID collisions
 
@@ -787,14 +994,12 @@ The upgrade resets the old authorization model and keeps everything else:
   interrupted.
 - **Kept.** The installation token and the mode, principals, provider
   accounts, passwords and factors, projects, Knowledge and history.
-- **Added.** One `admin` grant on the installation for the single active owner
-  in the new grants table, which nothing reads yet.
+- **Converted.** Each owner becomes a human account. Check the
+  [one-time admin decision](#owner-accounts-at-upgrade) before applying.
 
-Afterwards issue credentials and grant access again: `identity recover-owner`
-for a new owner session, then agent and runtime credentials, Knowledge grants
-and runtime delegations, and `auth provider recover` for accounts. A new
-credential confers nothing without a new grant. After a restore the order is
-resume, inspect, apply, then credentials.
+After a restore, run resume, inspect and apply in that order before
+recovering credentials. Recovery can clear authentication material that
+an ordinary upgrade would preserve. A new credential grants no roles.
 
 `pre-establishment-…` and `pre-upgrade-…` backups are plain trees that the
 operator removes; the catalogue protects them and never rotates them. A backup
@@ -1870,7 +2075,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 56 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 57 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -1879,7 +2084,8 @@ uses its verified creation marker. A missing witness on an established
 database always requires investigation.
 
 For a restore, a stale, missing or corrupt witness, or a startup that still
-requires explicit recovery, inspect again and choose the resumed mode:
+requires explicit recovery, inspect again. On the integration branch,
+choose the resumed mode only if `nextStep` is `auth fence resume`.
 
 ```sh
 worktree-control auth fence inspect --data-dir /private/installation
@@ -2063,16 +2269,14 @@ Release-candidate evidence, Linux x64 only:
   refused, and explicitly reissued credentials and grants work. The `fresh`
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
-  On the integration branch the same harness follows the reset: the
-  `public-0.1.1` baseline is refused at an ordinary start as needing
-  establishment, `auth fence establish --backup-dir` brings it to schema 56 with
-  the marker pending, ordinary openings are refused with `upgrade_required`,
-  `upgrade inspect` and `upgrade apply` complete it, every pre-upgrade owner and
-  agent credential is rejected, a new credential without a new grant is denied,
-  and the existing acceptance continues with an explicitly recovered owner and
-  new, explicitly granted credentials. Every resume (raw rollback and both
-  restore destinations) is followed by inspect and apply before credentials.
-  The `fresh` lane checks schema 56 with a complete marker and no upgrade.
+  On the integration branch the `public-0.1.1` fixture needs fence establishment
+  first. At schema 57 with a pending marker, ordinary openings fail with
+  `upgrade_required`. The explicit upgrade converts its sole active owner to
+  a human admin. The harness checks refusal of the old credentials and uses
+  provider enrollment for that human. After quarantine of the converted
+  database, the next upgrade must leave the admin grant absent. The `fresh`
+  fixture starts at schema 57 with a complete marker and checks that the
+  first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real
   controller and provider behind the HTTPS proxy fixture) passed during the

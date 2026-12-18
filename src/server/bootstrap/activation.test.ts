@@ -1,3 +1,4 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../paths";
 import { createControllerBackup, restoreControllerBackup } from "../controller-backup";
 import { AuthenticationService } from "../modules/authentication";
-import { IdentityService } from "../modules/identity";
+import { IdentityService, type CredentialAuthenticationRecord } from "../modules/identity";
 import { leaseTokenHash } from "../modules/lifecycle";
 import { SqliteStateStore } from "../infrastructure/sqlite";
-import { createFencedAt49, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
+import { createFencedAt49, openStoreAt, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "../infrastructure/sqlite/fixtures/protected-security";
+import { seedLegacyAgent, seedLegacyOwner } from "../infrastructure/sqlite/fixtures/legacy-identity";
+import { ownedFixtureDatabase } from "../unmanaged-sqlite-fixture";
 import { maintainSecurityFence } from "./security-maintenance";
 import { applyUpgrade, inspectUpgrade } from "./upgrade-maintenance";
 
@@ -36,7 +39,7 @@ const code = (operation: () => unknown) => { try { operation(); } catch (error) 
 const open = (paths: AppPaths) => code(() => new SqliteStateStore(paths.databasePath).close());
 
 describe("a schema-49 backup restored at the default ceilings", () => {
-  it.each(["existing", "empty"])("is restored into an %s installation as 49, resumed to 56 pending, refused until the upgrade, then current", async destination => {
+  it.each(["existing", "empty"])("is restored into an %s installation as 49, resumed to 57 pending, refused until the upgrade, then current", async destination => {
     const source = installation(), backup = join(source.dataDirectory, "..", "backup");
     const store = openStoreAt49(source.databasePath);
     try {
@@ -52,35 +55,62 @@ describe("a schema-49 backup restored at the default ceilings", () => {
     expect(open(target)).toBe("security_fence_recovery_required");
     const status = maintainSecurityFence(target, { action: "inspect" });
     expect(status).toMatchObject({ trusted: false, establishmentAllowed: false, schemaVersion: 49 });
-    expect(maintainSecurityFence(target, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 56 });
-    expect(version(target)).toBe(56);
+    expect(maintainSecurityFence(target, { action: "resume", expect: status.preflight, mode: "token" })).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 57 });
+    expect(version(target)).toBe(57);
     expect(marker(target)).toEqual({ state: "pending", plan_hash: null });
     expect(open(target)).toBe("upgrade_required");
     const inspection = inspectUpgrade(target);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 56, target: 56, marker: "pending" });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 57, target: 57, marker: "pending" });
     const result = await applyUpgrade(target, { expect: inspection.planHash! }, { directory: join(target.dataDirectory, "..", "maintenance"), applicationVersion: "test" });
-    expect(result).toMatchObject({ state: "current", planHash: inspection.planHash, schemaVersion: 56 });
+    expect(result).toMatchObject({ state: "current", planHash: inspection.planHash, schemaVersion: 57 });
     expect(marker(target)).toEqual({ state: "complete", plan_hash: inspection.planHash });
     const restored = new SqliteStateStore(target.databasePath);
     try { expect(restored.listProjects().map(project => project.name)).toEqual(["Restored runtime"]); } finally { restored.close(); }
   }, CYCLE);
 });
 
-describe("the authority reset as the product sees it", () => {
+/**
+ * Historical: the reset with a live owner, as an upgrade to 56 leaves it. From
+ * step 57 the upgrade converts the owner to a human account, and recovering an
+ * owner session no longer exists; that conversion and its reset are covered in
+ * `owner-continuity-upgrade.test.ts`. Pinned at the last target with owners.
+ *
+ * The schema-49 image is explicit historical input. No product writer creates
+ * an owner, an owner session, an agent below step 57, or a runtime delegation
+ * any more (D3-1a), so those rows are the test-only legacy seed and the store's
+ * own runtime writers, with the owner as their sponsor and author as the old
+ * builds wrote them. Everything still issued through the identity service is
+ * issued by the real token-mode installation actor, before and after.
+ */
+const OWNER_TARGET = 56;
+describe("the authority reset as the product sees it, at the last schema with owners", () => {
   it("rejects every old credential, leaves old grants and scopes conferring nothing, releases claims, and keeps the installation token, policy, accounts, passwords and factors", async () => {
     const paths = installation(), store = openStoreAt49(paths.databasePath);
     let seeded: { installationToken: string; ownerToken: string; agentToken: string; scopedToken: string; workerToken: string; agentId: string; projectId: string; runtimeId: string; ownerId: string };
     try {
       const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("local-cli").token;
-      const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-      const ownerToken = identity.bootstrapOwnerSession().token, owner = identity.authenticateBearer(ownerToken);
-      const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, owner), agent = identity.createAgent(owner);
-      identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, owner);
-      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, owner).token;
+      const installationActor = authentication.authenticateInstallation(installationToken)!;
+      expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
+      const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
+      const owner = seedLegacyOwner(ownedFixtureDatabase(store)), ownerToken = owner.token;
+      const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, installationActor);
+      const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
+      identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: ["knowledge:read"] }, installationActor);
+      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, installationActor).token;
       const runtime = store.addProject({ name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
-      identity.setRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, actions: ["projects:read"], expectedRevision: 0 }, owner);
-      const scopedToken = identity.issueRuntimeCredential({ principalId: agent.id, label: "scoped", projects: [{ projectId: runtime.id, actions: ["projects:read"] }] }, owner).token;
-      const worker = identity.createWorker(owner), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, owner).token;
+      // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
+      const at = new Date().toISOString();
+      expect(store.saveRuntimeDelegation({ principalId: agent.id, projectId: runtime.id, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, owner.principalId)).toBe(true);
+      const scopedId = randomUUID(), scopedToken = `wts_${scopedId}_${randomBytes(32).toString("hex")}`;
+      const scoped: CredentialAuthenticationRecord = { id: scopedId, principalId: agent.id, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedId}`,
+        verifierHash: createHash("sha256").update(scopedToken, "utf8").digest("hex"), status: "active", expiresAt: null, createdAt: at, revokedAt: null, lastUsedAt: null };
+      store.issueScopedCredential(scoped, [{ credentialId: scopedId, projectId: runtime.id, actions: ["projects:read"], createdAt: at }], owner.principalId);
+      const worker = identity.createWorker(installationActor), workerToken = identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, installationActor).token;
+      // Before the reset: the agent and worker tokens authenticate and the grant confers access; the owner session authenticates nothing.
+      expect(identity.authenticateBearer(scopedToken)).toMatchObject({ principalId: agent.id, credentialId: scopedId });
+      expect(() => identity.authorizeKnowledge(identity.authenticateBearer(agentToken), project.id, "knowledge:read")).not.toThrow();
+      expect(identity.authenticateBearer(workerToken)).toMatchObject({ principalId: worker.id, principalKind: "worker" });
+      expect(() => identity.authenticateBearer(ownerToken)).toThrow();
       store.acquireReservation({ projectId: runtime.id, worktreePath: "/code/kept-runtime", kind: "agent", owner: "agent:mcp:old", reason: "old claim",
         ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("old-claim"), idempotencyKey: "old-claim" });
       // A provider account with a password and a TOTP factor, written on the store's own guarded handle.
@@ -95,7 +125,7 @@ describe("the authority reset as the product sees it", () => {
     const kept = () => raw(paths, database => Object.fromEntries(["authentication_ba_user", "authentication_ba_account", "authentication_ba_two_factor", "authentication_provider_subjects", "authentication_account_policies", "knowledge_history"]
       .map(table => [table, database.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all()])));
     const before = kept(), policy = raw(paths, database => database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get());
-    expect(await upgradeFixture(paths.databasePath)).toMatch(/^[0-9a-f]{64}$/);
+    expect(await upgradeFixture(paths.databasePath, { target: OWNER_TARGET })).toMatch(/^[0-9a-f]{64}$/);
     expect(kept()).toEqual(before);
     expect(raw(paths, database => database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get())).toBe(policy);
     // The six old grant tables: every row is revoked; claims are released.
@@ -107,28 +137,31 @@ describe("the authority reset as the product sees it", () => {
       expect(database.prepare("SELECT count(*) FROM runtime_credential_scopes").pluck().get()).toBe(1);
       expect(database.prepare("SELECT count(*) FROM reservations WHERE released_at IS NULL").pluck().get()).toBe(0);
       expect(database.prepare("SELECT count(*) FROM principal_credentials WHERE status='active'").pluck().get()).toBe(0);
+      // The owner row is kept as it was; its session is revoked and nothing can recover a new one.
+      expect(database.prepare("SELECT kind,status FROM remote_principals WHERE id=?").get(seeded.ownerId)).toEqual({ kind: "owner", status: "active" });
     });
-    const store2 = new SqliteStateStore(paths.databasePath);
+    const store2 = openStoreAt(paths.databasePath, OWNER_TARGET);
     try {
-      const identity = new IdentityService(store2, undefined, undefined, undefined, undefined, store2), authentication = new AuthenticationService(store2);
+      const authentication = new AuthenticationService(store2), identity = new IdentityService(store2, undefined, undefined, undefined, authentication, store2);
       for (const token of [seeded.ownerToken, seeded.agentToken, seeded.scopedToken, seeded.workerToken]) expect(() => identity.authenticateBearer(token)).toThrow();
       // The installation token and the mode are kept.
       expect(authentication.verifyInstallationToken(seeded.installationToken)).toBe(true);
       expect(store2.getAuthenticationPolicy().mode).toBe("token");
-      // A new owner session, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
-      const owner = identity.authenticateBearer(identity.recoverOwnerSession().token);
-      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, owner).token);
+      // The kept installation token, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
+      const installationActor = authentication.authenticateInstallation(seeded.installationToken)!;
+      expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
+      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, installationActor).token);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).toThrow();
       expect(() => identity.authorizeRuntime(fresh, seeded.runtimeId, "projects:read")).toThrow();
       // An explicit new grant gives access again.
-      identity.setKnowledgeGrant({ principalId: seeded.agentId, projectId: seeded.projectId, permissions: ["knowledge:read"] }, owner);
+      identity.setKnowledgeGrant({ principalId: seeded.agentId, projectId: seeded.projectId, permissions: ["knowledge:read"] }, installationActor);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).not.toThrow();
     } finally { store2.close(); }
   }, CYCLE);
 });
 
 describe("a fresh and an upgraded database", () => {
-  it("have the same tables, indexes, triggers and migration checksums; only the marker's plan hash tells them apart", async () => {
+  it("have the same tables, indexes, triggers and migration checksums; only the marker's plan hash and the continuity record's origin tell them apart", async () => {
     const fresh = installation(), upgraded = installation();
     new SqliteStateStore(fresh.databasePath).close();
     createFencedAt49(upgraded.databasePath);
@@ -140,6 +173,11 @@ describe("a fresh and an upgraded database", () => {
     expect(structure(upgraded)).toEqual(structure(fresh));
     expect(marker(fresh)).toEqual({ state: "complete", plan_hash: null });
     expect(marker(upgraded)).toEqual({ state: "complete", plan_hash: planHash });
+    // Neither had an owner: the fresh record has no plan, the upgrade's names its plan; neither has an identity or a member.
+    const continuity = (paths: AppPaths) => raw(paths, database => ({ record: database.prepare("SELECT format,origin,owners,identity,plan_hash FROM owner_continuity").all(),
+      members: database.prepare("SELECT count(*) FROM owner_continuity_members").pluck().get() }));
+    expect(continuity(fresh)).toEqual({ record: [{ format: 1, origin: "fresh", owners: 0, identity: null, plan_hash: null }], members: 0 });
+    expect(continuity(upgraded)).toEqual({ record: [{ format: 1, origin: "upgrade", owners: 0, identity: null, plan_hash: planHash }], members: 0 });
     for (const paths of [fresh, upgraded]) expect(open(paths)).toBe("opened");
   }, CYCLE);
 });

@@ -12,6 +12,7 @@ import { nullLogWriter } from "./log-writer";
 import { IdentityService } from "./modules/identity";
 import { RuntimeAccessDenied } from "./modules/runtime";
 import type { ProcessManager } from "./process-manager";
+import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import { PresetArgumentsError, type ProjectTestCommandResolver } from "./test-command";
 import { humanVerificationSchema } from "@/shared/contracts/human-verification";
@@ -24,6 +25,9 @@ const SENTINEL = "SECRET-LOG-COMMAND-ENV";
 const modes = ["credential-revoked", "credential-expired", "delegation-revoked", "delegation-expired", "sponsor-disabled"] as const;
 type Mode = typeof modes[number];
 
+// Delegations and scoped credentials are synthetic rows sponsored by an active
+// human account (no live issuer exists since D3-1a); the real runtime
+// authorization reads them at every recheck.
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "scoped-tests-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -32,30 +36,30 @@ function fixture() {
   let now = Date.now();
   const clock = () => new Date(now).toISOString();
   const identity = new IdentityService(store, clock, undefined, undefined, undefined, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+  const authority = syntheticRuntimeAuthority(store, clock);
   const projects = [0, 1].map(index => store.addProject({ name: `P${index}`, repositoryPath: index ? join(root, "foreign") : root,
     port: 3700 + index, launchPreset: "none", executable: "", args: [] }));
-  const agents = projects.map(() => identity.createAgent(owner));
+  const agents = projects.map(() => authority.agent());
   const grant = (index: number, actions: readonly RuntimeAction[] = ["tests:run"]) => {
     const current = store.getRuntimeDelegation(agents[index].id, projects[index].id);
-    return identity.setRuntimeDelegation({ principalId: agents[index].id, projectId: projects[index].id, actions: [...actions], expectedRevision: current?.revision ?? 0 }, owner);
+    return authority.delegate({ principalId: agents[index].id, projectId: projects[index].id, actions, expectedRevision: current?.revision ?? 0 });
   };
   grant(0); grant(1);
   const issue = (index = 0, actions: readonly RuntimeAction[] = ["tests:run"]) => {
-    const issued = identity.issueRuntimeCredential({ principalId: agents[index].id, label: "test", expiresAt: new Date(now + 60_000).toISOString(),
-      projects: [{ projectId: projects[index].id, actions: [...actions] }] }, owner);
+    const issued = authority.issue({ principalId: agents[index].id, label: "test", expiresAt: new Date(now + 60_000).toISOString(),
+      projects: [{ projectId: projects[index].id, actions }] });
     return { actor: identity.authenticateBearer(issued.token), issued };
   };
   const { actor, issued } = issue();
   const invalidate = (mode: Mode) => {
-    if (mode === "credential-revoked") identity.revokeCredential(issued.credential.id, owner);
+    if (mode === "credential-revoked") authority.revokeCredential(issued.credential.id);
     if (mode === "credential-expired") now += 60_001;
-    if (mode === "sponsor-disabled") store.savePrincipal({ id: owner.principalId, kind: "owner", status: "revoked" }, "test");
-    if (mode === "delegation-revoked") identity.revokeRuntimeDelegation({ principalId: agents[0].id, projectId: projects[0].id,
-      expectedRevision: store.getRuntimeDelegation(agents[0].id, projects[0].id)!.revision }, owner);
+    if (mode === "sponsor-disabled") authority.disableSponsor();
+    if (mode === "delegation-revoked") authority.revokeDelegation({ principalId: agents[0].id, projectId: projects[0].id,
+      expectedRevision: store.getRuntimeDelegation(agents[0].id, projects[0].id)!.revision });
     if (mode === "delegation-expired") {
-      identity.setRuntimeDelegation({ principalId: agents[0].id, projectId: projects[0].id, actions: ["tests:run"],
-        expectedRevision: store.getRuntimeDelegation(agents[0].id, projects[0].id)!.revision, expiresAt: new Date(now + 1).toISOString() }, owner);
+      authority.delegate({ principalId: agents[0].id, projectId: projects[0].id, actions: ["tests:run"],
+        expectedRevision: store.getRuntimeDelegation(agents[0].id, projects[0].id)!.revision, expiresAt: new Date(now + 1).toISOString() });
       now += 2;
     }
   };
@@ -100,7 +104,7 @@ function fixture() {
     await vi.waitFor(() => expect(manager.status().running).toBe(1));
     return { release, run };
   };
-  return { root, store, identity, owner, projects, agents, grant, issue, actor, issued, invalidate, hooks, git, resolver, manager,
+  return { root, store, identity, authority, projects, agents, grant, issue, actor, issued, invalidate, hooks, git, resolver, manager,
     service, session, input, enqueue, terminal, block, processes, marker, setDelay: (value: number) => { delay = value; }, exists: () => existsSync(marker) };
 }
 
@@ -147,8 +151,14 @@ describe("scoped finite verification", () => {
       await expect(f.enqueue(f.input, narrow)).rejects.toThrow(RuntimeAccessDenied);
     }
     for (const action of runtimeActions.filter(action => action !== "tests:run")) expect(() => f.identity.authorizeRuntime(f.actor, f.projects[0].id, action)).toThrow();
-    expect(() => f.identity.issueRuntimeCredential({ principalId: f.agents[0].id, label: "elevate", projects: [{ projectId: f.projects[0].id, actions: ["tests:run"] }] }, f.actor)).toThrow();
-    expect(() => f.identity.rotateRuntimeCredential({ credentialId: f.issued.credential.id, projects: [{ projectId: f.projects[0].id, actions: runtimeActions }] }, f.owner)).toThrow();
+    // The scoped agent cannot reach the retired issuance or rotation to elevate itself; neither writes anything.
+    const credentials = f.store.listPrincipalCredentials(f.agents[0].id);
+    expect(() => f.identity.issueRuntimeCredential({ principalId: f.agents[0].id, label: "elevate", projects: [{ projectId: f.projects[0].id, actions: ["tests:run"] }] }, f.actor))
+      .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+    expect(() => f.identity.rotateRuntimeCredential({ credentialId: f.issued.credential.id, projects: [{ projectId: f.projects[0].id, actions: runtimeActions }] }, f.actor))
+      .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+    expect(f.store.listPrincipalCredentials(f.agents[0].id)).toEqual(credentials);
+    expect(f.store.listRuntimeCredentialScopes(f.issued.credential.id)).toEqual(f.issued.scopes);
   });
 
   it.each(["actor", "requester", "principalId", "credentialId", "environment", "command", "profile", "args", "leaseToken"])("rejects injected %s in the shared application", async field => {

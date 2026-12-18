@@ -2,27 +2,42 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import type { CredentialAuthenticationRecord } from "@/server/modules/identity";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticationRecord } from "@/server/modules/identity";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { ExclusiveConnectionError } from "./exclusive-connection";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { ACCOUNT_GRANTS_READ_LIMIT } from "./account-grants-queries";
+import { seedLegacyOwner } from "./fixtures/legacy-identity";
+import { upgradeFixture } from "./fixtures/protected-security";
+import { openStoreAt49 } from "./fixtures/released-schema";
 import { PROJECT_LIST_LIMIT } from "./project-directory-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 const AT = "2026-11-18T00:00:00.000Z";
+/** The trusted operator as the account.disable writer's stored author, with the provenance `local_lock` that `account disable` records offline. A synthetic label, not a live authorization. */
+const OPERATOR = Object.freeze({ principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
+/** Product variables that would otherwise choose directories or credentials from the caller's environment. */
+const PRODUCT_VARIABLES = ["DATA_DIR", "STATE_DIR", "TOKEN", "OWNER_TOKEN", "KNOWLEDGE_TOKEN"]
+  .flatMap(name => [`WORKTREE_CONTROL_${name}`, `WORKTREE_SWITCHER_${name}`]);
 const roots: string[] = [];
 const stores: SqliteStateStore[] = [];
+beforeEach(() => { for (const name of PRODUCT_VARIABLES) vi.stubEnv(name, undefined); });
 afterEach(() => {
-  for (const store of stores.splice(0)) store.close();
+  for (const store of stores.splice(0)) { try { store.close(); } catch { /* already closed */ } }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  vi.unstubAllEnvs();
 });
 
+/** Synthetic data and state directories of their own; nothing comes from the environment. */
+function syntheticPaths(prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix)); roots.push(root);
+  return resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
+}
+
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "authorization-read-ports-")); roots.push(root);
-  const path = resolveAppPaths(join(root, "data")).databasePath;
+  const path = syntheticPaths("authorization-read-ports-").databasePath;
   const store = new SqliteStateStore(path, undefined, { admission: "strict" }); stores.push(store);
   const database = ownedFixtureDatabase(store);
   const machine = store.machineCredentialReader(), grants = store.accountGrantsReader(), directory = store.projectDirectoryReader();
@@ -33,15 +48,40 @@ function fixture() {
   const grant = (account: string, role: string, projectId: string | null) => database.prepare(
     "INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)",
   ).run(account, role, projectId === null ? "installation" : "project", projectId, AT);
-  const credential = (kind: CredentialAuthenticationRecord["kind"] = "agent_token", expiresAt: string | null = null) => {
+  // Machine credentials only: owner principals and owner sessions are historical at schema 57 and
+  // have no writer (D3-1a); their stored rows are read below from a real explicit conversion.
+  const credential = (kind: "agent_token" | "worker_token" = "agent_token", expiresAt: string | null = null) => {
     const id = randomUUID(), principalId = randomUUID();
-    store.savePrincipal({ id: principalId, kind: kind === "owner_session" ? "owner" : kind === "worker_token" ? "worker" : "agent", status: "active" }, "fixture");
+    store.savePrincipal({ id: principalId, kind: kind === "worker_token" ? "worker" : "agent", status: "active" }, "fixture");
     const row: CredentialAuthenticationRecord = { id, principalId, kind, label: "fixture", tokenPrefix: "fixture",
       verifierHash: createHash("sha256").update(randomUUID()).digest("hex"), status: "active", expiresAt, createdAt: AT, revokedAt: null, lastUsedAt: AT };
     store.saveCredential(row, "fixture");
     return row;
   };
-  return { store, path, database, machine, grants, directory, project, grant, credential };
+  /** account.disable's writer as the trusted operator runs it: status revoked, active credentials revoked, grants kept. */
+  const disable = (id: string) => store.accountAdministration().disable(id, { protectLastAdmin: false, at: AT, sessionLimit: 100, author: OPERATOR });
+  return { store, path, database, machine, grants, directory, project, grant, credential, disable };
+}
+
+/**
+ * A released schema-49 installation with exactly one active owner and its
+ * active owner session (the test-only legacy seed of what the removed
+ * bootstrap wrote), then the real explicit upgrade (`upgrade inspect` and
+ * `apply --expect`), which converts the owner into a human with the same ID,
+ * grants it installation admin and revokes the session. No grant or
+ * credential is written here. Returns the upgraded store under strict admission.
+ */
+async function convertedOwner() {
+  const path = syntheticPaths("authorization-read-ports-owner-").databasePath;
+  const released = openStoreAt49(path);
+  let owner!: ReturnType<typeof seedLegacyOwner>;
+  try {
+    owner = seedLegacyOwner(ownedFixtureDatabase(released), { at: AT });
+    if (released.schemaVersion() !== 49) throw new Error("The conversion fixture must start at the released schema 49.");
+  } finally { released.close(); }
+  await upgradeFixture(path);
+  const store = new SqliteStateStore(path, undefined, { admission: "strict" }); stores.push(store);
+  return { store, owner, machine: store.machineCredentialReader(), grants: store.accountGrantsReader() };
 }
 
 describe("store authorization read ports under strict admission", () => {
@@ -62,7 +102,7 @@ describe("store authorization read ports under strict admission", () => {
     });
   });
 
-  it.each(["agent_token", "worker_token", "owner_session"] as const)("returns only the stored facts of a committed %s and its principal", async kind => {
+  it.each(["agent_token", "worker_token"] as const)("returns only the stored facts of a committed %s and its principal", async kind => {
     const f = fixture();
     let id!: string;
     await f.store.admission.run(() => {
@@ -72,7 +112,7 @@ describe("store authorization read ports under strict admission", () => {
       expect(read.verifierHash === row.verifierHash).toBe(true);
       const { verifierHash: _hash, ...facts } = read; void _hash;
       expect(facts).toEqual({ id, principalId: row.principalId, kind, status: "active", expiresAt: null, createdAt: AT, revokedAt: null,
-        principal: { id: row.principalId, kind: kind === "owner_session" ? "owner" : kind === "worker_token" ? "worker" : "agent", status: "active" } });
+        principal: { id: row.principalId, kind: kind === "worker_token" ? "worker" : "agent", status: "active" } });
     });
     // An independent read-only fixture connection observes the committed row.
     const committed = unmanagedFixtureDatabase(f.path, { readonly: true });
@@ -102,10 +142,11 @@ describe("store authorization read ports under strict admission", () => {
     const f = fixture();
     await f.store.admission.run(() => {
       f.project("project-a"); f.project("project-b", "archived");
-      for (const kind of ["owner", "agent", "worker"] as const) f.store.savePrincipal({ id: kind, kind, status: "active" }, "fixture");
-      f.store.humanAccounts().createHumanPrincipal({ id: "human", kind: "human", status: "active" }, "fixture");
-      f.grant("owner", "admin", null); f.grant("human", "reader", "project-b"); f.grant("human", "operator", "project-a");
-      expect(f.grants.accountGrants("owner")).toEqual({ kind: "owner", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
+      for (const kind of ["agent", "worker"] as const) f.store.savePrincipal({ id: kind, kind, status: "active" }, "fixture");
+      for (const id of ["admin", "human"]) f.store.humanAccounts().createHumanPrincipal({ id, kind: "human", status: "active" }, "fixture");
+      f.grant("admin", "admin", null); f.grant("human", "reader", "project-b"); f.grant("human", "operator", "project-a");
+      // The current installation admin is a human account; no owner principal can be written at this schema.
+      expect(f.grants.accountGrants("admin")).toEqual({ kind: "human", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
       expect(f.grants.accountGrants("human")).toEqual({ kind: "human", status: "active", grants: [
         { role: "reader", scopeKind: "project", projectId: "project-b" }, { role: "operator", scopeKind: "project", projectId: "project-a" },
       ] });
@@ -113,9 +154,34 @@ describe("store authorization read ports under strict admission", () => {
       expect(f.grants.accountGrants("missing")).toBeNull(); expect(f.grants.accountGrants("project-a")).toBeNull();
       f.database.prepare("DELETE FROM account_grants WHERE account_id='human' AND role='reader'").run();
       expect(f.grants.accountGrants("human")?.grants.map(row => row.role)).toEqual(["operator"]);
-      f.store.savePrincipal({ id: "owner", kind: "owner", status: "revoked" }, "fixture");
-      expect(f.grants.accountGrants("owner")?.status).toBe("revoked");
-      expect(f.grants.accountGrants("owner")?.grants).toHaveLength(1);
+      // Disabled through the account.disable writer: the reader reports the status and keeps every stored grant.
+      expect(f.disable("admin")).toMatchObject({ kind: "human", changed: true });
+      expect(f.grants.accountGrants("admin")).toEqual({ kind: "human", status: "revoked", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
+      expect(f.disable("human")).toMatchObject({ kind: "human", changed: true });
+      expect(f.grants.accountGrants("human")).toEqual({ kind: "human", status: "revoked", grants: [{ role: "operator", scopeKind: "project", projectId: "project-a" }] });
+      f.store.savePrincipal({ id: "agent", kind: "agent", status: "revoked" }, "fixture");
+      expect(f.grants.accountGrants("agent")).toEqual({ kind: "agent", status: "revoked", grants: [] });
+    });
+  });
+
+  it("reads a converted former owner's historical owner session as revoked, and its admin grant through a later disable", async () => {
+    const { store, owner, machine, grants } = await convertedOwner();
+    await store.admission.run(() => {
+      expect(store.schemaVersion()).toBe(SUPPORTED_SCHEMA_VERSION);
+      // The upgrade, not this fixture, turned the owner into a human with the same ID and granted installation admin.
+      expect(grants.accountGrants(owner.principalId)).toEqual({ kind: "human", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
+      const session = machine.credential(owner.credentialId)!;
+      expect(session.verifierHash).toMatch(/^[0-9a-f]{64}$/);
+      const { verifierHash: _hash, revokedAt, ...facts } = session; void _hash;
+      expect(facts).toEqual({ id: owner.credentialId, principalId: owner.principalId, kind: "owner_session", status: "revoked", expiresAt: null, createdAt: AT,
+        principal: { id: owner.principalId, kind: "human", status: "active" } });
+      expect(typeof revokedAt).toBe("string"); expect(new Date(revokedAt!).toISOString()).toBe(revokedAt);
+      // Disabling the account keeps the historical row as it is (it was already revoked) and every stored grant.
+      expect(store.accountAdministration().disable(owner.principalId, { protectLastAdmin: false, at: AT, sessionLimit: 100, author: OPERATOR }))
+        .toMatchObject({ kind: "human", changed: true, revokedTokens: 0 });
+      expect(machine.credential(owner.credentialId)).toMatchObject({ kind: "owner_session", status: "revoked", revokedAt, principal: { kind: "human", status: "revoked" } });
+      expect(grants.accountGrants(owner.principalId)).toEqual({ kind: "human", status: "revoked", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] });
+      expect(store.getPrincipal(owner.principalId)).toEqual({ id: owner.principalId, kind: "human", status: "revoked" });
     });
   });
 

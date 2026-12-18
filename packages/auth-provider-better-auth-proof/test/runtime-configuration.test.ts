@@ -9,9 +9,10 @@ import { AuthenticationService, loadAuthenticationProvider, type AuthenticationP
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import type { ProcessManager } from "@/server/process-manager";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
-import { runtimeReaderFixture, EXISTING_OWNER, SECRET } from "./runtime-reader-fixture";
+import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
+import { seedRuntimeDelegation, seedScopedCredential } from "./account-seeds";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { ORIGIN, OWNER_PASSWORD, readCommitted } from "./fixture";
+import { ORIGIN, HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 
 const route = "/api/runtime/configuration";
@@ -28,10 +29,10 @@ async function fixture(permissions = ["profiles:select", "config:write"], verifi
   const configurationBaseRevision = await f.core(() => f.store.getProjectConfigurationRevision(f.a.id)!);
   await assign(f, permissions); expect(f.load).not.toHaveBeenCalled();
   await f.enroll(); const http = await f.listen();
-  expect((await http.human.login(OWNER_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
-  expect((await http.owner.login()).status).toBe(200);
+  expect((await http.human.login(HUMAN_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await http.existing.login()).status).toBe(200);
   const second = new BrowserClient(http.human.socketPath);
-  expect((await second.login(OWNER_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await second.login(HUMAN_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
   const call = (body: unknown, client = http.human) => client.call(route, { body });
   return { ...f, configurationBaseRevision, http, second, call };
 }
@@ -54,7 +55,7 @@ describe("real provider human profile selection and timeout-only configuration",
       expect((await f.call(permission === "profiles:select" ? profiles(f) : config(f))).status).toBe(200);
       expect((await f.call(permission === "profiles:select" ? select(f) : timeout(f))).status).toBe(200);
       expect((await f.call(permission === "profiles:select" ? config(f) : profiles(f))).status).toBe(403);
-      expect((await f.call(profiles(f), f.http.owner)).status).toBe(403);
+      expect((await f.call(profiles(f), f.http.existing)).status).toBe(403);
       expect((await f.call({ ...profiles(f), projectId: f.b.id })).status).toBe(403);
       expect((await f.call({ ...profiles(f), projectId: "00000000-0000-4000-8000-000000000000" })).status).toBe(403);
       expect(await rev(f)).toBe(1); expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
@@ -93,19 +94,19 @@ describe("real provider human profile selection and timeout-only configuration",
     const f = await fixture(); try { expect((await f.call(select(f, extra))).status).toBeGreaterThanOrEqual(400); expect(await rev(f)).toBe(0); } finally { await f.close(); }
   });
   it.each([{ presetId: "node:injected" }, { worktreePath: "/not-discovered" }, { presetId: "../../node:test" }, { timeoutMs: 0 }, { timeoutMs: 86400001 },
-    { command: "node" }, { profile: "staging" }, { principalId: EXISTING_OWNER }, { authority: {} }, { session: "foreign" }, { timeoutMs: 1, unexpected: true }])("rejects undiscovered presets/paths or injected fields: %j", async extra => {
+    { command: "node" }, { profile: "staging" }, { principalId: EXISTING_HUMAN }, { authority: {} }, { session: "foreign" }, { timeoutMs: 1, unexpected: true }])("rejects undiscovered presets/paths or injected fields: %j", async extra => {
     const f = await fixture(); try { expect((await f.call(timeout(f, extra))).status).toBeGreaterThanOrEqual(400); expect(await rev(f)).toBe(0); } finally { await f.close(); }
   });
   it("rejects clone/foreign/agent/legacy actors and another original session's lease without manufacturing credentials", async () => {
     const f = await fixture(["claims:manage", "profiles:select", "config:write"]);
     try {
       const actor = await f.actor(f.http.human);
-      for (const forged of [{ ...actor }, { ...actor, principalId: EXISTING_OWNER }, f.agentActor, f.oldOwner])
+      for (const forged of [{ ...actor }, { ...actor, principalId: EXISTING_HUMAN }, f.agentActor, f.legacyBearer])
         await expect(f.service.humanConfigurationOperation(forged as ProviderSessionActor, select(f))).rejects.toThrow();
       const id = await take(f);
       expect((await f.call(select(f, { reservationId: id }), f.second)).status).toBe(409);
-      await assign(f, ["profiles:select", "config:write"], EXISTING_OWNER);
-      expect((await f.call(select(f, { reservationId: id }), f.http.owner)).status).toBe(409);
+      await assign(f, ["profiles:select", "config:write"], EXISTING_HUMAN);
+      expect((await f.call(select(f, { reservationId: id }), f.http.existing)).status).toBe(409);
       expect((await f.call(select(f, { reservationId: id }))).status).toBe(200);
       expect((await f.call(timeout(f, { expectedRevision: 1, reservationId: id }))).status).toBe(200);
       // No separate claims:manage check when consuming the original ceiling.
@@ -157,8 +158,8 @@ describe("real provider human profile selection and timeout-only configuration",
   it.each(["revoke", "regrant", "disable", "logout", "expiry", "generation", "configuration", "recovery", "factor-reset"])("rechecks exact original authority after Git idle/readmission: %s", async reason => {
     const f = await fixture(["config:write"]); const entered = gate(), resume = gate(); let pending: Promise<unknown> | undefined;
     try {
-      const client = reason === "recovery" ? f.http.owner : f.http.human;
-      if (reason === "recovery") await assign(f, ["config:write"], EXISTING_OWNER);
+      const client = reason === "recovery" ? f.http.existing : f.http.human;
+      if (reason === "recovery") await assign(f, ["config:write"], EXISTING_HUMAN);
       f.hooks.git = async () => { entered.open(); await resume.opened; };
       pending = f.call(timeout(f), client); await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
@@ -168,7 +169,7 @@ describe("real provider human profile selection and timeout-only configuration",
       if (reason === "expiry") await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?', [new Date(Date.now() - 60000).toISOString()]);
       if (reason === "generation") await f.sql("UPDATE authentication_account_policies SET generation=generation+1");
       if (reason === "configuration") await f.composition.execute({ command: "auth-provider", action: "configure", input: { module: join(f.root, "runtime-provider.mjs"), origin: "https://next-controller.test", signingSecret: { kind: "preserve" } } });
-      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_OWNER, ...f.input({ newPassword: "replacement-config-password-1" })]);
+      if (reason === "recovery") await f.run(["recover", "--principal-id", EXISTING_HUMAN, ...f.input({ newPassword: "replacement-config-password-1" })]);
       if (reason === "factor-reset") await f.run(["recover", "--principal-id", f.human, ...f.input({ newPassword: "replacement-human-reset-password-1", factors: "reset" })]);
       resume.open(); expect([401, 403]).toContain((await pending as {status:number}).status); expect(await rev(f)).toBe(0); expect(audits(f)).toEqual([]);
     } finally { resume.open(); await pending; await f.close(); }
@@ -216,8 +217,12 @@ describe("real provider human profile selection and timeout-only configuration",
       const actor = await f.actor(f.http.human);
       const agent = await f.core(() => {
         const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store);
-        identity.setRuntimeDelegation({ principalId: f.agentActor.principalId, projectId: f.a.id, actions: ["config:write"], expectedRevision: 1 }, f.oldOwner);
-        return identity.authenticateBearer(identity.issueRuntimeCredential({ principalId: f.agentActor.principalId, label: "configuration CAS", projects: [{ projectId: f.a.id, actions: ["config:write"] }] }, f.oldOwner).token);
+        // No caller can administer runtime delegations since D3-1a, the legacy bearer included.
+        expect(() => identity.setRuntimeDelegation({ principalId: f.agentActor.principalId, projectId: f.a.id, actions: ["config:write"], expectedRevision: 1 }, f.legacyBearer))
+          .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+        // The scoped agent's synthetic delegation moves to config:write under the existing human sponsor.
+        seedRuntimeDelegation(f.store, f.agentActor.principalId, f.a.id, ["config:write"], EXISTING_HUMAN, 1);
+        return identity.authenticateBearer(seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "configuration CAS").token);
       });
       const human = f.service.humanConfigurationOperation(actor, timeout(f));
       const machine = f.core(() => f.service.setScopedTestPresetTimeout(agent, { owner: "agent:mcp:configuration", claimToken: () => { throw new Error("unclaimed"); } },
