@@ -2,8 +2,9 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { vaultFixture } from "./modules/dev-vault/test-fixture";
-import { AuthenticationService } from "./modules/authentication";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
@@ -11,22 +12,28 @@ import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
 import type { DirectoryBrowser } from "./directory-browser";
 import { runDevVaultCommand } from "../cli/dev-vault";
-import { DevVaultOperations } from "./modules/dev-vault";
+import { DevVaultError, DevVaultOperations } from "./modules/dev-vault";
+import { devVaultFailure } from "./transports/dev-vault";
 import { ProjectLifecycle } from "./modules/lifecycle";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+/**
+ * The controller's HTTP and MCP routes over the fixture's real identity and
+ * token-mode installation (or open mode). Owner sessions were retired (D3-1a):
+ * no bearer reaches the Vault's owner path here, so these routes serve
+ * `f.productVault`, the Vault as the controller composes it.
+ */
 async function setup(mode: "token" | "open" = "token") {
   const f = vaultFixture(); cleanups.push(() => f.close());
-  if (mode === "open") new AuthenticationService(f.store).setMode(mode, "fixture");
-  const authentication = new AuthenticationService(f.store);
-  const installationToken = authentication.generateToken("fixture").token;
+  const authentication = f.authentication, installationToken = f.installationToken;
+  if (mode === "open") authentication.setMode(mode, "fixture");
   const events = new EventStream(); cleanups.push(() => events.close());
   const diagnostics: unknown[] = [];
   const processes = new ProcessManager(), lifecycle = new ProjectLifecycle(f.store, processes);
   const service = new ControlService(f.store, { list: vi.fn(() => { throw new Error("Vault must not inspect or run source"); }) } as never,
     processes, undefined, undefined, undefined, undefined, undefined, undefined, lifecycle);
-  const vault = new DevVaultOperations(f.vault, lifecycle);
+  const vault = new DevVaultOperations(f.productVault, lifecycle);
   const web = createControllerServer({ service, identity: f.identity, authentication, devVault: vault, events,
     directoryBrowser: {} as DirectoryBrowser, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
@@ -128,31 +135,37 @@ describe("vault HTTP, MCP and CLI", () => {
     expect(JSON.stringify(diagnostics)).not.toContain("FAKE_MALFORMED_DEV_PAYLOAD");
     expect(JSON.stringify(diagnostics)).toContain("MCP request JSON is invalid.");
   });
-  it("denies owner-token-only, installation/open authority and requester role claims", async () => {
+  it("denies installation/open authority, signed or not, and requester role claims", async () => {
     const { f, call, installationToken } = await setup();
     const cmd = f.command({ operation: "list" });
-    for (const token of [f.ownerToken, installationToken, undefined]) {
-      const response = await call({ command: cmd }, token); expect(response.status).toBe(403);
+    for (const [token, proof] of [[installationToken, f.proof(cmd, f.installation)], [installationToken, undefined], [undefined, undefined], [f.first.token, f.proof(cmd, f.first.actor)]] as const) {
+      const response = await call({ command: cmd, ...(proof ? { proof } : {}) }, token); expect(response.status).toBe(403);
       expect(response.headers.get("cache-control")).toBe("no-store");
     }
     const spoof = await call({ command: { ...cmd, role: "owner" } }, f.first.token);
     expect(spoof.status).toBe(400);
     const open = await setup("open"), openCommand = open.f.command({ operation: "list" });
-    expect((await open.call({ command: openCommand, proof: open.f.proof(openCommand) }, open.f.ownerToken)).status).toBe(403);
+    const openActor = { principalId: "installation", credentialId: "open" };
+    expect((await open.call({ command: openCommand, proof: open.f.proof(openCommand, openActor) })).status).toBe(403);
   });
-  it("returns a fixed retryable expiry code over HTTP without executing the import", async () => {
+  it("refuses an authentic or expired historical owner proof over HTTP without executing the import or echoing values", async () => {
     const { f, call } = await setup();
     const command = f.command({ operation: "import", dotenv: "FAKE_EXPIRY_NAME=fake" });
-    const proof = f.proof(command), before = f.store.devVault.load(f.project.id);
+    const before = f.store.devVault.load(f.project.id), fresh = f.proof(command);
+    // No current bearer is an owner session: the historical proof is refused, never accepted or reported as retryable.
+    for (const token of [f.first.token, f.installationToken, undefined]) {
+      const response = await call({ command, proof: fresh }, token);
+      expect(response.status).toBe(403);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.text()).not.toContain("FAKE_EXPIRY_NAME");
+    }
     f.advance(60_001);
-    const response = await call({ command, proof }, f.ownerToken);
-    expect(response.status).toBe(409);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    const body = await response.json();
-    expect(body).toMatchObject({ code: "vault_proof_expired" });
-    expect(JSON.stringify(body)).not.toContain("FAKE_EXPIRY_NAME");
+    const expired = await call({ command, proof: fresh }, f.first.token);
+    expect(expired.status).toBe(403);
+    expect(await expired.json()).toMatchObject({ code: "vault_denied" });
     expect(f.store.devVault.load(f.project.id)).toEqual(before);
-    expect((await call({ command, proof: f.proof(command) }, f.ownerToken)).status).toBe(200);
+    // The retryable expiry code keeps its fixed transport mapping for the Vault paths that can still raise it.
+    expect(devVaultFailure(new DevVaultError("vault_proof_expired"))).toMatchObject({ status: 409, body: { code: "vault_proof_expired" } });
   });
   it("returns plaintext only for signed owner reads or the exact authorized agent read, with no cache", async () => {
     const { f, call } = await setup();
@@ -191,16 +204,27 @@ describe("vault HTTP, MCP and CLI", () => {
     expect(cacheHeaders.length).toBeGreaterThan(0);
     expect(cacheHeaders.every(value => value === "no-store")).toBe(true);
   });
-  it("allows signed CLI administration over the same application boundary and rejects token-only access", async () => {
-    const { f, base } = await setup();
-    const output: string[] = [], warnings: string[] = [];
-    const cmd = f.command({ operation: "list" });
-    const dependencies = (input: unknown) => ({ environment: { WORKTREE_CONTROL_DEV_VAULT_TOKEN: f.ownerToken },
-      input: (async function* () { yield JSON.stringify(input); })(), write: (line: string) => output.push(line), warn: (line: string) => warnings.push(line) });
-    await runDevVaultCommand(["--endpoint", base], dependencies({ command: cmd, proof: f.proof(cmd) }));
-    expect(JSON.parse(output[0]).result).toMatchObject({ profiles: [{ profileId: f.imported.profileId }], useAvailable: false });
+  it("serves an agent's CLI requests over the same application boundary and never signs administration for a current credential", async () => {
+    const { f, base, installationToken } = await setup();
+    const output: string[] = [], warnings: string[] = [], paths: string[] = [];
+    const keyDirectory = mkdtempSync(join(f.root, "cli-key-")), keyPath = join(keyDirectory, "fake-signing-key");
+    writeFileSync(keyPath, f.pair.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    const observed: typeof fetch = async (input, init) => { paths.push(new URL(String(input)).pathname); return fetch(input, init); };
+    const dependencies = (token: string, input: unknown, signing = false) => ({
+      environment: { WORKTREE_CONTROL_DEV_VAULT_TOKEN: token, ...(signing ? { WORKTREE_CONTROL_DEV_VAULT_OWNER_PRIVATE_KEY_FILE: keyPath } : {}) },
+      input: (async function* () { yield JSON.stringify(input); })(), fetch: observed, write: (line: string) => output.push(line), warn: (line: string) => warnings.push(line) });
+    const pending = f.request("read");
+    await runDevVaultCommand(["--endpoint", base], dependencies(f.first.token, { command: f.command({ operation: "requests" }) }));
+    expect(JSON.parse(output[0]).result).toMatchObject({ requests: [expect.objectContaining({ id: pending.id })] });
     expect(warnings[0]).toContain("DEV credentials only");
-    await expect(runDevVaultCommand(["--endpoint", base], dependencies({ command: cmd }))).rejects.toThrow("DEV vault request failed");
+    const list = f.command({ operation: "list" });
+    for (const token of [f.first.token, installationToken]) {
+      paths.length = 0;
+      await expect(runDevVaultCommand(["--endpoint", base], dependencies(token, { command: list }, true))).rejects.toThrow("DEV vault request failed");
+      // The controller reports a current credential, so the CLI stops before signing or calling the Vault.
+      expect(paths).toEqual(["/api/identity"]);
+    }
+    await expect(runDevVaultCommand(["--endpoint", base], dependencies(f.first.token, { command: list }))).rejects.toThrow("DEV vault request failed");
     expect(output).toHaveLength(1);
   });
 });

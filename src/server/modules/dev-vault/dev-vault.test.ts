@@ -4,8 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DevVaultCipher, DevVaultService, parseDevDotenv } from "./index";
 import { canonicalJson } from "./crypto";
-import { FAKE_DOTENV, vaultFixture } from "./test-fixture";
+import { FAKE_DOTENV, retiredOwnerAuthority, vaultFixture } from "./test-fixture";
 import { DEV_VAULT_STATE_BYTES } from "./dev-vault-service";
+import type { AuthenticatedPrincipal } from "../identity";
 
 const fixtures: ReturnType<typeof vaultFixture>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
@@ -46,6 +47,12 @@ describe("authenticated encryption", () => {
   });
 });
 
+// The owner path below is the historical owner-session path: owner sessions were
+// retired (D3-1a) and the controller's composition refuses every owner (see the
+// last group). `f.vault` reaches it only through the fixture's isolated
+// retired-owner stand-in, so the Vault's own proof, replay, revocation,
+// admission and storage controls on that path stay proven. Agents and the
+// installation are real current credentials throughout.
 describe("vault authorization, persistence and versioning", () => {
   it("requires a separate owner signature and never infers owner from a transport or token", () => {
     const f = fixture(), cmd = f.command({ operation: "list" });
@@ -57,6 +64,14 @@ describe("vault authorization, persistence and versioning", () => {
       const installation = { principalId: "installation", principalKind: "installation" as const, credentialId: "installation", authenticationMethod: method };
       expect(() => f.vault.execute({ command: cmd, proof: f.proof(cmd, installation) }, installation)).toThrow("vault_denied");
     }
+    // The current token-mode installation actor issues agent tokens, but holds no Vault authority, signed or not.
+    for (const vault of [f.vault, f.productVault]) {
+      expect(() => vault.execute({ command: cmd, proof: f.proof(cmd, f.installation) }, f.installation)).toThrow("vault_denied");
+      expect(() => vault.execute({ command: cmd }, f.installation)).toThrow("vault_denied");
+    }
+    // A forged owner on another credential bypasses the stand-in and meets the real identity service.
+    const forged = { ...f.owner, credentialId: randomUUID() };
+    expect(() => f.vault.execute({ command: cmd, proof: f.proof(cmd, forged) }, forged)).toThrow("vault_denied");
     expect(() => f.execute({ operation: "approve", requestId: randomUUID(), revision: 1, lifetime: "once" }, f.first.actor)).toThrow("vault_denied");
   });
   it("classifies only authentic expired proofs as retryable without changing state", () => {
@@ -73,7 +88,7 @@ describe("vault authorization, persistence and versioning", () => {
       { command: cmd, proof: f.proof(cmd, { ...f.owner, credentialId: randomUUID() }, proof.issuedAt) },
       { command: cmd, proof: f.proof(cmd, f.owner, new Date(Date.parse(f.now) + 1).toISOString()) },
     ]) expect(() => f.vault.execute(request, f.owner)).toThrow("vault_denied");
-    f.identity.revokeCredential(f.owner.credentialId, f.owner);
+    f.revokeOwner();
     expect(() => f.vault.execute({ command: cmd, proof }, f.owner)).toThrow("vault_denied");
     expect(f.store.devVault.load(f.project.id)).toEqual(before);
   });
@@ -91,8 +106,9 @@ describe("vault authorization, persistence and versioning", () => {
     expect(() => f.execute(read, f.first.actor)).toThrow("vault_denied");
     const grant = f.approve(f.request("read"), "until-revoked");
     expect(() => f.execute({ ...read, grantId: grant.id }, f.second.actor)).toThrow("vault_denied");
-    const token = f.identity.issueAgentToken({ principalId: f.first.actor.principalId, label: "Minted replacement" }, f.owner).token;
-    expect(() => f.execute({ ...read, grantId: grant.id }, f.identity.authenticateBearer(token))).toThrow("vault_denied");
+    // A second real token of the same agent, issued by the installation, is a different requester.
+    const replacement = f.issueToken(f.first.principalId, "Minted replacement");
+    expect(() => f.execute({ ...read, grantId: grant.id }, replacement.actor)).toThrow("vault_denied");
     expect(() => f.execute({ ...read, grantId: grant.id, projectId: f.otherProject.id }, f.first.actor)).toThrow("vault_denied");
     expect(f.execute({ ...read, grantId: grant.id }, f.first.actor)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
   });
@@ -180,7 +196,7 @@ describe("vault authorization, persistence and versioning", () => {
     f.execute({ operation: "revoke", grantId: grant.id }); f.reopen();
     expect(() => f.execute({ operation: "read", ...f.imported, grantId: grant.id }, f.first.actor)).toThrow("vault_denied");
     const next = f.approve(f.request("read"), "until-revoked");
-    f.identity.revokeCredential(f.first.actor.credentialId, f.owner);
+    f.revokeCredential(f.first.actor.credentialId);
     expect(() => f.execute({ operation: "read", ...f.imported, grantId: next.id }, f.first.actor)).toThrow("vault_denied");
   });
   it("can revoke near the byte cap with a partially filled receipt ring, including after reopen", () => {
@@ -264,7 +280,7 @@ describe("vault authorization, persistence and versioning", () => {
   it("fails closed on missing/wrong key and ciphertext project substitution", () => {
     const f = fixture(), cmd = f.command({ operation: "list" });
     for (const provider of [{ key: () => randomBytes(32) }, { key: (): Buffer => { throw new Error(FAKE_DOTENV); } }]) {
-      const vault = new DevVaultService(f.store.devVault, provider, f.identity, f.verifier, () => f.now);
+      const vault = new DevVaultService(f.store.devVault, provider, retiredOwnerAuthority(f.identity, f.owner, () => true), f.verifier, () => f.now);
       expect(() => vault.execute({ command: cmd, proof: f.proof(cmd) }, f.owner)).toThrow("vault_unavailable");
     }
     const copy = f.store.devVault.load(f.project.id)!;
@@ -312,5 +328,90 @@ describe("vault authorization, persistence and versioning", () => {
     expect(() => f.execute({ operation: "read", ...f.imported, grantId: grant.id }, f.first.actor)).toThrow("vault_denied");
     expect(canonicalJson(f.execute({ operation: "requests" }, f.first.actor))).toContain('"consumedBy":null');
     expect(() => f.execute({ ...cmd, revision: 2 }, f.first.actor)).toThrow("vault_denied");
+  });
+});
+
+const VALUES = ["FAKE_DEV_KEY_NAME", "FAKE_DEV_ONLY_VALUE_987654321"];
+function failure(run: () => unknown): { code?: string; text: string } {
+  try { run(); } catch (error) { return { code: (error as { code?: string }).code, text: `${String(error)} ${JSON.stringify(error)}` }; }
+  throw new Error("expected a refusal");
+}
+
+describe("retired owner sessions and current accounts (D3-1a)", () => {
+  it("refuses every owner operation in the controller's composition, even with an authentic proof, without effects or plaintext", () => {
+    const f = fixture(), grant = f.approve(f.request("read"), "until-revoked"), pending = f.request("read");
+    const before = f.store.devVault.load(f.project.id);
+    const inputs: Record<string, unknown>[] = [
+      { operation: "list" }, { operation: "audit" }, { operation: "requests" }, { operation: "read", ...f.imported },
+      { operation: "import", dotenv: "FAKE_RETIRED_NAME=FAKE_RETIRED_VALUE" }, { operation: "update", ...f.imported, dotenv: "FAKE_RETIRED_NAME=FAKE_RETIRED_VALUE" },
+      { operation: "inspect-request", requestId: pending.id }, { operation: "approve", requestId: pending.id, revision: pending.revision, lifetime: "until-revoked" },
+      { operation: "reject", requestId: pending.id }, { operation: "revoke", grantId: grant.id },
+    ];
+    for (const input of inputs) {
+      const cmd = f.command(input), proof = f.proof(cmd);
+      // The proof is authentic and fresh for this exact command and historical session: only the retired principal is refused.
+      expect(f.verifier.verify(cmd, f.owner, proof, f.now)).toBe("valid");
+      const refused = failure(() => f.productVault.execute({ command: cmd, proof }, f.owner));
+      expect(refused.code).toBe("vault_denied");
+      for (const value of [...VALUES, "FAKE_RETIRED_NAME", "FAKE_RETIRED_VALUE"]) expect(refused.text).not.toContain(value);
+    }
+    // An authentic expired proof is not offered as retryable either.
+    const late = f.command({ operation: "list" }), lateProof = f.proof(late);
+    f.advance(60_001);
+    expect(failure(() => f.productVault.execute({ command: late, proof: lateProof }, f.owner)).code).toBe("vault_denied");
+    expect(f.store.devVault.load(f.project.id)).toEqual(before);
+    // The refusal is of the owner, not of the Vault: the agent's current grant still reads through the same composition.
+    expect(f.productVault.execute({ command: f.command({ operation: "read", ...f.imported, grantId: grant.id }) }, f.first.actor).result)
+      .toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
+    expect(f.store.listPrincipals("owner")).toEqual([]);
+  });
+
+  it("gives no Vault authority to a former owner's ID, an active human account or its provider session", () => {
+    const f = fixture(), formerOwner = f.account("human", f.owner.principalId);
+    const cmd = f.command({ operation: "list" }), read = f.command({ operation: "read", ...f.imported });
+    // A provider session of an active human (its shape only: the Vault refuses this method before any identity lookup).
+    const session = (principalId: string) => ({ principalId, principalKind: "human", credentialId: null, authenticationMethod: "provider_session" }) as unknown as AuthenticatedPrincipal;
+    for (const vault of [f.vault, f.productVault]) {
+      for (const actor of [session(formerOwner), session(f.human)]) {
+        for (const command of [cmd, read, f.command({ operation: "requests" }), f.command({ operation: "request", ...f.imported, permission: "read" })]) {
+          expect(() => vault.execute({ command, proof: f.proof(command, { principalId: actor.principalId, credentialId: randomUUID() }) }, actor)).toThrow("vault_denied");
+        }
+      }
+    }
+    // The historical owner session itself, now that its ID is a current human, meets the real identity service.
+    expect(() => f.productVault.execute({ command: read, proof: f.proof(read) }, f.owner)).toThrow("vault_denied");
+    const asHuman = { ...f.owner, principalKind: "human" } as unknown as AuthenticatedPrincipal;
+    expect(() => f.productVault.execute({ command: read, proof: f.proof(read, asHuman) }, asHuman)).toThrow("vault_denied");
+  });
+
+  it("denies a disabled agent account its grants, approvals and retained plaintext replay, including after restart", () => {
+    const f = fixture(), grant = f.approve(f.request("read"), "until-revoked");
+    const read = f.command({ operation: "read", ...f.imported, grantId: grant.id });
+    expect(JSON.stringify(f.execute(read, f.first.actor))).toContain("FAKE_DEV_ONLY_VALUE_987654321");
+    const pending = f.request("read");
+    expect(f.disableAccount(f.first.principalId)).toMatchObject({ kind: "agent", changed: true, revokedTokens: 1 });
+    const replay = failure(() => f.execute(read, f.first.actor));
+    expect(replay.code).toBe("vault_denied");
+    for (const value of VALUES) expect(replay.text).not.toContain(value);
+    expect(() => f.execute({ ...read, operationId: randomUUID() }, f.first.actor)).toThrow("vault_denied");
+    expect(() => f.approve(pending)).toThrow("vault_denied");
+    // No new credential can restore the disabled account's access.
+    expect(() => f.issueToken(f.first.principalId)).toThrow();
+    f.reopen();
+    expect(() => f.execute(read, f.first.actor)).toThrow("vault_denied");
+    expect(() => f.execute({ operation: "requests" }, f.first.actor)).toThrow("vault_denied");
+    // Another agent's own request and grant are unaffected.
+    const other = f.approve(f.request("read", {}, f.second.actor));
+    expect(f.execute({ operation: "read", ...f.imported, grantId: other.id }, f.second.actor)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
+  });
+
+  it("keeps historical owner-authored Vault audit readable without granting the former ID anything", () => {
+    const f = fixture(), formerOwner = f.account("human", f.owner.principalId);
+    expect(formerOwner).toBe(f.owner.principalId);
+    // History written under the retired session keeps its author; nothing follows the ID into a current actor.
+    expect((f.execute({ operation: "audit" }) as { events: Array<{ operation: string; actorId: string }> }).events)
+      .toContainEqual(expect.objectContaining({ operation: "import", actorId: f.owner.principalId }));
+    const audit = f.command({ operation: "audit" });
+    expect(() => f.productVault.execute({ command: audit, proof: f.proof(audit) }, f.owner)).toThrow("vault_denied");
   });
 });
