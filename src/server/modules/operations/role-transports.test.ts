@@ -398,29 +398,70 @@ describe("role operations in better-auth mode", () => {
     expect(await w.post("unix", "role.grant", { projectId: "project-a", accountId: "bot", role: "reader", expectedRevision: start })).toMatchObject({ status: 200, body: { granted: true } });
   });
 
-  it("an agent: human_only on the API, never listed on MCP, and a direct M† call is answered like an unknown tool without reaching the operation", async () => {
+  it("an agent: masked while its stored grants are invalid, human_only once a valid grant makes the project visible; never listed on MCP, and a direct M† call is answered like an unknown tool without reaching the operation", async () => {
     const w = await world("better-auth");
+    // Two stored grants an agent may not hold: maintainer and admin are human-only roles, so
+    // effectivePermissions ignores both rows. They stay stored through both phases.
     await w.f.agent("bot", [["maintainer", "project-a"]]);
     const bot = w.f.agents.get("bot")!;
     await w.f.admitted(() => { w.f.database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('bot','admin','installation',NULL,?)").run(iso(NOW)); });
-    const before = await w.durable();
-    for (const id of ROLE_OPERATION_IDS) {
-      expect(await w.post("api", id, inputs[id], { secret: bot, ...(mutation(id) ? { key: "k" } : {}) }), id)
-        .toMatchObject({ status: 403, body: { error: { category: "forbidden", reason: "human_only" } } });
-    }
-    expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
-    const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
-    const unknown = await w.call("no_such_tool", {}, bot);
-    expect(unknown.status).toBe(200);
-    expect(mcpError(unknown)).toEqual(error("not_found", 404, "operation_not_found", "none", null));
-    for (const id of ROLE_OPERATION_IDS) {
-      for (const args of [inputs[id], { ...inputs[id], idempotencyKey: "k" }, { invalid: true }]) {
-        expect((await w.call(toolOf(id), args, bot)).body, id).toEqual(unknown.body);
+    const botGrants = () => w.all("SELECT account_id,role,scope_kind,project_id FROM account_grants WHERE account_id='bot' ORDER BY role,project_id");
+    const invalid = [
+      { account_id: "bot", role: "admin", scope_kind: "installation", project_id: null },
+      { account_id: "bot", role: "maintainer", scope_kind: "project", project_id: "project-a" },
+    ];
+    expect(await botGrants()).toEqual(invalid);
+    const humanOnly = (effect: string | null) => ({ status: 403, body: error("forbidden", 403, "human_only", "none", effect) });
+    /** Every role operation on the API with the agent's bearer: exactly the expected refusal, keyed mutations included. */
+    const refusedOnApi = async (phase: string, expected: (id: string, effect: string | null) => { status: number; body: unknown }) => {
+      for (const id of ROLE_OPERATION_IDS) {
+        const reply = await w.post("api", id, inputs[id], { secret: bot, ...(mutation(id) ? { key: `${phase}-${id}` } : {}) });
+        expect({ status: reply.status, body: reply.body }, `${phase} ${id}`).toEqual(expected(id, mutation(id) ? "not_started" : null));
       }
-    }
-    expect(releases.mutation).not.toHaveBeenCalled();
-    expect(releases.read.mock.calls.every(([operation]) => operation.id === "session.describe")).toBe(true);
+    };
+    const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
+    /** The MCP view of the agent: ordinary tools only, and every direct M† call answered like an unknown tool, reaching no role operation. */
+    const refusedOnMcp = async (phase: string) => {
+      releases.read.mockClear(); releases.mutation.mockClear();
+      expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name), phase).toEqual(ORDINARY_TOOLS);
+      const unknown = await w.call("no_such_tool", {}, bot);
+      expect(unknown.status, phase).toBe(200);
+      expect(mcpError(unknown), phase).toEqual(error("not_found", 404, "operation_not_found", "none", null));
+      for (const id of ROLE_OPERATION_IDS) {
+        for (const args of [inputs[id], { ...inputs[id], idempotencyKey: "k" }, { invalid: true }]) {
+          expect((await w.call(toolOf(id), args, bot)).body, `${phase} ${id}`).toEqual(unknown.body);
+        }
+      }
+      expect(releases.mutation, phase).not.toHaveBeenCalled();
+      expect(releases.read.mock.calls.every(([operation]) => operation.id === "session.describe"), phase).toBe(true);
+    };
+
+    // Phase 1: the agent holds nothing valid, so project-a is invisible to it. Masking precedes the
+    // human-only flag: the three project operations are resource_not_found; the two installation
+    // operations name no project and are human_only.
+    const before = await w.durable();
+    await refusedOnApi("invisible", (id, effect) => id.startsWith("admin_role.")
+      ? humanOnly(effect)
+      : { status: 404, body: error("not_found", 404, "resource_not_found", "none", effect) });
+    await refusedOnMcp("invisible");
     await unchanged(w, before);
+
+    // The live unix operator grants the agent a valid project role at the project's current revision.
+    const start = await w.revision("project-a");
+    expect(start).toMatch(REVISION);
+    const granted = await w.post("unix", "role.grant", { projectId: "project-a", accountId: "bot", role: "reader", expectedRevision: start }, { key: "op-reader" });
+    expect(granted.status).toBe(200); expect(isReleasedRoleResult("role.grant", granted.body)).toBe(true);
+    expect(granted.body).toEqual({ projectId: "project-a", accountId: "bot", role: "reader", granted: true, changed: true, revision: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect((granted.body as { revision: string }).revision).not.toBe(start);
+    expect(await botGrants()).toEqual([...invalid, { account_id: "bot", role: "reader", scope_kind: "project", project_id: "project-a" }]);
+    expect((await w.durable()).records).toEqual([...before.records, "op-reader operator completed"]);
+
+    // Phase 2: project-a is now visible to the agent, so every role operation reaches the human-only flag.
+    const visible = await w.durable();
+    await refusedOnApi("visible", (_id, effect) => humanOnly(effect));
+    await refusedOnMcp("visible");
+    await unchanged(w, visible);
+    expect(await botGrants()).toEqual([...invalid, { account_id: "bot", role: "reader", scope_kind: "project", project_id: "project-a" }]);
   });
 
   it("unauthenticated and revoked sessions: no role data and no write, on the API and MCP", async () => {
