@@ -541,10 +541,17 @@ account and grant or revoke the administrator role by confirming the ID.
 For project roles already shown in the account details, **Manage** opens
 the corresponding project in **Roles**.
 
+If a stored role is incompatible with the account type, the dashboard
+marks it as ineffective. It grants no permissions. You can still revoke
+it. The limit of 5,001 stored roles applies to each account across the
+installation and all projects. Removing a role from another account
+will not free space for this one.
+
 If someone changed the roles while you had the dialog open, select
 **Refresh roles** and review the current assignments before trying again.
-If you lose access as you submit a change, ask another administrator or
-the local operator to verify the result before repeating the request.
+If the dashboard says your change was saved before you lost access, avoid
+submitting it again. If the outcome is uncertain, ask another administrator
+or the local operator to check the current roles first.
 
 ### Appoint an installation administrator
 
