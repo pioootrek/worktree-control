@@ -2432,8 +2432,9 @@ as `upgrade_decisions_invalid`. Its acts, in this order:
 4. `grant_admin` writes one `admin` grant on the installation for the owner,
    only when exactly one principal of kind `owner` exists and it is active.
    The act checks this rule again when it runs and verifies that no grant
-   is stored yet. At target 57 the account then becomes a human with the same
-   ID. Otherwise the plan omits this act and the installation has no admin.
+   is stored yet. If no owner qualifies, the plan omits this act and the
+   installation has no admin. At target 57 the accounts domain converts
+   every owner to a human with the same ID regardless of the grant decision.
    The local operator can manage accounts in `better-auth`. This build has
    no command for assigning the first admin grant.
 
