@@ -16,8 +16,8 @@ import {
   isReleasedAccountResult, isReleasedRoleResult, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
-import { authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, projectPermissions, retryDispositions,
-  ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
+  projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -682,8 +682,13 @@ export function parseRoleCommand(command: "role" | "admin-role", args: string[])
  *   unchanged with exactly the expected revision.
  *
  * The request values are compared as sent: on any value the operation would
- * refuse, no 200 reply can match. A refusal is decoded separately, so the
- * mode and invalid-input refusals keep their precedence.
+ * refuse, no 200 reply can match. The values a reply does not echo are
+ * checked here with the operation's own rules (a `limit` from 1 to
+ * `ROLE_LIST_LIMIT`, a `cursor` in the account ID grammar, an
+ * `expectedRevision` that is a role revision); the echoed IDs and role match
+ * only when the released DTO's validation already accepted the same value.
+ * A refusal is decoded separately and before this, so the mode and
+ * invalid-input refusals keep their precedence and nothing is refused early.
  */
 function answersRoleRequest(operation: RoleCommandOperation, input: Record<string, unknown>, value: unknown): boolean {
   if (!isReleasedRoleResult(operation, value)) return false;
@@ -692,9 +697,11 @@ function answersRoleRequest(operation: RoleCommandOperation, input: Record<strin
     const items = answer.items as ReadonlyArray<{ accountId: string }>;
     const limit = input.limit === undefined ? ROLE_LIST_LIMIT : input.limit;
     const cursor = input.cursor === undefined ? null : input.cursor;
-    if (answer.projectId !== input.projectId || typeof limit !== "number" || items.length > limit) return false;
+    if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > ROLE_LIST_LIMIT) return false;
+    if (answer.projectId !== input.projectId || items.length > (limit as number)) return false;
+    if (cursor !== null && !isAccountIdText(cursor)) return false;
     // The released IDs are strictly ascending, so the first one decides.
-    if (cursor !== null && (typeof cursor !== "string" || (items.length > 0 && items[0]!.accountId <= cursor))) return false;
+    if (cursor !== null && items.length > 0 && items[0]!.accountId <= (cursor as string)) return false;
     return answer.nextCursor === null || (items.length === limit && answer.nextCursor === items[items.length - 1]!.accountId);
   }
   const installationRole = operation === "admin_role.grant" || operation === "admin_role.revoke";
@@ -702,8 +709,13 @@ function answersRoleRequest(operation: RoleCommandOperation, input: Record<strin
   if (answer.accountId !== input.accountId || answer.granted !== grant) return false;
   if (installationRole ? answer.projectId !== null || answer.role !== "admin" : answer.projectId !== input.projectId || answer.role !== input.role) return false;
   const expected = input.expectedRevision;
-  if (typeof expected !== "string") return false;
+  if (!isRoleRevision(expected)) return false;
   return answer.changed === true ? answer.revision !== expected && answer.revision !== "0" : answer.revision === expected;
+}
+
+/** Whether `value` is in the account ID grammar, which a `role.list` cursor shares. */
+function isAccountIdText(value: unknown): value is string {
+  try { releasedAccountIdOf(value); return true; } catch { return false; }
 }
 
 /** Whether `args` (after `role` or `admin-role`) name a mutation, so its output reports a failed write as committed. */

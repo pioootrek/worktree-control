@@ -1174,7 +1174,7 @@ describe("account CLI mount (D3-1a)", () => {
     cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
     const seen = observe();
     const summary = (accountId: string) => ({ accountId, kind: "agent", status: "active", enrollment: null, tokens: [], tokensTruncated: false });
-    const detail = { ...summary("acc-1"), roles: { installation: [], projects: [] } };
+    const detail = { ...summary("acc-1"), roles: { installation: [], projects: [] }, adminRevision: "0" };
     const disabled = { account: { accountId: "acc-1", kind: "agent", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 0, sessionsRemaining: false };
     const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
     const invalid = { category: "unavailable", reason: "admin_invalid_response" };
@@ -1184,6 +1184,9 @@ describe("account CLI mount (D3-1a)", () => {
       ["a list out of order", ["list"], 200, { items: [summary("acc-2"), summary("acc-1")], nextCursor: null }, invalid],
       ["a cursor that is not the last item", ["list"], 200, { items: [summary("acc-1"), summary("acc-2")], nextCursor: "acc-1" }, invalid],
       ["a get without roles", ["get", "acc-1"], 200, { account: summary("acc-1") }, invalid],
+      ["a get without an admin revision", ["get", "acc-1"], 200, { account: { ...summary("acc-1"), roles: { installation: [], projects: [] } } }, invalid],
+      ["a get with a malformed admin revision", ["get", "acc-1"], 200, { account: { ...detail, adminRevision: "ABC" } }, invalid],
+      ["a get with an uppercase admin revision", ["get", "acc-1"], 200, { account: { ...detail, adminRevision: "0123456789ABCDEF0123456789ABCDEF" } }, invalid],
       ["a read error with an effect", ["get", "acc-1"], 404, { error: { category: "not_found", status: 404, reason: "x", retry: "none", effect: "committed" } }, invalid],
       ["a create with a token", ["create", "agent"], 200, { account: { ...summary("acc-1"), tokens: [{ tokenId: "0".repeat(36), label: "l", status: "active", createdAt: "2026-01-01T00:00:00.000Z", expiresAt: null, revokedAt: null }] } }, unknown],
       ["a create that is disabled", ["create", "agent"], 200, { account: { ...summary("acc-1"), status: "disabled" } }, unknown],
@@ -1550,6 +1553,13 @@ describe("role and admin-role CLI mount (D3-1b)", () => {
       ["an admin grant answered as a revoke", "admin-role", adminGrant, admin({ granted: false }), unknown],
       ["an admin change that kept the expected revision", "admin-role", adminGrant, admin({ revision: r1 }), unknown],
       ["no admin change at another revision", "admin-role", adminRevoke, admin({ granted: false, changed: false, revision: r1 }), unknown],
+      // A request the operation would refuse: still submitted once, and no 200 reply can answer it.
+      ["a list for a zero limit", "role", ["list", "p", "--limit", "0"], page([], null), invalid],
+      ["a list for a limit above the page size", "role", ["list", "p", "--limit", "21"], page(["acc-1"], null), invalid],
+      ["a list after a cursor outside the ID grammar", "role", ["list", "p", "--cursor", "../x"], page([], null), invalid],
+      ["a change from a revision outside the grammar", "role", ["grant", "p", "acc-1", "reader", "--expected-revision", "ABC"], change({}), unknown],
+      ["a change from an uppercase revision", "role", ["revoke", "p", "acc-1", "reader", "--expected-revision", r1.toUpperCase()], change({ granted: false }), unknown],
+      ["an admin change from a revision outside the grammar", "admin-role", ["grant", "acc-1", "--expected-revision", "ABC"], admin({}), unknown],
     ];
     for (const [name, command, args, body, expected] of cases) {
       next = { status: 200, body };
