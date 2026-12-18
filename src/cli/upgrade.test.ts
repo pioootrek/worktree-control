@@ -283,7 +283,7 @@ describe("upgrade CLI runner: error bodies", () => {
 
   it("states that the requested action did not proceed instead of promising that nothing changed", () => {
     expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("The requested upgrade or fence action did not proceed.");
-    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("a retired owner session is usable again");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("the stored revocation of a retired owner session is missing or incomplete");
     expect(OWNER_CONTINUITY_OPENING_GUIDANCE).not.toMatch(/nothing was changed/i);
   });
 
