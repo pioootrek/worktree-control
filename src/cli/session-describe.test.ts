@@ -1918,6 +1918,10 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
   const dirs = (f: ReturnType<typeof fixture>) => ["--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")];
   const io = (f: ReturnType<typeof fixture>) => { const errors: string[] = []; return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } }; };
   const SECRET = "s3cret-password-value";
+  /** Assertion labels: the secret never becomes diagnostic text. */
+  const shown = (text: string) => text.split(SECRET).join("<secret>");
+  // Captured before any test spies on it: a second spyOn of a spied method returns that same spy.
+  const realClose = RealStore.prototype.close;
   const enrollment = { email: "person@example.test", name: "Person", password: SECRET };
   const recovery = { newPassword: SECRET, factors: "reset" };
   const REVISION = "0123456789abcdef0123456789abcdef";
@@ -1986,8 +1990,7 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
         } },
       };
     }) as never);
-    const close = RealStore.prototype.close;
-    vi.spyOn(RealStore.prototype, "close").mockImplementation(function (this: stores.SqliteStateStore) { events.push("closed"); close.call(this); });
+    vi.spyOn(RealStore.prototype, "close").mockImplementation(function (this: stores.SqliteStateStore) { events.push("closed"); realClose.call(this); });
     const errors: string[] = [];
     // Every answer records whether the controller lock was still held when it was written.
     const output = { write: (line: string) => { events.push(existsSync(f.paths.controllerLockPath) ? "written-under-lock" : "written"); f.write(line); },
@@ -2007,8 +2010,8 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
       ["enroll", "acc-1", "--input", "/p"], ["enrol", "acc-1", "--input-stdin"], ["recovery", "acc-1", "--input-stdin"]]) {
       let message = "";
       try { parseAccountCommand(args); } catch (error) { message = (error as Error).message; }
-      expect(message, args.join(" ")).toMatch(/^Usage: account list/);
-      expect(message, args.join(" ")).not.toContain(SECRET);
+      expect(message, shown(args.join(" "))).toMatch(/^Usage: account list/);
+      expect(message, shown(args.join(" "))).not.toContain(SECRET);
     }
     expect([["enroll", "a", "--input-stdin"], ["recover", "a", "--input-stdin"]].map(isAccountMutation)).toEqual([true, true]);
     const usage = (() => { try { parseAccountCommand([]); } catch (error) { return (error as Error).message; } return ""; })();
@@ -2024,10 +2027,10 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
       [["recover", "acc-1", "--input-stdin", "--idempotency-key", "not a key"], notStarted("invalid_idempotency_key")],
     ] as const) {
       const input = untouched();
-      const result = await refusal(f, [...args], input.pipe);
-      if (expected instanceof RegExp) expect((result as Error).message, args.join(" ")).toMatch(expected);
-      else expect(result, args.join(" ")).toEqual(expected);
-      expect(input.read(), args.join(" ")).toBe(false);
+      const result = await refusal(f, [...args], input.pipe), label = shown(args.join(" "));
+      if (expected instanceof RegExp) expect((result as Error).message, label).toMatch(expected);
+      else expect(result, label).toEqual(expected);
+      expect(input.read(), label).toBe(false);
     }
     expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
   });
@@ -2053,12 +2056,15 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
     // Fields the operation refuses are refused here, before the lock: nothing invalid is ever sent.
     for (const [verb, body] of [["enroll", { ...enrollment, password: "short" }], ["enroll", { ...enrollment, role: "admin" }], ["enroll", { email: enrollment.email, password: SECRET }],
       ["recover", { newPassword: SECRET, factors: "wipe" }], ["recover", { password: SECRET }], ["recover", { ...recovery, email: "e@example.test" }]] as const) {
-      expect(await refusal(f, [verb, "acc-1", "--input-stdin"], stdin(body)), JSON.stringify(body)).toEqual(invalid);
+      expect(await refusal(f, [verb, "acc-1", "--input-stdin"], stdin(body)), shown(JSON.stringify(body))).toEqual(invalid);
     }
     // A file must be absolute, private, regular and unaliased; its path is never echoed.
     const privateDir = join(f.root, "input"); mkdirSync(privateDir, { mode: 0o700 });
     const file = join(privateDir, "recover.json");
     writeFileSync(file, JSON.stringify(recovery), { mode: 0o644 });
+    // The creation mode is narrowed by the umask: under 077 the file would be private and readable. Set it explicitly.
+    chmodSync(file, 0o644);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o644);
     for (const path of [file, "relative/recover.json", `${privateDir}/../input/recover.json`, join(privateDir, "missing.json"), privateDir]) {
       const result = await refusal(f, ["recover", "acc-1", "--input-file", path]);
       expect(result, path).toEqual(notStarted("input_unreadable"));
@@ -2113,7 +2119,14 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
   });
 
   it("offline: the provider administration of auth provider serves the runner, and the answer is written only after disposal, close and release", async () => {
-    const f = fixture("better-auth"), seen = observe();
+    const f = fixture("better-auth");
+    // This is the `auth provider` composition, whose offline AuthenticationService reads the policy as it is built,
+    // before any admitted phase; the production opening's compatible admission permits that on a connection never
+    // lent to a provider. `observe()` opens strict, which refuses it, so this test records the ordinary opening as is.
+    const opened: stores.SqliteStateStore[] = [], realOpen = RealStore.open.bind(RealStore);
+    vi.spyOn(RealStore, "open").mockImplementation((path, lock, connectionOptions) => {
+      const store = realOpen(path, lock, connectionOptions); opened.push(store); return store;
+    });
     const fake = offlineProvider(f, options => { options.commit({ accountId: "acc-1", revision: REVISION }); return { status: "committed" }; });
     const loadProvider = vi.fn();
     await runAccountCommand(["enroll", "acc-1", "--input-stdin", ...dirs(f)], fake.output, 2_000, { input: stdin(enrollment), provider: { loadProvider } as never });
@@ -2123,10 +2136,10 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
     expect(fake.calls[0]).toMatchObject({ operation: "account.enroll", input: { accountId: "acc-1", ...enrollment } });
     expect(fake.calls[0]!.options.idempotencyKey).toBeUndefined();
     const [composition] = fake.create.mock.calls[0]! as unknown as [Record<string, unknown>];
-    expect(composition).toMatchObject({ store: seen.opened[0], dataDirectory: f.paths.dataDirectory, actor: "local-cli", loadProvider });
+    expect(composition).toMatchObject({ store: opened[0], dataDirectory: f.paths.dataDirectory, actor: "local-cli", loadProvider });
     expect(composition.authentication).toBeInstanceOf(AuthenticationService);
     expect(fake.administration.accountProviderPort).toHaveBeenCalledTimes(1); expect(fake.dispose).toHaveBeenCalledTimes(1);
-    expect(seen.opened).toHaveLength(1); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+    expect(opened).toHaveLength(1); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
   it("offline: the runner's refusal is reported once after cleanup, never on standard output; the key goes to the runner", async () => {

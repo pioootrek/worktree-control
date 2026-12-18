@@ -138,16 +138,18 @@ export async function onlineCliFixture(options: { faults?: ProofFaultInjection; 
   // Once per opened store, before the runtime and any listener, as the controller does.
   const retention = await initializeOperationRetention({ store, now: Date.now, logs, excludedRoots: [f.paths.knowledgeAttachmentDirectory] });
   if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logLines)}`);
-  let socket: AdminSocketServer | undefined;
+  // Set once, when the socket listens. The listener check may run before then, so it reads this holder,
+  // never a binding that is not yet initialized.
+  const socket: { current?: AdminSocketServer } = {};
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs, retention,
     eligibility: administration, provider: administration.operationSessionAuthority(), accountProvider: administration.accountProviderPort(),
     requestBudget: administration.requestBudget,
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
-    listeners: { unix: () => socket?.server.listening === true } });
+    listeners: { unix: () => socket.current?.server.listening === true } });
   // The runner copied the fingerprint key; nothing outside it keeps the key's bytes.
   retention.fingerprintKey.fill(0);
   const admin = await listenAdminSocket(f.paths.adminSocketPath, body => administration.execute(body), operations);
-  socket = admin;
+  socket.current = admin;
   const run = <T>(operation: () => T) => store.admission.run(operation);
   const close = async () => { maintenance = true; await admin.close(); await administration.dispose(); await store.closeAfterDrain(); lock.release(); f.remove(); };
   const remove = () => { for (const timer of lifetimes) clearInterval(timer); f.remove(); };

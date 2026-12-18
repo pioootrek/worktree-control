@@ -134,11 +134,13 @@ async function accountsFixture(seed: "none" | "former-owner") {
       const retention = await initializeOperationRetention({ store: owned, now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });
       if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logs.lines)}`);
       // As the controller composes it: the session authority and the account provider port of this one lifetime.
-      let privateSocket: AdminSocketServer | undefined;
+      // Set once, when the socket listens. The listener check may run before then, so it reads this holder,
+      // never a binding that is not yet initialized.
+      const privateSocket: { current?: AdminSocketServer } = {};
       const built = buildOperationsRuntime({ store: owned, activeMode: authentication.mode(), now, logs, retention,
         eligibility: owner, provider: owner.operationSessionAuthority(), accountProvider: owner.accountProviderPort(), requestBudget: owner.requestBudget,
         projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
-        listeners: { api: () => http.server.listening, unix: () => privateSocket?.server.listening === true } });
+        listeners: { api: () => http.server.listening, unix: () => privateSocket.current?.server.listening === true } });
       // The runner copied the fingerprint key; nothing outside it keeps the key's bytes.
       retention.fingerprintKey.fill(0);
       operations = built;
@@ -157,7 +159,7 @@ async function accountsFixture(seed: "none" | "former-owner") {
         if (error instanceof AdminSocketStartupError) undo.push(() => error.owner.close());
         throw error;
       });
-      privateSocket = socket; undo.push(() => socket.close());
+      privateSocket.current = socket; undo.push(() => socket.close());
       server = http;
       expect(logs.lines).not.toContain("operations.retention_unavailable");
       running = undo;
