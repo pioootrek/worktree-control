@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseAdmissionOptions } from "../database-admission";
 import type { SqliteStateStore } from "../sqlite-store";
 import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
-  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads,
+  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountTokenOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads,
   createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, mintOfflineContext, publicError, resolveAcceptance,
@@ -174,6 +174,11 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(accounts.get);
   registry.register(accounts.create);
   registry.register(accounts.disable);
+  // Agent token administration (D3-1c) over the same account port: one token per agent account,
+  // replaced atomically and delivered once. Only the verifier reaches the store.
+  const tokens = createAccountTokenOperations({ store: store.accountAdministration(), id: randomUUID, secret: () => randomBytes(32).toString("hex") });
+  registry.register(tokens.issue);
+  registry.register(tokens.revoke);
   // Role administration (D3-1b) over the store's own role port; authors are verified
   // through the account port. Better-auth only, like account administration.
   const roles = createRoleOperations({ store: store.roleAdministration(), principals: store.accountAdministration() });

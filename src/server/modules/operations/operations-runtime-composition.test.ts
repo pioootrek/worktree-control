@@ -484,7 +484,7 @@ describe("real operations composition under strict admission", () => {
 
   it("pins the production registry and logs disposal failures without thrown values or credential facts", async () => {
     const f = await fixture("open"), c = f.composition!;
-    const accounts = ["account.create", "account.disable", "account.get", "account.list"];
+    const accounts = ["account.create", "account.disable", "account.get", "account.list", "account.token_issue", "account.token_revoke"];
     const roles = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
     const all = [...accounts, roles[0], roles[1], "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
       roles[2], roles[3], roles[4], "session.describe"];
@@ -499,7 +499,7 @@ describe("real operations composition under strict admission", () => {
     expect(get("session.another")).toBeUndefined();
     expect(ids()).toEqual(all);
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
-      // Project reads, the thread write, account and role administration are HTTP (API and unix), MCP and CLI operations; the
+      // Project reads, the thread write, account, token and role administration are HTTP (API and unix), MCP and CLI operations; the
       // worker listener serves describe only. On MCP the account and role tools are M†: the request adapter lists and dispatches
       // them for full authority only, so the registry does not exclude the listener.
       const expected = listener === "worker" ? ["session.describe"] : all;
