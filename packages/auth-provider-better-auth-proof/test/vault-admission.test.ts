@@ -3,7 +3,7 @@ import { DevVaultOperations } from "@/server/modules/dev-vault";
 import { vaultFixture, FAKE_DOTENV } from "@/server/modules/dev-vault/test-fixture";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { ProcessManager } from "@/server/process-manager";
-import { loadProof, OWNER_EMAIL, OWNER_PASSWORD } from "./fixture";
+import { loadProof, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 
@@ -19,7 +19,7 @@ async function fixture() {
   function hold() {
     const paused = gate(), resume = gate();
     faults.afterProvisionedUser = async () => { paused.open(); await resume.opened; throw new Error("fixture rollback"); };
-    const pending = runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "fixture", password: OWNER_PASSWORD, actor: "test" }).catch(() => undefined);
+    const pending = runtime.provisionLocal({ principalId: f.owner.principalId, email: HUMAN_EMAIL, name: "fixture", password: HUMAN_PASSWORD, actor: "test" }).catch(() => undefined);
     return { paused: paused.opened, resume: resume.open, pending };
   }
   return { f, operations, run, hold, evidence };
