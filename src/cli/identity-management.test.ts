@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
+import { AuthenticationService } from "../server/modules/authentication";
+import { IdentityService } from "../server/modules/identity";
 import { runAuthCommand } from "./auth-management";
 import { LEGACY_IDENTITY_UNAVAILABLE, runIdentityCommand } from "./identity-management";
 import { writeServiceAccess } from "./service-access";
@@ -46,13 +48,32 @@ function seedAgent(databasePath: string, id = "agent-1"): string {
  * does, in better-auth.
  */
 function seedAgentToken(databasePath: string, principalId: string): { id: string; token: string } {
-  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+  const store = new SqliteStateStore(databasePath);
+  try { return writeAgentToken(store, principalId, token => createHash("sha256").update(token).digest("hex")); } finally { store.close(); }
+}
+
+/**
+ * Test setup only: an active agent token written through the store's
+ * credential writer with the verifier the offline token-mode identity service
+ * expects for an agent token (`syntheticAgentTokenVerifier`, the synthetic
+ * verifier of OPEN-19), so the token is one real token mode accepts. The
+ * persisted mode must already be token mode; the test never picks the verifier.
+ */
+function seedTokenModeAgentToken(databasePath: string, principalId: string): { id: string; token: string } {
   const store = new SqliteStateStore(databasePath);
   try {
-    store.saveCredential({ id, principalId, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`,
-      verifierHash: createHash("sha256").update(token).digest("hex"), status: "active", expiresAt: null,
-      createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
+    const authentication = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+    if (authentication.mode() !== "token") throw new Error("The fixture database is not in token mode.");
+    const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
+    return writeAgentToken(store, principalId, token => identity.syntheticAgentTokenVerifier(token));
   } finally { store.close(); }
+}
+
+function writeAgentToken(store: SqliteStateStore, principalId: string, verifier: (token: string) => string): { id: string; token: string } {
+  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+  store.saveCredential({ id, principalId, kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`,
+    verifierHash: verifier(token), status: "active", expiresAt: null,
+    createdAt: new Date().toISOString(), revokedAt: null, lastUsedAt: null }, "fixture");
   return { id, token };
 }
 
@@ -256,8 +277,26 @@ describe("identity management CLI", () => {
     await runAuthCommand(["mode", "set", "token"], appPaths, { write: () => {} });
     await expect(runIdentityCommand(createProject, appPaths, { environment: {} })).rejects.toThrow("WORKTREE_CONTROL_TOKEN");
     await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
-    // An agent token authenticates, but holds no installation authority.
-    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("uprawnień instalacji");
+    const credential = (id: string) => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try { return reader.listPrincipalCredentials("agent-1").find(stored => stored.id === id); } finally { reader.close(); }
+    };
+    const knowledgeProjects = () => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try { return reader.listKnowledgeProjects(null, 100, 0).items.map(project => project.name).sort(); } finally { reader.close(); }
+    };
+    const projectsBefore = knowledgeProjects();
+    expect(projectsBefore).not.toContain("Checked");
+    // The plain (account-style) agent token stored under open mode is refused in token mode before any use is recorded.
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
+    expect(credential(issued.id)).toMatchObject({ kind: "agent_token", status: "active", revokedAt: null, lastUsedAt: null });
+    // A genuine token-mode agent token authenticates (its use is recorded), but holds no installation authority.
+    const synthetic = seedTokenModeAgentToken(appPaths.databasePath, "agent-1");
+    expect(credential(synthetic.id)).toMatchObject({ kind: "agent_token", status: "active", lastUsedAt: null });
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: synthetic.token } })).rejects.toThrow("uprawnień instalacji");
+    expect(credential(synthetic.id)?.lastUsedAt).not.toBeNull();
+    expect(credential(issued.id)?.lastUsedAt).toBeNull();
+    expect(knowledgeProjects()).toEqual(projectsBefore);
     expect(output).toEqual([]);
     await runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token }, write: (line) => output.push(line) });
     expect((JSON.parse(output.pop()!) as { project: { name: string } }).project.name).toBe("Checked");
