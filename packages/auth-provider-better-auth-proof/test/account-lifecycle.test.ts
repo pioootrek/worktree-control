@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -529,6 +530,155 @@ describe("D3-1b: project roles through the shared role operations", () => {
       operatorGrant,
       { event_type: "role.granted", actor: first, account: member, role: "operator", project: projectId, method: "provider_session" },
       { event_type: "role.revoked", actor: first, account: member, role: "operator", project: projectId, method: "provider_session" },
+    ]);
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
+  });
+});
+
+/**
+ * D3-1c with the real provider and the real shared token operations: an agent
+ * token is issued only by account.token_issue and revoked only by
+ * account.token_revoke, each by a human holding installation admin through a
+ * fresh login. The token is delivered once, authenticates that agent and no one
+ * else, a replay releases the receipt alone after the request is decided again,
+ * a second issue replaces the first, and the revoke binds both IDs. Nothing here
+ * writes a credential of its own.
+ */
+describe("D3-1c: agent tokens through the shared token operations", () => {
+  it("a fresh admin issues an agent token once, its replay is the re-decided receipt, a second issue replaces it, and the bound revoke ends it", async () => {
+    const f = await accountsFixture("none");
+    const error = (category: string, status: number, reason: string, retry: string, effect: string | null) => ({ error: { category, status, reason, retry, effect } });
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const TOKEN = /^wts_([0-9a-f-]{36})_([0-9a-f]{64})$/;
+    const stale = error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started");
+    const forbidden = error("forbidden", 403, "permission_denied", "none", "not_started");
+    const TOKEN_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.tokenId') token,json_extract(details_json,'$.revokedTokens') revoked,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('account.token_issued','account.token_revoked') ORDER BY id";
+    const tokens = () => f.rows("SELECT id,principal_id,kind,label,status,verifier_hash FROM principal_credentials WHERE kind='agent_token' ORDER BY created_at,id");
+    const records = () => f.rows("SELECT operation_id,idempotency_key,principal,state FROM operation_idempotency ORDER BY idempotency_key,principal");
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind IN ('owner','human','agent')")).toEqual([{ n: 0 }]);
+    expect(count(f.paths.databasePath, "principal_credentials")).toBe(0);
+
+    // The trusted local operator, offline under the controller lock: an admin-to-be, a member and an agent, all with
+    // nothing, then the first human's installation admin role through admin_role.grant. No token exists yet.
+    const first = ((await f.account("create", "human")) as { account: { accountId: string } }).account.accountId;
+    const member = ((await f.account("create", "human")) as { account: { accountId: string } }).account.accountId;
+    const created = (await f.account("create", "agent")) as { account: { accountId: string } };
+    expect(created.account).toMatchObject({ kind: "agent", status: "active", tokens: [], tokensTruncated: false });
+    const agent = created.account.accountId;
+    await f.role("admin-role", "grant", first, "--expected-revision", "0");
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(count(f.paths.databasePath, "principal_credentials")).toBe(0);
+
+    await f.start();
+    await f.enroll(first, email("first")); await f.enroll(member, email("member"));
+    const admin = f.browser(), human = f.browser();
+    expect((await admin.login(email("first"))).status).toBe(200); expect((await human.login(email("member"))).status).toBe(200);
+    expect((await admin.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first } });
+    expect((await human.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: member } });
+
+    // Refused before any write: the member holds no installation role, and a stale admin login needs reauthentication.
+    expect(await human.operation("account.token_issue", { accountId: agent }, { "Idempotency-Key": "d3-1c-member" })).toMatchObject({ status: 403, body: forbidden });
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("account.token_issue", { accountId: agent }, { "Idempotency-Key": "d3-1c-stale" })).toMatchObject({ status: 403, body: stale });
+    // A read needs no fresh login.
+    expect((await admin.operation("account.get", { accountId: agent })).body).toMatchObject({ account: { accountId: agent, kind: "agent", tokens: [] } });
+    f.skew(0);
+    expect(tokens()).toEqual([]); expect(records()).toEqual([]); expect(f.rows(TOKEN_EVENTS)).toEqual([]);
+
+    // The first issue delivers the token once, with its receipt.
+    const ISSUE = "d3-1c-issue-1", request = { accountId: agent, label: "  Build agent  " };
+    const issued = await admin.operation("account.token_issue", request, { "Idempotency-Key": ISSUE });
+    expect(issued.status).toBe(200);
+    expect(issued.headers["cache-control"]).toBe("no-store");
+    const one = issued.body as { accountId: string; tokenId: string; expiresAt: string | null; token: string };
+    expect(Object.keys(one).sort()).toEqual(["accountId", "expiresAt", "token", "tokenId"]);
+    expect(one).toEqual({ accountId: agent, tokenId: expect.stringMatching(UUID), expiresAt: null, token: expect.stringMatching(TOKEN) });
+    expect(TOKEN.exec(one.token)?.[1]).toBe(one.tokenId);
+    const receipt = { accountId: agent, tokenId: one.tokenId, expiresAt: null };
+    // Only the verifier of the whole wire token is stored, under the receipt's token ID, with the trimmed label.
+    expect(tokens()).toEqual([{ id: one.tokenId, principal_id: agent, kind: "agent_token", label: "Build agent", status: "active",
+      verifier_hash: createHash("sha256").update(one.token, "utf8").digest("hex") }]);
+
+    // The token is the agent's authority and nobody else's: it describes the agent, and every human-only operation refuses it.
+    expect(await f.machine("session.describe", {}, one.token)).toMatchObject({ status: 200, body: { actor: { kind: "agent", accountId: agent } } });
+    expect(await f.machine("account.list", {}, one.token)).toMatchObject({ status: 403, body: error("forbidden", 403, "human_only", "none", null) });
+    expect(await f.machine("account.token_issue", { accountId: agent }, one.token)).toMatchObject({ status: 403, body: error("forbidden", 403, "human_only", "none", "not_started") });
+    expect(await f.machine("account.token_revoke", { accountId: agent, tokenId: one.tokenId }, one.token)).toMatchObject({ status: 403, body: error("forbidden", 403, "human_only", "none", "not_started") });
+    expect(tokens()).toHaveLength(1);
+
+    // Delivered once: the metadata read names the token without its secret, and the keyed replay is exactly the receipt.
+    const detail = await admin.operation("account.get", { accountId: agent });
+    expect((detail.body as { account: { tokens: unknown[] } }).account.tokens).toEqual([expect.objectContaining({ tokenId: one.tokenId, label: "Build agent", status: "active", expiresAt: null, revokedAt: null })]);
+    expect(JSON.stringify(detail.body)).not.toContain(one.token.slice(41));
+    const replay = await admin.operation("account.token_issue", request, { "Idempotency-Key": ISSUE });
+    expect(replay).toMatchObject({ status: 200, body: receipt });
+    expect(replay.body).toEqual(receipt); expect(replay.headers["cache-control"]).toBe("no-store");
+    // The replay is decided again before it is released: a stale login is refused like a new mutation, then answered again.
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("account.token_issue", request, { "Idempotency-Key": ISSUE })).toMatchObject({ status: 403, body: stale });
+    f.skew(0);
+    expect((await admin.operation("account.token_issue", request, { "Idempotency-Key": ISSUE })).body).toEqual(receipt);
+    // The same key under the member's session is the member's own new request, refused; the admin's answer is never released to it.
+    expect(await human.operation("account.token_issue", request, { "Idempotency-Key": ISSUE })).toMatchObject({ status: 403, body: forbidden });
+    // The retained result is the receipt alone; no record holds the token.
+    const retained = f.rows("SELECT principal,state,result_json FROM operation_idempotency WHERE idempotency_key=?", ISSUE) as Array<{ principal: string; state: string; result_json: string }>;
+    expect(retained.map(row => ({ ...row, result_json: JSON.parse(row.result_json) as unknown }))).toEqual([{ principal: `account:${first}`, state: "completed", result_json: receipt }]);
+    expect(tokens()).toHaveLength(1);
+
+    // A second issue replaces the first: the new token works, the first is refused at once, and the old receipt's replay never revives it.
+    const second = await admin.operation("account.token_issue", { accountId: agent }, { "Idempotency-Key": "d3-1c-issue-2" });
+    expect(second.status).toBe(200);
+    const two = second.body as typeof one;
+    expect(two).toEqual({ accountId: agent, tokenId: expect.stringMatching(UUID), expiresAt: null, token: expect.stringMatching(TOKEN) });
+    expect(two.tokenId).not.toBe(one.tokenId); expect(TOKEN.exec(two.token)?.[1]).toBe(two.tokenId);
+    expect(await f.machine("session.describe", {}, two.token)).toMatchObject({ status: 200, body: { actor: { kind: "agent", accountId: agent } } });
+    expect(await f.machine("session.describe", {}, one.token)).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect((await admin.operation("account.token_issue", request, { "Idempotency-Key": ISSUE })).body).toEqual(receipt);
+    expect(await f.machine("session.describe", {}, one.token)).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    const stored = () => Object.fromEntries((tokens() as Array<{ id: string; label: string; status: string }>).map(({ id, label, status }) => [id, { label, status }]));
+    expect(stored()).toEqual({ [one.tokenId]: { label: "Build agent", status: "revoked" }, [two.tokenId]: { label: "Agent token", status: "active" } });
+
+    // The revoke binds the account and the token ID: the member and a stale login are refused, a token named under another
+    // account or an unknown token is not found, and nothing changes; then the bound revoke ends the second token.
+    const revoke = { accountId: agent, tokenId: two.tokenId };
+    expect(await human.operation("account.token_revoke", revoke, { "Idempotency-Key": "d3-1c-member-revoke" })).toMatchObject({ status: 403, body: forbidden });
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("account.token_revoke", revoke, { "Idempotency-Key": "d3-1c-stale-revoke" })).toMatchObject({ status: 403, body: stale });
+    f.skew(0);
+    const notFound = error("not_found", 404, "token_not_found", "none", "not_started");
+    for (const input of [{ accountId: first, tokenId: two.tokenId }, { accountId: member, tokenId: two.tokenId }, { accountId: agent, tokenId: "00000000-0000-4000-8000-000000000000" }]) {
+      expect(await admin.operation("account.token_revoke", input), JSON.stringify(input)).toMatchObject({ status: 404, body: notFound });
+    }
+    expect(await f.machine("session.describe", {}, two.token)).toMatchObject({ status: 200, body: { actor: { kind: "agent", accountId: agent } } });
+    const revoked = await admin.operation("account.token_revoke", revoke, { "Idempotency-Key": "d3-1c-revoke" });
+    expect(revoked).toMatchObject({ status: 200 });
+    expect(revoked.body).toEqual({ accountId: agent, tokenId: two.tokenId, changed: true });
+    expect(await f.machine("session.describe", {}, two.token)).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect(await admin.operation("account.token_revoke", revoke, { "Idempotency-Key": "d3-1c-revoke" })).toMatchObject({ status: 200, body: revoked.body });
+    // The first token, already revoked by the replacement, is a bound no-op.
+    expect((await admin.operation("account.token_revoke", { accountId: agent, tokenId: one.tokenId })).body).toEqual({ accountId: agent, tokenId: one.tokenId, changed: false });
+    expect(stored()).toEqual({ [one.tokenId]: { label: "Build agent", status: "revoked" }, [two.tokenId]: { label: "Agent token", status: "revoked" } });
+
+    // Every token change is in the audit with its author and IDs only; nothing durable or logged holds either token.
+    expect(f.rows(TOKEN_EVENTS)).toEqual([
+      { event_type: "account.token_issued", actor: first, account: agent, token: one.tokenId, revoked: 0, method: "provider_session" },
+      { event_type: "account.token_issued", actor: first, account: agent, token: two.tokenId, revoked: 1, method: "provider_session" },
+      { event_type: "account.token_revoked", actor: first, account: agent, token: two.tokenId, revoked: null, method: "provider_session" },
+    ]);
+    const durable = JSON.stringify({
+      audit: f.rows("SELECT * FROM controller_audit_events"), retained: f.rows("SELECT * FROM operation_idempotency"),
+      credentials: f.rows("SELECT * FROM principal_credentials"), logs: f.logs.lines,
+    });
+    for (const each of [one, two]) {
+      expect(durable.includes(each.token), each.tokenId).toBe(false);
+      expect(durable.includes(each.token.slice(41)), each.tokenId).toBe(false);
+    }
+    // Only the admin's keyed requests that ran left a record; no refusal reserved one.
+    expect(records()).toEqual([
+      { operation_id: "account.token_issue", idempotency_key: ISSUE, principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.token_issue", idempotency_key: "d3-1c-issue-2", principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.token_revoke", idempotency_key: "d3-1c-revoke", principal: `account:${first}`, state: "completed" },
     ]);
     expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
     expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);

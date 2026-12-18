@@ -218,10 +218,13 @@ describe("real provider human profile selection and timeout-only configuration",
       const actor = await f.actor(f.http.human);
       const agent = await f.core(() => {
         const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store);
-        // No caller can administer runtime delegations: the writer is removed (D3-1b, after every caller was refused since D3-1a),
-        // and the remaining scoped runtime credential issue still refuses the legacy bearer.
-        expect("setRuntimeDelegation" in identity).toBe(false);
-        expect(() => identity.issueRuntimeCredential({}, f.legacyBearer)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+        // No caller can administer runtime delegations or scoped runtime credentials: the delegation writer is removed (D3-1b,
+        // after every caller was refused since D3-1a) and the scoped credential issue and rotation too (D3-1c). The remaining
+        // worker token writer still refuses the legacy bearer.
+        for (const retired of ["setRuntimeDelegation", "issueRuntimeCredential", "rotateRuntimeCredential", "issueAgentToken", "revokeCredential"]) {
+          expect(retired in identity, retired).toBe(false);
+        }
+        expect(() => identity.issueWorkerToken({ principalId: f.agentActor.principalId, label: "denied" }, f.legacyBearer)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
         // The scoped agent's synthetic delegation moves to config:write under the existing human sponsor.
         seedRuntimeDelegation(f.store, f.agentActor.principalId, f.a.id, ["config:write"], EXISTING_HUMAN, 1);
         return identity.authenticateBearer(seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "configuration CAS").token);

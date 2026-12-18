@@ -128,7 +128,9 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(actor).toMatchObject({ principalId: f.principalId, credentialId: null, authenticationMethod: "provider_session" });
       const app = new ProviderKnowledgeApplication(f.store.admission, identity, new KnowledgeService(f.store, identity));
       expect((await app.describeIdentity(actor!)).knowledgeGrants).toEqual([{ projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }]);
-      await expect(f.runCore(() => identity.issueAgentToken({ principalId: "agent", label: "denied" }, actor!))).rejects.toMatchObject({ code: "owner_authentication_required" });
+      // The legacy agent token writers are removed (D3-1c); the remaining worker token writer refuses the recovered human.
+      for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in identity, retired).toBe(false);
+      await expect(f.runCore(() => identity.issueWorkerToken({ principalId: "agent", label: "denied" }, actor!))).rejects.toMatchObject({ code: "owner_authentication_required" });
       for (const [table, snapshot] of Object.entries(before)) expect(rows(f.paths.databasePath, table)).toEqual(snapshot);
       expect(rows(f.paths.databasePath, "authentication_ba_user")).toEqual(users);
       await f.runCore(() => seedHumanKnowledge(f.store, f.principalId, project.id, "revoke"));
