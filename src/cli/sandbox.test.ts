@@ -1,5 +1,6 @@
 // test-tier: heavy (child processes, real clocks)
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resolveAppPaths } from "../server/paths";
@@ -232,9 +234,11 @@ describe("sandbox installation", () => {
     expect(installation.project.name).toBe("Prepared");
     expect(installation.agent.permissions).toEqual(["knowledge:read"]);
     const store = new SqliteStateStore(paths.databasePath);
+    let installationActorId = "";
     try {
       const owner = authenticateOfflineActor(store, installation.installationToken);
       expect(owner.actor.principalKind).toBe("installation");
+      installationActorId = owner.actor.principalId;
       // The single scoped grant, written by the sandbox's private step, never by grant administration.
       const grants = store.listKnowledgeProjectGrants(installation.agent.principalId);
       expect(grants.map(grant => [grant.projectId, grant.permissions, grant.revokedAt])).toEqual([[installation.project.id, ["knowledge:read"], null]]);
@@ -248,6 +252,29 @@ describe("sandbox installation", () => {
       expect(() => owner.identity.requireOwnerSession(authenticateOfflineActor(store, installation.agent.token).actor)).toThrow();
     } finally {
       store.close();
+    }
+    // The one credential, in the wire format and with the verifier of account.token_issue, audited to the installation actor.
+    const match = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})_([0-9a-f]{64})$/.exec(installation.agent.token);
+    expect(match).not.toBeNull();
+    const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
+    try {
+      const credentials = database.prepare("SELECT * FROM principal_credentials").all() as Record<string, unknown>[];
+      expect(credentials).toEqual([expect.objectContaining({
+        id: match![1], principal_id: installation.agent.principalId, kind: "agent_token", label: "sandbox", token_prefix: `wts_${match![1]}`,
+        verifier_hash: createHash("sha256").update(installation.agent.token, "utf8").digest("hex"), status: "active", expires_at: null, revoked_at: null,
+      })]);
+      const audits = database.prepare("SELECT event_type, actor, details_json FROM controller_audit_events WHERE event_type LIKE 'account.token_%'").all() as Array<{ event_type: string; actor: string; details_json: string }>;
+      expect(audits.map(row => [row.event_type, row.actor])).toEqual([["account.token_issued", installationActorId]]);
+      expect(JSON.parse(audits[0]!.details_json)).toEqual({
+        accountId: installation.agent.principalId, tokenId: match![1], expiresAt: null, revokedTokens: 0, authenticationMethod: "installation_token",
+      });
+      // Nothing stored holds the agent token or its secret part.
+      for (const secret of [installation.agent.token, match![2]!]) {
+        expect(JSON.stringify(credentials)).not.toContain(secret);
+        expect(JSON.stringify(audits)).not.toContain(secret);
+      }
+    } finally {
+      database.close();
     }
   });
 

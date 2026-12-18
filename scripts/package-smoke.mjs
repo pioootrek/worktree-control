@@ -467,9 +467,10 @@ async function main() {
     const operations = new Client({ name: "portable-operations", version: "1" });
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-      // The installation is a full-authority caller: it also lists the four account tools (D3-1a) and the five role
-      // tools (D3-1b), fourteen in all, which answer accounts_not_enabled outside better-auth mode.
-      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,admin_role_grant,admin_role_revoke,knowledge_create_thread,project_list,project_status,project_worktrees,role_grant,role_list,role_revoke,session_describe", "Installed operations descriptors differ.");
+      // The installation is a full-authority caller: it also lists the four account tools (D3-1a), the five role
+      // tools (D3-1b) and the two token tools (D3-1c), sixteen in all, which answer accounts_not_enabled outside
+      // better-auth mode.
+      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,account_token_issue,account_token_revoke,admin_role_grant,admin_role_revoke,knowledge_create_thread,project_list,project_status,project_worktrees,role_grant,role_list,role_revoke,session_describe", "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -485,6 +486,19 @@ async function main() {
       check(grant.error instanceof McpError && grant.error.code === -32000
         && JSON.stringify({ error: grant.error.data }) === notEnabled("not_started"),
       `Installed role mutations are not gated outside better-auth mode: ${grant.error instanceof Error ? grant.error.message : String(grant.error)}`);
+      // Both token mutations, with valid input on a missing account and token, are refused the same way in token mode,
+      // before any effect, and no refusal carries a token.
+      for (const [name, args] of [
+        ["account_token_issue", { accountId: "missing-account", label: "smoke" }],
+        ["account_token_revoke", { accountId: "missing-account", tokenId: "00000000-0000-4000-8000-000000000000" }],
+      ]) {
+        const refused = await operations.callTool({ name, arguments: args }).then(value => ({ value }), error => ({ error }));
+        check(!("value" in refused), `Installed ${name} resolved instead of rejecting outside better-auth mode.`);
+        check(refused.error instanceof McpError && refused.error.code === -32000
+          && JSON.stringify({ error: refused.error.data }) === notEnabled("not_started"),
+        `Installed ${name} is not gated outside better-auth mode: ${refused.error instanceof Error ? redact(refused.error.message) : "not an error"}`);
+        check(!/wts_|wsi_|"token"/.test(`${refused.error.message} ${JSON.stringify(refused.error.data)}`), `Installed ${name} refusal carries a token.`);
+      }
       const result = await operations.callTool({ name: "session_describe", arguments: {} });
       check(!result.isError && result.structuredContent.actor.kind === "installation" && result.structuredContent.listener === "mcp" && result.structuredContent.mode === "token", "Installed MCP operations actor differs.");
       const projects = await operations.callTool({ name: "project_list", arguments: {} });
