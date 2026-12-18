@@ -1084,7 +1084,7 @@ describe("account CLI mount (D3-1a)", () => {
     vi.restoreAllMocks();
     expect(await rows(f)).toEqual({ principals: after, records: [] });
     expect(after).toHaveLength(before.length + 2);
-    expect(after).toEqual(expect.arrayContaining([`${human.accountId} human active`, `${agent.accountId} agent disabled`]));
+    expect(after).toEqual(expect.arrayContaining([`${human.accountId} human active`, `${agent.accountId} agent revoked`]));
     expect(seen.open.mock.calls.length).toBeGreaterThan(0);
     expect(usage).not.toHaveBeenCalled();
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
@@ -1125,7 +1125,8 @@ describe("account CLI mount (D3-1a)", () => {
     expect(seen.opened).toHaveLength(0);
     const state = await rows(f, store);
     expect(state.records).toEqual(["k-1 operator completed", "k-2 operator completed"]);
-    expect(state.principals).toContain(`${id} human disabled`);
+    // A disabled account is stored as a revoked principal.
+    expect(state.principals).toContain(`${id} human revoked`);
   });
 
   it("through the private socket in token mode: every account command answers accounts_not_enabled", async () => {

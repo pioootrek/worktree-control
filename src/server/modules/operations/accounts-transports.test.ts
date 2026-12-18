@@ -217,7 +217,10 @@ describe("account operations outside better-auth mode (OPEN-19)", () => {
     // Input and key refusals keep their precedence over the mode gate, on every transport.
     expect(await w.post("api", "account.create", { kind: "robot" }, { secret }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_account_kind", "none", "not_started") });
     expect(await w.post("unix", "account.disable", { accountId: "a" }, { key: "not a key" }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_idempotency_key", "none", "not_started") });
-    expect(mcpError(await w.call("account_get", { accountId: "" }, secret).reply)).toEqual(error("invalid_request", 400, "invalid_account_id", "none", null));
+    expect(await w.post("api", "account.get", { accountId: "" }, { secret }).reply).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_account_id", "none", null) });
+    // MCP stages a read refusal through readRelease's refusal reproduction, which re-runs the
+    // authority checks, the OPEN-19 gate included, before an unparsable input (runner core).
+    expect(mcpError(await w.call("account_get", { accountId: "" }, secret).reply)).toEqual(notEnabled(null));
     await unchanged(w, before);
   });
 
@@ -342,8 +345,10 @@ describe("account operations in better-auth mode", () => {
       expect((await w.post(target.listener, "account.list", {}, { ...options, key: "k" }).reply).status).toBe(400);
     }
     // Duplicate singleton key header on unix (no cookie needed there).
-    const duplicate = await w.post("unix", "account.create", { kind: "agent" }, { headers: ["Content-Type", "application/json", "Idempotency-Key", "a", "Idempotency-Key", "b"] }).reply;
-    expect(duplicate).toMatchObject({ status: 400, body: { error: { category: "invalid_request" } } });
+    // Raw headers: Node adds no Host to an array, and its server refuses a request without one.
+    const duplicate = await w.post("unix", "account.create", { kind: "agent" },
+      { headers: ["Host", "localhost", "Content-Type", "application/json", "Idempotency-Key", "a", "Idempotency-Key", "b"] }).reply;
+    expect(duplicate).toMatchObject({ status: 400, body: error("invalid_request", 400, "invalid_request", "none", null) });
     expect(await w.principals()).toEqual(before.principals);
     expect(await w.f.records()).toEqual([]);
   });
