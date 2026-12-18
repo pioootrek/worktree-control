@@ -79,7 +79,7 @@ describe("scoped runtime authorization", () => {
     f.store.close();
   });
 
-  it("refuses retired runtime administration to every caller on the service path and writes nothing", () => {
+  it("has no runtime delegation administration, refuses retired credential administration to every caller and writes nothing", () => {
     const f = fixture();
     f.delegate(f.a.id, ["projects:read"]);
     const { actor, issued } = f.issue([{ projectId: f.a.id, actions: ["projects:read"] }]);
@@ -90,13 +90,13 @@ describe("scoped runtime authorization", () => {
       scopes: f.store.listRuntimeCredentialScopes(issued.credential.id),
       audits: f.audits(),
     };
+    // Removed (D3-1b, rows 11.18 to 11.20): no service method remains to reach the delegation writer.
+    for (const removed of ["setRuntimeDelegation", "revokeRuntimeDelegation", "listRuntimeAccess"]) expect(removed in f.identity, removed).toBe(false);
     const refused = expect.objectContaining({ code: "owner_authentication_required" });
     for (const subject of [f.installationActor, actor, generic]) {
-      expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0 }, subject)).toThrow(refused);
-      expect(() => f.identity.revokeRuntimeDelegation({ principalId: f.agent.id, projectId: f.a.id, expectedRevision: 1 }, subject)).toThrow(refused);
+      expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.b.id, actions: all }] }, subject)).toThrow(refused);
       expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.a.id, actions: ["projects:read"] }] }, subject)).toThrow(refused);
       expect(() => f.identity.rotateRuntimeCredential({ credentialId: issued.credential.id }, subject)).toThrow(refused);
-      expect(() => f.identity.listRuntimeAccess({ principalId: f.agent.id }, subject)).toThrow(refused);
     }
     expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
     expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual(before.credentials);
@@ -107,7 +107,7 @@ describe("scoped runtime authorization", () => {
     // A revoked caller is refused as unauthenticated, before the retired check.
     f.authority.revokeCredential(generic.credentialId);
     const afterRevocation = f.audits();
-    expect(() => f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.b.id, actions: all, expectedRevision: 0 }, generic))
+    expect(() => f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "x", projects: [{ projectId: f.b.id, actions: all }] }, generic))
       .toThrow(expect.objectContaining({ code: "invalid_credential" }));
     expect(f.store.listRuntimeDelegations(f.agent.id)).toEqual(before.delegations);
     expect(f.audits()).toBe(afterRevocation);

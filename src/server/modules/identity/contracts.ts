@@ -165,21 +165,24 @@ export interface IdentityStore {
   getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null;
   listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[];
   saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void;
+  /**
+   * Read by the remaining legacy Knowledge consumers. The legacy role and
+   * grant administration was removed (D3-1b): the identity service has no
+   * role-binding writer, and `role.grant` writes account grants instead.
+   */
   getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null;
-  listKnowledgeRoleBindings(principalId: string): KnowledgeRoleBinding[];
-  saveKnowledgeRoleBinding(binding: KnowledgeRoleBinding, expectedRevision: number, actor: string): boolean;
   getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null;
 }
 
 /**
  * Runtime delegation and credential ceilings on the controller-owned connection.
- * Multi-row writes are atomic; revisions are compare-and-set.
+ * Multi-row writes are atomic; revisions are compare-and-set. The delegation
+ * administration was removed (D3-1b), so the identity service only reads
+ * delegations; stored rows come from earlier releases or test fixtures.
  */
 export interface RuntimeAccessStore {
   hasRuntimeProject(projectId: string): boolean;
   getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null;
-  listRuntimeDelegations(principalId: string): RuntimeDelegation[];
-  saveRuntimeDelegation(delegation: RuntimeDelegation, expectedRevision: number, actor: string): boolean;
   getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null;
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[];
   issueScopedCredential(credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): void;

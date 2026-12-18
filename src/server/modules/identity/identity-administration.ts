@@ -1,12 +1,10 @@
 import type { IdentityService } from "./identity-service";
-import type { AuthenticatedPrincipal, KnowledgePermission } from "./contracts";
+import type { AuthenticatedPrincipal } from "./contracts";
 
 type JsonRecord = Record<string, unknown>;
-function strictRecord(value: unknown, allowed: readonly string[]): JsonRecord {
+function jsonRecord(value: unknown): JsonRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Oczekiwano obiektu JSON.");
-  const record = value as JsonRecord;
-  if (Object.keys(record).some((key) => !allowed.includes(key))) throw new Error("Żądanie zawiera nieobsługiwane pole.");
-  return record;
+  return value as JsonRecord;
 }
 
 function requiredString(record: JsonRecord, key: string, max: number): string {
@@ -23,40 +21,46 @@ function optionalString(record: JsonRecord, key: string, max: number): string | 
 }
 
 /**
+ * The only actions this route still recognises, each with its exact fields.
+ * Every other action, including the removed Knowledge grant and role and
+ * runtime delegation actions (disposition rows 11.12 to 11.20, replaced by
+ * `role.grant`, `role.revoke` and `role.list`), is refused before its fields
+ * are read or the service is called: no fallback writes a grant.
+ */
+const ACTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  "issue-runtime-credential": ["principalId", "label", "expiresAt", "projects"],
+  "rotate-runtime-credential": ["credentialId", "label", "expiresAt", "projects"],
+  "issue-agent-token": ["principalId", "label", "expiresAt"],
+  "revoke-token": ["credentialId"],
+  "create-knowledge-project": ["name"],
+};
+
+/**
  * The legacy identity administration actions that remain until their
- * families move to the shared operations: token issue and revoke (D3-1c),
- * Knowledge projects, grants and roles (D3-1b), and the runtime delegation
- * actions, which every caller is now refused. Owner renewal and the agent
- * create, list, revoke and token-list actions were replaced by the account
- * operations (D3-1a) and are unknown actions here.
+ * families move to the shared operations: token issue and revoke and the
+ * runtime credential actions, which every caller is refused (D3-1c), and
+ * Knowledge project creation (`project.create`). Owner renewal, the agent
+ * create, list, revoke and token-list actions (D3-1a), and the Knowledge
+ * grant, role and runtime delegation actions (D3-1b) were replaced by the
+ * account and role operations and are unknown actions here.
  */
 export function identityAdministration(
   service: IdentityService,
   actor: AuthenticatedPrincipal,
   value: unknown,
 ): unknown {
-  const record = strictRecord(value, ["action", "principalId", "credentialId", "projectId", "label", "expiresAt", "name", "permissions", "role", "expectedRevision", "actions", "projects"]);
+  const record = jsonRecord(value);
   const action = requiredString(record, "action", 80);
-  // Runtime administration validates its own strict schemas and requires a current owner session.
+  const fields = Object.hasOwn(ACTION_FIELDS, action) ? ACTION_FIELDS[action]! : undefined;
+  if (!fields) throw new Error("Nieobsługiwana operacja zarządzania tożsamością.");
+  if (Object.keys(record).some((key) => key !== "action" && !fields.includes(key))) throw new Error("Żądanie zawiera nieobsługiwane pole.");
+  // The runtime credential actions validate their own strict schemas; every caller is refused.
   const runtimeInput = () => Object.fromEntries(Object.entries(record).filter(([key]) => key !== "action"));
   switch (action) {
-    case "set-runtime-delegation":
-      return { delegation: service.setRuntimeDelegation(runtimeInput(), actor) };
-    case "revoke-runtime-delegation":
-      return { delegation: service.revokeRuntimeDelegation(runtimeInput(), actor) };
-    case "list-runtime-access":
-      return service.listRuntimeAccess(runtimeInput(), actor);
     case "issue-runtime-credential":
       return service.issueRuntimeCredential(runtimeInput(), actor);
     case "rotate-runtime-credential":
       return service.rotateRuntimeCredential(runtimeInput(), actor);
-    case "set-knowledge-role":
-    case "revoke-knowledge-role":
-    case "list-knowledge-roles": {
-      const input = Object.fromEntries(Object.entries(record).filter(([key]) => key !== "action"));
-      if (action === "list-knowledge-roles") return { roles: service.listKnowledgeRoles(input, actor) };
-      return { binding: action === "set-knowledge-role" ? service.setKnowledgeRole(input, actor) : service.revokeKnowledgeRole(input, actor) };
-    }
     case "issue-agent-token":
       return service.issueAgentToken({
         principalId: requiredString(record, "principalId", 160),
@@ -68,22 +72,6 @@ export function identityAdministration(
       return { revoked: true };
     case "create-knowledge-project":
       return { project: service.createKnowledgeProject({ name: requiredString(record, "name", 120) }, actor) };
-    case "grant-knowledge": {
-      if (!Array.isArray(record.permissions) || record.permissions.some((permission) => typeof permission !== "string")) {
-        throw new Error("Nieprawidłowe pole permissions.");
-      }
-      return { grant: service.setKnowledgeGrant({
-        principalId: requiredString(record, "principalId", 160),
-        projectId: requiredString(record, "projectId", 160),
-        permissions: record.permissions as KnowledgePermission[],
-      }, actor) };
-    }
-    case "list-knowledge-grants":
-      return { grants: service.listKnowledgeGrants(requiredString(record, "principalId", 160), actor) };
-    case "revoke-knowledge-grant":
-      return { grant: service.revokeKnowledgeGrant(
-        requiredString(record, "principalId", 160), requiredString(record, "projectId", 160), actor,
-      ) };
     default:
       throw new Error("Nieobsługiwana operacja zarządzania tożsamością.");
   }

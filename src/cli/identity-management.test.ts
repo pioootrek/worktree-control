@@ -78,9 +78,23 @@ function publishController(appPaths: ReturnType<typeof paths>, endpoint: string,
   });
 }
 
+/** The Knowledge grant and role and the runtime delegation commands removed by D3-1b (rows 11.12 to 11.20), with valid options. */
+const REMOVED_ROLE_COMMANDS = [
+  ["grant-knowledge", "--principal-id", "agent-1", "--project-id", "project-1", "--permissions", "knowledge:read"],
+  ["list-knowledge-grants", "--principal-id", "agent-1"],
+  ["revoke-knowledge-grant", "--principal-id", "agent-1", "--project-id", "project-1"],
+  ["set-knowledge-role", "--principal-id", "agent-1", "--project-id", "project-1", "--role", "reader", "--expected-revision", "0"],
+  ["list-knowledge-roles", "--principal-id", "agent-1"],
+  ["revoke-knowledge-role", "--principal-id", "agent-1", "--project-id", "project-1", "--expected-revision", "1"],
+  ["set-runtime-delegation", "--principal-id", "agent-1", "--project-id", "project-1", "--actions", "projects:read", "--expected-revision", "0"],
+  ["revoke-runtime-delegation", "--principal-id", "agent-1", "--project-id", "project-1", "--expected-revision", "1"],
+  ["list-runtime-access", "--principal-id", "agent-1"],
+];
+
 const REMOVED_COMMANDS = [
   ["bootstrap-owner"], ["recover-owner"], ["renew-owner", "--label", "Rotated"], ["create-agent"], ["list-agents"],
   ["revoke-agent", "--principal-id", "agent-1"], ["list-agent-tokens", "--principal-id", "agent-1"],
+  ...REMOVED_ROLE_COMMANDS,
 ];
 
 describe("identity management CLI", () => {
@@ -105,19 +119,16 @@ describe("identity management CLI", () => {
   });
 
   it.each([
-    ["list-runtime-access", "--principal-id", "agent", "--principal-id", "again"],
-    ["list-runtime-access", "--principal-id"],
-    ["list-runtime-access", "--principal-id", "agent", "--token", "secret"],
-    ["list-runtime-access", "--principal-id", "agent", "trailing"],
+    ["issue-runtime-credential", "--principal-id", "agent", "--principal-id", "again", "--label", "client", "--projects-json", "[]"],
+    ["issue-runtime-credential", "--principal-id"],
+    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "[]", "--token", "secret"],
+    ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "[]", "trailing"],
     ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", "@file"],
     ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", '[{"projectId":"p","actions":["tests:launch"]}]'],
     ["issue-runtime-credential", "--principal-id", "agent", "--label", "client", "--projects-json", '[{"projectId":"p","actions":["projects:read"],"sponsorId":"owner"}]'],
     ["issue-runtime-credential", "--principal-id", "agent", "--label", "client"],
     ["rotate-runtime-credential", "--credential-id", "id", "--label", "a", "--label", "b"],
-    ["set-runtime-delegation", "--principal-id", "agent", "--project-id", "p", "--actions", "projects:read", "--expected-revision", "1e0"],
-    ["set-runtime-delegation", "--principal-id", "agent", "--project-id", "p", "--actions", "projects:read,", "--expected-revision", "0"],
-    ["set-runtime-delegation", "--principal-id", "agent", "--project-id", "p", "--actions", "projects:read", "--expected-revision", "0", "--sponsor-id", "owner"],
-    ["revoke-runtime-delegation", "--principal-id", "agent", "--project-id", "p", "--expected-revision", "-1"],
+    ["rotate-runtime-credential", "--credential-id", "id", "--sponsor-id", "owner"],
   ])("rejects malformed runtime flags before acquiring the lock: %j", async (...args) => {
     const appPaths = paths(), lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
@@ -127,7 +138,7 @@ describe("identity management CLI", () => {
     } finally { lock.release(); }
   });
 
-  it("refuses runtime administration to installation and anonymous authority, which cannot sponsor agents, and preserves the offline lock", async () => {
+  it("refuses runtime credential administration to installation and anonymous authority, which cannot sponsor agents, and preserves the offline lock", async () => {
     const appPaths = paths(), lines: string[] = [];
     const write = (line: string) => lines.push(line);
     await runAuthCommand(["token", "generate"], appPaths, { write });
@@ -137,39 +148,46 @@ describe("identity management CLI", () => {
     const store = new SqliteStateStore(appPaths.databasePath);
     const project = store.addProject({ name: "Runtime", repositoryPath: "/code/runtime", port: 3510, executable: "node", args: ["server.js"] });
     store.close();
-    for (const command of [
-      ["set-runtime-delegation", "--principal-id", agent, "--project-id", project.id, "--actions", "projects:read", "--expected-revision", "0"],
-      ["list-runtime-access", "--principal-id", agent],
-      ["issue-runtime-credential", "--principal-id", agent, "--label", "configuration", "--projects-json", JSON.stringify([{ projectId: project.id, actions: ["profiles:select", "config:write"] }])],
-      ["rotate-runtime-credential", "--credential-id", "00000000-0000-4000-8000-000000000001"],
-    ]) await expect(runIdentityCommand(command, appPaths, { environment, write })).rejects.toThrow("owner session");
+    const issue = ["issue-runtime-credential", "--principal-id", agent, "--label", "configuration", "--projects-json", JSON.stringify([{ projectId: project.id, actions: ["profiles:select", "config:write"] }])];
+    for (const command of [issue, ["rotate-runtime-credential", "--credential-id", "00000000-0000-4000-8000-000000000001"]]) {
+      await expect(runIdentityCommand(command, appPaths, { environment, write })).rejects.toThrow("owner session");
+    }
     expect(lines).toEqual([]);
     const lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
-      await expect(runIdentityCommand(["list-runtime-access", "--principal-id", agent], appPaths, { environment })).rejects.toThrow("already running");
+      await expect(runIdentityCommand(issue, appPaths, { environment })).rejects.toThrow("already running");
     } finally { lock.release(); }
     await runAuthCommand(["mode", "set", "open"], appPaths, { write });
-    await expect(runIdentityCommand(["list-runtime-access", "--principal-id", agent], appPaths, { environment: {} })).rejects.toThrow("owner session");
+    await expect(runIdentityCommand(issue, appPaths, { environment: {} })).rejects.toThrow("owner session");
   });
 
-  it("administers role revisions offline with the installation token and rejects unexpected options", async () => {
+  it("refuses the removed grant, role and delegation commands offline with a valid installation token, writing nothing", async () => {
     const appPaths = paths(), lines: string[] = [];
     const write = (line: string) => lines.push(line);
     await runAuthCommand(["token", "generate"], appPaths, { write });
     const dependencies = { write, environment: { WORKTREE_CONTROL_TOKEN: JSON.parse(lines.pop()!).token as string } };
     const agent = seedAgent(appPaths.databasePath);
+    // Positive control: the same token and database still administer a retained command.
     await runIdentityCommand(["create-knowledge-project", "--name", "Roles"], appPaths, dependencies);
-    const projectId = JSON.parse(lines.pop()!).project.id;
-    const target = ["--principal-id", agent, "--project-id", projectId];
-    await runIdentityCommand(["grant-knowledge", ...target, "--permissions", "knowledge:read,knowledge:write"], appPaths, dependencies);
-    await runIdentityCommand(["set-knowledge-role", ...target, "--role", "reader", "--expected-revision", "0"], appPaths, dependencies);
-    expect(JSON.parse(lines.pop()!).binding).toMatchObject({ role: "reader", revision: 1 });
-    // `manager` was an owner-only role: refused before the revision check.
-    await expect(runIdentityCommand(["set-knowledge-role", ...target, "--role", "manager", "--expected-revision", "1"], appPaths, dependencies)).rejects.toThrow("manager");
-    await expect(runIdentityCommand(["set-knowledge-role", ...target, "--role", "reader", "--expected-revision", "1", "--permissions", "knowledge:approve"], appPaths, dependencies)).rejects.toThrow("Unknown");
-    await runIdentityCommand(["revoke-knowledge-role", ...target, "--expected-revision", "1"], appPaths, dependencies);
-    await runIdentityCommand(["list-knowledge-roles", "--principal-id", agent], appPaths, dependencies);
-    expect(JSON.parse(lines.pop()!).roles).toEqual([expect.objectContaining({ role: "reader", revision: 2, revokedAt: expect.any(String) })]);
+    const projectId = JSON.parse(lines.pop()!).project.id as string;
+    const store = new SqliteStateStore(appPaths.databasePath);
+    const project = store.addProject({ name: "Runtime", repositoryPath: "/code/runtime", port: 3511, executable: "node", args: ["server.js"] });
+    store.close();
+    const stored = () => {
+      const reader = new SqliteStateStore(appPaths.databasePath);
+      try {
+        return { grants: reader.listKnowledgeProjectGrants(agent), roles: reader.listKnowledgeRoleBindings(agent), delegation: reader.getRuntimeDelegation(agent, project.id) };
+      } finally { reader.close(); }
+    };
+    const before = stored();
+    expect(before).toEqual({ grants: [], roles: [], delegation: null });
+    for (const removed of REMOVED_ROLE_COMMANDS) {
+      const command = removed.map(value => value === "agent-1" ? agent : value === "project-1" ? (removed[0]!.includes("runtime") ? project.id : projectId) : value);
+      const failure = await runIdentityCommand(command, appPaths, dependencies).catch((error: Error) => error);
+      expect(String(failure), command[0]).toContain("Available identity commands");
+    }
+    expect(lines).toEqual([]);
+    expect(stored()).toEqual(before);
   });
 
   it("lets the installation token administer identity offline in token mode", async () => {
@@ -198,29 +216,28 @@ describe("identity management CLI", () => {
     const output: string[] = [];
     const anonymous = { environment: {}, write: (line: string) => output.push(line) };
     await runIdentityCommand(["create-knowledge-project", "--name", "Open"], appPaths, anonymous);
-    const project = (JSON.parse(output.pop()!) as { project: { id: string } }).project;
-    await runIdentityCommand(["grant-knowledge", "--principal-id", agent, "--project-id", project.id, "--permissions", "knowledge:read"], appPaths, anonymous);
-    output.pop();
+    expect((JSON.parse(output.pop()!) as { project: { name: string } }).project.name).toBe("Open");
     await runIdentityCommand(["issue-agent-token", "--principal-id", agent, "--label", "Open"], appPaths, anonymous);
     const issued = JSON.parse(output.pop()!) as { credential: { id: string }; token: string };
-    const listGrants = ["list-knowledge-grants", "--principal-id", agent];
+    const createProject = ["create-knowledge-project", "--name", "Checked"];
 
     const lock = acquireControllerLock(appPaths.controllerLockPath);
     try {
-      await expect(runIdentityCommand(listGrants, appPaths, anonymous)).rejects.toThrow("already running");
+      await expect(runIdentityCommand(createProject, appPaths, anonymous)).rejects.toThrow("already running");
     } finally {
       lock.release();
     }
 
     await runAuthCommand(["mode", "set", "token"], appPaths, { write: () => {} });
-    await expect(runIdentityCommand(listGrants, appPaths, { environment: {} })).rejects.toThrow("WORKTREE_CONTROL_TOKEN");
-    await expect(runIdentityCommand(listGrants, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
+    await expect(runIdentityCommand(createProject, appPaths, { environment: {} })).rejects.toThrow("WORKTREE_CONTROL_TOKEN");
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
     // An agent token authenticates, but holds no installation authority.
-    await expect(runIdentityCommand(listGrants, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("uprawnień instalacji");
-    await runIdentityCommand(listGrants, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token }, write: (line) => output.push(line) });
-    expect(JSON.parse(output.pop()!)).toEqual({ grants: [expect.objectContaining({ principalId: agent, projectId: project.id })] });
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: issued.token } })).rejects.toThrow("uprawnień instalacji");
+    expect(output).toEqual([]);
+    await runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token }, write: (line) => output.push(line) });
+    expect((JSON.parse(output.pop()!) as { project: { name: string } }).project.name).toBe("Checked");
     await runAuthCommand(["token", "rotate"], appPaths, { write: () => {} });
-    await expect(runIdentityCommand(listGrants, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
+    await expect(runIdentityCommand(createProject, appPaths, { environment: { WORKTREE_CONTROL_TOKEN: token } })).rejects.toThrow("Nieprawidłowe lub nieaktywne");
   });
 
   it("presents a value left in the owner token variable and never falls back to the installation token", async () => {

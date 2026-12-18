@@ -235,8 +235,13 @@ describe("sandbox installation", () => {
     try {
       const owner = authenticateOfflineActor(store, installation.installationToken);
       expect(owner.actor.principalKind).toBe("installation");
-      const grants = owner.identity.listKnowledgeGrants(installation.agent.principalId, owner.actor);
-      expect(grants.map(grant => [grant.projectId, grant.permissions])).toEqual([[installation.project.id, ["knowledge:read"]]]);
+      // The single scoped grant, written by the sandbox's private step, never by grant administration.
+      const grants = store.listKnowledgeProjectGrants(installation.agent.principalId);
+      expect(grants.map(grant => [grant.projectId, grant.permissions, grant.revokedAt])).toEqual([[installation.project.id, ["knowledge:read"], null]]);
+      expect(store.listKnowledgeRoleBindings(installation.agent.principalId)).toEqual([]);
+      const agent = authenticateOfflineActor(store, installation.agent.token);
+      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:read")).not.toThrow();
+      expect(() => agent.identity.authorizeKnowledge(agent.actor, installation.project.id, "knowledge:write")).toThrow();
       expect(authenticateOfflineActor(store, installation.agent.token).actor.principalId).toBe(installation.agent.principalId);
       // Exactly the installation authority and the one sandbox agent; no other account or owner.
       expect(store.listPrincipals().map(principal => principal.kind).sort()).toEqual(["agent", "installation"]);
@@ -270,6 +275,24 @@ describe("sandbox installation", () => {
     const missing = resolveAppPaths(join(other, "absent-data"), join(other, "absent-state"), { environment: {} });
     expect(() => prepareSandboxInstallation(missing, { projectName: "Missing", permissions: ["knowledge:read"] })).toThrow("fresh installation");
     expect(existsSync(join(other, "absent-data"))).toBe(false);
+  });
+
+  it("keeps the removed grant writer's checks: never grants knowledge:approve to the sandbox agent", () => {
+    const root = temporary("worktree-control-sandbox-approve-");
+    mkdirSync(join(root, "data"), { mode: 0o700 });
+    mkdirSync(join(root, "state"), { mode: 0o700 });
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
+    expect(() => prepareSandboxInstallation(paths, { projectName: "Approve", permissions: ["knowledge:read", "knowledge:approve"] })).toThrow("knowledge:approve");
+    const store = new SqliteStateStore(paths.databasePath);
+    try {
+      const agents = store.listPrincipals().filter(principal => principal.kind === "agent");
+      expect(agents).toHaveLength(1);
+      expect(store.listKnowledgeProjectGrants(agents[0]!.id)).toEqual([]);
+      expect(store.listPrincipalCredentials(agents[0]!.id)).toEqual([]);
+    } finally {
+      store.close();
+    }
+    expect(existsSync(paths.controllerLockPath)).toBe(false);
   });
 });
 
