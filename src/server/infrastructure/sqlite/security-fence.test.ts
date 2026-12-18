@@ -417,11 +417,25 @@ describe("external security checkpoint",()=>{
   });
   it("fences credential-based remote recovery inspection before authentication and on retained reads",async()=>{
     const f=fixture(),token=agentToken(f.store),snapshot=join(f.root,"old.sqlite3");
+    // No agent token authorizes inspection: the credential the fence is proved with is a worker token,
+    // issued by the installation actor of this token-mode fixture through the identity service.
+    const authentication=new AuthenticationService(f.store),installation=authentication.authenticateInstallation(f.token);
+    expect(installation).not.toBeNull();
+    const issuer=new IdentityService(f.store,undefined,undefined,undefined,authentication),worker=issuer.createWorker(installation!);
+    const issued=issuer.issueWorkerToken({principalId:worker.id,label:"fixture"},installation!);
     await f.store.backup(snapshot);f.store.close();
     const inspection=openRemoteRecoveryInspection(f.paths.databasePath);
-    const actor=inspection.identity.authenticateBearer(token);
-    rmSync(witness(f.paths.databasePath));
-    try{expect(()=>inspection.identity.describeIdentity(actor)).toThrow(/security_fence/);}finally{inspection.close();}
+    try{
+      // Refusal control: the agent token is unknown to inspection authentication, as any wrong token is.
+      expect(()=>inspection.identity.authenticateBearer(token)).toThrowError(expect.objectContaining({code:"invalid_credential"}));
+      const actor=inspection.identity.authenticateBearer(issued.token);
+      expect(actor).toMatchObject({principalId:worker.id,principalKind:"worker",credentialId:issued.credential.id,authenticationMethod:"worker_token"});
+      expect(inspection.identity.describeIdentity(actor)).toMatchObject({principal:{id:worker.id,kind:"worker",status:"active"},credential:{id:issued.credential.id,kind:"worker_token",status:"active"}});
+      rmSync(witness(f.paths.databasePath));
+      // The retained actor reads nothing once the witness is gone, and the same token no longer authenticates.
+      expect(()=>inspection.identity.describeIdentity(actor)).toThrow(/security_fence/);
+      expect(()=>inspection.identity.authenticateBearer(issued.token)).toThrow(/security_fence/);
+    }finally{inspection.close();}
     expect(()=>openRemoteRecoveryInspection(f.paths.databasePath)).toThrow(/security_fence/);
     resume(f.paths);copyFileSync(snapshot,f.paths.databasePath);
     expect(()=>openRemoteRecoveryInspection(f.paths.databasePath)).toThrow(/security_fence/);
