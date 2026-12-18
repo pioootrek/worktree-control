@@ -7,10 +7,11 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains nine operations.
-The [Knowledge write](#knowledge-thread-write-d2b-2) and the four
-[account operations](#account-administration-d3-1a) run alongside the original
-four reads. Only `session.describe` reaches the worker listener. It
+**Unreleased breaking change.** The registry contains fourteen operations.
+The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
+four [account operations](#account-administration-d3-1a) and five
+[role operations](#role-administration-d3-1b).
+Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
@@ -808,8 +809,10 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-The adapter declares nine descriptors. A test compares them one to one with
-the registry's MCP operation IDs. Each operation parses its own arguments.
+The adapter declares fourteen descriptors. A test compares them one to one
+with the registry's MCP operation IDs. Agents in account mode see the four
+reads and the Knowledge write. Calling a hidden account or role tool gives
+the same answer as calling an unknown tool. Each operation parses its own arguments.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
 initialize, listing and notifications. Only an oversized-DTO refusal writes
