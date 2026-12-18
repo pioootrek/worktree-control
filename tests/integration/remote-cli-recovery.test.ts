@@ -6,7 +6,7 @@ import type { RemoteVerificationAttempt, RemoteVerificationRequest } from "../..
 import type { RemoteWorkerReport } from "../../src/shared/contracts/remote-verification";
 import type { TestQueueStatus, WorktreeTestPresets } from "../../src/shared/contracts";
 import { waitFor } from "../support/controller-fixture";
-import { identityEnded, observeWorkerTicks, recoveryCommand, RemoteCliRecoveryFixture, type Inspection, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
+import { identityEnded, observeWorkerTicks, recoveryCommand, RECOVERY_INSPECT_REFUSAL, RECOVERY_RECONCILE_REFUSAL, RemoteCliRecoveryFixture, type RecoveryJournal, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
 
 type Status = { request: RemoteVerificationRequest; attempt: RemoteVerificationAttempt | null; result: RemoteWorkerReport | null; executionUncertain: boolean };
 describe.skipIf(process.platform !== "linux")("full CLI recovery acceptance", () => {
@@ -42,8 +42,29 @@ async function active(f: RemoteCliRecoveryFixture, client: RecoveryMcp, requestI
     return current;
   }, 20_000, () => "fixture_remote_command_and_descendant_not_running");
 }
-async function inspect(f: RemoteCliRecoveryFixture, attemptId: string) {
-  return JSON.parse((await f.worker.cli(["remote-verification", "inspect", "--attempt-id", attemptId])).stdout) as Inspection;
+/** The scoped agent submits and reads; it is not the installation and holds no owner session. */
+async function submitter(f: RemoteCliRecoveryFixture) {
+  const client = await f.broker.mcp("agent");
+  const identity = await client.call<{ principal: { id: string; kind: string }; credential: { principalId: string; kind: string } | null; installationAuthority?: boolean }>("get_identity");
+  expect(identity).toMatchObject({ principal: { id: f.broker.agentPrincipalId, kind: "agent" }, credential: { principalId: f.broker.agentPrincipalId, kind: "agent_token" } });
+  expect(identity.installationAuthority).not.toBe(true);
+  return client;
+}
+/**
+ * Worker recovery inspection and reconciliation were owner-only. D3-1a retired
+ * the owner session and D3-12 owns the replacement, so the strongest current
+ * credential, the worker's installation token, must be refused exactly, and
+ * the durable journal read without credentials must not change.
+ */
+async function recoveryRefused(f: RemoteCliRecoveryFixture, attemptId: string, operationId: string, before: RecoveryJournal) {
+  const refusals = {
+    inspectAttempt: await f.worker.refusal(["remote-verification", "inspect", "--attempt-id", attemptId], RECOVERY_INSPECT_REFUSAL),
+    inspectAll: await f.worker.refusal(["remote-verification", "inspect"], RECOVERY_INSPECT_REFUSAL),
+    reconcile: await f.worker.refusal(["remote-verification", "reconcile", "--attempt-id", attemptId, "--operation-id", operationId], RECOVERY_RECONCILE_REFUSAL),
+  };
+  expect(refusals).toEqual({ inspectAttempt: { code: 1, exact: true }, inspectAll: { code: 1, exact: true }, reconcile: { code: 1, exact: true } });
+  expect(await f.worker.journal(attemptId)).toEqual(before);
+  return refusals;
 }
 async function singleExecution(f: RemoteCliRecoveryFixture, attemptId: string) {
   const events = await f.events();
@@ -54,7 +75,7 @@ async function singleExecution(f: RemoteCliRecoveryFixture, attemptId: string) {
 
 it("recovers a full broker CLI SIGKILL, replays the exact request and receives the original command result", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
-  let client = await f.broker.mcp();
+  let client = await submitter(f);
   const input = submission(f, "broker-cli-crash");
   const request = await client.call<RemoteVerificationRequest>("submit_remote_verification", input);
   await f.save(join(f.root, "submission.json"), { input, requestId: request.id });
@@ -63,7 +84,7 @@ it("recovers a full broker CLI SIGKILL, replays the exact request and receives t
   await f.broker.stop(true);
   // Worker command is still gated while the same broker installation reopens.
   expect((await f.events()).filter(event => event.event === "exit")).toEqual([]);
-  await f.broker.start(); client = await f.broker.mcp();
+  await f.broker.start(); client = await submitter(f);
   expect((await client.call<RemoteVerificationRequest>("submit_remote_verification", input)).id).toBe(request.id);
   const recovered = await status(client, request.id);
   expect(recovered).toMatchObject({ executionUncertain: true, attempt: { id: attemptId, phase: "uncertain", localRunId, executedCommitSha: f.sha }, result: running.result });
@@ -87,19 +108,20 @@ it("recovers a full broker CLI SIGKILL, replays the exact request and receives t
   await f.evidence("broker-cli-crash", { requestId: request.id, attemptId, localRunId, executedCommitSha: completed.result!.executedCommitSha, phase: completed.result!.phase });
 }, 180_000);
 
-it("quarantines a full worker CLI SIGKILL, refuses same-boot owner recovery and blocks finite admission without remote configuration", async () => {
+it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery exactly and blocks finite admission without remote configuration", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
   // Keep original signed installation, artifacts and private diagnostics for independent review.
   f.preserve = true;
-  const client = await f.broker.mcp(), input = submission(f, "worker-cli-crash");
+  const client = await submitter(f), input = submission(f, "worker-cli-crash");
   const request = await client.call<RemoteVerificationRequest>("submit_remote_verification", input);
   await f.save(join(f.root, "submission.json"), { input, requestId: request.id });
   const running = await active(f, client, request.id), attemptId = running.attempt!.id;
   await f.worker.stop(true);
   for (const event of (await f.events()).filter(event => event.event === "start")) expect(await identityEnded(event.process)).toBe(false);
-  const before = await inspect(f, attemptId);
+  const before = await f.worker.journal(attemptId);
   expect(before).toMatchObject({ attemptId, localRunId: running.result!.localRunId, workerId: "recovery-worker", lastPhase: "running",
-    blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed", recovery: null });
+    blocked: true, recoverable: false, reconciled: false, code: "recovery_same_boot_unconfirmed", audit: null });
+  expect(before.anchorSha256).toMatch(/^[a-f0-9]{64}$/);
   const assignment = { projectId: input.projectId, workerId: input.workerId, commitSha: input.commitSha, presetId: input.presetId, requestId: request.id, attemptId };
   expect(before.provenance).toMatchObject({ version: 1, attemptId, localRunId: running.result!.localRunId,
     assignmentDigest: createHash("sha256").update(JSON.stringify(assignment)).digest("hex"),
@@ -107,13 +129,10 @@ it("quarantines a full worker CLI SIGKILL, refuses same-boot owner recovery and 
   expect(before.provenance.signature).toMatch(/^[a-f0-9]{64}$/);
   expect(before.provenance.retainedPaths).toEqual([join(f.workspaces, attemptId), join(f.workspaces, `.home-${attemptId}`), join(f.workspaces, `.tmp-${attemptId}`), f.cache]);
   const operationId = "worker-cli-crash-same-boot";
-  const refused = await f.worker.cli(["remote-verification", "reconcile", "--attempt-id", attemptId, "--operation-id", operationId], true);
-  expect(refused.code).not.toBe(0);
-  expect(refused.sameBootRefused).toBe(true);
-  // Refusal is checked by unchanged public inspection, not by accepting any CLI failure as proof.
-  expect(await inspect(f, attemptId)).toEqual(before);
+  // Exact refusals plus an unchanged journal, not any CLI failure, prove that recovery stayed unreachable.
+  const refusedBefore = await recoveryRefused(f, attemptId, operationId, before);
   await f.worker.start(false);
-  const local = await f.worker.mcp(true);
+  const local = await f.worker.mcp();
   expect(await local.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed", running: 0, queued: 0 });
   const worktrees = await local.call<Array<{ path: string }>>("list_worktrees", { projectId: f.worker.projectId });
   const exact = worktrees.find(worktree => worktree.path === f.human); expect(exact).toBeDefined();
@@ -125,7 +144,7 @@ it("quarantines a full worker CLI SIGKILL, refuses same-boot owner recovery and 
   const uncertain = await waitFor(async () => { const current = await status(client, request.id); return current.result?.phase === "uncertain" ? current : null; }, 20_000, () => "fixture_worker_uncertain_report_missing");
   expect(uncertain).toMatchObject({ executionUncertain: true, attempt: { id: attemptId, localRunId: running.result!.localRunId, phase: "uncertain", executedCommitSha: f.sha },
     result: { attemptId, localRunId: running.result!.localRunId, phase: "uncertain" } });
-  const restarted = await f.worker.mcp(true);
+  const restarted = await f.worker.mcp();
   expect(await restarted.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed" });
   expect((await client.call<RemoteVerificationRequest>("submit_remote_verification", input)).id).toBe(request.id);
   await observeWorkerTicks(); await singleExecution(f, attemptId);
@@ -135,14 +154,17 @@ it("quarantines a full worker CLI SIGKILL, refuses same-boot owner recovery and 
   expect((await status(client, request.id)).result).toEqual(uncertain.result);
   expect(await restarted.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed" });
   await f.worker.stop();
-  const after = await inspect(f, attemptId);
-  expect(after).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed", lastPhase: "uncertain", recovery: null, provenance: before.provenance });
+  const after = await f.worker.journal(attemptId);
+  expect(after).toMatchObject({ blocked: true, recoverable: false, reconciled: false, code: "recovery_same_boot_unconfirmed", lastPhase: "uncertain", audit: null,
+    provenance: before.provenance, journal: before.journal, anchorSha256: before.anchorSha256 });
+  const refusedAfter = await recoveryRefused(f, attemptId, operationId, after);
   for (const path of before.provenance.retainedPaths) expect((await f.pathIdentity(path)).path).toBe(path);
   await singleExecution(f, attemptId);
   await f.save(join(f.root, "worker-recovery.json"), { requestId: request.id, attemptId, operationId, before, after, uncertain, events: await f.events(),
-    actualRebootExecuted: false, interactiveT3AcceptanceExecuted: false });
+    refusals: { before: refusedBefore, after: refusedAfter, inspect: RECOVERY_INSPECT_REFUSAL, reconcile: RECOVERY_RECONCILE_REFUSAL },
+    ownerRecoveryAvailable: false, actualRebootExecuted: false, interactiveT3AcceptanceExecuted: false });
   await f.evidence("worker-cli-crash", { requestId: request.id, attemptId, localRunId: running.result!.localRunId, executedCommitSha: f.sha,
-    phase: uncertain.result!.phase, admissionBlockReason: "remote_execution_cleanup_unconfirmed", actualRebootExecuted: false });
+    phase: uncertain.result!.phase, admissionBlockReason: "remote_execution_cleanup_unconfirmed", recovery: "refused_owner_retired_d3_12", actualRebootExecuted: false });
 }, 180_000);
 it("refuses a pending controller restart once fixture teardown begins", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
