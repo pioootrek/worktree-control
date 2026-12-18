@@ -4,7 +4,8 @@ import type { SqliteStateStore } from "../sqlite-store";
 import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
-  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, InstallationVerifier,
+  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads,
+  createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, mintOfflineContext, publicError, resolveAcceptance,
   type AuthenticationContext, type ListenerBoundary, type OperationRuntime, type PresentedCredentials, type RegistrationPlacementReader,
@@ -173,6 +174,14 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(accounts.get);
   registry.register(accounts.create);
   registry.register(accounts.disable);
+  // Role administration (D3-1b) over the store's own role port; authors are verified
+  // through the account port. Better-auth only, like account administration.
+  const roles = createRoleOperations({ store: store.roleAdministration(), principals: store.accountAdministration() });
+  registry.register(roles.list);
+  registry.register(roles.grant);
+  registry.register(roles.revoke);
+  registry.register(roles.adminGrant);
+  registry.register(roles.adminRevoke);
   const registryView = Object.freeze({
     get: registry.get.bind(registry),
     ids: registry.ids.bind(registry),

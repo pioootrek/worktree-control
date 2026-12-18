@@ -305,6 +305,8 @@ describe("account.list and account.get", () => {
     const unix = await mint("unix");
     const expected = { installation: ["admin"], projects: [{ projectId: "project-a", roles: ["operator", "maintainer"] }, { projectId: "project-b", roles: ["reader"] }] };
     expect(await run("account.get", unix, { accountId: "ada" })).toMatchObject({ ok: true, value: { account: { accountId: "ada", kind: "human", status: "active", roles: expected } } });
+    // The revision of the admin role, the compare-and-set value of admin_role.*: a real one, since the role was granted.
+    expect(await run("account.get", unix, { accountId: "ada" })).toMatchObject({ ok: true, value: { account: { adminRevision: expect.stringMatching(/^[0-9a-f]{32}$/) } } });
     await sql("UPDATE remote_principals SET status='revoked' WHERE id='ada'");
     expect(await run("account.get", unix, { accountId: "ada" })).toMatchObject({ ok: true, value: { account: { status: "disabled", roles: expected } } });
     for (const accountId of ["nobody", "worker-1", "installation", "operator"]) {
@@ -747,6 +749,9 @@ describe("account operations: stored answers are validated", () => {
       ["duplicate grant", { account: () => human, grants: () => [{ role: "reader", scopeKind: "project", projectId: "p" }, { role: "reader", scopeKind: "project", projectId: "p" }] }, "get", "invalid_stored_grant"],
       ["thrown read", { page: () => { throw new Error("/secret/path"); } }, "list", "account_read_failed"],
       ["thenable read", { account: () => Promise.resolve(human) as never }, "get", "account_read_failed"],
+      ["malformed admin revision", { account: () => human, grants: () => [], adminRevision: () => "A".repeat(32) }, "get", "invalid_stored_grant"],
+      ["thrown admin revision", { account: () => human, grants: () => [], adminRevision: () => { throw new Error("/secret/path"); } }, "get", "grants_read_failed"],
+      ["thenable admin revision", { account: () => human, grants: () => [], adminRevision: () => Promise.resolve("0") as never }, "get", "grants_read_failed"],
       ["bad disable outcome", { disableFacts: () => ({ kind: "agent", status: "active", admin: 0, otherActiveAdmin: 0 }), disable: () => ({ kind: "human", changed: true, revokedTokens: 0, reclaimedSessions: 0, sessionsRemaining: false }) }, "disable", "invalid_disable_outcome"],
     ];
     for (const [name, patch, kind, reason] of cases) {
@@ -811,6 +816,15 @@ describe("account operations: stored answers are validated", () => {
       { ...valid, account: { ...valid.account, secret: "x" } }, { ...valid, reclaimedSessions: ACCOUNT_DISABLE_SESSION_LIMIT + 1 }, { ...valid, changed: "yes" }]) {
       expect(() => ops.disable.project(broken as never, { now: NOW } as never), JSON.stringify(broken)).toThrowError(expect.objectContaining({ category: "internal" }));
     }
+    const detail = { accountId: "bot", kind: "agent", status: "active", enrollment: null, tokens: [], tokensTruncated: false,
+      roles: { installation: [], projects: [] }, adminRevision: "0" };
+    expect(ops.get.project({ account: detail } as never, { now: NOW } as never)).toEqual({ account: detail });
+    for (const broken of [{ ...detail, adminRevision: "1" }, { ...detail, adminRevision: undefined }, { ...detail, adminRevision: "A".repeat(32) }]) {
+      expect(() => ops.get.project({ account: broken } as never, { now: NOW } as never), JSON.stringify(broken)).toThrowError(expect.objectContaining({ category: "internal" }));
+    }
+    const { adminRevision: _omitted, ...withoutRevision } = detail;
+    void _omitted;
+    expect(() => ops.get.project({ account: withoutRevision } as never, { now: NOW } as never)).toThrowError(expect.objectContaining({ category: "internal" }));
     const created = { accountId: "a", kind: "agent", status: "active", enrollment: null, tokens: [], tokensTruncated: false };
     expect(ops.create.project(created as never, { now: NOW } as never)).toEqual({ account: created });
     for (const broken of [{ ...created, status: "disabled" }, { ...created, enrollment: "active" }, { ...created, kind: "human" }, { ...created, roles: [] }]) {

@@ -1,5 +1,5 @@
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, accountId, isRole, projectId, roles,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, accountId, isRole, isRoleRevision, projectId, roles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId, type AccountKind,
   type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountSummary, type AccountTokenSummary, type Role,
 } from "@/shared/contracts/operations";
@@ -53,6 +53,8 @@ export interface AccountAdministrationStore {
   page(after: string | null, limit: number, tokens: number): unknown;
   account(id: string, tokens: number): unknown;
   grants(id: string): unknown;
+  /** The revision of the account's installation `admin` role (`0` or 32 lowercase hex digits), also when it holds none. */
+  adminRevision(id: string): unknown;
   disableFacts(id: string): unknown;
   create(id: string, kind: AccountKind, at: string, author: { principalId: string; authenticationMethod: string }): void;
   disable(id: string, change: {
@@ -168,7 +170,7 @@ function inputAccountId(value: unknown, reason: string): AccountId {
 
 const TOKEN_KEYS = Object.freeze(["tokenId", "label", "status", "createdAt", "expiresAt", "revokedAt"] as const);
 const SUMMARY_KEYS = Object.freeze(["accountId", "kind", "status", "enrollment", "tokens", "tokensTruncated"] as const);
-const DETAIL_KEYS = Object.freeze([...SUMMARY_KEYS, "roles"] as const);
+const DETAIL_KEYS = Object.freeze([...SUMMARY_KEYS, "roles", "adminRevision"] as const);
 const ROLES_KEYS = Object.freeze(["installation", "projects"] as const);
 const PROJECT_ROLES_KEYS = Object.freeze(["projectId", "roles"] as const);
 const DISABLED_ACCOUNT_KEYS = Object.freeze(["accountId", "kind", "status"] as const);
@@ -229,10 +231,12 @@ function rolesOf(value: unknown, reason: string): AccountRoles {
   return pick({ installation: installationRoles.length ? ["admin" as const] : [], projects: copies }, ROLES_KEYS);
 }
 
-/** The released detail: a summary and its roles. */
+/** The released detail: a summary, its roles and the revision of its `admin` role. */
 function detailOf(value: unknown): AccountDetail {
   const summary = summaryOf(value, DETAIL_KEYS);
-  return pick({ ...summary, roles: rolesOf(own(value, "roles"), "invalid_account") }, DETAIL_KEYS);
+  const adminRevision = own(value, "adminRevision");
+  if (!isRoleRevision(adminRevision)) throw corrupt("invalid_account");
+  return pick({ ...summary, roles: rolesOf(own(value, "roles"), "invalid_account"), adminRevision }, DETAIL_KEYS);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +370,10 @@ function getOperation(ports: AccountOperationPorts): ReadOperation<AccountInput,
       if (summary.accountId !== input.accountId) throw corrupt("invalid_stored_account");
       // The stored grants (management), also of a disabled account; a decision would see none of them.
       const grants = storedRoles(port(() => ports.store.grants(input.accountId), "grants_read_failed"));
-      return { account: { ...summary, roles: grants } };
+      // The compare-and-set revision of `admin_role.grant` and `admin_role.revoke`, read in the same phase.
+      const adminRevision = port(() => ports.store.adminRevision(input.accountId), "grants_read_failed");
+      if (!isRoleRevision(adminRevision)) throw corrupt("invalid_stored_grant");
+      return { account: { ...summary, roles: grants, adminRevision } };
     },
     publicKeys: GET_KEYS,
     project(result) {
@@ -523,7 +530,7 @@ export function isReleasedAccountResult(operation: AccountOperationId, value: un
 /** The four frozen definitions over bootstrap's ports. */
 export function createAccountOperations(ports: AccountOperationPorts) {
   const store = ports?.store;
-  if (typeof ports?.id !== "function" || !store || ["principal", "page", "account", "grants", "disableFacts", "create", "disable"]
+  if (typeof ports?.id !== "function" || !store || ["principal", "page", "account", "grants", "adminRevision", "disableFacts", "create", "disable"]
     .some(name => typeof (store as unknown as Record<string, unknown>)[name] !== "function")) {
     throw new TypeError("Invalid account operation ports.");
   }
