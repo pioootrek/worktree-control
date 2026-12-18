@@ -170,11 +170,20 @@ admin and two concurrent grants at the same revision. Exactly one grant
 must succeed. The other must return `role_revision_conflict`.
 
 The harness creates an agent and issues its credential in account mode.
-Check the [agent token contract](authorization-contract.md#agent-tokens-d3-1c)
-in both installed baselines. Only the original issue can deliver the secret.
-An authorized replay with the same key returns the original receipt, including
-after a replacement. Verify that the old token loses access, the replacement
-works until revoked and the report contains no bearer secret.
+Check `evidence.tokens` against the [agent token contract](authorization-contract.md#agent-tokens-d3-1c)
+in both installed baselines.
+
+- `seeding` identifies the issuer. The fresh installation uses the local
+  operator in account mode. Only the historical package uses the former
+  identity commands to prepare upgrade data.
+- `lifecycle` covers an administrator issuing a token, a discarded answer,
+  recovery by the local operator and a final revocation. An authorized
+  replay of either issue must return its original receipt without a token.
+  Check existing MCP clients as well as new requests. The replaced and
+  revoked credentials must stay invalid even after a project role returns.
+- `leaks` records scans of the database, WAL, database copy, retained
+  results, audit events and controller output. No delivered token or secret
+  part may appear there or in the report.
 
 A signed-in administrator grants `operator` on one project. The same agent
 token must authorize `knowledge.create_thread` and its replay. After the
