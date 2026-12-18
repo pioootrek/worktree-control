@@ -11,6 +11,7 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { finishBackupHandoff } from "@/server/modules/backups";
 import { IdentityService } from "@/server/modules/identity";
 import { leaseTokenHash } from "@/server/modules/lifecycle";
+import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
 import type { RuntimeCredentialScope } from "@/shared/contracts/runtime-access";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -31,7 +32,8 @@ function fixture() {
   const owner = LEGACY_INSTALLATION_ACTOR;
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3501, executable: "pnpm", args: ["run", "dev"] });
   const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
-  const generic = identity.issueAgentToken({ principalId: agent.id, label: "generic" }, owner).token;
+  // A historical generic agent token: `issueAgentToken` was removed (D3-1c).
+  const generic = legacyAgentTokens(store, identity, owner).issue({ principalId: agent.id, label: "generic" }).token;
   const lease = store.acquireReservation({
     projectId: project.id, worktreePath: "/code/kept", kind: "agent", owner: "agent:mcp:legacy", reason: "legacy",
     ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: leaseTokenHash("legacy-secret"), idempotencyKey: "legacy",

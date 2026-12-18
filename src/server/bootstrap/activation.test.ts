@@ -9,6 +9,7 @@ import { createControllerBackup, restoreControllerBackup } from "../controller-b
 import { AuthenticationService } from "../modules/authentication";
 import { IdentityService, type CredentialAuthenticatedPrincipal, type CredentialAuthenticationRecord, type KnowledgePermission } from "../modules/identity";
 import { leaseTokenHash } from "../modules/lifecycle";
+import { legacyAgentTokens } from "../legacy-agent-token-fixture";
 import { SqliteStateStore } from "../infrastructure/sqlite";
 import { createFencedAt49, openStoreAt, openStoreAt49 } from "../infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "../infrastructure/sqlite/fixtures/protected-security";
@@ -119,7 +120,8 @@ describe("the authority reset as the product sees it, at the last schema with ow
       const project = identity.createKnowledgeProject({ name: "Kept knowledge" }, installationActor);
       const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
       legacyKnowledgeGrant(store, installationActor, agent.id, project.id, ["knowledge:read"]);
-      const agentToken = identity.issueAgentToken({ principalId: agent.id, label: "old" }, installationActor).token;
+      // A historical agent token, by the installation actor: `issueAgentToken` was removed (D3-1c).
+      const agentToken = legacyAgentTokens(store, identity, installationActor).issue({ principalId: agent.id, label: "old" }).token;
       const runtime = store.addProject({ name: "Kept runtime", repositoryPath: "/code/kept-runtime", port: 3702, executable: "node", args: [] });
       // The owner-sponsored delegation and its scoped credential, through the store's runtime writers.
       const at = new Date().toISOString();
@@ -173,7 +175,7 @@ describe("the authority reset as the product sees it, at the last schema with ow
       // The kept installation token, then a new agent credential without a new grant: still denied (the grant reset is separate from the token reset).
       const installationActor = authentication.authenticateInstallation(seeded.installationToken)!;
       expect(installationActor).toMatchObject({ principalKind: "installation", authenticationMethod: "installation_token" });
-      const fresh = identity.authenticateBearer(identity.issueAgentToken({ principalId: seeded.agentId, label: "new" }, installationActor).token);
+      const fresh = identity.authenticateBearer(legacyAgentTokens(store2, identity, installationActor).issue({ principalId: seeded.agentId, label: "new" }).token);
       expect(() => identity.authorizeKnowledge(fresh, seeded.projectId, "knowledge:read")).toThrow();
       expect(() => identity.authorizeRuntime(fresh, seeded.runtimeId, "projects:read")).toThrow();
       // An explicit new grant gives access again.
