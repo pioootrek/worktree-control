@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -50,12 +50,14 @@ export function InstallationAccountsDialog({ token, openAccess, onOpenChange, re
 
 function InstallationAccounts({ credential }: { credential: AccountAdminCredential }) {
   const { t } = useI18n();
-  const admin = useAccountAdministration({ credential });
-  const { access, list, detail } = admin;
   const listHeading = useRef<HTMLHeadingElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const focusDetail = useRef<AccountId | null>(null);
   const returnTo = useRef<AccountId | null>(null);
+  // A refusal or restart forgets the account a pending focus move would name.
+  const reset = useCallback(() => { focusDetail.current = null; returnTo.current = null; }, []);
+  const admin = useAccountAdministration({ credential, onAuthorityReset: reset });
+  const { access, list, detail } = admin;
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" ? access : null;
 
   useEffect(() => {

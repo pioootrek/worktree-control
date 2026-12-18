@@ -4,7 +4,8 @@ import { z } from "zod";
 export interface BrowserAuthenticationStatus { mode: "legacy" | "open" | "token" | "better-auth"; loginAvailable: boolean }
 export type BrowserSession = { authenticated: false } | {
   authenticated: true;
-  principal: { id: string; kind: "owner" | "human" };
+  /** Only an enrolled human holds a browser session; owner sessions are retired. */
+  principal: { id: string; kind: "human" };
   expiresAt: string;
   /** What the session proved. Authentication strength never grants authority. */
   authentication: { method: "password"; factors: 1 } | { method: "password_totp"; factors: 2 } | { method: "passkey_uv"; factors: 2 };

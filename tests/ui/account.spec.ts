@@ -1147,6 +1147,245 @@ test("self-disable that commits and then loses the session ends it with an expli
   expect(fixture.errors).toEqual([]);
 });
 
+const LIST_PATH = "/api/operations/account.list";
+const notice = (page: Page) => page.locator("[data-account-notice]");
+const forbidden = () => publicError("forbidden", 403, "permission_denied", "none", null);
+
+for (const [name, answer, expected, locale] of [
+  ["a released 200 (control)", null, "accountAdmin.selfDisabled", "en"],
+  ["a 401 whose effect is committed", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed"), "accountAdmin.selfDisabled", "en"],
+  ["a 401 whose effect is unknown", publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "unknown"), "accountAdmin.selfDisableUncertain", "en"],
+  ["a malformed 401", { status: 401, json: "<html>proxy</html>" }, "accountAdmin.selfDisableUncertain", "pl"],
+] as const) {
+  test(`self-disable answered by ${name} signs out and claims success only when it is proven`, async ({ page }) => {
+    const ops = accountOperationsFixture();
+    const user = ops.accounts.get("user-01")!;
+    ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+    const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
+    await expect(rows(page)).toHaveCount(20);
+    if (answer) {
+      ops.override = call => {
+        if (call.operation !== "account.disable") return null;
+        // The disable may have ended this session before its answer was released.
+        fixture.session = null;
+        return answer;
+      };
+    }
+    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    await row(page, SELF_ID).click();
+    await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
+    await page.getByRole("button", { name: tr("accountAdmin.disable.open"), exact: true }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText(tr("accountAdmin.disable.self"));
+    await dialog.getByLabel(tr("accountAdmin.disable.confirmLabel")).fill(SELF_ID);
+    await dialog.getByRole("button", { name: tr("accountAdmin.disable.submit"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: tr("account.title") })).toBeVisible();
+    await expect(page.getByText(tr(expected))).toBeVisible();
+    if (expected !== "accountAdmin.selfDisabled") await expect(page.getByText(tr("accountAdmin.selfDisabled"))).toHaveCount(0);
+    await expect(rows(page)).toHaveCount(0);
+    expect(ops.calls.filter(call => call.operation === "account.disable")).toHaveLength(1);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("a self-disable answer about another account claims nothing; the next answer ends the session without claiming success", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  const user = ops.accounts.get("user-01")!;
+  ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  await expect(rows(page)).toHaveCount(20);
+  // The disable commits (the fixture ends the session), but the released answer names another account.
+  ops.override = call => (call.operation === "account.disable"
+    ? { status: 200, json: { account: { accountId: "user-01", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: false } }
+    : null);
+  const dialog = await openDisable(page, SELF_ID);
+  await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill(SELF_ID);
+  await dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  expect(fixture.session).toBeNull();
+  await expect(page.getByText(en("accountAdmin.selfDisabled"))).toHaveCount(0);
+  // The explicit retry of the same intent meets the ended session: sign-in with the plain session notice.
+  ops.override = null;
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+  await expect(page.getByText(en("account.sessionLost"))).toBeVisible();
+  await expect(page.getByText(en("accountAdmin.selfDisabled"))).toHaveCount(0);
+  const disables = ops.calls.filter(call => call.operation === "account.disable");
+  expect(disables).toHaveLength(2);
+  expect(disables[1]!.key).toBe(disables[0]!.key);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("mismatched and malformed mutation answers stay unknown; an explicit retry reuses the key and a cleanup uses a fresh one", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+
+  // Create: an agent was chosen, the answer describes a human.
+  ops.override = call => (call.operation === "account.create"
+    ? { status: 200, json: { account: { accountId: "new-human-9", kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false } } }
+    : null);
+  const trigger = page.getByRole("button", { name: en("accountAdmin.create.open"), exact: true });
+  await trigger.click();
+  const createDialog = page.getByRole("dialog");
+  await createDialog.getByRole("radio", { name: new RegExp(`^${en("accountAdmin.kind.agent")}`) }).check();
+  await createDialog.getByRole("button", { name: en("accountAdmin.create.submit"), exact: true }).click();
+  await expect(createDialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(page.getByText("new-human-9")).toHaveCount(0);
+  await expect(notice(page)).toHaveCount(0);
+  ops.override = null;
+  await createDialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(createDialog).toHaveCount(0);
+  await expect(notice(page)).toContainText(en("accountAdmin.create.done", { id: "new-agent-1" }));
+  const creates = ops.calls.filter(call => call.operation === "account.create");
+  expect(creates.map(call => call.body)).toEqual([{ kind: "agent" }, { kind: "agent" }]);
+  expect(creates[1]!.key).toBe(creates[0]!.key);
+
+  // Disable: an answer about another account, then a failure without the released envelope.
+  let dialog = await openDisable(page, "human-reader");
+  await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill("human-reader");
+  ops.override = call => (call.operation === "account.disable"
+    ? { status: 200, json: { account: { accountId: "user-01", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 0, sessionsRemaining: false } }
+    : null);
+  await dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  ops.override = call => (call.operation === "account.disable" ? { status: 500, json: { error: "proxy failure" } } : null);
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect.poll(() => ops.calls.filter(call => call.operation === "account.disable").length).toBe(2);
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true })).toBeVisible();
+  await expect(notice(page)).toHaveCount(0);
+  expect(ops.accounts.get("human-reader")!.status).toBe("active");
+  expect(ops.accounts.get("user-01")!.status).toBe("active");
+
+  // The third attempt commits but leaves provider sessions behind.
+  ops.override = call => {
+    if (call.operation !== "account.disable") return null;
+    ops.override = null;
+    ops.accounts.set("human-reader", { ...ops.accounts.get("human-reader")!, status: "disabled" });
+    return { status: 200, json: { account: { accountId: "human-reader", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: true } };
+  };
+  await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toContainText(en("accountAdmin.disable.done", { id: "human-reader", tokens: 0, sessions: 1 }));
+  await expect(notice(page)).toContainText(en("accountAdmin.disable.remaining"));
+  await expect(page.locator('[data-account-detail="human-reader"]')).toContainText(en("accountAdmin.detail.retained"));
+
+  // The cleanup is a new intent: a new dialog, the exact ID again and a fresh key.
+  const cleanup = page.getByRole("button", { name: en("accountAdmin.disable.continue"), exact: true });
+  await cleanup.focus();
+  await page.keyboard.press("Enter");
+  dialog = page.getByRole("alertdialog");
+  await expect(dialog.locator("[data-disable-target]")).toHaveText("human-reader");
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true })).toBeDisabled();
+  await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill("human-reader");
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toContainText(en("accountAdmin.disable.unchanged", { id: "human-reader", tokens: 0, sessions: 0 }));
+  await expect(cleanup).toHaveCount(0);
+  const disables = ops.calls.filter(call => call.operation === "account.disable");
+  expect(disables.map(call => call.body)).toEqual(Array.from({ length: 4 }, () => ({ accountId: "human-reader" })));
+  expect(new Set(disables.slice(0, 3).map(call => call.key)).size).toBe(1);
+  expect(disables[3]!.key).toMatch(UUID);
+  expect(disables[3]!.key).not.toBe(disables[0]!.key);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a late refresh refusal clears an ID-bearing success notice, and re-admission shows no stale ID", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  try {
+    await expect(rows(page)).toHaveCount(20);
+    const dialog = await openDisable(page, "agent-ci");
+    await dialog.getByLabel(en("accountAdmin.disable.confirmLabel")).fill("agent-ci");
+    await dialog.getByRole("button", { name: en("accountAdmin.disable.submit"), exact: true }).click();
+    await expect(notice(page)).toContainText(en("accountAdmin.disable.done", { id: "agent-ci", tokens: 7, sessions: 2 }));
+    await expect(page.locator('[data-account-detail="agent-ci"]')).toContainText(en("accountAdmin.detail.retained"));
+    // The re-read after the disable has answered too, so the next held list is the refresh's own.
+    await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.status.disabled"));
+
+    // A refresh whose list answer arrives only after the authority was withdrawn.
+    const lists = () => fixture.requests.filter(request => request.path === LIST_PATH).length;
+    const before = lists();
+    fixture.holds.add(LIST_PATH);
+    await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+    await expect.poll(lists).toBe(before + 1);
+    await expect(notice(page)).toBeVisible();
+    fixture.holds.delete(LIST_PATH);
+    await fixture.releaseHeld(LIST_PATH, forbidden());
+    await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.getByText("agent-ci")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toBeDisabled();
+
+    // Re-admission: the rows return, the earlier notice and detail do not.
+    await page.locator('[data-account-refusal="denied"]').getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.locator("[data-account-detail]")).toHaveCount(0);
+    await expect(page.locator('[role="status"]').filter({ hasText: "agent-ci" })).toHaveCount(0);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+test("a concurrent refusal closes the create dialog and cancels its pending create; its late answer is discarded even after a reload", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  try {
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(rows(page)).toHaveCount(20);
+    const lists = () => fixture.requests.filter(request => request.path === LIST_PATH).length;
+    const before = lists();
+    fixture.holds.add(LIST_PATH);
+    await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+    await expect.poll(lists).toBe(before + 1);
+
+    // While that read is pending, a create is sent and held by the server.
+    const trigger = page.getByRole("button", { name: en("accountAdmin.create.open"), exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("radio", { name: new RegExp(`^${en("accountAdmin.kind.agent")}`) }).check();
+    ops.override = call => (call.operation === "account.create" ? "hold" : null);
+    await dialog.getByRole("button", { name: en("accountAdmin.create.submit"), exact: true }).click();
+    await expect.poll(() => ops.calls.filter(call => call.operation === "account.create").length).toBe(1);
+
+    // The earlier read answers with a refusal: the dialog closes and nothing privileged stays offered.
+    fixture.holds.delete(LIST_PATH);
+    await fixture.releaseHeld(LIST_PATH, forbidden());
+    await expect(page.locator('[data-account-refusal="denied"]')).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeDisabled();
+
+    // Restart after the refusal, then a new dialog; the create sent before the refusal answers late.
+    ops.override = null;
+    await page.locator('[data-account-refusal="denied"]').getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await trigger.click();
+    await expect(dialog).toBeVisible();
+    await fixture.releaseHeld("/api/operations/account.create", {
+      status: 200, json: { account: { accountId: "late-agent", kind: "agent", status: "active", enrollment: null, tokens: [], tokensTruncated: false } },
+    });
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+    await expect(dialog).toBeVisible();
+    await expect(page.getByText("late-agent")).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(page.locator("[data-account-detail]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    // Nothing was retried automatically.
+    expect(ops.calls.filter(call => call.operation === "account.create")).toHaveLength(1);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
 test("a refusal clears the rows and leaves other views usable; late answers are discarded; a 401 ends the session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
   const ops = fixture.accountOperations;

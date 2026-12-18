@@ -80,28 +80,36 @@ function unknownOutcome(reason: string): AccountOperationError {
   return new AccountOperationError({ category: "outcome_unknown", status: errorCategoryStatus.outcome_unknown, reason, retry: "inspect_first", effect: "unknown" });
 }
 
-function parsePublicError(value: unknown): PublicOperationError | null {
+function parsePublicError(value: unknown, httpStatus: number): PublicOperationError | null {
   if (typeof value !== "object" || value === null) return null;
   const error = (value as { error?: unknown }).error;
   if (typeof error !== "object" || error === null) return null;
   const { category, status, reason, retry, effect } = error as Record<string, unknown>;
   if (!(errorCategories as readonly unknown[]).includes(category)) return null;
-  if (typeof status !== "number" || !Number.isInteger(status) || status < 400 || status > 599) return null;
+  // The envelope's status is the answer's own status; a different one is not a released error.
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 400 || status > 599 || status !== httpStatus) return null;
   if (typeof reason !== "string" || !REASON.test(reason)) return null;
   if (!(retryDispositions as readonly unknown[]).includes(retry)) return null;
   if (effect !== null && !(effectStates as readonly unknown[]).includes(effect)) return null;
   return { category: category as ErrorCategory, status, reason, retry: retry as RetryDisposition, effect: effect as EffectState | null };
 }
 
-/** A non-2xx answer without the released envelope (a proxy page, a truncated body). */
+/**
+ * A non-2xx answer without the released envelope (a proxy page, a truncated
+ * body). For a read it is a plain failure. For a mutation nothing in it proves
+ * that no effect happened: the effect stays unknown and nothing claims a
+ * retry is safe. A 401 or 403 keeps its category so the session or the
+ * authority is still treated as lost, but never as a refusal before effects.
+ */
 function derivedError(operation: AccountOperationId, status: number): AccountOperationError {
   const category: ErrorCategory = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : status === 404 ? "not_found"
     : status === 429 ? "rate_limited" : "unavailable";
-  // Authentication and routing refusals precede any effect; anything else on a mutation may follow one.
-  if (mutation(operation) && category === "unavailable") return unknownOutcome("malformed_error");
+  if (mutation(operation)) {
+    if (category !== "unauthenticated" && category !== "forbidden") return unknownOutcome("malformed_error");
+    return new AccountOperationError({ category, status, reason: "malformed_error", retry: "inspect_first", effect: "unknown" });
+  }
   const retry: RetryDisposition = category === "unauthenticated" ? "reauthenticate" : category === "unavailable" || category === "rate_limited" ? "retry" : "none";
-  return new AccountOperationError({ category, status, reason: "malformed_error", retry,
-    effect: mutation(operation) ? "not_started" : null });
+  return new AccountOperationError({ category, status, reason: "malformed_error", retry, effect: null });
 }
 
 class Malformed extends Error {}
@@ -194,8 +202,14 @@ function headersFor(credential: AccountAdminCredential, key: string | undefined)
   return headers;
 }
 
-/** One POST of one operation; resolves only with a validated, field-copied result. An abort rejects with the AbortError. */
-async function send<T>(credential: AccountAdminCredential, operation: AccountOperationId, input: unknown, options: { key?: string; signal?: AbortSignal }): Promise<T> {
+/**
+ * One POST of one operation; resolves only with a validated, field-copied
+ * result that `matches` the request (the requested account, the chosen kind).
+ * An answer about anything else is malformed: for a mutation its effect is
+ * unknown. An abort rejects with the AbortError.
+ */
+async function send<T>(credential: AccountAdminCredential, operation: AccountOperationId, input: unknown,
+  options: { key?: string; signal?: AbortSignal; matches?: (result: T) => boolean }): Promise<T> {
   const headers = headersFor(credential, options.key);
   let response: Response;
   try {
@@ -221,13 +235,19 @@ async function send<T>(credential: AccountAdminCredential, operation: AccountOpe
     body = undefined;
   }
   if (!response.ok) {
-    const error = parsePublicError(body);
+    const error = parsePublicError(body, response.status);
     throw error ? new AccountOperationError(error) : derivedError(operation, response.status);
   }
-  try { return parseResult(operation, body) as T; } catch {
+  let result: T;
+  try { result = parseResult(operation, body) as T; } catch {
     if (mutation(operation)) throw unknownOutcome("malformed_response");
     throw new AccountOperationError({ category: "internal", status: 500, reason: "malformed_response", retry: "none", effect: null });
   }
+  if (options.matches && !options.matches(result)) {
+    if (mutation(operation)) throw unknownOutcome("mismatched_response");
+    throw new AccountOperationError({ category: "internal", status: 500, reason: "mismatched_response", retry: "none", effect: null });
+  }
+  return result;
 }
 
 /** The typed operations for one credential. Reads take no key; each mutation takes the caller's intent key. */
@@ -238,11 +258,14 @@ export function accountOperations(credential: AccountAdminCredential) {
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
         ...(input.cursor ? { cursor: input.cursor } : {}),
       }, { signal }),
-    get: (accountId: AccountId, signal?: AbortSignal) => send<AccountGetResult>(credential, "account.get", { accountId }, { signal }),
+    get: (accountId: AccountId, signal?: AbortSignal) => send<AccountGetResult>(credential, "account.get", { accountId },
+      { signal, matches: result => result.account.accountId === accountId }),
     create: (input: { kind: AccountKind }, key: string, signal?: AbortSignal) =>
-      send<AccountCreateResult>(credential, "account.create", { kind: input.kind }, { key, signal }),
+      send<AccountCreateResult>(credential, "account.create", { kind: input.kind },
+        { key, signal, matches: result => result.account.kind === input.kind }),
     disable: (accountId: AccountId, key: string, signal?: AbortSignal) =>
-      send<AccountDisableResult>(credential, "account.disable", { accountId }, { key, signal }),
+      send<AccountDisableResult>(credential, "account.disable", { accountId },
+        { key, signal, matches: result => result.account.accountId === accountId }),
   };
 }
 export type AccountOperations = ReturnType<typeof accountOperations>;
@@ -261,5 +284,7 @@ export const isAccountNotFound = (cause: unknown) => isOperationError(cause) && 
 /** The effect may have happened: never retried blindly; the user inspects first, and an explicit retry reuses the intent key. */
 export const mayHaveTakenEffect = (cause: unknown) => isOperationError(cause)
   && (cause.category === "outcome_unknown" || cause.effect === "committed" || cause.effect === "unknown" || cause.effect === "cleanup_unconfirmed");
+/** The server states that the effect happened (its cleanup may still be unconfirmed); an unknown effect is not confirmation. */
+export const tookEffect = (cause: unknown) => isOperationError(cause) && (cause.effect === "committed" || cause.effect === "cleanup_unconfirmed");
 /** The same key is still running or its first attempt ended without a known outcome. */
 export const isRequestInProgress = (cause: unknown) => isOperationError(cause) && cause.reason === "request_in_progress";

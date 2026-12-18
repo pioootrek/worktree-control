@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, accountOperations, installationCredential, isAccountsDisabled, isForbidden,
-  isLastAdmin, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey, type AccountId,
+  isLastAdmin, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect, type AccountId,
 } from "./account-admin-client";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -196,5 +196,68 @@ describe("account administration client: released shapes", () => {
     expect(await accountOperations({ kind: "session" }).list({}).catch((value: unknown) => value)).toSatisfy(isUnauthenticated);
     stub(json(403, { error: { category: "forbidden", status: 403, reason: "Not A Code", retry: "none", effect: null } }));
     expect(await accountOperations({ kind: "session" }).list({}).catch((value: unknown) => value)).toMatchObject({ category: "forbidden", reason: "malformed_error" });
+  });
+});
+
+describe("account administration client: answers about the request", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+
+  it("a detail about another account is malformed, never shown as the requested one", async () => {
+    stub(json(200, { account: { ...human, accountId: "bob", roles: { installation: [], projects: [] } } }));
+    expect(await failure(session().get(id("ada")))).toMatchObject({ category: "internal", reason: "mismatched_response", effect: null });
+  });
+
+  it("a disable result about another account is an unknown outcome to inspect", async () => {
+    stub(json(200, { account: { accountId: "ada", kind: "human", status: "disabled" }, changed: true, revokedTokens: 0, reclaimedSessions: 1, sessionsRemaining: false }));
+    const cause = await failure(session().disable(id("bot"), "k"));
+    expect(cause).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response", retry: "inspect_first", effect: "unknown" });
+    expect(mayHaveTakenEffect(cause)).toBe(true);
+    expect(tookEffect(cause)).toBe(false);
+  });
+
+  it("a created account of another kind than chosen is an unknown outcome to inspect", async () => {
+    stub(json(200, { account: { ...human, accountId: "new-1", enrollment: "absent" } }));
+    expect(await failure(session().create({ kind: "agent" }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    stub(json(200, { account: { ...agent, accountId: "new-2", tokens: [] } }));
+    await expect(session().create({ kind: "agent" }, "k")).resolves.toMatchObject({ account: { accountId: "new-2", kind: "agent" } });
+  });
+
+  it("a malformed failure of a mutation keeps its effect unknown and never claims a safe retry", async () => {
+    for (const status of [400, 401, 403, 404, 409, 429, 500, 502, 503]) {
+      stub(new Response("<html>proxy</html>", { status }));
+      for (const call of [() => session().disable(id("bot"), "k"), () => session().create({ kind: "human" }, "k")]) {
+        const cause = await failure(call());
+        expect(cause, String(status)).toMatchObject({ effect: "unknown", retry: "inspect_first" });
+        expect(mayHaveTakenEffect(cause), String(status)).toBe(true);
+        expect(tookEffect(cause), String(status)).toBe(false);
+        // A lost session or authority stays recognizable, so the surface still ends or clears it.
+        expect(isUnauthenticated(cause), String(status)).toBe(status === 401);
+        expect(isForbidden(cause), String(status)).toBe(status === 403);
+        if (status !== 401 && status !== 403) expect(cause, String(status)).toMatchObject({ category: "outcome_unknown" });
+      }
+    }
+    // A read keeps its plain classification and no effect.
+    stub(new Response("nope", { status: 401 }));
+    expect(await failure(session().get(id("bot")))).toMatchObject({ category: "unauthenticated", retry: "reauthenticate", effect: null });
+  });
+
+  it("an envelope whose status differs from the answer is not a released error", async () => {
+    // Taken at face value this would claim that nothing started and a retry is safe.
+    stub(json(409, error("unavailable", 503, "database_unavailable", "retry", "not_started")));
+    expect(await failure(session().disable(id("bot"), "k"))).toMatchObject({ category: "outcome_unknown", reason: "malformed_error", effect: "unknown" });
+    stub(json(503, error("unavailable", 503, "database_unavailable", "retry", "not_started")));
+    expect(await failure(session().disable(id("bot"), "k"))).toMatchObject({ category: "unavailable", retry: "retry", effect: "not_started" });
+  });
+
+  it("only a stated effect counts as taken", () => {
+    const make = (effect: "committed" | "cleanup_unconfirmed" | "unknown" | "not_started" | null) =>
+      new AccountOperationError({ category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect });
+    expect(tookEffect(make("committed"))).toBe(true);
+    expect(tookEffect(make("cleanup_unconfirmed"))).toBe(true);
+    expect(tookEffect(make("unknown"))).toBe(false);
+    expect(tookEffect(make("not_started"))).toBe(false);
+    expect(tookEffect(make(null))).toBe(false);
+    expect(tookEffect(new Error("x"))).toBe(false);
   });
 });

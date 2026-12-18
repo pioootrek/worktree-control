@@ -42,13 +42,23 @@ const unexpected = (cause: unknown): AccountOperationError | null => (isOperatio
  * installation token): a new identity remounts it, which aborts every
  * request and drops every row. A newer read of the same kind aborts the older
  * one, and an `epoch` discards any answer that arrives after a refusal, a
- * reset or unmount. It adds no subscription and no timer; reads run on mount
- * and on explicit user actions only.
+ * reset or unmount. A refusal from any request, including a late read that
+ * races a mutation, also aborts every pending mutation: its answer is
+ * discarded, never applied after the refusal or after a later reload. It adds
+ * no subscription and no timer; reads run on mount and on explicit user
+ * actions only.
  */
-export function useAccountAdministration({ credential, onUnauthenticated }: {
+export function useAccountAdministration({ credential, onUnauthenticated, onAuthorityReset }: {
   credential: AccountAdminCredential;
   /** The credential was refused as invalid. Called once per epoch; the surface decides what that means for its session. */
   onUnauthenticated?: (cause: AccountOperationError) => void;
+  /**
+   * Every earlier answer stopped proving authority: a refusal arrived or the
+   * user restarted after one. Called synchronously before the next render, so
+   * the surface drops its own private transient state (notices naming
+   * accounts, open dialogs) together with the rows.
+   */
+  onAuthorityReset?: () => void;
 }) {
   const operations = useMemo<AccountOperations>(() => accountOperations(credential), [credential]);
   const [access, setAccess] = useState<AdminAccess>("pending");
@@ -65,8 +75,22 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
   /** The account whose detail is open; reads and refreshes follow it, never the list selection alone. */
   const detailTarget = useRef<AccountId | null>(null);
   const lostReported = useRef(false);
+  /** Whether the current epoch holds a released answer; read synchronously when a mutation starts. */
+  const allowedRef = useRef(false);
   const unauthenticated = useRef(onUnauthenticated);
   useEffect(() => { unauthenticated.current = onUnauthenticated; }, [onUnauthenticated]);
+  const authorityReset = useRef(onAuthorityReset);
+  useEffect(() => { authorityReset.current = onAuthorityReset; }, [onAuthorityReset]);
+
+  /** End the epoch: cancel every read and every pending mutation; their answers are discarded. */
+  const endEpoch = useCallback(() => {
+    epoch.current += 1;
+    listAbort.current?.abort(); listAbort.current = null;
+    detailAbort.current?.abort(); detailAbort.current = null;
+    for (const controller of mutationAbort.current) controller.abort();
+    mutationAbort.current.clear();
+    cursors.current = [null]; page.current = 0; detailTarget.current = null;
+  }, []);
 
   /**
    * Apply a refusal from any request: clear the private rows, cancel pending
@@ -79,10 +103,9 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
     else if (isAccountsDisabled(cause)) next = "disabled";
     else if (isForbidden(cause)) next = "denied";
     if (!next) return false;
-    epoch.current += 1;
-    listAbort.current?.abort(); listAbort.current = null;
-    detailAbort.current?.abort(); detailAbort.current = null;
-    cursors.current = [null]; page.current = 0; detailTarget.current = null;
+    endEpoch();
+    allowedRef.current = false;
+    authorityReset.current?.();
     setAccess(next);
     setRefusal(cause as AccountOperationError);
     setList({ phase: "failed", items: null, nextCursor: null, error: null, page: 0, stale: false });
@@ -92,7 +115,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
       unauthenticated.current?.(cause as AccountOperationError);
     }
     return true;
-  }, []);
+  }, [endEpoch]);
 
   const loadPage = useCallback(async (index: number, options: { keepRows: boolean }) => {
     listAbort.current?.abort();
@@ -110,6 +133,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
       const result = await operations.list({ cursor: cursors.current[index] ?? null }, controller.signal);
       if (controller.signal.aborted || epoch.current !== started) return;
       cursors.current = [...cursors.current.slice(0, index + 1), result.nextCursor];
+      allowedRef.current = true;
       setAccess("allowed");
       setRefusal(null);
       setList({ phase: "ready", items: result.items, nextCursor: result.nextCursor, error: null, page: index, stale: false });
@@ -135,6 +159,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
     try {
       const { account } = await operations.get(accountId, controller.signal);
       if (controller.signal.aborted || epoch.current !== started) return;
+      allowedRef.current = true;
       setAccess("allowed");
       setDetail({ accountId, phase: "ready", account, error: null });
     } catch (cause) {
@@ -169,15 +194,15 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
   }, [loadDetail, loadPage]);
   /** Retry after a refusal: the access state is re-proven by a fresh first page. */
   const reload = useCallback(() => {
-    epoch.current += 1;
+    endEpoch();
+    allowedRef.current = false;
+    authorityReset.current?.();
     lostReported.current = false;
-    cursors.current = [null];
-    detailAbort.current?.abort(); detailAbort.current = null; detailTarget.current = null;
     setAccess("pending");
     setRefusal(null);
     setDetail(null);
     void loadPage(0, { keepRows: false });
-  }, [loadPage]);
+  }, [endEpoch, loadPage]);
   const nextPage = useCallback(() => {
     if (cursors.current[page.current + 1]) void loadPage(page.current + 1, { keepRows: false });
   }, [loadPage]);
@@ -191,9 +216,11 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
   }, []);
 
   /**
-   * Run one mutation attempt bound to this epoch. It is cancelled only by
-   * unmount (identity change or leaving the surface); its answer is then
-   * discarded, never applied to a later identity.
+   * Run one mutation attempt bound to this epoch. It is cancelled by unmount
+   * (identity change or leaving the surface) and by any refusal or reload;
+   * its answer is then discarded, never applied to a later epoch or identity.
+   * A mutation is refused before it is sent when the epoch already lost its
+   * authority.
    */
   const mutate = useCallback(async <T,>(
     run: (operations: AccountOperations, signal: AbortSignal) => Promise<T>,
@@ -202,6 +229,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
   ): Promise<
     { outcome: "done"; value: T } | { outcome: "refused" | "discarded" } | { outcome: "failed" | "intercepted"; error: AccountOperationError | null }
   > => {
+    if (!allowedRef.current) return { outcome: "discarded" };
     const controller = new AbortController();
     mutationAbort.current.add(controller);
     const started = epoch.current;
@@ -212,8 +240,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
     } catch (cause) {
       if (isAbort(cause) || controller.signal.aborted || epoch.current !== started) return { outcome: "discarded" };
       if (intercept?.(cause)) {
-        epoch.current += 1;
-        listAbort.current?.abort(); detailAbort.current?.abort();
+        endEpoch();
         return { outcome: "intercepted", error: unexpected(cause) };
       }
       if (refuse(cause)) return { outcome: "refused" };
@@ -221,7 +248,7 @@ export function useAccountAdministration({ credential, onUnauthenticated }: {
     } finally {
       mutationAbort.current.delete(controller);
     }
-  }, [operations, refuse]);
+  }, [endEpoch, operations, refuse]);
 
   /** Re-read what a mutation touched: the current page and the target's detail. */
   const settle = useCallback((accountId: AccountId | null) => {

@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, Ban, LoaderCircle, LogOut, Plus, RefreshCw } from "lucide-react";
 import {
-  isForbidden, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey,
+  isForbidden, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect,
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
 } from "./account-admin-client";
 import { AccountDetailPanel, AccountList, AdminRefusal, describeAdminError } from "./account-admin-views";
@@ -26,19 +26,24 @@ const SESSION_CREDENTIAL: AccountAdminCredential = Object.freeze({ kind: "sessio
  * detail, and the two mutations an installation administrator may perform.
  * Authority is the server's: the view renders what each answer proves and
  * never infers rights from the session. Leaving the view or changing the
- * session remounts it, which cancels reads and discards late answers.
+ * session remounts it, which cancels reads and discards late answers. A
+ * refusal from any answer, or a restart after one, also drops the notices
+ * naming accounts, closes the create dialog and cancels pending mutations, so
+ * nothing private or privileged outlives the authority that showed it.
  */
 export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate }: {
   /** The signed-in account; disabling it ends this session. */
   currentAccountId: string;
-  /** The session cookie stopped being valid. The optional notice key is shown on the sign-in screen. */
-  onSessionLost: (notice?: "accountAdmin.selfDisabled") => void;
+  /**
+   * The session cookie stopped being valid. The optional notice key is shown
+   * on the sign-in screen: a confirmed self-disable, or one whose outcome is
+   * unknown because the session ended before the answer.
+   */
+  onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain") => void;
   /** Start the global sign-out so the user can sign in again for a fresh login. */
   onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
-  const lost = useCallback(() => onSessionLost(), [onSessionLost]);
-  const admin = useAccountAdministration({ credential: SESSION_CREDENTIAL, onUnauthenticated: lost });
   const [notice, setNotice] = useState<string | null>(null);
   /** Accounts whose last disable in this view left provider sessions behind. */
   const [remaining, setRemaining] = useState<ReadonlySet<string>>(new Set());
@@ -47,7 +52,19 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const createTrigger = useRef<HTMLButtonElement>(null);
   const focusDetail = useRef<AccountId | null>(null);
   const returnTo = useRef<AccountId | null>(null);
-  const [creating, setCreating] = useState(false);
+  /** The open create dialog, by a number unique to each opening; a late close of an earlier one never closes a later one. */
+  const [creating, setCreating] = useState<number | null>(null);
+  const openings = useRef(0);
+  const lost = useCallback(() => onSessionLost(), [onSessionLost]);
+  // Called synchronously with every refusal and restart: private transient state goes with the rows.
+  const reset = useCallback(() => {
+    setNotice(null);
+    setRemaining(new Set());
+    setCreating(null);
+    focusDetail.current = null;
+    returnTo.current = null;
+  }, []);
+  const admin = useAccountAdministration({ credential: SESSION_CREDENTIAL, onUnauthenticated: lost, onAuthorityReset: reset });
 
   const { access, list, detail } = admin;
   const allowed = access === "allowed";
@@ -101,7 +118,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           <Button type="button" variant="outline" onClick={refusal ? admin.reload : admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
           </Button>
-          <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); setCreating(true); }} disabled={!allowed}
+          <Button ref={createTrigger} type="button" onClick={() => { setNotice(null); openings.current += 1; setCreating(openings.current); }} disabled={!allowed}
             aria-describedby={allowed ? undefined : "accounts-create-unavailable"}>
             <Plus aria-hidden />{t("accountAdmin.create.open")}
           </Button>
@@ -109,7 +126,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
         {!allowed && <p id="accounts-create-unavailable" className="w-full text-xs text-muted-foreground">{t(access === "pending" ? "accountAdmin.create.pending" : "accountAdmin.create.unavailable")}</p>}
       </div>
       <div role="status" aria-live="polite" aria-atomic="true" className="empty:hidden">
-        {notice && <Alert variant="success" role="presentation"><AlertDescription className="break-words">{notice}</AlertDescription></Alert>}
+        {allowed && notice && <Alert variant="success" role="presentation" data-account-notice><AlertDescription className="break-words">{notice}</AlertDescription></Alert>}
       </div>
       {refusal ? <AdminRefusal access={refusal} onRetry={admin.reload} /> : (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
@@ -139,7 +156,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
                   admin={admin}
                   focusFallback={() => detailHeading.current?.focus()}
                   onDisabled={disabled}
-                  onSelfDisabled={() => onSessionLost("accountAdmin.selfDisabled")}
+                  onSelfDisabled={confirmed => onSessionLost(confirmed ? "accountAdmin.selfDisabled" : "accountAdmin.selfDisableUncertain")}
                   onReauthenticate={onReauthenticate}
                 />
               ) : null}
@@ -149,10 +166,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           )}
         </div>
       )}
-      {creating && (
+      {allowed && creating !== null && (
         <CreateAccountDialog
+          key={creating}
           admin={admin}
-          onClose={() => setCreating(false)}
+          onClose={() => { const opening = creating; setCreating(current => (current === opening ? null : current)); }}
           returnFocus={() => createTrigger.current?.focus()}
           onCreated={created}
           onReauthenticate={onReauthenticate}
@@ -200,6 +218,9 @@ function CreateAccountDialog({ admin, onClose, returnFocus, onCreated, onReauthe
   const [error, setError] = useState<AccountOperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const group = useId();
+  /** An answer that arrives after this dialog closed (a refusal, a reset or leaving the view) is never applied. */
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const choose = (next: AccountKind) => {
     if (next === kind || pending) return;
@@ -209,6 +230,7 @@ function CreateAccountDialog({ admin, onClose, returnFocus, onCreated, onReauthe
     if (pending) return;
     setPending(true); setError(null);
     const result = await admin.mutate((operations, signal) => operations.create({ kind }, key, signal));
+    if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") { onClose(); onCreated(result.value.account.accountId); return; }
     if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
@@ -263,7 +285,8 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
   admin: Administration;
   focusFallback: () => void;
   onDisabled: (result: AccountDisableResult) => void;
-  onSelfDisabled: () => void;
+  /** This session's own account: `confirmed` only when the answer proves the disable took effect. */
+  onSelfDisabled: (confirmed: boolean) => void;
   onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
@@ -279,6 +302,8 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
   const completed = useRef(false);
   const inputId = useId();
   const cleanup = account.status === "disabled";
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const openDialog = () => {
     completed.current = false;
@@ -289,18 +314,22 @@ function DisableAccount({ account, isSelf, admin, focusFallback, onDisabled, onS
     setPending(true); setError(null);
     const result = await admin.mutate(
       (operations, signal) => operations.disable(target, key, signal),
-      // A self-disable can commit and then lose this session before the answer is released.
-      cause => isSelf && (isUnauthenticated(cause) || isForbidden(cause)) && mayHaveTakenEffect(cause),
+      // A self-disable can commit and then lose this session before the answer is released. A lost session with an
+      // unknown effect also ends here, as an uncertain outcome; a mere permission refusal does so only when the
+      // effect is stated, otherwise it is an ordinary refusal of an unchanged session.
+      cause => isSelf && ((isUnauthenticated(cause) && mayHaveTakenEffect(cause)) || (isForbidden(cause) && tookEffect(cause))),
     );
+    if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") {
       completed.current = true;
       setOpen(false);
-      if (isSelf) { onSelfDisabled(); return; }
+      // A released result names this account as disabled: the session ended with it.
+      if (isSelf) { onSelfDisabled(true); return; }
       onDisabled(result.value);
       return;
     }
-    if (result.outcome === "intercepted") { onSelfDisabled(); return; }
+    if (result.outcome === "intercepted") { onSelfDisabled(tookEffect(result.error)); return; }
     if (result.outcome === "refused" || result.outcome === "discarded") { setOpen(false); return; }
     setAttempted(true);
     setError(result.error);

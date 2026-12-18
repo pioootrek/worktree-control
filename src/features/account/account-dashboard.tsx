@@ -31,7 +31,8 @@ const accountTabSnapshot = (): AccountTab => {
 const serverAccountTabSnapshot = () => null;
 
 /** Notice shown on the sign-in screen after the session ends: an enrollment or a self-disable that ended every session, or a plain session loss. */
-export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" | "account.passkeyEnrolled" | "accountAdmin.selfDisabled";
+export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" | "account.passkeyEnrolled" | "accountAdmin.selfDisabled"
+  | "accountAdmin.selfDisableUncertain";
 
 /**
  * The account-mode work area. Every right comes from the backend: project
@@ -95,7 +96,10 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
             change={{ version: 0, projectIds: [] }}
           />
         )}
-        {tab === "accounts" && <AccountAdministration currentAccountId={session.principal.id} onSessionLost={onSessionLost} onReauthenticate={onSignOut} />}
+        {tab === "accounts" && (
+          // Keyed by the signed-in account: another identity never sees this one's rows, notices or pending mutations.
+          <AccountAdministration key={session.principal.id} currentAccountId={session.principal.id} onSessionLost={onSessionLost} onReauthenticate={onSignOut} />
+        )}
         {tab === "security" && <AccountSecurity onEnrollmentComplete={message => onSignOutAfterEnrollment(message)} onSessionLost={onSessionLost} />}
       </main>
     </div>
