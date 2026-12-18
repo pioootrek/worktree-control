@@ -571,6 +571,12 @@ If you recover your own account, the change ends your session before
 the controller can send the receipt. An HTTP 401 with `effect: "committed"`
 means the change was saved. Sign in again with the new password.
 
+If you lose the answer and then see the sign-in screen, the session
+ending alone cannot tell you whether the change succeeded. Try the new
+password first, then the old one if needed. Check the account before
+requesting another reset. Leaving the page clears the password fields
+and closes the dialog. Returning with **Back** never resubmits the change.
+
 If the last administrator loses access, the operator can recover that
 account while it is active. A disabled account stays disabled. In that
 case, create and enroll another human and [grant the administrator
@@ -2265,6 +2271,10 @@ mode. Restore the provider directory and the separately backed-up
 automatic fallback.
 
 ### Protected factor-loss recovery (P3a)
+
+This section covers the `0.2.0` release candidate. On the integration
+branch, use [account recovery](#enroll-or-recover-a-human-account-integration-branch)
+instead. The accepted commands, callers and results have changed.
 
 The protected CLI `auth provider recover --principal-id <id>` accepts a private
 JSON input file or stdin containing `newPassword` and optional `factors`.
