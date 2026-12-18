@@ -10,7 +10,7 @@ import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { ProviderAdminError } from "@/server/modules/authentication";
-import { HumanAccountService, type ProviderSessionActor } from "@/server/modules/identity";
+import type { ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { knowledgePermissions } from "@/shared/contracts/authorization";
 import { runtimeActions } from "@/shared/contracts/runtime-access";
@@ -21,6 +21,7 @@ import { enrollTotp, enrollPasskey, passkeyLogin } from "./browser-factor-helper
 import { factorOptions, STEP } from "./integrated-fixture";
 import { gate } from "./strict-fixture";
 import { disableSeededAccount, SEED_AUTHOR, seedHuman } from "./account-seeds";
+import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 let peer = 1;
@@ -37,7 +38,11 @@ async function project(f: Awaited<ReturnType<typeof onlineCliFixture>>, id: stri
 }
 const membership = (principalId: string, id: string, expectedRevision = 0, role = "operator", permissions = ["knowledge:read", "knowledge:write"]) =>
   ({ principalId, scope: { kind: "knowledge-project", id }, expectedRevision, role, permissions });
-async function set(f: Awaited<ReturnType<typeof onlineCliFixture>>, input: ReturnType<typeof membership>) { return f.run(["knowledge-access", "set", ...f.input(input)]); }
+/**
+ * The deferred human Knowledge membership through the store's own CAS writer in one admitted core phase
+ * (legacy-memberships.ts); the provider knowledge-access actions that wrote it are retired (D3-1b).
+ */
+async function set(f: Awaited<ReturnType<typeof onlineCliFixture>>, input: ReturnType<typeof membership>) { return legacyMemberships(f.store).knowledge.set(input); }
 async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   const f = await onlineCliFixture(options);
   let cleanupHttp: ReturnType<typeof createControllerServer> | undefined;
@@ -89,28 +94,38 @@ function rawAdmin(socketPath: string, body: unknown, timeoutMs: number) {
 }
 
 describe("protected ordinary humans and real isolated Knowledge cookies", () => {
-  it("shares offline/private-IPC lifecycle and membership operations without importing a provider", async () => {
+  it("shares offline/private-IPC lifecycle and legacy memberships without importing a provider, and refuses the retired access actions", async () => {
     const f = cliFixture();
     try {
       const human = { id: await f.create() };
-      const store = new SqliteStateStore(f.paths.databasePath), now = new Date().toISOString();
-      store.saveKnowledgeProject({ id: "k", name: "k", status: "active", revision: 1, createdAt: now, updatedAt: now }, "fixture");
-      await store.closeAfterDrain();
-      expect(await f.run(["knowledge-access", "set", ...f.input(membership(human.id, "k"))])).toMatchObject({ revision: 1 });
-      expect(await f.run(["knowledge-access", "list", "--principal-id", human.id])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      const now = new Date().toISOString();
+      await f.offline(store => store.saveKnowledgeProject({ id: "k", name: "k", status: "active", revision: 1, createdAt: now, updatedAt: now }, "fixture"));
+      // Offline, under the held controller lock: the deferred membership through the store's own writer.
+      expect(await f.offline(store => legacyMemberships(store).knowledge.set(membership(human.id, "k")))).toMatchObject({ revision: 1 });
+      const listed = await f.offline(store => legacyMemberships(store).knowledge.list({ principalId: human.id }));
+      expect(listed).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
       expect(await f.run(["status", "--principal-id", human.id])).toMatchObject({ principal: { id: human.id, kind: "human", status: "active", enrollment: "absent" } });
-      for (const args of retired) await expect(f.run(args)).rejects.toMatchObject({ code: "invalid_input" });
+      // Every retired provider action, account and access alike, is invalid input before ownership: nothing changes.
+      for (const args of [...retired, ...retiredAccessArgv(f.input, human.id, "k", "r")]) await expect(f.run(args), args.join(" ")).rejects.toMatchObject({ code: "invalid_input" });
+      expect(await f.offline(store => legacyMemberships(store).knowledge.list({ principalId: human.id }))).toEqual(listed);
+      expect(await f.offline(store => legacyMemberships(store).runtime.list({ principalId: human.id }))).toEqual({ items: [], nextAfter: null });
       expect(count(f.paths.databasePath, "principal_credentials")).toBe(0); expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0);
+      expect(count(f.paths.databasePath, "account_grants")).toBe(0);
     } finally { f.remove(); }
     const online = await onlineCliFixture({ beforeLoad: async () => { throw Error("must not load"); } });
     try {
-      const id = await create(online), k = await project(online, "k");
+      const id = await create(online), k = await project(online, "k"), legacy = legacyMemberships(online.store);
       await set(online, membership(id, k));
-      expect(await online.run(["knowledge-access", "list", "--principal-id", id])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
-      await online.run(["knowledge-access", "revoke", ...online.input({ principalId: id, scope: { kind: "knowledge-project", id: k }, expectedRevision: 1 })]);
-      for (const args of retired) await expect(online.run(args)).rejects.toMatchObject({ code: "invalid_input" });
+      expect(await legacy.knowledge.list({ principalId: id })).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      await legacy.knowledge.revoke({ principalId: id, scope: { kind: "knowledge-project", id: k }, expectedRevision: 1 });
+      // Strict input as the retired facade: a supplementary field, a foreign scope or a wrong kind is invalid before any write.
+      for (const input of [{ ...membership(id, k, 2), actor: "local-cli" }, { ...membership(id, k, 2), scope: { kind: "runtime-project", id: k } }, { ...membership(id, k, 2), role: "manager" }]) {
+        await expect(legacy.knowledge.set(input)).rejects.toMatchObject({ code: "invalid_input" });
+      }
+      for (const args of [...retired, ...retiredAccessArgv(online.input, id, k, "r")]) await expect(online.run(args), args.join(" ")).rejects.toMatchObject({ code: "invalid_input" });
+      expect(await legacy.knowledge.list({ principalId: id })).toMatchObject({ items: [{ revision: 2, revokedAt: expect.any(String) }], nextAfter: null });
       await disable(online, id);
-      await expect(online.run(["knowledge-access", "set", ...online.input(membership(id, k, 2))])).rejects.toMatchObject({ code: "principal_unavailable" });
+      await expect(set(online, membership(id, k, 2))).rejects.toMatchObject({ code: "principal_unavailable" });
       expect(online.loads()).toBe(0);
     } finally { await online.close(); }
   });
@@ -175,9 +190,10 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const storage = f.store.authenticationProviderStorage();
       held = storage.borrow(async () => {
         storage.runControllerOperation(() => {
-          const humans = new HumanAccountService(f.store.humanAccounts(), "local-admin");
-          if (action === "narrow") humans.set(membership(f.h1, f.k1, 1, "reader"));
-          else if (action === "revoke") humans.revoke({ principalId: f.h1, scope: { kind: "knowledge-project", id: f.k1 }, expectedRevision: 1 });
+          // The store's own CAS writer inside the held controller operation, as the retired facade wrote it.
+          const humans = f.store.humanAccounts(), at = new Date().toISOString();
+          if (action === "narrow") humans.saveHumanMembership({ principalId: f.h1, scope: { kind: "knowledge-project", id: f.k1 }, role: "reader", permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 1 }, "local-admin", at);
+          else if (action === "revoke") humans.saveHumanMembership({ principalId: f.h1, scope: { kind: "knowledge-project", id: f.k1 }, expectedRevision: 1 }, "local-admin", at);
           else disableSeededAccount(f.store, f.h1);
         });
         entered.open(); await release.opened;
@@ -306,7 +322,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     const f = await setup();
     try {
       await set(f, membership(f.h1, f.k1, 0, "reader", ["knowledge:read"]));
-      const prior = await f.run(["knowledge-access", "list", "--principal-id", f.h1]);
+      const prior = await legacyMemberships(f.store).knowledge.list({ principalId: f.h1 });
       const actor = await f.actor(f.a), password = "fixture-recovered-human-reader-123";
       expect(await f.run(["recover", "--principal-id", f.h1, ...f.input({ newPassword: password })])).toMatchObject({ principalId: f.h1, recovered: true });
       await expect(f.providerKnowledge.describeIdentity(actor)).rejects.toMatchObject({ code: "invalid_credential" });
@@ -316,7 +332,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       expect(await fresh.session()).toMatchObject({ status: 200, body: { principal: { id: f.h1, kind: "human" } } });
       expect(await content(fresh, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200 });
       expect(await content(fresh, "create_task", task(f.k1))).toMatchObject({ status: 403 });
-      expect(await f.run(["knowledge-access", "list", "--principal-id", f.h1])).toEqual(prior);
+      expect(await legacyMemberships(f.store).knowledge.list({ principalId: f.h1 })).toEqual(prior);
       expect((await new BrowserClient(f.a.socketPath).login(HUMAN_PASSWORD, email(1))).status).toBe(401);
     } finally { await f.close(); }
   });
@@ -380,7 +396,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { await late.close(); }
   });
 
-  it("refuses retired human and owner creation at the socket at once, even while provider storage is held", async () => {
+  it("refuses retired human, owner and access actions at the socket at once, even while provider storage is held", async () => {
     const f = await onlineCliFixture(), entered = gate(), release = gate();
     let holding: Promise<unknown> | undefined;
     try {
@@ -390,7 +406,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       holding = storage.borrow(async () => { entered.open(); await release.opened; });
       await entered.opened;
       const refusal = new ProviderAdminError("invalid_input").message;
-      for (const action of ["human-create", "owner-create", "human-list", "human-disable"]) {
+      for (const action of ["human-create", "owner-create", "human-list", "human-disable", ...RETIRED_ACCESS_ACTIONS]) {
         // The trusted wire reply is exactly code and message: it asserts neither a commit nor unconfirmed cleanup.
         expect(await rawAdmin(f.paths.adminSocketPath, { command: "auth-provider", action }, 1_000))
           .toEqual({ status: 400, body: { code: "invalid_input", error: refusal } });

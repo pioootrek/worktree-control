@@ -5,6 +5,7 @@ import { cliFixture } from "./cli-provider-fixture";
 import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
 import { HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
+import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
 
 const list = { operation: "list-projects" };
 const route = "/api/runtime/read";
@@ -16,26 +17,40 @@ async function login(f: Fixture) {
   return http;
 }
 describe("real shared provider human runtime reader", () => {
-  it("uses protected offline CLI and private IPC for explicit membership without loading any provider", async () => {
+  it("keeps explicit legacy membership offline and on the controller without loading any provider, and refuses the retired access actions", async () => {
     const f = cliFixture();
     try {
-      // Offline workflow owns its ordinary singleton store. No provider configuration exists. The human comes from the
-      // account.create writer under the controller lock (the retired provider human writer is refused since D3-1a).
+      // Offline workflow owns its ordinary singleton store under the controller lock. No provider configuration exists. The human comes
+      // from the account.create writer (the retired provider human writer is refused since D3-1a); the membership from the store's own
+      // writer (the retired provider runtime-access writer is refused since D3-1b).
       const human = { id: await f.create() };
-      const { SqliteStateStore } = await import("@/server/sqlite-store");
-      const store = new SqliteStateStore(f.paths.databasePath);
-      const p = store.addProject({ name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }); store.close();
+      const p = await f.offline(store => store.addProject({ name: "Offline", repositoryPath: "/code/offline", port: 3721, executable: "node", args: [] }));
       const input = { principalId: human.id, scope: { kind: "runtime-project", id: p.id }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 };
-      expect(await f.run(["runtime-access", "set", ...f.input(input)])).toMatchObject({ revision: 1 });
-      expect(await f.run(["runtime-access", "list", "--principal-id", human.id, "--limit", "1"])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
-      const current = new SqliteStateStore(f.paths.databasePath);
-      try { expect(current.hasAuthenticationProviderData()).toBe(false); } finally { current.close(); }
+      expect(await f.offline(store => legacyMemberships(store).runtime.set(input))).toMatchObject({ revision: 1 });
+      const listed = await f.offline(store => legacyMemberships(store).runtime.list({ principalId: human.id, limit: 1 }));
+      expect(listed).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      for (const args of retiredAccessArgv(f.input, human.id, "k", p.id)) await expect(f.run(args), args.join(" ")).rejects.toMatchObject({ code: "invalid_input" });
+      expect(await f.offline(store => legacyMemberships(store).runtime.list({ principalId: human.id, limit: 1 }))).toEqual(listed);
+      expect(await f.offline(store => store.hasAuthenticationProviderData())).toBe(false);
     } finally { f.remove(); }
     const online = await runtimeReaderFixture();
     try {
       await online.set(EXISTING_HUMAN); expect(online.load).not.toHaveBeenCalled();
-      expect(await online.run(["runtime-access", "list", "--principal-id", EXISTING_HUMAN])).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
+      expect(await online.legacy.runtime.list({ principalId: EXISTING_HUMAN })).toMatchObject({ items: [{ revision: 1 }], nextAfter: null });
       await expect(online.set(EXISTING_HUMAN)).rejects.toMatchObject({ code: "membership_revision_conflict" });
+      // Strict input as the retired facade: a supplementary field, a foreign scope or a role outside the aggregate is invalid before any write.
+      for (const extra of [{ actor: "local-admin" }, { sponsorId: EXISTING_HUMAN }, { scope: { kind: "knowledge-project", id: online.a.id } }, { role: "manager" }, { permissions: ["tests:run"] }]) {
+        await expect(online.legacy.runtime.set({ principalId: EXISTING_HUMAN, scope: { kind: "runtime-project", id: online.a.id }, role: "reader", permissions: ["projects:read"], expectedRevision: 1, ...extra }))
+          .rejects.toMatchObject({ code: "invalid_input" });
+      }
+      // The retired actions on the private socket (CLI) and the composition itself: invalid input, no admission, no write.
+      const before = await online.legacy.runtime.list({ principalId: EXISTING_HUMAN });
+      for (const args of retiredAccessArgv(online.input, EXISTING_HUMAN, online.a.id, online.a.id)) await expect(online.run(args), args.join(" ")).rejects.toMatchObject({ code: "invalid_input" });
+      for (const action of RETIRED_ACCESS_ACTIONS) {
+        await expect(online.composition.execute({ command: "auth-provider", action, input: { principalId: EXISTING_HUMAN, scope: { kind: "runtime-project", id: online.a.id }, expectedRevision: 1 } }), action)
+          .rejects.toMatchObject({ code: "invalid_input" });
+      }
+      expect(await online.legacy.runtime.list({ principalId: EXISTING_HUMAN })).toEqual(before);
       expect(await online.revoke(EXISTING_HUMAN)).toMatchObject({ revision: 2, revokedAt: expect.any(String) });
       await expect(online.set(EXISTING_HUMAN, online.a.id, 1)).rejects.toMatchObject({ code: "membership_revision_conflict" });
       expect(await online.set(EXISTING_HUMAN, online.a.id, 2)).toMatchObject({ revision: 3, revokedAt: null });
@@ -50,7 +65,7 @@ describe("real shared provider human runtime reader", () => {
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
       const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
       for (const client of [http.existing, http.human]) expect(await client.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
-      await f.run(["knowledge-access", "set", ...f.input({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 })]);
+      await f.legacy.knowledge.set({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
       expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
       await f.set(EXISTING_HUMAN); await f.set(f.human, f.b.id);
       expect(await f.app.execute(list, existing)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
@@ -170,8 +185,8 @@ describe("real shared provider human runtime reader", () => {
       const outcome = pending.catch(error => error); await entered.opened;
       borrow = f.store.authenticationProviderStorage().borrow(async () => { borrowed.open(); await release.opened; });
       await borrowed.opened;
-      revoke = f.composition.execute({ command: "auth-provider", action: "runtime-access-revoke", input: {
-        principalId: f.human, scope: { kind: "runtime-project", id: f.a.id }, expectedRevision: 1 } });
+      // The deferred membership's revoke queues one core phase behind the held borrow, as the retired action did.
+      revoke = f.legacy.runtime.revoke({ principalId: f.human, scope: { kind: "runtime-project", id: f.a.id }, expectedRevision: 1 });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       resume.open(); await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
       release.open(); await borrow; await revoke;

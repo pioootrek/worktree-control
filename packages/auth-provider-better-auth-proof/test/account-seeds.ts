@@ -7,7 +7,7 @@ import { OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type Know
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 
 /**
- * Synthetic schema-57 account seeds for the provider proofs (D3-1a). Test
+ * Synthetic schema-58 account seeds for the provider proofs (D3-1a). Test
  * only: they write rows through the store's own writers, never through an
  * owner session, an owner row or an identity-service administration method,
  * and they grant nothing implicitly. A human comes from the account.create

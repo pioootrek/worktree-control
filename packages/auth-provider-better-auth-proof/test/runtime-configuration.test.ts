@@ -22,7 +22,8 @@ const profiles = (f: F) => ({ operation: "profiles", projectId: f.a.id });
 const config = (f: F) => ({ operation: "configuration", projectId: f.a.id, worktreePath: f.a.repositoryPath });
 const select = (f: F, extra: {expectedRevision?: number; [key:string]:unknown} = {}) => ({ projectId: f.a.id, name: "staging", idempotencyKey: "select", operation: "select_environment_profile", ...extra, expectedRevision: base(f) + (extra.expectedRevision ?? 0) });
 const timeout = (f: F, extra: {expectedRevision?: number; [key:string]:unknown} = {}) => ({ projectId: f.a.id, worktreePath: f.a.repositoryPath, presetId: "node:test", timeoutMs: 1234, idempotencyKey: "timeout", operation: "set_test_preset_timeout", ...extra, expectedRevision: base(f) + (extra.expectedRevision ?? 0) });
-const assign = (f: F, permissions: string[], principalId = f.human, expectedRevision = 0) => f.run(["runtime-access", "set", ...f.input({ principalId, scope: { kind: "runtime-project", id: f.a.id }, role: "operator", permissions, expectedRevision })]);
+/** The deferred human runtime membership through the store's own writer (legacy-memberships.ts); runtime-access is retired (D3-1b). */
+const assign = (f: F, permissions: string[], principalId = f.human, expectedRevision = 0) => f.legacy.runtime.set({ principalId, scope: { kind: "runtime-project", id: f.a.id }, role: "operator", permissions, expectedRevision });
 async function fixture(permissions = ["profiles:select", "config:write"], verification = false) {
   const f = await runtimeReaderFixture({ mutations: true, configuration: true, verification });
   await f.core(() => { f.store.releaseReservation(f.a.id, "local-user", true); f.store.saveProjectEnvironmentProfile(f.a.id, { name: "staging", environment: { PRIVATE_NAME: SECRET } }, "fixture"); });
@@ -45,7 +46,7 @@ async function take(f: Awaited<ReturnType<typeof fixture>>, key = "claim") {
 }
 
 describe("real provider human profile selection and timeout-only configuration", () => {
-  it.each(["profiles:select", "config:write"])("supports explicit %s alone through protected CLI without provider loading or default grants", async permission => {
+  it.each(["profiles:select", "config:write"])("supports explicit %s alone through the legacy membership writer without provider loading or default grants", async permission => {
     const f = await fixture([permission]);
     try {
       const actor = await f.actor(f.http.human);
@@ -59,7 +60,7 @@ describe("real provider human profile selection and timeout-only configuration",
       expect((await f.call({ ...profiles(f), projectId: f.b.id })).status).toBe(403);
       expect((await f.call({ ...profiles(f), projectId: "00000000-0000-4000-8000-000000000000" })).status).toBe(403);
       expect(await rev(f)).toBe(1); expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
-      const listed = await f.run(["runtime-access", "list", "--principal-id", f.human]); expect(JSON.stringify(listed)).toContain(permission);
+      const listed = await f.legacy.runtime.list({ principalId: f.human }); expect(JSON.stringify(listed)).toContain(permission);
       await f.revoke(f.human); expect((await f.call(permission === "profiles:select" ? profiles(f) : config(f))).status).toBe(403);
     } finally { await f.close(); }
   });
@@ -217,9 +218,10 @@ describe("real provider human profile selection and timeout-only configuration",
       const actor = await f.actor(f.http.human);
       const agent = await f.core(() => {
         const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store);
-        // No caller can administer runtime delegations since D3-1a, the legacy bearer included.
-        expect(() => identity.setRuntimeDelegation({ principalId: f.agentActor.principalId, projectId: f.a.id, actions: ["config:write"], expectedRevision: 1 }, f.legacyBearer))
-          .toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
+        // No caller can administer runtime delegations: the writer is removed (D3-1b, after every caller was refused since D3-1a),
+        // and the remaining scoped runtime credential issue still refuses the legacy bearer.
+        expect("setRuntimeDelegation" in identity).toBe(false);
+        expect(() => identity.issueRuntimeCredential({}, f.legacyBearer)).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
         // The scoped agent's synthetic delegation moves to config:write under the existing human sponsor.
         seedRuntimeDelegation(f.store, f.agentActor.principalId, f.a.id, ["config:write"], EXISTING_HUMAN, 1);
         return identity.authenticateBearer(seedScopedCredential(f.store, f.agentActor.principalId, [{ projectId: f.a.id, actions: ["config:write"] }], "configuration CAS").token);
@@ -246,7 +248,8 @@ describe("real provider human profile selection and timeout-only configuration",
       pending = f.service.humanConfigurationOperation(actor, timeout(f), undefined, delivered).catch(error => error);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().coreActive).toBe(0));
       borrow = f.store.authenticationProviderStorage().borrow(async () => { borrowed.open(); await release.opened; }); await borrowed.opened;
-      revoke = f.composition.execute({ command: "auth-provider", action: "runtime-access-revoke", input: { principalId: f.human, scope: { kind: "runtime-project", id: f.a.id }, expectedRevision: 1 } });
+      // The deferred membership's revoke queues one core phase behind the held borrow, as the retired action did.
+      revoke = f.legacy.runtime.revoke({ principalId: f.human, scope: { kind: "runtime-project", id: f.a.id }, expectedRevision: 1 });
       resume.open(); await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBeGreaterThanOrEqual(2));
       release.open(); await borrow; await revoke; await read;
       expect(await pending).toMatchObject({ code: "runtime_forbidden" }); expect(delivered).not.toHaveBeenCalled(); expect(await rev(f)).toBe(1);

@@ -64,7 +64,7 @@ describe("real protected provider restore quarantine",()=>{
     const f=await fixture();let current=f.open();
     const runtime=await current.recover(), browser=new Client(runtime,ip());expect((await browser.signIn("fixture-restored-password-2")).status).toBe(200);
     const cookie=browser.cookieHeader(), snapshot=join(f.root,"snapshot.sqlite3");
-    // Synthetic schema-57 accounts: a second human (account.create) and an agent with a token and a legacy Knowledge grant.
+    // Synthetic schema-58 accounts: a second human (account.create) and an agent with a token and a legacy Knowledge grant.
     const human={id:await current.store.admission.run(()=>seedHuman(current.store))};
     const machine=seedAgentWithToken(current.store,"restore fixture"), agent={id:machine.agentId};
     const project=seedKnowledgeProject(current.store,"Restore fixture");

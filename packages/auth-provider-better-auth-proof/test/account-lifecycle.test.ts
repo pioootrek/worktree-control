@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runAccountCommand } from "@/cli/session-describe";
+import { runAccountCommand, runRoleCommand } from "@/cli/session-describe";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
 import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
@@ -17,7 +17,7 @@ import { KnowledgeService } from "@/server/modules/knowledge";
 import { createBoundaryDriver, operationRoute, type Reply } from "@/server/modules/operations/http-boundary-driver";
 import { resolveAppPaths } from "@/server/paths";
 import { FRESH_LOGIN_WINDOW_MS } from "@/shared/contracts/operations";
-import { upgradedFormerOwner } from "./account-seeds";
+import { seedKnowledgeProject, upgradedFormerOwner } from "./account-seeds";
 import { count, HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture";
 
 /**
@@ -178,10 +178,23 @@ async function accountsFixture(seed: "none" | "former-owner") {
     if (errors.length || lines.length !== 1) throw new Error(`Unexpected account command output: ${JSON.stringify({ lines, errors })}`);
     return JSON.parse(lines[0]!) as Record<string, unknown>;
   };
+  /** The trusted local operator's offline `role` and `admin-role` commands, lock-first under the controller lock (D3-1b). */
+  const role = async (command: "role" | "admin-role", ...args: string[]) => {
+    const lines: string[] = [], errors: string[] = [];
+    await runRoleCommand(command, [...args, "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory], { write: line => lines.push(line), reportError: line => errors.push(line) }, 2_000);
+    if (errors.length || lines.length !== 1) throw new Error(`Unexpected role command output: ${JSON.stringify({ lines, errors })}`);
+    return JSON.parse(lines[0]!) as Record<string, unknown>;
+  };
+  /** A synthetic active Knowledge project, written offline under the controller lock (no project operation is mounted yet). */
+  const project = async (name: string) => {
+    if (running) throw new Error("The fixture controller is running.");
+    const lock = acquireControllerLock(paths.controllerLockPath), store = new SqliteStateStore(paths.databasePath);
+    try { return seedKnowledgeProject(store, name).id; } finally { await store.closeAfterDrain(); lock.release(); }
+  };
   const enroll = (principalId: string, address: string) => administration!.execute({ command: "auth-provider", action: "enroll", principalId,
     input: { email: address, name: "Fixture human", password: HUMAN_PASSWORD } });
   const rows = (sql: string, ...values: unknown[]) => readCommitted(paths.databasePath, db => db.prepare(sql).all(...values));
-  return { root, paths, former, ...setup, start, stop, browser, machine, account, enroll, rows, logs,
+  return { root, paths, former, ...setup, start, stop, browser, machine, account, role, project, enroll, rows, logs,
     skew: (ms: number) => { clock.skew = ms; }, store: () => store!, operations: () => operations! };
 }
 
@@ -404,5 +417,120 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     // The disabled account stays a disabled human with its history; the admin's grant is the only grant.
     expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
     expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: former.principalId, role: "admin", scope_kind: "installation", project_id: null }]);
+  });
+});
+
+/**
+ * D3-1b with the real provider and the real shared role operations: project
+ * roles are granted and revoked only by role.grant and role.revoke, the
+ * installation admin role by admin_role.grant, and a grant is live authority
+ * that its revoke takes away again, for a new request and for the replay of a
+ * retained one. Nothing here writes a grant of its own.
+ */
+describe("D3-1b: project roles through the shared role operations", () => {
+  it("from zero accounts: the operator makes the first human admin, its fresh cookie grants a project role that is live authority, and the revoke denies further access and replay", async () => {
+    const f = await accountsFixture("none");
+    const REVISION = /^[0-9a-f]{32}$/;
+    const error = (category: string, status: number, reason: string, retry: string, effect: string | null) => ({ error: { category, status, reason, retry, effect } });
+    const invisible = (effect: string | null) => error("not_found", 404, "resource_not_found", "none", effect);
+    const ROLE_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.role') role,json_extract(details_json,'$.projectId') project,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('admin_role.granted','admin_role.revoked','role.granted','role.revoked') ORDER BY id";
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind IN ('owner','human','agent')")).toEqual([{ n: 0 }]);
+    expect(count(f.paths.databasePath, "account_grants")).toBe(0);
+
+    // The trusted local operator, offline under the controller lock: two humans with nothing, one project, and then the
+    // first human's installation admin role at the revision account.get reports. Only admin_role.grant writes it.
+    const first = ((await f.account("create", "human")) as { account: { accountId: string } }).account.accountId;
+    const member = ((await f.account("create", "human")) as { account: { accountId: string } }).account.accountId;
+    const projectId = await f.project("Roles project");
+    expect((await f.account("get", first)).account).toMatchObject({ accountId: first, kind: "human", status: "active", roles: { installation: [], projects: [] }, adminRevision: "0" });
+    expect(count(f.paths.databasePath, "account_grants")).toBe(0);
+    const promoted = await f.role("admin-role", "grant", first, "--expected-revision", "0");
+    expect(promoted).toEqual({ projectId: null, accountId: first, role: "admin", granted: true, changed: true, revision: expect.stringMatching(REVISION) });
+    expect((await f.account("get", first)).account).toMatchObject({ roles: { installation: ["admin"], projects: [] }, adminRevision: promoted.revision });
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    const operatorGrant = { event_type: "admin_role.granted", actor: OPERATOR_PRINCIPAL_ID, account: first, role: "admin", project: null, method: "local_lock" };
+    expect(f.rows(ROLE_EVENTS)).toEqual([operatorGrant]);
+
+    await f.start();
+    await f.enroll(first, email("first")); await f.enroll(member, email("member"));
+    const admin = f.browser(), human = f.browser();
+    expect((await admin.login(email("first"))).status).toBe(200); expect((await human.login(email("member"))).status).toBe(200);
+    // The member's session cookie, pinned: the same session is presented before the grant, under it and after its revoke.
+    const memberCookie = human.cookie();
+    expect(memberCookie).toMatch(/^__Secure-wtc\.session_token=[^;\s]+$/); expect(memberCookie).not.toBe(`${SESSION}unresolved`);
+    const asMember = (id: string, input: unknown = {}, key?: string) =>
+      human.send(`/api/operations/${id}`, input, { ...(key ? { "Idempotency-Key": key } : {}), Cookie: memberCookie }).reply;
+    expect((await admin.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first } });
+    expect((await asMember("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: member } });
+    const thread = { projectId, title: "From the member", body: "Written under a granted project role." };
+    const threads = () => f.rows("SELECT id,title,created_by FROM knowledge_threads WHERE project_id=? ORDER BY id", projectId);
+
+    // Before any project role the project is invisible to the member: no data, no write, no reservation for its key.
+    expect(await asMember("role.list", { projectId })).toMatchObject({ status: 404, body: invisible(null) });
+    expect(await asMember("knowledge.create_thread", thread, "d3-1b-before")).toMatchObject({ status: 404, body: invisible("not_started") });
+    expect(await asMember("account.list")).toMatchObject({ status: 403, body: error("forbidden", 403, "permission_denied", "none", null) });
+    expect(threads()).toEqual([]);
+
+    // The admin reads the project's roles and its revision, then grants operator to the member at that revision.
+    const listed = await admin.operation("role.list", { projectId });
+    expect(listed).toMatchObject({ status: 200, body: { projectId, revision: "0", items: [], nextCursor: null } });
+    const change = { projectId, accountId: member, role: "operator", expectedRevision: "0" };
+    const granted = await admin.operation("role.grant", change, { "Idempotency-Key": "d3-1b-grant" });
+    expect(granted.status).toBe(200);
+    expect(granted.body).toEqual({ projectId, accountId: member, role: "operator", granted: true, changed: true, revision: expect.stringMatching(REVISION) });
+    const next = (granted.body as { revision: string }).revision;
+    // The retained answer replays; at the old revision any other grant is a conflict before any write.
+    expect(await admin.operation("role.grant", change, { "Idempotency-Key": "d3-1b-grant" })).toMatchObject({ status: 200, body: granted.body });
+    expect(await admin.operation("role.grant", { ...change, role: "reader" }))
+      .toMatchObject({ status: 409, body: error("conflict", 409, "role_revision_conflict", "none", "not_started") });
+    expect(await admin.operation("role.list", { projectId })).toMatchObject({ status: 200,
+      body: { projectId, revision: next, items: [{ accountId: member, kind: "human", status: "active", roles: ["operator"] }], nextCursor: null } });
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants ORDER BY rowid")).toEqual([
+      { account_id: first, role: "admin", scope_kind: "installation", project_id: null },
+      { account_id: member, role: "operator", scope_kind: "project", project_id: projectId },
+    ]);
+
+    // The granted role is live authority for the member's existing session: a keyed write commits once and replays.
+    const written = await asMember("knowledge.create_thread", thread, "d3-1b-thread");
+    expect(written.status).toBe(200);
+    expect(written.body).toMatchObject({ thread: { projectId, title: thread.title, body: thread.body, revision: 1, createdBy: member } });
+    expect(await asMember("knowledge.create_thread", thread, "d3-1b-thread")).toMatchObject({ status: 200, body: written.body });
+    expect(threads()).toEqual([{ id: (written.body as { thread: { id: string } }).thread.id, title: thread.title, created_by: member }]);
+    // An operator cannot administer the project's roles: the project is visible, the permission is missing.
+    expect(await asMember("role.list", { projectId })).toMatchObject({ status: 403, body: error("forbidden", 403, "permission_denied", "none", null) });
+    expect(await asMember("role.grant", { ...change, role: "reader", expectedRevision: next }, "d3-1b-self"))
+      .toMatchObject({ status: 403, body: error("forbidden", 403, "permission_denied", "none", "not_started") });
+
+    // Role mutations need a fresh login: past the window the admin's revoke is refused before any write; reads still pass.
+    const revoke = { projectId, accountId: member, role: "operator", expectedRevision: next };
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("role.revoke", revoke, { "Idempotency-Key": "d3-1b-stale" }))
+      .toMatchObject({ status: 403, body: error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started") });
+    expect((await admin.operation("role.list", { projectId })).body).toMatchObject({ revision: next });
+    f.skew(0);
+    const revoked = await admin.operation("role.revoke", revoke, { "Idempotency-Key": "d3-1b-revoke" });
+    expect(revoked.status).toBe(200);
+    expect(revoked.body).toEqual({ projectId, accountId: member, role: "operator", granted: false, changed: true, revision: expect.stringMatching(REVISION) });
+    expect((revoked.body as { revision: string }).revision).not.toBe(next);
+
+    // After the revoke the member's session still authenticates, but holds nothing on the project: a new write, the replay
+    // of its retained write and the role read are all refused as for an invisible project, and nothing more is written.
+    const records = () => f.rows("SELECT idempotency_key,state FROM operation_idempotency WHERE principal=? ORDER BY idempotency_key", `account:${member}`);
+    expect(records()).toEqual([{ idempotency_key: "d3-1b-thread", state: "completed" }]);
+    expect((await asMember("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: member } });
+    expect(await asMember("knowledge.create_thread", thread, "d3-1b-thread")).toMatchObject({ status: 404, body: invisible("not_started") });
+    expect(await asMember("knowledge.create_thread", { ...thread, title: "After the revoke" }, "d3-1b-after")).toMatchObject({ status: 404, body: invisible("not_started") });
+    expect(await asMember("role.list", { projectId })).toMatchObject({ status: 404, body: invisible(null) });
+    expect(threads()).toHaveLength(1);
+    expect(records()).toEqual([{ idempotency_key: "d3-1b-thread", state: "completed" }]);
+
+    // Every role change is in the audit with its author: the operator's grant of admin, then the admin's grant and revoke.
+    expect(f.rows(ROLE_EVENTS)).toEqual([
+      operatorGrant,
+      { event_type: "role.granted", actor: first, account: member, role: "operator", project: projectId, method: "provider_session" },
+      { event_type: "role.revoked", actor: first, account: member, role: "operator", project: projectId, method: "provider_session" },
+    ]);
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
   });
 });

@@ -18,8 +18,9 @@ import { seedHuman } from "./account-seeds";
 const route = "/api/runtime/mutate";
 const all = ["projects:read", "claims:manage", "runtime:control"];
 type F = Awaited<ReturnType<typeof runtimeReaderFixture>>;
+/** The deferred human runtime membership through the store's own writer (legacy-memberships.ts); runtime-access is retired (D3-1b). */
 async function assign(f: F, principalId = f.human, permissions = all, expectedRevision = 0, projectId = f.a.id) {
-  return f.run(["runtime-access", "set", ...f.input({principalId,scope:{kind:"runtime-project",id:projectId},role:"operator",permissions,expectedRevision})]);
+  return f.legacy.runtime.set({principalId,scope:{kind:"runtime-project",id:projectId},role:"operator",permissions,expectedRevision});
 }
 async function fixture() {
   const f = await runtimeReaderFixture({mutations:true});
@@ -223,7 +224,8 @@ describe("real provider human runtime mutations", () => {
       await assign(f);f.hooks.git=async()=>{entered.open();await resume.opened;};
       pending=f.http.human.call(route,{body:claim(f)});await entered.opened;
       borrow=f.store.authenticationProviderStorage().borrow(async()=>{borrowed.open();await release.opened;});await borrowed.opened;
-      revoke=f.composition.execute({command:"auth-provider",action:"runtime-access-revoke",input:{principalId:f.human,scope:{kind:"runtime-project",id:f.a.id},expectedRevision:1}});
+      // The deferred membership's revoke queues one core phase behind the held borrow, as the retired action did.
+      revoke=f.legacy.runtime.revoke({principalId:f.human,scope:{kind:"runtime-project",id:f.a.id},expectedRevision:1});
       await vi.waitFor(()=>expect(f.store.admissionSnapshot().queuedCore).toBe(1));resume.open();
       await vi.waitFor(()=>expect(f.store.admissionSnapshot().queuedCore).toBe(2));release.open();await borrow;await revoke;
       expect(await pending).toMatchObject({status:403});expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();
