@@ -77,21 +77,34 @@ const route = operationRoute;
 const pause = () => { let done!: () => void; const promise = new Promise<void>(r => { done = r; }); return { promise, done }; };
 
 /**
- * A released installation whose single owner had a session the product issued
- * at schema 49, then the operator's explicit upgrade to 57: the owner becomes a
- * human account with the admin grant, and every owner session stays only as
- * revoked history. Returns the retired session's secret and the account.
+ * A released installation whose single owner had a session issued at schema
+ * 49, then the operator's explicit upgrade to 57: the owner becomes a human
+ * account with the admin grant, and every owner session stays only as revoked
+ * history. Returns the retired session's secret and the account.
+ *
+ * The owner writers are gone from the product (D3-1a), so the released rows
+ * are written here as the 0.1.1 bootstrap wrote them: one active `owner`
+ * principal and one active `owner_session` credential whose verifier is the
+ * SHA-256 of its token, on the fenced schema-49 database only. Nothing here
+ * is a production path; the upgrade under test is the real one.
  */
 async function upgradedFormerOwner(databasePath: string): Promise<{ secret: string; principalId: string }> {
   const released = openStoreAt49(databasePath);
-  let issued: { secret: string; principalId: string };
+  const principalId = "6f0c2a8e-3b1d-4c5e-9a7f-1d2e3f4a5b6c", secret = token("wts"), credentialId = secret.slice(4, 40);
   try {
-    const identity = new IdentityService(released, undefined, undefined, undefined, undefined, released);
-    const secret = identity.bootstrapOwnerSession().token;
-    issued = { secret, principalId: identity.authenticateBearer(secret).principalId };
+    const db = ownedFixtureDatabase(released);
+    db.transaction(() => {
+      db.prepare("INSERT INTO remote_principals(id,kind,status) VALUES(?,'owner','active')").run(principalId);
+      db.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+        VALUES(?,?,'owner_session','Local owner bootstrap',?,?,'active',NULL,?,NULL,NULL)`).run(credentialId, principalId, secret.slice(0, 40), hash(secret), iso(NOW - 60_000));
+    }).immediate();
+    // The seed is exactly the released shape the upgrade converts: one owner, one usable owner session.
+    expect(db.prepare("SELECT id,status FROM remote_principals WHERE kind='owner'").all()).toEqual([{ id: principalId, status: "active" }]);
+    expect(db.prepare("SELECT count(*) FROM principal_credentials WHERE kind='owner_session' AND status='active'").pluck().get()).toBe(1);
+    expect(released.schemaVersion()).toBe(49);
   } finally { released.close(); }
   await upgradeFixture(databasePath);
-  return issued;
+  return { secret, principalId };
 }
 
 async function fixture(mode = "open", limits?: Parameters<typeof createOperationsHttp>[0]["limits"], fault?: "omit_guard" | "early_release" | "unmounted", cookieMount = false, storedSession = false,

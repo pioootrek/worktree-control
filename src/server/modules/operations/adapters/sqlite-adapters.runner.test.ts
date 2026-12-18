@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "@/server/paths";
 import { createControllerBackup } from "@/server/controller-backup";
-import { IdentityService } from "@/server/modules/identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { AccountGrantsQueries } from "@/server/infrastructure/sqlite/account-grants-queries";
 import { ProjectDirectoryQueries } from "@/server/infrastructure/sqlite/project-directory-queries";
@@ -24,6 +23,7 @@ import { A, createWorld, InMemoryGrants, MemoryIdempotency, P, presented } from 
 import { allOf, onProject, resourceKinds, sameProject, type OperationRequirement, type ResourceRef } from "../requirements";
 import { OperationRunner } from "../runner";
 import { fakeStart } from "../runner-fixture";
+import { hash, token } from "./credential-verifier-fixture";
 import { sqliteGrants } from "./sqlite-grants";
 import { SqliteResourceResolver } from "./sqlite-resolver";
 
@@ -95,26 +95,35 @@ function freshInstall() {
 }
 
 /**
- * A schema-49 installation built through the product's own write paths (an
- * owner from the bootstrap, an agent, a worker, a human, two registrations and
- * a Knowledge project), then the real upgrade with its default decisions:
- * each registration joins a project created for it, the old grants are
- * revoked and the single active owner gets `admin`.
+ * A schema-49 installation (an owner with its session, an agent, a worker, a
+ * human, two registrations and a Knowledge project), then the real upgrade
+ * with its default decisions: each registration joins a project created for
+ * it, the old grants are revoked and the single active owner gets `admin`.
+ *
+ * The product no longer writes owners (D3-1a): the owner and its session are
+ * written here as the released bootstrap wrote them, on the fenced schema-49
+ * database only. Every other row goes through the store's own write paths,
+ * as the released identity service wrote them.
  */
 async function upgradedInstall() {
   const paths = resolveAppPaths(join(temporary(), "data"));
   const legacy = openStoreAt49(paths.databasePath);
   let ids: { owner: string; agent: string; worker: string; human: string; registrationA: string; registrationB: string; knowledge: string };
   try {
-    const identity = new IdentityService(legacy, () => PAST, undefined, undefined, { isCurrentInstallationActor: () => true }, legacy);
-    const bootstrapped = identity.bootstrapOwnerSession();
-    const owner = identity.authenticateBearer(bootstrapped.token);
-    const agent = identity.createAgent(owner).id, worker = identity.createWorker(owner).id;
+    const owner = randomUUID(), agent = randomUUID(), worker = randomUUID(), knowledge = randomUUID(), session = token("wts");
+    const db = ownedFixtureDatabase(legacy);
+    db.transaction(() => {
+      db.prepare("INSERT INTO remote_principals(id,kind,status) VALUES(?,'owner','active')").run(owner);
+      db.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+        VALUES(?,?,'owner_session','Local owner bootstrap',?,?,'active',NULL,?,NULL,NULL)`).run(session.slice(4, 40), owner, session.slice(0, 40), hash(session), PAST);
+    }).immediate();
+    legacy.savePrincipal({ id: agent, kind: "agent", status: "active" }, owner);
+    legacy.savePrincipal({ id: worker, kind: "worker", status: "active" }, owner);
     legacy.humanAccounts().createHumanPrincipal({ id: "human-a", kind: "human", status: "active" }, "fixture");
     const registrationA = legacy.addProject({ name: "alpha", repositoryPath: "/code/alpha", port: ports++, executable: "node", args: [] }).id;
     const registrationB = legacy.addProject({ name: "beta", repositoryPath: "/code/beta", port: ports++, executable: "node", args: [] }).id;
-    const knowledge = identity.createKnowledgeProject({ name: "Knowledge" }, owner).id;
-    ids = { owner: bootstrapped.principalId, agent, worker, human: "human-a", registrationA, registrationB, knowledge };
+    legacy.saveKnowledgeProject({ id: knowledge, name: "Knowledge", status: "active", revision: 1, createdAt: PAST, updatedAt: PAST }, owner);
+    ids = { owner, agent, worker, human: "human-a", registrationA, registrationB, knowledge };
   } finally { legacy.close(); }
   const inspection = inspectSqliteUpgrade(paths, TARGET);
   await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), TARGET);
