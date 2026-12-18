@@ -2143,7 +2143,11 @@ An authorized replay can return that earlier result after a later change.
 
 Granting requires an active recipient of the appropriate
 [kind](#permissions-and-roles) and, for a project role, an active project.
-Revocation can remove stored grants from a disabled account. Removing
+These checks also apply when the recipient already holds that role.
+At 5001 stored grants across all scopes, the next new grant fails with
+`conflict` / `role_limit_reached`. A matching grant and a revocation
+remain possible at the limit. Revocation can remove stored grants from
+a disabled account or an archived project. Removing
 the last active human administrator has the same atomic `last_admin`
 protection and local operator exception as disabling that account.
 Losing the permission to manage roles can prevent release of the response

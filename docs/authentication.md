@@ -16,7 +16,8 @@ first. Implementation history and internal contracts are kept in the
 
 Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
-for people and agents. The [upgrade](#owner-accounts-at-upgrade) converts old
+for people and agents and [role administration](#manage-roles-integration-branch)
+for access. The [upgrade](#owner-accounts-at-upgrade) converts old
 owners to human accounts. Instructions for creating or using an owner session
 in the release candidate do not apply after conversion.
 
@@ -563,8 +564,11 @@ Roles combine. Removing `reader` from an account that also has `operator`
 leaves its read access intact. Installation administrators have maintainer
 permissions on every project. Access to secrets always requires a separate
 `secrets` grant. Check the [permission table](authorization-contract.md#permissions-and-roles)
-when deciding which roles to assign. Operations still awaiting migration
-may use their earlier permission checks.
+when deciding which roles to assign. The shared operations, including
+`knowledge.create_thread`, apply these grants. Assigning a role creates
+no legacy Knowledge grant, provider membership or runtime delegation.
+Commands that still check those older permissions may therefore deny
+the same account.
 
 If a change returns `role_revision_conflict`, read the roles again and
 review the difference before submitting a new request with a new key.
