@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite migrations)
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,7 @@ import { emptyTelemetry } from "../../modules/verification";
 import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
 import type { TestRun } from "@/shared/contracts";
+import type { RuntimeDelegation } from "@/shared/contracts/runtime-access";
 
 const TARGET = 52;
 const roots: string[] = [];
@@ -146,11 +147,14 @@ interface Ids {
 }
 /**
  * A schema-49 installation with authority of every old kind, built through
- * the product's write paths (owner session, agents and tokens, a worker and
- * its token, a human account; Knowledge grants and role bindings; runtime
- * delegations, a scoped credential and a membership; remote principal and
- * worker grants; reservations; remote requests), some already revoked or
- * released, all with historical times. Raw rows only where no product path
+ * the product's write paths (agent and worker tokens, a worker, a human
+ * account; agent Knowledge grants and role bindings; a runtime membership;
+ * remote principal and worker grants; reservations; remote requests), some
+ * already revoked or released, all with historical times. What only the
+ * retired owner session wrote comes from the test-only legacy seed (the owner,
+ * its session, agents) or the store's own writers with the owner as author
+ * (its Knowledge grant and manager role; the owner-sponsored runtime
+ * delegations and the scoped credential). Raw rows only where no product path
  * writes them: remote attempts in arbitrary phases, test runs with their
  * requesters, and the authentication provider's tables.
  */
@@ -185,11 +189,18 @@ function authorityWorld(options: { owner?: boolean } = {}): { paths: AppPaths; i
     identity.setKnowledgeRole({ principalId: agentB, projectId: knowledge, role: "reader", expectedRevision: 0 }, owner);
     identity.revokeKnowledgeRole({ principalId: agentB, projectId: knowledge, expectedRevision: 1 }, owner);
     identity.revokeKnowledgeGrant(agentB, knowledge, owner);
-    // Runtime: delegations (one revoked), a scoped credential naming registration A, a human membership.
-    identity.setRuntimeDelegation({ principalId: agent, projectId: registrationA, actions: ["projects:read", "claims:manage"], expectedRevision: 0 }, owner);
-    identity.setRuntimeDelegation({ principalId: agent, projectId: registrationB, actions: ["projects:read"], expectedRevision: 0 }, owner);
-    identity.revokeRuntimeDelegation({ principalId: agent, projectId: registrationB, expectedRevision: 1 }, owner);
-    const scopedToken = identity.issueRuntimeCredential({ principalId: agent, label: "scoped", projects: [{ projectId: registrationA, actions: ["projects:read"] }] }, owner).credential.id;
+    // Runtime: delegations (one revoked), a scoped credential naming registration A, a human membership. The owner session
+    // sponsored and wrote the delegations and the scoped credential; no product path issues them since D3-1a (the runtime
+    // administration refuses every caller, the installation included), so they are the store's own compare-and-swap and
+    // scoped issuance writers with the owner as sponsor and author, at the historical time, as the old builds wrote them.
+    const delegate = (projectId: string, actions: RuntimeDelegation["actions"], revision: number, revokedAt: string | null = null) => expect(store.saveRuntimeDelegation(
+      { principalId: agent, projectId, sponsorId: bootstrapped.principalId, actions, revision, expiresAt: null, updatedAt: PAST, revokedAt }, revision - 1, bootstrapped.principalId)).toBe(true);
+    delegate(registrationA, ["projects:read", "claims:manage"], 1);
+    delegate(registrationB, ["projects:read"], 1);
+    delegate(registrationB, ["projects:read"], 2, PAST);
+    const scopedToken = randomUUID(), scopedBearer = `wts_${scopedToken}_${randomBytes(32).toString("hex")}`;
+    store.issueScopedCredential({ id: scopedToken, principalId: agent, kind: "agent_token", label: "scoped", tokenPrefix: `wts_${scopedToken}`, verifierHash: sha(scopedBearer),
+      status: "active", expiresAt: null, createdAt: PAST, revokedAt: null, lastUsedAt: null }, [{ credentialId: scopedToken, projectId: registrationA, actions: ["projects:read"], createdAt: PAST }], bootstrapped.principalId);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationA }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", PAST);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 }, "fixture", EARLIER);
     store.runtimeMemberships().saveRuntimeMembership({ principalId: "human-a", scope: { kind: "runtime-project", id: registrationB }, expectedRevision: 1 }, "fixture", PAST);

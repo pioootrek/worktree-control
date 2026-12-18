@@ -11,6 +11,8 @@ import { createControllerBackup, restoreControllerBackup } from "@/server/contro
 import { finishBackupHandoff } from "@/server/modules/backups";
 import { IdentityService } from "@/server/modules/identity";
 import { leaseTokenHash } from "@/server/modules/lifecycle";
+import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
+import type { RuntimeCredentialScope } from "@/shared/contracts/runtime-access";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
@@ -107,10 +109,18 @@ describe("runtime access migration 36", () => {
   it("restores scope rows without reviving the credentials a full restore revokes", async () => {
     const f = fixture();
     const backup = join(f.root, "backup");
-    let scopedToken = "";
+    let scopedToken = "", sponsorId = "", scopes: RuntimeCredentialScope[] = [];
     try {
-      f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 }, f.owner);
-      scopedToken = f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] }, f.owner).token;
+      // No product path issues a delegation or a scoped credential since D3-1a (the runtime administration refuses every
+      // caller, the installation included) and no owner exists from step 57: these are synthetic rows written through the
+      // store's compare-and-swap and scoped issuance writers, sponsored by an active human account.
+      const authority = syntheticRuntimeAuthority(f.store);
+      sponsorId = authority.sponsor.id;
+      authority.delegate({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 });
+      const issued = authority.issue({ principalId: f.agent.id, label: "scoped", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] });
+      scopedToken = issued.token; scopes = issued.scopes;
+      // Positive control: before the backup the credential authenticates and its scope authorizes, so the denials below come from the restore.
+      expect(() => f.identity.authorizeRuntime(f.identity.authenticateBearer(scopedToken), f.project.id, "projects:read")).not.toThrow();
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");
@@ -120,11 +130,11 @@ describe("runtime access migration 36", () => {
     try {
       expect(()=>finishBackupHandoff(path, { authentication: restored.getAuthenticationPolicy() } as unknown as Parameters<typeof finishBackupHandoff>[1], restored)).toThrow(/security_fence/);
       const identity = new IdentityService(restored, undefined, undefined, undefined, undefined, restored);
-      expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)?.actions).toEqual(["projects:read"]);
+      expect(restored.getRuntimeDelegation(f.agent.id, f.project.id)).toMatchObject({ sponsorId, actions: ["projects:read"] });
       expect(() => identity.authenticateBearer(scopedToken)).toThrow();
       // Even a forged actor for the surviving scope row is denied: its credential is revoked.
       const credentialId = scopedToken.split("_")[1]!;
-      expect(restored.listRuntimeCredentialScopes(credentialId)).toHaveLength(1);
+      expect(restored.listRuntimeCredentialScopes(credentialId)).toEqual(scopes);
       expect(() => identity.authorizeRuntime({ principalId: f.agent.id, principalKind: "agent", credentialId, authenticationMethod: "agent_token" },
         f.project.id, "projects:read")).toThrow();
     } finally { restored.close(); }

@@ -1,17 +1,19 @@
 // test-tier: heavy (durable SQLite migrations)
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
-import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
+import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, seedLegacyOwner } from "./fixtures/legacy-identity";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { rewindHumanRuntime } from "./fixtures/schema-rewind";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
-import { IdentityService } from "@/server/modules/identity";
+import { syntheticRuntimeAuthority } from "@/server/scoped-runtime-authority-fixture";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
+import { RuntimeAccessQueries } from "./runtime-access-queries";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
@@ -19,36 +21,66 @@ import { testRunRequesterChecksum, testRunRequesterMigration } from "./test-run-
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function fixture() {
+/** A store at the current schema with an agent (seeded as the retired writer left it), a registration and an unsaved run. */
+function base() {
   const root = mkdtempSync(join(tmpdir(), "test-requester-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
-  // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
-  const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
-  const owner = LEGACY_INSTALLATION_ACTOR;
-  const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), owner.principalId) };
+  const agent = { id: seedLegacyAgent(ownedFixtureDatabase(store), LEGACY_INSTALLATION_ACTOR.principalId) };
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3700, executable: "pnpm", args: [] });
-  identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions: ["projects:read"], expectedRevision: 0 }, owner);
-  const issued = identity.issueRuntimeCredential({ principalId: agent.id, label: "old", projects: [{ projectId: project.id, actions: ["projects:read"] }] }, owner);
   const run: TestRun = { id: "run", projectId: project.id, worktreePath: "/code/kept", worktreeHead: "a", worktreeBranch: "main", worktreeDirty: false,
     presetId: "node:test", presetName: "test", adapter: "node", actor: "agent:mcp:original", phase: "passed", queuePosition: null,
     executable: "pnpm", args: ["test"], cwd: "/code/kept", queuedAt: new Date().toISOString(), startedAt: null, finishedAt: null,
     exitCode: 0, signal: null, error: null, logs: [], environmentMode: "clean", environmentProfile: "unit", inheritedServerProfile: null,
     environmentVariableNames: [], source: legacySourceEvidence() };
-  const requester = { principalId: agent.id, credentialId: issued.credential.id, projectId: project.id, sessionOwner: run.actor, reservationId: null, leaseTokenHash: null };
-  return { root, path, store, identity, issued, run, requester };
+  return { root, path, store, agent, project, run };
+}
+
+/**
+ * At the current schema, the agent's delegation and scoped credential, and the
+ * test requester bound to that credential. No product path issues them since
+ * D3-1a (the runtime administration refuses every caller, the installation
+ * included) and no owner can exist from step 57, so they are synthetic rows
+ * written through the store's compare-and-swap and scoped issuance writers,
+ * sponsored by an active human account.
+ */
+function fixture() {
+  const f = base(), authority = syntheticRuntimeAuthority(f.store);
+  authority.delegate({ principalId: f.agent.id, projectId: f.project.id, actions: ["projects:read"], expectedRevision: 0 });
+  const issued = authority.issue({ principalId: f.agent.id, label: "old", projects: [{ projectId: f.project.id, actions: ["projects:read"] }] });
+  const requester = { principalId: f.agent.id, credentialId: issued.credential.id, projectId: f.project.id, sessionOwner: f.run.actor, reservationId: null, leaseTokenHash: null };
+  return { ...f, issued, requester };
+}
+
+/**
+ * On an image rewound below step 57: the owner and its session (the test-only
+ * legacy seed), then the delegation the owner sponsored and the scoped
+ * credential it issued, through the store's own runtime writers on the
+ * fixture's connection, with the owner as sponsor and author, as the builds
+ * before step 44 wrote them.
+ */
+function ownerSponsoredRuntime(database: ReturnType<typeof unmanagedFixtureDatabase>, agentId: string, projectId: string): void {
+  const owner = seedLegacyOwner(database), runtime = new RuntimeAccessQueries(database), at = new Date().toISOString();
+  expect(runtime.saveRuntimeDelegation({ principalId: agentId, projectId, sponsorId: owner.principalId, actions: ["projects:read"], revision: 1, expiresAt: null, updatedAt: at, revokedAt: null },
+    0, owner.principalId)).toBe(true);
+  const credentialId = randomUUID(), token = `wts_${credentialId}_${randomBytes(32).toString("hex")}`;
+  runtime.issueScopedCredential({ id: credentialId, principalId: agentId, kind: "agent_token", label: "old", tokenPrefix: `wts_${credentialId}`,
+    verifierHash: createHash("sha256").update(token, "utf8").digest("hex"), status: "active", expiresAt: null, createdAt: at, revokedAt: null, lastUsedAt: null },
+    [{ credentialId, projectId, actions: ["projects:read"], createdAt: at }], owner.principalId);
 }
 
 describe("test requester migration 44", () => {
   it("adds only an empty table after schema 43, rolls back together, and never backfills old jobs or ceilings", () => {
-    const f = fixture(); f.store.saveTestRun(f.run, "kept"); f.store.close();
+    const f = base(); f.store.saveTestRun(f.run, "kept"); f.store.close();
     const db = unmanagedFixtureDatabase(f.path);
     try {
       rewindHumanRuntime(db);
       db.exec("DROP TABLE runtime_human_memberships; DELETE FROM schema_migrations WHERE version=45; DROP TABLE test_run_requesters; DELETE FROM schema_migrations WHERE version=44");
       expect(inspectSchema(db).version).toBe(43);
+      ownerSponsoredRuntime(db, f.agent.id, f.project.id);
       const run = db.prepare("SELECT * FROM test_runs").all();
       const scopes = db.prepare("SELECT * FROM runtime_credential_scopes").all();
+      expect(scopes).toHaveLength(1);
       const registry = db.prepare("SELECT * FROM schema_migrations").all();
       expect(() => initializeSchema(db, false, () => { throw new Error("rollback"); })).toThrow("rollback");
       expect(inspectSchema(db).version).toBe(43);
