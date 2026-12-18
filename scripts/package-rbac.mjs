@@ -233,8 +233,15 @@ async function faultedCommand(fault, args) {
   return { ...ended, stdout, stderr };
 }
 let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorker;
-/** The bounded combined output of the running controller (the last 64 KiB), for the token leak checks. */
-let controllerOutput = () => "";
+/**
+ * The controller's output is kept per stream and bounded: the last OUTPUT_WINDOW characters of stdout and of stderr.
+ * Every chunk is scanned whole, with the last OUTPUT_CARRY characters of the same stream before it, so a value split
+ * across chunks is found and nothing is skipped when a chunk is larger than the window. Every needle (a delivered token
+ * is 105 characters, its secret part 64) is far shorter than the carry. The output is never printed.
+ */
+const OUTPUT_WINDOW = 65536, OUTPUT_CARRY = 4096;
+/** Whether the latest controller's retained stdout or stderr window holds `needle`. */
+let controllerOutputHolds = () => false;
 /**
  * D3-1c: every agent token account.token_issue delivered, and its 64-hex secret part. None may reach the controller's
  * output, the database (or a copy of it), a retained record, an audit row or the report.
@@ -271,16 +278,25 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
   const args = ["start", ...directoryArgs, ...workerArgs, "--service-mode", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort),
     "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
   const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-  controller = child; children.add(child); let output = "";
-  // Every chunk is checked against the delivered agent tokens while it is inside the bounded window, so a token the
-  // controller writes is noticed even after the window has moved on.
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => {
-    output = (output + chunk).slice(-65536);
-    for (const needle of tokenNeedles) if (output.includes(needle)) controllerTokenLeak = true;
-  });
-  controllerOutput = () => output;
+  controller = child; children.add(child);
+  // Each stream is scanned on its own: every byte of every chunk, against the delivered agent tokens and the fixture
+  // credentials known at that moment. A token delivered later is checked against the retained windows by delivered().
+  const tails = { stdout: "", stderr: "" };
+  let credentialSeen = false;
+  for (const name of ["stdout", "stderr"]) {
+    child[name].setEncoding("utf8");
+    child[name].on("data", chunk => {
+      const scanned = tails[name].slice(-OUTPUT_CARRY) + chunk;
+      tails[name] = (tails[name] + chunk).slice(-OUTPUT_WINDOW);
+      for (const needle of tokenNeedles) if (scanned.includes(needle)) controllerTokenLeak = true;
+      for (const value of secretValues) if (scanned.includes(value)) credentialSeen = true;
+    });
+  }
+  const holds = needle => tails.stdout.includes(needle) || tails.stderr.includes(needle);
+  controllerOutputHolds = holds;
   await wait(async () => { assert.equal(child.exitCode, null, "Packaged controller exited before readiness."); try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
-  for (const value of secretValues) assert(!output.includes(value), "No fixture credentials in controller output.");
+  assert(!credentialSeen, "No fixture credentials in controller output.");
+  for (const value of secretValues) assert(!holds(value), "No fixture credentials in controller output.");
 }
 /** Gate module evaluation on stdin EOF so the parent closes the pipe before the CLI can write.
  * The real packaged entry point and native descriptors are used, with a 15s process deadline.
@@ -1135,6 +1151,8 @@ function delivered(value, accountId, expiresAt = null) {
   assert.equal(value.accountId, accountId); assert.match(value.tokenId, UUID, "The token ID is a lowercase UUID."); assert.equal(value.expiresAt, expiresAt);
   assert.match(value.token, new RegExp(`^wts_${value.tokenId}_[0-9a-f]{64}$`), "The token is wts_<token ID>_<64 lowercase hex>.");
   secretValues.add(value.token); tokenNeedles.add(value.token); tokenNeedles.add(value.token.slice(-64));
+  // The controller may have written the token before it became a needle: its retained output is checked now.
+  if (controllerOutputHolds(value.token) || controllerOutputHolds(value.token.slice(-64))) controllerTokenLeak = true;
   const issued = { id: value.tokenId, token: value.token, receipt: { accountId, tokenId: value.tokenId, expiresAt } };
   issuedTokens.push(issued); return issued;
 }
@@ -1187,7 +1205,7 @@ async function assertNoTokenLeak(label) {
   const rows = observe(db => JSON.stringify([db.prepare("SELECT * FROM operation_idempotency").all(), db.prepare("SELECT * FROM controller_audit_events").all()]));
   for (const needle of tokenNeedles) assert(!rows.includes(needle), `${label}: no retained record or audit row holds a delivered token`);
   assert(!controllerTokenLeak, `${label}: the controller wrote no delivered token`);
-  for (const needle of tokenNeedles) assert(!controllerOutput().includes(needle), `${label}: the controller's output holds no delivered token`);
+  for (const needle of tokenNeedles) assert(!controllerOutputHolds(needle), `${label}: the controller's output holds no delivered token`);
   tokenEvidence.leaks.push({ label, tokens: issuedTokens.length, places: ["state.sqlite3", "state.sqlite3-wal", "database copy", "operation_idempotency", "controller_audit_events", "controller output"], found: 0 });
 }
 /**
@@ -2743,14 +2761,17 @@ try {
    * account.token_issue above) authenticates on the legacy MCP endpoint in token mode and confers nothing there: the
    * legacy re-grant (identity grant-knowledge) is removed in D3-1b, and authority comes back only through role.grant.
    * The read answers "read", or the code of the product's tool-level refusal; a failed connection, a protocol error or a
-   * rejected call is not a denial and fails the step.
+   * rejected call is not a denial and fails the step. The restore lanes use the same check on the restored task.
    */
+  const assertKnowledgeForbidden = async (token, message) => {
+    const client = await connect(token);
+    const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+    assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", message);
+  };
   if (!fresh) await step("upgraded-agent-account-token-denied-without-grant", async () => {
     await start();
     try {
-      const client = await connect(renewed.token);
-      const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-      assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", "A new credential without a new grant must be refused by Knowledge authorization.");
+      await assertKnowledgeForbidden(renewed.token, "A new credential without a new grant must be refused by Knowledge authorization.");
     } finally { await stop(); }
     currentAgentCredential = renewed;
   });
@@ -3068,10 +3089,10 @@ try {
         });
         const freshToken = await json(currentCli, ["auth", "token", "generate"]);
         /**
-         * D3-1c removed the token-mode agent issuer (rows 11.8 and 11.10): the restored lane, in token mode, can issue no
-         * agent token at all (account.token_issue is better-auth only, and identity issue-agent-token is gone). The
-         * restore's grant and credential reset is therefore shown on the rows: the old agent holds no active credential,
-         * no live legacy grant and no account grant, and every earlier token is refused below.
+         * D3-1c removed the token-mode agent issuer (rows 11.8 and 11.10): in token mode no agent token is issued
+         * (account.token_issue is better-auth only, and identity issue-agent-token is gone). The restore's grant and
+         * credential reset is first shown on the rows: the old agent holds no active credential, no live legacy grant and
+         * no account grant, and every earlier token is refused below. The renewed agent comes after, the supported way.
          */
         assert.deepEqual(await refusal(currentCli, ["account", "token-issue", oldAgent.id]), accountsNotEnabled("account.token_issue"), "No agent token is issued in token mode.");
         const removedIssuer = await command(currentCli, ["identity", "issue-agent-token", "--principal-id", oldAgent.id, "--label", "after protected restore"], { WORKTREE_CONTROL_TOKEN: freshToken.token });
@@ -3092,9 +3113,6 @@ try {
         }
         const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
-        tokenEvidence.restored ??= [];
-        tokenEvidence.restored.push({ label, tokenModeIssue: "accounts_not_enabled", legacyIssuer: "unknown identity command", activeCredentials: 0, liveLegacyGrants: 0, roles: 0,
-          earlierTokensRefused: true, renewedAgentKnowledgeRead: "not exercised: no supported token-mode issuer remains (D3-1c)" });
         const installed = await connect(freshToken.token);
         const restoredTask = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
         assert(!restoredTask.isError, "The new installation token must read the restored task.");
@@ -3104,6 +3122,72 @@ try {
         await operations.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${freshToken.token}` } } }));
         await repositoryReads(`${label}-restore/mcp/token`, toolRead(operations), true);
         await stop();
+        /**
+         * D3-1c, the renewed agent on the restored data, with the controller stopped. The operator makes the real
+         * provider ready on these directories: the existing installation keeps its protected authentication-provider.json
+         * (a database restore neither brings nor removes it), the empty installation has none and is configured with a
+         * generated signing secret. The operator selects better-auth, issues the restored agent one token with
+         * account.token_issue under the controller lock and selects token mode again. The token authenticates on the
+         * legacy MCP endpoint and confers nothing on the restored task (the check of
+         * upgraded-agent-account-token-denied-without-grant). The operator then revokes it with account.token_revoke, so no
+         * live token remains. No grant, role, principal or earlier credential changes, every earlier token stays refused,
+         * the new installation token keeps its access, and no delivered token leaks.
+         */
+        const lock = { actor: OPERATOR, method: "local_lock" };
+        const providerConfiguration = (await json(currentCli, ["auth", "provider", "status"])).configuration;
+        assert.equal(providerConfiguration, label === "existing-installation" ? "valid" : "missing", "A database restore neither brings nor removes the provider configuration.");
+        if (providerConfiguration === "missing") {
+          await json(currentCli, ["auth", "provider", "configure", "--input-stdin"], {}, { module: entry, origin, signingSecret: { kind: "generate" } });
+          assert.equal((await json(currentCli, ["auth", "provider", "status"])).configuration, "valid", "The generated configuration is valid.");
+        }
+        const authorityBefore = authorityState();
+        await json(currentCli, ["auth", "mode", "set", "better-auth"]);
+        const restoredToken = delivered(await json(currentCli, ["account", "token-issue", oldAgent.id, "--label", "after protected restore"]), oldAgent.id);
+        assert.deepEqual(activeCredentials(oldAgent.id), [restoredToken.id], "The restored agent holds exactly its new token.");
+        assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "active"));
+        assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, restoredToken.id, 0)], "The restore's upgrade had revoked every earlier token: the issue replaced none.");
+        await json(currentCli, ["auth", "mode", "set", "token"]);
+        await start();
+        try {
+          await assertKnowledgeForbidden(restoredToken.token, "A renewed agent credential gains no Knowledge access from the restore.");
+        } finally { await stop(); }
+        await json(currentCli, ["auth", "mode", "set", "better-auth"]);
+        assert.deepEqual(await json(currentCli, ["account", "token-revoke", oldAgent.id, restoredToken.id]), { accountId: oldAgent.id, tokenId: restoredToken.id, changed: true });
+        assert.deepEqual((await tokenSummaries(oldAgent.id)).find(entry => entry.tokenId === restoredToken.id), tokenSummary(restoredToken.id, "after protected restore", "revoked"));
+        assert.deepEqual(tokenAudit(oldAgent.id), [tokenIssued(lock, restoredToken.id, 0), tokenRevoked(lock, restoredToken.id)], "One audit row per change.");
+        await json(currentCli, ["auth", "mode", "set", "token"]);
+        assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, "token", "The restored installation is back in token mode.");
+        assert.deepEqual(activeCredentials(oldAgent.id), [], "No live token remains.");
+        // The authentication settings row changes with the two mode selections; everything else is compared.
+        const withoutSettings = value => { const copy = { ...value }; delete copy.settings; return copy; };
+        const authorityKept = withoutSettings(authorityBefore), authorityNow = withoutSettings(authorityState());
+        assert.deepEqual(authorityNow.credentials.filter(row => row.id === restoredToken.id).map(row => row.status), ["revoked"]);
+        assert.deepEqual({ ...authorityNow, credentials: authorityNow.credentials.filter(row => row.id !== restoredToken.id) }, authorityKept,
+          "No principal, grant, role or earlier credential changed: only the new token was added, and it is revoked.");
+        await start();
+        try {
+          await credentialRejected(endpoint + "/api/dashboard", restoredToken.token); await credentialRejected(mcpURL, restoredToken.token);
+          await knowledgeCredentialRejected(restoredToken.token, knowledge.id);
+          for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
+            currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
+            for (const url of [endpoint + "/api/dashboard", mcpURL]) {
+              const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+              await denied.arrayBuffer(); assert.equal(denied.status, 401, "No earlier token comes back after the renewal and its revoke.");
+            }
+          }
+          const kept = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
+          await kept.arrayBuffer(); assert.equal(kept.status, 200, "The new installation token keeps its access.");
+          const reread = await (await connect(freshToken.token)).callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
+          assert(!reread.isError, "The new installation token still reads the restored task.");
+        } finally { await stop(); }
+        await assertNoTokenLeak(`${label} restore`);
+        tokenEvidence.restored ??= [];
+        tokenEvidence.restored.push({ label, tokenModeIssue: "accounts_not_enabled", legacyIssuer: "unknown identity command", activeCredentials: 0, liveLegacyGrants: 0, roles: 0,
+          earlierTokensRefused: true,
+          provider: providerConfiguration === "missing" ? "configured offline with a generated signing secret" : "kept: the restore left authentication-provider.json as it was",
+          renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth, then token mode again)",
+            authenticated: "legacy MCP connection in token mode", revokedBy: "operator/local_lock (account.token_revoke)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
+          renewedAgentKnowledgeRead: "knowledge_forbidden", authorityUnchanged: true, installationTokenKept: true });
       });
     };
     await restoreAndResume("existing-installation");
@@ -3151,7 +3235,11 @@ try {
   assert.equal(tokenEvidence.seeding.lane, fresh ? "fresh" : "upgraded");
   assert.deepEqual(tokenEvidence.offline.map(entry => entry.mode), ["better-auth"], "The offline token refusals ran under the lock in better-auth mode.");
   assert(tokenEvidence.leaks.length >= 1 && tokenEvidence.leaks.every(entry => entry.found === 0));
-  if (oldBackup) assert.deepEqual(tokenEvidence.restored?.map(entry => entry.label), ["existing-installation", "empty-installation"]);
+  if (oldBackup) {
+    assert.deepEqual(tokenEvidence.restored?.map(entry => entry.label), ["existing-installation", "empty-installation"]);
+    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.renewedAgentKnowledgeRead, entry.renewed.liveTokensAfterRevoke]), [["knowledge_forbidden", 0], ["knowledge_forbidden", 0]]);
+    assert.equal(new Set(tokenEvidence.restored.map(entry => entry.renewed.tokenId)).size, 2, "Each restore lane issued its own token.");
+  }
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
   }
