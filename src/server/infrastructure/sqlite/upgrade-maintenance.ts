@@ -165,8 +165,8 @@ function checkpoint(database: Database.Database): { installation: string; epoch:
  * on the database: nothing is recovered or normalised. An unfinished restore is
  * refused as `fenced`; `auth fence inspect` completes it (its ordinary ownership
  * recovers the restore) and reports the preflight for the resume that follows.
- * From target 57, step 57's `owner continuity` invariant refusing this opening
- * is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
+ * From target 57, step 57's `owner continuity` or `owner session` invariant
+ * refusing this opening is {@link UpgradeOwnerContinuityOpeningError}; every other failure of the
  * opening, and every later one, is as it was. The caller releases.
  */
 function ownership(paths: AppPaths, target: number): { lock: ControllerLock; owner: OwnedSqliteDatabase } {

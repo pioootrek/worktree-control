@@ -115,9 +115,10 @@ export class SecurityFenceOwnerContinuityError extends SecurityFenceError {
 /**
  * From target 57, `auth fence inspect`, `establish` or `resume` refused
  * because the maintenance's own opening of the database threw step 57's typed
- * `owner continuity` invariant (`OwnerContinuityInvariantError`), before any
- * status, backup, witness or write: nothing of this run is published or
- * committed. The public code stays `security_fence_pending`, with
+ * `owner continuity` or `owner session` invariant
+ * (`OwnerContinuityInvariantError`), before any status, backup, witness or
+ * write of the requested action; its ordinary ownership may already have
+ * completed an interrupted restore or adjusted file modes. The public code stays `security_fence_pending`, with
  * {@link OWNER_CONTINUITY_OPENING_GUIDANCE} in place of the generic text that
  * sends the operator to `auth fence inspect`, which opens the database the
  * same way. The invariant stays the `cause`. Nothing else throws it.
@@ -131,8 +132,8 @@ export class SecurityFenceOwnerContinuityOpeningError extends SecurityFenceError
 }
 /**
  * The error the fence maintenance throws when its own opening of the database
- * failed with `error`: from target 57, step 57's typed `owner continuity`
- * invariant becomes {@link SecurityFenceOwnerContinuityOpeningError}; any
+ * failed with `error`: from target 57, step 57's typed `owner continuity` or
+ * `owner session` invariant becomes {@link SecurityFenceOwnerContinuityOpeningError}; any
  * other error, and any error below 57, is returned unchanged. Only the
  * maintenance's opening calls it, so no later failure is classified here.
  */

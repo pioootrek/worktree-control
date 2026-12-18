@@ -32,8 +32,8 @@ function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; wit
  * the database: the public code (`security_fence_recovery_required`) and
  * shape are unchanged, with the owner continuity guidance in place of the
  * generic "use auth fence inspect", which would lead back to the same
- * refusal. Likewise, when step 57's `owner continuity` invariant refuses the
- * opening of any fence command (inspect included), the public code stays
+ * refusal. Likewise, when step 57's `owner continuity` or `owner session`
+ * invariant refuses the opening of any fence command (inspect included), the public code stays
  * `security_fence_pending` with the opening's guidance. Every other error is
  * as it was.
  */

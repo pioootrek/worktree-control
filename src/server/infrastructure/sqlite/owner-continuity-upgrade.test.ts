@@ -668,9 +668,11 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
   }, CYCLE);
 });
 
-describe("a converted 57 whose continuity members no longer match the record", () => {
+describe("a converted 57 whose continuity members no longer match the record, or whose retired owner session is usable again", () => {
   /** The refusal of the opening's own validation (`validateDatabase`), not a classification by either inspection. */
   const INVARIANT = "SQLite application invariant failed (owner continuity); startup stopped.";
+  /** The same refusal for a usable owner session, which validation checks before the members, so it also names a combined fault. */
+  const SESSION_INVARIANT = "SQLite application invariant failed (owner session); startup stopped.";
   /** What the CLI prints for the upgrade when that invariant refuses its opening: the generic code, the reviewed-migration guidance. */
   const UPGRADE_OPENING = { code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" };
   /** What the CLI prints for every fence command when that invariant refuses its opening. */
@@ -754,7 +756,7 @@ describe("a converted 57 whose continuity members no longer match the record", (
 
     // Controls. An error with the invariant's text that no opening typed, and the invariant itself outside an opening, keep the generic bodies.
     expect(upgradeErrorBody(new Error(INVARIANT))).toEqual(UPGRADE_FAILED);
-    expect(upgradeErrorBody(new OwnerContinuityInvariantError())).toEqual(UPGRADE_FAILED);
+    expect(upgradeErrorBody(new OwnerContinuityInvariantError("owner continuity"))).toEqual(UPGRADE_FAILED);
     expect(providerAdminErrorBody(new Error(INVARIANT))).toEqual({ code: "provider_failed", error: expect.any(String) });
     expect(providerAdminErrorBody(new SecurityFenceError("security_fence_pending"))).toEqual(FENCE_PENDING);
     expect(providerAdminErrorBody(new SecurityFenceError("security_fence_pending", true))).toEqual({ ...FENCE_PENDING, committed: true });
@@ -770,6 +772,84 @@ describe("a converted 57 whose continuity members no longer match the record", (
     expect(calls.count).toBe(0);
     expect(existsSync(directory)).toBe(false);
     expect({ evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), triggers: triggers(paths) }).toEqual(before);
+  }, CYCLE);
+
+  /** Rewrites past one guard trigger of step 57, which is then recreated exactly. */
+  const pastGuard = (paths: AppPaths, name: string, sql: string) => {
+    const guard = ownerContinuityTriggers.find(trigger => trigger.name === name)!;
+    rawWrite(paths, `DROP TRIGGER ${guard.name}; ${sql}; ${guard.sql};`);
+  };
+  it.each([
+    ["alone", false, null],
+    ["beside continuity members that no longer match the record", true, "record"],
+  ] as const)("a usable retired owner session %s: every offline command gives the reviewed-migration guidance, with no backup or write", async (_name, mismatch, reader) => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    write(paths, seed([{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }]));
+    await upgrade(paths);
+    // The valid control: current, trusted, every converted owner session revoked with a time.
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "current" });
+    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).toMatchObject({ trusted: true, schemaVersion: 57 });
+    expect(sessions(paths)).toEqual([
+      { id: "session-active", principal_id: "owner-1", status: "revoked", revoked: 1 },
+      { id: "session-revoked", principal_id: "owner-1", status: "revoked", revoked: 1 },
+    ]);
+    expect(raw(paths, database => thrown(() => validateDatabase(database, 57)))).toBe("admitted");
+    const schema = triggers(paths);
+
+    // The retired session made usable again past its guard; for the combined fault, one member removed past its own.
+    pastGuard(paths, "owner_continuity_credential_update", "UPDATE principal_credentials SET status='active',revoked_at=NULL WHERE id='session-active'");
+    if (mismatch) pastGuard(paths, "owner_continuity_member_delete", "DELETE FROM owner_continuity_members WHERE principal_id='owner-2'");
+    expect(sessions(paths)[0]).toEqual({ id: "session-active", principal_id: "owner-1", status: "active", revoked: 0 });
+    expect(continuity(paths).members).toEqual(mismatch ? [{ principal_id: "owner-1", source_status: "active" }]
+      : [{ principal_id: "owner-1", source_status: "active" }, { principal_id: "owner-2", source_status: "revoked" }]);
+    expect(triggers(paths)).toEqual(schema);
+    expect(raw(paths, database => inspectSchema(database).version)).toBe(57);
+    expect(raw(paths, database => database.pragma("integrity_check", { simple: true }))).toBe("ok");
+    expect(raw(paths, database => database.prepare("PRAGMA foreign_key_check").all())).toEqual([]);
+    // The reader sees only the members; validation names the owner session first, with its exact text, typed.
+    expect(raw(paths, ownerContinuityFailure)).toBe(reader);
+    const validated = raw(paths, database => thrown(() => validateDatabase(database, 57))) as Error;
+    expect(validated).toBeInstanceOf(OwnerContinuityInvariantError);
+    expect(validated.name).toBe("Error");
+    expect(validated.message).toBe(SESSION_INVARIANT);
+    for (const options of [{ inspectOnly: true }, undefined]) {
+      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 57, options));
+      expect(opened).toBeInstanceOf(OwnerContinuityInvariantError);
+      expect(opened.message).toBe(SESSION_INVARIANT);
+    }
+    const before = { evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), sessions: sessions(paths), triggers: triggers(paths) };
+
+    const inspected = await failure<Error>(() => inspectSqliteUpgrade(paths));
+    expect(inspected).toBeInstanceOf(UpgradeOwnerContinuityOpeningError);
+    expect(inspected.message).toBe(SESSION_INVARIANT);
+    expect((inspected as { cause?: unknown }).cause).toBeInstanceOf(OwnerContinuityInvariantError);
+    for (const key of ["code", "state", "nextStep", "committed", "plan", "planHash"]) expect(inspected).not.toHaveProperty(key);
+    const fenced = await failure<SecurityFenceError>(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF));
+    expect(fenced).toBeInstanceOf(SecurityFenceOwnerContinuityOpeningError);
+    expect(fenced).toMatchObject({ code: "security_fence_pending", committed: false, message: `security_fence_pending: ${OWNER_CONTINUITY_OPENING_GUIDANCE}` });
+    expect((fenced as { cause?: unknown }).cause).toBeInstanceOf(OwnerContinuityInvariantError);
+    for (const key of ["ownerContinuity", "trusted", "preflight", "witness"]) expect(fenced).not.toHaveProperty(key);
+
+    // The public bodies through the real runners, the same as for the record alone.
+    const directory = join(paths.dataDirectory, "..", "cli-backups");
+    expect(await upgradeRefusal(paths, "inspect")).toEqual(UPGRADE_OPENING);
+    expect(await upgradeRefusal(paths, "apply", "--expect", "a".repeat(64), "--backup-dir", directory)).toEqual(UPGRADE_OPENING);
+    expect(await fenceRefusal(paths, "inspect")).toEqual(FENCE_OPENING);
+    expect(await fenceRefusal(paths, "establish", "--expect", "a".repeat(64), "--backup-dir", directory)).toEqual(FENCE_OPENING);
+    expect(await fenceRefusal(paths, "resume", "--expect", "a".repeat(64), "--mode", "token")).toEqual(FENCE_OPENING);
+    for (const body of [UPGRADE_OPENING, FENCE_OPENING]) expect(JSON.stringify(body)).not.toMatch(/session-active|owner-[12]|wts_|SQLite/);
+
+    // Controls: the text untyped, the typed invariant outside an opening, and a lower target's refusal stay generic.
+    expect(upgradeErrorBody(new Error(SESSION_INVARIANT))).toEqual(UPGRADE_FAILED);
+    expect(upgradeErrorBody(new OwnerContinuityInvariantError("owner session"))).toEqual(UPGRADE_FAILED);
+    expect(providerAdminErrorBody(new Error(SESSION_INVARIANT))).toEqual({ code: "provider_failed", error: expect.any(String) });
+    expect(upgradeErrorBody(await failure<Error>(() => inspectSqliteUpgrade(paths, 56)))).toEqual(UPGRADE_FAILED);
+    expect(providerAdminErrorBody(await failure<SecurityFenceError>(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 56)))).toEqual(FENCE_PENDING);
+
+    expect(calls.count).toBe(0);
+    expect(existsSync(directory)).toBe(false);
+    expect({ evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), sessions: sessions(paths), triggers: triggers(paths) }).toEqual(before);
   }, CYCLE);
 });
 

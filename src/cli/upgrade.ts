@@ -114,9 +114,10 @@ export const UPGRADE_FAILED = Object.freeze({
 } as const);
 
 /**
- * The fixed body when step 57's `owner continuity` invariant refuses the
- * upgrade's own opening of the database ({@link UpgradeOwnerContinuityOpeningError}),
- * before anything is written: the same code as {@link UPGRADE_FAILED}, with
+ * The fixed body when step 57's `owner continuity` or `owner session`
+ * invariant refuses the upgrade's own opening of the database
+ * ({@link UpgradeOwnerContinuityOpeningError}), before any plan, backup,
+ * witness or write: the same code as {@link UPGRADE_FAILED}, with
  * the reviewed-migration guidance and next step in place of another `upgrade
  * inspect`, which would open the database and be refused the same way.
  */

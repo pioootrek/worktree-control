@@ -11,16 +11,19 @@ import { ownerContinuityViolation } from "./owner-continuity-migration";
 
 /** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
 const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
+/** Step 57's two owner rules, as `ownerContinuityViolation` names them. */
+export type OwnerContinuityInvariantRule = "owner continuity" | "owner session";
 /**
- * The refusal of step 57's `owner continuity` invariant (and only of that
- * rule): the same text and behaviour as every other invariant refusal, typed
- * so that the explicit offline commands can recognise it when their own
- * opening of the database throws it, before anything is published or
- * committed (`upgrade-maintenance.ts`, `security-maintenance.ts`). Every other
- * caller of {@link validateDatabase} receives it as the plain refusal it was.
+ * The refusal of one of step 57's owner rules, `owner continuity` or `owner
+ * session` (and only of those): the same text and behaviour as every other
+ * invariant refusal, typed so that the explicit offline commands can
+ * recognise it when their own opening of the database throws it, before the
+ * requested action's plan, backup, witness or commit (`upgrade-maintenance.ts`,
+ * `security-maintenance.ts`). Every other caller of {@link validateDatabase}
+ * receives it as the plain refusal it was.
  */
 export class OwnerContinuityInvariantError extends Error {
-  constructor() { super(invariantMessage("owner continuity")); }
+  constructor(rule: OwnerContinuityInvariantRule) { super(invariantMessage(rule)); }
 }
 
 export function validateDatabase(database: Database.Database, version: number): void {
@@ -73,7 +76,7 @@ export function validateDatabase(database: Database.Database, version: number): 
   if (version >= 57) {
     const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
     const rule = ownerContinuityViolation(database, marker);
-    if (rule === "owner continuity") throw new OwnerContinuityInvariantError();
+    if (rule === "owner continuity" || rule === "owner session") throw new OwnerContinuityInvariantError(rule);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (

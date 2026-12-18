@@ -195,9 +195,9 @@ function* maintenance(paths: AppPaths, command: SecurityMaintenanceCommand, hand
   let committed = false;
   let receipt: string | undefined;
   try {
-    // From target 57, step 57's `owner continuity` invariant refusing this opening (and only that, only
-    // here, before anything of this run is published or committed) names its own guidance; every other
-    // failure of the opening, and every later one, is reported as before.
+    // From target 57, step 57's `owner continuity` or `owner session` invariant refusing this opening
+    // (and only those, only here, before the requested action's status, backup, witness or write) names
+    // its own guidance; every other failure of the opening, and every later one, is reported as before.
     try { owner = new OwnedSqliteDatabase(paths.databasePath, false, version); } catch (error) { throw ownerContinuityOpeningFailure(error, version); }
     const databasePath = owner.canonicalPath;
     const status = SecurityFence.preflight(databasePath, owner.database, owner.inspection.version);

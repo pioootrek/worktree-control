@@ -28,7 +28,9 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * and inspecting, establishing or resuming again changes nothing. A database
  * already at schema 57 whose record does not match never reaches that
  * classification: opening it runs `validateDatabase`, whose `owner continuity`
- * invariant refuses it first. The upgrade reports that opening refusal as
+ * invariant refuses it first, as its `owner session` invariant refuses a
+ * converted database whose retired owner session is usable again (that rule
+ * comes first when both are broken). The upgrade reports either opening refusal as
  * `upgrade_failed` with this step, the fence as `security_fence_pending`, both
  * with {@link OWNER_CONTINUITY_OPENING_GUIDANCE}.
  */
@@ -56,18 +58,23 @@ export const OWNER_CONTINUITY_NEXT_STEP: UpgradeNextStep = "resolve the owner co
  * The public guidance, fixed text with no stored value, when the opening of an
  * explicit offline command (`upgrade inspect` and `apply`, `auth fence
  * inspect`, `establish` and `resume`) is refused by step 57's `owner
- * continuity` invariant, before anything is published or committed. The
- * upgrade prints it as `upgrade_failed` with {@link OWNER_CONTINUITY_NEXT_STEP},
- * the fence as `security_fence_pending`. It names no command to run again:
- * every one of them opens the database the same way and is refused the same way.
+ * continuity` or `owner session` invariant, alone or together, before the
+ * upgrade or fence action itself runs: no plan, backup, witness or commit of
+ * it. It promises no more than that: the fence maintenance's ordinary
+ * ownership may already have completed an interrupted restore or adjusted
+ * file modes. The upgrade prints it as `upgrade_failed` with
+ * {@link OWNER_CONTINUITY_NEXT_STEP}, the fence as `security_fence_pending`.
+ * It names no command to run again: every one of them opens the database the
+ * same way and is refused the same way.
  */
-export const OWNER_CONTINUITY_OPENING_GUIDANCE = "The database fails its owner continuity invariant when it is opened: the owner continuity record "
-  + "is missing or does not match the converted owner accounts, and no offline command can read the database past it. Nothing was changed. "
+export const OWNER_CONTINUITY_OPENING_GUIDANCE = "The database fails an owner continuity invariant when it is opened: the owner continuity record "
+  + "is missing or does not match the converted owner accounts, or a retired owner session is usable again, and no offline command can read "
+  + "the database past that refusal. The requested upgrade or fence action did not proceed. "
   + "Keep the database, its witness and backups; resolve the owner continuity failure through a reviewed migration.";
 /**
  * The upgrade's ownership (`upgrade inspect` and `apply`) refused because its
  * inspection-only opening, from target 57, threw step 57's typed `owner
- * continuity` invariant (`OwnerContinuityInvariantError`): before any plan,
+ * continuity` or `owner session` invariant (`OwnerContinuityInvariantError`): before any plan,
  * backup, witness or write. The message is that invariant's exact text, and
  * the invariant stays the `cause`; the CLI prints `upgrade_failed` with
  * {@link OWNER_CONTINUITY_OPENING_GUIDANCE}. Nothing else throws it.

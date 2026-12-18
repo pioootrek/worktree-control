@@ -268,9 +268,10 @@ describe("upgrade CLI runner: error bodies", () => {
     expect(upgradeErrorBody(new ProviderAdminError("invalid_input"))).toEqual({ code: "invalid_input", error: "Invalid protected provider administration input." });
   });
 
-  it("gives only the opening's typed owner continuity refusal its reviewed-migration guidance, under the generic code", () => {
-    const invariant = new OwnerContinuityInvariantError();
-    expect(invariant.message).toBe("SQLite application invariant failed (owner continuity); startup stopped.");
+  it.each(["owner continuity", "owner session"] as const)("gives only the opening's typed %s refusal its reviewed-migration guidance, under the generic code", rule => {
+    const invariant = new OwnerContinuityInvariantError(rule);
+    expect(invariant.message).toBe(`SQLite application invariant failed (${rule}); startup stopped.`);
+    expect(invariant.name).toBe("Error");
     expect(upgradeErrorBody(new UpgradeOwnerContinuityOpeningError(invariant))).toEqual({
       code: "upgrade_failed", error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" });
     expect({ ...UPGRADE_OWNER_CONTINUITY_OPENING_FAILED }).toEqual({ code: UPGRADE_FAILED.code, error: OWNER_CONTINUITY_OPENING_GUIDANCE, nextStep: "resolve the owner continuity failure" });
@@ -278,6 +279,12 @@ describe("upgrade CLI runner: error bodies", () => {
     expect(upgradeErrorBody(invariant)).toEqual({ ...UPGRADE_FAILED });
     expect(upgradeErrorBody(new Error(invariant.message))).toEqual({ ...UPGRADE_FAILED });
     expect(upgradeErrorBody(Object.assign(new Error(invariant.message), { name: "UpgradeOwnerContinuityOpeningError" }))).toEqual({ ...UPGRADE_FAILED });
+  });
+
+  it("states that the requested action did not proceed instead of promising that nothing changed", () => {
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("The requested upgrade or fence action did not proceed.");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).toContain("a retired owner session is usable again");
+    expect(OWNER_CONTINUITY_OPENING_GUIDANCE).not.toMatch(/nothing was changed/i);
   });
 
   it("gives any other error a fixed body without its message", () => {
