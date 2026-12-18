@@ -33,6 +33,7 @@ import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } f
 import { createFencedDatabase, openStoreAt, openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
 import { upgradeFixture } from "./fixtures/protected-security";
 import { schemaTriggersAt } from "./security-coverage";
+import { orderedRows } from "./fixtures/exact-rows";
 
 vi.mock("node:fs", async original=>({...await original<typeof import("node:fs")>()}));
 vi.mock("./database-validation", async original=>({...await original<typeof import("./database-validation")>()}));
@@ -147,7 +148,7 @@ const RECOVERED_RUNS=[...history.slice(3).map(id=>({id,phase:"passed",queue_posi
 const RECOVERED_SUMMARIES=[{run_id:"queued-run",terminal:1},{run_id:"running-run",terminal:1}];
 const read=<T,>(paths:ReturnType<typeof resolveAppPaths>,operation:(db:Database.Database)=>T)=>{const db=unmanagedFixtureDatabase(paths.databasePath,{readonly:true});try{return operation(db);}finally{db.close();}};
 const all=(db:Database.Database)=>({catalogue:db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all(),
-  rows:Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as Array<{name:string}>).map(({name})=>[name,db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()]))});
+  rows:Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as Array<{name:string}>).map(({name})=>[name,orderedRows(db,name)]))});
 const has=(db:Database.Database,name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(name));
 /** Every observable quarantine effect, without timestamps, receipts and counters. */
 const quarantine=(db:Database.Database)=>({

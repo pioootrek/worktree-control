@@ -262,7 +262,7 @@ describe("ordinary admission at target 58", () => {
     const paths = fenced49(), path = canonical(paths);
     const connection = new Database(path, { readonly: true, fileMustExist: true });
     try {
-      for (const target of [48, 58]) expect(verdict(() => assertOrdinaryAdmission({ canonicalPath: path, database: connection, inspection: { version: 49, fresh: false } }, target)))
+      for (const target of [48, TARGET + 1]) expect(verdict(() => assertOrdinaryAdmission({ canonicalPath: path, database: connection, inspection: { version: 49, fresh: false } }, target)))
         .toEqual({ name: "Error", code: undefined, committed: false, message: "Unsupported schema target." });
     } finally { connection.close(); }
   });

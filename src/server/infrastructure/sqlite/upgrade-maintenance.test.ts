@@ -14,6 +14,7 @@ import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { AuthenticationService } from "../../modules/authentication";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { openStoreAt49, RELEASED_SCHEMA_VERSION } from "./fixtures/released-schema";
+import { orderedRows } from "./fixtures/exact-rows";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError } from "./owned-database";
 import { getOwnedRestoreStatus, restoreRoot } from "./restore-recovery";
@@ -52,7 +53,7 @@ const read = <T,>(paths: AppPaths, operation: (db: Database.Database) => T) => {
 const marker = (db: Database.Database) => db.prepare("SELECT 1 FROM sqlite_master WHERE name='upgrade_marker'").get()
   ? db.prepare("SELECT state,plan_hash FROM upgrade_marker").all() : "absent";
 const all = (db: Database.Database) => ({ catalogue: db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all(),
-  rows: Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").pluck().all() as string[]).map(name => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()])) });
+  rows: Object.fromEntries((db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").pluck().all() as string[]).map(name => [name, orderedRows(db, name)])) });
 /**
  * Names each generated value by its kind and order of first appearance, across
  * the database and the witness of one installation: the same value in two
