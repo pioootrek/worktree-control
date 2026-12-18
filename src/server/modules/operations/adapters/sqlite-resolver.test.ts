@@ -218,6 +218,8 @@ describe("SQLite resolver: projects", () => {
       // S2-1: step 56 rebuilds knowledge_history with its foreign key to the table, copying rows; it never writes a project.
       "src/server/infrastructure/sqlite/operator-principal-migration.ts",
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
+      // D3-1b: reads a project's status (`SELECT status`) for the stored facts of a project-scoped role change; it writes only account_grants and audit events.
+      "src/server/infrastructure/sqlite/role-administration-queries.ts",
       "src/server/infrastructure/sqlite/schema-inspection.ts",
       "src/server/infrastructure/sqlite/security-fence-migration.ts",
       "src/server/infrastructure/sqlite/security-maintenance.ts",

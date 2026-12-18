@@ -1,9 +1,10 @@
 import { AuthenticationService } from "../../../modules/authentication";
-import {
-  IdentityService, type AuthenticatedPrincipal, type CredentialAuthenticatedPrincipal, type KnowledgePermission, type KnowledgeProjectGrant,
-} from "../../../modules/identity";
-import { knowledgePermissions, type KnowledgeRoleBinding } from "@/shared/contracts/authorization";
+import { IdentityService, type CredentialAuthenticatedPrincipal, type KnowledgePermission } from "../../../modules/identity";
+import { legacyKnowledgeAccess, type LegacyKnowledgeAccess } from "../../../legacy-knowledge-access-fixture";
 import type { SqliteStateStore } from "../sqlite-state-store";
+
+/** Re-exported for the Knowledge and attachment fixtures; the writers live in the shared test-only fixture. */
+export { legacyKnowledgeAccess, type LegacyKnowledgeAccess };
 
 /**
  * Test-only identity for Knowledge and attachment fixtures at the current
@@ -35,68 +36,6 @@ export function tokenModeIdentity(
   const installation = authentication.authenticateInstallation(installationToken);
   if (!installation) throw new Error("The fixture database is not in token mode.");
   return { authentication, identity, installation, installationToken, legacy: legacyKnowledgeAccess(store, identity, installation, clock) };
-}
-
-type LegacyKnowledgeStore = Pick<SqliteStateStore,
-  "getPrincipal" | "getKnowledgeProject" | "getKnowledgeProjectGrant" | "saveKnowledgeProjectGrant" | "getKnowledgeRoleBinding" | "saveKnowledgeRoleBinding">;
-
-/**
- * Test-only writers for the legacy Knowledge grant and role rows, which the
- * legacy Knowledge consumers still read until D3-2. Their administration was
- * removed (D3-1b: `role.grant` and `role.revoke` replace it), so these write
- * through the store's own writers (each in its own transaction, with its audit
- * event), never raw SQL. They keep what the removed `IdentityService` writers
- * checked: the actor must be the current installation actor, decided by the
- * identity service itself on every call; a grant goes only to an active agent
- * on an active project, with known permissions and never `knowledge:approve`;
- * a revocation needs an active grant or the binding's current revision. The
- * actor's principal is the recorded author, as it was. They prove nothing
- * about how a grant is issued.
- */
-export interface LegacyKnowledgeAccess {
-  grant(principalId: string, projectId: string, permissions: readonly KnowledgePermission[]): KnowledgeProjectGrant;
-  revokeGrant(principalId: string, projectId: string): KnowledgeProjectGrant;
-  revokeRole(principalId: string, projectId: string, expectedRevision: number): KnowledgeRoleBinding;
-}
-
-export function legacyKnowledgeAccess(
-  store: LegacyKnowledgeStore,
-  identity: Pick<IdentityService, "requireOwnerSession">,
-  actor: AuthenticatedPrincipal,
-  clock: () => string = () => new Date().toISOString(),
-): LegacyKnowledgeAccess {
-  return {
-    grant(principalId, projectId, requested) {
-      identity.requireOwnerSession(actor);
-      const principal = store.getPrincipal(principalId);
-      const project = store.getKnowledgeProject(projectId);
-      const permissions = [...new Set(requested)].sort();
-      if (principal?.kind !== "agent" || principal.status !== "active") throw new Error("A synthetic grant goes to an active agent only.");
-      if (project?.status !== "active") throw new Error("A synthetic grant needs an active Knowledge project.");
-      if (!permissions.length || permissions.some(permission => !knowledgePermissions.includes(permission))) throw new Error("A synthetic grant needs known permissions.");
-      if (permissions.includes("knowledge:approve")) throw new Error("No agent can be granted knowledge:approve.");
-      const grant: KnowledgeProjectGrant = { principalId, projectId, permissions, revokedAt: null };
-      store.saveKnowledgeProjectGrant(grant, actor.principalId);
-      return grant;
-    },
-    revokeGrant(principalId, projectId) {
-      identity.requireOwnerSession(actor);
-      const current = store.getKnowledgeProjectGrant(principalId, projectId);
-      if (!current || current.revokedAt !== null) throw new Error("No active synthetic grant.");
-      const revoked = { ...current, revokedAt: clock() };
-      store.saveKnowledgeProjectGrant(revoked, actor.principalId);
-      return revoked;
-    },
-    revokeRole(principalId, projectId, expectedRevision) {
-      identity.requireOwnerSession(actor);
-      const current = store.getKnowledgeRoleBinding(principalId, projectId);
-      if (!current || current.revokedAt !== null || current.revision !== expectedRevision) throw new Error("Stale synthetic role revision.");
-      const now = clock();
-      const revoked = { ...current, revision: expectedRevision + 1, updatedAt: now, revokedAt: now };
-      if (!store.saveKnowledgeRoleBinding(revoked, expectedRevision, actor.principalId)) throw new Error("Stale synthetic role revision.");
-      return revoked;
-    },
-  };
 }
 
 export interface ScopedAgentInput {

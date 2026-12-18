@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { legacyKnowledgeAccess, type LegacyKnowledgeAccess } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
+import { legacyKnowledgeAccess, type LegacyKnowledgeAccess } from "@/server/legacy-knowledge-access-fixture";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPrincipal, type KnowledgePermission } from "@/server/modules/identity";
 
