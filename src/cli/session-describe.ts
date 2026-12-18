@@ -17,7 +17,7 @@ import {
   type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, projectPermissions, retryDispositions,
-  type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+  ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -667,6 +667,45 @@ export function parseRoleCommand(command: "role" | "admin-role", args: string[])
   };
 }
 
+/**
+ * Whether a socket reply answers exactly this request: a DTO the operation
+ * releases (shape and field validity, `isReleasedRoleResult`) that also
+ * matches what was asked. A released shape alone could be another request's
+ * answer, which must never be printed as this one's.
+ *
+ * - `role.list`: the requested project; at most the requested page size (the
+ *   operation's default when none was given); every ID after the requested
+ *   cursor; a non-null `nextCursor` only on a full page, naming its last ID.
+ * - A mutation: the requested account, the requested project and project role
+ *   (`role.*`) or no project and `admin` (`admin_role.*`), the requested
+ *   direction; `changed` with a nonzero revision other than the expected one,
+ *   unchanged with exactly the expected revision.
+ *
+ * The request values are compared as sent: on any value the operation would
+ * refuse, no 200 reply can match. A refusal is decoded separately, so the
+ * mode and invalid-input refusals keep their precedence.
+ */
+function answersRoleRequest(operation: RoleCommandOperation, input: Record<string, unknown>, value: unknown): boolean {
+  if (!isReleasedRoleResult(operation, value)) return false;
+  const answer = value as Record<string, unknown>;
+  if (operation === "role.list") {
+    const items = answer.items as ReadonlyArray<{ accountId: string }>;
+    const limit = input.limit === undefined ? ROLE_LIST_LIMIT : input.limit;
+    const cursor = input.cursor === undefined ? null : input.cursor;
+    if (answer.projectId !== input.projectId || typeof limit !== "number" || items.length > limit) return false;
+    // The released IDs are strictly ascending, so the first one decides.
+    if (cursor !== null && (typeof cursor !== "string" || (items.length > 0 && items[0]!.accountId <= cursor))) return false;
+    return answer.nextCursor === null || (items.length === limit && answer.nextCursor === items[items.length - 1]!.accountId);
+  }
+  const installationRole = operation === "admin_role.grant" || operation === "admin_role.revoke";
+  const grant = operation === "role.grant" || operation === "admin_role.grant";
+  if (answer.accountId !== input.accountId || answer.granted !== grant) return false;
+  if (installationRole ? answer.projectId !== null || answer.role !== "admin" : answer.projectId !== input.projectId || answer.role !== input.role) return false;
+  const expected = input.expectedRevision;
+  if (typeof expected !== "string") return false;
+  return answer.changed === true ? answer.revision !== expected && answer.revision !== "0" : answer.revision === expected;
+}
+
 /** Whether `args` (after `role` or `admin-role`) name a mutation, so its output reports a failed write as committed. */
 export function isRoleMutation(command: "role" | "admin-role", args: readonly string[]): boolean {
   return (command === "role" || command === "admin-role") && (args[0] === "grant" || args[0] === "revoke");
@@ -677,11 +716,14 @@ export function isRoleMutation(command: "role" | "admin-role", args: readonly st
  * `account`: the private socket while a controller owns the lock, otherwise
  * the offline store under the held lock. No credential is read, accepted or
  * sent. A socket reply is accepted only as exactly a DTO the operation
- * releases (the role projections' own validation) or an exact public error,
- * and is never echoed otherwise. Once a mutation was submitted to the socket,
- * a broken connection or a timeout is an unknown outcome and nothing falls
- * back to offline execution. Outside better-auth mode a valid request answers
- * `unavailable`/`accounts_not_enabled` on every path. Input and key refusals
+ * releases (the role projections' own validation) that answers this request
+ * (`answersRoleRequest`), or as an exact public error, and is never echoed
+ * otherwise: a wrong read answer is `admin_invalid_response`, a wrong write
+ * answer `admin_outcome_unknown`, and neither is retried. Once a mutation was
+ * submitted to the socket, a broken connection or a timeout is an unknown
+ * outcome and nothing falls back to offline execution. Outside better-auth
+ * mode a valid request answers `unavailable`/`accounts_not_enabled` on every
+ * path. Input and key refusals
  * come first in every mode: offline, where nothing is retained, a key is
  * refused as `idempotency_unavailable` before any effect.
  */
@@ -689,7 +731,7 @@ export async function runRoleCommand(command: "role" | "admin-role", args: strin
   const parsed = parseRoleCommand(command, args);
   const paths = resolveAppPaths(parsed.dataDir, parsed.stateDir);
   const { operation, input } = parsed;
-  const success: Validator = value => isReleasedRoleResult(operation, value);
+  const success: Validator = value => answersRoleRequest(operation, input, value);
   if (operation !== "role.list") {
     await runLockFirstMutation({ operation, input, key: parsed.idempotencyKey, success }, paths, output, socketTimeoutMs);
     return;

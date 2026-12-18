@@ -1509,6 +1509,83 @@ describe("role and admin-role CLI mount (D3-1b)", () => {
     expect(seen.opened).toHaveLength(0);
   });
 
+  it("a released socket reply that answers another request is never printed: reads are admin_invalid_response, writes an unknown outcome, each sent once", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    let next: { status: number; body: unknown } = { status: 200, body: {} };
+    let requests = 0;
+    const fake = createServer((request, response) => {
+      request.resume();
+      request.on("end", () => { requests++; response.writeHead(next.status, { "Content-Type": "application/json" }); response.end(JSON.stringify(next.body)); });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    const seen = observe();
+    const r1 = "0123456789abcdef0123456789abcdef", r2 = "fedcba9876543210fedcba9876543210";
+    const item = (accountId: string) => ({ accountId, kind: "agent", status: "active", roles: ["reader"] });
+    const page = (items: string[], nextCursor: string | null, projectId = "p") => ({ projectId, revision: r1, items: items.map(item), nextCursor });
+    const change = (fields: Record<string, unknown>) => ({ projectId: "p", accountId: "acc-1", role: "reader", granted: true, changed: true, revision: r2, ...fields });
+    const admin = (fields: Record<string, unknown>) => ({ projectId: null, accountId: "acc-1", role: "admin", granted: true, changed: true, revision: r2, ...fields });
+    const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+    const invalid = { category: "unavailable", reason: "admin_invalid_response" };
+    const grant = ["grant", "p", "acc-1", "reader", "--expected-revision", r1], revoke = ["revoke", "p", "acc-1", "reader", "--expected-revision", r1];
+    const adminGrant = ["grant", "acc-1", "--expected-revision", r1], adminRevoke = ["revoke", "acc-1", "--expected-revision", "0"];
+    // Every body has the released shape of some role operation; none answers the request it is sent for.
+    const cases: ReadonlyArray<[name: string, command: Command, args: string[], body: unknown, expected: Record<string, unknown>]> = [
+      ["a list of another project", "role", ["list", "p"], page(["acc-1"], null, "q"), invalid],
+      ["a list longer than the requested limit", "role", ["list", "p", "--limit", "1"], page(["acc-1", "acc-2"], null), invalid],
+      ["a list starting at the cursor", "role", ["list", "p", "--cursor", "acc-1"], page(["acc-1", "acc-2"], null), invalid],
+      ["a list starting before the cursor", "role", ["list", "p", "--cursor", "acc-2"], page(["acc-1", "acc-3"], null), invalid],
+      ["a next cursor on a page short of the requested limit", "role", ["list", "p", "--limit", "3"], page(["acc-1", "acc-2"], "acc-2"), invalid],
+      ["a next cursor on a page short of the default limit", "role", ["list", "p"], page(["acc-1", "acc-2"], "acc-2"), invalid],
+      ["a grant on another project", "role", grant, change({ projectId: "q" }), unknown],
+      ["a grant to another account", "role", grant, change({ accountId: "acc-2" }), unknown],
+      ["a grant of another role", "role", grant, change({ role: "operator" }), unknown],
+      ["a revoke answered as a grant", "role", revoke, change({}), unknown],
+      ["a grant answered as a revoke", "role", grant, change({ granted: false }), unknown],
+      ["a change that kept the expected revision", "role", grant, change({ revision: r1 }), unknown],
+      ["a change back to the zero revision", "role", revoke, change({ granted: false, revision: "0" }), unknown],
+      ["no change at another revision", "role", grant, change({ changed: false }), unknown],
+      ["an admin grant to another account", "admin-role", adminGrant, admin({ accountId: "acc-2" }), unknown],
+      ["an admin grant answered as a revoke", "admin-role", adminGrant, admin({ granted: false }), unknown],
+      ["an admin change that kept the expected revision", "admin-role", adminGrant, admin({ revision: r1 }), unknown],
+      ["no admin change at another revision", "admin-role", adminRevoke, admin({ granted: false, changed: false, revision: r1 }), unknown],
+    ];
+    for (const [name, command, args, body, expected] of cases) {
+      next = { status: 200, body };
+      const before = requests;
+      expect(await refusal(f, command, args), name).toMatchObject(expected);
+      // One request: no retry and no other path after the socket answered.
+      expect(requests - before, name).toBe(1);
+    }
+    expect(f.lines).toEqual([]);
+    // Positive controls: the answers to exactly these requests pass, unchanged.
+    const controls: ReadonlyArray<[command: Command, args: string[], body: unknown]> = [
+      ["role", ["list", "p"], page(["acc-1", "acc-2"], null)],
+      ["role", ["list", "p", "--limit", "2"], page(["acc-1", "acc-2"], null)],
+      ["role", ["list", "p", "--limit", "2", "--cursor", "acc-1"], page(["acc-2", "acc-3"], "acc-3")],
+      ["role", ["list", "p", "--cursor", "acc-9"], page([], null)],
+      ["role", grant, change({})],
+      ["role", grant, change({ changed: false, revision: r1 })],
+      ["role", revoke, change({ granted: false })],
+      ["role", ["grant", "p", "acc-1", "reader", "--expected-revision", "0"], change({})],
+      ["admin-role", adminGrant, admin({})],
+      ["admin-role", adminRevoke, admin({ granted: false, changed: false, revision: "0" })],
+      ["admin-role", ["revoke", "acc-1", "--expected-revision", r1], admin({ granted: false })],
+    ];
+    for (const [command, args, body] of controls) {
+      next = { status: 200, body };
+      expect(await run(f, command, args), `${command} ${args.join(" ")}`).toEqual(body);
+    }
+    // A refusal keeps its precedence: it is decoded as sent, never checked against the request.
+    const invalidLimit = { category: "invalid_request", status: 400, reason: "invalid_limit", retry: "none", effect: null };
+    next = { status: 400, body: { error: invalidLimit } };
+    expect(await refusal(f, "role", ["list", "p", "--limit", "21"])).toEqual(invalidLimit);
+    next = { status: 503, body: { error: notEnabled("not_started") } };
+    expect(await refusal(f, "admin-role", adminGrant)).toEqual(notEnabled("not_started"));
+    expect(seen.opened).toHaveLength(0);
+  });
+
   it("a socket timeout after a write was submitted is an unknown outcome, never an offline fallback", async () => {
     const f = fixture("better-auth");
     owner(f);

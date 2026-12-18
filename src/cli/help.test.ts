@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
 import type { AppPaths } from "../server/paths";
+import { projectRoles } from "../shared/contracts/operations";
+import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation } from "./help";
 import { runIdentityCommand } from "./identity-management";
 import { parseRoleCommand } from "./session-describe";
@@ -46,7 +48,7 @@ describe("CLI help and version", () => {
       expect(CLI_HELP).not.toContain(stale);
     }
     expect(CLI_HELP).toMatch(/^ {2}identity {11}Legacy installation administration in token and open modes only \(refused in better-auth\)/m);
-    expect(CLI_HELP).toContain("the runtime delegation and runtime credential commands are always refused (no sponsor exists)");
+    expect(CLI_HELP).toContain("issue-/rotate-runtime-credential are always refused (no sponsor exists)");
     expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
     expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
     // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
@@ -75,6 +77,37 @@ describe("CLI help and version", () => {
     }
   });
 
+  it("names the retired grant, role and access commands only as removed, each one refused before any path or lock", async () => {
+    const paths = {} as AppPaths;
+    const removedIdentity = ["grant-knowledge", "list-knowledge-grants", "revoke-knowledge-grant", "set-knowledge-role", "list-knowledge-roles",
+      "revoke-knowledge-role", "set-runtime-delegation", "revoke-runtime-delegation", "list-runtime-access"];
+    const removed = CLI_HELP.slice(CLI_HELP.indexOf("Legacy grants and roles are retired:"));
+    let available: string[] = [];
+    for (const retired of removedIdentity) {
+      expect(removed).toContain(retired);
+      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
+      expect(refusal?.message).toMatch(/^Available identity commands: /);
+      available = refusal!.message.split(": ")[1]!.split(", ");
+      expect(available).not.toContain(retired);
+    }
+    // The identity line names exactly the commands the CLI still parses.
+    const identity = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  identity "));
+    const described = CLI_HELP.split("\n").slice(identity, identity + 2).join(" ");
+    for (const action of available) expect(described).toContain(action.replace(/^(issue|rotate)-runtime-credential$/, "runtime-credential"));
+    for (const retired of removedIdentity) expect(described).not.toContain(retired);
+    // The provider access commands are refused by the parser and no longer offered with their arguments.
+    for (const area of ["knowledge-access", "runtime-access"]) {
+      for (const args of [[area, "list", "--principal-id", "p"], [area, "set", "--input-stdin"], [area, "revoke", "--input-stdin"]]) {
+        expect(() => parseProviderArguments(["provider", ...args]), args.join(" ")).toThrow();
+      }
+      expect(CLI_HELP).not.toContain(`${area} list`);
+      expect(CLI_HELP).not.toContain(`${area} set`);
+      expect(removed).toContain(area);
+    }
+    expect(CLI_HELP).not.toContain("set|revoke --input-stdin|--input-file PATH");
+    expect(CLI_HELP).not.toMatch(/Knowledge projects,\s+grants and roles/);
+  });
+
   it("names exactly the remote-verification actions the CLI parses", async () => {
     const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
     const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
@@ -92,6 +125,13 @@ describe("CLI help and version", () => {
       expect(block("role")).toContain(text);
     }
     expect(block("admin-role")).toContain("grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]");
+    // The roles a project grant accepts, and where each revision comes from.
+    const role = lines.slice(lines.findIndex((text) => text.startsWith("  role ")), lines.findIndex((text) => text.startsWith("  admin-role "))).join(" ");
+    for (const name of projectRoles) expect(role).toContain(name);
+    expect(role).not.toContain("admin");
+    expect(role).toContain("REV is the revision of role list");
+    expect(lines.slice(lines.findIndex((text) => text.startsWith("  admin-role ")), lines.findIndex((text) => text.startsWith("  backup "))).join(" "))
+      .toContain("REV is account get's adminRevision");
     expect(usage("role")).toContain("role grant|revoke PROJECT_ID ACCOUNT_ID ROLE --expected-revision REV [--idempotency-key KEY]");
     expect(usage("admin-role")).toContain("admin-role grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]");
     // Parsed verbs only: a help-listed verb that the parser refuses would be a broken promise.
