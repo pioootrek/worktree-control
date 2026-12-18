@@ -1586,8 +1586,8 @@ additional guards against the versioned schema.
 
 On a fresh installation the schema transaction inserts the author before it
 restores the triggers. On an existing installation, structural migration can
-leave the row absent while the upgrade marker is `pending`. The last upgrade
-domain, `operator`, runs after project mapping and the authority reset. It
+leave the row absent while the upgrade marker is `pending`. The `operator`
+domain runs after project mapping and the authority reset. It
 accepts no decisions. Its review reports `principal: "create"` with one
 `create_operator_principal` act, or `principal: "present"` with no act after
 quarantine of a database that already contains the reserved author. A
@@ -1641,6 +1641,14 @@ identity, original plan hash and time. A fresh installation writes its empty
 record before creating triggers. For existing data, establishment and resume
 can install the structure while leaving conversion to the explicit upgrade.
 
+For target 57, in the `upgrade_needed` state, inspection and application
+check owner, human and agent IDs against the shared account ID grammar.
+Revoked accounts are included because they still appear in management
+reads. An [unsupported account ID](authentication.md#unsupported-account-ids)
+stops inspection before plan publication and stops application before
+reading the plan or taking a backup. The proposal checks the IDs again.
+This refusal is separate from the advisory report on Knowledge project IDs.
+
 The `accounts` domain in `account-upgrade-acts.ts` runs last. Its
 `convert_owners` act checks the source IDs and statuses, revocation of owner
 sessions and the exact installation grant decision again in the upgrade
@@ -1658,7 +1666,9 @@ conversion. Revoked owner sessions retain their historical principal IDs.
 Only the source owner rows can qualify for the one-time installation grant.
 After quarantine of a converted database the review reports `recorded` and
 `already_converted`. The original plan hash stays in the record. Neither
-the record nor its members can restore a revoked grant.
+the record nor its members can restore a revoked grant. After quarantine of
+an installation created at step 57, the review reports `fresh` and `no_owner`.
+Both cases leave the conversion record untouched.
 
 ### Explicit offline upgrade (integration branch only)
 
@@ -1749,8 +1759,8 @@ and refuses links and unknown entries.
    "already applied" and change nothing. An earlier plan for a lower target is
    not already applied at a higher one: it is not the plan inspect wrote there. Refuse
    every other state with its next step.
-3. Reject a completed intermediate build or a reserved operator ID collision,
-   then check owner continuity.
+3. Reject a completed intermediate build, a reserved operator ID collision
+   or an unsupported account ID, then check owner continuity.
 4. Read the plan. Refuse it when it is missing or malformed, when its hash
    differs from `--expect`, when its binding names another database, when its
    base differs from the current preflight, or when its steps differ from the

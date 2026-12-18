@@ -839,11 +839,27 @@ can sign in through the configured provider if the account is active.
 **After quarantine of an already converted database, no admin grant
 returns automatically.** Look for `conversion: "recorded"` and the reason
 `already_converted`. The statuses listed there describe the accounts at
-conversion. The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
+conversion. If the installation started at schema 57, the review instead
+shows `conversion: "fresh"` and `no_owner`. Neither case creates a grant.
+The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
 lets the controller verify the database even after a former owner has
 been disabled. The local operator retains access through the private
 socket or offline under the controller lock. Grant administration is
 scheduled for D3-1b.
+
+### Unsupported account IDs
+
+When the database reaches `upgrade_needed`, both `upgrade inspect` and
+`upgrade apply` check all owner, human and agent IDs, including revoked
+accounts. IDs must start with an ASCII letter or digit and contain 1 to 160
+ASCII letters, digits, periods, underscores, colons or hyphens.
+
+If either command reports `upgrade_account_id_unsupported`, keep the database,
+its witness and backups together. Check `details.count` for the total and
+`details.findings` for up to 100 affected rows. A truncated list can omit
+rows. Arrange a reviewed migration of the affected IDs and their references
+before running `upgrade inspect` again. The refusal leaves any existing plan
+in place. It takes no upgrade backup and changes no account.
 
 ### Operator ID collisions
 
