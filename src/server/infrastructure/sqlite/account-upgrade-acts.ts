@@ -21,9 +21,11 @@ import {
  * could not be listed, read, disabled or signed in, and one row would make
  * every `account.list` page fail. Nothing is renamed, dropped or changed; the
  * refusal comes before any plan is written and, through the whole-plan
- * validation, before the backup. It then reads the principals of kind
- * `owner` in SQLite's `ORDER BY id` order (the order the fence's identity has
- * always used) and, from 57, the continuity record:
+ * validation, before the backup. Only a bounded prefix of such an ID is read.
+ * It then reads the principals of kind `owner` in SQLite's `ORDER BY id`
+ * order (the order the fence's identity has always used), each ID only when
+ * it is representable, so at most 160 bytes, and, from 57, the continuity
+ * record:
  * - no record: one act, `convert_owners`, whose payload binds every owner by
  *   ID and status and the installation admin decision of the authority domain
  *   (exactly one owner in total, and it active; otherwise none). It runs last,
@@ -52,11 +54,7 @@ import {
 function gate(): void {
   try { schemaTarget(OWNER_CONTINUITY_VERSION); } catch { throw new UpgradeError("upgrade_unsupported", "none"); }
 }
-/** The bounded ID rule of step 57's member column and of `account_grants.account_id`: what the tables can store. */
-function storableId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && !value.includes("\u0000") && Buffer.byteLength(value, "utf8") <= 640 && [...value].length <= 160;
-}
-/** The account ID of the account operations (`shared/contracts/operations.ts`), a strict subset of {@link storableId}. */
+/** The account ID of the account operations (`shared/contracts/operations.ts`). */
 export function representableAccountId(value: unknown): value is string {
   try { operationsAccountId(value); return true; } catch { return false; }
 }
@@ -64,34 +62,90 @@ export function representableAccountId(value: unknown): value is string {
 /** The principal kinds the account operations list and read: `owner` rows become `human` at the conversion. */
 export const ACCOUNT_KINDS = Object.freeze(["owner", "human", "agent"] as const);
 /**
- * {@link representableAccountId} in SQL, over the column `id`: stored as
+ * {@link representableAccountId} in SQL, over a column (`id` here): stored as
  * text, 1 to 160 bytes, no NUL byte, a first character in [A-Za-z0-9] and no
  * character outside [A-Za-z0-9._:-]. Without a NUL byte GLOB reads the whole
  * value, and a value of those ASCII characters has as many characters as
  * bytes, so a row passes here exactly when its ID passes the operations'
- * pattern; `account-id-grammar` tests pin the agreement on the edge cases.
+ * pattern. SQLite reads a byte of 0x80 or above, or a sequence it cannot
+ * decode, as a character outside the class, so a value that is not valid
+ * UTF-8 never passes. {@link unsupportedAccountIds} checks both directions on
+ * every account; `account-id-grammar` tests pin the edge cases.
  */
-const REPRESENTABLE_SQL = "typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 160 AND instr(CAST(id AS BLOB),X'00')=0"
-  + " AND id GLOB '[A-Za-z0-9]*' AND NOT id GLOB '*[^A-Za-z0-9._:-]*'";
-const UNSUPPORTED_WHERE = `kind IN (${ACCOUNT_KINDS.map(kind => `'${kind}'`).join(",")}) AND NOT (${REPRESENTABLE_SQL})`;
+const representableSql = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND 160 AND instr(CAST(${column} AS BLOB),X'00')=0`
+  + ` AND ${column} GLOB '[A-Za-z0-9]*' AND NOT ${column} GLOB '*[^A-Za-z0-9._:-]*'`;
+const REPRESENTABLE_SQL = representableSql("id");
+const ACCOUNT_WHERE = `kind IN (${ACCOUNT_KINDS.map(kind => `'${kind}'`).join(",")})`;
+const UNSUPPORTED_WHERE = `${ACCOUNT_WHERE} AND NOT (${REPRESENTABLE_SQL})`;
 const KIND_TEXT: Readonly<Record<string, string>> = { owner: "owner account, a human account after the upgrade,", human: "human account", agent: "agent account" };
+/** The code points of an ID a finding shows: the cut of `boundedFindings`, which escapes the ID once and marks a longer one with `…`. */
+const SHOWN_CODE_POINTS = 200;
+/** The most bytes of one unsupported ID read into memory: the shown code points plus one, at four bytes each (as `upgrade-project-ids.ts`). */
+const ID_HEAD_BYTES = (SHOWN_CODE_POINTS + 1) * 4;
+const UNCHANGED = "it is never renamed, dropped or changed";
+
+/** The rule of the upgrade and the operations' own function differ: nothing is reported as decided. */
+function disagreement(): never { throw new Error("The account ID rule of the upgrade disagrees with the account operations."); }
+/**
+ * The text of `bytes` when they are exactly its UTF-8 encoding (`stored-text.ts`'s
+ * rule). A cut prefix may end inside a character: up to three trailing bytes are
+ * dropped to find the longest such prefix. Otherwise null.
+ */
+function readable(bytes: Buffer, whole: boolean): string | null {
+  for (let drop = 0; drop <= (whole ? 0 : 3) && drop < bytes.length; drop++) {
+    const part = bytes.subarray(0, bytes.length - drop), text = part.toString("utf8");
+    if (Buffer.from(text, "utf8").equals(part)) return text;
+  }
+  return bytes.length === 0 ? "" : null;
+}
 
 /**
  * Every account whose ID the account operations cannot represent, as
- * findings (the first {@link UPGRADE_FINDINGS_LIMIT} in `ORDER BY id` order,
- * all counted). One indexed pass in SQLite; JavaScript checks only the rows
- * returned, against the operations' own function, and fails closed on a
+ * findings: the first {@link UPGRADE_FINDINGS_LIMIT} in `ORDER BY id, rowid`
+ * order, all counted. One pass in SQLite selects them; of each only its storage
+ * class, its byte length and its first {@link ID_HEAD_BYTES} bytes reach
+ * JavaScript, so no stored value is read whole however long it is. Each
+ * finding names the row's rowid in its problem. Its `id` is the stored text,
+ * raw (`boundedFindings` escapes it once and cuts it), when those bytes are
+ * valid UTF-8, and `rowid N` when the value is not text or not valid UTF-8.
+ * JavaScript checks every bounded value against the operations' own function
+ * in both directions, the reported ones and every account ID SQLite accepts
+ * (at most 160 bytes each, read row by row), and fails closed on a
  * disagreement. Read-only.
  */
 export function unsupportedAccountIds(database: Database.Database): FindingList {
   const found = new FindingList();
-  const rows = database.prepare(`SELECT id,kind FROM remote_principals WHERE ${UNSUPPORTED_WHERE} ORDER BY id LIMIT ${UPGRADE_FINDINGS_LIMIT + 1}`).all() as Array<{ id: unknown; kind: string }>;
-  for (const row of rows.slice(0, UPGRADE_FINDINGS_LIMIT)) {
-    if (representableAccountId(row.id)) throw new Error("The account ID rule of the upgrade disagrees with the account operations.");
-    found.add("remote_principals", escapeDisplay(row.id) ?? `<${typeof row.id}>`,
-      `the ${KIND_TEXT[row.kind] ?? "account"} has an ID the account operations cannot use; it is never renamed, dropped or changed`);
+  const rows = database.prepare(`SELECT CAST(rowid AS TEXT),kind,typeof(id),CASE WHEN typeof(id)='text' THEN length(CAST(id AS BLOB)) END,
+      CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,${ID_HEAD_BYTES}) END
+    FROM remote_principals WHERE ${UNSUPPORTED_WHERE} ORDER BY id,rowid LIMIT ${UPGRADE_FINDINGS_LIMIT}`).raw().all() as Array<[string, string, string, number | null, Buffer | null]>;
+  for (const [rowid, kind, type, size, prefix] of rows) {
+    const account = `the ${KIND_TEXT[kind] ?? "account"} at rowid ${rowid}`;
+    if (type !== "text" || size === null) {
+      found.add("remote_principals", `rowid ${rowid}`, `${account} has an ID stored as ${type}, not as text, shown by its rowid; ${UNCHANGED}`);
+      continue;
+    }
+    // SQLite hands back an empty prefix as NULL.
+    const head = prefix ?? Buffer.alloc(0), whole = head.length === size;
+    // A whole value is bounded: the operations' own function must refuse it, valid UTF-8 or not. A cut one is longer than 160 bytes.
+    if (whole ? representableAccountId(head.toString("utf8")) : size <= 160) disagreement();
+    const text = readable(head, whole);
+    if (text === null) {
+      found.add("remote_principals", `rowid ${rowid}`, `${account} has an ID of ${size} bytes that is not valid UTF-8 text, shown by its rowid; ${UNCHANGED}`);
+    } else if (size > 160) {
+      found.add("remote_principals", text, `${account} has an ID of ${size} bytes, longer than the account operations accept; ${UNCHANGED}`);
+    } else {
+      found.add("remote_principals", text, `${account} has an ID the account operations cannot use; ${UNCHANGED}`);
+    }
   }
-  if (rows.length > UPGRADE_FINDINGS_LIMIT) found.more((database.prepare(`SELECT count(*) FROM remote_principals WHERE ${UNSUPPORTED_WHERE}`).pluck().get() as number) - UPGRADE_FINDINGS_LIMIT);
+  if (rows.length === UPGRADE_FINDINGS_LIMIT) {
+    const count = database.prepare(`SELECT count(*) FROM remote_principals WHERE ${UNSUPPORTED_WHERE}`).pluck().get() as number;
+    if (count < rows.length) disagreement();
+    found.more(count - rows.length);
+  }
+  // The other direction: every ID SQLite passes is one the operations accept, and reads back as stored.
+  for (const [id, bytes] of database.prepare(`SELECT id,CAST(id AS BLOB) FROM remote_principals WHERE ${ACCOUNT_WHERE} AND (${REPRESENTABLE_SQL})`).raw().iterate() as Iterable<[unknown, unknown]>) {
+    if (!representableAccountId(id) || !Buffer.isBuffer(bytes) || !Buffer.from(id, "utf8").equals(bytes)) disagreement();
+  }
   return found;
 }
 /**
@@ -149,10 +203,27 @@ export type AccountReview = z.infer<typeof reviewSchema>;
 function actFailed(): never { throw new Error(`Upgrade act ${CONVERT_OWNERS} found the database other than its plan requires.`); }
 const present = (database: Database.Database, sql: string, ...parameters: unknown[]) => Boolean(database.prepare(sql).get(...parameters));
 
+/**
+ * A stored owner or converted member as the act compares it: its ID only when
+ * the account operations can represent it (so at most 160 bytes reach
+ * JavaScript), its status only when it is `active` or `revoked`, otherwise
+ * null; and its rowid, which names the row when either is null.
+ */
+interface StoredOwner { id: string | null; status: "active" | "revoked" | null; rowid: string }
 /** Every principal of kind `owner`, in `ORDER BY id` order (at most one more than the limit). */
-function owners(database: Database.Database): Array<{ id: unknown; status: unknown }> {
-  return database.prepare(`SELECT id,status FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).all() as Array<{ id: unknown; status: unknown }>;
+function owners(database: Database.Database): StoredOwner[] {
+  return database.prepare(`SELECT CASE WHEN ${REPRESENTABLE_SQL} THEN id END AS account,CASE WHEN status IN ('active','revoked') THEN status END AS state,CAST(rowid AS TEXT) AS position
+    FROM remote_principals WHERE kind='owner' ORDER BY id,rowid LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).all()
+    .map(row => { const { account, state, position } = row as { account: string | null; state: "active" | "revoked" | null; position: string }; return { id: account, status: state, rowid: position }; });
 }
+/** The recorded members of the step-57 conversion, in `ORDER BY principal_id` order, bounded as {@link owners}. */
+function recordedMembers(database: Database.Database): StoredOwner[] {
+  return database.prepare(`SELECT CASE WHEN ${representableSql("principal_id")} THEN principal_id END AS account,CASE WHEN source_status IN ('active','revoked') THEN source_status END AS state,
+    CAST(rowid AS TEXT) AS position FROM owner_continuity_members ORDER BY principal_id,rowid LIMIT ${UPGRADE_FINDINGS_LIMIT}`).all()
+    .map(row => { const { account, state, position } = row as { account: string | null; state: "active" | "revoked" | null; position: string }; return { id: account, status: state, rowid: position }; });
+}
+/** The ID and status alone, as the plan binds them. */
+function bound<I, S>(rows: ReadonlyArray<{ id: I; status: S }>): Array<{ id: I; status: S }> { return rows.map(row => ({ id: row.id, status: row.status })); }
 /** The installation admin decision, exactly the authority domain's rule. */
 function adminRule(rows: ReadonlyArray<{ id: string; status: string }>): AccountReview["admin"] {
   if (rows.length === 0) return { decision: "none", reason: "no_owner" };
@@ -170,6 +241,9 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
   _prior: readonly UpgradeAct[] | null, _fresh: boolean): { acts: UpgradeAct[]; review: AccountReview } {
   gate();
   void decisions; void _prior; void _fresh;
+  // Every account, not only the owners: a human or agent ID outside the operations' grammar blocks the listing as well.
+  // First, as the upgrade's inspect and apply do before the proposal: every owner read below then has a representable ID.
+  refuseUnsupportedAccountIds(database);
   const rows = owners(database);
   if (rows.length > OWNER_CONTINUITY_LIMIT) {
     const bounds = new FindingList();
@@ -178,14 +252,11 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
   }
   const malformed = new FindingList();
   for (const row of rows) {
-    if (!storableId(row.id) || (row.status !== "active" && row.status !== "revoked")) {
-      malformed.add("remote_principals", escapeDisplay(row.id) ?? `<${typeof row.id}>`, "an owner's ID or status cannot be kept by a human account");
-    }
+    if (row.id === null) disagreement();
+    if (row.status === null) malformed.add("remote_principals", row.id, `the owner at rowid ${row.rowid} has a status other than active or revoked, which a human account cannot keep`);
   }
   malformed.raise("upgrade_authority_malformed");
-  // Every account, not only the owners: a human or agent ID outside the operations' grammar blocks the listing as well.
-  refuseUnsupportedAccountIds(database);
-  const list = rows as Array<{ id: string; status: "active" | "revoked" }>;
+  const list = rows as Array<{ id: string; status: "active" | "revoked"; rowid: string }>;
   const stored = ownerSessions(database);
   // Below step 57 neither table exists; from 57 (inside the schema transaction, or a pending database already at 57) both do.
   const structure = context.schemaVersion >= OWNER_CONTINUITY_VERSION ? tables(database) : new Set<string>();
@@ -195,10 +266,18 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
     missing.raise("upgrade_authority_malformed");
   }
   const recorded = structure.size === 2 && present(database, "SELECT 1 FROM owner_continuity");
-  const members = structure.size === 2 ? database.prepare(`SELECT principal_id AS id,source_status AS status FROM owner_continuity_members ORDER BY principal_id LIMIT ${UPGRADE_FINDINGS_LIMIT}`).all() as Array<{ id: string; status: "active" | "revoked" }> : [];
+  const storedMembers = structure.size === 2 ? recordedMembers(database) : [];
+  const unusable = new FindingList();
+  for (const row of storedMembers) {
+    if (row.id === null || row.status === null) {
+      unusable.add("owner_continuity_members", `rowid ${row.rowid}`, "a converted owner is recorded with an ID the account operations cannot use or an unknown status, shown by its rowid");
+    }
+  }
+  unusable.raise("upgrade_authority_malformed");
+  const members = storedMembers as Array<{ id: string; status: "active" | "revoked"; rowid: string }>;
   if (recorded) {
     const refused = new FindingList();
-    for (const row of list) refused.add("remote_principals", escapeDisplay(row.id) ?? "", "a principal of kind owner exists beside the recorded owner conversion");
+    for (const row of list) refused.add("remote_principals", row.id, "a principal of kind owner exists beside the recorded owner conversion");
     let consistent = true;
     try { readOwnerIdentity(database); } catch (error) { if (!(error instanceof OwnerContinuityError)) throw error; consistent = false; }
     if (!consistent && list.length === 0) refused.add("owner_continuity", "1", "the recorded owner conversion does not match its converted accounts");
@@ -207,17 +286,17 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
     if (database.prepare("SELECT origin FROM owner_continuity").pluck().get() === "fresh") {
       return { acts: [], review: { conversion: "fresh", owners: [], admin: { decision: "none", reason: "no_owner" }, ownerSessions: stored } };
     }
-    return { acts: [], review: { conversion: "recorded", owners: members, admin: { decision: "none", reason: "already_converted" }, ownerSessions: stored } };
+    return { acts: [], review: { conversion: "recorded", owners: bound(members), admin: { decision: "none", reason: "already_converted" }, ownerSessions: stored } };
   }
   if (members.length > 0) {
     const refused = new FindingList();
-    refused.add("owner_continuity_members", escapeDisplay(members[0].id) ?? "", "a converted owner is recorded without the owner conversion");
+    refused.add("owner_continuity_members", members[0].id, "a converted owner is recorded without the owner conversion");
     refused.raise("upgrade_authority_malformed");
   }
   const admin = adminRule(list);
   return {
-    acts: [{ kind: CONVERT_OWNERS, payload: { owners: list.map(row => ({ id: row.id, status: row.status })), admin: admin.decision === "grant" ? admin.accountId : null } }],
-    review: { conversion: "convert", owners: list.map(row => ({ id: row.id, status: row.status })), admin, ownerSessions: stored },
+    acts: [{ kind: CONVERT_OWNERS, payload: { owners: bound(list), admin: admin.decision === "grant" ? admin.accountId : null } }],
+    review: { conversion: "convert", owners: bound(list), admin, ownerSessions: stored },
   };
 }
 
@@ -227,8 +306,8 @@ export function proposeAccounts(database: Database.Database, context: UpgradePro
  */
 function executeConvert(database: Database.Database, payload: ConvertOwnersPayload, context: UpgradeActContext): void {
   gate();
-  const rows = owners(database);
-  if (canonicalJson(rows) !== canonicalJson(payload.owners)) actFailed();
+  // An owner whose ID or status the act cannot use reads as null here, so it never matches the plan.
+  if (canonicalJson(bound(owners(database))) !== canonicalJson(payload.owners)) actFailed();
   const admin = adminRule(payload.owners);
   if ((admin.decision === "grant" ? admin.accountId : null) !== payload.admin) actFailed();
   if (present(database, "SELECT 1 FROM owner_continuity") || present(database, "SELECT 1 FROM owner_continuity_members")) actFailed();
@@ -259,8 +338,15 @@ const list = (entries: AccountReview["owners"]) => entries.length === 0 ? "none"
 const NO_ADMIN: Readonly<Record<string, string>> = {
   no_owner: "no owner principal exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one owner principal exists",
 };
+/**
+ * What an installation without an admin can do after this upgrade: no
+ * operation of this release grants a role (the admin grant operations come
+ * with a later release), so it promises no first admin. In better-auth mode
+ * the local operator manages accounts.
+ */
+const ACCOUNT_NO_ADMIN_GRANT = "No operation of this release grants admin: in better-auth mode the local operator can list, create and disable accounts, and an installation without an admin keeps none until a later release adds admin grants.";
 /** The record never grants: stated for every database that already holds one. */
-export const ACCOUNT_RECORD_GRANTS_NOTHING = "No admin grant is derived from that record: an installation without an admin gets its first admin from the local operator.";
+export const ACCOUNT_RECORD_GRANTS_NOTHING = `No admin grant is derived from that record. ${ACCOUNT_NO_ADMIN_GRANT}`;
 /** The operator's lines for the act and its review. */
 export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountReview): string[] {
   const sessions = review.ownerSessions;
@@ -284,7 +370,7 @@ export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountRe
     `Owner-session credentials: ${sessions.active} active and ${sessions.revoked} revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again: a former owner signs in as a human account through the authentication provider. No principal of kind owner remains.`,
     review.admin.decision === "grant"
       ? `The single active former owner ${ident(review.admin.accountId)} holds the installation admin grant this plan writes.`
-      : `No former owner holds admin after the upgrade (${review.admin.reason === "already_converted" ? "already converted" : NO_ADMIN[review.admin.reason]}); the local operator creates the first admin.`,
+      : `No former owner holds admin after the upgrade (${review.admin.reason === "already_converted" ? "already converted" : NO_ADMIN[review.admin.reason]}). ${ACCOUNT_NO_ADMIN_GRANT}`,
     "The security fence's owner identity is recorded once from these IDs. The record never grants a right, and no later upgrade or quarantine grants one from it.",
   ];
 }

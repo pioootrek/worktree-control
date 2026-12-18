@@ -116,6 +116,9 @@ const CASES: Array<[string, Owner[], string | null, { decision: "grant"; account
   ["several owners, one active", [{ id: "owner-b", status: "active" }, { id: "owner-a", status: "revoked" }], hash(["owner-a", "owner-b"]), { decision: "none", reason: "several_owners" }],
 ];
 const sorted = (owners: Owner[]) => [...owners].sort((a, b) => a.id < b.id ? -1 : 1);
+const NO_ADMIN_REASON: Readonly<Record<string, string>> = {
+  no_owner: "no owner principal exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one owner principal exists",
+};
 
 describe("owner conversion through the explicit upgrade from the released 49", () => {
   it.each(CASES)("%s: converts every owner once, keeps the fence's identity and grants admin only to a single active owner", async (_name, owners, expected, admin) => {
@@ -129,6 +132,12 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     expect(inspection.review).toMatchObject({ accounts: { conversion: "convert", owners: sorted(owners), admin, ownerSessions: owners.length ? { active: 1, revoked: 1 } : { active: 0, revoked: 0 } } });
     expect(inspection.plan!.acts.at(-1)).toEqual({ kind: CONVERT_OWNERS, payload: { owners: sorted(owners), admin: admin.decision === "grant" ? admin.accountId : null } });
     expect(inspection.plan!.acts.filter(act => act.kind === GRANT_ADMIN)).toEqual(admin.decision === "grant" ? [{ kind: GRANT_ADMIN, payload: { accountId: admin.accountId } }] : []);
+    // Without a single active owner the review promises no first admin: no operation of this release grants one.
+    if (admin.decision === "none") {
+      expect(inspection.acts).toContain(`No former owner holds admin after the upgrade (${NO_ADMIN_REASON[admin.reason]}). No operation of this release grants admin: in better-auth mode `
+        + "the local operator can list, create and disable accounts, and an installation without an admin keeps none until a later release adds admin grants.");
+      expect(inspection.acts.join("\n")).not.toContain("the local operator creates the first admin");
+    }
     expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(calls.count).toBe(1);
     // IDs, rowids, statuses, mappings and history kept; only the kind changed.
@@ -183,7 +192,8 @@ describe("owner conversion through the explicit upgrade from the released 49", (
       expect(inspection.review).toMatchObject({ accounts: { conversion: "recorded", owners: [{ id: "owner-1", status: "active" }], admin: { decision: "none", reason: "already_converted" } } });
       expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CONVERT_OWNERS);
       expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
-      expect(inspection.acts).toContain("No admin grant is derived from that record: an installation without an admin gets its first admin from the local operator.");
+      expect(inspection.acts).toContain("No admin grant is derived from that record. No operation of this release grants admin: in better-auth mode the local operator can list, create and "
+        + "disable accounts, and an installation without an admin keeps none until a later release adds admin grants.");
       expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
       expect(grants(paths)).toEqual([]);
       expect(continuity(paths)).toEqual(recorded);
@@ -375,24 +385,30 @@ const evidence = (paths: AppPaths, calls: { count: number }) => ({
   database: [paths.databasePath, `${paths.databasePath}-wal`].map(file => existsSync(file) && statSync(file).size > 0 ? readFileSync(file).toString("base64") : "empty"),
   witness: readFileSync(witnessFile(paths), "utf8"), plan: existsSync(upgradePlanPath(canonical(paths))), backups: calls.count,
 });
-const unsupported = (id: string, kind: string) => ({ table: "remote_principals", id, problem: `the ${kind} has an ID the account operations cannot use; it is never renamed, dropped or changed` });
+/** The rowid of the principal whose ID is exactly `expression` (an SQL expression, `?` binding `value`), as text. */
+const rowidOf = (paths: AppPaths, value: unknown, expression = "?") => raw(paths, database =>
+  database.prepare(`SELECT CAST(rowid AS TEXT) FROM remote_principals WHERE id IS ${expression}`).pluck().get(...(expression.includes("?") ? [value] : [])) as string);
+const reported = (id: string, kind: string, rowid: string, what = "an ID the account operations cannot use") =>
+  ({ table: "remote_principals", id, problem: `the ${kind} at rowid ${rowid} has ${what}; it is never renamed, dropped or changed` });
+const unsupported = (paths: AppPaths, id: string, kind: string) => reported(id, kind, rowidOf(paths, id));
 const OWNER_TEXT = "owner account, a human account after the upgrade,";
 
 describe("account IDs the account operations cannot use", () => {
-  const CASES_ID: Array<[string, Owner[], string, ReturnType<typeof unsupported>]> = [
+  const CASES_ID: Array<[string, Owner[], string, string, string]> = [
     // The released authority accepted this owner (a bounded UTF-8 ID), but `account.list` and `account.get` would refuse it after the conversion.
-    ["the single active owner with U+FFFD", [{ id: "o\uFFFD", status: "active" }], "", unsupported("o\uFFFD", OWNER_TEXT)],
-    ["a human beside a usable owner", [{ id: "owner-1", status: "active" }], "INSERT INTO remote_principals(id,kind,status) VALUES('human 2','human','active');", unsupported("human 2", "human account")],
-    ["a revoked agent beside a usable owner", [{ id: "owner-1", status: "active" }], "INSERT INTO remote_principals(id,kind,status) VALUES('.agent','agent','revoked');", unsupported(".agent", "agent account")],
+    ["the single active owner with U+FFFD", [{ id: "o\uFFFD", status: "active" }], "", "o\uFFFD", OWNER_TEXT],
+    ["a human beside a usable owner", [{ id: "owner-1", status: "active" }], "INSERT INTO remote_principals(id,kind,status) VALUES('human 2','human','active');", "human 2", "human account"],
+    ["a revoked agent beside a usable owner", [{ id: "owner-1", status: "active" }], "INSERT INTO remote_principals(id,kind,status) VALUES('.agent','agent','revoked');", ".agent", "agent account"],
   ];
 
-  it.each(CASES_ID)("%s: inspect refuses before any plan, backup or write, and nothing is renamed, dropped or changed", async (_name, owners, extra, finding) => {
+  it.each(CASES_ID)("%s: inspect refuses before any plan, backup or write, and nothing is renamed, dropped or changed", async (_name, owners, extra, id, kind) => {
     const paths = installation(), calls = { count: 0 };
     createFencedAt49(paths.databasePath);
     write(paths, seed(owners) + extra);
     // A read-only open may leave an empty WAL; the evidence is taken after one.
     maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
     const before = { evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) };
+    const finding = unsupported(paths, id, kind);
     const refused = await failure<{ name: string; code: string; nextStep: string; committed: boolean; details: unknown; message: string }>(() => inspectSqliteUpgrade(paths));
     expect(refused).toMatchObject({ name: "UpgradeError", code: "upgrade_account_id_unsupported", nextStep: UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, state: "upgrade_needed", committed: false,
       details: { findings: [finding], count: 1, truncated: false } });
@@ -418,11 +434,46 @@ describe("account IDs the account operations cannot use", () => {
     const before = { evidence: evidence(paths, calls), principals: principals(paths) };
     expect(await failure(() => applySqliteUpgrade(paths, { expect: planHash }, backups(paths, calls))))
       .toMatchObject({ code: "upgrade_account_id_unsupported", nextStep: UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, state: "upgrade_needed", committed: false,
-        details: { findings: [unsupported("agent/2", "agent account")], count: 1, truncated: false } });
+        details: { findings: [unsupported(paths, "agent/2", "agent account")], count: 1, truncated: false } });
     expect(calls.count).toBe(0);
     expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
     expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
     expect(continuity(paths)).toEqual({ record: [], members: [] });
+  }, CYCLE);
+
+  it("reports control characters, a backslash, a NUL, invalid UTF-8, a blob and a long ID exactly, escaped once, before any plan, backup or write; below 57 the rule does not apply", async () => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    // SQL expressions, so the stored bytes are exactly these: the newline, the backslash and the NUL as written, an unpaired 0x80, a blob, 200,000 bytes.
+    const IDS = {
+      newline: "'a' || char(10) || 'b'", backslash: "'back\\slash'", nul: "CAST(X'6E756C00696400' AS TEXT)", invalid: "CAST(X'62616480' AS TEXT)", blob: "X'626C6F62'",
+      long: "replace(hex(zeroblob(100000)),'0','x')",
+    } as const;
+    write(paths, seed([{ id: "owner-1", status: "active" }]) + `INSERT INTO remote_principals(id,kind,status) VALUES
+      (${IDS.newline},'human','active'),(${IDS.backslash},'agent','active'),(${IDS.nul},'agent','revoked'),(${IDS.invalid},'human','active'),
+      (${IDS.blob},'human','active'),(${IDS.long},'agent','active');`);
+    maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
+    const before = { evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) };
+    const at = (expression: string) => rowidOf(paths, undefined, expression);
+    const refused = await failure<{ code: string; nextStep: string; state: string; committed: boolean; details: unknown }>(() => inspectSqliteUpgrade(paths));
+    // In SQLite's order: text by its bytes (0x61, 0x62 0x61 0x63, 0x62 0x61 0x64, 0x6E, 0x78), then the blob.
+    expect(refused).toMatchObject({ code: "upgrade_account_id_unsupported", nextStep: UNSUPPORTED_ACCOUNT_ID_NEXT_STEP, state: "upgrade_needed", committed: false });
+    expect(refused.details).toEqual({
+      findings: [
+        reported("a\\u{a}b", "human account", at(IDS.newline)),
+        reported("back\\\\slash", "agent account", at(IDS.backslash)),
+        reported(`rowid ${at(IDS.invalid)}`, "human account", at(IDS.invalid), "an ID of 4 bytes that is not valid UTF-8 text, shown by its rowid"),
+        reported("nul\\u{0}id", "agent account", at(IDS.nul)),
+        reported(`${"x".repeat(200)}…`, "agent account", at(IDS.long), "an ID of 200000 bytes, longer than the account operations accept"),
+        reported(`rowid ${at(IDS.blob)}`, "human account", at(IDS.blob), "an ID stored as blob, not as text, shown by its rowid"),
+      ],
+      count: 6, truncated: false,
+    });
+    expect({ evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) }).toEqual(before);
+    expect(before.evidence.plan).toBe(false);
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
+    // Below 57 the account operations' rule is not the upgrade's: a lower target never refuses for it (its own domains judge these rows).
+    expect(code(() => inspectSqliteUpgrade(paths, 52))).not.toBe("upgrade_account_id_unsupported");
   }, CYCLE);
 });
 
