@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runAccountCommand, runRoleCommand } from "@/cli/session-describe";
+import { runAccountCommand, runRoleCommand, SessionDescribeError } from "@/cli/session-describe";
+import { AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "@/server/admin-socket";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
 import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
@@ -28,13 +30,18 @@ import { count, HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./
  * owner becomes a human with installation admin only through the upgrade; and
  * account.disable ends that account's sessions, also for a request already
  * past its runner. Nothing here writes a grant, a credential or a session of
- * its own.
+ * its own: every human sign-in is enrolled by account.enroll (D3-1d), here
+ * through the trusted local operator's `account enroll` on the running
+ * controller's private socket, after better-auth was selected with nothing
+ * enrolled.
  *
  * Every started controller follows the production start: the controller lock,
  * the store, account-mode preparation, the startup policy, browser
  * authentication, then the operation retention (once per started store, and
- * it must succeed) before the operations runtime is composed. All paths are
- * synthetic and explicit, and no product variable is inherited.
+ * it must succeed) before the operations runtime is composed with this
+ * lifetime's session authority and account provider port; the API listener,
+ * then the private socket with the same runtime. All paths are synthetic and
+ * explicit, and no product variable is inherited.
  */
 let peers = 40;
 const closes: Array<() => Promise<unknown> | unknown> = [];
@@ -73,8 +80,9 @@ async function accountsFixture(seed: "none" | "former-owner") {
   const paths = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
   const former = seed === "former-owner" ? await upgradedFormerOwner(paths.databasePath) : null;
 
-  // The operator's offline setup under the controller lock: provider configuration, the former owner's
-  // enrollment, and the next-start selection of better-auth. Everything opened here is closed, also on failure.
+  // The operator's offline setup under the controller lock: provider configuration and the next-start
+  // selection of better-auth, with nothing enrolled (the former owner included: it is enrolled by
+  // account.enroll once the controller runs). Everything opened here is closed, also on failure.
   const setup = await (async () => {
     const undo = unwinder();
     try {
@@ -87,7 +95,6 @@ async function accountsFixture(seed: "none" | "former-owner") {
       undo.push(() => administration.dispose());
       const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
       await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
-      if (former) await administration.execute({ command: "auth-provider", action: "enroll", principalId: former.principalId, input: { email: email("former"), name: "Former owner", password: HUMAN_PASSWORD } });
       const modeSet = await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
       const status = await administration.execute({ command: "auth-provider", action: "status" });
       return { installation, modeSet, status };
@@ -97,9 +104,12 @@ async function accountsFixture(seed: "none" | "former-owner") {
   // The runtime clock of the operations (and of their retention); a skew makes an existing login stale.
   const clock = { skew: 0 };
   const now = () => Date.now() + clock.skew;
-  const logs = { lines: [] as string[], controller(message: string) { logs.lines.push(message); } };
+  // The controller log: each message, and separately the details given with it.
+  const logs = { lines: [] as string[], details: [] as unknown[],
+    controller(message: string, details?: unknown) { logs.lines.push(message); if (details !== undefined) logs.details.push(details); } };
+  /** Everything an HTTP reply or an operator command returned, wrote or threw: what a caller or a terminal could see. */
+  const transcript: unknown[] = [];
   let store: SqliteStateStore | undefined;
-  let administration: ReturnType<typeof createControllerAuthentication> | undefined;
   let operations: ReturnType<typeof buildOperationsRuntime> | undefined;
   let server: ReturnType<typeof createControllerServer> | undefined;
   let running: ReturnType<typeof unwinder> | null = null;
@@ -115,7 +125,6 @@ async function accountsFixture(seed: "none" | "former-owner") {
       const authentication = await owned.admission.run(() => new AuthenticationService(owned));
       const owner = createControllerAuthentication({ store: owned, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
       undo.push(() => owner.dispose());
-      administration = owner;
       expect(authentication.mode()).toBe("better-auth");
       await authentication.prepareAccountMode();
       await owned.admission.run(() => authentication.assertStartupPolicy());
@@ -124,10 +133,12 @@ async function accountsFixture(seed: "none" | "former-owner") {
       // without it every keyed request would be refused as idempotency_unavailable.
       const retention = await initializeOperationRetention({ store: owned, now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });
       if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logs.lines)}`);
+      // As the controller composes it: the session authority and the account provider port of this one lifetime.
+      let privateSocket: AdminSocketServer | undefined;
       const built = buildOperationsRuntime({ store: owned, activeMode: authentication.mode(), now, logs, retention,
-        eligibility: owner, provider: owner.operationSessionAuthority(), requestBudget: owner.requestBudget,
+        eligibility: owner, provider: owner.operationSessionAuthority(), accountProvider: owner.accountProviderPort(), requestBudget: owner.requestBudget,
         projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
-        listeners: { api: () => http.server.listening } });
+        listeners: { api: () => http.server.listening, unix: () => privateSocket?.server.listening === true } });
       // The runner copied the fingerprint key; nothing outside it keeps the key's bytes.
       retention.fingerprintKey.fill(0);
       operations = built;
@@ -139,6 +150,14 @@ async function accountsFixture(seed: "none" | "former-owner") {
       // Shutdown fences new cookie work before the listener drains.
       undo.push(() => owner.stop());
       await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(0, "127.0.0.1", () => { http.server.off("error", reject); resolve(); }); });
+      // The trusted local operator's private socket, mounted on the same runtime as the controller mounts it.
+      // Its legacy body channel serves only the provider administration's own commands here.
+      const socket = await listenAdminSocket(paths.adminSocketPath, body => owner.execute(body), built).catch((error: unknown) => {
+        // A listener whose cleanup was not confirmed still has an owner to close.
+        if (error instanceof AdminSocketStartupError) undo.push(() => error.owner.close());
+        throw error;
+      });
+      privateSocket = socket; undo.push(() => socket.close());
       server = http;
       expect(logs.lines).not.toContain("operations.retention_unavailable");
       running = undo;
@@ -156,11 +175,16 @@ async function accountsFixture(seed: "none" | "former-owner") {
 
   const driver = () => createBoundaryDriver({ kind: "api", localAddress: `127.0.0.${peers++}`, server: server!.server, close: () => server!.close(),
     legacyPath: "/api/auth/get-session", acceptedCredentials: ["cookie"] });
+  /** Records a reply's body and headers in the transcript, leaving the reply itself untouched. */
+  const recorded = <T extends { reply: Promise<Reply> }>(sent: T): T => {
+    sent.reply.then(reply => { transcript.push({ body: reply.body, headers: reply.headers }); }, () => undefined);
+    return sent;
+  };
   /** One browser with its own cookie jar on the real listener; every request carries Host, Origin and its cookie. */
   const browser = () => {
     const d = driver(); let cookie = `${SESSION}unresolved`;
     const send = (path = operationRoute, body: unknown = {}, headers: Record<string, string> = {}) =>
-      d.send({ path, body: JSON.stringify(body), headers: { Host: "controller.test", Origin: ORIGIN, "Content-Type": "application/json", Cookie: cookie, ...headers } });
+      recorded(d.send({ path, body: JSON.stringify(body), headers: { Host: "controller.test", Origin: ORIGIN, "Content-Type": "application/json", Cookie: cookie, ...headers } }));
     const call = async (path = operationRoute, body: unknown = {}, headers: Record<string, string> = {}) => {
       const reply = await send(path, body, headers).reply;
       for (const line of reply.headers["set-cookie"] ?? []) if (line.startsWith(SESSION)) cookie = line.split(";")[0]!;
@@ -170,8 +194,8 @@ async function accountsFixture(seed: "none" | "former-owner") {
       login: (address: string, password = HUMAN_PASSWORD) => call("/api/auth/sign-in/email", { email: address, password }), cookie: () => cookie };
   };
   /** A request with no browser context at all: no Cookie and no Origin header, and at most one bearer. */
-  const machine = (operation: string, input: unknown = {}, bearer?: string) => driver().send({ path: `/api/operations/${operation}`, body: JSON.stringify(input),
-    headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } }).reply;
+  const machine = (operation: string, input: unknown = {}, bearer?: string) => recorded(driver().send({ path: `/api/operations/${operation}`, body: JSON.stringify(input),
+    headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } })).reply;
   /** The trusted local operator's offline `account` command, lock-first under the controller lock. */
   const account = async (...args: string[]) => {
     const lines: string[] = [], errors: string[] = [];
@@ -192,10 +216,37 @@ async function accountsFixture(seed: "none" | "former-owner") {
     const lock = acquireControllerLock(paths.controllerLockPath), store = new SqliteStateStore(paths.databasePath);
     try { return seedKnowledgeProject(store, name).id; } finally { await store.closeAfterDrain(); lock.release(); }
   };
-  const enroll = (principalId: string, address: string) => administration!.execute({ command: "auth-provider", action: "enroll", principalId,
-    input: { email: address, name: "Fixture human", password: HUMAN_PASSWORD } });
+  /**
+   * The trusted local operator's `account enroll|recover` (D3-1d): the JSON object on a pipe, never an argument,
+   * then the running controller's private socket (the held lock offline). The command's one answer: the receipt
+   * it printed, or the public refusal it reported or threw. Everything it wrote or threw is in the transcript.
+   */
+  const operator = async (verb: "enroll" | "recover", accountId: string, body: Record<string, unknown>, key?: string): Promise<{ answer: unknown } | { refused: unknown }> => {
+    const lines: string[] = [], errors: string[] = [];
+    const input = Readable.from([Buffer.from(JSON.stringify(body), "utf8")]);
+    try {
+      await runAccountCommand([verb, accountId, "--input-stdin", ...(key === undefined ? [] : ["--idempotency-key", key]), "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory],
+        { write: line => lines.push(line), reportError: line => errors.push(line) }, undefined, { input });
+    } catch (error) {
+      transcript.push({ lines, errors, thrown: String(error), error: error instanceof SessionDescribeError ? error.error : null });
+      if (!(error instanceof SessionDescribeError) || lines.length || errors.length) throw error;
+      return { refused: error.error };
+    }
+    transcript.push({ lines, errors });
+    if (lines.length + errors.length !== 1) throw new Error(`Unexpected account ${verb} output: ${JSON.stringify({ lines, errors })}`);
+    return lines.length ? { answer: JSON.parse(lines[0]!) as unknown } : { refused: (JSON.parse(errors[0]!) as { error: unknown }).error };
+  };
+  /** The operator enrolls a human sign-in through account.enroll; anything but this request's receipt fails the fixture. */
+  const enroll = async (principalId: string, address: string, password = HUMAN_PASSWORD) => {
+    const reply = await operator("enroll", principalId, { email: address, name: "Fixture human", password });
+    const answer = "answer" in reply ? reply.answer as { accountId?: unknown; revision?: unknown } : null;
+    if (!answer || answer.accountId !== principalId || typeof answer.revision !== "string" || !/^[0-9a-f]{32}$/.test(answer.revision) || Object.keys(answer).length !== 2) {
+      throw new Error(`Unexpected enrollment answer: ${JSON.stringify(reply)}`);
+    }
+    return { accountId: principalId, revision: answer.revision };
+  };
   const rows = (sql: string, ...values: unknown[]) => readCommitted(paths.databasePath, db => db.prepare(sql).all(...values));
-  return { root, paths, former, ...setup, start, stop, browser, machine, account, role, project, enroll, rows, logs,
+  return { root, paths, former, ...setup, start, stop, browser, machine, account, role, project, operator, enroll, rows, logs, transcript,
     skew: (ms: number) => { clock.skew = ms; }, store: () => store!, operations: () => operations! };
 }
 
@@ -233,7 +284,9 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
       .toEqual([{ actor: OPERATOR_PRINCIPAL_ID, account: first, method: "local_lock" }]);
 
     await f.start();
+    // The operator enrolls its sign-in through account.enroll on the private socket; that grants nothing and issues no session.
     await f.enroll(first, email("first"));
+    expect(count(f.paths.databasePath, "account_grants")).toBe(0); expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
     const human = f.browser();
     expect((await human.login(email("first"))).status).toBe(200);
     expect((await human.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first }, mode: "better-auth" });
@@ -257,8 +310,16 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     expect(f.rows("SELECT id,kind,status,last_used_at FROM principal_credentials WHERE principal_id=?", former.principalId))
       .toEqual([{ id: ownerSessionId, kind: "owner_session", status: "revoked", last_used_at: null }]);
     expect(f.modeSet).toMatchObject({ configuredMode: "better-auth" });
+    // better-auth was selected with nothing enrolled: the upgrade granted admin, but no sign-in exists yet.
+    for (const table of ["authentication_provider_subjects", "authentication_ba_session"]) expect(count(f.paths.databasePath, table), table).toBe(0);
 
     await f.start();
+    // Before its enrollment the former owner cannot sign in; the operator then enrolls it through account.enroll.
+    const unenrolled = await f.browser().login(email("former"));
+    expect(unenrolled.status).toBe(401); expect(sessionSet(unenrolled)).toBeNull();
+    const enrolled = await f.enroll(former.principalId, email("former"));
+    expect(f.rows("SELECT event_type,actor,json_extract(details_json,'$.principalId') account,json_extract(details_json,'$.revision') revision,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type LIKE 'authentication.provider.%'"))
+      .toEqual([{ event_type: "authentication.provider.account_provisioned", actor: OPERATOR_PRINCIPAL_ID, account: former.principalId, revision: enrolled.revision, method: "local_socket" }]);
     const admin = f.browser();
     expect((await admin.login(email("former"))).status).toBe(200);
     expect((await admin.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: former.principalId } });
@@ -681,6 +742,249 @@ describe("D3-1c: agent tokens through the shared token operations", () => {
       { operation_id: "account.token_revoke", idempotency_key: "d3-1c-revoke", principal: `account:${first}`, state: "completed" },
     ]);
     expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
+  });
+});
+
+/**
+ * D3-1d with the real provider, the real composition and the real shared
+ * provider operations: a human sign-in is enrolled only by account.enroll and
+ * its password replaced only by account.recover, by the trusted local operator
+ * on the private socket or by a human holding installation admin through a
+ * fresh login over HTTP. The first admin is enrolled by the operator after
+ * better-auth was selected with nothing enrolled. Every refusal before the
+ * effect writes nothing; each change answers its receipt alone, first and on
+ * replay; its audit names the author, the method and the receipt's revision;
+ * neither operation issues a session or sets a cookie; a recovery ends every
+ * session of the account, the caller's own included, and nothing durable,
+ * logged or answered holds a password. Factor enrollment stays with the
+ * provider ceremonies: here the account has none, and `reset` is shown by its
+ * audit under the same revision (the low-level summary is covered by
+ * local-administration-hooks.test.ts).
+ */
+describe("D3-1d: human enrollment and recovery through the shared provider operations", () => {
+  it("the operator enrolls the first admin, a fresh admin enrolls and recovers, refusals write nothing, and a self-recovery commits, ends its session and replays after a fresh login", async () => {
+    const f = await accountsFixture("none");
+    const REVISION = /^[0-9a-f]{32}$/;
+    const error = (category: string, status: number, reason: string, retry: string, effect: string | null) => ({ error: { category, status, reason, retry, effect } });
+    const PASSWORDS = {
+      admin: "fixture-admin-password-1", self: "fixture-admin-password-2", member: "fixture-member-password-1",
+      recovered: "fixture-member-password-2", reset: "fixture-member-password-3", other: "fixture-other-password-9",
+    };
+    const FIRST_EMAIL = "first@fixture.invalid";
+    const PROVIDER_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.principalId') account,json_extract(details_json,'$.revision') revision,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('authentication.provider.account_provisioned','authentication.provider.password_recovered','authentication.provider.factors_reset') ORDER BY id";
+    const records = () => f.rows("SELECT operation_id,idempotency_key,principal,state FROM operation_idempotency ORDER BY operation_id,idempotency_key,principal");
+    const retained = (key: string) => (f.rows("SELECT principal,state,result_json FROM operation_idempotency WHERE idempotency_key=?", key) as Array<{ principal: string; state: string; result_json: string }>)
+      .map(row => ({ ...row, result_json: JSON.parse(row.result_json) as unknown }));
+    const sessionsOf = (id: string) => f.rows("SELECT count(*) n FROM authentication_ba_session s JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?", id);
+    /** Everything a refused request could have touched: principals, grants, sign-ins, passwords, sessions, records and audit. */
+    const durable = () => ({
+      principals: f.rows("SELECT id,kind,status FROM remote_principals ORDER BY id"),
+      grants: f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants ORDER BY rowid"),
+      mappings: f.rows("SELECT provider_id,subject,principal_id,status,linked_at,revoked_at FROM authentication_provider_subjects ORDER BY provider_id,subject"),
+      users: f.rows("SELECT id,email,name FROM authentication_ba_user ORDER BY id"),
+      passwords: f.rows("SELECT id,userId,providerId,password FROM authentication_ba_account ORDER BY id"),
+      sessions: f.rows("SELECT id,userId FROM authentication_ba_session ORDER BY id"),
+      records: records(),
+      audit: f.rows("SELECT id,event_type,actor,details_json FROM controller_audit_events ORDER BY id"),
+    });
+
+    // The trusted local operator, offline under the controller lock: the admin-to-be, a member, a spare human, a human
+    // disabled before any enrollment, and an agent, all with nothing; then the first human's installation admin role.
+    const create = async (kind: "human" | "agent") => ((await f.account("create", kind)) as { account: { accountId: string } }).account.accountId;
+    const first = await create("human"), member = await create("human"), spare = await create("human"), disabled = await create("human"), agent = await create("agent");
+    await f.role("admin-role", "grant", first, "--expected-revision", "0");
+    expect((await f.account("disable", disabled)).account).toMatchObject({ accountId: disabled, kind: "human", status: "disabled" });
+    for (const table of ["authentication_ba_user", "authentication_provider_subjects", "authentication_ba_session"]) expect(count(f.paths.databasePath, table), table).toBe(0);
+
+    await f.start();
+    // The first admin: enrolled by the operator on the private socket, keyed. The email is stored trimmed and lowercase.
+    const firstEnrollment = { email: "  First@Fixture.Invalid ", name: "First admin", password: PASSWORDS.admin };
+    const operatorEnrolled = await f.operator("enroll", first, firstEnrollment, "d3-1d-first");
+    expect(operatorEnrolled).toEqual({ answer: { accountId: first, revision: expect.stringMatching(REVISION) } });
+    const firstRevision = ((operatorEnrolled as { answer: { revision: string } }).answer).revision;
+    // The operator's replay is the receipt; the same key with another password is a conflict before any effect.
+    expect(await f.operator("enroll", first, firstEnrollment, "d3-1d-first")).toEqual(operatorEnrolled);
+    expect(await f.operator("enroll", first, { ...firstEnrollment, password: PASSWORDS.other }, "d3-1d-first"))
+      .toEqual({ refused: error("conflict", 409, "idempotency_conflict", "none", "not_started").error });
+    expect(retained("d3-1d-first")).toEqual([{ principal: "operator", state: "completed", result_json: { accountId: first, revision: firstRevision } }]);
+    expect(f.rows("SELECT u.email,u.name FROM authentication_provider_subjects m JOIN authentication_ba_user u ON u.id=m.subject WHERE m.principal_id=? AND m.status='active'", first))
+      .toEqual([{ email: FIRST_EMAIL, name: "First admin" }]);
+    // Enrollment issues no session and grants nothing.
+    expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: first, role: "admin", scope_kind: "installation", project_id: null }]);
+    expect(f.rows(PROVIDER_EVENTS)).toEqual([{ event_type: "authentication.provider.account_provisioned", actor: OPERATOR_PRINCIPAL_ID, account: first, revision: firstRevision, method: "local_socket" }]);
+
+    const admin = f.browser();
+    expect((await admin.login(FIRST_EMAIL, PASSWORDS.admin)).status).toBe(200);
+    expect((await admin.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first } });
+    expect((await admin.operation("account.get", { accountId: member })).body).toMatchObject({ account: { accountId: member, kind: "human", status: "active", enrollment: "absent" } });
+
+    // Refused before any effect, each for its own cause, under keys that must not be reserved: a stale login, then the
+    // targets (an agent, a disabled human, an unknown account, a human with no sign-in to recover, one already enrolled,
+    // and an email another account uses).
+    const enrollMember = { accountId: member, email: email("member"), name: "Member", password: PASSWORDS.member };
+    let before = durable();
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    const stale = error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started");
+    expect(await admin.operation("account.enroll", enrollMember, { "Idempotency-Key": "d3-1d-x-stale" })).toMatchObject({ status: 403, body: stale });
+    expect(await admin.operation("account.recover", { accountId: first, newPassword: PASSWORDS.other }, { "Idempotency-Key": "d3-1d-x-stale-self" })).toMatchObject({ status: 403, body: stale });
+    // A read needs no fresh login.
+    expect((await admin.operation("account.get", { accountId: member })).status).toBe(200);
+    f.skew(0);
+    const targets = [
+      ["account.enroll", { ...enrollMember, accountId: agent }, error("invalid_request", 400, "invalid_account_kind", "none", "not_started")],
+      ["account.recover", { accountId: agent, newPassword: PASSWORDS.other }, error("invalid_request", 400, "invalid_account_kind", "none", "not_started")],
+      ["account.enroll", { ...enrollMember, accountId: disabled }, error("conflict", 409, "account_disabled", "none", "not_started")],
+      ["account.recover", { accountId: disabled, newPassword: PASSWORDS.other }, error("conflict", 409, "account_disabled", "none", "not_started")],
+      ["account.enroll", { ...enrollMember, accountId: "00000000-0000-4000-8000-000000000000" }, error("not_found", 404, "account_not_found", "none", "not_started")],
+      ["account.recover", { accountId: spare, newPassword: PASSWORDS.other }, error("conflict", 409, "not_linked", "none", "not_started")],
+      ["account.enroll", { ...enrollMember, accountId: first }, error("conflict", 409, "subject_conflict", "none", "not_started")],
+      ["account.enroll", { ...enrollMember, accountId: spare, email: ` ${FIRST_EMAIL.toUpperCase()}` }, error("conflict", 409, "email_in_use", "none", "not_started")],
+    ] as const;
+    for (const [index, [operation, input, expected]] of targets.entries()) {
+      const reply = await admin.operation(operation, input, { "Idempotency-Key": `d3-1d-x-${index}` });
+      expect(reply, `${operation} ${input.accountId}`).toMatchObject({ status: expected.error.status, body: expected });
+      expect(sessionSet(reply), operation).toBeNull();
+    }
+    expect(durable()).toEqual(before);
+
+    // A fresh admin enrolls the member: the receipt alone, no session and no cookie; the keyed replay is re-decided
+    // (a stale login is refused, a fresh one answered) and the same key with another password is a conflict.
+    const enrolled = await admin.operation("account.enroll", enrollMember, { "Idempotency-Key": "d3-1d-member" });
+    expect(enrolled.status).toBe(200); expect(enrolled.headers["cache-control"]).toBe("no-store");
+    expect(enrolled.body).toEqual({ accountId: member, revision: expect.stringMatching(REVISION) });
+    expect(sessionSet(enrolled)).toBeNull();
+    const memberRevision = (enrolled.body as { revision: string }).revision;
+    expect(memberRevision).not.toBe(firstRevision);
+    expect(sessionsOf(member)).toEqual([{ n: 0 }]);
+    expect(await admin.operation("account.enroll", enrollMember, { "Idempotency-Key": "d3-1d-member" })).toMatchObject({ status: 200, body: enrolled.body });
+    f.skew(FRESH_LOGIN_WINDOW_MS + 60_000);
+    expect(await admin.operation("account.enroll", enrollMember, { "Idempotency-Key": "d3-1d-member" })).toMatchObject({ status: 403, body: stale });
+    f.skew(0);
+    expect(await admin.operation("account.enroll", { ...enrollMember, password: PASSWORDS.other }, { "Idempotency-Key": "d3-1d-member" }))
+      .toMatchObject({ status: 409, body: error("conflict", 409, "idempotency_conflict", "none", "not_started") });
+    expect((await admin.operation("account.enroll", enrollMember, { "Idempotency-Key": "d3-1d-member" })).body).toEqual(enrolled.body);
+    expect(retained("d3-1d-member")).toEqual([{ principal: `account:${first}`, state: "completed", result_json: { accountId: member, revision: memberRevision } }]);
+    expect((await admin.operation("account.get", { accountId: member })).body).toMatchObject({ account: { accountId: member, enrollment: "active" } });
+    expect(sessionsOf(member)).toEqual([{ n: 0 }]);
+
+    // The member signs in, holds no installation role, and may neither enroll another account nor recover its own;
+    // an agent token is refused as human-only. Nothing is written for any of them.
+    const human = f.browser();
+    expect((await human.login(email("member"), PASSWORDS.member)).status).toBe(200);
+    const memberCookie = human.cookie();
+    expect(memberCookie).toMatch(/^__Secure-wtc\.session_token=[^;\s]+$/); expect(memberCookie).not.toBe(`${SESSION}unresolved`);
+    const asMember = (id: string, input: unknown = {}, key?: string) =>
+      human.send(`/api/operations/${id}`, input, { ...(key ? { "Idempotency-Key": key } : {}), Cookie: memberCookie }).reply;
+    expect((await asMember("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: member } });
+    const issued = await admin.operation("account.token_issue", { accountId: agent }, { "Idempotency-Key": "d3-1d-agent" });
+    expect(issued.status).toBe(200);
+    const agentToken = (issued.body as { token: string }).token;
+    before = durable();
+    const forbidden = error("forbidden", 403, "permission_denied", "none", "not_started");
+    expect(await asMember("account.enroll", { ...enrollMember, accountId: spare, email: email("spare") }, "d3-1d-x-member-enroll")).toMatchObject({ status: 403, body: forbidden });
+    expect(await asMember("account.recover", { accountId: member, newPassword: PASSWORDS.other }, "d3-1d-x-member-self")).toMatchObject({ status: 403, body: forbidden });
+    const humanOnly = error("forbidden", 403, "human_only", "none", "not_started");
+    expect(await f.machine("account.enroll", { ...enrollMember, accountId: spare, email: email("spare") }, agentToken)).toMatchObject({ status: 403, body: humanOnly });
+    expect(await f.machine("account.recover", { accountId: member, newPassword: PASSWORDS.other }, agentToken)).toMatchObject({ status: 403, body: humanOnly });
+    expect(durable()).toEqual(before);
+
+    // The admin recovers the member, factors preserved: the receipt alone and no cookie; every session of the member
+    // ends at once, the admin's own goes on; the old password is refused and the new one signs in. The replay is the
+    // receipt and ends nothing again; the same key with another password is a conflict.
+    const recovery = { accountId: member, newPassword: PASSWORDS.recovered };
+    const recovered = await admin.operation("account.recover", recovery, { "Idempotency-Key": "d3-1d-recover" });
+    expect(recovered.status).toBe(200); expect(recovered.headers["cache-control"]).toBe("no-store");
+    expect(recovered.body).toEqual({ accountId: member, revision: expect.stringMatching(REVISION) });
+    expect(sessionSet(recovered)).toBeNull();
+    const recoveredRevision = (recovered.body as { revision: string }).revision;
+    expect(sessionsOf(member)).toEqual([{ n: 0 }]);
+    expect(await asMember("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    expect((await admin.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first } });
+    const oldPassword = await f.browser().login(email("member"), PASSWORDS.member);
+    expect(oldPassword.status).toBe(401); expect(sessionSet(oldPassword)).toBeNull();
+    const again = f.browser();
+    expect((await again.login(email("member"), PASSWORDS.recovered)).status).toBe(200);
+    expect(sessionsOf(member)).toEqual([{ n: 1 }]);
+    expect(await admin.operation("account.recover", recovery, { "Idempotency-Key": "d3-1d-recover" })).toMatchObject({ status: 200, body: recovered.body });
+    expect((await again.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: member } });
+    expect(await admin.operation("account.recover", { ...recovery, newPassword: PASSWORDS.other }, { "Idempotency-Key": "d3-1d-recover" }))
+      .toMatchObject({ status: 409, body: error("conflict", 409, "idempotency_conflict", "none", "not_started") });
+    expect(retained("d3-1d-recover")).toEqual([{ principal: `account:${first}`, state: "completed", result_json: { accountId: member, revision: recoveredRevision } }]);
+
+    // A recovery that resets factors answers the same receipt shape (no factor summary) and audits both changes
+    // under its one revision; it ends the session just signed in.
+    const resetReply = await admin.operation("account.recover", { accountId: member, newPassword: PASSWORDS.reset, factors: "reset" }, { "Idempotency-Key": "d3-1d-reset" });
+    expect(resetReply.status).toBe(200);
+    expect(resetReply.body).toEqual({ accountId: member, revision: expect.stringMatching(REVISION) });
+    const resetRevision = (resetReply.body as { revision: string }).revision;
+    expect(sessionsOf(member)).toEqual([{ n: 0 }]);
+    expect(await again.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+
+    // Self-recovery: the admin replaces its own password. The change commits and its record is completed, but the
+    // caller's session is gone before the answer is released, so it is refused with effect committed and no cookie.
+    const adminCookie = admin.cookie();
+    const self = { accountId: first, newPassword: PASSWORDS.self };
+    const selfReply = await admin.operation("account.recover", self, { "Idempotency-Key": "d3-1d-self" });
+    expect(selfReply).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", status: 401, reason: "credential_no_longer_valid", effect: "committed" } } });
+    expect(selfReply.body).not.toHaveProperty("accountId"); expect(selfReply.body).not.toHaveProperty("revision");
+    expect(sessionSet(selfReply)).toBeNull();
+    const selfRecord = retained("d3-1d-self");
+    expect(selfRecord).toEqual([{ principal: `account:${first}`, state: "completed", result_json: { accountId: first, revision: expect.stringMatching(REVISION) } }]);
+    const selfRevision = (selfRecord[0]!.result_json as { revision: string }).revision;
+    expect(sessionsOf(first)).toEqual([{ n: 0 }]);
+    expect(await admin.send(operationRoute, {}, { Cookie: adminCookie }).reply).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    // The old password is refused; a fresh login under the same account replays the retained receipt, which ends nothing.
+    const oldSelf = await f.browser().login(FIRST_EMAIL, PASSWORDS.admin);
+    expect(oldSelf.status).toBe(401); expect(sessionSet(oldSelf)).toBeNull();
+    const back = f.browser();
+    expect((await back.login(FIRST_EMAIL, PASSWORDS.self)).status).toBe(200);
+    const replayed = await back.operation("account.recover", self, { "Idempotency-Key": "d3-1d-self" });
+    expect(replayed).toMatchObject({ status: 200 });
+    expect(replayed.body).toEqual({ accountId: first, revision: selfRevision });
+    expect(sessionSet(replayed)).toBeNull();
+    expect((await back.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: first } });
+    expect(sessionsOf(first)).toEqual([{ n: 1 }]);
+
+    // Every committed change is audited once, with its author, method and the revision its receipt carries; no
+    // refusal left an audit, a record or a sign-in. The enrolled accounts are exactly the two enrolled here.
+    expect(f.rows(PROVIDER_EVENTS)).toEqual([
+      { event_type: "authentication.provider.account_provisioned", actor: OPERATOR_PRINCIPAL_ID, account: first, revision: firstRevision, method: "local_socket" },
+      { event_type: "authentication.provider.account_provisioned", actor: first, account: member, revision: memberRevision, method: "provider_session" },
+      { event_type: "authentication.provider.password_recovered", actor: first, account: member, revision: recoveredRevision, method: "provider_session" },
+      { event_type: "authentication.provider.password_recovered", actor: first, account: member, revision: resetRevision, method: "provider_session" },
+      { event_type: "authentication.provider.factors_reset", actor: first, account: member, revision: resetRevision, method: "provider_session" },
+      { event_type: "authentication.provider.password_recovered", actor: first, account: first, revision: selfRevision, method: "provider_session" },
+    ]);
+    expect(new Set([firstRevision, memberRevision, recoveredRevision, resetRevision, selfRevision]).size).toBe(5);
+    expect(f.rows("SELECT principal_id,status FROM authentication_provider_subjects ORDER BY principal_id"))
+      .toEqual([{ principal_id: first, status: "active" }, { principal_id: member, status: "active" }].sort((a, b) => a.principal_id < b.principal_id ? -1 : 1));
+    expect(records()).toEqual([
+      { operation_id: "account.enroll", idempotency_key: "d3-1d-first", principal: "operator", state: "completed" },
+      { operation_id: "account.enroll", idempotency_key: "d3-1d-member", principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.recover", idempotency_key: "d3-1d-recover", principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.recover", idempotency_key: "d3-1d-reset", principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.recover", idempotency_key: "d3-1d-self", principal: `account:${first}`, state: "completed" },
+      { operation_id: "account.token_issue", idempotency_key: "d3-1d-agent", principal: `account:${first}`, state: "completed" },
+    ]);
+
+    // No password in the audit, the retained records, the controller log, any reply (refusals included) or operator
+    // output, and no email in the audit, the records or the log; the stored password is a hash, never the plaintext.
+    const kept = JSON.stringify({
+      audit: f.rows("SELECT * FROM controller_audit_events"), retained: f.rows("SELECT * FROM operation_idempotency"),
+      logs: f.logs.lines, details: f.logs.details,
+    });
+    const answered = JSON.stringify(f.transcript);
+    // Every reply and operator answer above was recorded, so the check below is not vacuous.
+    expect(f.transcript.length).toBeGreaterThan(40);
+    for (const secret of Object.values(PASSWORDS)) {
+      expect(kept.includes(secret), secret).toBe(false);
+      expect(answered.includes(secret), secret).toBe(false);
+    }
+    for (const address of [FIRST_EMAIL, "First@Fixture.Invalid", email("member"), email("spare")]) expect(kept.includes(address), address).toBe(false);
+    const stored = JSON.stringify(f.rows("SELECT * FROM authentication_ba_account"));
+    for (const secret of Object.values(PASSWORDS)) expect(stored.includes(secret), secret).toBe(false);
     expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
   });
 });
