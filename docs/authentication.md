@@ -588,8 +588,13 @@ never arrived or the record expired (24 hours after its last write), a
 retry can perform the change. Recovery can replace a newer password, end
 newer sessions and, with `"factors": "reset"`, remove factors added since
 the first attempt.
-Offline commands refuse keys. If the result is unknown, check enrollment
-and try signing in before intentionally requesting another reset.
+
+Offline commands refuse keys. If cleanup fails, the CLI reports
+`disposal_unconfirmed` and keeps the locks for operator recovery.
+`committed: true` confirms the change. An effect of `unknown` or
+`cleanup_unconfirmed` means the password may have changed. Once the
+operator has restored access, check enrollment and try signing in before
+requesting another reset.
 
 The HTTP operations are `POST /api/operations/account.enroll` and
 `POST /api/operations/account.recover`. Include `accountId` alongside the
