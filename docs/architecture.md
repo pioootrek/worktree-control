@@ -1641,6 +1641,15 @@ identity, original plan hash and time. A fresh installation writes its empty
 record before creating triggers. For existing data, establishment and resume
 can install the structure while leaving conversion to the explicit upgrade.
 
+The fence checks owner identity during recognition, before the account
+diagnostic pass. For each historical owner ID, member ID or recorded identity,
+SQLite checks the storage class and byte length before returning at most
+640 bytes. The reader requires an exact UTF-8 round trip and a length of
+1 to 160 UTF-16 code units, matching the witness limit. It compares the
+original single ID or hashes the complete IDs in SQLite order. It refuses
+an unreadable value without guessing an identity from a prefix or replacing
+invalid bytes. A null identity represents an empty owner set.
+
 For target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.
 Revoked accounts are included because they still appear in management
@@ -1761,7 +1770,8 @@ and refuses links and unknown entries.
 `upgrade apply --expect <plan hash>` runs in this order:
 
 1. Take both locks, with inspection-only ownership.
-2. Require "upgrade needed". When the state is "current" (so the schema is at
+2. Recognize the database, including the fence's owner identity check, and
+   require "upgrade needed". When the state is "current" (so the schema is at
    this run's target) and the marker records the same plan hash, answer
    "already applied" and change nothing. An earlier plan for a lower target is
    not already applied at a higher one: it is not the plan inspect wrote there. Refuse

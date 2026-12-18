@@ -851,6 +851,12 @@ scheduled for D3-1b.
 
 ### Unsupported account IDs
 
+The fence first checks whether the database still matches the recorded
+owners. An oversized or unreadable historical owner ID can stop the upgrade
+at this check, before an account report is available. Preserve the database,
+its witness and backups together for review. Truncating or replacing an ID
+can change which account it identifies.
+
 When the database reaches `upgrade_needed`, both `upgrade inspect` and
 `upgrade apply` check all owner, human and agent IDs, including revoked
 accounts. IDs must start with an ASCII letter or digit and contain 1 to 160
