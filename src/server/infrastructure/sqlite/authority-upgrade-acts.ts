@@ -41,7 +41,11 @@ import {
  *
  * Kept: the installation token and the authentication mode
  * (`controller_settings`), accounts, passwords, factors and every table of
- * the authentication provider, and history. No Vault ciphertext is read.
+ * the authentication provider, and history. No Vault ciphertext is read. From
+ * target 57 the account domain (`account-upgrade-acts.ts`) converts every
+ * owner principal to a human account after these acts, so the operator's lines
+ * at that target describe the admin as that converted account and no longer
+ * list accounts as unchanged; the acts themselves are the same.
  *
  * The domain has no operator decisions. The reset acts have fixed payloads
  * and the admin act names the account, so the plan hash binds what happens
@@ -411,8 +415,20 @@ const REASONS: Readonly<Record<Extract<AdminDecision, { decision: "none" }>["rea
   no_owner: "no principal of kind owner exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one principal of kind owner exists",
 };
 const LABELS: Readonly<Record<string, string>> = { agent_token: "agent tokens", owner_session: "owner-session credentials", worker_token: "worker tokens" };
-/** What the upgrade keeps, stated in every plan. */
+/** What the upgrade keeps, stated in every plan below step 57. */
 export const AUTHORITY_KEPT = "Kept unchanged: the installation token, the authentication mode, accounts, passwords, factors and history.";
+/**
+ * What the upgrade keeps from step 57, where the account domain converts every
+ * owner principal to a human account: accounts are no longer kept unchanged.
+ */
+export const AUTHORITY_KEPT_CONVERTED_OWNERS = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
+  + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+/**
+ * Without an admin grant, from step 57: no operation of this release grants
+ * admin (the admin grant operations come with a later release), so the line
+ * promises no first admin and names no command.
+ */
+export const AUTHORITY_NO_ADMIN_GRANT = "No operation of this release grants admin: an installation without an admin keeps none until a later release adds admin grants.";
 
 /**
  * What the revocation of credentials asks of the operator. Below step 57 an
@@ -423,8 +439,14 @@ export const AUTHORITY_KEPT = "Kept unchanged: the installation token, the authe
 export const REISSUE_CREDENTIALS = "Every listed token stops working: agents, workers and owner sessions must be issued new credentials.";
 export const REISSUE_CREDENTIALS_RETIRED_OWNER = "Every listed token stops working: agents and workers must be issued new credentials. Owner sessions are never issued again: a former owner signs in as a human account through the authentication provider.";
 
-/** The operator's lines for the authority acts and their review, at the plan's `target` (the lines below step 57 are unchanged). */
+/**
+ * The operator's lines for the authority acts and their review, at the plan's
+ * `target`. The lines below step 57 are unchanged. From step 57 the account
+ * domain converts every owner to a human account, so the admin and kept lines
+ * say so instead of describing an owner account that survives the upgrade.
+ */
 export function describeAuthority(acts: readonly UpgradeAct[], review: AuthorityReview, target: number = ACCOUNT_GRANTS_VERSION): string[] {
+  const converts = target >= OWNER_CONTINUITY_VERSION;
   const lines = [
     "This upgrade is one-way: it revokes every right and credential of the old authorization model, and nothing revoked here can be revived.",
   ];
@@ -441,7 +463,7 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
     for (const entry of review.credentials) {
       lines.push(`Revoke every one of the ${LABELS[entry.kind]}: ${entry.active} active, revoked by this plan; ${entry.revoked} already revoked${entry.revokedWithoutTime ? ` (${entry.revokedWithoutTime} without a revocation time, which this plan sets)` : ""}.`);
     }
-    lines.push(target >= OWNER_CONTINUITY_VERSION ? REISSUE_CREDENTIALS_RETIRED_OWNER : REISSUE_CREDENTIALS);
+    lines.push(converts ? REISSUE_CREDENTIALS_RETIRED_OWNER : REISSUE_CREDENTIALS);
   }
   if (acts.some(act => act.kind === RELEASE_RUNNING_WORK)) {
     const requests = review.remoteRequests, attempts = review.remoteAttempts, runs = review.testRuns;
@@ -450,10 +472,15 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
     lines.push("Attribution and history stay. Interrupting work here does not prove that a remote process stopped.");
   }
   lines.push(`Owner principals: ${review.owners.length === 0 ? "none" : review.owners.map(owner => `${ident(owner.id)} (${owner.status})`).join(", ")}.`);
-  if (review.admin.decision === "grant") lines.push(`Grant admin on the installation to owner account ${ident(review.admin.accountId)}.`);
-  else lines.push(`No account will hold admin after the upgrade: ${REASONS[review.admin.reason]}. The first admin is created later by the local operator.`);
+  if (review.admin.decision === "grant") {
+    lines.push(converts
+      ? `Grant admin on the installation to account ${ident(review.admin.accountId)}, the single active owner principal, which this upgrade converts to a human account.`
+      : `Grant admin on the installation to owner account ${ident(review.admin.accountId)}.`);
+  } else {
+    lines.push(`No account will hold admin after the upgrade: ${REASONS[review.admin.reason]}. ${converts ? AUTHORITY_NO_ADMIN_GRANT : "The first admin is created later by the local operator."}`);
+  }
   lines.push("Rights must be granted again: no old grant, role binding, delegation, membership or worker binding is carried over or rebuilt.");
-  lines.push(AUTHORITY_KEPT);
+  lines.push(converts ? AUTHORITY_KEPT_CONVERTED_OWNERS : AUTHORITY_KEPT);
   return lines;
 }
 

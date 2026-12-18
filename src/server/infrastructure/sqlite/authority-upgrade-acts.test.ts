@@ -23,12 +23,12 @@ import { predictRecovery } from "./test-run-recovery-prediction";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeBackupSource } from "./upgrade-maintenance";
 import { canonicalJson, normaliseUpgradeDecisions, upgradePlanPath, validateUpgradeProposal, type UpgradeAct, type UpgradePlan } from "./upgrade-plan";
 import {
-  AUTHORITY_ACT_DOMAIN, AUTHORITY_KEPT, AUTHORITY_OWNER_LIMIT, AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, GRANT_ADMIN, normaliseAuthorityDecisions, proposeAuthority, RELEASE_RUNNING_WORK,
-  RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
+  AUTHORITY_ACT_DOMAIN, AUTHORITY_KEPT, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT, AUTHORITY_OWNER_LIMIT, AUTHORITY_STORED_COLUMNS, AUTHORITY_TEXT_COLUMNS, describeAuthority, GRANT_ADMIN,
+  normaliseAuthorityDecisions, proposeAuthority, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER, RELEASE_RUNNING_WORK, RESET_PAYLOADS, REVOKE_CREDENTIALS, REVOKE_OLD_GRANTS, type AuthorityReview,
 } from "./authority-upgrade-acts";
 import { CREDENTIAL_KINDS, INSTANT_CHARACTERS, OLD_GRANT_TABLES, resetInstant, REVISED_GRANT_TABLES } from "./authority-reset";
 import { exact, plain } from "./fixtures/exact-rows";
-import { openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
+import { createFencedAt49, openStoreAt49, RELEASED_SCHEMA_VERSION, schemaAt49 } from "./fixtures/released-schema";
 import { emptyTelemetry } from "../../modules/verification";
 import { legacySourceEvidence } from "../../test-source-attribution";
 import { validateDatabase } from "./database-validation";
@@ -514,6 +514,144 @@ describe("authority acts: the admin rule", () => {
       expect(grantsOf(database)).toEqual([{ account_id: "owner-a", role: "admin", scope_kind: "installation", project_id: null, granted_at: PAST }]);
     } finally { database.close(); }
   });
+});
+
+describe("authority acts: the operator's lines by target", () => {
+  /** A fixed review: every count distinct where a line prints it, so a swapped or dropped value changes the text. */
+  const fixedReview = (owners: AuthorityReview["owners"], admin: AuthorityReview["admin"]): AuthorityReview => ({
+    grantTables: OLD_GRANT_TABLES.map(table => ({ table, rows: 2, alreadyRevoked: 1, revokes: 1, revisionAdvances: REVISED_GRANT_TABLES.includes(table) })),
+    credentialScopes: { rows: 1, inert: 1, credentials: { before: { active: 1, revoked: 0, missing: 0 }, after: { active: 0, revoked: 1, missing: 0 } } },
+    credentials: [
+      { kind: "agent_token", active: 2, revoked: 1, revokedWithoutTime: 0, revokes: 2 },
+      { kind: "owner_session", active: 1, revoked: 0, revokedWithoutTime: 0, revokes: 1 },
+      { kind: "worker_token", active: 0, revoked: 1, revokedWithoutTime: 1, revokes: 0 },
+    ],
+    reservations: { active: 3, released: 1, releases: 3 },
+    remoteRequests: { phases: { pending: 1, assigned: 1, completed: 1, cancelled: 1 }, cancels: 2 },
+    remoteAttempts: { phases: { assigned: 1, preparing: 1, running: 1, succeeded: 1, failed: 1, cancel_requested: 1, cancelled: 1, uncertain: 1 }, cancels: 3 },
+    testRuns: { queued: 1, running: 1, unfinishedSummaries: 1, interrupts: 3, trimmed: 3 },
+    owners, admin,
+  });
+  const resetActs: UpgradeAct[] = [
+    { kind: REVOKE_OLD_GRANTS, payload: RESET_PAYLOADS[REVOKE_OLD_GRANTS] },
+    { kind: REVOKE_CREDENTIALS, payload: RESET_PAYLOADS[REVOKE_CREDENTIALS] },
+    { kind: RELEASE_RUNNING_WORK, payload: RESET_PAYLOADS[RELEASE_RUNNING_WORK] },
+  ];
+  const GRANTED = fixedReview([{ id: "owner-a", status: "active" }], { decision: "grant", accountId: "owner-a" });
+  const GRANTED_ACTS: UpgradeAct[] = [...resetActs, { kind: GRANT_ADMIN, payload: { accountId: "owner-a" } }];
+  const NONE = fixedReview([], { decision: "none", reason: "no_owner" });
+  /** The lines every target prints alike, around the credential, owner, admin and kept lines; written out, not built from the module's constants. */
+  const lines = (reissue: string, owners: string, admin: string, kept: string) => [
+    "This upgrade is one-way: it revokes every right and credential of the old authorization model, and nothing revoked here can be revived.",
+    "Revoke knowledge_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Revoke knowledge_role_bindings: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke runtime_delegations: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke runtime_human_memberships: 2 row(s), 1 already revoked (revocation time preserved; their revision still advances), 1 revoked by this plan; every row's revision advances.",
+    "Revoke remote_principal_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Revoke remote_worker_project_grants: 2 row(s), 1 already revoked (revocation time preserved), 1 revoked by this plan.",
+    "Credential scopes: 1 row(s) stay as inert rows; they name 1 credential(s) (before: 1 active, 0 revoked; after: 0 active, 1 revoked).",
+    "Revoke every one of the agent tokens: 2 active, revoked by this plan; 1 already revoked.",
+    "Revoke every one of the owner-session credentials: 1 active, revoked by this plan; 0 already revoked.",
+    "Revoke every one of the worker tokens: 0 active, revoked by this plan; 1 already revoked (1 without a revocation time, which this plan sets).",
+    reissue,
+    "Running work is interrupted: 3 active claim(s) or reservation(s) released (1 already released); 2 remote request(s) cancelled (pending 1, assigned 1); 3 remote attempt(s) set to cancel_requested (assigned 1, preparing 1, running 1).",
+    "Test runs: 3 interrupted (1 queued, 1 running, 1 with an unfinished summary); history trimming then deletes 3 old run(s).",
+    "Attribution and history stay. Interrupting work here does not prove that a remote process stopped.",
+    owners,
+    admin,
+    "Rights must be granted again: no old grant, role binding, delegation, membership or worker binding is carried over or rebuilt.",
+    kept,
+  ];
+  const HISTORICAL_REISSUE = "Every listed token stops working: agents, workers and owner sessions must be issued new credentials.";
+  const HISTORICAL_KEPT = "Kept unchanged: the installation token, the authentication mode, accounts, passwords, factors and history.";
+  const HISTORICAL_GRANTED = lines(HISTORICAL_REISSUE, "Owner principals: owner-a (active).", "Grant admin on the installation to owner account owner-a.", HISTORICAL_KEPT);
+  const HISTORICAL_NONE = lines(HISTORICAL_REISSUE, "Owner principals: none.", "No account will hold admin after the upgrade: no principal of kind owner exists. The first admin is created later by the local operator.", HISTORICAL_KEPT);
+  const CONVERTED_REISSUE = "Every listed token stops working: agents and workers must be issued new credentials. Owner sessions are never issued again: a former owner signs in as a human account through the authentication provider.";
+  const CONVERTED_KEPT = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
+    + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
+  const NO_GRANT = "No operation of this release grants admin: an installation without an admin keeps none until a later release adds admin grants.";
+
+  it.each([52, 53, 54, 55, 56])("prints exactly the historical lines at target %s", target => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(HISTORICAL_GRANTED);
+    expect(describeAuthority(resetActs, NONE, target)).toEqual(HISTORICAL_NONE);
+  });
+
+  it("prints the historical lines without a target", () => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED)).toEqual(HISTORICAL_GRANTED);
+    expect(describeAuthority(resetActs, NONE)).toEqual(HISTORICAL_NONE);
+  });
+
+  it.each([57, 58])("at target %s names the admin as the converted human account, promises no first admin and no longer keeps accounts unchanged", target => {
+    expect(describeAuthority(GRANTED_ACTS, GRANTED, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: owner-a (active).",
+      "Grant admin on the installation to account owner-a, the single active owner principal, which this upgrade converts to a human account.", CONVERTED_KEPT));
+    expect(describeAuthority(resetActs, NONE, target)).toEqual(lines(CONVERTED_REISSUE, "Owner principals: none.",
+      `No account will hold admin after the upgrade: no principal of kind owner exists. ${NO_GRANT}`, CONVERTED_KEPT));
+    for (const [owners, reason] of [
+      [[{ id: "owner-a", status: "revoked" }], "the only owner principal is not active"],
+      [[{ id: "owner-a", status: "active" }, { id: "owner-b", status: "revoked" }], "more than one principal of kind owner exists"],
+    ] as const) {
+      const text = describeAuthority(resetActs, fixedReview([...owners], { decision: "none", reason: owners.length === 1 ? "owner_not_active" : "several_owners" }), target);
+      expect(text).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
+      expect(text.join("\n")).not.toMatch(/first admin|local operator|Grant admin/);
+    }
+  });
+
+  it("keeps the exported constants equal to the written-out lines", () => {
+    expect([REISSUE_CREDENTIALS, AUTHORITY_KEPT, REISSUE_CREDENTIALS_RETIRED_OWNER, AUTHORITY_KEPT_CONVERTED_OWNERS, AUTHORITY_NO_ADMIN_GRANT])
+      .toEqual([HISTORICAL_REISSUE, HISTORICAL_KEPT, CONVERTED_REISSUE, CONVERTED_KEPT, NO_GRANT]);
+  });
+
+  type Owner = { id: string; status: "active" | "revoked" };
+  /** A fenced released 49 with the given owners, a human beside them and the installation principal; synthetic only. */
+  const ownersAt49 = (owners: readonly Owner[]) => {
+    const paths = resolveAppPaths(join(temporary(), "data"));
+    createFencedAt49(paths.databasePath);
+    tamper(paths, database => database.exec(`INSERT OR IGNORE INTO remote_principals(id,kind,status) VALUES('installation','installation','active');
+      INSERT INTO remote_principals(id,kind,status) VALUES ${[...owners.map(owner => `('${owner.id}','owner','${owner.status}')`), "('human-1','human','active')"].join(",")};`));
+    return paths;
+  };
+  const kindsOf = (paths: AppPaths) => read(paths, database => database.prepare("SELECT id,kind,status FROM remote_principals WHERE id IN ('owner-1','owner-2','human-1') ORDER BY id").all());
+
+  it("in the composed review at 57 names the sole active owner's grant as the converted human account and agrees with the account lines and the outcome", async () => {
+    const paths = ownersAt49([{ id: "owner-1", status: "active" }]);
+    const inspection = inspectSqliteUpgrade(paths, 57);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(review(inspection).admin).toEqual({ decision: "grant", accountId: "owner-1" });
+    const acts = inspection.acts!;
+    expect(acts).toContain("Grant admin on the installation to account owner-1, the single active owner principal, which this upgrade converts to a human account.");
+    expect(acts).toContain(CONVERTED_KEPT);
+    expect(acts).toContain(CONVERTED_REISSUE);
+    expect(acts).not.toContain(HISTORICAL_KEPT);
+    expect(acts).not.toContain("Grant admin on the installation to owner account owner-1.");
+    expect(acts.join("\n")).not.toMatch(/first admin|No account will hold admin/);
+    // The account domain states the same conversion and the same single grant.
+    expect(acts.some(line => line.startsWith("Convert every owner principal to an ordinary human account") && line.endsWith(": owner-1 (active)."))).toBe(true);
+    expect(acts).toContain("The single active former owner owner-1 holds the installation admin grant this plan writes.");
+    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), 57);
+    read(paths, database => expect(grantsOf(database)).toEqual([expect.objectContaining({ account_id: "owner-1", role: "admin", scope_kind: "installation", project_id: null })]));
+    expect(kindsOf(paths)).toEqual([{ id: "human-1", kind: "human", status: "active" }, { id: "owner-1", kind: "human", status: "active" }]);
+  }, 30_000);
+
+  it.each([
+    ["no owner", [], "no principal of kind owner exists"],
+    ["one revoked owner", [{ id: "owner-1", status: "revoked" }], "the only owner principal is not active"],
+    ["several owners, one active", [{ id: "owner-2", status: "active" }, { id: "owner-1", status: "revoked" }], "more than one principal of kind owner exists"],
+  ] as const)("in the composed review at 57 with %s grants nothing and names no grant command", async (_name, owners, reason) => {
+    const paths = ownersAt49(owners);
+    const inspection = inspectSqliteUpgrade(paths, 57);
+    expect(inspection).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(review(inspection).admin.decision).toBe("none");
+    expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
+    const acts = inspection.acts!;
+    expect(acts).toContain(`No account will hold admin after the upgrade: ${reason}. ${NO_GRANT}`);
+    expect(acts).toContain(CONVERTED_KEPT);
+    expect(acts).not.toContain(HISTORICAL_KEPT);
+    expect(acts.join("\n")).not.toMatch(/first admin is created|creates the first admin|Grant admin on the installation/);
+    await applySqliteUpgrade(paths, { expect: inspection.planHash! }, backups(paths), 57);
+    read(paths, database => expect(grantsOf(database)).toEqual([]));
+    const converted = [...(owners as readonly Owner[])].sort((a, b) => a.id < b.id ? -1 : 1).map(owner => ({ id: owner.id, kind: "human", status: owner.status }));
+    expect(kindsOf(paths)).toEqual([{ id: "human-1", kind: "human", status: "active" }, ...converted]);
+  }, 30_000);
 });
 
 describe("authority acts: the same reset as the quarantine", () => {
