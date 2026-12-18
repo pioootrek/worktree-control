@@ -6,17 +6,25 @@ import { tmpdir } from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { LinuxWorkerRecoveryHost } from "@/server/infrastructure/git";
+import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, type AuthenticatedPrincipal } from "@/server/modules/identity";
+import { scopedAgent, tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
 import type { EnqueueTestInput } from "@/server/modules/verification";
 import { remoteReportSchema } from "@/shared/contracts/remote-verification";
 import { WorkerRecoveryService, RemoteVerificationWorker, hasUnconfirmedRemoteExecution, type WorkerReceipt } from "./index";
+import { RECOVERY_STATE_MACHINE_ACTOR, recoveryStateMachinePort, retiredRecoveryCallers } from "./fixtures/recovery-authority";
 
 const disposals: Array<() => void> = [];
 afterEach(() => { vi.restoreAllMocks(); for (const dispose of disposals.splice(0).reverse()) dispose(); });
 // All boot transitions here are simulated. No machine restart is performed.
+// Owner-only recovery has no current authority after D3-1a (D3-12 replaces
+// it): the real identity service refuses every caller, which the refusal test
+// shows on real credentials. The state machine runs behind the narrow
+// test-only port of fixtures/recovery-authority, as `f.recovery` with `f.actor`;
+// `f.publicRecovery()` is the same service over the real identity service.
 const originalBoot = "11111111-1111-4111-8111-111111111111", nextBoot = "22222222-2222-4222-8222-222222222222";
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "wtc-owner-recovery-"));
@@ -26,13 +34,14 @@ function fixture() {
   writeFileSync(join(human, "keep"), "human"); writeFileSync(join(cache, "keep"), "source-cache");
   let store = new SqliteStateStore(databasePath);
   disposals.push(() => store.close());
-  let identity = new IdentityService(store);
-  const session = identity.bootstrapOwnerSession();
-  let owner = identity.authenticateBearer(session.token);
+  // The current authority of a fresh installation: token mode and its installation token.
+  const current = tokenModeIdentity(store);
+  let identity = current.identity, installation = current.installation;
+  const port = recoveryStateMachinePort();
   const project = store.addProject({ name: "human", repositoryPath: human, port: 3199, executable: "", args: [], launchPreset: "none" });
   let boot = originalBoot, host = "a".repeat(64), readable = true;
   const adapter = () => new LinuxWorkerRecoveryHost(databasePath, () => { if (!readable) throw new Error("unreadable"); return { host, boot }; });
-  let recovery = new WorkerRecoveryService(store.remoteConnection, adapter(), identity);
+  let recovery = new WorkerRecoveryService(store.remoteConnection, adapter(), port);
   const start = (attemptId = "attempt") => {
     const receipt: WorkerReceipt = { assignment: { attemptId, requestId: `request-${attemptId}`, workerId: "worker", projectId: "remote-project", presetId: "node:test", commitSha: "a".repeat(40) },
       localRunId: `run-${attemptId}`, cancellationRequested: false, reports: [], acknowledgedSequence: 0 };
@@ -48,29 +57,33 @@ function fixture() {
     return receipt;
   };
   const reopen = () => {
-    store.close(); store = new SqliteStateStore(databasePath); identity = new IdentityService(store); owner = identity.authenticateBearer(session.token);
-    recovery = new WorkerRecoveryService(store.remoteConnection, adapter(), identity);
+    store.close(); store = new SqliteStateStore(databasePath);
+    const authentication = new AuthenticationService(store);
+    identity = new IdentityService(store, undefined, undefined, undefined, authentication);
+    installation = authentication.authenticateInstallation(current.installationToken)!;
+    recovery = new WorkerRecoveryService(store.remoteConnection, adapter(), port);
   };
   const blocked = () => hasUnconfirmedRemoteExecution(store.remoteConnection.receipts(), () => null, receipt => recovery.isReconciled(receipt));
   const input = (path = human): EnqueueTestInput => ({ projectId: project.id, actor: "local-user",
     worktree: { path, head: "b".repeat(40), shortHead: "bbbbbbbb", branch: null, detached: true, dirty: false, locked: false, prunable: false },
     command: { cwd: path, executable: process.execPath, args: ["-e", "process.exit(0)"], preset: { id: "node:test", name: "test", adapter: "node", timeoutMs: 1000 } },
     environment: { environment: {}, mode: "clean", profile: "unit", inheritedServerProfile: null, variableNames: [] } });
-  return { root, databasePath, workspaceRoot, cache, human, start, reopen, blocked, input,
-    get store() { return store; }, get identity() { return identity; }, get owner() { return owner; }, get recovery() { return recovery; },
+  return { root, databasePath, workspaceRoot, cache, human, start, reopen, blocked, input, actor: RECOVERY_STATE_MACHINE_ACTOR,
+    get store() { return store; }, get identity() { return identity; }, get installation() { return installation; }, get recovery() { return recovery; },
+    publicRecovery: () => new WorkerRecoveryService(store.remoteConnection, adapter(), identity),
     reboot() { boot = nextBoot; }, changeHost() { host = "b".repeat(64); }, unreadable() { readable = false; } };
 }
 
 it("uses a simulated same-host reboot to release admission after reopen, retaining uncertain reports and excluding artifacts", async () => {
   const f = fixture(), receipt = f.start();
   const old = f.store.remoteConnection.receipt("attempt")!;
-  expect(f.recovery.inspect("attempt", f.owner)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
-  expect(() => f.recovery.reconcile("attempt", "recover-one", f.owner)).toThrow("recovery_same_boot_unconfirmed");
+  expect(f.recovery.inspect("attempt", f.actor)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_same_boot_unconfirmed" });
+  expect(() => f.recovery.reconcile("attempt", "recover-one", f.actor)).toThrow("recovery_same_boot_unconfirmed");
   f.reboot(); f.reopen();
-  expect(f.recovery.inspect("attempt", f.owner)).toMatchObject({ recoverable: true });
-  const audit = f.recovery.reconcile("attempt", "recover-one", f.owner);
-  expect(audit).toMatchObject({ processExit: "same-host-different-boot", artifacts: "retained-excluded", principalId: f.owner.principalId });
-  expect(f.recovery.reconcile("attempt", "recover-one", f.owner)).toEqual(audit);
+  expect(f.recovery.inspect("attempt", f.actor)).toMatchObject({ recoverable: true });
+  const audit = f.recovery.reconcile("attempt", "recover-one", f.actor);
+  expect(audit).toMatchObject({ processExit: "same-host-different-boot", artifacts: "retained-excluded", principalId: f.actor.principalId });
+  expect(f.recovery.reconcile("attempt", "recover-one", f.actor)).toEqual(audit);
   f.reopen();
   expect(f.blocked()).toBe(false); // No retained local run details or remote config required.
   const saved = f.store.remoteConnection.receipt("attempt")!;
@@ -102,28 +115,49 @@ it("uses a simulated same-host reboot to release admission after reopen, retaini
 
 it("reconciles each blocker independently and rejects conflicting operation reuse", () => {
   const f = fixture(); f.start("one"); f.start("two"); f.reboot();
-  f.recovery.reconcile("one", "recover-one", f.owner);
+  f.recovery.reconcile("one", "recover-one", f.actor);
   expect(f.blocked()).toBe(true);
-  expect(() => f.recovery.reconcile("two", "recover-one", f.owner)).toThrow("recovery_operation_conflict");
-  expect(() => f.recovery.reconcile("one", "different-operation", f.owner)).toThrow("recovery_operation_conflict");
-  f.recovery.reconcile("two", "recover-two", f.owner); f.reopen();
+  expect(() => f.recovery.reconcile("two", "recover-one", f.actor)).toThrow("recovery_operation_conflict");
+  expect(() => f.recovery.reconcile("one", "different-operation", f.actor)).toThrow("recovery_operation_conflict");
+  f.recovery.reconcile("two", "recover-two", f.actor); f.reopen();
   expect(f.blocked()).toBe(false);
 });
 
-it("rejects agent, worker, installation and revoked owner authority for both shared operations", () => {
+it("refuses installation, agent, worker, human, operator and retired owner callers through the real identity service without side effects", () => {
   const f = fixture(); f.start(); f.reboot();
-  const agent = f.identity.createAgent(f.owner), worker = f.identity.createWorker(f.owner);
-  const agentToken = f.identity.issueAgentToken({ principalId: agent.id, label: "fixture" }, f.owner);
-  const workerToken = f.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, f.owner);
-  const installation: AuthenticatedPrincipal = { principalId: "installation", principalKind: "installation", authenticationMethod: "installation_token", credentialId: "installation" };
-  for (const actor of [f.identity.authenticateBearer(agentToken.token), f.identity.authenticateBearer(workerToken.token), installation]) {
-    expect(() => f.recovery.inspect("attempt", actor)).toThrow("owner_session_required");
-    expect(() => f.recovery.reconcile("attempt", "operation", actor)).toThrow("owner_session_required");
+  const before = f.store.remoteConnection.receipt("attempt");
+  // Current actors, provisioned the way token mode allows: the installation
+  // token issues the agent and worker tokens. None of them gains owner-only
+  // recovery, and nothing stands in for the retired owner session (D3-12).
+  const agent = scopedAgent(f.store, f, { id: "recovery-agent" });
+  const worker = f.identity.createWorker(f.installation);
+  const workerActor = f.identity.authenticateBearer(f.identity.issueWorkerToken({ principalId: worker.id, label: "fixture" }, f.installation).token);
+  const [formerOwner, operatorShape, openInstallation, human] = retiredRecoveryCallers();
+  const real = f.publicRecovery();
+  const signal = vi.spyOn(process, "kill");
+  for (const actor of [f.installation, agent.actor, workerActor, openInstallation, human]) {
+    expect(() => real.inspectAll(actor)).toThrow("owner_session_required");
+    expect(() => real.inspect("attempt", actor)).toThrow("owner_session_required");
+    expect(() => real.reconcile("attempt", "operation", actor)).toThrow("owner_session_required");
   }
-  f.identity.revokeCredential(f.owner.credentialId, f.owner);
-  expect(() => f.recovery.inspect("attempt", f.owner)).toThrow();
-  expect(() => f.recovery.reconcile("attempt", "operation", f.owner)).toThrow();
-  expect(f.blocked()).toBe(true);
+  // An owner-session shape passes the shape check only to be refused by the
+  // identity service: a former owner ID, the reserved operator ID and even the
+  // state-machine fixture actor carry no authority over the real service.
+  for (const actor of [formerOwner, operatorShape, f.actor]) {
+    expect(() => real.inspectAll(actor)).toThrow();
+    expect(() => real.inspect("attempt", actor)).toThrow();
+    expect(() => real.reconcile("attempt", "operation", actor)).toThrow();
+  }
+  // The port admits only the frozen fixture object, not an equal copy.
+  const copy: AuthenticatedPrincipal = { ...f.actor };
+  expect(() => f.recovery.inspect("attempt", copy)).toThrow("owner_session_required");
+  expect(() => f.recovery.reconcile("attempt", "operation", copy)).toThrow("owner_session_required");
+  expect(f.store.remoteConnection.receipt("attempt")).toEqual(before);
+  expect(f.store.remoteConnection.receipt("attempt")!.recovery!.audit).toBeUndefined();
+  expect(f.blocked()).toBe(true); expect(signal).not.toHaveBeenCalled();
+  for (const path of [f.cache, join(f.workspaceRoot, "attempt")]) expect(existsSync(join(path, "keep"))).toBe(true);
+  // The refused attempt stays recoverable for the state machine itself.
+  expect(f.recovery.inspect("attempt", f.actor)).toMatchObject({ blocked: true, recoverable: true });
 });
 
 it.each(["legacy", "legacy-reused-pids", "malformed", "tampered-pids", "tampered-boot", "tampered-path", "different-host", "unreadable", "changed-root", "changed-cache", "symlink-root", "symlink-artifact", "missing-anchor"])("fails closed without signals or deletion for %s evidence", kind => {
@@ -153,8 +187,8 @@ it.each(["legacy", "legacy-reused-pids", "malformed", "tampered-pids", "tampered
     database.prepare("UPDATE remote_worker_receipts SET payload_json=? WHERE attempt_id='attempt'").run(JSON.stringify(receipt));
   }
   signal.mockClear();
-  expect(f.recovery.inspect("attempt", f.owner)).toMatchObject({ blocked: true, recoverable: false });
-  expect(() => f.recovery.reconcile("attempt", "recover", f.owner)).toThrow();
+  expect(f.recovery.inspect("attempt", f.actor)).toMatchObject({ blocked: true, recoverable: false });
+  expect(() => f.recovery.reconcile("attempt", "recover", f.actor)).toThrow();
   expect(f.blocked()).toBe(true); expect(signal).not.toHaveBeenCalled();
   expect(readFileSync(join(f.human, "keep"), "utf8")).toBe("human");
 });
@@ -167,12 +201,16 @@ it("refuses copied installation state even on the same simulated host and differ
   await resumeFixtureSecurity(copiedPath);
   const copied = new SqliteStateStore(copiedPath);
   try {
-    const identity = new IdentityService(copied);
-    expect(()=>identity.describeIdentity(f.owner)).toThrow();
-    const owner=identity.authenticateBearer(identity.recoverOwnerSession().token);
-    const recovery = new WorkerRecoveryService(copied.remoteConnection, new LinuxWorkerRecoveryHost(copiedPath, () => ({ host: "a".repeat(64), boot: nextBoot })), identity);
-    expect(recovery.inspect("attempt", owner)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_provenance_invalid" });
-    expect(() => recovery.reconcile("attempt", "recover-copy", owner)).toThrow();
+    const host = new LinuxWorkerRecoveryHost(copiedPath, () => ({ host: "a".repeat(64), boot: nextBoot }));
+    // The copy grants no recovery authority to the original installation actor either.
+    const authentication = new AuthenticationService(copied);
+    const real = new WorkerRecoveryService(copied.remoteConnection, host, new IdentityService(copied, undefined, undefined, undefined, authentication));
+    expect(() => real.inspect("attempt", f.installation)).toThrow("owner_session_required");
+    expect(() => real.reconcile("attempt", "recover-copy", f.actor)).toThrow();
+    const recovery = new WorkerRecoveryService(copied.remoteConnection, host, recoveryStateMachinePort());
+    expect(recovery.inspect("attempt", f.actor)).toMatchObject({ blocked: true, recoverable: false, code: "recovery_provenance_invalid" });
+    expect(() => recovery.reconcile("attempt", "recover-copy", f.actor)).toThrow();
+    expect(copied.remoteConnection.receipt("attempt")!.recovery!.audit).toBeUndefined();
   } finally { copied.close(); }
 });
 
@@ -181,11 +219,11 @@ it("retains the block on ambiguous journal/save failures and retries without fil
   const before = f.store.remoteConnection.receipt("attempt");
   const save = f.store.remoteConnection.saveRecovery.bind(f.store.remoteConnection);
   const failure = vi.spyOn(f.store.remoteConnection, "saveRecovery").mockImplementation((attempt, journal) => { save(attempt, journal); throw new Error("save_failed"); });
-  expect(() => f.recovery.reconcile("attempt", "operation", f.owner)).toThrow("save_failed");
-  expect(f.store.remoteConnection.receipt("attempt")).toEqual(before); // Outer owner transaction rolled back.
+  expect(() => f.recovery.reconcile("attempt", "operation", f.actor)).toThrow("save_failed");
+  expect(f.store.remoteConnection.receipt("attempt")).toEqual(before); // Outer recovery transaction rolled back.
   expect(f.blocked()).toBe(true);
   failure.mockRestore(); f.reopen();
-  f.recovery.reconcile("attempt", "operation", f.owner);
+  f.recovery.reconcile("attempt", "operation", f.actor);
   expect(f.blocked()).toBe(false);
   expect(readFileSync(join(f.cache, "keep"), "utf8")).toBe("source-cache");
 });
@@ -204,7 +242,7 @@ it("never executes without a committed pre-work journal and refuses reusing a st
 
 it("permits a new attempt slot with a new independent cache while retaining the original exclusions", () => {
   const f = fixture(), receipt = f.start(); f.reboot();
-  f.recovery.reconcile("attempt", "recover", f.owner);
+  f.recovery.reconcile("attempt", "recover", f.actor);
   const cache = join(f.root, "fresh-source-cache"); mkdirSync(cache, { mode: 0o700 });
   const next: WorkerReceipt = { ...receipt, assignment: { ...receipt.assignment, attemptId: "new-attempt", requestId: "new-request" }, localRunId: "new-run", reports: [], acknowledgedSequence: 0 };
   f.store.remoteConnection.accept(next);

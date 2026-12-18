@@ -37,7 +37,7 @@ function provision(store: SqliteStateStore): string {
     executable: "pnpm",
     args: ["run", "dev"],
   });
-  store.saveRemotePrincipal({ id: "owner-1", kind: "owner", status: "active" }, "local-user");
+  store.saveRemotePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "local-user");
   store.saveRemotePrincipal({ id: "worker-principal-1", kind: "worker", status: "active" }, "local-user");
   store.saveRemoteProjectIdentity(
     { id: "project-1", name: "Project", sourceRemote: "origin", status: "active" },
@@ -51,7 +51,7 @@ function provision(store: SqliteStateStore): string {
     lastContactAt: null,
   }, "local-user");
   store.saveRemotePrincipalProjectGrant({
-    principalId: "owner-1",
+    principalId: "agent-1",
     projectId: "project-1",
     permissions: ["submit", "read"],
     revokedAt: null,
@@ -71,7 +71,7 @@ function request(id: string, commitSha = SHA): RemoteVerificationRequest {
     id,
     projectId: "project-1",
     workerId: "worker-1",
-    requestedBy: "owner-1",
+    requestedBy: "agent-1",
     commitSha,
     presetId: "node:test",
     idempotencyKey: "submission-1",
@@ -88,7 +88,7 @@ function submit(store: SqliteStateStore, id = "request-1", commitSha = SHA): Rem
     commitSha,
     presetId: "node:test",
     idempotencyKey: id,
-  }, { principalId: "owner-1" });
+  }, { principalId: "agent-1" });
 }
 
 function attemptService(store: ConstructorParameters<typeof RemoteVerificationAttemptService>[0], times: string[], ids: string[] = ["attempt-1"]) {
@@ -137,19 +137,19 @@ describe("remote verification SQLite persistence", () => {
       commitSha: SHA,
       presetId: "node:test",
       idempotencyKey: "submission-1",
-    }, { principalId: "owner-1" });
+    }, { principalId: "agent-1" });
     expect(accepted.id).toBe("request-1");
     first.close();
 
     const reopened = new SqliteStateStore(path);
-    expect(reopened.getRemotePrincipal("owner-1")).toEqual({ id: "owner-1", kind: "owner", status: "active" });
+    expect(reopened.getRemotePrincipal("agent-1")).toEqual({ id: "agent-1", kind: "agent", status: "active" });
     expect(reopened.getRemoteProjectIdentity("project-1")).toEqual({
       id: "project-1", name: "Project", sourceRemote: "origin", status: "active",
     });
     expect(reopened.getRemoteWorker("worker-1")).toMatchObject({
       principalId: "worker-principal-1", status: "active", lastContactAt: null,
     });
-    expect(reopened.getRemotePrincipalProjectGrant("owner-1", "project-1")?.permissions).toEqual(["submit", "read"]);
+    expect(reopened.getRemotePrincipalProjectGrant("agent-1", "project-1")?.permissions).toEqual(["submit", "read"]);
     expect(reopened.getRemoteWorkerProjectGrant("worker-1", "project-1")).toMatchObject({
       presetIds: ["node:test"], revokedAt: null,
     });
@@ -161,7 +161,7 @@ describe("remote verification SQLite persistence", () => {
         commitSha: SHA,
         presetId: "node:test",
         idempotencyKey: "submission-1",
-      }, { principalId: "owner-1" });
+      }, { principalId: "agent-1" });
     expect(replay).toEqual(accepted);
     reopened.close();
   });
@@ -170,9 +170,9 @@ describe("remote verification SQLite persistence", () => {
     const path = databasePath();
     const first = new SqliteStateStore(path);
     provision(first);
-    first.saveRemotePrincipal({ id: "owner-2", kind: "owner", status: "active" }, "local-user");
+    first.saveRemotePrincipal({ id: "agent-2", kind: "agent", status: "active" }, "local-user");
     first.saveRemotePrincipalProjectGrant({
-      principalId: "owner-2",
+      principalId: "agent-2",
       projectId: "project-1",
       permissions: ["submit"],
       revokedAt: null,
@@ -184,7 +184,7 @@ describe("remote verification SQLite persistence", () => {
     expect(first.createOrReplayRemoteVerificationRequest(request("request-1"))).toEqual(request("request-1"));
     expect(second.createOrReplayRemoteVerificationRequest(request("request-2"))).toEqual(request("request-1"));
     expect(second.createOrReplayRemoteVerificationRequest(request("request-3", "a".repeat(40)))).toEqual(request("request-1"));
-    const otherPrincipalRequest = { ...request("request-4"), requestedBy: "owner-2" };
+    const otherPrincipalRequest = { ...request("request-4"), requestedBy: "agent-2" };
     expect(second.createOrReplayRemoteVerificationRequest(otherPrincipalRequest)).toEqual(otherPrincipalRequest);
 
     first.close();
@@ -199,7 +199,7 @@ describe("remote verification SQLite persistence", () => {
     const store = new SqliteStateStore(path);
     provision(store);
     store.saveRemotePrincipalProjectGrant({
-      principalId: "owner-1",
+      principalId: "agent-1",
       projectId: "project-1",
       permissions: ["read"],
       revokedAt: "2026-09-11T00:02:00.000Z",
@@ -212,10 +212,10 @@ describe("remote verification SQLite persistence", () => {
       commitSha: SHA,
       presetId: "node:test",
       idempotencyKey: "submission-1",
-    }, { principalId: "owner-1" })).toThrowError(expect.objectContaining<Partial<RemoteVerificationError>>({
+    }, { principalId: "agent-1" })).toThrowError(expect.objectContaining<Partial<RemoteVerificationError>>({
       code: "project_forbidden",
     }));
-    expect(store.getRemotePrincipalProjectGrant("owner-1", "project-1")?.revokedAt).toBe("2026-09-11T00:02:00.000Z");
+    expect(store.getRemotePrincipalProjectGrant("agent-1", "project-1")?.revokedAt).toBe("2026-09-11T00:02:00.000Z");
     store.close();
 
     const database = unmanagedFixtureDatabase(path, { readonly: true });
@@ -226,7 +226,7 @@ describe("remote verification SQLite persistence", () => {
     `).get() as { actor: string; details_json: string };
     expect(audit.actor).toBe("agent:admin");
     expect(JSON.parse(audit.details_json)).toMatchObject({
-      principalId: "owner-1",
+      principalId: "agent-1",
       projectId: "project-1",
       revokedAt: "2026-09-11T00:02:00.000Z",
     });
@@ -242,7 +242,7 @@ describe("remote verification SQLite persistence", () => {
       "local-user",
     );
 
-    expect(() => store.saveRemotePrincipal({ id: "owner-1", kind: "agent", status: "active" }, "local-user"))
+    expect(() => store.saveRemotePrincipal({ id: "agent-1", kind: "worker", status: "active" }, "local-user"))
       .toThrow("Nie można zmienić rodzaju istniejącej tożsamości zdalnej.");
     expect(() => store.saveRemoteProjectIdentity({
       id: "project-1", name: "Project", sourceRemote: "upstream", status: "active",
@@ -262,9 +262,26 @@ describe("remote verification SQLite persistence", () => {
       lastContactAt: null,
     }, "local-user")).toThrow("Tożsamość zdalna jest już przypisana do innego workera.");
 
-    expect(store.getRemotePrincipal("owner-1")?.kind).toBe("owner");
+    expect(store.getRemotePrincipal("agent-1")?.kind).toBe("agent");
     expect(store.getRemoteProjectIdentity("project-1")?.sourceRemote).toBe("origin");
     expect(store.getRemoteWorker("worker-1")?.principalId).toBe("worker-principal-1");
+    store.close();
+  });
+
+  it("writes no owner submitter at the current schema, so no owner can be granted remote submission", () => {
+    // Owner principals are historical since step 57 (D3-1a): the store writer
+    // refuses to create one, and an ID without an active principal row cannot
+    // submit, so no remote request is ever recorded for an owner.
+    const path = databasePath();
+    const store = new SqliteStateStore(path);
+    provision(store);
+    expect(() => store.saveRemotePrincipal({ id: "former-owner", kind: "owner", status: "active" }, "local-user"))
+      .toThrow("Owner principals are historical and cannot be written.");
+    expect(store.getRemotePrincipal("former-owner")).toBeNull();
+    expect(() => new RemoteVerificationService(store).submit({
+      projectId: "project-1", workerId: "worker-1", commitSha: SHA, presetId: "node:test", idempotencyKey: "former-owner",
+    }, { principalId: "former-owner" })).toThrowError(expect.objectContaining<Partial<RemoteVerificationError>>({ code: "principal_forbidden" }));
+    expect(store.findRemoteVerificationRequestByIdempotency("former-owner", "former-owner")).toBeNull();
     store.close();
   });
 
@@ -279,13 +296,13 @@ describe("remote verification SQLite persistence", () => {
         commitSha: SHA,
         presetId: "node:test",
         idempotencyKey: "submission-1",
-      }, { principalId: "owner-1" });
+      }, { principalId: "agent-1" });
 
     store.removeProject(localProjectId, "local-user");
 
     expect(store.getRemoteWorkerProjectGrant("worker-1", "project-1")).toBeNull();
     expect(store.getRemoteProjectIdentity("project-1")).not.toBeNull();
-    expect(store.findRemoteVerificationRequestByIdempotency("owner-1", "submission-1")).toEqual({
+    expect(store.findRemoteVerificationRequestByIdempotency("agent-1", "submission-1")).toEqual({
       ...accepted,
       phase: "cancelled",
       updatedAt: expect.any(String),
