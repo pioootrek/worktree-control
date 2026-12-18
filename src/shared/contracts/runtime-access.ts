@@ -1,5 +1,3 @@
-import { z } from "zod";
-
 /**
  * Scoped agent runtime actions delivered by A2. Each is granted only explicitly;
  * none implies another and no role bundle grants profiles, configuration or
@@ -25,7 +23,11 @@ export interface RuntimeDelegation {
   revokedAt: string | null;
 }
 
-/** Immutable per-credential ceiling, fixed at issuance or rotation. */
+/**
+ * Immutable per-credential ceiling, fixed when an earlier release issued or
+ * rotated the credential. Its issue and rotation were removed (D3-1c, rows
+ * 11.21 and 11.22); stored ceilings are still read.
+ */
 export interface RuntimeCredentialScope {
   credentialId: string;
   projectId: string;
@@ -39,29 +41,6 @@ export interface RuntimeAccessEntry {
   actions: RuntimeAction[];
   expiresAt: string | null;
 }
-
-const identifier = z.string().min(1).max(160);
-const timestamp = z.string().min(1).max(40);
-const actions = z.array(z.enum(runtimeActions)).min(1).max(runtimeActions.length);
-const scopes = z.array(z.object({ projectId: identifier, actions }).strict()).min(1).max(64);
-
-export const issueRuntimeCredentialSchema = z.object({
-  principalId: identifier,
-  label: z.string().min(1).max(120),
-  expiresAt: timestamp.optional(),
-  projects: scopes,
-}).strict();
-export const rotateRuntimeCredentialSchema = z.object({
-  credentialId: identifier,
-  label: z.string().min(1).max(120).optional(),
-  /** Must not exceed the replaced credential's expiry; omitted keeps it. */
-  expiresAt: timestamp.optional(),
-  /** Subset of the replaced ceiling; omitted keeps it. */
-  projects: scopes.optional(),
-}).strict();
-
-export type IssueRuntimeCredentialInput = z.infer<typeof issueRuntimeCredentialSchema>;
-export type RotateRuntimeCredentialInput = z.infer<typeof rotateRuntimeCredentialSchema>;
 
 /** Safe scoped-agent views. Fields are an explicit allowlist; never spread internal records into them. */
 export type ScopedClaimRelation = "none" | "own" | "other";

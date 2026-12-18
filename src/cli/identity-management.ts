@@ -1,4 +1,3 @@
-import { issueRuntimeCredentialSchema, rotateRuntimeCredentialSchema } from "../shared/contracts/runtime-access";
 import type { AppPaths } from "../server/paths";
 import { acquireControllerLock } from "../server/controller-lock";
 import { AuthenticationService } from "../server/modules/authentication";
@@ -13,50 +12,20 @@ export interface IdentityCommandDependencies {
 }
 
 /**
- * The legacy identity commands that remain until their families move to the
- * shared operations. The owner commands (bootstrap, recovery, renewal) and the
- * agent create, list, revoke and token-list commands were removed (D3-1a):
- * accounts are administered with `account` commands in better-auth. The
- * Knowledge grant and role commands and the runtime delegation commands were
- * removed (D3-1b): roles are administered with `role` commands in better-auth.
- * A removed command is unknown here, refused before any endpoint, socket,
- * lock or database is touched.
+ * The one legacy identity command that remains until Knowledge projects move
+ * to the shared operations (`project.create`). The owner commands (bootstrap,
+ * recovery, renewal) and the agent create, list, revoke and token-list
+ * commands were removed (D3-1a): accounts are administered with `account`
+ * commands in better-auth. The Knowledge grant and role commands and the
+ * runtime delegation commands were removed (D3-1b): roles are administered
+ * with `role` commands. The agent token issue and revoke and the runtime
+ * credential issue and rotation were removed (D3-1c, rows 11.8, 11.10, 11.21
+ * and 11.22): the one agent token is issued and revoked with `account`
+ * commands, and worker tokens with `remote-verification`. A removed command
+ * is unknown here, refused before its options are read and before any
+ * endpoint, socket, lock or database is touched.
  */
-const AVAILABLE_COMMANDS = [
-  "issue-agent-token", "revoke-token", "create-knowledge-project",
-  "issue-runtime-credential", "rotate-runtime-credential",
-].join(", ");
-
-const RUNTIME_OPTIONS: Record<string, readonly string[]> = {
-  "issue-runtime-credential": ["--principal-id", "--label", "--expires-at", "--projects-json"],
-  "rotate-runtime-credential": ["--credential-id", "--label", "--expires-at", "--projects-json"],
-};
-
-/** Parse only named values. Never accept tokens, file paths to read, or caller-supplied sponsors. */
-function runtimeInput(args: string[]): Record<string, unknown> {
-  const action = args[0];
-  const seen = new Set<string>();
-  for (let index = 1; index < args.length; index += 2) {
-    const name = args[index];
-    if (!RUNTIME_OPTIONS[action].includes(name) || seen.has(name)) throw new Error("Unknown or repeated runtime option.");
-    seen.add(name);
-    requiredOption(args, name);
-  }
-  const json = option(args, "--projects-json");
-  let projects: unknown;
-  if (json !== undefined) {
-    try { projects = JSON.parse(json); }
-    catch { throw new Error("Invalid --projects-json: expected a JSON array of projectId/actions objects."); }
-  }
-  const optional = {
-    ...(option(args, "--label") === undefined ? {} : { label: option(args, "--label") }),
-    ...(option(args, "--expires-at") === undefined ? {} : { expiresAt: option(args, "--expires-at") }),
-    ...(json === undefined ? {} : { projects }),
-  };
-  if (action === "rotate-runtime-credential") return rotateRuntimeCredentialSchema.parse({ credentialId: requiredOption(args, "--credential-id"), ...optional });
-  requiredOption(args, "--projects-json");
-  return issueRuntimeCredentialSchema.parse({ principalId: requiredOption(args, "--principal-id"), ...optional });
-}
+const AVAILABLE_COMMANDS = "create-knowledge-project";
 
 function option(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -81,31 +50,15 @@ function administratorToken(dependencies: IdentityCommandDependencies): string |
 }
 
 /**
- * Better-auth has no installation authority and no owner session, so these
- * legacy commands have no actor there. They are refused before any endpoint,
+ * Better-auth has no installation authority and no owner session, so the
+ * legacy command has no actor there. It is refused before any endpoint,
  * socket, lock or database is touched: never downgraded to another listener
  * or to the local operator.
  */
 export const LEGACY_IDENTITY_UNAVAILABLE = "Legacy identity commands are unavailable in better-auth mode. Use the account commands of the shared operations.";
 
-function administrationPayload(args: string[]): Record<string, unknown> {
-  const action = args[0]!;
-  if (Object.hasOwn(RUNTIME_OPTIONS, action)) return { action, ...runtimeInput(args) };
-  switch (action) {
-    case "issue-agent-token":
-      return {
-        action,
-        principalId: requiredOption(args, "--principal-id"),
-        label: requiredOption(args, "--label"),
-        expiresAt: option(args, "--expires-at"),
-      };
-    case "revoke-token":
-      return { action, credentialId: requiredOption(args, "--credential-id") };
-    case "create-knowledge-project":
-      return { action, name: requiredOption(args, "--name") };
-    default:
-      throw new Error(`Available identity commands: ${AVAILABLE_COMMANDS}`);
-  }
+function administrationPayload(args: string[]): { action: "create-knowledge-project"; name: string } {
+  return { action: "create-knowledge-project", name: requiredOption(args, "--name") };
 }
 
 function processExists(pid: number): boolean {
@@ -118,7 +71,7 @@ function processExists(pid: number): boolean {
 }
 
 async function runThroughController(
-  payload: Record<string, unknown>,
+  payload: ReturnType<typeof administrationPayload>,
   endpoint: string,
   dependencies: IdentityCommandDependencies,
   write: (line: string) => void,
@@ -141,13 +94,9 @@ export async function runIdentityCommand(
   paths: AppPaths,
   dependencies: IdentityCommandDependencies = {},
 ): Promise<void> {
-  const action = args[0];
-  if (!action || !AVAILABLE_COMMANDS.split(", ").includes(action)) {
-    throw new Error(`Available identity commands: ${AVAILABLE_COMMANDS}`);
-  }
+  if (args[0] !== AVAILABLE_COMMANDS) throw new Error(`Available identity commands: ${AVAILABLE_COMMANDS}`);
   const write = dependencies.write ?? console.log;
   // Reject malformed options before touching a service endpoint, lock or database.
-  const runtime = Object.hasOwn(RUNTIME_OPTIONS, action) ? runtimeInput(args) : undefined;
   const payload = administrationPayload(args);
   const access = readServiceAccess(paths.serviceAccessPath);
   if (access && processExists(access.pid)) {
@@ -164,32 +113,7 @@ export async function runIdentityCommand(
       throw new Error(LEGACY_IDENTITY_UNAVAILABLE);
     }
     const { identity, actor } = authenticateOfflineActor(store, administratorToken(dependencies), OWNER_CREDENTIAL_REQUIRED);
-    let result: unknown;
-    switch (action) {
-      case "issue-runtime-credential":
-        result = identity.issueRuntimeCredential(runtime, actor);
-        break;
-      case "rotate-runtime-credential":
-        result = identity.rotateRuntimeCredential(runtime, actor);
-        break;
-      case "issue-agent-token":
-        result = identity.issueAgentToken({
-          principalId: requiredOption(args, "--principal-id"),
-          label: requiredOption(args, "--label"),
-          expiresAt: option(args, "--expires-at"),
-        }, actor);
-        break;
-      case "revoke-token":
-        identity.revokeCredential(requiredOption(args, "--credential-id"), actor);
-        result = { revoked: true };
-        break;
-      case "create-knowledge-project":
-        result = { project: identity.createKnowledgeProject({ name: requiredOption(args, "--name") }, actor) };
-        break;
-      default:
-        throw new Error(`Available identity commands: ${AVAILABLE_COMMANDS}`);
-    }
-    write(JSON.stringify(result, null, 2));
+    write(JSON.stringify({ project: identity.createKnowledgeProject({ name: payload.name }, actor) }, null, 2));
   } finally {
     store?.close();
     lock.release();

@@ -13,36 +13,21 @@ function requiredString(record: JsonRecord, key: string, max: number): string {
   return value;
 }
 
-function optionalString(record: JsonRecord, key: string, max: number): string | undefined {
-  const value = record[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.length > max) throw new Error(`Nieprawidłowe pole ${key}.`);
-  return value;
-}
-
-/**
- * The only actions this route still recognises, each with its exact fields.
- * Every other action, including the removed Knowledge grant and role and
- * runtime delegation actions (disposition rows 11.12 to 11.20, replaced by
- * `role.grant`, `role.revoke` and `role.list`), is refused before its fields
- * are read or the service is called: no fallback writes a grant.
- */
+/** The one action this route still recognises, with its exact fields. */
 const ACTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  "issue-runtime-credential": ["principalId", "label", "expiresAt", "projects"],
-  "rotate-runtime-credential": ["credentialId", "label", "expiresAt", "projects"],
-  "issue-agent-token": ["principalId", "label", "expiresAt"],
-  "revoke-token": ["credentialId"],
   "create-knowledge-project": ["name"],
 };
 
 /**
- * The legacy identity administration actions that remain until their
- * families move to the shared operations: token issue and revoke and the
- * runtime credential actions, which every caller is refused (D3-1c), and
- * Knowledge project creation (`project.create`). Owner renewal, the agent
- * create, list, revoke and token-list actions (D3-1a), and the Knowledge
- * grant, role and runtime delegation actions (D3-1b) were replaced by the
- * account and role operations and are unknown actions here.
+ * The legacy identity administration route keeps only Knowledge project
+ * creation (`project.create`, a later family). Every other action is unknown
+ * and refused before its fields are read or the service is called: owner
+ * renewal and the agent create, list, revoke and token-list actions (D3-1a);
+ * the Knowledge grant, role and runtime delegation actions (D3-1b); and the
+ * agent token issue and revoke and runtime credential issue and rotation
+ * (D3-1c, rows 11.8, 11.10, 11.21 and 11.22), which `account.token_issue`
+ * and `account.token_revoke` replace. No retired spelling is an alias of a
+ * new operation, and none falls back to another credential writer.
  */
 export function identityAdministration(
   service: IdentityService,
@@ -54,25 +39,5 @@ export function identityAdministration(
   const fields = Object.hasOwn(ACTION_FIELDS, action) ? ACTION_FIELDS[action]! : undefined;
   if (!fields) throw new Error("Nieobsługiwana operacja zarządzania tożsamością.");
   if (Object.keys(record).some((key) => key !== "action" && !fields.includes(key))) throw new Error("Żądanie zawiera nieobsługiwane pole.");
-  // The runtime credential actions validate their own strict schemas; every caller is refused.
-  const runtimeInput = () => Object.fromEntries(Object.entries(record).filter(([key]) => key !== "action"));
-  switch (action) {
-    case "issue-runtime-credential":
-      return service.issueRuntimeCredential(runtimeInput(), actor);
-    case "rotate-runtime-credential":
-      return service.rotateRuntimeCredential(runtimeInput(), actor);
-    case "issue-agent-token":
-      return service.issueAgentToken({
-        principalId: requiredString(record, "principalId", 160),
-        label: requiredString(record, "label", 120),
-        expiresAt: optionalString(record, "expiresAt", 40),
-      }, actor);
-    case "revoke-token":
-      service.revokeCredential(requiredString(record, "credentialId", 160), actor);
-      return { revoked: true };
-    case "create-knowledge-project":
-      return { project: service.createKnowledgeProject({ name: requiredString(record, "name", 120) }, actor) };
-    default:
-      throw new Error("Nieobsługiwana operacja zarządzania tożsamością.");
-  }
+  return { project: service.createKnowledgeProject({ name: requiredString(record, "name", 120) }, actor) };
 }

@@ -107,10 +107,10 @@ describe("the ordinary admission through the registered CLI", () => {
           "--backup-before-migration", "--backup-dir", join(root, "start-backups")]; }],
       ["auth status", paths => ["auth", "status", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["auth provider status", paths => ["auth", "provider", "status", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
-      // A supported identity command. No read-only one remains (list-agents was retired in D3-1a, the grant
-      // and role lists in D3-1b): its options parse before anything else, then with no live controller it takes
-      // the controller lock and opens the store, which refuses before the revocation could be attempted.
-      ["identity", paths => ["identity", "revoke-token", "--credential-id", randomUUID(), "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
+      // The one surviving identity command (D3-1c retired token issue and revocation): its options parse before
+      // anything else, then with no live controller it takes the controller lock and opens the store, which
+      // refuses before the project could be created.
+      ["identity", paths => ["identity", "create-knowledge-project", "--name", "Admission", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["knowledge execute-import", (paths, root) => { const plan = join(root, "plan.json"); writeFileSync(plan, "{}");
         return ["knowledge", "execute-import", "--plan-file", plan, "--target-id", "target", "--target-name", "Target", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]; }],
       ["project list", paths => ["project", "list", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],

@@ -176,17 +176,15 @@ export interface IdentityStore {
 }
 
 /**
- * Runtime delegation and credential ceilings on the controller-owned connection.
- * Multi-row writes are atomic; revisions are compare-and-set. The delegation
- * administration was removed (D3-1b), so the identity service only reads
- * delegations; stored rows come from earlier releases or test fixtures.
+ * Runtime delegations and credential ceilings on the controller-owned
+ * connection, read only. The delegation administration was removed (D3-1b)
+ * and the scoped runtime credential issue and rotation (D3-1c, rows 11.21 and
+ * 11.22), so the identity service writes neither; stored rows come from
+ * earlier releases or test fixtures.
  */
 export interface RuntimeAccessStore {
   hasRuntimeProject(projectId: string): boolean;
   getRuntimeDelegation(principalId: string, projectId: string): RuntimeDelegation | null;
   getRuntimeCredentialScope(credentialId: string, projectId: string): RuntimeCredentialScope | null;
   listRuntimeCredentialScopes(credentialId: string): RuntimeCredentialScope[];
-  issueScopedCredential(credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): void;
-  /** Inserts the replacement and revokes the still-active original in one transaction; false if it was no longer active. */
-  rotateScopedCredential(replacedId: string, revokedAt: string, credential: CredentialAuthenticationRecord, scopes: RuntimeCredentialScope[], actor: string): boolean;
 }
