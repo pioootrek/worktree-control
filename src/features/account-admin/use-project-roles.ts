@@ -55,12 +55,19 @@ const unexpected = (cause: unknown): AccountOperationError | null => (isOperatio
  * on mount and on explicit user actions only; nothing retries and nothing
  * polls.
  */
-export function useProjectRoles({ credential, projectId, onUnauthenticated, onAuthorityReset }: {
+export function useProjectRoles({ credential, projectId, onUnauthenticated, onAuthorityReset, onPageReleased }: {
   credential: AccountAdminCredential;
   projectId: ProjectId;
   onUnauthenticated?: (cause: AccountOperationError) => void;
   /** Called synchronously with every refusal and restart, so the surface drops its notices and dialogs with the rows. */
   onAuthorityReset?: () => void;
+  /**
+   * Called synchronously with every released page this epoch accepts. Each
+   * read, `settle` included, supersedes the one before it, and a superseded,
+   * aborted or late read never calls this: after the surface notes something
+   * and re-reads, a call proves access since then.
+   */
+  onPageReleased?: () => void;
 }) {
   const operations = useMemo<AccountOperations>(() => accountOperations(credential), [credential]);
   const [access, setAccess] = useState<RolesAccess>("pending");
@@ -80,6 +87,8 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
   useEffect(() => { unauthenticated.current = onUnauthenticated; }, [onUnauthenticated]);
   const authorityReset = useRef(onAuthorityReset);
   useEffect(() => { authorityReset.current = onAuthorityReset; }, [onAuthorityReset]);
+  const pageReleased = useRef(onPageReleased);
+  useEffect(() => { pageReleased.current = onPageReleased; }, [onPageReleased]);
 
   const endEpoch = useCallback(() => {
     epoch.current += 1;
@@ -125,6 +134,7 @@ export function useProjectRoles({ credential, projectId, onUnauthenticated, onAu
       cursors.current = [...cursors.current.slice(0, target + 1), result.nextCursor];
       revisions.current = [...revisions.current.slice(0, target), result.revision];
       allowedRef.current = true;
+      pageReleased.current?.();
       setAccess("allowed");
       setRefusal(null);
       setList({

@@ -132,9 +132,13 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
    * This session's own `maintainer` revocation is proven to have taken
    * effect: by a released result that changed it, or by a refusal of its
    * release that states the effect committed. It names no other account and
-   * explains the refusal that follows; a restart clears it.
+   * explains only the refusal that follows it. A restart clears it, and so
+   * does any page released after it: access proven since then (an
+   * installation administrator keeps it) means a later refusal has another
+   * cause.
    */
   const [demoted, setDemoted] = useState(false);
+  const accessProven = useCallback(() => setDemoted(false), []);
   /** The open grant dialog, by a number unique to each opening. */
   const [granting, setGranting] = useState<number | null>(null);
   const openings = useRef(0);
@@ -144,7 +148,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   const grantTrigger = useRef<HTMLButtonElement>(null);
   const reset = useCallback(() => { setNotice(null); setGranting(null); setRevoking(null); }, []);
   const lost = useCallback(() => onSessionLost(), [onSessionLost]);
-  const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset });
+  const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
   const { access, list } = roles;
   const allowed = access === "allowed";
   const refusal = access === "denied" || access === "disabled" || access === "unauthenticated" || access === "hidden" ? access : null;

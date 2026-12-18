@@ -358,6 +358,48 @@ describe("role administration client", () => {
     }
   });
 
+  it("accepts a next cursor only on a full requested page, naming its last account ID, as the server releases it", async () => {
+    const full = Array.from({ length: ROLE_LIST_LIMIT }, (_, index) => item(`u-${String(index).padStart(2, "0")}`, ["reader"]));
+    const last = full[full.length - 1]!.accountId;
+    const two = [item("ada", ["reader"]), item("bob", ["reader"])];
+    // Positive controls: every page the server's own rule can release for this request.
+    for (const [body, input, sentBody] of [
+      // A full page of the requested size continues after its last ID; a full final page may end with null.
+      [page(two, "bob"), { limit: 2 }, { projectId: "web", limit: 2 }],
+      [page(two), { limit: 2 }, { projectId: "web", limit: 2 }],
+      // Without a size the operation's default applies, and the cursor is still the last ID of a full page.
+      [page(full, last), {}, { projectId: "web" }],
+      [page(full), {}, { projectId: "web" }],
+      // The next page after a cursor: strictly later IDs, full and continued, partial and final, or empty.
+      [page([item("cid", ["reader"]), item("dan", ["reader"])], "dan"), { cursor: "bob", limit: 2 }, { projectId: "web", cursor: "bob", limit: 2 }],
+      [page([item("cid", ["reader"])]), { cursor: "bob", limit: 2 }, { projectId: "web", cursor: "bob", limit: 2 }],
+      [page([]), { cursor: "bob" }, { projectId: "web", cursor: "bob" }],
+    ] as const) {
+      const fetch = stub(json(200, body));
+      expect(await session().roles({ projectId: project("web"), ...input }), JSON.stringify(body).slice(0, 80)).toEqual(body);
+      expect(sent(fetch).body).toEqual(sentBody);
+    }
+    // Negative controls: each would skip or repeat accounts, or claim more rows behind a partial page.
+    for (const [body, input] of [
+      // A cursor past the last ID of a full page would silently skip every account between them.
+      [page(two, "zed"), { limit: 2 }],
+      [page(full, "zzz"), {}],
+      [page([item("cid", ["reader"]), item("dan", ["reader"])], "zed"), { cursor: "bob", limit: 2 }],
+      // A cursor before the last ID, or between two IDs, would repeat accounts on the next page.
+      [page(two, "ada"), { limit: 2 }],
+      [page([item("ada", ["reader"]), item("cid", ["reader"])], "bob"), { limit: 2 }],
+      // A next cursor on a page shorter than requested, including the default size when none was given.
+      [page(two, "bob"), { limit: 3 }],
+      [page(two, "bob"), {}],
+      [page(full.slice(0, ROLE_LIST_LIMIT - 1), full[ROLE_LIST_LIMIT - 2]!.accountId), {}],
+      [page([item("cid", ["reader"])], "cid"), { cursor: "bob", limit: 2 }],
+    ] as const) {
+      stub(json(200, body));
+      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body).slice(0, 120))
+        .toMatchObject({ category: "internal", status: 500, reason: "mismatched_response", retry: "none", effect: null });
+    }
+  });
+
   it("grant and revoke send exactly the four fields with the caller's key, once", async () => {
     for (const [method, operation, granted] of [["grantRole", "role.grant", true], ["revokeRole", "role.revoke", false]] as const) {
       const fetch = stub(json(200, change({ granted })));

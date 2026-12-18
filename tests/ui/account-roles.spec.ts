@@ -363,6 +363,38 @@ test("control: a released self-demotion result confirms it, and the next read's 
   expect(fixture.errors).toEqual([]);
 });
 
+test("a released self-demotion that a later read survives (an installation administrator) does not explain an unrelated refusal", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  setProjectRoles(ops, SELF_ID, PROJECT, ["maintainer"]);
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });
+  await expect(rows(page)).toHaveCount(3);
+  await revokeButton(page, "maintainer", SELF_ID).click();
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
+  await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  // The administrator role still manages the project: the release and the re-read both succeed.
+  await expect(notice(page)).toHaveText(en("accountRoles.revoke.done", { id: SELF_ID, role: en("accountRoles.role.maintainer") }));
+  await expect(rows(page)).toHaveCount(2);
+  await expect(roleRow(page, SELF_ID)).toHaveCount(0);
+  await expect.poll(() => calls(ops, "role.list").length).toBe(2);
+  await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
+  expect(ops.accounts.get(SELF_ID)!.roles.projects).toEqual([]);
+
+  // Later another administrator removes this account's administrator role: the refusal has nothing to do with the demotion.
+  const self = ops.accounts.get(SELF_ID)!;
+  ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } });
+  await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  const hidden = page.locator('[data-account-refusal="hidden"]');
+  await expect(hidden).toContainText(en("accountRoles.refusal.hidden"));
+  await expect(rows(page)).toHaveCount(0);
+  await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
+  expect(calls(ops, "role.list")).toHaveLength(3);
+  expect(calls(ops, "role.revoke")).toHaveLength(1);
+  expectCookieOnly(ops.calls);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("a refresh answered 404 hides the project: rows, notice and writes go, and no late answer returns even after re-admission", async ({ page }) => {
   const ops = maintainerFixture();
   const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: rolesUrl(PROJECT) });

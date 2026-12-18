@@ -339,8 +339,13 @@ export function accountOperations(credential: AccountAdminCredential) {
         { key, signal, matches: result => result.account.accountId === accountId }),
     /**
      * One page of the accounts holding roles on one project. The answer must
-     * name the requested project, stay within the requested size and continue
-     * strictly after the cursor; a cursor that does not advance is malformed.
+     * name the requested project, stay within the requested size (the
+     * operation's default, `ROLE_LIST_LIMIT`, when none is given) and hold
+     * only account IDs strictly after the request's cursor. As the server
+     * releases it, a non-null `nextCursor` comes only with a full page and
+     * names that page's last account ID: a cursor past it would skip
+     * accounts, one before it would repeat them. A full final page may still
+     * carry `nextCursor: null`. Anything else does not answer this request.
      * Invalid input rejects with a TypeError before anything is sent.
      */
     roles: async (input: { projectId: ProjectId; cursor?: string | null; limit?: number }, signal?: AbortSignal) => {
@@ -352,12 +357,7 @@ export function accountOperations(credential: AccountAdminCredential) {
         projectId,
         ...(input.limit !== undefined ? { limit } : {}),
         ...(cursor ? { cursor } : {}),
-      }, {
-        signal,
-        matches: result => result.projectId === projectId && result.items.length <= limit
-          && (cursor === null || result.items.every(item => item.accountId > cursor))
-          && (result.nextCursor === null || (result.items.length > 0 && (cursor === null || result.nextCursor > cursor))),
-      });
+      }, { signal, matches: result => answersRoleList(result, projectId, limit, cursor) });
     },
     grantRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.grant", input, key, signal),
     revokeRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.revoke", input, key, signal),
@@ -369,6 +369,17 @@ export function accountOperations(credential: AccountAdminCredential) {
 const checkedProject = (value: unknown): ProjectId => { try { return parseProjectId(value); } catch { throw new TypeError("Invalid project ID."); } };
 const checkedAccount = (value: unknown): AccountId => { try { return parseAccountId(value); } catch { throw new TypeError("Invalid account ID."); } };
 const checkedRevision = (value: unknown): RoleRevision => { if (!isRoleRevision(value)) throw new TypeError("Invalid role revision."); return value; };
+/**
+ * Whether a parsed `role.list` page (IDs strictly ascending) answers
+ * exactly this request; the same rule as the server's released page and the
+ * CLI's check of a socket reply.
+ */
+function answersRoleList(result: RoleListResult, projectId: ProjectId, limit: number, cursor: AccountId | null): boolean {
+  const items = result.items;
+  if (result.projectId !== projectId || items.length > limit) return false;
+  if (cursor !== null && !items.every(item => item.accountId > cursor)) return false;
+  return result.nextCursor === null || (items.length === limit && result.nextCursor === items[items.length - 1]!.accountId);
+}
 /**
  * A change result agrees with the revision it was decided on: `changed: false`
  * leaves that revision as it was, `changed: true` moves it to a different,
