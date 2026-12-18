@@ -26,17 +26,18 @@ export const RECOVERY_INSPECT_REFUSAL = "Nieprawidłowe lub nieaktywne poświadc
 export const RECOVERY_RECONCILE_REFUSAL = "owner_session_required";
 
 /**
- * Source modules for the credential-free journal read and the synthetic agent seed.
+ * Source modules for the credential-free journal read, the synthetic agent seed and its historical token.
  * They need the `@/` alias of the integration config; fail with a fixture code, never a skip.
  */
 async function sourceModules() {
   try {
-    const [paths, lock, inspection, host, worker, agents] = await Promise.all([
+    const [paths, lock, inspection, host, worker, agents, tokens] = await Promise.all([
       import("../../src/server/paths"), import("../../src/server/controller-lock"),
       import("../../src/server/infrastructure/sqlite/remote-connection-inspection"), import("../../src/server/infrastructure/git/remote-worker-recovery"),
-      import("../../src/server/modules/remote-verification/remote-worker"), import("./synthetic-agents")]);
+      import("../../src/server/modules/remote-verification/remote-worker"), import("./synthetic-agents"), import("./legacy-agent-tokens")]);
     return { resolveAppPaths: paths.resolveAppPaths, acquireControllerLock: lock.acquireControllerLock, openRemoteRecoveryInspection: inspection.openRemoteRecoveryInspection,
-      LinuxWorkerRecoveryHost: host.LinuxWorkerRecoveryHost, hasUnconfirmedRemoteExecution: worker.hasUnconfirmedRemoteExecution, seedSyntheticAgents: agents.seedSyntheticAgents };
+      LinuxWorkerRecoveryHost: host.LinuxWorkerRecoveryHost, hasUnconfirmedRemoteExecution: worker.hasUnconfirmedRemoteExecution, seedSyntheticAgents: agents.seedSyntheticAgents,
+      issueLegacyAgentTokens: tokens.issueLegacyAgentTokens };
   } catch { throw new Error("fixture_source_modules_unavailable_check_vitest_alias"); }
 }
 
@@ -139,9 +140,12 @@ export class RecoveryInstallation {
   /**
    * Token mode with the installation token only (D3-1a). The installation provisions
    * as the already supported installation authority. The broker also gets one
-   * synthetic agent, seeded into its fresh store before any other principal, whose
-   * token the installation issues and to which provisioning grants only remote
-   * submit/read. The worker imports the broker's worker principal without callers.
+   * synthetic agent, seeded into its fresh store before any other principal, to
+   * which provisioning grants only remote submit/read. Its one historical token
+   * is written in the same stopped pass, before any controller start, by the
+   * broker's current installation actor through the store writer
+   * (`legacy-agent-tokens.ts`): the token administration was removed (D3-1c).
+   * The worker imports the broker's worker principal without callers.
    */
   async provision(workerPrincipalId?: string) {
     await mkdir(this.root, { mode: 0o700 }); await mkdir(join(this.root, "home"), { mode: 0o700 });
@@ -151,13 +155,18 @@ export class RecoveryInstallation {
     const mode = JSON.parse((await this.cli(["auth", "mode", "set", "token"])).stdout) as { configuredMode?: unknown };
     if (mode.configuredMode !== "token") throw new Error("fixture_token_mode_required");
     if (!workerPrincipalId) {
-      const { seedSyntheticAgents } = await sourceModules();
-      const [agentPrincipalId] = seedSyntheticAgents(join(this.root, "data"), join(this.root, "state"), 1);
+      if (this.current) throw new Error("fixture_agent_setup_requires_stopped_controller");
+      const { seedSyntheticAgents, issueLegacyAgentTokens } = await sourceModules();
+      const directories = { data: join(this.root, "data"), state: join(this.root, "state") };
+      const [agentPrincipalId] = seedSyntheticAgents(directories.data, directories.state, 1);
       if (!agentPrincipalId) throw new Error("fixture_agent_seed_failed");
       this.agentPrincipalId = agentPrincipalId;
-      const issued = JSON.parse((await this.cli(["identity", "issue-agent-token", "--principal-id", this.agentPrincipalId, "--label", "CLI recovery submitter"])).stdout) as
-        { token?: unknown; credential?: { principalId?: unknown; kind?: unknown } };
-      if (typeof issued.token !== "string" || issued.credential?.principalId !== this.agentPrincipalId || issued.credential.kind !== "agent_token") throw new Error("fixture_agent_token_mismatch");
+      // The retired CLI token issue (D3-1c) is an unknown command even for the installation itself.
+      const retired = await this.cli(["identity", "issue-agent-token", "--principal-id", this.agentPrincipalId, "--label", "CLI recovery submitter"], true);
+      if (retired.code === 0 || retired.stdout !== "" || !retired.stderr.includes("Available identity commands")) throw new Error("fixture_retired_token_issue_not_refused");
+      // Only this fixture's own fresh directories, under the controller lock, as the installation token generated above.
+      const [issued] = issueLegacyAgentTokens(directories, this.installationToken, [{ principalId: this.agentPrincipalId, label: "CLI recovery submitter" }], "remote-recovery");
+      if (!issued || issued.principalId !== this.agentPrincipalId || !issued.token.startsWith(`wts_${issued.credentialId}_`)) throw new Error("fixture_agent_token_mismatch");
       this.agentToken = issued.token;
     }
     await this.cli(["project", "add", this.fixture.human, "--name", "Recovery fixture", "--preset", "none", "--port", String(this.httpPort)]);

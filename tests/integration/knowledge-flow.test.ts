@@ -6,6 +6,7 @@ import type { KnowledgeAttachment } from "../../src/shared/contracts/knowledge-a
 import type { KnowledgeMemory, KnowledgeTaskContext, KnowledgeExport } from "../../src/shared/contracts/knowledge-memory";
 import { afterEach, describe, expect, it } from "vitest";
 import { startControllerFixture, type ControllerFixture } from "../support/controller-fixture";
+import { issueLegacyAgentTokens } from "../support/legacy-agent-tokens";
 import type { KnowledgeMutationResult, KnowledgePage, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
 
 describe("built knowledge controller and CLI", () => {
@@ -13,35 +14,48 @@ describe("built knowledge controller and CLI", () => {
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
 
   it("keeps knowledge and idempotency across restart with no runtime projects", async () => {
-    // A synthetic agent seeded before the start holds nothing. The installation creates the project and issues
-    // the token over HTTP; the grant administration was removed (D3-1b), so the legacy grant row the Knowledge
-    // consumers read is written offline by the installation actor through the store writer.
-    fixture = await startControllerFixture(0, [], { agents: 1 });
-    const owner = { token: fixture.installationToken }, [principalId] = fixture.agentPrincipalIds;
+    // A synthetic agent seeded before the start, with one historical token and no grant. The token and grant
+    // administration were removed (D3-1c, D3-1b), so both rows are written offline by the current installation
+    // actor through the store writers: the token in the seeding pass, the grant on the stopped fixture below.
+    fixture = await startControllerFixture(0, [], { agents: 1, agentTokenLabels: ["integration"] });
+    const owner = { token: fixture.installationToken }, [principalId] = fixture.agentPrincipalIds, agent = fixture.agentTokens[0]!;
+    expect(agent).toMatchObject({ principalId, token: expect.stringMatching(/^wts_/) });
     const admin = <T>(input: unknown) => fixture!.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(input) });
     const { project } = await admin<{ project: { id: string } }>({ action: "create-knowledge-project", name: "Detached knowledge" });
-    const agent = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "integration" });
     const readProject = (token: string) => fixture!.requestResult<{ code?: string }>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ operation: "project", input: { projectId: project.id } }) });
     const forbidden = { status: 403, ok: false, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } };
     // Negative control: an issued agent token without a grant reads nothing.
     expect(await readProject(agent.token)).toEqual(forbidden);
-    // The removed grant administration is refused for the installation itself: an unsupported action on HTTP, an
-    // unknown command on the CLI, before any field, endpoint or database is read.
+    // The removed grant, token and runtime credential administration is refused for the installation itself: an
+    // unsupported action on HTTP, an unknown command on the CLI, before any field, endpoint or database is read.
     for (const body of [
       { action: "list-knowledge-grants", principalId },
       { action: "grant-knowledge", principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] },
       { action: "revoke-knowledge-grant", principalId, projectId: project.id },
+      { action: "issue-agent-token", principalId, label: "retired" },
+      { action: "revoke-token", credentialId: agent.credentialId },
+      { action: "issue-runtime-credential", principalId, label: "retired", projects: [] },
+      { action: "rotate-runtime-credential", credentialId: agent.credentialId, label: "retired", projects: [] },
     ]) {
       const refused = await fixture.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(body) });
       expect(refused.status, body.action).toBe(400);
       expect(Object.keys(refused.body), body.action).toEqual(["error"]);
     }
-    await expect(fixture.cli(["identity", "grant-knowledge", "--principal-id", principalId, "--project-id", project.id, "--permissions", "knowledge:read"]))
-      .rejects.toThrow("Available identity commands");
-    // No refused request wrote anything: the agent is still denied, and the stopped store holds no grant row.
+    for (const args of [
+      ["identity", "grant-knowledge", "--principal-id", principalId, "--project-id", project.id, "--permissions", "knowledge:read"],
+      ["identity", "issue-agent-token", "--principal-id", principalId, "--label", "retired"],
+      ["identity", "revoke-token", "--credential-id", agent.credentialId],
+    ]) await expect(fixture.cli(args), args[1]).rejects.toThrow("Available identity commands");
+    // No refused request wrote anything: the agent is still denied, and the stopped store holds no grant row and
+    // only the one active token (the refused revoke left it active; it reads below once granted).
     expect(await readProject(agent.token)).toEqual(forbidden);
     await fixture.stop();
     expect(await fixture.legacyKnowledgeGrants(principalId)).toEqual([]);
+    // The offline writer takes its authority only from the current installation token: the agent's own token
+    // cannot author another token for itself.
+    expect(() => issueLegacyAgentTokens(fixture!.paths, agent.token, [{ principalId, label: "self" }])).toThrow("Only the current installation token");
+    expect((await fixture.legacyAgentCredentials(principalId)).map(({ id, kind, status, revokedAt }) => ({ id, kind, status, revokedAt })))
+      .toEqual([{ id: agent.credentialId, kind: "agent_token", status: "active", revokedAt: null }]);
     expect(await fixture.writeLegacyKnowledgeGrants([{ principalId, projectId: project.id, permissions: ["knowledge:write", "knowledge:read"] }]))
       .toEqual([{ principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }]);
     await fixture.restart();
@@ -78,17 +92,17 @@ describe("built knowledge controller and CLI", () => {
     expect(retained.items.map(item => item.id)).toEqual([first.value.task.id]);
   });
   it("hands an approved decision and open question to a third MCP session and detects a stale CLI export", async () => {
-    // Three distinct synthetic agents seeded before the start. The installation issues their tokens over HTTP and
-    // writes their legacy grants offline through the store writer (the grant administration was removed in D3-1b).
-    fixture = await startControllerFixture(0, [], { agents: 3 });
+    // Three distinct synthetic agents seeded before the start, each with one historical token from the same offline
+    // pass; their legacy grants are written offline once the project exists (the token and grant administration
+    // were removed in D3-1c and D3-1b).
+    fixture = await startControllerFixture(0, [], { agents: 3, agentTokenLabels: ["session-0", "session-1", "session-2"] });
     const owner = { token: fixture.installationToken };
     const admin = <T>(input: unknown) => fixture!.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(input) });
     const { project } = await admin<{ project: { id: string } }>({ action: "create-knowledge-project", name: "K4 synthetic" });
     expect(new Set(fixture.agentPrincipalIds).size).toBe(3);
-    const tokens: string[] = [];
-    for (const [index, principalId] of fixture.agentPrincipalIds.entries()) {
-      tokens.push((await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: `session-${index}` })).token);
-    }
+    expect(fixture.agentTokens.map(agent => agent.principalId)).toEqual(fixture.agentPrincipalIds);
+    const tokens = fixture.agentTokens.map(agent => agent.token);
+    expect(new Set(tokens).size).toBe(3);
     await fixture.stop();
     await fixture.writeLegacyKnowledgeGrants(fixture.agentPrincipalIds.map(principalId => ({ principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] })));
     await fixture.restart();

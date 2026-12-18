@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { userScheduleMutationKey, type UserExportResult, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
 import type { BackupOperation, RestoreOperation } from "../../src/shared/contracts/backups";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
+import { issueLegacyAgentTokens } from "../support/legacy-agent-tokens";
 import { writeLegacyKnowledgeGrants } from "../support/legacy-knowledge-grants";
 
 function canonical(value: unknown): unknown {
@@ -22,20 +23,22 @@ describe("S4u in built controller", () => {
   let fixture: ControllerFixture | undefined;
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
   it("defaults off and installation credentials cannot become a schedule owner", async () => {
-    fixture = await startControllerFixture(0, [], { agents: 1 });
-    const f = fixture, [principalId] = f.agentPrincipalIds;
+    // The agent's historical token is written before the start by the current installation actor (D3-1c).
+    fixture = await startControllerFixture(0, [], { agents: 1, agentTokenLabels: ["default-off owner"] });
+    const f = fixture, [principalId] = f.agentPrincipalIds, owner = f.agentTokens[0]!;
+    expect(owner.principalId).toBe(principalId);
     expect((await f.requestResult("/api/user-backups", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(403);
-    const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-    const owner = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "default-off owner" });
     const overview = await f.request<UserScheduleOverview>("/api/user-backups", { headers: { Authorization: `Bearer ${owner.token}` } });
     expect(overview.policy.enabled).toBe(false); expect(overview.targets).toEqual([]);
   });
   it("exports through the shared executor across restart and revalidates after actual SQLite rollback", async () => {
-    // The schedule owner is a synthetic agent seeded before the start, so every backup below contains it.
-    fixture = await startControllerFixture(0, [], { userBackups: true, backups: true, agents: 1 });
-    const f = fixture, projectId = f.userBackupProjectId!, principal = { id: f.agentPrincipalIds[0]! };
-    const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-    const issued = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "schedule owner" });
+    // The schedule owner is a synthetic agent seeded before the start, so every backup below contains it. Its
+    // historical token is written in the same offline pass by the current installation actor (D3-1c removed the
+    // token administration); later tokens come only from the fresh installation token of each recovery.
+    fixture = await startControllerFixture(0, [], { userBackups: true, backups: true, agents: 1, agentTokenLabels: ["schedule owner"] });
+    const f = fixture, projectId = f.userBackupProjectId!, principal = { id: f.agentPrincipalIds[0]! }, issued = f.agentTokens[0]!;
+    expect(issued.principalId).toBe(principal.id);
+    const retiredAdmin = (body: unknown) => f.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
     // The grant administration was removed (D3-1b): the legacy grant the Knowledge and S4u consumers read is written
     // offline by the current installation actor through the store writer, on the stopped fixture only.
     const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] as const };
@@ -70,8 +73,12 @@ describe("S4u in built controller", () => {
     const restore = { action: "restore", backupId: copy.backupId, idempotencyKey: "rollback-before-schedule", confirmation: "replace-entire-installation" };
     const preRestoreInstallationToken = f.installationToken;
     const accepted = await f.request<RestoreOperation>("/api/backups", { method: "POST", body: JSON.stringify(restore) });
-    // The restore fences the controller; only the protected offline ceremony resumes it.
-    await f.recoverRestore();
+    // The restore fences the controller; only the protected offline ceremony resumes it. Its stopped window, after
+    // the fresh installation token exists, is the only place the post-restore token is issued.
+    const [fresh] = await f.recoverRestore({ agentTokens: [{ principalId: principal.id, label: "post-restore" }] });
+    if (!fresh) throw new Error("The recovery issued no post-restore token.");
+    expect(fresh.principalId).toBe(principal.id);
+    expect(fresh.credentialId).not.toBe(issued.credentialId);
     const handoff = JSON.parse(await readFile(join(f.paths.data, "state.sqlite3.backup-operations", "handoff.json"), "utf8")).payload as RestoreOperation;
     expect(handoff).toMatchObject({ operationId: accepted.operationId, state: "verified" });
     // The fenced resume revoked every credential and grant: identity rejects the old token as a credential (401).
@@ -83,17 +90,28 @@ describe("S4u in built controller", () => {
     // /api/identity reads only the bearer; the current installation token is the positive control.
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${preRestoreInstallationToken}` } })).status).toBe(401);
-    // Regrant and reissue are explicit protected acts after a resume. The retired HTTP grant stays refused; the
-    // restored agent is still active and gets a token, but reads nothing until the current installation grants it again.
-    expect((await f.requestResult("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify({ action: "grant-knowledge", ...grant }) })).status).toBe(400);
-    const fresh = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "post-restore" });
+    // Regrant and reissue are explicit protected acts after a resume. The retired HTTP grant and token actions stay
+    // refused even for the current installation, as unknown actions; the restored agent is still active and got a
+    // token in the ceremony, but reads nothing until the current installation grants it again.
+    for (const body of [{ action: "grant-knowledge", ...grant }, { action: "issue-agent-token", principalId: principal.id, label: "retired" }, { action: "revoke-token", credentialId: fresh.credentialId }]) {
+      const refused = await retiredAdmin(body);
+      expect(refused.status, body.action).toBe(400);
+      expect(Object.keys(refused.body), body.action).toEqual(["error"]);
+    }
     expect(await readProject(fresh.token)).toEqual(forbidden);
-    // Offline, on the stopped fixture: the quarantine revoked the restored grant, and the pre-restore installation
-    // token cannot author a new one; only the current installation actor does.
+    // Offline, on the stopped fixture: the quarantine revoked the restored grant and token, and the pre-restore
+    // installation token can author neither a new grant nor a new token; only the current installation actor does.
     await f.stop();
+    const tokenStates = async () => (await f.legacyAgentCredentials(principal.id)).map(({ id, status, revokedAt }) => ({ id, status, revoked: revokedAt !== null }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    const afterServiceRestore = [{ id: issued.credentialId, status: "revoked", revoked: true }, { id: fresh.credentialId, status: "active", revoked: false }]
+      .sort((left, right) => left.id.localeCompare(right.id));
     expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    expect(await tokenStates()).toEqual(afterServiceRestore);
     expect(() => writeLegacyKnowledgeGrants(f.paths, preRestoreInstallationToken, [grant])).toThrow("Only the current installation token");
+    expect(() => issueLegacyAgentTokens(f.paths, preRestoreInstallationToken, [{ principalId: principal.id, label: "stale" }])).toThrow("Only the current installation token");
     expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    expect(await tokenStates()).toEqual(afterServiceRestore);
     await f.writeLegacyKnowledgeGrants([grant]);
     await f.restart();
     expect(await readProject(fresh.token)).toMatchObject({ status: 200, body: { id: projectId, writable: true } });
@@ -115,7 +133,15 @@ describe("S4u in built controller", () => {
     await expect(f.restart()).rejects.toThrow(/security_fence_recovery_required/);
     // Exactly the fail-closed exit of the fenced startup, not a crash or a signal.
     expect(f.processState()).toMatchObject({ code: 1, signal: null });
-    await f.recoverRestore();
+    // Nothing authors a token into the fenced, restored store before the ceremony generates a fresh installation
+    // token: the fenced opening or, failing that, the installation check refuses the pre-restore token (whose
+    // verifier the copy holds) and the post-service one, both before any write.
+    for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
+      expect(() => issueLegacyAgentTokens(f.paths, stale, [{ principalId: principal.id, label: "stale" }])).toThrow(/security_fence_recovery_required|Only the current installation token/);
+    }
+    const [postOffline] = await f.recoverRestore({ agentTokens: [{ principalId: principal.id, label: "post-offline-restore" }] });
+    if (!postOffline) throw new Error("The recovery issued no post-offline-restore token.");
+    expect(postOffline.credentialId).not.toBe(fresh.credentialId);
     // Offline restore resurrected the old database credential, but the fenced resume revoked it again.
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(401);
     // The post-service-restore token is absent from the rolled-back database; identity proves it, S4u stays uniform.
@@ -126,14 +152,19 @@ describe("S4u in built controller", () => {
     for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
       expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${stale}` } })).status).toBe(401);
     }
+    // The token issued in this ceremony, before any regrant, reads nothing.
+    expect(await readProject(postOffline.token)).toEqual(forbidden);
     await f.stop();
     expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
+    // The rolled-back store never held the post-service-restore token; the restored one is revoked again.
+    expect(await tokenStates()).toEqual([{ id: issued.credentialId, status: "revoked", revoked: true }, { id: postOffline.credentialId, status: "active", revoked: false }]
+      .sort((left, right) => left.id.localeCompare(right.id)));
     for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
       expect(() => writeLegacyKnowledgeGrants(f.paths, stale, [grant])).toThrow("Only the current installation token");
+      expect(() => issueLegacyAgentTokens(f.paths, stale, [{ principalId: principal.id, label: "stale" }])).toThrow("Only the current installation token");
     }
     await f.writeLegacyKnowledgeGrants([grant]);
     await f.restart();
-    const postOffline = await admin<{ token: string }>({ action: "issue-agent-token", principalId: principal.id, label: "post-offline-restore" });
     const offlineOverview = await api<UserScheduleOverview>(undefined, postOffline.token);
     expect(offlineOverview.schedules[0]).toMatchObject({ id: saved.id, version: 6, reason: "forbidden" });
     expect(offlineOverview.mutationGeneration).toBe(generation);

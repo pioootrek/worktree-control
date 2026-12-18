@@ -12,10 +12,10 @@ function canonical(value: unknown): unknown {
 let fixture: ControllerFixture | undefined;
 afterEach(async () => { await fixture?.close(); fixture = undefined; });
 it("built CLI reclaims an expired publication through the active private admin channel and preserves replay after restart", async () => {
-  fixture = await startControllerFixture(0, [], { userBackups: true, agents: 1 });
-  const f = fixture, projectId = f.userBackupProjectId!, [principalId] = f.agentPrincipalIds;
-  const admin = <T>(body: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
-  const { token } = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "cleanup fixture" });
+  // The schedule owner's historical token is written before the start, in the seeding pass, by the current
+  // installation actor (the token administration was removed in D3-1c).
+  fixture = await startControllerFixture(0, [], { userBackups: true, agents: 1, agentTokenLabels: ["cleanup fixture"] });
+  const f = fixture, projectId = f.userBackupProjectId!, [principalId] = f.agentPrincipalIds, { token } = f.agentTokens[0]!;
   // The grant administration was removed (D3-1b): the schedule owner's legacy grant is written offline by the
   // current installation actor through the store writer, while the fixture controller is stopped.
   await f.stop();

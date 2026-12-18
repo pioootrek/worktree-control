@@ -42,11 +42,11 @@ describe("operational backups in the packaged controller", () => {
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
   });
   it("backs up live ownership via HTTP and CLI then performs one fenced whole-installation restore", async () => {
-    // One synthetic agent seeded before the start; its token comes from the installation's identity administration.
-    fixture = await startControllerFixture(1, [], { backups: true, agents: 1 });
-    const f = fixture, project = f.projects[0]!, [principalId] = f.agentPrincipalIds;
-    const admin = <T>(input: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(input) });
-    const scopedCredential = await admin<{ token: string }>({ action: "issue-agent-token", principalId, label: "restore fixture" });
+    // One synthetic agent seeded before the start, with one historical token written in the same offline pass by
+    // the current installation actor (the token administration was removed in D3-1c).
+    fixture = await startControllerFixture(1, [], { backups: true, agents: 1, agentTokenLabels: ["restore fixture"] });
+    const f = fixture, project = f.projects[0]!, [principalId] = f.agentPrincipalIds, scopedCredential = f.agentTokens[0]!;
+    expect(scopedCredential.principalId).toBe(principalId);
     expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${scopedCredential.token}`, "x-worktree-control-token": scopedCredential.token } })).status).toBe(200);
     const key = "live-copy";
     const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: key }) });
