@@ -173,6 +173,22 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setTokenDialog({ ...dialog, opening: openings.current } as TokenDialog);
   };
   const closeToken = (opening: number) => setTokenDialog(current => (current?.opening === opening ? null : current));
+  /**
+   * The user closed a token dialog. After an attempt whose outcome this view
+   * never learned, the shown token metadata may be stale: re-read it, without
+   * sending any mutation and only while authority still holds.
+   */
+  const abandonToken = (opening: number, unresolved: boolean) => {
+    closeToken(opening);
+    if (unresolved && !signInOwnsFocus.current) admin.revalidate();
+  };
+  // A page restored from history may show metadata older than an attempt dropped when it was hidden: re-read it, reads only.
+  const { revalidate } = admin;
+  useEffect(() => {
+    const show = (event: PageTransitionEvent) => { if (event.persisted && !signInOwnsFocus.current) revalidate(); };
+    window.addEventListener("pageshow", show);
+    return () => window.removeEventListener("pageshow", show);
+  }, [revalidate]);
   // The notice names only the account and token IDs, never the token.
   const tokenIssued = (receipt: AccountTokenReceipt, delivered: boolean) => {
     setNotice(t(delivered ? "accountAdmin.tokenIssue.issued" : "accountAdmin.tokenIssue.receiptNotice", { id: receipt.accountId, tokenId: receipt.tokenId }));
@@ -297,9 +313,10 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           accountId={tokenDialog.accountId}
           replacing={tokenDialog.replacing}
           admin={admin}
-          onClose={() => closeToken(tokenDialog.opening)}
+          onClose={unresolved => abandonToken(tokenDialog.opening, unresolved)}
           returnFocus={() => restoreFocus(tokenTrigger.current, detailHeading.current)}
           onIssued={tokenIssued}
+          onSavedBeforeLoss={() => setLostAfterSave("saved")}
           onReauthenticate={onReauthenticate}
         />
       ) : (
@@ -308,10 +325,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           accountId={tokenDialog.accountId}
           token={tokenDialog.token}
           admin={admin}
-          onClose={() => closeToken(tokenDialog.opening)}
+          onClose={unresolved => abandonToken(tokenDialog.opening, unresolved)}
           // A completed revocation re-reads the detail, which removes the token's revoke button.
           returnFocus={completed => restoreFocus(completed ? null : tokenTrigger.current, detailHeading.current)}
           onRevoked={tokenRevoked}
+          onSavedBeforeLoss={() => setLostAfterSave("saved")}
           onReauthenticate={onReauthenticate}
         />
       ))}
@@ -677,8 +695,19 @@ const sameIssueInput = (left: AccountTokenIssueInput, right: AccountTokenIssueIn
  * passed expiry or another time zone cannot change it). While the controller
  * retains the result such a retry returns at most the receipt; if the first
  * request never reached it, or its record expired, the retry issues a token
- * and replaces whichever one is active then. The dialog also offers a
- * deliberate new replacement (a new key, the fields checked again).
+ * and replaces whichever one is active then. An answer that the same request
+ * is still running keeps that exact input and key for the retry. The dialog
+ * also offers a deliberate new replacement (a new key, the fields checked
+ * again). The same retry is no longer offered once the controller can never
+ * answer it with the original outcome: it no longer knows that outcome, or it
+ * refused the retry itself (a passed expiry, a disabled account, a key
+ * conflict). Only the new replacement remains, and nothing then says the
+ * original attempt had no effect.
+ *
+ * Closing the dialog after an attempt whose outcome it never learned re-reads
+ * the account, so its token metadata shows what happened. A change committed
+ * before the refusal of its answer is reported, after the refusal, only as
+ * saved, without the account, the token ID or the token.
  *
  * The delivered token lives only in this component's state, shown in one
  * transient success view: never in a URL, storage, a notice, a log or the
@@ -687,14 +716,17 @@ const sameIssueInput = (left: AccountTokenIssueInput, right: AccountTokenIssueIn
  * restored history entry cannot show it again) unmount it with the token. An
  * answer that arrives after that is discarded.
  */
-function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, onIssued, onReauthenticate }: {
+function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, onIssued, onSavedBeforeLoss, onReauthenticate }: {
   accountId: AccountId;
   replacing: boolean;
   admin: Administration;
-  onClose: () => void;
+  /** `unresolved` when the user closed it after an attempt whose outcome it never learned; never for a refusal or a discarded answer. */
+  onClose: (unresolved: boolean) => void;
   returnFocus: () => void;
   /** A released answer: `delivered` when it carried the token. Never given the token. */
   onIssued: (receipt: AccountTokenReceipt, delivered: boolean) => void;
+  /** This dialog's own issue committed and the release of its answer was refused (403 or 404 stating the effect committed). */
+  onSavedBeforeLoss: () => void;
   onReauthenticate: () => void;
 }) {
   const { t, locale } = useI18n();
@@ -707,15 +739,23 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
   const [attempted, setAttempted] = useState(false);
   const [outcome, setOutcome] = useState<IssueOutcome | null>(null);
   /**
-   * The exact input last sent under `key`, and whether an attempt with it may
-   * have taken effect: from then on, submitting is the explicit retry of that
-   * input. Any edit or new replacement drops it with the key.
+   * The exact input last sent under `key`; `uncertain` when an attempt with it
+   * may have taken effect or is still running, and `retryable` when the same
+   * request can still be answered with that outcome. While both hold,
+   * submitting is the explicit retry of that input; while only `uncertain`
+   * holds, a deliberate new replacement is the one way on. Any edit or new
+   * replacement drops it with the key.
    */
-  const [sent, setSent] = useState<{ input: AccountTokenIssueInput; uncertain: boolean } | null>(null);
+  const [sent, setSent] = useState<{ input: AccountTokenIssueInput; uncertain: boolean; retryable: boolean } | null>(null);
   /** A token may be active when the next request runs: one was shown at opening, or an attempt here may have issued one. */
   const [replaces, setReplaces] = useState(replacing);
   const [copy, setCopy] = useState<"copied" | "failed" | null>(null);
   const ids = useId();
+  /** An attempt in this dialog may have taken effect and no released answer followed it: closing re-reads the account. */
+  const unresolved = useRef(false);
+  const replacementButton = useRef<HTMLButtonElement>(null);
+  /** Focus the new replacement once it is the only way on: the submit button that held focus is gone. */
+  const focusReplacement = useRef(false);
   const resultHeading = useRef<HTMLHeadingElement>(null);
   const labelInput = useRef<HTMLInputElement>(null);
   const expiryInput = useRef<HTMLInputElement>(null);
@@ -728,19 +768,22 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
 
   // A hidden page may be kept for Back and Forward: drop the token (and the dialog) before it is stored.
   useEffect(() => {
-    const hide = () => flushSync(() => { setOutcome(null); closeRef.current(); });
+    const hide = () => flushSync(() => { setOutcome(null); closeRef.current(false); });
     window.addEventListener("pagehide", hide);
     return () => window.removeEventListener("pagehide", hide);
   }, []);
   useEffect(() => {
     if (outcome) { resultHeading.current?.focus(); return; }
-    if (focusForm.current) { focusForm.current = false; labelInput.current?.focus(); }
-  }, [outcome, attempted]);
+    if (focusForm.current) { focusForm.current = false; labelInput.current?.focus(); return; }
+    if (focusReplacement.current) { focusReplacement.current = false; replacementButton.current?.focus(); }
+  }, [outcome, attempted, sent]);
 
   const labelProblem = tokenLabelProblem(label);
   const uncertain = attempted && mayHaveTakenEffect(error);
   /** Submitting retries the input already sent under this key: an attempt with it may have taken effect. */
-  const retrying = sent?.uncertain === true;
+  const retrying = sent?.uncertain === true && sent.retryable;
+  /** The same request can no longer be answered with its original outcome: only a deliberate new replacement remains. */
+  const stranded = sent?.uncertain === true && !sent.retryable;
   /** Any change of a field is a new intent: a new key, and no earlier attempt to retry. */
   const edit = (apply: () => void) => {
     if (pending) return;
@@ -753,19 +796,20 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
     focusForm.current = true;
     setOutcome(null); setCopy(null); setKey(newIntentKey()); setSent(null); setError(null); setAttempted(false);
   };
-  const close = () => { setOutcome(null); onClose(); };
+  const close = () => { setOutcome(null); onClose(unresolved.current); };
 
   const submit = async () => {
-    if (pending || outcome || labelProblem) return;
-    // A partly typed date reads as an empty value: it is never taken for "no expiry", nor for the field left unchanged.
-    if (expiryInput.current?.validity.badInput) { setExpiryInvalid(true); expiryInput.current.focus(); return; }
+    if (pending || outcome || labelProblem || stranded) return;
     let input: AccountTokenIssueInput;
     let requestKey = key;
-    const retry = sent?.uncertain === true ? sent.input : null;
+    const retry = retrying && sent ? sent.input : null;
     if (retry) {
-      // The explicit retry: exactly what was sent, so a retained receipt can still answer it.
+      // The explicit retry: exactly what was sent, so a retained receipt can still answer it. A date being typed in the
+      // field is not part of it and does not block it.
       input = retry;
     } else {
+      // A partly typed date reads as an empty value: it is never taken for "no expiry", nor for the field left unchanged.
+      if (expiryInput.current?.validity.badInput) { setExpiryInvalid(true); expiryInput.current.focus(); return; }
       const trimmed = label.trim();
       let expiresAt: string | undefined;
       if (expiry) {
@@ -782,22 +826,34 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
     const result = await admin.mutate((operations, signal) => (retry
       ? operations.retryTokenIssue(request, requestKey, signal)
       : operations.issueToken(request, requestKey, signal)));
+    // The refusal cleared the detail and unmounted this dialog; the surface keeps the confirmation. Only this attempt's own
+    // refusal stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
+    if (result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) onSavedBeforeLoss();
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") {
       const receipt: AccountTokenReceipt = { accountId: result.value.accountId, tokenId: result.value.tokenId, expiresAt: result.value.expiresAt };
       const token = deliversToken(result.value) ? result.value.token : null;
+      unresolved.current = false;
       setSent(null); setReplaces(true);
       setOutcome({ receipt, token });
       onIssued(receipt, token !== null);
       return;
     }
-    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
-    const mayHave = mayHaveTakenEffect(result.error);
-    setSent({ input: request, uncertain: retry !== null || mayHave });
-    if (mayHave) setReplaces(true);
+    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(false); return; }
+    const failure = result.error;
+    // The same key is still running: its outcome is open, and only that exact request can learn it.
+    const running = isRequestInProgress(failure);
+    const mayHave = running || mayHaveTakenEffect(failure);
+    const uncertainNow = retry !== null || mayHave;
+    // The controller no longer knows the original outcome, or refused this retry itself: asking again gets the same answer.
+    const retryable = uncertainNow && failure?.reason !== "previous_attempt_outcome_unknown"
+      && (failure === null || mayHave || failure.retry === "retry" || failure.retry === "reauthenticate");
+    setSent({ input: request, uncertain: uncertainNow, retryable });
+    if (uncertainNow) { unresolved.current = true; setReplaces(true); }
+    if (uncertainNow && !retryable) focusReplacement.current = true;
     setAttempted(true);
-    setError(result.error);
+    setError(failure);
   };
   const copyToken = async () => {
     const token = outcome?.token;
@@ -810,7 +866,11 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
       if (alive.current) setCopy("failed");
     }
   };
-  const message = !error || isLoginStale(error) || isRequestInProgress(error) || error.reason === "idempotency_conflict" ? undefined
+  const message = !error ? undefined
+    : stranded ? (error.reason === "previous_attempt_outcome_unknown" ? t("accountAdmin.tokenIssue.previousUnknown")
+      : t("accountAdmin.tokenIssue.retryRefused", { reason: error.reason }))
+    : isRequestInProgress(error) ? t("accountAdmin.tokenIssue.inProgress")
+    : isLoginStale(error) || error.reason === "idempotency_conflict" ? undefined
     : uncertain ? t("accountAdmin.tokenIssue.uncertain") : describeTokenError(t, error);
   const expiryText = (expiresAt: string | null | undefined) => (expiresAt
     ? t("accountAdmin.token.expires", { at: formatInstant(locale, expiresAt) }) : t("accountAdmin.token.noExpiry"));
@@ -896,7 +956,7 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
             </div>
             {error && <AttemptError error={error} onReauthenticate={onReauthenticate} message={message} />}
             {/* The fields may now read otherwise (a passed expiry, another time zone): this is what a retry sends. */}
-            {sent?.uncertain && (
+            {retrying && sent && (
               <div className="grid gap-0.5 text-xs text-muted-foreground" data-token-retry-request>
                 <p className="max-w-prose">{t("accountAdmin.tokenIssue.retryExact")}</p>
                 <p className="break-words">{t("accountAdmin.tokenIssue.retryLabel", { label: sent.input.label ?? DEFAULT_TOKEN_LABEL })}</p>
@@ -905,15 +965,17 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
             )}
             <DialogFooter>
               <DialogClose asChild><Button type="button" variant="outline" disabled={pending}>{t("common.cancel")}</Button></DialogClose>
-              {retrying && (
-                <Button type="button" variant="outline" disabled={pending} onClick={newReplacement}>
+              {sent?.uncertain && (
+                <Button ref={replacementButton} type="button" variant={stranded ? "default" : "outline"} disabled={pending} onClick={newReplacement}>
                   <KeyRound aria-hidden />{t("accountAdmin.tokenIssue.newReplacement")}
                 </Button>
               )}
-              <Button type="submit" disabled={pending || labelProblem !== null}>
-                {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <KeyRound aria-hidden />}
-                {t(retrying ? "accountAdmin.retrySame" : replaces ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
-              </Button>
+              {!stranded && (
+                <Button type="submit" disabled={pending || labelProblem !== null}>
+                  {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <KeyRound aria-hidden />}
+                  {t(retrying ? "accountAdmin.retrySame" : replaces ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
+                </Button>
+              )}
             </DialogFooter>
           </form>
         )}
@@ -926,17 +988,24 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
  * Revoke one exact token of the open agent account after an explicit
  * confirmation naming its ID and label, as captured when the dialog opened:
  * never "the active token" at the time of sending. One key per opened dialog;
- * only an explicit retry of an uncertain attempt reuses it. `changed: false`
- * reports a token that was already revoked.
+ * only an explicit retry of an uncertain or still running attempt reuses it,
+ * and none is offered once the controller no longer knows the outcome of the
+ * first one. `changed: false` reports a token that was already revoked.
+ * Closing the dialog after an attempt whose outcome it never learned re-reads
+ * the account. A revocation committed before the refusal of its answer is
+ * reported, after the refusal, only as saved: it may have been a no-op.
  */
-function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRevoked, onReauthenticate }: {
+function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRevoked, onSavedBeforeLoss, onReauthenticate }: {
   accountId: AccountId;
   token: AccountTokenSummary;
   admin: Administration;
-  onClose: () => void;
+  /** `unresolved` when the user closed it after an attempt whose outcome it never learned; never for a refusal or a discarded answer. */
+  onClose: (unresolved: boolean) => void;
   /** `completed` when the revocation was released: its button is about to disappear with the re-read. */
   returnFocus: (completed: boolean) => void;
   onRevoked: (result: AccountTokenRevokeResult) => void;
+  /** This dialog's own revocation committed and the release of its answer was refused (403 or 404 stating the effect committed). */
+  onSavedBeforeLoss: () => void;
   onReauthenticate: () => void;
 }) {
   const { t } = useI18n();
@@ -945,24 +1014,34 @@ function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRe
   const [error, setError] = useState<AccountOperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const completed = useRef(false);
+  /** An attempt in this dialog may have taken effect and no released answer followed it: closing re-reads the account. */
+  const unresolved = useRef(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
+  /** The controller no longer knows the first attempt's outcome: the same key can never learn it. */
+  const lostOutcome = error?.reason === "previous_attempt_outcome_unknown";
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  // The submit button that held focus is disabled for good: Cancel, which re-reads the account, is the way on.
+  useEffect(() => { if (lostOutcome) cancelButton.current?.focus(); }, [lostOutcome]);
   const submit = async () => {
-    if (pending || isTokenNotFound(error)) return;
+    if (pending || isTokenNotFound(error) || lostOutcome) return;
     setPending(true); setError(null);
     const result = await admin.mutate((operations, signal) => operations.revokeToken({ accountId, tokenId: token.tokenId }, key, signal));
+    // As for the admin role: only this attempt's own refusal stating a committed effect, reported without the token or account.
+    if (result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) onSavedBeforeLoss();
     if (!alive.current) return;
     setPending(false);
-    if (result.outcome === "done") { completed.current = true; onClose(); onRevoked(result.value); return; }
-    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
+    if (result.outcome === "done") { completed.current = true; unresolved.current = false; onClose(false); onRevoked(result.value); return; }
+    if (result.outcome === "refused" || result.outcome === "discarded") { onClose(false); return; }
+    if (isRequestInProgress(result.error) || mayHaveTakenEffect(result.error)) unresolved.current = true;
     setAttempted(true);
     setError(result.error);
   };
-  const uncertain = attempted && mayHaveTakenEffect(error);
+  const uncertain = attempted && (mayHaveTakenEffect(error) || isRequestInProgress(error));
 
   return (
-    <AlertDialog open onOpenChange={next => { if (!next && !pending) onClose(); }}>
+    <AlertDialog open onOpenChange={next => { if (!next && !pending) onClose(unresolved.current); }}>
       <AlertDialogContent data-token-revoke-dialog onCloseAutoFocus={event => { event.preventDefault(); returnFocus(completed.current); }}>
         <AlertDialogHeader>
           <AlertDialogTitle>{t("accountAdmin.tokenRevoke.title")}</AlertDialogTitle>
@@ -980,11 +1059,12 @@ function RevokeTokenDialog({ accountId, token, admin, onClose, returnFocus, onRe
           </div>
           {error && (
             <AttemptError error={error} onReauthenticate={onReauthenticate}
-              message={isLoginStale(error) || isRequestInProgress(error) ? undefined : describeTokenError(t, error)} />
+              message={lostOutcome ? t("accountAdmin.tokenRevoke.previousUnknown")
+                : isLoginStale(error) || isRequestInProgress(error) ? undefined : describeTokenError(t, error)} />
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>
-            <Button type="submit" variant="destructive" disabled={pending || isTokenNotFound(error)}>
+            <AlertDialogCancel ref={cancelButton} type="button" disabled={pending}>{t("common.cancel")}</AlertDialogCancel>
+            <Button type="submit" variant="destructive" disabled={pending || isTokenNotFound(error) || lostOutcome}>
               {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Ban aria-hidden />}
               {t(uncertain ? "accountAdmin.retrySame" : "accountAdmin.tokenRevoke.submit")}
             </Button>

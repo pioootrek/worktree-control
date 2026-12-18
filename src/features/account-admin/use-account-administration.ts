@@ -207,6 +207,14 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     void loadPage(page.current, { keepRows: true });
     if (detailTarget.current) void loadDetail(detailTarget.current, { keepAccount: true });
   }, [loadDetail, loadPage]);
+  /**
+   * Re-read the current page and the open detail only while this epoch still
+   * holds a released answer: after a refusal, a reset or unmount it sends
+   * nothing, so a lost authority stays lost until an explicit reload. It only
+   * reads; the surface calls it when a mutation it can no longer follow was
+   * abandoned (a cancelled unresolved attempt, a page restored from history).
+   */
+  const revalidate = useCallback(() => { if (allowedRef.current) refresh(); }, [refresh]);
   /** Retry after a refusal: the access state is re-proven by a fresh first page. */
   const reload = useCallback(() => {
     endEpoch();
@@ -254,6 +262,8 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       if (isAbort(cause) || controller.signal.aborted || epoch.current !== started) return { outcome: "discarded" };
       if (intercept?.(cause)) {
         endEpoch();
+        // The caller ends the session with it: no later read or mutation of this epoch's authority is sent.
+        allowedRef.current = false;
         return { outcome: "intercepted", error: unexpected(cause) };
       }
       if (refuse(cause)) return { outcome: "refused", error: unexpected(cause) };
@@ -273,7 +283,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     access, refusal, list, detail,
     hasPrevious: list.page > 0,
     hasNext: list.nextCursor !== null,
-    refresh, reload, nextPage, previousPage, select, closeDetail, mutate, settle,
+    refresh, revalidate, reload, nextPage, previousPage, select, closeDetail, mutate, settle,
   };
 }
 export type AccountAdministration = ReturnType<typeof useAccountAdministration>;
