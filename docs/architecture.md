@@ -1660,7 +1660,9 @@ discloses only a category (`owner_id`, `owner_count` or `record`). This
 classification requires a successful read-only opening. At schema 57,
 `validateDatabase` checks the conversion record against its members during
 that opening. A mismatch fails the owner continuity invariant before either
-inspection command can return a next step.
+inspection command can classify the witness. The CLI reports the failure
+through its error response and directs the operator to preserve the evidence
+for review.
 
 For target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.

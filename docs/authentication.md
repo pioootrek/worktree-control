@@ -867,9 +867,11 @@ in the output of `auth fence inspect`.
 - `record` means the reader found inconsistent conversion data.
 
 After conversion at schema 57, a mismatch between the record and its
-members stops the database from opening. Both inspection commands can
-therefore report `SQLite application invariant failed (owner continuity)`
-before they can return an inspection result.
+members stops the database from opening. In this case `upgrade inspect`
+returns `upgrade_failed` and `auth fence inspect` returns
+`security_fence_pending`. Check the accompanying message for the owner
+continuity failure. Those codes can also indicate other problems.
+Neither command can return the normal inspection result in this case.
 
 In all these cases, stop the upgrade.
 Both `auth fence establish` and `auth fence resume` need the same owner
