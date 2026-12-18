@@ -1397,8 +1397,13 @@ returned. With it, the operation's own refusal is staged outside admission and
 committed only inside a fresh admitted phase of the same operation and input
 that reproduces the identical public error. The fresh phase repeats the step
 that refused: the read, the plan of step 1, the decision on the same resolution
-after a failed or timed-out work, or step 3. Input refusals repeat the
-authority and policy checks first. When the fresh phase answers anything else,
+after a failed or timed-out work, or step 3. For an input refusal, the fresh
+phase revalidates the credential and listener and checks eligibility, time,
+connection and cancellation. It preserves the input error without consulting
+the account mode, grants, project directory or retained records. Before
+committing any matching refusal the runner checks the release policy again,
+including when credential revalidation itself produced the refusal.
+When the fresh phase answers anything else,
 nothing staged is committed and the fresh answer is returned: another refusal
 as itself, a success as `conflict`/`release_payload_changed`. The release
 policy's own refusals (`release_not_eligible`, `release_timed_out`,
@@ -2025,8 +2030,9 @@ these rows over the real store and its content tables:
 
 The four operations in `src/server/modules/operations/accounts.ts` share the
 rules in [section 3.11 of the dispositions](authorization-operation-dispositions.md#311-accounts-and-roles).
-The runner revalidates the caller and listener, then checks the live mode
-before looking up the target account, reserving a key or replaying a result.
+The runner revalidates the caller and listener and checks the request's
+release policy. It then checks the live mode before reading grants,
+looking up the target account, reserving a key or replaying a result.
 In `open` and `token` it returns `unavailable` / `accounts_not_enabled`,
 including for the local operator. Input and key validation keep their usual
 precedence. A keyed offline mutation still fails with `idempotency_unavailable`.
@@ -2077,7 +2083,10 @@ Both mutations support retained results. In one admitted phase the handler
 verifies the audit author and preconditions, records the declared commit
 point, then opens an immediate transaction on the same connection. The
 transaction rechecks the preconditions and writes the change and its audit
-entry together. A replay still requires current authorization. If a human
+entry together. Both writes must finish synchronously. An asynchronous
+store result or an exception after the declared commit point leaves the
+outcome unknown. Inspect the account before trying again. A replay still
+requires current authorization. If a human
 disables their own account, the release check can refuse the response after
 the change has committed.
 
