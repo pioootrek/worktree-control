@@ -8,7 +8,10 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
+import type { AppPaths } from "../server/paths";
 import { CLI_HELP, cliInformation } from "./help";
+import { runIdentityCommand } from "./identity-management";
+import { runRemoteVerificationCommand } from "./remote-verification";
 
 const exec = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -34,6 +37,42 @@ describe("CLI help and version", () => {
       "start", "service", "auth", "session describe", "projects", "account", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
     ]);
+  });
+
+  it("describes the retired owner workflows and unavailable runtime sponsorship (D3-1a)", () => {
+    // No line may still offer an owner session, owner approval or owner provisioning as a working path.
+    for (const stale of ["signed owner approval", "Local owner provisioning", "via the owner socket", "requires a private owner session", "Owners, agents"]) {
+      expect(CLI_HELP).not.toContain(stale);
+    }
+    expect(CLI_HELP).toMatch(/^ {2}identity {11}Legacy installation administration in token and open modes only \(refused in better-auth\)/m);
+    expect(CLI_HELP).toContain("the runtime delegation and runtime credential commands are always refused (no sponsor exists)");
+    expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
+    expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
+    expect(CLI_HELP).toContain("Runtime sponsorship is unavailable");
+    expect(CLI_HELP).toContain("Owner sessions are retired: nothing issues, renews or accepts one.");
+    expect(CLI_HELP).toContain("See docs/authentication.md, \"Retire owner sessions\".");
+    // Help describes current behaviour only; it names no planned follow-up stage.
+    expect(CLI_HELP).not.toMatch(/D3-|later release|planned/i);
+  });
+
+  it("lists as removed only identity commands the CLI really refuses, before any path or lock", async () => {
+    // Unused paths: an unknown action is refused before the service file, lock or database is read.
+    const paths = {} as AppPaths;
+    for (const retired of ["bootstrap-owner", "recover-owner", "renew-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens"]) {
+      expect(CLI_HELP).toContain(retired);
+      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
+      expect(refusal?.message).toMatch(/^Available identity commands: /);
+      expect(refusal?.message.split(": ")[1]!.split(", ")).not.toContain(retired);
+    }
+  });
+
+  it("names exactly the remote-verification actions the CLI parses", async () => {
+    const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
+    const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
+    expect(actions).toEqual(["provision", "revoke-token", "inspect", "reconcile"]);
+    const line = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  remote-verification"));
+    const described = CLI_HELP.split("\n").slice(line, line + 3).join(" ");
+    for (const action of ["provision --file FILE", "revoke-token --credential-id ID", "inspect/reconcile"]) expect(described).toContain(action);
   });
 
   it("exits successfully without creating data or state directories", async () => {
