@@ -16,10 +16,11 @@ first. Implementation history and internal contracts are kept in the
 
 Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
-for people and agents and [role administration](#manage-roles-integration-branch)
+for people and agents, [agent tokens](#manage-agent-tokens-integration-branch)
+for agent sign-in and [role administration](#manage-roles-integration-branch)
 for access. The [upgrade](#owner-accounts-at-upgrade) converts old
 owners to human accounts. The release candidate's instructions for owner
-sessions, Knowledge grants and roles, runtime delegations and provider
+sessions, issuing agent credentials, Knowledge grants and roles, runtime delegations and provider
 membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch).
 
@@ -514,6 +515,57 @@ and `account_disable` in those modes and gets the same refusal. In
 `better-auth`, MCP accepts agents only. Agents cannot see or call the
 account tools. The worker listener has no account routes.
 
+## Manage agent tokens (integration branch)
+
+In `better-auth`, open **Accounts** and select an active agent. A human
+administrator needs a fresh login to issue or revoke a token. The local
+operator can also use the CLI. Agents cannot issue their own tokens.
+Assign [project roles](#manage-roles-integration-branch) separately.
+
+**Issuing a token immediately replaces the previous one.** Arrange the
+switch with the agent first. Stop clients using the old credential, issue
+the replacement, put it in the agent's secret store and start the clients
+again. Clients using the old token lose access even if they had already
+connected. Issuing a token leaves the agent's roles unchanged.
+
+Use the agent's account ID from `account get`. Choose a private terminal
+where stdout is neither logged nor recorded.
+
+```bash
+worktree-control account token-issue AGENT_ID --label "Build worker"
+```
+
+By default the token has no expiry. For a time limit, add `--expires-at`
+with a future UTC timestamp including milliseconds, such as
+`2030-01-01T00:00:00.000Z`. The label is visible in account details.
+Keep secrets out of it.
+
+The first successful response contains `accountId`, `tokenId`, `expiresAt`
+and the secret `token`. Save the token immediately. Keep its ID for revocation.
+Account details show metadata only. Never put the secret in a command line,
+issue, screenshot or log.
+
+**If the response is lost**, repeating the same connected request with
+the same `--idempotency-key` can recover a receipt. It cannot recover
+the secret. The receipt identifies the original issue even if someone
+has since replaced or revoked that token. Check `account get AGENT_ID`
+before acting. To obtain another secret, deliberately issue a replacement
+with a new key. Offline commands do not accept keys.
+
+To revoke a particular token without issuing another, use its ID.
+
+```bash
+worktree-control account token-revoke AGENT_ID TOKEN_ID
+```
+
+A repeated revocation with a new request returns `changed: false` for a
+token that was already revoked. It leaves any replacement alone.
+An unknown token or one belonging to another account is refused.
+Use `account disable` to stop all access by the account.
+
+See the [token operation fields and access rules](authorization-contract.md#agent-tokens-d3-1c)
+for HTTP and MCP.
+
 ## Manage roles (integration branch)
 
 Select `better-auth` first. The local operator can manage roles through the
@@ -637,7 +689,8 @@ Update scripts when moving from the release candidate to the integration branch.
 | `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
-| Token issue and revocation for existing agents, Knowledge project creation | The remaining legacy identity commands still accept installation authority in `token` and `open`. They are unavailable in `better-auth`. |
+| `identity issue-agent-token`, `revoke-token`, `issue-runtime-credential` and `rotate-runtime-credential`, including their HTTP actions | Use [agent tokens](#manage-agent-tokens-integration-branch) in `better-auth`. Replace a credential by issuing a new one. |
+| `identity create-knowledge-project` | This remaining identity command accepts installation authority in `token` and `open`. It is unavailable in `better-auth`. |
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.

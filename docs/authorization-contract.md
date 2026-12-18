@@ -7,10 +7,11 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains fourteen operations.
+**Unreleased breaking change.** The registry contains sixteen operations.
 The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
-four [account operations](#account-administration-d3-1a) and five
-[role operations](#role-administration-d3-1b).
+four [account operations](#account-administration-d3-1a), five
+[role operations](#role-administration-d3-1b) and two
+[agent token operations](#agent-tokens-d3-1c).
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -809,7 +810,7 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-The adapter declares fourteen descriptors. A test compares them one to one
+The adapter declares sixteen descriptors. A test compares them one to one
 with the registry's MCP operation IDs. Agents in account mode see the four
 reads and the Knowledge write. Calling a hidden account or role tool gives
 the same answer as calling an unknown tool. Each operation parses its own arguments.
@@ -2160,6 +2161,42 @@ the last active human administrator has the same atomic `last_admin`
 protection and local operator exception as disabling that account.
 Losing the permission to manage roles can prevent release of the response
 after a successful self-revocation.
+
+### Agent tokens (D3-1c)
+
+In `better-auth`, the local operator or a freshly signed-in human with
+installation `accounts:manage` can issue and revoke agent tokens. The API
+and private socket use `POST /api/operations/<operation ID>`. The CLI
+uses the [account commands](authentication.md#manage-agent-tokens-integration-branch).
+The worker listener has neither operation. MCP tools `account_token_issue`
+and `account_token_revoke` follow the same discovery and call rules as
+`account_create`. Agents cannot call them. In `open` and `token`, valid
+requests return `accounts_not_enabled`.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `account.token_issue` | `accountId`, optional `label` and `expiresAt` | `accountId`, `tokenId`, `expiresAt` and, on first delivery only, `token` |
+| `account.token_revoke` | `accountId` and `tokenId` | `accountId`, `tokenId` and `changed` |
+
+The label defaults to `Agent token`. A supplied label takes 1 to 120 UTF-16
+code units after trimming and excludes control characters. Omitting
+`expiresAt` or passing `null` selects no expiry. Otherwise supply a future
+UTC instant in `YYYY-MM-DDTHH:mm:ss.sssZ` form. The token ID is a lowercase
+UUID. Account summaries expose the ID and metadata, never the secret.
+
+Issue requires an active agent. The transaction revokes all its active
+agent tokens, stores the new verifier and records the audit event together.
+Revocation targets one agent token by both IDs. A known revoked token
+returns `changed: false` without another audit entry. Unknown tokens,
+tokens of another account, worker tokens and owner sessions cannot be
+revoked through this operation. Neither operation changes roles.
+
+Keyed issue uses [secret-safe retention](authorization-operation-dispositions.md#43-secret-safe-retention-and-token-delivery).
+Only the receipt survives in the retained result. An authorized replay
+omits the `token` field, including after expiry, revocation or another issue.
+The receipt says nothing about current validity. A caller that lost the
+secret must request a new issue. Replacing or revoking a token invalidates
+its existing authority as well as future authentication with that token.
 
 ### Commit point
 
