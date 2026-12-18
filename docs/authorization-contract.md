@@ -2085,10 +2085,16 @@ point, then opens an immediate transaction on the same connection. The
 transaction rechecks the preconditions and writes the change and its audit
 entry together. Both writes must finish synchronously. An asynchronous
 store result or an exception after the declared commit point leaves the
-outcome unknown. Inspect the account before trying again. A replay still
-requires current authorization. If a human
-disables their own account, the release check can refuse the response after
-the change has committed.
+outcome unknown. For example, a failed audit insert rolls back the account
+transaction, including any token and session changes. The runner has already
+recorded the attempt in a separate transaction. Once it records the outcome
+as `unknown`, the same key returns `previous_attempt_outcome_unknown` and
+cannot execute the write again. Inspect the account before deciding whether
+to submit a new request.
+
+A replay still requires current authorization. If a human disables their
+own account, the release check can refuse the response after the change
+has committed.
 
 **Last administrator.** Disabling the last active human with the installation
 `admin` grant fails with `conflict` / `last_admin`. The transaction repeats

@@ -482,8 +482,10 @@ With a running controller, add `--idempotency-key KEY` to `create` or
 the same request. Use a distinct key for each new action. Offline, the CLI
 refuses a key with `idempotency_unavailable` before writing. If the socket
 fails after submission, the CLI reports `admin_outcome_unknown` and never
-retries offline. Inspect the accounts before repeating an uncertain create.
-An unkeyed repeat can create a second account.
+retries offline. If you get `previous_attempt_outcome_unknown`, the controller
+has kept the attempt but cannot return a confirmed result. Reusing the key
+will not repeat the write. Inspect the accounts first. Using a different
+key or omitting the key can create a second account.
 
 ### Use the dashboard
 
