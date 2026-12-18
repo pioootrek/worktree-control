@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuthenticationContext } from "./authentication-context";
-import { fakeStart, input, key, setup, type StartOperation } from "./runner-fixture";
+import { admittedWrite, fakeStart, input, key, recordingDelivery, setup, type StartOperation, type WriteOperation } from "./runner-fixture";
 
 /**
  * The account-mode gate (OPEN-19) of the shared runner: an operation with
@@ -47,15 +47,20 @@ describe("runner: account-mode gate", () => {
     expect(log.effects).toEqual([]);
   });
 
-  it("answers the same in every release path", async () => {
-    const { world, runner, accounts } = gated();
+  it("answers the same through mutationRelease, writing the refusal inside admission with nothing reserved or run", async () => {
+    const { world, runner, idempotency } = gated();
+    const { operation, counts } = admittedWrite(world);
+    const accounts: WriteOperation = { ...operation, requiresAccounts: true };
     const installation = world.installation("api").context;
-    const writes: unknown[] = [];
-    const released = await runner.mutationRelease(accounts, installation, input, {
-      eligible: () => true, connected: () => true, deadline: Number.MAX_SAFE_INTEGER, idempotencyKey: "k-r",
-      commit(value) { writes.push(["commit", value]); }, refuse(error) { writes.push(["refuse", error]); },
-    });
-    expect(released).toEqual({ status: "committed" });
-    expect(writes).toEqual([["refuse", NOT_ENABLED.error]]);
+    const { options, writes } = recordingDelivery<{ value: number }>(world, { idempotencyKey: "k-r" });
+    expect(await runner.mutationRelease(accounts, installation, { n: 1 }, options)).toEqual({ status: "committed" });
+    expect(writes).toEqual([{ kind: "refuse", value: NOT_ENABLED.error, admitted: true, admission: expect.any(Number) }]);
+    expect(idempotency.calls).toEqual([]);
+    expect(counts.runs).toBe(0);
+    // Control: the same write without the flag runs for the installation.
+    const control = recordingDelivery<{ value: number }>(world, { idempotencyKey: "k-c" });
+    expect(await runner.mutationRelease(operation, installation, { n: 2 }, control.options)).toEqual({ status: "committed" });
+    expect(control.writes).toEqual([expect.objectContaining({ kind: "commit", value: { value: 2 } })]);
+    expect(counts.runs).toBe(1);
   });
 });
