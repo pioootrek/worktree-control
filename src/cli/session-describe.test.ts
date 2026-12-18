@@ -1611,3 +1611,270 @@ describe("role and admin-role CLI mount (D3-1b)", () => {
     expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
   });
 });
+
+describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
+  const dirs = (f: ReturnType<typeof fixture>) => ["--data-dir", join(f.root, "data"), "--state-dir", join(f.root, "state")];
+  const io = (f: ReturnType<typeof fixture>) => { const errors: string[] = []; return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } }; };
+  /** The command's public refusal, whether it was returned (rejected) or reported inside admission; never with a token. */
+  const refusal = async (f: ReturnType<typeof fixture>, args: string[]) => {
+    const { output, errors } = io(f);
+    try { await runAccountCommand([...args, ...dirs(f)], output, 2_000); }
+    catch (error) { expect(errors).toEqual([]); expect(JSON.stringify(error)).not.toContain("wts_"); return (error as { error: unknown }).error; }
+    expect(errors).toHaveLength(1); expect(errors[0]).not.toContain("wts_");
+    return (JSON.parse(errors[0]) as { error: unknown }).error;
+  };
+  type Issued = { accountId: string; tokenId: string; expiresAt: string | null; token?: string };
+  type Answer = Issued & { changed?: boolean; account?: { accountId: string; tokens: Array<{ tokenId: string; status: string }> } };
+  /** One command's single answer on standard output; standard error stays empty. */
+  const run = async (f: ReturnType<typeof fixture>, args: string[]): Promise<Answer> => {
+    const { output, errors } = io(f);
+    await runAccountCommand([...args, ...dirs(f)], output, 2_000);
+    expect(errors).toEqual([]);
+    expect(f.lines).toHaveLength(1);
+    return JSON.parse(f.lines.pop()!) as Answer;
+  };
+  const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
+  const notEnabled = (effect: string | null) => ({ category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect });
+  const invalid = (reason: string) => ({ category: "invalid_request", status: 400, reason, retry: "none", effect: "not_started" });
+  const keyUnavailable = { category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" };
+  const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+  const records = (store: stores.SqliteStateStore) => store.admission.run(() => (ownedFixtureDatabase(store)
+    .prepare("SELECT idempotency_key, principal, state FROM operation_idempotency ORDER BY idempotency_key").all() as Array<Record<string, unknown>>)
+    .map(row => `${row.idempotency_key} ${row.principal} ${row.state}`));
+  /** Every byte the database holds on disk. */
+  const databaseBytes = (f: ReturnType<typeof fixture>) => ["", "-wal", "-journal"].map(suffix => `${f.paths.databasePath}${suffix}`)
+    .filter(path => existsSync(path)).map(path => readFileSync(path).toString("latin1")).join("\n");
+  const controller = async (f: ReturnType<typeof fixture>, mode: string) => {
+    owner(f);
+    const store = new stores.SqliteStateStore(f.paths.databasePath);
+    cleanup.push(() => store.closeAfterDrain());
+    const retention = await initializeOperationRetention({ store, now: Date.now, logs: { controller: vi.fn() } });
+    const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...options(store, mode), retention }));
+    cleanup.push(() => server.close());
+    return store;
+  };
+  /** A fake controller socket answering `next` and counting what it was sent. */
+  const fakeSocket = async (f: ReturnType<typeof fixture>) => {
+    owner(f);
+    const state = { next: { status: 200, body: {} as unknown }, requests: 0, keys: [] as Array<string | undefined>, paths: [] as Array<string | undefined> };
+    const fake = createServer((request, response) => {
+      request.resume();
+      request.on("end", () => {
+        state.requests++; state.keys.push(request.headers["idempotency-key"] as string | undefined); state.paths.push(request.url);
+        response.writeHead(state.next.status, { "Content-Type": "application/json" }); response.end(JSON.stringify(state.next.body));
+      });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    return state;
+  };
+
+  it("parses both verbs with their positional values and flags verbatim and refuses everything else before the lock", () => {
+    expect(parseAccountCommand(["token-issue", "bot"])).toEqual({ operation: "account.token_issue", input: { accountId: "bot" } });
+    expect(parseAccountCommand(["token-issue", "bot", "--label", "--Build bot ", "--expires-at", "2030-01-01T00:00:00.000Z", "--idempotency-key", "k", "--data-dir", "/d"]))
+      .toEqual({ operation: "account.token_issue", input: { accountId: "bot", label: "--Build bot ", expiresAt: "2030-01-01T00:00:00.000Z" }, idempotencyKey: "k", dataDir: "/d" });
+    expect(parseAccountCommand(["token-revoke", "bot", "tok-1", "--idempotency-key", "k", "--state-dir", "/s"]))
+      .toEqual({ operation: "account.token_revoke", input: { accountId: "bot", tokenId: "tok-1" }, idempotencyKey: "k", stateDir: "/s" });
+    for (const args of [["token-issue"], ["token-issue", "--label", "x"], ["token-issue", "bot", "extra"], ["token-issue", "bot", "--label"], ["token-issue", "bot", "--label", "a", "--label", "b"],
+      ["token-issue", "bot", "--token", "wts_x"], ["token-issue", "bot", "--secret", "s"], ["token-issue", "bot", "--cursor", "c"], ["token-issue", "bot", "--expires", "2030"],
+      ["token-revoke"], ["token-revoke", "bot"], ["token-revoke", "bot", "--idempotency-key", "k"], ["token-revoke", "bot", "tok", "--label", "x"], ["token-revoke", "bot", "tok", "extra"],
+      ["token_issue", "bot"], ["token-rotate", "bot"], ["issue-agent-token", "bot"], ["revoke-token", "bot", "tok"]]) {
+      expect(() => parseAccountCommand(args), args.join(" ")).toThrow(/^Usage: account list/);
+    }
+    expect([["token-issue", "bot"], ["token-revoke", "bot", "t"]].map(isAccountMutation)).toEqual([true, true]);
+    // The usage names both forms and never asks for a secret argument.
+    const usage = (() => { try { parseAccountCommand([]); } catch (error) { return (error as Error).message; } return ""; })();
+    expect(usage).toContain("account token-issue ACCOUNT_ID [--label TEXT] [--expires-at ISO] [--idempotency-key KEY]");
+    expect(usage).toContain("account token-revoke ACCOUNT_ID TOKEN_ID [--idempotency-key KEY]");
+  });
+
+  it("refuses a usage error before taking the lock or opening a store, without echoing the values", async () => {
+    const f = fixture("better-auth"), seen = observe();
+    const { output, errors } = io(f);
+    const error = await runAccountCommand(["token-issue", "bot", "--token", "wts_secret-value", ...dirs(f)], output).then(() => null, (cause: Error) => cause);
+    expect(error?.message).toMatch(/^Usage: account list/); expect(error?.message).not.toContain("secret-value");
+    expect(seen.acquire).not.toHaveBeenCalled(); expect(seen.opened).toHaveLength(0);
+    expect(errors).toEqual([]); expect(f.lines).toEqual([]);
+  });
+
+  it("offline better-auth: the operator issues a token once on standard output and revokes it under the held lock; a key is refused before any effect", async () => {
+    const f = fixture("better-auth");
+    const usage = vi.spyOn(RealStore.prototype, "recordCredentialUsed");
+    const agent = (await run(f, ["create", "agent"])).account!.accountId;
+    const human = (await run(f, ["create", "human"])).account!.accountId;
+    const issued = await run(f, ["token-issue", agent, "--label", "  Build bot  "]);
+    expect(Object.keys(issued).sort()).toEqual(["accountId", "expiresAt", "token", "tokenId"]);
+    expect(issued).toMatchObject({ accountId: agent, expiresAt: null });
+    expect(TOKEN.exec(issued.token!)?.[1]).toBe(issued.tokenId);
+    const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    const second = await run(f, ["token-issue", agent, "--expires-at", expiresAt]);
+    expect(second).toMatchObject({ accountId: agent, expiresAt, token: expect.stringMatching(TOKEN) });
+    expect(second.tokenId).not.toBe(issued.tokenId);
+    // Issuing replaced the first token: one active token, the stored label trimmed.
+    const tokens = (await run(f, ["get", agent])).account!.tokens;
+    expect(tokens.filter(each => each.status === "active").map(each => each.tokenId)).toEqual([second.tokenId]);
+    expect(tokens.find(each => each.tokenId === issued.tokenId)).toMatchObject({ status: "revoked", label: "Build bot" });
+    expect(await run(f, ["token-revoke", agent, second.tokenId])).toEqual({ accountId: agent, tokenId: second.tokenId, changed: true });
+    expect(await run(f, ["token-revoke", agent, second.tokenId])).toEqual({ accountId: agent, tokenId: second.tokenId, changed: false });
+    // A key offline: no retention, refused before any reservation or token.
+    expect(await refusal(f, ["token-issue", agent, "--idempotency-key", "k"])).toEqual(keyUnavailable);
+    expect(await refusal(f, ["token-revoke", agent, issued.tokenId, "--idempotency-key", "k"])).toEqual(keyUnavailable);
+    // The operation's own refusals, with no effect.
+    expect(await refusal(f, ["token-issue", human])).toEqual(invalid("invalid_token_recipient"));
+    expect(await refusal(f, ["token-issue", agent, "--expires-at", "2000-01-01T00:00:00.000Z"])).toEqual(invalid("invalid_token_expiry"));
+    expect(await refusal(f, ["token-issue", agent, "--label", " "])).toEqual(invalid("invalid_token_label"));
+    expect(await refusal(f, ["token-revoke", agent, "00000000-0000-4000-8000-000000000000"])).toMatchObject({ category: "not_found", status: 404, reason: "token_not_found", effect: "not_started" });
+    expect(f.lines).toEqual([]);
+    vi.restoreAllMocks();
+    // Neither secret is at rest.
+    const bytes = databaseBytes(f);
+    for (const token of [issued.token!, second.token!]) expect(bytes.includes(token.slice(41))).toBe(false);
+    expect(usage).not.toHaveBeenCalled();
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it.each(["open", "token"])("offline %s: both commands answer accounts_not_enabled with no effect; input and key refusals come first", async mode => {
+    const f = fixture(mode);
+    expect(await refusal(f, ["token-issue", "acc-1"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, ["token-revoke", "acc-1", "00000000-0000-4000-8000-000000000000"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, ["token-issue", "acc-1", "--idempotency-key", "k"])).toEqual(keyUnavailable);
+    expect(await refusal(f, ["token-issue", "acc-1", "--label", ""])).toEqual(invalid("invalid_token_label"));
+    expect(await refusal(f, ["token-issue", "acc-1", "--expires-at", "tomorrow"])).toEqual(invalid("invalid_token_expiry"));
+    expect(await refusal(f, ["token-revoke", "acc-1", "TOK"])).toEqual(invalid("invalid_token_id"));
+    expect(f.lines).toEqual([]);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("through the private socket in better-auth: the key is the header, the replay prints the receipt alone, a changed request conflicts, and nothing runs offline", async () => {
+    const f = fixture("better-auth");
+    const store = await controller(f, "better-auth");
+    const seen = observe();
+    const agent = (await run(f, ["create", "agent"])).account!.accountId;
+    const issued = await run(f, ["token-issue", agent, "--idempotency-key", "i-1"]);
+    expect(issued).toMatchObject({ accountId: agent, expiresAt: null, token: expect.stringMatching(TOKEN) });
+    expect(TOKEN.exec(issued.token!)?.[1]).toBe(issued.tokenId);
+    expect(await run(f, ["token-issue", agent, "--idempotency-key", "i-1"])).toEqual({ accountId: agent, tokenId: issued.tokenId, expiresAt: null });
+    expect(await refusal(f, ["token-issue", agent, "--label", "Other", "--idempotency-key", "i-1"]))
+      .toEqual({ category: "conflict", status: 409, reason: "idempotency_conflict", retry: "none", effect: "not_started" });
+    const unkeyed = await run(f, ["token-issue", agent]);
+    expect(unkeyed.token).toMatch(TOKEN);
+    const revoked = await run(f, ["token-revoke", agent, unkeyed.tokenId, "--idempotency-key", "r-1"]);
+    expect(revoked).toEqual({ accountId: agent, tokenId: unkeyed.tokenId, changed: true });
+    expect(await run(f, ["token-revoke", agent, unkeyed.tokenId, "--idempotency-key", "r-1"])).toEqual(revoked);
+    expect(await refusal(f, ["token-issue", agent, "--idempotency-key", "not a key"])).toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+    expect(f.lines).toEqual([]);
+    expect(seen.opened).toHaveLength(0);
+    expect(await records(store)).toEqual(["i-1 operator completed", "r-1 operator completed"]);
+    const bytes = databaseBytes(f);
+    for (const token of [issued.token!, unkeyed.token!]) expect(bytes.includes(token.slice(41))).toBe(false);
+  });
+
+  it("through the private socket in token mode: both commands answer accounts_not_enabled", async () => {
+    const f = fixture("token");
+    await controller(f, "token");
+    expect(await refusal(f, ["token-issue", "acc-1", "--idempotency-key", "k"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, ["token-revoke", "acc-1", "00000000-0000-4000-8000-000000000000"])).toEqual(notEnabled("not_started"));
+    expect(await refusal(f, ["token-issue", "acc-1", "--expires-at", "2030-01-01T00:00:00Z"])).toEqual(invalid("invalid_token_expiry"));
+    expect(f.lines).toEqual([]);
+  });
+
+  it("a socket reply that does not answer exactly this request is never printed: an unknown outcome, sent once, its token never echoed", async () => {
+    const f = fixture("better-auth");
+    const socket = await fakeSocket(f);
+    const seen = observe();
+    const id = "11111111-1111-4111-8111-111111111111", other = "22222222-2222-4222-8222-222222222222";
+    const token = (tokenId: string, hex = "a".repeat(64)) => `wts_${tokenId}_${hex}`;
+    const issued = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, expiresAt: null, token: token(id), ...fields });
+    const receipt = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, expiresAt: null, ...fields });
+    const revoked = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, changed: true, ...fields });
+    const at = "2030-01-01T00:00:00.000Z";
+    const issue = ["token-issue", "acc-1"], keyed = [...issue, "--idempotency-key", "k"], revoke = ["token-revoke", "acc-1", id];
+    const cases: ReadonlyArray<[name: string, args: string[], status: number, body: unknown]> = [
+      ["a token for another account", issue, 200, issued({ accountId: "acc-2" })],
+      ["a token naming another token ID", issue, 200, issued({ token: token(other) })],
+      ["a token whose ID is uppercase", issue, 200, issued({ tokenId: id.toUpperCase(), token: token(id.toUpperCase()) })],
+      ["a token with an uppercase secret", issue, 200, issued({ token: token(id, "A".repeat(64)) })],
+      ["a token with a short secret", issue, 200, issued({ token: token(id, "a".repeat(63)) })],
+      ["a token of another kind", issue, 200, issued({ token: `wsi_${id}_${"a".repeat(64)}` })],
+      ["a token that is no string", issue, 200, issued({ token: 1 })],
+      ["a token with an expiry nobody asked for", issue, 200, issued({ expiresAt: at })],
+      ["a token without the requested expiry", [...issue, "--expires-at", at], 200, issued()],
+      ["a token with an extra field", issue, 200, { ...issued(), label: "Agent token" }],
+      ["a token with a secret field", issue, 200, { ...issued(), secret: "a".repeat(64) }],
+      ["an unkeyed receipt: the issued token is lost", issue, 200, receipt()],
+      ["a keyed receipt for another account", keyed, 200, receipt({ accountId: "acc-2" })],
+      ["a keyed receipt with another expiry", keyed, 200, receipt({ expiresAt: at })],
+      ["a revoke answer for an issue", issue, 200, revoked()],
+      ["a revoke of another token", revoke, 200, revoked({ tokenId: other })],
+      ["a revoke of another account", revoke, 200, revoked({ accountId: "acc-2" })],
+      ["an issue answer for a revoke", revoke, 200, issued()],
+      ["a revoke with an extra field", revoke, 200, { ...revoked(), token: token(id) }],
+      ["a revoke whose changed is no boolean", revoke, 200, revoked({ changed: "yes" })],
+      ["an error with an extra field", issue, 409, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started", token: token(id) } }],
+      ["an error whose status is not its category's", revoke, 500, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started" } }],
+      // A request the operation would refuse: still submitted once, and no 200 reply can answer it.
+      ["an answer to a revoke of an uppercase token ID", ["token-revoke", "acc-1", id.toUpperCase()], 200, revoked()],
+    ];
+    for (const [name, args, status, body] of cases) {
+      socket.next = { status, body };
+      const before = socket.requests;
+      expect(await refusal(f, args), name).toEqual(unknown);
+      // One request: no retry and no other path after the socket answered.
+      expect(socket.requests - before, name).toBe(1);
+    }
+    expect(f.lines).toEqual([]);
+    // Positive controls: the exact answers pass, unchanged, each sent once with its key as the header.
+    const controls: ReadonlyArray<[args: string[], body: unknown]> = [
+      [issue, issued()], [[...issue, "--expires-at", at], issued({ expiresAt: at })], [keyed, issued()], [keyed, receipt()],
+      [[...issue, "--label", "Build bot"], issued()], [revoke, revoked()], [revoke, revoked({ changed: false })],
+    ];
+    for (const [args, body] of controls) {
+      socket.next = { status: 200, body };
+      const before = socket.requests;
+      expect(await run(f, args), args.join(" ")).toEqual(body);
+      expect(socket.requests - before).toBe(1);
+      expect(socket.keys.at(-1)).toBe(args.includes("--idempotency-key") ? "k" : undefined);
+      expect(socket.paths.at(-1)).toBe(`/api/operations/account.${args[0] === "token-issue" ? "token_issue" : "token_revoke"}`);
+    }
+    // A controller's exact refusal is decoded as it was sent.
+    const stale = { category: "login_stale", status: 403, reason: "fresh_login_required", retry: "reauthenticate", effect: "not_started" };
+    socket.next = { status: 403, body: { error: stale } };
+    expect(await refusal(f, issue)).toEqual(stale);
+    expect(seen.opened).toHaveLength(0);
+  });
+
+  it("a missing socket is not_started; a socket timeout after submission is an unknown outcome; neither retries nor falls back offline", async () => {
+    const f = fixture("better-auth");
+    owner(f);
+    const seen = observe();
+    for (const args of [["token-issue", "acc-1"], ["token-revoke", "acc-1", "11111111-1111-4111-8111-111111111111", "--idempotency-key", "k"]]) {
+      expect(await refusal(f, args), args.join(" ")).toMatchObject({ category: "unavailable", reason: "admin_socket_missing", effect: "not_started" });
+    }
+    let requests = 0;
+    const silent = createServer(request => { requests++; request.resume(); });
+    await new Promise<void>(resolve => silent.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { silent.closeAllConnections(); return new Promise<void>(resolve => silent.close(() => resolve())); });
+    const { output } = io(f);
+    await expect(runAccountCommand(["token-issue", "acc-1", ...dirs(f)], output, 300)).rejects.toMatchObject({ error: unknown });
+    expect(requests).toBe(1);
+    expect(seen.opened).toHaveLength(0); expect(f.lines).toEqual([]);
+  });
+
+  it.each(["offline", "socket"] as const)("%s: a failed standard output after the issue reports the committed effect without the token, never on standard error", async path => {
+    const f = fixture("better-auth");
+    let agent = "acc-1";
+    if (path === "socket") {
+      const socket = await fakeSocket(f);
+      socket.next = { status: 200, body: { accountId: agent, tokenId: "11111111-1111-4111-8111-111111111111", expiresAt: null, token: `wts_11111111-1111-4111-8111-111111111111_${"b".repeat(64)}` } };
+    } else agent = (await run(f, ["create", "agent"])).account!.accountId;
+    const errors: string[] = [];
+    const output = { write: () => { throw new Error("stdout closed"); }, reportError: (line: string) => { errors.push(line); } };
+    const failure = await runAccountCommand(["token-issue", agent, ...dirs(f)], output, 2_000).then(() => null, (error: unknown) => error);
+    const reported = failure ? (failure as { error: unknown }).error : (JSON.parse(errors[0]!) as { error: unknown }).error;
+    // Offline the runner classified the failed commit with its effect; through the socket the controller had answered 200.
+    expect(reported).toEqual(path === "offline" ? { category: "internal", status: 500, reason: "release_commit_failed", retry: "none", effect: "committed" }
+      : { category: "unavailable", status: 503, reason: "output_unavailable", retry: "none", effect: "committed" });
+    expect(JSON.stringify([failure, errors])).not.toContain("wts_");
+    expect(JSON.stringify([failure, errors])).not.toContain("b".repeat(64));
+  });
+});

@@ -13,7 +13,7 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isReleasedAccountResult, isReleasedRoleResult, OperationError, publicError, releaseError, sessionDescribe,
+  isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
@@ -418,7 +418,7 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: "knowledge.create_thread" | "account.create" | "account.disable" | RoleMutationId;
+  operation: "knowledge.create_thread" | "account.create" | "account.disable" | TokenMutationId | RoleMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -505,55 +505,73 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   }
 }
 
-// account list, get, create and disable (D3-1a) ------------------------------
+// account list, get, create and disable (D3-1a); token issue and revoke (D3-1c)
 
 const ACCOUNT_USAGE = "Usage: account list [--limit N] [--cursor ID] | account get ID | account create human|agent [--idempotency-key KEY]"
-  + " | account disable ID [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
-const ACCOUNT_FLAGS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  list: Object.freeze(["--limit", "--cursor"]), get: Object.freeze([]),
-  create: Object.freeze(["--idempotency-key"]), disable: Object.freeze(["--idempotency-key"]),
+  + " | account disable ID [--idempotency-key KEY]"
+  + " | account token-issue ACCOUNT_ID [--label TEXT] [--expires-at ISO] [--idempotency-key KEY]"
+  + " | account token-revoke ACCOUNT_ID TOKEN_ID [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
+type TokenMutationId = "account.token_issue" | "account.token_revoke";
+export type AccountCommandOperation = AccountOperationId | TokenMutationId;
+/** Per verb: the operation, its positional names in order and the flags beyond the two path options. */
+const ACCOUNT_VERBS: Readonly<Record<string, { operation: AccountCommandOperation; positional: readonly string[]; flags: readonly string[] }>> = Object.freeze({
+  list: Object.freeze({ operation: "account.list" as const, positional: Object.freeze([]), flags: Object.freeze(["--limit", "--cursor"]) }),
+  get: Object.freeze({ operation: "account.get" as const, positional: Object.freeze(["accountId"]), flags: Object.freeze([]) }),
+  create: Object.freeze({ operation: "account.create" as const, positional: Object.freeze(["kind"]), flags: Object.freeze(["--idempotency-key"]) }),
+  disable: Object.freeze({ operation: "account.disable" as const, positional: Object.freeze(["accountId"]), flags: Object.freeze(["--idempotency-key"]) }),
+  "token-issue": Object.freeze({ operation: "account.token_issue" as const, positional: Object.freeze(["accountId"]),
+    flags: Object.freeze(["--label", "--expires-at", "--idempotency-key"]) }),
+  "token-revoke": Object.freeze({ operation: "account.token_revoke" as const, positional: Object.freeze(["accountId", "tokenId"]), flags: Object.freeze(["--idempotency-key"]) }),
 });
 
 export interface AccountCommand {
-  operation: AccountOperationId;
+  operation: AccountCommandOperation;
   input: Record<string, unknown>;
   idempotencyKey?: string; dataDir?: string; stateDir?: string;
 }
 
 /**
- * The arguments after `account`. `get`, `create` and `disable` take exactly
- * one positional value first (an account ID, or the kind); every flag then
- * takes exactly the next argument as its value, verbatim. A flag given twice,
- * an unknown flag, a flag of another verb or a missing value is a usage error.
- * `--limit` is 1 to 3 digits; every other value, the kind and the IDs
- * included, is validated by the operation itself on every path.
+ * The arguments after `account`. The verb's positional values come first
+ * (none for `list`; an account ID, or the kind; for `token-revoke` the account
+ * ID, then the token ID), none starting with `--`; every flag then takes
+ * exactly the next argument as its value, verbatim. A flag given twice, an
+ * unknown flag, a flag of another verb or a missing value is a usage error.
+ * `--limit` is 1 to 3 digits; every other value, the kind, the IDs, the label
+ * and the expiry included, is validated by the operation itself on every path.
+ * No secret is ever an argument: `token-issue` takes none and prints the new
+ * token once, on standard output.
  */
 export function parseAccountCommand(args: string[]): AccountCommand {
   const usage = () => new Error(ACCOUNT_USAGE);
   const [verb, ...rest] = args;
-  if (verb === undefined || !Object.prototype.hasOwnProperty.call(ACCOUNT_FLAGS, verb)) throw usage();
-  const positional = verb === "list" ? undefined : rest.shift();
-  if (verb !== "list" && (positional === undefined || positional.startsWith("--"))) throw usage();
+  if (verb === undefined || !Object.prototype.hasOwnProperty.call(ACCOUNT_VERBS, verb)) throw usage();
+  const shape = ACCOUNT_VERBS[verb]!;
+  const input: Record<string, unknown> = {};
+  for (const name of shape.positional) {
+    const value = rest.shift();
+    if (value === undefined || value.startsWith("--")) throw usage();
+    input[name] = value;
+  }
   if (rest.length % 2 !== 0) throw usage();
-  const allowed = [...ACCOUNT_FLAGS[verb], "--data-dir", "--state-dir"];
+  const allowed = [...shape.flags, "--data-dir", "--state-dir"];
   const values = new Map<string, string>();
   for (let index = 0; index < rest.length; index += 2) {
     const flag = rest[index]!, value = rest[index + 1]!;
     if (!allowed.includes(flag) || values.has(flag)) throw usage();
     values.set(flag, value);
   }
-  const input: Record<string, unknown> = {};
-  if (verb === "list") {
+  if (shape.operation === "account.list") {
     const limit = values.get("--limit"), cursor = values.get("--cursor");
     if (limit !== undefined) {
       if (!/^[0-9]{1,3}$/.test(limit)) throw usage();
       input.limit = Number(limit);
     }
     if (cursor !== undefined) input.cursor = cursor;
-  } else if (verb === "create") input.kind = positional;
-  else input.accountId = positional;
+  }
+  if (values.has("--label")) input.label = values.get("--label")!;
+  if (values.has("--expires-at")) input.expiresAt = values.get("--expires-at")!;
   return {
-    operation: `account.${verb}` as AccountOperationId, input,
+    operation: shape.operation, input,
     ...(values.has("--idempotency-key") ? { idempotencyKey: values.get("--idempotency-key")! } : {}),
     ...(values.has("--data-dir") ? { dataDir: values.get("--data-dir")! } : {}),
     ...(values.has("--state-dir") ? { stateDir: values.get("--state-dir")! } : {}),
@@ -562,24 +580,72 @@ export function parseAccountCommand(args: string[]): AccountCommand {
 
 /** Whether `args` (after `account`) name a mutation, so its output reports a failed write as committed. */
 export function isAccountMutation(args: readonly string[]): boolean {
-  return args[0] === "create" || args[0] === "disable";
+  return args[0] === "create" || args[0] === "disable" || args[0] === "token-issue" || args[0] === "token-revoke";
+}
+
+/** A token ID as the operations release it: a lowercase UUID. */
+const TOKEN_ID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Whether a socket reply answers exactly this token request: a DTO the
+ * operation releases (`isReleasedTokenResult`, which admits no other key) that
+ * also matches what was asked. A released shape alone could be another
+ * request's answer, and printing that one's token as this one's would hand
+ * out a secret nobody asked for.
+ *
+ * - Both: the requested account and a token ID in the released grammar.
+ * - `account.token_revoke`: the requested token ID, as sent.
+ * - `account.token_issue`: the requested expiry, as sent (`null` when none
+ *   was given), never compared with the clock: a retained receipt may name an
+ *   instant that has passed since. With a token, the token is exactly
+ *   `wts_<tokenId>_<64 lowercase hex>` of the answered token ID. Without one,
+ *   the answer is a receipt, which only a keyed replay releases: unkeyed, it
+ *   is never accepted, since the issued token is then lost.
+ *
+ * A refusal is decoded separately and before this, so the mode and
+ * invalid-input refusals keep their precedence.
+ */
+function answersTokenRequest(operation: TokenMutationId, input: Record<string, unknown>, keyed: boolean, value: unknown): boolean {
+  if (!isReleasedTokenResult(operation, value)) return false;
+  const answer = value as Record<string, unknown>;
+  const tokenId = answer.tokenId;
+  if (answer.accountId !== input.accountId || typeof tokenId !== "string" || !TOKEN_ID_TEXT.test(tokenId)) return false;
+  if (operation === "account.token_revoke") return tokenId === input.tokenId && typeof answer.changed === "boolean";
+  if (answer.expiresAt !== (input.expiresAt === undefined ? null : input.expiresAt)) return false;
+  const token = Object.getOwnPropertyDescriptor(answer, "token");
+  if (!token) return keyed;
+  // The token ID matched the UUID grammar above, so it holds no pattern syntax.
+  return typeof token.value === "string" && new RegExp(`^wts_${tokenId}_[0-9a-f]{64}$`).test(token.value);
 }
 
 /**
- * `account list|get|create|disable`, lock-first like `projects` and
- * `knowledge threads create`: the private socket while a controller owns the
- * lock, otherwise the offline store under the held lock. No credential is
- * read, accepted or sent. A socket reply is accepted only as exactly a DTO the
- * operation releases (the account projections' own validation) or an exact
- * public error, and is never echoed otherwise. Outside better-auth mode a
+ * `account list|get|create|disable|token-issue|token-revoke`, lock-first like
+ * `projects` and `knowledge threads create`: the private socket while a
+ * controller owns the lock, otherwise the offline store under the held lock.
+ * No credential is read, accepted or sent. A socket reply is accepted only as
+ * exactly a DTO the operation releases (the account projections' own
+ * validation; for the token commands also `answersTokenRequest`) or an exact
+ * public error, and is never echoed otherwise: a wrong write answer is
+ * `admin_outcome_unknown` and is not retried. Outside better-auth mode a
  * valid request answers `unavailable`/`accounts_not_enabled` on every path.
  * Input and key refusals come first in every mode: offline, where nothing is
  * retained, a key is refused as `idempotency_unavailable` before any effect.
+ *
+ * `token-issue` writes the new token once, to standard output inside the
+ * answer, never to standard error, and never retries. A failed write after a
+ * committed issue is reported as committed without the token: issue again,
+ * which replaces it. A keyed replay prints the receipt without the token.
  */
 export async function runAccountCommand(args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
   const command = parseAccountCommand(args);
   const paths = resolveAppPaths(command.dataDir, command.stateDir);
   const { operation, input } = command;
+  if (operation === "account.token_issue" || operation === "account.token_revoke") {
+    const keyed = command.idempotencyKey !== undefined;
+    const success: Validator = value => answersTokenRequest(operation, input, keyed, value);
+    await runLockFirstMutation({ operation, input, key: command.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    return;
+  }
   const success: Validator = value => isReleasedAccountResult(operation, value);
   if (operation === "account.create" || operation === "account.disable") {
     await runLockFirstMutation({ operation, input, key: command.idempotencyKey, success }, paths, output, socketTimeoutMs);
