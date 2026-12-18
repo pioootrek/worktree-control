@@ -858,10 +858,20 @@ scheduled for D3-1b.
 
 The fence first checks whether the database still matches the recorded
 owners. An oversized or unreadable historical owner ID can stop the upgrade
-at this check, before an account report is available. The same applies if
-the conversion record no longer matches its members.
+at this check, before an account report is available. If the next step is
+`resolve the owner continuity failure`, check `ownerContinuity.reason`
+in the output of `auth fence inspect`.
 
-If inspection asks you to resolve an owner continuity failure, stop.
+- `owner_id` means the reader cannot recover an exact historical owner ID.
+- `owner_count` means the database has more than 64 owners.
+- `record` means the reader found inconsistent conversion data.
+
+After conversion at schema 57, a mismatch between the record and its
+members stops the database from opening. Both inspection commands can
+therefore report `SQLite application invariant failed (owner continuity)`
+before they can return an inspection result.
+
+In all these cases, stop the upgrade.
 Both `auth fence establish` and `auth fence resume` need the same owner
 identity and cannot repair it. Preserve the database, its witness and
 backups together. Have the stored IDs, their references and the conversion

@@ -1655,7 +1655,12 @@ from a witness that needs explicit recovery. The database stays in its
 original pre-fence or fenced state. The operator must resolve the continuity
 failure before establishment or resume can proceed. Both commands use the
 same reader before publishing a witness. A reserved operator ID collision
-takes precedence. The diagnostic discloses no owner ID.
+takes precedence. The `ownerContinuity.reason` field in `auth fence inspect`
+discloses only a category (`owner_id`, `owner_count` or `record`). This
+classification requires a successful read-only opening. At schema 57,
+`validateDatabase` checks the conversion record against its members during
+that opening. A mismatch fails the owner continuity invariant before either
+inspection command can return a next step.
 
 For target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.
