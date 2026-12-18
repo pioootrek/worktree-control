@@ -565,9 +565,12 @@ role](#manage-roles-integration-branch).
 A successful request returns `accountId` and `revision`. The revision
 identifies that change in the audit history. A later password change can
 supersede it. With a running controller you can supply
-`--idempotency-key KEY`. If the answer is lost, an authorized retry of
-the same input and key returns the receipt while the result is retained.
-After retention expires, a retry can run again and end newer sessions.
+`--idempotency-key KEY`. If the answer is lost, retry with the same
+identity, key and input. For example, if you omitted `factors`, leave it
+out again. Adding `"factors": "preserve"` changes the request and causes
+a key conflict even though it selects the default. An authorized retry
+returns the receipt while the result is retained. After retention
+expires, a retry can run again and end newer sessions.
 Offline commands refuse keys. If the result is unknown, check enrollment
 and try signing in before intentionally requesting another reset.
 
