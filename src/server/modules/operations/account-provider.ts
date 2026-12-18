@@ -5,7 +5,7 @@ import {
 import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/shared/contracts/operator-provenance";
 import { trustedAuthor, verifyAuthorRow, type AuthorKind, type AuthorMethod } from "./author";
 import { OperationError } from "./errors";
-import type { EffectScope, MutationOperation, Receipt } from "./operation";
+import type { MutationOperation, ProviderCommitScope, Receipt } from "./operation";
 import { canonicalJson, pick } from "./release";
 import { installation, type OperationRequirement } from "./requirements";
 import { absorb, isThenable } from "./synchronous";
@@ -109,13 +109,6 @@ export interface AccountProviderOperationPorts {
   /** Null when no provider is configured or loadable: `unavailable`/`provider_unavailable`. */
   provider: AccountProviderPort | null;
 }
-
-/**
- * Scope of the declared provider effect: the runner's synchronous `commit()`
- * (a fresh decision, then the `started` record; the active borrow outside any
- * transaction) and `recheck()` (a fresh decision inside the transaction).
- */
-type ProviderCommitScope = EffectScope & { commit(): void; recheck(): void };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const REVISION = /^[0-9a-f]{32}$/;
