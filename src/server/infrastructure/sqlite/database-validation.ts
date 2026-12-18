@@ -7,6 +7,7 @@ import { AuthenticationQueries } from "./authentication-queries";
 import { projectMappingViolation } from "./mapping-structure-migration";
 import { accountGrantsViolation } from "./account-grants-migration";
 import { operatorPrincipalViolation } from "./operator-principal-migration";
+import { ownerContinuityViolation } from "./owner-continuity-migration";
 
 export function validateDatabase(database: Database.Database, version: number): void {
   const integrity = database.pragma("integrity_check(1)") as Array<{ integrity_check: string }>;
@@ -51,6 +52,15 @@ export function validateDatabase(database: Database.Database, version: number): 
     const rule = operatorPrincipalViolation(database, marker);
     if (rule) fail(rule);
   }
+  // Step 57: owners are human accounts. A complete marker needs the continuity record; with it no
+  // principal of kind owner and no usable owner session exists, and the recorded identity matches
+  // the converted accounts (see owner-continuity-migration.ts). A pending marker without the record
+  // leaves the old rows for the explicit upgrade. Nothing is converted or granted here.
+  if (version >= 57) {
+    const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
+    const rule = ownerContinuityViolation(database, marker);
+    if (rule) fail(rule);
+  }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (
     (kind='human' AND expires_at IS NULL AND maximum_expires_at IS NULL AND token_hash IS NULL)
     OR (kind='agent' AND expires_at IS NOT NULL AND maximum_expires_at IS NOT NULL AND token_hash IS NOT NULL AND idempotency_key IS NOT NULL)) LIMIT 1`).get()) fail("active lease");
@@ -61,8 +71,10 @@ export function validateDatabase(database: Database.Database, version: number): 
   // Historical provider mappings remain owner-only; ordinary humans begin at schema 42.
   if (version >= 38 && database.prepare(`SELECT 1 FROM authentication_provider_subjects s
     JOIN remote_principals p ON p.id=s.principal_id WHERE ${version >= 42 ? "p.kind NOT IN ('owner','human')" : "p.kind<>'owner'"} LIMIT 1`).get()) fail("provider subject principal");
+  // From step 57 an owner session may also belong to a converted owner, now a human account; it stays revoked history.
   if (version >= 42 && database.prepare(`SELECT 1 FROM principal_credentials c JOIN remote_principals p ON p.id=c.principal_id
-    WHERE (c.kind='owner_session' AND p.kind<>'owner') OR (c.kind='agent_token' AND p.kind<>'agent')
+    WHERE (c.kind='owner_session' AND p.kind<>'owner' AND ${version >= 57 ? "NOT (p.kind='human' AND EXISTS(SELECT 1 FROM owner_continuity_members m WHERE m.principal_id=p.id))" : "1"})
+      OR (c.kind='agent_token' AND p.kind<>'agent')
       OR (c.kind='worker_token' AND p.kind<>'worker') LIMIT 1`).get()) fail("credential principal kind");
   if (version >= 45 && database.prepare(`SELECT 1 FROM runtime_human_memberships m
     JOIN remote_principals p ON p.id=m.principal_id WHERE p.kind NOT IN ('owner','human') LIMIT 1`).get()) fail("runtime membership principal");

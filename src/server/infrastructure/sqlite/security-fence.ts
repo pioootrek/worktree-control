@@ -15,6 +15,7 @@ import { statementControl, batchHasTransactionControl, savepointStatement, type 
 import { classifyFenceWitness, type FenceObservation, type FenceRefusal } from "./security-fence-classification";
 import { readUpgradeMarker } from "./upgrade-state";
 import { observeRestoreHandoff } from "./restore-handoff-observation";
+import { OwnerContinuityError, readOwnerIdentity } from "./owner-continuity-migration";
 
 export type SecurityUpgradeReceipt = z.infer<typeof upgradeSchema>;
 export type SecurityFenceCode = "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed"
@@ -101,11 +102,19 @@ const restore = (database: string) => getOwnedRestoreStatus(database)?.operation
 function checkpoint(database: Database.Database): { installation: string; epoch: string } {
   return database.prepare("SELECT installation,epoch FROM security_checkpoint WHERE singleton=1").get() as {installation:string;epoch:string};
 }
+/**
+ * The owner identity of every witness tuple (null, one ID, or the digest of up
+ * to 64 IDs), through the versioned reader of `owner-continuity-migration.ts`:
+ * the owner rows below step 57 and while they await the explicit upgrade, the
+ * immutable continuity record once they are converted. Both give the same
+ * value across the converting COMMIT. A record that does not match the
+ * database, or more than 64 owners, needs recovery: nothing is inferred.
+ */
 function ownerIdentity(database: Database.Database): string | null {
-  if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_principals'").get()) return null;
-  const rows=database.prepare("SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT 65").all() as Array<{id:string}>;
-  if(rows.length>64) throw new SecurityFenceError("security_fence_recovery_required");
-  return rows.length>1 ? hash(rows.map(row=>row.id)) : rows[0]?.id ?? null;
+  try { return readOwnerIdentity(database); } catch (error) {
+    if (error instanceof OwnerContinuityError) throw new SecurityFenceError("security_fence_recovery_required", undefined, undefined, error);
+    throw error;
+  }
 }
 function policy(database: Database.Database): Record["policy"] {
   const row = database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").get() as {value_json:string};
