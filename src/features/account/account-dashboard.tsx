@@ -30,7 +30,10 @@ const accountTabSnapshot = (): AccountTab => {
 // Wait for the browser URL before mounting a privileged panel during hydration.
 const serverAccountTabSnapshot = () => null;
 
-/** Notice shown on the sign-in screen after the session ends: an enrollment or a self-disable that ended every session, or a plain session loss. */
+/**
+ * Notice shown on the sign-in screen after the session ends: an enrollment or a self-disable that ended every session, or a plain session loss.
+ * Each key needs a tone in the sign-in form; only a confirmed effect is presented as a success.
+ */
 export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" | "account.passkeyEnrolled" | "accountAdmin.selfDisabled"
   | "accountAdmin.selfDisableUncertain";
 

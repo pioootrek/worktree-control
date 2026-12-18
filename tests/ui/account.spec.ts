@@ -8,6 +8,15 @@ import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicErr
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
+/** The sign-in notice and its tone: only a confirmed effect is a success. */
+const signInNotice = (page: Page) => page.locator("[data-sign-in-notice]");
+async function expectSignInNotice(page: Page, text: string, tone: "success" | "caution" | "neutral"): Promise<void> {
+  await expect(signInNotice(page)).toHaveCount(1);
+  await expect(signInNotice(page)).toContainText(text);
+  await expect(signInNotice(page)).toHaveAttribute("data-sign-in-notice", tone);
+  await expect(signInNotice(page)).toHaveAttribute("role", "alert");
+}
+
 test("rejects a wrong password and signs in with the right one without storing any credential", async ({ page }) => {
   const fixture = await mountAccount(page);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -487,6 +496,7 @@ test("enrolling TOTP ends the session and returns to sign-in with a notice", asy
 
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expect(page.getByText("TOTP was enabled. Sign in again.")).toBeVisible();
+  await expectSignInNotice(page, "TOTP was enabled. Sign in again.", "success");
 });
 
 test("registers a passkey in two steps and returns to sign-in", async ({ page }) => {
@@ -656,6 +666,8 @@ test("losing the session mid-work returns to sign-in with a session-lost notice"
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
+  // A plain session loss is information, not a confirmed success.
+  await expectSignInNotice(page, "The session expired or was revoked. Sign in again.", "neutral");
 });
 
 test("selects an environment profile and saves a preset timeout with CAS and a re-fetch", async ({ page }) => {
@@ -1182,6 +1194,8 @@ for (const [name, answer, expected, locale] of [
     await dialog.getByRole("button", { name: tr("accountAdmin.disable.submit"), exact: true }).click();
     await expect(page.getByRole("heading", { name: tr("account.title") })).toBeVisible();
     await expect(page.getByText(tr(expected))).toBeVisible();
+    // Only the proven disable is presented as a success; the unknown outcome is a caution in both languages.
+    await expectSignInNotice(page, tr(expected), expected === "accountAdmin.selfDisabled" ? "success" : "caution");
     if (expected !== "accountAdmin.selfDisabled") await expect(page.getByText(tr("accountAdmin.selfDisabled"))).toHaveCount(0);
     await expect(rows(page)).toHaveCount(0);
     expect(ops.calls.filter(call => call.operation === "account.disable")).toHaveLength(1);
@@ -1210,6 +1224,7 @@ test("a self-disable answer about another account claims nothing; the next answe
   await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
   await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
   await expect(page.getByText(en("account.sessionLost"))).toBeVisible();
+  await expectSignInNotice(page, en("account.sessionLost"), "neutral");
   await expect(page.getByText(en("accountAdmin.selfDisabled"))).toHaveCount(0);
   const disables = ops.calls.filter(call => call.operation === "account.disable");
   expect(disables).toHaveLength(2);
