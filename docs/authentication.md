@@ -516,6 +516,26 @@ Select `better-auth` first. The local operator can manage roles through the
 private socket or offline under the controller lock. Use the same data and
 state directories as for [account administration](#manage-accounts-integration-branch).
 
+### Manage roles in the dashboard
+
+If you maintain a project, open **Roles**, enter its durable project ID
+and select **Open**. You can manage this project without access to the
+installation's account list. To add a role, select **Grant role**, enter
+the exact account ID and choose a role. Confirm `maintainer` or `secrets`
+by typing the account ID again. To remove a role, use the revoke button
+beside it. Removing your own `maintainer` role can end your access to this
+view immediately.
+
+An installation administrator can also open **Accounts**, select a human
+account and grant or revoke the administrator role by confirming the ID.
+For project roles already shown in the account details, **Manage** opens
+the corresponding project in **Roles**.
+
+If someone changed the roles while you had the dialog open, select
+**Refresh roles** and review the current assignments before trying again.
+If you lose access as you submit a change, ask another administrator or
+the local operator to verify the result before repeating the request.
+
 ### Appoint an installation administrator
 
 Run `worktree-control account get HUMAN_ID`. Check the ID, active status,
