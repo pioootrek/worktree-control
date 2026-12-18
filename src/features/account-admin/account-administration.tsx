@@ -664,15 +664,21 @@ function AgentTokenActions({ account, onIssue }: {
 
 /** What one issue answer delivered: the token, once, or only the receipt of an earlier delivery (`token: null`). */
 interface IssueOutcome { receipt: AccountTokenReceipt; token: string | null }
+const sameIssueInput = (left: AccountTokenIssueInput, right: AccountTokenIssueInput) =>
+  left.accountId === right.accountId && left.label === right.label && left.expiresAt === right.expiresAt;
 
 /**
  * Issue the agent token of one account, replacing its active one, after an
  * explicit confirmation. The request is bound to the account captured when
  * the dialog opened. One intent key per opened dialog and set of fields:
  * changing the label or the expiry is a different intent with a new key, and
- * only an explicit retry of an uncertain attempt reuses the key. Such a retry
- * can at most return the receipt, never the token, so the dialog also offers a
- * deliberate new replacement (a new key) as the recovery of a lost answer.
+ * only an explicit retry of an uncertain attempt reuses the key, with the
+ * exact input first sent under it (never recomputed from the fields, so a
+ * passed expiry or another time zone cannot change it). While the controller
+ * retains the result such a retry returns at most the receipt; if the first
+ * request never reached it, or its record expired, the retry issues a token
+ * and replaces whichever one is active then. The dialog also offers a
+ * deliberate new replacement (a new key, the fields checked again).
  *
  * The delivered token lives only in this component's state, shown in one
  * transient success view: never in a URL, storage, a notice, a log or the
@@ -700,6 +706,14 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
   const [error, setError] = useState<AccountOperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [outcome, setOutcome] = useState<IssueOutcome | null>(null);
+  /**
+   * The exact input last sent under `key`, and whether an attempt with it may
+   * have taken effect: from then on, submitting is the explicit retry of that
+   * input. Any edit or new replacement drops it with the key.
+   */
+  const [sent, setSent] = useState<{ input: AccountTokenIssueInput; uncertain: boolean } | null>(null);
+  /** A token may be active when the next request runs: one was shown at opening, or an attempt here may have issued one. */
+  const [replaces, setReplaces] = useState(replacing);
   const [copy, setCopy] = useState<"copied" | "failed" | null>(null);
   const ids = useId();
   const resultHeading = useRef<HTMLHeadingElement>(null);
@@ -725,44 +739,63 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
 
   const labelProblem = tokenLabelProblem(label);
   const uncertain = attempted && mayHaveTakenEffect(error);
+  /** Submitting retries the input already sent under this key: an attempt with it may have taken effect. */
+  const retrying = sent?.uncertain === true;
   /** Any change of a field is a new intent: a new key, and no earlier attempt to retry. */
   const edit = (apply: () => void) => {
     if (pending) return;
     apply();
-    setKey(newIntentKey()); setError(null); setAttempted(false); setExpiryInvalid(false);
+    setKey(newIntentKey()); setSent(null); setError(null); setAttempted(false); setExpiryInvalid(false);
   };
-  /** A deliberate new replacement: a new key, the same fields, sent only when the user submits again. */
+  /** A deliberate new replacement: a new key, the same fields checked again, sent only when the user submits again. */
   const newReplacement = () => {
     if (pending) return;
     focusForm.current = true;
-    setOutcome(null); setCopy(null); setKey(newIntentKey()); setError(null); setAttempted(false);
+    setOutcome(null); setCopy(null); setKey(newIntentKey()); setSent(null); setError(null); setAttempted(false);
   };
   const close = () => { setOutcome(null); onClose(); };
 
   const submit = async () => {
     if (pending || outcome || labelProblem) return;
-    const trimmed = label.trim();
-    let expiresAt: string | undefined;
-    // A partly typed date reads as an empty value: it is never taken for "no expiry".
+    // A partly typed date reads as an empty value: it is never taken for "no expiry", nor for the field left unchanged.
     if (expiryInput.current?.validity.badInput) { setExpiryInvalid(true); expiryInput.current.focus(); return; }
-    if (expiry) {
-      const instant = localInstant(expiry);
-      if (!instant || Date.parse(instant) <= Date.now()) { setExpiryInvalid(true); expiryInput.current?.focus(); return; }
-      expiresAt = instant;
+    let input: AccountTokenIssueInput;
+    let requestKey = key;
+    const retry = sent?.uncertain === true ? sent.input : null;
+    if (retry) {
+      // The explicit retry: exactly what was sent, so a retained receipt can still answer it.
+      input = retry;
+    } else {
+      const trimmed = label.trim();
+      let expiresAt: string | undefined;
+      if (expiry) {
+        const instant = localInstant(expiry);
+        if (!instant || Date.parse(instant) <= Date.now()) { setExpiryInvalid(true); expiryInput.current?.focus(); return; }
+        expiresAt = instant;
+      }
+      input = { accountId, ...(trimmed ? { label: trimmed } : {}), ...(expiresAt ? { expiresAt } : {}) };
+      // One key never carries two inputs: the same fields can give another instant after a time zone change.
+      if (sent && !sameIssueInput(sent.input, input)) { requestKey = newIntentKey(); setKey(requestKey); }
     }
-    const input: AccountTokenIssueInput = { accountId, ...(trimmed ? { label: trimmed } : {}), ...(expiresAt ? { expiresAt } : {}) };
+    const request = input;
     setPending(true); setError(null);
-    const result = await admin.mutate((operations, signal) => operations.issueToken(input, key, signal));
+    const result = await admin.mutate((operations, signal) => (retry
+      ? operations.retryTokenIssue(request, requestKey, signal)
+      : operations.issueToken(request, requestKey, signal)));
     if (!alive.current) return;
     setPending(false);
     if (result.outcome === "done") {
       const receipt: AccountTokenReceipt = { accountId: result.value.accountId, tokenId: result.value.tokenId, expiresAt: result.value.expiresAt };
       const token = deliversToken(result.value) ? result.value.token : null;
+      setSent(null); setReplaces(true);
       setOutcome({ receipt, token });
       onIssued(receipt, token !== null);
       return;
     }
     if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
+    const mayHave = mayHaveTakenEffect(result.error);
+    setSent({ input: request, uncertain: retry !== null || mayHave });
+    if (mayHave) setReplaces(true);
     setAttempted(true);
     setError(result.error);
   };
@@ -779,12 +812,12 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
   };
   const message = !error || isLoginStale(error) || isRequestInProgress(error) || error.reason === "idempotency_conflict" ? undefined
     : uncertain ? t("accountAdmin.tokenIssue.uncertain") : describeTokenError(t, error);
-  const expiryText = (receipt: AccountTokenReceipt) => (receipt.expiresAt
-    ? t("accountAdmin.token.expires", { at: formatInstant(locale, receipt.expiresAt) }) : t("accountAdmin.token.noExpiry"));
+  const expiryText = (expiresAt: string | null | undefined) => (expiresAt
+    ? t("accountAdmin.token.expires", { at: formatInstant(locale, expiresAt) }) : t("accountAdmin.token.noExpiry"));
   const metadata = (receipt: AccountTokenReceipt) => (
     <p className="grid gap-0.5 text-xs text-muted-foreground">
       <span className="break-all font-mono" data-token-result-id>{t("accountAdmin.token.id", { id: receipt.tokenId })}</span>
-      <span>{expiryText(receipt)}</span>
+      <span>{expiryText(receipt.expiresAt)}</span>
     </p>
   );
 
@@ -862,16 +895,24 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
               {expiryInvalid && <p id={`${ids}-expiry-problem`} className="text-xs text-destructive" data-token-expiry-problem>{t("accountAdmin.tokenIssue.expiryInvalid")}</p>}
             </div>
             {error && <AttemptError error={error} onReauthenticate={onReauthenticate} message={message} />}
+            {/* The fields may now read otherwise (a passed expiry, another time zone): this is what a retry sends. */}
+            {sent?.uncertain && (
+              <div className="grid gap-0.5 text-xs text-muted-foreground" data-token-retry-request>
+                <p className="max-w-prose">{t("accountAdmin.tokenIssue.retryExact")}</p>
+                <p className="break-words">{t("accountAdmin.tokenIssue.retryLabel", { label: sent.input.label ?? DEFAULT_TOKEN_LABEL })}</p>
+                <p>{expiryText(sent.input.expiresAt)}</p>
+              </div>
+            )}
             <DialogFooter>
               <DialogClose asChild><Button type="button" variant="outline" disabled={pending}>{t("common.cancel")}</Button></DialogClose>
-              {uncertain && (
+              {retrying && (
                 <Button type="button" variant="outline" disabled={pending} onClick={newReplacement}>
                   <KeyRound aria-hidden />{t("accountAdmin.tokenIssue.newReplacement")}
                 </Button>
               )}
               <Button type="submit" disabled={pending || labelProblem !== null}>
                 {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <KeyRound aria-hidden />}
-                {t(uncertain ? "accountAdmin.retrySame" : replacing ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
+                {t(retrying ? "accountAdmin.retrySame" : replaces ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
               </Button>
             </DialogFooter>
           </form>

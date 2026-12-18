@@ -677,6 +677,58 @@ describe("agent token client", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("an explicit retry resends the exact first input under its key after its expiry passed; a new issue of it is refused", async () => {
+    // Only Date is faked: the clock moves when the test says, and promises run as usual.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const expiresAt = "2030-01-01T01:00:00.000Z";
+      const input = { accountId: id("bot"), label: "CI runner", expiresAt };
+      vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
+      expect(await failure(session().issueToken(input, "k-lost"))).toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+
+      vi.setSystemTime(new Date("2030-01-01T02:00:00.000Z"));
+      // A new issue (or an edited one) still needs a future expiry, and nothing is sent.
+      const refused = stub(json(200, { ...receipt, expiresAt }));
+      await expect(session().issueToken(input, "k-lost")).rejects.toThrow(TypeError);
+      await expect(session().issueToken(input, "k-new")).rejects.toThrow(TypeError);
+      expect(refused).not.toHaveBeenCalled();
+
+      // The retry sends the same body and key once; the retained receipt answers it.
+      const retained = stub(json(200, { ...receipt, expiresAt }));
+      const result = await session().retryTokenIssue(input, "k-lost");
+      expect(result).toEqual({ ...receipt, expiresAt });
+      expect(deliversToken(result)).toBe(false);
+      expect(retained).toHaveBeenCalledTimes(1);
+      expect(sent(retained).body).toEqual({ accountId: "bot", label: "CI runner", expiresAt });
+      expect(sent(retained).headers.get("idempotency-key")).toBe("k-lost");
+
+      // A key the controller has no record of runs again: the retry can deliver a token, validated as any issue answer.
+      const fresh = stub(json(200, { ...delivered, expiresAt: FUTURE }));
+      const issued = await session().retryTokenIssue({ accountId: id("bot"), expiresAt: FUTURE }, "k-unknown");
+      expect(deliversToken(issued) && issued.token).toBe(SECRET);
+      expect(fresh).toHaveBeenCalledTimes(1);
+      // The controller decides a passed expiry when the request runs again; the refusal is released as it is.
+      stub(json(400, error("invalid_request", 400, "invalid_token_expiry", "none", "not_started")));
+      expect(await failure(session().retryTokenIssue(input, "k-expired"))).toMatchObject({ reason: "invalid_token_expiry", effect: "not_started" });
+      stub(json(200, { ...delivered, expiresAt: FUTURE }));
+      expect(await failure(session().retryTokenIssue(input, "k-lost"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+
+      // Every other check of the input stays: the format of the expiry, the label, the account and the key.
+      const unsent = stub(json(200, receipt));
+      for (const bad of [
+        { accountId: id("bot"), expiresAt: "2030-01-01T01:00:00Z" }, { accountId: id("bot"), expiresAt: "2030-02-30T00:00:00.000Z" },
+        { accountId: id("bot"), label: " padded " }, { accountId: id("bot"), label: "a\nb" }, { accountId: id("bad id") },
+      ]) {
+        await expect(session().retryTokenIssue(bad, "k"), JSON.stringify(bad)).rejects.toThrow(TypeError);
+      }
+      await expect(session().retryTokenIssue(input, "bad key")).rejects.toThrow(TypeError);
+      expect(unsent).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a replay answers the receipt alone, without a token key, and stays a valid result", async () => {
     stub(json(200, receipt));
     const result = await session().issueToken({ accountId: id("bot") }, "k");

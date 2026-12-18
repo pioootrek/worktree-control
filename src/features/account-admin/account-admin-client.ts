@@ -26,7 +26,8 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * - `open`: no credential at all.
  * There is no owner token, product header, Knowledge credential or fallback.
  * Nothing here retries: a mutation is sent once per call, and an explicit
- * retry of the same intent passes the same idempotency key.
+ * retry of the same intent passes the same idempotency key (for a token issue,
+ * with the same input through `retryTokenIssue`).
  *
  * An issued agent token is the only secret this client receives. It is
  * returned to the caller once, field-copied from a validated answer, and is
@@ -451,7 +452,16 @@ export function accountOperations(credential: AccountAdminCredential) {
     revokeRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.revoke", input, key, signal),
     grantAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.grant", input, key, signal),
     revokeAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.revoke", input, key, signal),
-    issueToken: (input: AccountTokenIssueInput, key: string, signal?: AbortSignal) => issueToken(credential, input, key, signal),
+    issueToken: (input: AccountTokenIssueInput, key: string, signal?: AbortSignal) => issueToken(credential, input, key, signal, "new"),
+    /**
+     * The explicit retry of one issue whose outcome may have taken effect:
+     * the caller passes the exact input it first sent under this key, never
+     * one recomputed from its fields. The only difference from `issueToken`
+     * is that an expiry which has passed since is still sent, so a retained
+     * receipt can answer it; the controller refuses it if the request has to
+     * run again. Never called on its own.
+     */
+    retryTokenIssue: (input: AccountTokenIssueInput, key: string, signal?: AbortSignal) => issueToken(credential, input, key, signal, "retry"),
     revokeToken: (input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) => revokeToken(credential, input, key, signal),
   };
 }
@@ -512,15 +522,18 @@ async function changeAdminRole(credential: AccountAdminCredential, operation: "a
 /**
  * Issue the agent's token, replacing its active one. Only the given fields
  * are sent: a label already trimmed, 1 to `TOKEN_LABEL_MAX` code units without
- * control characters, and an expiry that is null or a future canonical UTC
- * instant; anything else rejects with a TypeError before anything is sent.
- * The answer must name this account and the requested expiry (null when none
- * was given), and a delivered token must carry its own token ID, else its
- * effect is unknown. A replay of the same key resolves with the receipt only:
- * the token is never delivered twice, and the receipt may describe a token a
- * later issue already replaced.
+ * control characters, and an expiry that is null or a canonical UTC instant,
+ * in the future unless this is a `retry`; anything else rejects with a
+ * TypeError before anything is sent. The answer must name this account and
+ * the requested expiry (null when none was given), and a delivered token must
+ * carry its own token ID, else its effect is unknown. A replay of the same key
+ * resolves with the receipt only while the controller retains the result: the
+ * token is never delivered twice, and the receipt may describe a token a later
+ * issue already replaced. A key the controller has no record of (the first
+ * request never reached it, or its record expired) runs as a new issue and
+ * replaces whichever token is active then.
  */
-async function issueToken(credential: AccountAdminCredential, input: AccountTokenIssueInput, key: string, signal?: AbortSignal) {
+async function issueToken(credential: AccountAdminCredential, input: AccountTokenIssueInput, key: string, signal: AbortSignal | undefined, mode: "new" | "retry") {
   const accountId = checkedAccount(input.accountId);
   let label: string | undefined;
   if (input.label !== undefined) {
@@ -529,7 +542,9 @@ async function issueToken(credential: AccountAdminCredential, input: AccountToke
   }
   let expiresAt: string | null | undefined;
   if (input.expiresAt !== undefined) {
-    if (input.expiresAt !== null && (!isCanonicalInstant(input.expiresAt) || Date.parse(input.expiresAt) <= Date.now())) throw new TypeError("Invalid token expiry.");
+    if (input.expiresAt !== null && !isCanonicalInstant(input.expiresAt)) throw new TypeError("Invalid token expiry.");
+    // A new issue needs a future expiry; a retry resends the original instant as it was, whatever the clock says now.
+    if (input.expiresAt !== null && mode === "new" && Date.parse(input.expiresAt) <= Date.now()) throw new TypeError("Invalid token expiry.");
     expiresAt = input.expiresAt;
   }
   const body: AccountTokenIssueInput = {
