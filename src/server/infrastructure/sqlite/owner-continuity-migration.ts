@@ -200,20 +200,75 @@ export class OwnerContinuityError extends Error {
 }
 
 /**
+ * The most bytes of one stored owner ID, or of the recorded identity, that
+ * reaches JavaScript: the byte bound of step 57's ID columns. SQLite checks it
+ * with `octet_length`, which reads only the record header, before any value
+ * is read whole.
+ */
+const OWNER_ID_BYTES = 640;
+/**
+ * The most UTF-16 units of an owner ID the fence's identity accepts: the
+ * witness's `ownerSchema` (1 to 160), the bound every witness format has held
+ * one owner's ID to. Every ID within it also fits step 57's ID columns.
+ */
+const OWNER_ID_UNITS = 160;
+/** SQL: `column` is text of 1 to {@link OWNER_ID_BYTES} bytes, decided from the record header alone. */
+const boundedText = (column: string) => `typeof(${column})='text' AND octet_length(${column}) BETWEEN 1 AND ${OWNER_ID_BYTES}`;
+/** SQL: the stored bytes of `column` when it is {@link boundedText}, otherwise NULL, so no other value is read. */
+const boundedBytes = (column: string) => `CASE WHEN ${boundedText(column)} THEN CAST(${column} AS BLOB) END`;
+/**
+ * An owner ID (or the recorded identity) from its stored bytes, only when they
+ * are exactly the UTF-8 encoding of a string of 1 to {@link OWNER_ID_UNITS}
+ * UTF-16 units: a value SQLite reads as text but that is not valid UTF-8 would
+ * otherwise come back with U+FFFD in place of its invalid bytes, the spelling
+ * of another ID. Anything else throws {@link OwnerContinuityError}: the
+ * identity is never truncated, replaced or inferred.
+ */
+function storedId(bytes: unknown): string {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > OWNER_ID_BYTES) throw new OwnerContinuityError();
+  const text = bytes.toString("utf8");
+  if (text.length > OWNER_ID_UNITS || !Buffer.from(text, "utf8").equals(bytes)) throw new OwnerContinuityError();
+  return text;
+}
+
+/**
  * The historical reader: every principal of kind `owner`, in SQLite's
  * `ORDER BY id` order, as the fence has read them since schema 49. Used below
  * step 57 and, from 57, while the old rows await the explicit upgrade (no
  * record yet). No principals table (below step 14): no owner.
+ *
+ * Bounded: an owner ID that is not text of 1 to {@link OWNER_ID_BYTES} bytes
+ * is refused from the record header (`typeof`, `octet_length`) before any ID
+ * is read or sorted, and the ordered read hands JavaScript only such bytes.
+ * Each is then decoded exactly ({@link storedId}). Within those bounds the
+ * value is the historical one: the same IDs in the same order, so the same
+ * single ID or digest. Every owner a released build created has a UUID as its
+ * ID, inside them. An ID outside them (not text, empty, longer, not valid
+ * UTF-8), like more than {@link OWNER_CONTINUITY_LIMIT} owners, throws
+ * {@link OwnerContinuityError}: the fence then trusts nothing. Other IDs the
+ * account operations cannot use are the upgrade's to report
+ * (`upgrade_account_id_unsupported`), with the fence trusted.
  */
 export function legacyOwnerIdentity(database: Database.Database): string | null {
   if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_principals'").get()) return null;
-  const rows = database.prepare(`SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).all() as Array<{ id: string }>;
-  return ownerIdentityOf(rows.map(row => row.id));
+  if (database.prepare(`SELECT 1 FROM remote_principals WHERE kind='owner' AND NOT (${boundedText("id")}) LIMIT 1`).get()) throw new OwnerContinuityError();
+  const rows = database.prepare(`SELECT ${boundedBytes("id")} FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).pluck().all();
+  if (rows.length > OWNER_CONTINUITY_LIMIT) throw new OwnerContinuityError();
+  return ownerIdentityOf(rows.map(storedId));
 }
 
-interface RecordRow { format: unknown; origin: unknown; owners: unknown; identity: unknown }
-/** The step-57 record and its members as stored, or null below step 57. Refuses a step-57 database without its tables. */
-function continuityRows(database: Database.Database): { record: RecordRow | null; members: Array<{ principal_id: unknown; kind: unknown }> } | null {
+/** The record as the reader compares it: each field only in its stored type and bounds, otherwise null (`identityType` names the identity's storage class). */
+interface RecordRow { format: number | null; origin: string | null; owners: number | null; identityType: string; identity: Buffer | null }
+/** A member: its ID's bytes within bounds (otherwise null), and whether its principal is a human account. */
+interface MemberRow { id: Buffer | null; human: number }
+/**
+ * The step-57 record and its members as stored, or null below step 57.
+ * Refuses a step-57 database without its tables. Bounded as
+ * {@link legacyOwnerIdentity}: a member ID outside the bounds is refused from
+ * the record header before any is read or sorted, and the record's fields are
+ * read only in their stored type and bounds.
+ */
+function continuityRows(database: Database.Database): { record: RecordRow | null; members: MemberRow[] } | null {
   const tables = new Set(database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('schema_migrations','owner_continuity','owner_continuity_members')").pluck().all() as string[]);
   const recorded = tables.has("schema_migrations") && Boolean(database.prepare("SELECT 1 FROM schema_migrations WHERE version=?").get(OWNER_CONTINUITY_VERSION));
   if (!recorded) {
@@ -221,10 +276,15 @@ function continuityRows(database: Database.Database): { record: RecordRow | null
     return null;
   }
   if (!tables.has("owner_continuity") || !tables.has("owner_continuity_members")) throw new OwnerContinuityError();
-  const records = database.prepare("SELECT format,origin,owners,identity FROM owner_continuity LIMIT 2").all() as RecordRow[];
+  const records = database.prepare(`SELECT CASE WHEN typeof(format)='integer' AND format=${OWNER_CONTINUITY_FORMAT} THEN format END AS format,
+      CASE WHEN typeof(origin)='text' AND origin IN ('fresh','upgrade') THEN origin END AS origin,
+      CASE WHEN typeof(owners)='integer' AND owners BETWEEN 0 AND ${OWNER_CONTINUITY_LIMIT} THEN owners END AS owners,
+      typeof(identity) AS identityType,${boundedBytes("identity")} AS identity
+    FROM owner_continuity LIMIT 2`).all() as RecordRow[];
   if (records.length > 1) throw new OwnerContinuityError();
-  const members = database.prepare(`SELECT m.principal_id,p.kind FROM owner_continuity_members m LEFT JOIN remote_principals p ON p.id=m.principal_id
-    ORDER BY m.principal_id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).all() as Array<{ principal_id: unknown; kind: unknown }>;
+  if (database.prepare(`SELECT 1 FROM owner_continuity_members WHERE NOT (${boundedText("principal_id")}) LIMIT 1`).get()) throw new OwnerContinuityError();
+  const members = database.prepare(`SELECT ${boundedBytes("m.principal_id")} AS id,p.kind IS 'human' AS human FROM owner_continuity_members m LEFT JOIN remote_principals p ON p.id=m.principal_id
+    ORDER BY m.principal_id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).all() as MemberRow[];
   return { record: records[0] ?? null, members };
 }
 
@@ -245,7 +305,10 @@ function continuityRows(database: Database.Database): { record: RecordRow | null
  *
  * The two readers give the same value on either side of the converting
  * COMMIT, so every witness, receipt and prepared transaction keeps comparing
- * as it did. Read-only. Any inconsistency throws {@link OwnerContinuityError}:
+ * as it did. Read-only, and bounded as {@link legacyOwnerIdentity}: no
+ * owner ID, member ID or recorded identity reaches JavaScript unless it is
+ * text of at most 640 bytes, and each is decoded exactly. Any inconsistency,
+ * or a value outside those bounds, throws {@link OwnerContinuityError}:
  * nothing is inferred from a record that does not match, and no reader ever
  * returns an unconditional null in its place.
  */
@@ -255,16 +318,17 @@ export function readOwnerIdentity(database: Database.Database): string | null {
   const { record, members } = continuity;
   if (!record) {
     if (members.length > 0) throw new OwnerContinuityError();
-    const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
-    if (marker !== "pending") throw new OwnerContinuityError();
+    if (!database.prepare("SELECT 1 FROM upgrade_marker WHERE singleton=1 AND state='pending'").get()) throw new OwnerContinuityError();
     return legacyOwnerIdentity(database);
   }
   if (record.format !== OWNER_CONTINUITY_FORMAT || (record.origin !== "fresh" && record.origin !== "upgrade") || typeof record.owners !== "number"
     || members.length !== record.owners || (record.origin === "fresh" && members.length !== 0)
-    || members.some(member => typeof member.principal_id !== "string" || member.kind !== "human")
+    || members.some(member => member.id === null || member.human !== 1)
     || database.prepare("SELECT 1 FROM remote_principals WHERE kind='owner' LIMIT 1").get()) throw new OwnerContinuityError();
-  const identity = ownerIdentityOf(members.map(member => member.principal_id as string));
-  if (identity !== record.identity) throw new OwnerContinuityError();
+  if (record.identityType !== "null" && record.identityType !== "text") throw new OwnerContinuityError();
+  const recordedIdentity = record.identityType === "null" ? null : storedId(record.identity);
+  const identity = ownerIdentityOf(members.map(member => storedId(member.id)));
+  if (identity !== recordedIdentity) throw new OwnerContinuityError();
   return identity;
 }
 

@@ -135,13 +135,21 @@ describe("how a refused account ID is reported", () => {
     ["a blob", Buffer.from("abc"), "rowid 1", stored("blob")],
     ["a blob holding a usable ID", Buffer.from("human-1"), "rowid 1", stored("blob")],
     ["a megabyte blob", { sql: "zeroblob(1000000)" }, "rowid 1", stored("blob")],
-    ["an integer", 42, "rowid 1", stored("integer")],
+    // A JavaScript number is bound as a real, even 42: the integer is written as an SQL integer literal (and as a bigint below).
+    ["an integer", { sql: "42" }, "rowid 1", stored("integer")],
+    ["an integer bound as a bigint", 42n, "rowid 1", stored("integer")],
+    ["a whole number bound from JavaScript", 42, "rowid 1", stored("real")],
     ["a real", 4.5, "rowid 1", stored("real")],
   ];
 
   it.each(CASES)("%s", (_name, value, id, problem) => {
     const database = principals([[value, "human"]]);
     expect(unsupportedAccountIds(database).details()).toEqual({ findings: [{ table: "remote_principals", id, problem }], count: 1, truncated: false });
+  });
+
+  it("stores each numeric case in the storage class its finding names", () => {
+    const database = principals([[{ sql: "42" }, "human"], [42n, "human"], [42, "human"], [4.5, "human"]]);
+    expect(database.prepare("SELECT typeof(id) FROM remote_principals ORDER BY rowid").pluck().all()).toEqual(["integer", "integer", "real", "real"]);
   });
 
   it("names a NULL ID by its rowid, and keeps two of them apart", () => {

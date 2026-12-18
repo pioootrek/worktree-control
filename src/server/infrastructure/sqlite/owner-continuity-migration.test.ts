@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { validateDatabase } from "./database-validation";
 import { SUPPORTED_SCHEMA_VERSION, schemaTarget } from "./migration-registry";
@@ -31,7 +31,7 @@ import { rewindOwnerContinuity } from "./fixtures/schema-rewind";
  * database; the act itself (with its plan binding) is tested through the upgrade.
  */
 const databases: Database.Database[] = [];
-afterEach(() => { for (const database of databases.splice(0)) database.close(); });
+afterEach(() => { vi.restoreAllMocks(); for (const database of databases.splice(0)) database.close(); });
 const AT = "2026-12-01T00:00:00.000Z";
 const PLAN = "c".repeat(64);
 const RECOGNITION = /Unsupported or unrecognized database schema/;
@@ -366,5 +366,153 @@ describe("schema step 57: owner accounts and the owner-continuity record", () =>
     convert(converted);
     expect(() => rewindOwnerContinuity(converted)).toThrow("A fixture with converted owners cannot be rewound below step 57.");
     expect(inspectSchema(converted)).toEqual({ version: 57, fresh: false });
+  });
+});
+
+/** The methods through which a better-sqlite3 statement hands values to JavaScript. */
+type Read = (this: unknown, ...parameters: unknown[]) => unknown;
+const statements = (() => {
+  const probe = new Database(":memory:");
+  try { return Object.getPrototypeOf(probe.prepare("SELECT 1")) as Record<"get" | "all" | "iterate", Read>; } finally { probe.close(); }
+})();
+/** The most bytes of one string or Buffer inside `value`. */
+function sizeOf(value: unknown): number {
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+  if (Buffer.isBuffer(value)) return value.length;
+  if (value === null || typeof value !== "object") return 0;
+  let largest = 0;
+  for (const entry of Object.values(value)) largest = Math.max(largest, sizeOf(entry));
+  return largest;
+}
+/** The largest value any statement hands JavaScript while `operation` runs (every row of `get`, `all` and `iterate`), and its outcome. */
+function largestRead(operation: () => unknown): { largest: number; outcome: unknown } {
+  let largest = 0;
+  const note = (value: unknown) => { largest = Math.max(largest, sizeOf(value)); return value; };
+  const { get, all, iterate } = statements;
+  const spies = [
+    vi.spyOn(statements, "get").mockImplementation(function (this: unknown, ...parameters: unknown[]) { return note(get.apply(this, parameters)); }),
+    vi.spyOn(statements, "all").mockImplementation(function (this: unknown, ...parameters: unknown[]) { return note(all.apply(this, parameters)); }),
+    vi.spyOn(statements, "iterate").mockImplementation(function* (this: unknown, ...parameters: unknown[]) { for (const row of iterate.apply(this, parameters) as Iterable<unknown>) yield note(row); }),
+  ];
+  try {
+    let outcome: unknown;
+    try { outcome = operation(); } catch (error) { outcome = error instanceof OwnerContinuityError ? error.code : error; }
+    return { largest, outcome };
+  } finally { for (const spy of spies) spy.mockRestore(); }
+}
+/** SQLite's `ORDER BY id` order of text: by its UTF-8 bytes. */
+const byBytes = (ids: readonly string[]) => [...ids].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+/** What the historical reader (schema 49 to step 56) read: every owner ID as better-sqlite3 hands it back, in `ORDER BY id` order. */
+const historical = (database: Database.Database) => database.prepare("SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id").pluck().all();
+const MEGABYTE = "replace(hex(zeroblob(500000)),'0','x')";
+
+describe("the owner identity reads only bounded, exact owner IDs", () => {
+  /** A database at `target` with `owner-1` and one more owner whose ID is the SQL expression `expression`. */
+  const withOwner = (target: number, expression: string) => {
+    if (target < OWNER_CONTINUITY_VERSION) {
+      const database = at(target);
+      database.exec(`INSERT INTO remote_principals(id,kind,status) VALUES('owner-1','owner','active'),(${expression},'owner','revoked')`);
+      return database;
+    }
+    // From 57 no owner is inserted: the old rows of a pending database are rewritten in place (owner-2 has no references).
+    const database = pending57([{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }]);
+    database.exec(`UPDATE remote_principals SET id=${expression} WHERE id='owner-2'`);
+    return database;
+  };
+  const four = "\u{1F600}";
+  const ACCEPTED: Array<[string, string, string]> = [
+    ["U+FFFD stored as its own UTF-8", "'o\uFFFD'", "o\uFFFD"],
+    ["160 ASCII characters", `'${"a".repeat(160)}'`, "a".repeat(160)],
+    ["80 four-byte characters (160 UTF-16 units, 320 bytes)", `'${four.repeat(80)}'`, four.repeat(80)],
+    // Unambiguous and bounded: the fence keeps it, and the upgrade reports it as an ID the account operations cannot use.
+    ["a NUL inside valid UTF-8", "CAST(X'6E756C00696400' AS TEXT)", "nul\u0000id\u0000"],
+    ["a space", "'owner 2'", "owner 2"],
+  ];
+  const REFUSED: Array<[string, string]> = [
+    ["a megabyte", MEGABYTE],
+    ["641 bytes", "replace(hex(zeroblob(641)),'00','a')"],
+    ["161 ASCII characters", `'${"a".repeat(161)}'`],
+    ["81 four-byte characters (162 UTF-16 units, 324 bytes)", `'${four.repeat(81)}'`],
+    ["a lone continuation byte, which reads back as U+FFFD", "CAST(X'6F80' AS TEXT)"],
+    ["an overlong NUL", "CAST(X'C080' AS TEXT)"],
+    ["an encoded surrogate", "CAST(X'EDA080' AS TEXT)"],
+    ["a truncated sequence", "CAST(X'61E282' AS TEXT)"],
+    ["a megabyte that is not valid UTF-8", `CAST(X'FF' AS TEXT) || ${MEGABYTE}`],
+    ["the empty ID", "''"],
+    // The column's TEXT affinity stores a number as text, so these are the other storage classes a tampered row can hold.
+    ["a blob", "X'6F776E65722D32'"],
+    ["NULL", "NULL"],
+  ];
+
+  for (const target of [49, OWNER_CONTINUITY_VERSION]) {
+    it.each(ACCEPTED)(`keeps the historical identity of %s at ${target}, single and with another owner`, (_name, expression, id) => {
+      const database = withOwner(target, expression);
+      // The same IDs in the same order as the historical reader, so the same digest.
+      expect(historical(database)).toEqual(byBytes(["owner-1", id]));
+      expect(readOwnerIdentity(database)).toBe(hash(byBytes(["owner-1", id])));
+      expect(legacyOwnerIdentity(database)).toBe(hash(byBytes(["owner-1", id])));
+      if (target < OWNER_CONTINUITY_VERSION) {
+        database.exec("DELETE FROM remote_principals WHERE id='owner-1'");
+        expect(readOwnerIdentity(database)).toBe(id);
+      }
+    });
+
+    it.each(REFUSED)(`refuses %s at ${target}, with no owner ID read whole`, (_name, expression) => {
+      const database = withOwner(target, expression);
+      const { largest, outcome } = largestRead(() => readOwnerIdentity(database));
+      expect(outcome).toBe("owner_continuity_unavailable");
+      // No value past the byte bound reaches JavaScript: a longer ID is refused from the record header before any ID is read.
+      expect(largest).toBeLessThanOrEqual(640);
+      expect(continuityError(() => legacyOwnerIdentity(database))).toBe("owner_continuity_unavailable");
+      if (target < OWNER_CONTINUITY_VERSION) {
+        database.exec("DELETE FROM remote_principals WHERE id='owner-1'");
+        expect(continuityError(() => readOwnerIdentity(database))).toBe("owner_continuity_unavailable");
+      }
+    });
+  }
+
+  it("reads a megabyte owner ID whole through the historical query, which the bounded reader never does (the measurement's positive control)", () => {
+    const database = withOwner(49, MEGABYTE);
+    expect(largestRead(() => historical(database)).largest).toBe(1_000_000);
+    const bounded = largestRead(() => readOwnerIdentity(database));
+    expect(bounded.outcome).toBe("owner_continuity_unavailable");
+    expect(bounded.largest).toBeLessThanOrEqual(640);
+  });
+
+  it("refuses a lone continuation byte that the historical reader read as the identity of a genuine U+FFFD owner", () => {
+    const genuine = withOwner(49, "'o\uFFFD'"), tampered = withOwner(49, "CAST(X'6F80' AS TEXT)");
+    // Two different stored IDs, one historical identity: a witness of one would have admitted the other.
+    expect(historical(tampered)).toEqual(historical(genuine));
+    expect(readOwnerIdentity(genuine)).toBe(hash(["owner-1", "o\uFFFD"]));
+    expect(continuityError(() => readOwnerIdentity(tampered))).toBe("owner_continuity_unavailable");
+  });
+
+  it("refuses a recorded identity or member outside the bounds, or not exactly UTF-8, with nothing read whole", () => {
+    const tampered = (seeded: Owner[], sql: string) => {
+      const database = pending57(seeded);
+      convert(database);
+      database.exec(`DROP TRIGGER owner_continuity_record_update; DROP TRIGGER owner_continuity_member_update; PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; ${sql};
+        PRAGMA ignore_check_constraints=OFF; PRAGMA foreign_keys=ON`);
+      const { largest, outcome } = largestRead(() => readOwnerIdentity(database));
+      return { outcome, bounded: largest <= 640, violation: ownerContinuityViolation(database, "complete") };
+    };
+    const refused = { outcome: "owner_continuity_unavailable", bounded: true, violation: "owner continuity" };
+    const one: Owner[] = [{ id: "o\uFFFD", status: "active" }], two: Owner[] = [{ id: "owner-1", status: "active" }, { id: "owner-2", status: "active" }];
+    // The control: the converted record of a genuine U+FFFD owner reads back.
+    const control = pending57(one);
+    expect(convert(control)).toBe("o\uFFFD");
+    expect(readOwnerIdentity(control)).toBe("o\uFFFD");
+    // The recorded identity rewritten to bytes that read back as the same string, to a megabyte, to a blob.
+    expect(tampered(one, "UPDATE owner_continuity SET identity=CAST(X'6F80' AS TEXT)")).toEqual(refused);
+    expect(tampered(one, `UPDATE owner_continuity SET identity=${MEGABYTE}`)).toEqual(refused);
+    expect(tampered(two, "UPDATE owner_continuity SET identity=CAST(identity AS BLOB)")).toEqual(refused);
+    // A member rewritten to a megabyte, and member and account both rewritten to bytes that are not UTF-8.
+    expect(tampered(two, `UPDATE owner_continuity_members SET principal_id=${MEGABYTE} WHERE principal_id='owner-2'`)).toEqual(refused);
+    expect(tampered(one, "DROP TRIGGER owner_continuity_principal_update; UPDATE owner_continuity_members SET principal_id=CAST(X'6F80' AS TEXT); UPDATE remote_principals SET id=CAST(X'6F80' AS TEXT) WHERE kind='human' AND id<>'human-1'"))
+      .toEqual(refused);
+    // The record's other fields only in their stored type (INTEGER affinity keeps a blob a blob) and an origin past its CHECK, never read whole.
+    expect(tampered(two, "UPDATE owner_continuity SET format=CAST('1' AS BLOB)")).toEqual(refused);
+    expect(tampered(two, "UPDATE owner_continuity SET owners=CAST('2' AS BLOB)")).toEqual(refused);
+    expect(tampered(two, `UPDATE owner_continuity SET origin=${MEGABYTE}`)).toEqual(refused);
   });
 });

@@ -111,6 +111,9 @@ const sessions = (paths: AppPaths) => raw(paths, database => database.prepare("S
 const mappings = (paths: AppPaths) => raw(paths, database => database.prepare(`SELECT s.provider_id,s.subject,s.principal_id,a.password,f.secret FROM authentication_provider_subjects s
   LEFT JOIN authentication_ba_account a ON a.userId=s.subject LEFT JOIN authentication_ba_two_factor f ON f.userId=s.subject ORDER BY s.subject`).all());
 const ownerHistory = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT id,principal_id,authentication_method FROM knowledge_history WHERE authentication_method='owner_session' ORDER BY id").all());
+/** Step 57's tables present in the database, by name: none below 57. */
+const continuityTables = (paths: AppPaths) => raw(paths, database =>
+  database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_continuity','owner_continuity_members') ORDER BY name").pluck().all());
 const markerState = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT state FROM upgrade_marker").pluck().get());
 const identity = (paths: AppPaths) => raw(paths, readOwnerIdentity);
 
@@ -443,7 +446,8 @@ describe("account IDs the account operations cannot use", () => {
     expect(calls.count).toBe(0);
     expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
     expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
-    expect(continuity(paths)).toEqual({ record: [], members: [] });
+    // Still at 49: step 57's tables do not exist, so nothing was recorded.
+    expect(continuityTables(paths)).toEqual([]);
   }, CYCLE);
 
   it("reports control characters, a backslash, a NUL, invalid UTF-8, a blob and a long ID exactly, escaped once, before any plan, backup or write; below 57 the rule does not apply", async () => {
@@ -468,7 +472,8 @@ describe("account IDs the account operations cannot use", () => {
         reported("a\\u{a}b", "human account", at(IDS.newline)),
         reported("back\\\\slash", "agent account", at(IDS.backslash)),
         reported(`rowid ${at(IDS.invalid)}`, "human account", at(IDS.invalid), "an ID of 4 bytes that is not valid UTF-8 text, shown by its rowid"),
-        reported("nul\\u{0}id", "agent account", at(IDS.nul)),
+        // The literal ends with a second NUL (X'...6964 00'): both are shown, escaped once.
+        reported("nul\\u{0}id\\u{0}", "agent account", at(IDS.nul)),
         reported(`${"x".repeat(200)}…`, "agent account", at(IDS.long), "an ID of 200000 bytes, longer than the account operations accept"),
         reported(`rowid ${at(IDS.blob)}`, "human account", at(IDS.blob), "an ID stored as blob, not as text, shown by its rowid"),
       ],
@@ -482,6 +487,112 @@ describe("account IDs the account operations cannot use", () => {
     expect(await failure(() => inspectSqliteUpgrade(paths, 52))).toMatchObject({ name: "UpgradeError", code: "upgrade_mapping_malformed", nextStep: "upgrade inspect", committed: false,
       state: undefined, details: { findings: [{ table: "remote_principals", id: "<blob>", problem: "id is blob, expected text" }], count: 1, truncated: false } });
     expect({ evidence: evidence(paths, calls), principals: principals(paths), sessions: sessions(paths) }).toEqual(before);
+  }, CYCLE);
+});
+
+/** A write outside the owner that leaves the witness as it was: the database no longer matches it. */
+function rawWrite(paths: AppPaths, sql: string): void {
+  const database = unmanagedFixtureDatabase(paths.databasePath);
+  try { database.exec(sql); } finally { database.close(); }
+}
+/** The owner IDs as the historical reader (schema 49 to step 56) read them: as better-sqlite3 hands them back, in `ORDER BY id` order. */
+const historicalOwners = (database: Database.Database) => database.prepare("SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id").pluck().all() as string[];
+/** The identity that reader bound: the ID of one owner, the digest of more. */
+const historicalIdentity = (ids: readonly string[]) => ids.length > 1 ? hash(ids) : ids[0] ?? null;
+/**
+ * The format-1 witness rewritten for the database's current checkpoint and
+ * `owner`, as a build with the historical reader would have confirmed it.
+ */
+function rewitness(paths: AppPaths, owner: string | null): void {
+  const { payload } = JSON.parse(readFileSync(witnessFile(paths), "utf8")) as { payload: { format: number } & Record<string, unknown> };
+  if (payload.format !== 1) throw new Error("expected a format-1 witness");
+  const point = raw(paths, database => database.prepare("SELECT installation,epoch FROM security_checkpoint WHERE singleton=1").get() as { installation: string; epoch: string });
+  // The same keys in the same order: the digest covers the serialised payload.
+  const next = { ...payload, installation: point.installation, epoch: point.epoch, owner };
+  writeFileSync(witnessFile(paths), JSON.stringify({ payload: next, sha256: hash(next) }));
+}
+/** The methods through which a better-sqlite3 statement hands values to JavaScript. */
+type Read = (this: unknown, ...parameters: unknown[]) => unknown;
+const statements = (() => {
+  const probe = new Database(":memory:");
+  try { return Object.getPrototypeOf(probe.prepare("SELECT 1")) as Record<"get" | "all" | "iterate", Read>; } finally { probe.close(); }
+})();
+/** The most bytes of one string or Buffer inside `value`. */
+function sizeOf(value: unknown): number {
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+  if (Buffer.isBuffer(value)) return value.length;
+  if (value === null || typeof value !== "object") return 0;
+  let largest = 0;
+  for (const entry of Object.values(value)) largest = Math.max(largest, sizeOf(entry));
+  return largest;
+}
+/** The largest value any statement hands JavaScript while `operation` runs (every row of `get`, `all` and `iterate`), and its result or error. */
+async function largestRead(operation: () => unknown): Promise<{ largest: number; outcome: unknown }> {
+  let largest = 0;
+  const note = (value: unknown) => { largest = Math.max(largest, sizeOf(value)); return value; };
+  const { get, all, iterate } = statements;
+  const spies = [
+    vi.spyOn(statements, "get").mockImplementation(function (this: unknown, ...parameters: unknown[]) { return note(get.apply(this, parameters)); }),
+    vi.spyOn(statements, "all").mockImplementation(function (this: unknown, ...parameters: unknown[]) { return note(all.apply(this, parameters)); }),
+    vi.spyOn(statements, "iterate").mockImplementation(function* (this: unknown, ...parameters: unknown[]) { for (const row of iterate.apply(this, parameters) as Iterable<unknown>) yield note(row); }),
+  ];
+  try {
+    let outcome: unknown;
+    try { outcome = await operation(); } catch (error) { outcome = error; }
+    return { largest, outcome };
+  } finally { for (const spy of spies) spy.mockRestore(); }
+}
+
+describe("owner IDs the fence's identity cannot read exactly", () => {
+  const MEGABYTE = "replace(hex(zeroblob(500000)),'0','x')";
+  /** [name, the owners seeded, the SQL expression of the owner written outside the owner, the IDs the historical reader returns afterwards] */
+  const CASES_OWNER: Array<[string, Owner[], string, string[]]> = [
+    ["an owner stored as the bytes 6f 80 beside owner-1", [{ id: "owner-1", status: "active" }], "CAST(X'6F80' AS TEXT)", ["owner-1", "o\uFFFD"]],
+    ["the only owner, stored as the bytes 6f 80", [], "CAST(X'6F80' AS TEXT)", ["o\uFFFD"]],
+    ["an owner ID of a megabyte beside owner-1", [{ id: "owner-1", status: "active" }], MEGABYTE, ["owner-1", "x".repeat(1_000_000)]],
+  ];
+
+  it.each(CASES_OWNER)("%s: the fence trusts nothing, and inspect and apply refuse with no ID read whole, no plan change, backup or write", async (_name, owners, expression, read) => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    write(paths, seed(owners));
+    // The control: a write outside the owner, with the witness rewritten as below, is trusted and planned.
+    rawWrite(paths, "INSERT INTO remote_principals(id,kind,status) VALUES('agent-2','agent','active')");
+    rewitness(paths, raw(paths, database => historicalIdentity(historicalOwners(database))));
+    const genuine = inspectSqliteUpgrade(paths);
+    expect(genuine).toMatchObject({ state: "upgrade_needed", target: 57 });
+    const planFile = upgradePlanPath(canonical(paths)), plan = readFileSync(planFile, "utf8");
+
+    // The owner written outside the owner, and the witness a build with the historical reader would have confirmed for it.
+    rawWrite(paths, `INSERT INTO remote_principals(id,kind,status) VALUES(${expression},'owner','active')`);
+    expect(raw(paths, historicalOwners)).toEqual(read);
+    rewitness(paths, historicalIdentity(read));
+    expect(witness(paths).owner).toBe(historicalIdentity(read));
+    // The measurement's positive control: the historical query hands JavaScript every ID whole.
+    expect((await largestRead(() => raw(paths, historicalOwners))).largest).toBe(Math.max(...read.map(id => Buffer.byteLength(id, "utf8"))));
+    const before = { evidence: evidence(paths, calls), principals: principals(paths) };
+
+    // Inspect: the fence's verdict comes first. The owner identity cannot be read exactly, so the fence trusts nothing,
+    // and no account check, plan or review follows (the operator collision check of a fenced database finds nothing).
+    const inspected = await largestRead(() => inspectSqliteUpgrade(paths));
+    expect(inspected.outcome).toMatchObject({ state: "fenced", nextStep: "auth fence resume", schemaVersion: 49, target: 57 });
+    for (const key of ["plan", "planHash", "acts", "review", "decisions", "projectIds"]) expect(inspected.outcome).not.toHaveProperty(key);
+    // Apply with the genuine plan: refused at recognition, before the plan is read or a backup is taken.
+    const applied = await largestRead(() => applySqliteUpgrade(paths, { expect: genuine.planHash! }, backups(paths, calls)));
+    expect(applied.outcome).toMatchObject({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: "auth fence resume", state: "fenced", committed: false, details: undefined });
+    expect((applied.outcome as Error).message).toBe("upgrade_wrong_state: The database is not in the state this command needs. Next step: auth fence resume.");
+    // Bounded: nothing near the megabyte ID reaches JavaScript (the largest values read are the schema's own text).
+    expect(inspected.largest).toBeLessThan(100_000);
+    expect(applied.largest).toBeLessThan(100_000);
+    // Nothing written: the database, its WAL, the witness, the principals and the plan file as they were, no backup.
+    expect(calls.count).toBe(0);
+    expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
+    expect(before.evidence.plan).toBe(true);
+    expect(readFileSync(planFile, "utf8")).toBe(plan);
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(49);
+    expect(continuityTables(paths)).toEqual([]);
+    // The reader itself refuses, with no stored value in its message.
+    expect(code(() => identity(paths))).toBe("owner_continuity_unavailable");
   }, CYCLE);
 });
 
