@@ -2838,7 +2838,11 @@ test("recovering one's own password answered by a non-contract 403 claiming an u
   await expect(page.getByRole("heading", { name: en("account.title") })).toHaveCount(0);
   await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
   await expect(page.getByText(en("accountAdmin.provider.selfRecoverUncertain"))).toHaveCount(0);
-  expect(providerCalls(ops, "account.recover")).toHaveLength(1);
+  // Sent once and committed once. The override asks for the simulated commit through `answerAccountOperation`, which
+  // logs that same call a second time, so the one request is counted where it was sent, not in the operation log.
+  expect(fixture.requests.filter(request => request.path === "/api/operations/account.recover")).toHaveLength(1);
+  expect(new Set(providerCalls(ops, "account.recover").map(call => call.key)).size).toBe(1);
+  expect(ops.providerChanges).toEqual([{ operation: "account.recover", accountId: SELF_ID, factors: "preserve", revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
   expect(await pageText(page)).not.toContain(NEW_PASSWORD);
   expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
   expect(fixture.errors).toEqual([]);
@@ -3265,10 +3269,20 @@ test("sign-in setup and recovery keep long values inside the dialog at 320 and 3
   await dialog.getByRole("button", { name: en("accountAdmin.provider.reveal"), exact: true }).click();
   await dialog.getByRole("radio", { name: en("accountAdmin.provider.factors.reset") }).check();
   await field(dialog, "accountAdmin.provider.resetConfirm").fill("user-01");
+  // Choosing removal shows its warning as an alert of its own, before anything is sent.
+  const removalWarning = dialog.locator("[data-provider-reset]").getByRole("alert");
+  await expect(removalWarning).toHaveText(en("accountAdmin.provider.resetWarning"));
+  await expect(dialog.getByRole("alert")).toHaveCount(1);
   await expectContained(390);
   ops.dropAnswers.add("account.recover");
   await dialog.getByRole("button", { name: en("accountAdmin.provider.resetSubmit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.uncertain"));
+  // The unknown outcome is a second alert; the removal warning stays, and nothing else is announced.
+  const unknownOutcome = dialog.getByRole("alert").filter({ hasText: en("accountAdmin.provider.uncertain") });
+  await expect(unknownOutcome).toHaveCount(1);
+  await expect(unknownOutcome).toContainText(en("accountAdmin.provider.uncertain"));
+  await expect(unknownOutcome).not.toContainText(en("accountAdmin.provider.resetWarning"));
+  await expect(removalWarning).toHaveText(en("accountAdmin.provider.resetWarning"));
+  await expect(dialog.getByRole("alert")).toHaveCount(2);
   await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryRecover.reset"));
   await expect(dialog.locator("[data-provider-retry-effect]")).toHaveText(en("accountAdmin.provider.retryEffect.reset"));
   await expectContained(390);
