@@ -45,7 +45,10 @@ import {
  * target 57 the account domain (`account-upgrade-acts.ts`) converts every
  * owner principal to a human account after these acts, so the operator's lines
  * at that target describe the admin as that converted account and no longer
- * list accounts as unchanged; the acts themselves are the same.
+ * list accounts as unchanged; the acts themselves are the same. From target
+ * 58, whose release has the role administration, the line for an
+ * installation without an admin tells how the local operator appoints the
+ * first one by an explicit grant; nothing is granted automatically.
  *
  * The domain has no operator decisions. The reset acts have fixed payloads
  * and the admin act names the account, so the plan hash binds what happens
@@ -424,11 +427,25 @@ export const AUTHORITY_KEPT = "Kept unchanged: the installation token, the authe
 export const AUTHORITY_KEPT_CONVERTED_OWNERS = "Kept unchanged: the installation token, the authentication mode, passwords, factors and history. "
   + "Accounts keep their IDs and statuses; the only change to an account is the conversion of owner principals to human accounts stated in the account lines.";
 /**
- * Without an admin grant, from step 57: no operation of this release grants
- * admin (the admin grant operations come with a later release), so the line
- * promises no first admin and names no command.
+ * Without an admin grant, at target 57: no operation of that release grants
+ * admin, so the line promises no first admin and names no command.
  */
 export const AUTHORITY_NO_ADMIN_GRANT = "No operation of this release grants admin: an installation without an admin keeps none until a later release adds admin grants.";
+/**
+ * The first target whose release has the role administration (step 58,
+ * `role-revision-migration.ts`). Written out, not imported: this module
+ * imports only the step modules `schema-entry-points.test.ts` lists for it,
+ * and the tests pin the value to the step's version.
+ */
+export const AUTHORITY_ROLE_GRANTS_TARGET = 58;
+/**
+ * Without an admin grant, from {@link AUTHORITY_ROLE_GRANTS_TARGET}: the local
+ * operator appoints the first admin by reading the account's admin revision
+ * and granting with it. The same sentence as the account domain's.
+ */
+export const AUTHORITY_FIRST_ADMIN_BY_OPERATOR = "In better-auth mode the local operator can list, create and disable accounts and appoints the first admin: "
+  + "read the human account with worktree-control account get HUMAN_ID, then run worktree-control admin-role grant HUMAN_ID --expected-revision REV "
+  + "with that response's account.adminRevision as REV.";
 
 /**
  * What the revocation of credentials asks of the operator. Below step 57 an
@@ -444,6 +461,8 @@ export const REISSUE_CREDENTIALS_RETIRED_OWNER = "Every listed token stops worki
  * `target`. The lines below step 57 are unchanged. From step 57 the account
  * domain converts every owner to a human account, so the admin and kept lines
  * say so instead of describing an owner account that survives the upgrade.
+ * From {@link AUTHORITY_ROLE_GRANTS_TARGET} the line without an admin names
+ * the operator's explicit grant instead of promising none.
  */
 export function describeAuthority(acts: readonly UpgradeAct[], review: AuthorityReview, target: number = ACCOUNT_GRANTS_VERSION): string[] {
   const converts = target >= OWNER_CONTINUITY_VERSION;
@@ -477,7 +496,8 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
       ? `Grant admin on the installation to account ${ident(review.admin.accountId)}, the single active owner principal, which this upgrade converts to a human account.`
       : `Grant admin on the installation to owner account ${ident(review.admin.accountId)}.`);
   } else {
-    lines.push(`No account will hold admin after the upgrade: ${REASONS[review.admin.reason]}. ${converts ? AUTHORITY_NO_ADMIN_GRANT : "The first admin is created later by the local operator."}`);
+    const next = target >= AUTHORITY_ROLE_GRANTS_TARGET ? AUTHORITY_FIRST_ADMIN_BY_OPERATOR : converts ? AUTHORITY_NO_ADMIN_GRANT : "The first admin is created later by the local operator.";
+    lines.push(`No account will hold admin after the upgrade: ${REASONS[review.admin.reason]}. ${next}`);
   }
   lines.push("Rights must be granted again: no old grant, role binding, delegation, membership or worker binding is carried over or rebuilt.");
   lines.push(converts ? AUTHORITY_KEPT_CONVERTED_OWNERS : AUTHORITY_KEPT);

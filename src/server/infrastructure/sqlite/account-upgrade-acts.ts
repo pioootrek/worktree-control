@@ -41,8 +41,9 @@ import {
  *   admin grant is derived from the record: after a quarantine deleted every
  *   grant, the next upgrade grants none, because no owner exists any more.
  *   The review tells an earlier conversion (`recorded`) from the empty
- *   record of an installation created at 57 (`fresh`), which never had an
- *   owner;
+ *   record of an installation created at 57 or later (`fresh`), which never
+ *   had an owner. From target 58 its lines tell the operator how to appoint
+ *   the first admin by an explicit grant; nothing is granted from the record;
  * - any owner principal beside the record, a member without one, or a record
  *   that does not match its members: `upgrade_authority_malformed` before any
  *   plan is written.
@@ -181,7 +182,7 @@ const reviewSchema = z.object({
   /**
    * `convert`: this plan converts the owners listed; `recorded`: an earlier
    * upgrade converted the members listed; `fresh`: the installation was
-   * created at 57 and its record names no owner.
+   * created at 57 or later and its record names no owner.
    */
   conversion: z.enum(["convert", "recorded", "fresh"]),
   /** The owners converted (their status now), or the recorded members (their status when converted), in `ORDER BY id` order; none when fresh. */
@@ -339,30 +340,59 @@ const NO_ADMIN: Readonly<Record<string, string>> = {
   no_owner: "no owner principal exists", owner_not_active: "the only owner principal is not active", several_owners: "more than one owner principal exists",
 };
 /**
- * What an installation without an admin can do after this upgrade: no
- * operation of this release grants a role (the admin grant operations come
- * with a later release), so it promises no first admin. In better-auth mode
- * the local operator manages accounts.
+ * The first target whose release has the role administration (step 58,
+ * `role-revision-migration.ts`), so that the local operator can appoint the
+ * first admin. Written out, not imported: this module imports only the step
+ * modules `schema-entry-points.test.ts` lists for it, and the tests pin the
+ * value to the step's version.
+ */
+export const ACCOUNT_ROLE_GRANTS_TARGET = 58;
+/**
+ * What an installation without an admin can do after an upgrade to 57: no
+ * operation of that release grants a role, so it promises no first admin. In
+ * better-auth mode the local operator manages accounts.
  */
 const ACCOUNT_NO_ADMIN_GRANT = "No operation of this release grants admin: in better-auth mode the local operator can list, create and disable accounts, and an installation without an admin keeps none until a later release adds admin grants.";
-/** The record never grants: stated for every database that already holds one. */
+/**
+ * From {@link ACCOUNT_ROLE_GRANTS_TARGET}: the local operator appoints the
+ * first admin through the role administration, reading the account's admin
+ * revision and granting with it. Nothing here is automatic.
+ */
+export const ACCOUNT_FIRST_ADMIN_BY_OPERATOR = "In better-auth mode the local operator can list, create and disable accounts and appoints the first admin: "
+  + "read the human account with worktree-control account get HUMAN_ID, then run worktree-control admin-role grant HUMAN_ID --expected-revision REV "
+  + "with that response's account.adminRevision as REV.";
+/** The record never grants: stated at 57 for every database that already holds one. */
 export const ACCOUNT_RECORD_GRANTS_NOTHING = `No admin grant is derived from that record. ${ACCOUNT_NO_ADMIN_GRANT}`;
-/** The operator's lines for the act and its review. */
-export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountReview): string[] {
+/**
+ * The record never grants, from {@link ACCOUNT_ROLE_GRANTS_TARGET}: neither this
+ * upgrade nor a later one or a quarantine derives an admin from it; only the
+ * operator's explicit grant makes one.
+ */
+export const ACCOUNT_RECORD_GRANTS_NOTHING_OPERATOR_ADMIN = "No admin grant is derived from that record, now or by any later upgrade or quarantine. "
+  + ACCOUNT_FIRST_ADMIN_BY_OPERATOR;
+/** The fresh record at 57, where only an installation created at 57 has one. */
+export const ACCOUNT_FRESH_RECORD = "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.";
+/** The fresh record from {@link ACCOUNT_ROLE_GRANTS_TARGET}: every installation created at 57 or later writes one. */
+export const ACCOUNT_FRESH_RECORD_FROM_57 = "This installation was created at schema 57 or later with an empty owner-continuity record: it never had an owner account, and nothing is converted.";
+/**
+ * The operator's lines for the act and its review, at the plan's `target`.
+ * At 57 (and without a target) the lines are unchanged. From
+ * {@link ACCOUNT_ROLE_GRANTS_TARGET} an installation without an admin is told
+ * how the local operator appoints the first one, and a fresh record may come
+ * from any installation created at 57 or later.
+ */
+export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountReview, target: number = OWNER_CONTINUITY_VERSION): string[] {
+  const operatorAdmin = target >= ACCOUNT_ROLE_GRANTS_TARGET;
+  const recordGrantsNothing = operatorAdmin ? ACCOUNT_RECORD_GRANTS_NOTHING_OPERATOR_ADMIN : ACCOUNT_RECORD_GRANTS_NOTHING;
   const sessions = review.ownerSessions;
-  if (review.conversion === "fresh") {
-    return [
-      "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.",
-      ACCOUNT_RECORD_GRANTS_NOTHING,
-    ];
-  }
+  if (review.conversion === "fresh") return [operatorAdmin ? ACCOUNT_FRESH_RECORD_FROM_57 : ACCOUNT_FRESH_RECORD, recordGrantsNothing];
   if (review.conversion === "recorded") {
     return [
       `Owner accounts were converted to human accounts by an earlier upgrade: ${list(review.owners)}. Nothing is converted again.`,
       sessions.active === 0
         ? `Owner-session credentials: ${sessions.revoked} stored, every one revoked and kept as history; none is accepted or issued again.`
         : `Owner-session credentials: ${sessions.active} active and ${sessions.revoked} revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again.`,
-      ACCOUNT_RECORD_GRANTS_NOTHING,
+      recordGrantsNothing,
     ];
   }
   return [
@@ -370,7 +400,7 @@ export function describeAccounts(_acts: readonly UpgradeAct[], review: AccountRe
     `Owner-session credentials: ${sessions.active} active and ${sessions.revoked} revoked before the plan. The authority reset revokes the active ones; every one stays as revoked history, and none is accepted or issued again: a former owner signs in as a human account through the authentication provider. No principal of kind owner remains.`,
     review.admin.decision === "grant"
       ? `The single active former owner ${ident(review.admin.accountId)} holds the installation admin grant this plan writes.`
-      : `No former owner holds admin after the upgrade (${review.admin.reason === "already_converted" ? "already converted" : NO_ADMIN[review.admin.reason]}). ${ACCOUNT_NO_ADMIN_GRANT}`,
+      : `No former owner holds admin after the upgrade (${review.admin.reason === "already_converted" ? "already converted" : NO_ADMIN[review.admin.reason]}). ${operatorAdmin ? ACCOUNT_FIRST_ADMIN_BY_OPERATOR : ACCOUNT_NO_ADMIN_GRANT}`,
     "The security fence's owner identity is recorded once from these IDs. The record never grants a right, and no later upgrade or quarantine grants one from it.",
   ];
 }
