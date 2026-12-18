@@ -1484,12 +1484,41 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
 
   // The session ends server-side: the next account read returns to sign-in with the session notice.
-  fixture.session = null;
-  await page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByText(en("account.sessionLost"))).toBeVisible();
-  await expect(page.locator("[data-account-row]")).toHaveCount(0);
-  expect(fixture.errors).toEqual([]);
+  // The session stays live, so no background read can end it first; the
+  // Accounts visit's own list read is held and is the only request answered 401.
+  const unauthenticated = publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null);
+  fixture.holds.add(LIST_PATH);
+  try {
+    mark = fixture.requests.length;
+    const [listRequest] = await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === LIST_PATH),
+      page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click(),
+    ]);
+    // Exactly this visit's read is held, and the account view is still signed in.
+    await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
+    expect(fixture.requests.slice(mark).filter(request => request.path === LIST_PATH).map(request => [request.method, request.authorization])).toEqual([["POST", null]]);
+    await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
+    await expect(page.getByText(en("accountAdmin.create.pending"))).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+    await expect(page.getByText(en("account.sessionLost"))).toHaveCount(0);
+
+    // Only now does the server refuse that held read; the observed answer is its own.
+    const [refused] = await Promise.all([
+      page.waitForResponse(response => response.request() === listRequest),
+      fixture.releaseHeld(LIST_PATH, unauthenticated),
+    ]);
+    expect(refused.status()).toBe(401);
+    expect(await refused.json()).toEqual(unauthenticated.json);
+    fixture.session = null;
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+    await expect(page.getByText(en("account.sessionLost"))).toBeVisible();
+    await expect(page.locator("[data-account-row]")).toHaveCount(0);
+    expect(since(mark, LIST_PATH)).toEqual([{}]);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
 });
 
 /** The installation dashboard with `/api/operations/account.*` answered by the fixture store. */
