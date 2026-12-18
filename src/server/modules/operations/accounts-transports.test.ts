@@ -297,34 +297,48 @@ describe("account operations in better-auth mode", () => {
     // Only the live operator may disable the last active admin; ada herself may not.
     expect(await w.post("api", "account.disable", { accountId: "ada" }, { cookie: ada }).reply).toMatchObject({ status: 409, body: { error: { reason: "last_admin", effect: "not_started" } } });
     expect(await w.post("unix", "account.disable", { accountId: "ada" }).reply).toMatchObject({ status: 200, body: { account: { accountId: "ada", status: "disabled" }, changed: true } });
+    // Every account operation with valid input; both mutations keyed: ada-1 is her retained create, ada-2 a fresh key.
     const attempts = [["account.list", {}, undefined], ["account.get", { accountId: "ada" }, undefined],
-      ["account.create", { kind: "human" }, "ada-1"], ["account.disable", { accountId: "ada" }, undefined]] as const;
-    // The store disabled ada and kept her admin grant row. The simulated provider keeps its sessions in memory, where the
-    // disable cannot reclaim them, so it still resolves her session as an active human.
-    expect(await w.all("SELECT status FROM remote_principals WHERE id='ada'")).toEqual([{ status: "disabled" }]);
+      ["account.create", { kind: "human" }, "ada-1"], ["account.disable", { accountId: "ada" }, "ada-2"]] as const;
+    // The schema stores the disabled account as `revoked`; the operator reads its public status as `disabled`.
+    expect(await w.all("SELECT kind,status FROM remote_principals WHERE id='ada'")).toEqual([{ kind: "human", status: "revoked" }]);
+    expect(await w.post("unix", "account.get", { accountId: "ada" }).reply).toMatchObject({ status: 200, body: { account: { accountId: "ada", kind: "human", status: "disabled" } } });
+    // A retained grant is not live authority: the disable kept her admin grant row, and the phases below show it grants nothing.
     expect(await w.all("SELECT role,scope_kind,project_id FROM account_grants WHERE account_id='ada'")).toEqual([{ role: "admin", scope_kind: "installation", project_id: null }]);
+    // Everything a refused request could have touched.
+    const durable = async () => ({ principals: await w.principals(), usage: await w.usage(), records: await w.f.records(),
+      grants: await w.all("SELECT account_id,role,scope_kind,project_id FROM account_grants ORDER BY rowid"),
+      audit: await w.all("SELECT id,event_type,actor,details_json FROM controller_audit_events ORDER BY id") });
+    const settled = await durable();
+    expect(settled.records).toEqual(["ada-1 account:ada completed", "op-1 operator completed"]);
+    // The simulated provider keeps its sessions in memory, where the disable cannot reclaim them, so it still resolves
+    // her session as an active human.
     const session = w.sessions.get(ada)!;
     expect(w.f.provider.store.currentSession("better-auth", session.sessionId)).toMatchObject({ principalId: "ada", principalKind: "human" });
-    // Her cookie still mints, and the real grants reader refuses the disabled account: forbidden, with no data and no replay of ada-1.
+    // Phase 1: her cookie still mints, and the real grants reader refuses the disabled account: forbidden, with no data,
+    // no replay of ada-1 and no record for ada-2.
     for (const [operation, input, key] of attempts) {
       const reply = await w.post("api", operation, input, { cookie: ada, ...(key ? { key } : {}) }).reply;
       expect(reply.status, operation).toBe(403);
       expect(reply.body, operation).toEqual(error("forbidden", 403, "permission_denied", "none", mutation(operation) ? "not_started" : null));
     }
-    expect(await w.f.records()).toEqual(["ada-1 account:ada completed", "op-1 operator completed"]);
-    // The provider then revokes the session, as the store's disable does with its native rows: the mint refuses it
-    // before any operation, read or replay.
+    expect(await durable()).toEqual(settled);
+    // Phase 2: the provider then revokes the session, as the store's disable does with its native rows: the mint refuses
+    // it before any operation, read or replay.
     w.f.provider.store.sessions.delete(session.sessionId);
     w.f.provider.store.evidenceRows.delete(session.sessionId);
     expect(w.f.provider.store.currentSession("better-auth", session.sessionId)).toBeNull();
-    const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
+    const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), query: vi.spyOn(w.runtime.runner, "queryRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
     for (const [operation, input, key] of attempts) {
       const reply = await w.post("api", operation, input, { cookie: ada, ...(key ? { key } : {}) }).reply;
-      expect(reply, operation).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } });
+      expect(reply.status, operation).toBe(401);
+      expect(reply.body, operation).toEqual(error("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
     }
-    expect(releases.read).not.toHaveBeenCalled(); expect(releases.mutation).not.toHaveBeenCalled();
-    expect(await w.f.records()).toEqual(["ada-1 account:ada completed", "op-1 operator completed"]);
-    expect((await w.principals()).filter(row => row.kind === "human")).toHaveLength(2);
+    expect(releases.read).not.toHaveBeenCalled(); expect(releases.query).not.toHaveBeenCalled(); expect(releases.mutation).not.toHaveBeenCalled();
+    expect(await durable()).toEqual(settled);
+    expect(settled.principals.filter(row => row.kind === "human")).toHaveLength(2);
+    // Live-operator control: the operator's own read is still answered.
+    expect((await w.post("unix", "account.list", {}).reply).status).toBe(200);
   });
 
   it("an agent: forbidden on the API, never listed on MCP, and a direct M† call is answered like an unknown tool without reaching the operation", async () => {

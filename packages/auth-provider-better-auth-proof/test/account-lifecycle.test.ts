@@ -290,8 +290,15 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     await f.enroll(second, email("second"));
     const member = f.browser();
     expect((await member.login(email("second"))).status).toBe(200);
-    expect((await member.operation("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: second } });
-    expect(await member.operation("account.list")).toMatchObject({ status: 403, body: { error: { category: "forbidden", reason: "permission_denied" } } });
+    // The member's session cookie, pinned: every later request of this account presents exactly this value as its
+    // Cookie header, whatever a later reply sets or clears in the jar (a refused login below may send a deletion).
+    const memberCookie = member.cookie();
+    expect(memberCookie).toMatch(/^__Secure-wtc\.session_token=[^;\s]+$/); expect(memberCookie).not.toBe(`${SESSION}unresolved`);
+    const asMember = (id: string, input: unknown = {}, key?: string) =>
+      member.send(`/api/operations/${id}`, input, { ...(key ? { "Idempotency-Key": key } : {}), Cookie: memberCookie }).reply;
+    // Positive control of the pinned header: the same request shape authenticates the live session.
+    expect((await asMember("session.describe")).body).toMatchObject({ actor: { kind: "human", accountId: second } });
+    expect(await asMember("account.list")).toMatchObject({ status: 403, body: { error: { category: "forbidden", reason: "permission_denied" } } });
     // The answer to a wrong password, for comparison with the disabled account's login below (another jar: no cookie is touched).
     const wrong = await f.browser().login(email("second"), "fixture-wrong-password-1");
     expect(wrong.status).toBe(401); expect(sessionSet(wrong)).toBeNull();
@@ -305,7 +312,7 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     const operations = f.operations(); if (!operations.supported) throw new Error("supported runtime required");
     const runner = operations.runner, readRelease = runner.readRelease.bind(runner), entered = gate(), release = gate();
     let held = false;
-    vi.spyOn(runner, "readRelease").mockImplementation(async (operation, context, input, options) => {
+    const readReleases = vi.spyOn(runner, "readRelease").mockImplementation(async (operation, context, input, options) => {
       if (!held && operation.id === "session.describe") {
         held = true;
         if (operation.kind === "stream") throw new Error("read required");
@@ -314,7 +321,7 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
       }
       return readRelease(operation, context, input, options);
     });
-    const pending = member.send();
+    const pending = member.send(operationRoute, {}, { Cookie: memberCookie });
     let disabled!: Reply;
     try {
       // Never wait on the barrier alone: a request that settles before the runner fails the test instead of hanging it.
@@ -331,16 +338,71 @@ describe("D3-1a: better-auth without an owner, accounts through account operatio
     expect(await admin.operation("account.disable", { accountId: second }, { "Idempotency-Key": "d3-1a-disable" })).toMatchObject({ status: 200, body: disabled.body });
     expect(f.rows("SELECT actor,json_extract(details_json,'$.accountId') account FROM controller_audit_events WHERE event_type='account.disabled'"))
       .toEqual([{ actor: former.principalId, account: second }]);
-    // The disabled account's cookie authenticates nothing (neither a read nor an account operation), and its login fails as a wrong password does.
-    expect(await member.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
-    expect(await member.operation("account.list")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
+    // The schema stores a disabled account as `revoked`; the public account status is `disabled`.
+    expect(f.rows("SELECT kind,status FROM remote_principals WHERE id=?", second)).toEqual([{ kind: "human", status: "revoked" }]);
+    // The disable removed the provider sessions of the account (the removed-session control).
+    const memberSessions = () => f.rows("SELECT count(*) n FROM authentication_ba_session s JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?", second);
+    expect(memberSessions()).toEqual([{ n: 0 }]);
+
+    // Everything a refused request could have touched: accounts, grants, credentials, mappings, sessions, idempotency records and audit.
+    const durable = () => ({
+      principals: f.rows("SELECT id,kind,status FROM remote_principals ORDER BY id"),
+      grants: f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants ORDER BY rowid"),
+      credentials: f.rows("SELECT id,principal_id,kind,status,revoked_at,last_used_at FROM principal_credentials ORDER BY id"),
+      mappings: f.rows("SELECT provider_id,subject,principal_id,status,revoked_at FROM authentication_provider_subjects ORDER BY provider_id,subject"),
+      sessions: f.rows("SELECT id FROM authentication_ba_session ORDER BY id"),
+      records: f.rows("SELECT idempotency_key,principal,state FROM operation_idempotency ORDER BY idempotency_key,principal"),
+      audit: f.rows("SELECT id,event_type,actor,details_json FROM controller_audit_events ORDER BY id"),
+    });
+    // The admin's retained records for both keys the disabled cookie presents below; none belongs to the disabled account.
+    expect(f.rows("SELECT idempotency_key,principal,state FROM operation_idempotency WHERE idempotency_key IN (?,?) ORDER BY idempotency_key", KEY, "d3-1a-disable")).toEqual([
+      { idempotency_key: "d3-1a-disable", principal: `account:${former.principalId}`, state: "completed" },
+      { idempotency_key: KEY, principal: `account:${former.principalId}`, state: "completed" },
+    ]);
+    expect(f.rows("SELECT count(*) n FROM operation_idempotency WHERE principal=?", `account:${second}`)).toEqual([{ n: 0 }]);
+    const releases = { read: readReleases, query: vi.spyOn(runner, "queryRelease"), mutation: vi.spyOn(runner, "mutationRelease") };
+    const released = () => ({ read: releases.read.mock.calls.length, query: releases.query.mock.calls.length, mutation: releases.mutation.mock.calls.length });
+    // Every account operation with valid input, the mutations with valid keys: the admin's retained keys (whose answers
+    // must not be released to another principal) and fresh ones (which must not create a record).
+    const attempts = [
+      ["session.describe", {}, undefined],
+      ["account.list", {}, undefined],
+      ["account.get", { accountId: second }, undefined],
+      ["account.create", { kind: "human" }, KEY],
+      ["account.disable", { accountId: second }, "d3-1a-disable"],
+      ["account.create", { kind: "agent" }, "d3-1a-disabled-create"],
+      ["account.disable", { accountId: former.principalId }, "d3-1a-disabled-disable"],
+    ] as const;
+    /** The disabled account's pinned cookie, resubmitted for every attempt: the exact unauthenticated refusal, no cookie set, nothing released or written. */
+    const refusedEverywhere = async () => {
+      const before = durable(), runs = released();
+      for (const [operation, input, key] of attempts) {
+        const reply = await asMember(operation, input, key);
+        expect(reply.status, operation).toBe(401);
+        expect(reply.body, operation).toEqual(refusal("invalid_credential"));
+        expect(reply.headers["set-cookie"], operation).toBeUndefined();
+      }
+      expect(released()).toEqual(runs);
+      expect(durable()).toEqual(before);
+    };
+    // The disabled account's cookie authenticates nothing: neither a read nor a keyed account mutation.
+    await refusedEverywhere();
+    // Its login fails as a wrong password does; whatever that reply does to the jar, the pinned cookie is presented again.
     const relogin = await member.login(email("second"));
     expect(relogin.status).toBe(401); expect(relogin.body).toEqual(wrong.body); expect(sessionSet(relogin)).toBeNull();
-    expect(await member.operation("session.describe")).toMatchObject({ status: 401, body: refusal("invalid_credential") });
-    expect(f.rows("SELECT count(*) n FROM authentication_ba_session s JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?", second)).toEqual([{ n: 0 }]);
-    // The admin keeps working; the disabled account stays a disabled human with its history.
-    expect((await admin.operation("account.get", { accountId: second })).body).toMatchObject({ account: { accountId: second, status: "disabled" } });
+    await refusedEverywhere();
+    expect(memberSessions()).toEqual([{ n: 0 }]);
+    // Live-admin control: the admin keeps working on the same listener and reads the account as `disabled`.
+    expect((await admin.operation("account.get", { accountId: second })).body).toMatchObject({ account: { accountId: second, kind: "human", status: "disabled" } });
+    const relisted = await admin.operation("account.list");
+    expect(relisted.status).toBe(200);
+    expect(relisted.body.items).toHaveLength(2);
+    expect(relisted.body.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ accountId: former.principalId, kind: "human", status: "active" }),
+      expect.objectContaining({ accountId: second, kind: "human", status: "disabled" }),
+    ]));
+    // The disabled account stays a disabled human with its history; the admin's grant is the only grant.
     expect(f.rows("SELECT count(*) n FROM remote_principals WHERE kind='owner'")).toEqual([{ n: 0 }]);
-    expect(count(f.paths.databasePath, "account_grants")).toBe(1);
+    expect(f.rows("SELECT account_id,role,scope_kind,project_id FROM account_grants")).toEqual([{ account_id: former.principalId, role: "admin", scope_kind: "installation", project_id: null }]);
   });
 });

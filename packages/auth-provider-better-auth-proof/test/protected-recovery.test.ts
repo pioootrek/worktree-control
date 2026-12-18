@@ -172,10 +172,16 @@ describe("protected real provider factor-loss recovery", () => {
     if (kind === "missing") principalId = "missing-principal";
     if (kind === "disabled") await f.run(() => disableSeededAccount(f.store, principalId));
     if (kind === "revoked-mapping") await sql(f, "UPDATE authentication_provider_subjects SET status='revoked', revoked_at=?", [new Date().toISOString()]);
-    // Schema 57 refuses any owner row, so a retired owner can neither be written nor recovered.
+    // A retired owner can neither be written nor recovered. The principal writer refuses the owner kind itself, before
+    // any statement reaches schema 57's owner guard, and writes nothing (no principal row, no audit row).
     if (kind === "retired-owner") {
       principalId = "second-owner";
-      await expect(f.run(() => f.store.savePrincipal({ id: principalId, kind: "owner", status: "active" }, "fixture"))).rejects.toThrow(/owner principals are retired/);
+      const unwritten = await snapshot(f);
+      const refused = await f.run(() => f.store.savePrincipal({ id: principalId, kind: "owner", status: "active" }, "fixture")).then(() => null, (error: unknown) => error);
+      expect(refused).toBeInstanceOf(Error);
+      expect((refused as Error).message).toBe("Owner principals are historical and cannot be written.");
+      expect(await select(f, "SELECT id FROM remote_principals WHERE id=?", [principalId])).toEqual([]);
+      expect(await snapshot(f)).toEqual(unwritten);
     }
     const before = await snapshot(f);
     await expect(f.runtime.recoverLocal({ principalId, newPassword: nextPassword, factors: "reset", actor: "local-cli" })).rejects.toBeDefined();
