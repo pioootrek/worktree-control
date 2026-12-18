@@ -12,7 +12,10 @@ if (!process.env.CADDY_BIN) {
   throw new Error("CADDY_BIN must point to the tested Caddy 2.11.3 binary.");
 }
 
+// The synthetic-membership fixture setup writes through source-owned stores; the controller and CLI under test
+// still execute the built artifacts.
 export default defineConfig({
+  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
     include: ["tests/https/**/*.test.ts"],
     fileParallelism: false,
