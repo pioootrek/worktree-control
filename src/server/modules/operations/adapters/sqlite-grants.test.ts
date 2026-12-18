@@ -105,7 +105,7 @@ describe("SQLite grants adapter: stored kinds", () => {
 
   it("cannot store an owner principal at the current schema, and an owner row a reader still answers fails closed with no authority", () => {
     const { store, grants } = accounts();
-    expect(() => store.saveRemotePrincipal({ id: "legacy-owner", kind: "owner", status: "active" }, "fixture")).toThrow(/owner principals are retired/);
+    expect(() => store.saveRemotePrincipal({ id: "legacy-owner", kind: "owner", status: "active" }, "fixture")).toThrow(new Error("Owner principals are historical and cannot be written."));
     expect(grants().accountKind(A("legacy-owner"))).toBeNull();
     // A database awaiting its upgrade could still answer an owner row with an installation admin grant: it is not a human.
     const legacy = sqliteGrants({ accountGrants: () => ({ kind: "owner", status: "active", grants: [{ role: "admin", scopeKind: "installation", projectId: null }] }) })();

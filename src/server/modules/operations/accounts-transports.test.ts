@@ -297,10 +297,28 @@ describe("account operations in better-auth mode", () => {
     // Only the live operator may disable the last active admin; ada herself may not.
     expect(await w.post("api", "account.disable", { accountId: "ada" }, { cookie: ada }).reply).toMatchObject({ status: 409, body: { error: { reason: "last_admin", effect: "not_started" } } });
     expect(await w.post("unix", "account.disable", { accountId: "ada" }).reply).toMatchObject({ status: 200, body: { account: { accountId: "ada", status: "disabled" }, changed: true } });
-    // The disabled account's session no longer verifies: the mint refuses it before any operation, read or replay.
+    const attempts = [["account.list", {}, undefined], ["account.get", { accountId: "ada" }, undefined],
+      ["account.create", { kind: "human" }, "ada-1"], ["account.disable", { accountId: "ada" }, undefined]] as const;
+    // The store disabled ada and kept her admin grant row. The simulated provider keeps its sessions in memory, where the
+    // disable cannot reclaim them, so it still resolves her session as an active human.
+    expect(await w.all("SELECT status FROM remote_principals WHERE id='ada'")).toEqual([{ status: "disabled" }]);
+    expect(await w.all("SELECT role,scope_kind,project_id FROM account_grants WHERE account_id='ada'")).toEqual([{ role: "admin", scope_kind: "installation", project_id: null }]);
+    const session = w.sessions.get(ada)!;
+    expect(w.f.provider.store.currentSession("better-auth", session.sessionId)).toMatchObject({ principalId: "ada", principalKind: "human" });
+    // Her cookie still mints, and the real grants reader refuses the disabled account: forbidden, with no data and no replay of ada-1.
+    for (const [operation, input, key] of attempts) {
+      const reply = await w.post("api", operation, input, { cookie: ada, ...(key ? { key } : {}) }).reply;
+      expect(reply.status, operation).toBe(403);
+      expect(reply.body, operation).toEqual(error("forbidden", 403, "permission_denied", "none", mutation(operation) ? "not_started" : null));
+    }
+    expect(await w.f.records()).toEqual(["ada-1 account:ada completed", "op-1 operator completed"]);
+    // The provider then revokes the session, as the store's disable does with its native rows: the mint refuses it
+    // before any operation, read or replay.
+    w.f.provider.store.sessions.delete(session.sessionId);
+    w.f.provider.store.evidenceRows.delete(session.sessionId);
+    expect(w.f.provider.store.currentSession("better-auth", session.sessionId)).toBeNull();
     const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
-    for (const [operation, input, key] of [["account.list", {}, undefined], ["account.get", { accountId: "ada" }, undefined],
-      ["account.create", { kind: "human" }, "ada-1"], ["account.disable", { accountId: "ada" }, undefined]] as const) {
+    for (const [operation, input, key] of attempts) {
       const reply = await w.post("api", operation, input, { cookie: ada, ...(key ? { key } : {}) }).reply;
       expect(reply, operation).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } });
     }
