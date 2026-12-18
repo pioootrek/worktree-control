@@ -20,11 +20,11 @@ import { startControllerFixture, waitFor, type ControllerFixture } from "../supp
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
 const caddyBinary = process.env.CADDY_BIN!;
-const ownerPassword = "fixture-private-gui-owner-password-123";
+const maintainerPassword = "fixture-private-gui-maintainer-password-123";
 const readerPassword = "fixture-private-gui-reader-password-123";
 const operatorPassword = "fixture-private-gui-operator-password-123";
 const recoveredPassword = "fixture-private-gui-recovered-password-456";
-const ownerEmail = "owner@fixture.invalid";
+const maintainerEmail = "maintainer@fixture.invalid";
 const readerEmail = "reader@fixture.invalid";
 const operatorEmail = "operator@fixture.invalid";
 
@@ -170,7 +170,7 @@ describe("account GUI against the real controller over HTTPS", () => {
   let browser: Browser | null = null;
   let publicOrigin = "";
   let projectId = "";
-  let ownerId = "";
+  let maintainerId = "";
   let readerId = "";
   let operatorId = "";
   let knowledgeProjectId = "";
@@ -192,7 +192,7 @@ describe("account GUI against the real controller over HTTPS", () => {
 
     const publicPort = await freePort();
     publicOrigin = `https://switcher.localhost:${publicPort}`;
-    // Account mode requires --public-url, which the restart below adds; token mode
+    // Account mode requires --public-url, which the restarts below add; token mode
     // would reject local fixture requests once a public origin is configured.
     fixture = await startControllerFixture(1);
     projectId = fixture.projects[0]!.id;
@@ -202,27 +202,42 @@ describe("account GUI against the real controller over HTTPS", () => {
     });
 
     await cli(["auth", "provider", "configure", "--input-stdin"], { module: providerModule, origin: publicOrigin, signingSecret: { kind: "generate" } });
-    ownerId = ((await cli(["auth", "provider", "owner", "create"])).principal as { id: string }).id;
-    readerId = ((await cli(["auth", "provider", "human", "create"])).principal as { id: string }).id;
-    operatorId = ((await cli(["auth", "provider", "human", "create"])).principal as { id: string }).id;
+    knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", "Account knowledge"])).project as { id: string }).id;
+    // Provider readiness alone selects better-auth; a new boot activates it with no account yet.
+    expect(await cli(["auth", "mode", "set", "better-auth"])).toMatchObject({ configuredMode: "better-auth", restartRequired: true });
+    await fixture.restart(["--public-url", publicOrigin]);
+    expect(await cli(["auth", "status"])).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", restartRequired: false });
+    // The live local operator creates every human through the account operations: no owner, admin or role is implied.
+    const createHuman = async () => {
+      const { account } = await cli(["account", "create", "human"]) as { account: { accountId: string; kind: string; status: string; enrollment: string } };
+      expect(account).toMatchObject({ kind: "human", status: "active", enrollment: "absent" });
+      expect((await cli(["account", "get", account.accountId])).account).toMatchObject({ roles: { installation: [], projects: [] } });
+      return account.accountId;
+    };
+    maintainerId = await createHuman();
+    readerId = await createHuman();
+    operatorId = await createHuman();
+    const listed = await cli(["account", "list"]) as { items: Array<{ accountId: string; kind: string; status: string }>; nextCursor: string | null };
+    expect(listed.items.map(({ accountId, kind, status }) => ({ accountId, kind, status })).sort((a, b) => a.accountId.localeCompare(b.accountId)))
+      .toEqual([maintainerId, readerId, operatorId].sort((a, b) => a.localeCompare(b)).map(accountId => ({ accountId, kind: "human", status: "active" })));
+    expect(listed.nextCursor).toBeNull();
     const enrollment = join(directory, "enrollment.json");
-    for (const [id, email, password] of [[ownerId, ownerEmail, ownerPassword], [readerId, readerEmail, readerPassword], [operatorId, operatorEmail, operatorPassword]] as const) {
+    for (const [id, email, password] of [[maintainerId, maintainerEmail, maintainerPassword], [readerId, readerEmail, readerPassword], [operatorId, operatorEmail, operatorPassword]] as const) {
       await writeFile(enrollment, JSON.stringify({ email, name: email.split("@")[0], password }), { mode: 0o600 });
       expect(await cli(["auth", "provider", "enroll", "--principal-id", id, "--input-file", enrollment])).toMatchObject({ enrolled: true });
     }
-    // No default project access exists, including for an owner; each grant is explicit.
+    // No account has default project access; each grant is explicit.
     const operatorAll = { scope: { kind: "runtime-project", id: projectId }, role: "operator",
       permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 };
-    await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: ownerId, ...operatorAll });
+    await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: maintainerId, ...operatorAll });
     await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: operatorId, ...operatorAll, permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run"] });
     await cli(["auth", "provider", "runtime-access", "set", "--input-stdin"], { principalId: readerId, scope: operatorAll.scope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 });
-    knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", "Account knowledge"])).project as { id: string }).id;
-    // Knowledge memberships are human-only by contract; the owner can never hold one.
+    // Only the operator holds a knowledge membership.
     await cli(["auth", "provider", "knowledge-access", "set", "--input-stdin"], {
       principalId: operatorId, scope: { kind: "knowledge-project", id: knowledgeProjectId }, role: "operator",
       permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0,
     });
-    await cli(["auth", "mode", "set", "better-auth"]);
+    // The browser proofs start from a fresh boot of the provisioned installation.
     await fixture.restart(["--public-url", publicOrigin]);
 
     const ca = await createCertificateAuthority(directory);
@@ -262,16 +277,16 @@ describe("account GUI against the real controller over HTTPS", () => {
       await page.goto(publicOrigin);
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 
-      await signIn(page, ownerEmail, "wrong-password");
+      await signIn(page, maintainerEmail, "wrong-password");
       await pwExpect(page.getByText("Sign-in failed. Check the credentials and try again.")).toBeVisible();
 
-      await signIn(page, ownerEmail, ownerPassword);
+      await signIn(page, maintainerEmail, maintainerPassword);
       await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
       // The HttpOnly cookie is the sole authority: nothing is stored or put in the URL.
       expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
       expect(page.url()).not.toMatch(/token|password/i);
 
-      // Claim, control and test rights come from the backend actions, not the owner label.
+      // Claim, control and test rights come from the backend actions, not an account label.
       await page.getByLabel("Claim reason").fill("GUI HTTPS proof");
       await page.getByRole("button", { name: "Claim", exact: true }).click();
       await pwExpect(page.getByRole("button", { name: "Renew" })).toBeVisible();

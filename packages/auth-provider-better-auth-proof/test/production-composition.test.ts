@@ -15,7 +15,7 @@ import { EventStream } from "@/server/events";
 import { ControlService } from "@/server/control-service";
 import { ProcessManager } from "@/server/process-manager";
 import { Authenticator } from "./factor-fixture";
-import { count, PROVIDER_ENTRY } from "./fixture";
+import { count, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { seedHuman } from "./account-seeds";
 
 const closes: Array<() => Promise<void> | void> = [];
@@ -84,13 +84,27 @@ async function fixture(enrolled = true) {
 }
 
 describe("actual controller production account composition", () => {
-  it("does not mistake a surviving mapping for native enrollment after quarantine or account loss", async () => {
-    const f = await fixture();
+  it("keeps a healthy provider ready when a surviving mapping lost its native password, and never signs that mapping in (D3-1a)", async () => {
+    const f = await fixture(); if (!f.call) throw new Error("Missing public composition");
     const storage = f.store.authenticationProviderStorage(), connection = storage.createProviderConnection();
     try { await storage.borrow(async () => { connection.prepare("UPDATE authentication_ba_account SET password=NULL").run([]); }); }
     finally { connection.close(); }
-    await expect(f.authentication.prepareAccountMode()).rejects.toThrow("unavailable");
-    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: false });
+    // Readiness is the provider's own (configuration, runtime, storage): no account, enrollment or password is part of it.
+    await expect(f.authentication.prepareAccountMode()).resolves.toBeUndefined();
+    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: true });
+    expect((await f.call("/api/auth/status")).body).toEqual({ mode: "better-auth", loginAvailable: true });
+    const path = join(f.root, "state.sqlite3"), tables = ["account_grants", "principal_credentials", "authentication_ba_session", "authentication_provider_subjects"];
+    const before = tables.map(table => count(path, table));
+    // The mapping without a native password is not a credential: sign-in is denied with no cookie, session or role.
+    const denied = await f.call("/api/auth/sign-in/email", { email, password });
+    expect(denied.status).toBe(401); expect(f.cookie!.size).toBe(0);
+    for (const line of (denied.headers.get("set-cookie") ?? []) as string[]) expect(line, "A refusal may only clear a cookie.").toMatch(/Max-Age=0/i);
+    expect(JSON.stringify(denied.body)).not.toContain(humanId);
+    const session = await f.call("/api/auth/get-session");
+    expect(session.body).toMatchObject({ authenticated: false }); expect(JSON.stringify(session.body)).not.toContain(humanId);
+    expect((await f.call("/api/dashboard", {})).status).toBe(401);
+    expect(tables.map(table => count(path, table))).toEqual(before);
+    expect(readCommitted(path, database => database.prepare("SELECT count(*) n FROM account_grants WHERE account_id=?").get(humanId))).toEqual({ n: 0 });
   });
   it("selects better-auth from provider readiness alone: no enrollment, owner or admin is needed and nothing is granted (D3-1a)", async () => {
     const f = await fixture(false);
