@@ -25,7 +25,11 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * established or resumed because the versioned owner reader refuses the
  * database (an owner ID it cannot read exactly, more than 64 owners, or a
  * continuity record that does not match); a reviewed migration comes first,
- * and inspecting, establishing or resuming again changes nothing.
+ * and inspecting, establishing or resuming again changes nothing. A database
+ * already at schema 57 whose record does not match may never reach that
+ * classification: opening it runs `validateDatabase`, whose `owner continuity`
+ * invariant refuses it first, so `upgrade inspect` fails with that error and
+ * `auth fence inspect` with `security_fence_pending`, neither naming this step.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
   | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure";
@@ -41,7 +45,9 @@ export const UNSUPPORTED_ACCOUNT_ID_NEXT_STEP: UpgradeNextStep = "resolve the un
 /**
  * The next step, from target 57, of a pre-fence or fenced database whose
  * owner identity the versioned owner reader refuses (`upgrade inspect` and
- * `apply`, `auth fence inspect`), after a reserved-operator collision.
+ * `apply`, `auth fence inspect`), after a reserved-operator collision. Only a
+ * database that opens is classified: at schema 57 a mismatched continuity
+ * record can stop the opening's validation before any of them runs.
  */
 export const OWNER_CONTINUITY_NEXT_STEP: UpgradeNextStep = "resolve the owner continuity failure";
 export type UpgradeErrorCode =

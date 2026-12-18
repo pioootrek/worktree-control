@@ -11,7 +11,10 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceOwnerContinuityError, securityFenceRoot } from "./security-fence";
+import { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceError, SecurityFenceOwnerContinuityError, securityFenceRoot } from "./security-fence";
+import { OwnedSqliteDatabase } from "./owned-database";
+import { validateDatabase } from "./database-validation";
+import { inspectSchema } from "./schema-inspection";
 import { establishSqliteSecurityFence, maintainSqliteSecurityFence } from "./security-maintenance";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeInspection } from "./upgrade-maintenance";
 import { upgradePlanHash, upgradePlanPath, type UpgradePlan } from "./upgrade-plan";
@@ -19,7 +22,7 @@ import { ACCOUNT_RECORD_GRANTS_NOTHING, CONVERT_OWNERS } from "./account-upgrade
 import { GRANT_ADMIN, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER } from "./authority-upgrade-acts";
 import { OWNER_CONTINUITY_NEXT_STEP, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP } from "./upgrade-contract";
 import { hash } from "./security-fence-record";
-import { readOwnerIdentity } from "./owner-continuity-migration";
+import { ownerContinuityFailure, ownerContinuityTriggers, readOwnerIdentity } from "./owner-continuity-migration";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { runSecurityFenceCommand } from "../../../cli/security-fence";
@@ -509,13 +512,20 @@ function rawWrite(paths: AppPaths, sql: string): void {
   const database = unmanagedFixtureDatabase(paths.databasePath);
   try { database.exec(sql); } finally { database.close(); }
 }
-/** The owner IDs as the historical reader (schema 49 to step 56) read them: as better-sqlite3 hands them back, in `ORDER BY id` order. */
+/**
+ * The owner IDs as the released reader (schema 49 to step 56) queried them: as better-sqlite3 hands them back, in
+ * `ORDER BY id` order, with no byte bound. Unlike that reader (`LIMIT 65`, refused above 64), it stops at no count.
+ */
 const historicalOwners = (database: Database.Database) => database.prepare("SELECT id FROM remote_principals WHERE kind='owner' ORDER BY id").pluck().all() as string[];
-/** The identity that reader bound: the ID of one owner, the digest of more. */
+/**
+ * The identity the released reader bound for up to 64 owners: the ID of one, the digest of more. For 65 it is only
+ * the digest a hand-written witness can carry: the released reader refused that count and never confirmed one.
+ */
 const historicalIdentity = (ids: readonly string[]) => ids.length > 1 ? hash(ids) : ids[0] ?? null;
 /**
  * The format-1 witness rewritten for the database's current checkpoint and
- * `owner`, as a build with the historical reader would have confirmed it.
+ * `owner`: for up to 64 owners as a build with the released reader would have
+ * confirmed it; for more, written by hand, since no released build confirms one.
  */
 function rewitness(paths: AppPaths, owner: string | null): void {
   const { payload } = JSON.parse(readFileSync(witnessFile(paths), "utf8")) as { payload: { format: number } & Record<string, unknown> };
@@ -560,7 +570,7 @@ async function largestRead(operation: () => unknown): Promise<{ largest: number;
 describe("owner IDs the fence's identity cannot read exactly", () => {
   const MEGABYTE = "replace(hex(zeroblob(500000)),'0','x')";
   const SIXTY_FOUR: Owner[] = Array.from({ length: 64 }, (_, index) => ({ id: `owner-${String(index).padStart(2, "0")}`, status: "active" }));
-  /** [name, the owners seeded, the SQL expression of the owner written outside the owner, the IDs the historical reader returns afterwards, the reader's bounded category] */
+  /** [name, the owners seeded, the SQL expression of the owner written outside the owner, the IDs the unbounded historical query returns afterwards, the reader's bounded category] */
   const CASES_OWNER: Array<[string, Owner[], string, string[], string]> = [
     ["an owner stored as the bytes 6f 80 beside owner-1", [{ id: "owner-1", status: "active" }], "CAST(X'6F80' AS TEXT)", ["owner-1", "o\uFFFD"], "owner_id"],
     ["the only owner, stored as the bytes 6f 80", [], "CAST(X'6F80' AS TEXT)", ["o\uFFFD"], "owner_id"],
@@ -580,7 +590,8 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).not.toHaveProperty("ownerContinuity");
     const planFile = upgradePlanPath(canonical(paths)), plan = readFileSync(planFile, "utf8");
 
-    // The owner written outside the owner, and the witness a build with the historical reader would have confirmed for it.
+    // The owner written outside the owner, and a witness naming it: the one a released build would have confirmed, or, for
+    // the sixty-fifth owner, which the released reader refused, a hand-written one no released build ever confirmed.
     rawWrite(paths, `INSERT INTO remote_principals(id,kind,status) VALUES(${expression},'owner','active')`);
     expect(raw(paths, historicalOwners)).toEqual(read);
     rewitness(paths, historicalIdentity(read));
@@ -653,6 +664,70 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     expect(await failure(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" }, HANDOFF))).toMatchObject({ code: "security_fence_operator_collision" });
     expect(calls.count).toBe(0);
     expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
+  }, CYCLE);
+});
+
+describe("a converted 57 whose continuity members no longer match the record", () => {
+  /** The refusal of the opening's own validation (`validateDatabase`), not a classification by either inspection. */
+  const INVARIANT = "SQLite application invariant failed (owner continuity); startup stopped.";
+  const triggers = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").all());
+  const thrown = (operation: () => unknown): unknown => { try { operation(); } catch (error) { return error; } return "admitted"; };
+
+  it("stops at the opening's application invariant before upgrade inspect or auth fence inspect classifies anything, and changes nothing", async () => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    write(paths, seed([{ id: "owner-1", status: "active" }, { id: "owner-2", status: "revoked" }]));
+    await upgrade(paths);
+    // The valid control: the converted database is current, its fence trusted, with no owner continuity category.
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "current" });
+    const trusted = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
+    expect(trusted).toMatchObject({ trusted: true, schemaVersion: 57 });
+    expect(trusted).not.toHaveProperty("ownerContinuity");
+    expect(identity(paths)).toBe(hash(["owner-1", "owner-2"]));
+    const schema = triggers(paths);
+
+    // One member removed past its guard, which is then recreated exactly: the record still counts two owners.
+    const guard = ownerContinuityTriggers.find(trigger => trigger.name === "owner_continuity_member_delete")!;
+    rawWrite(paths, `DROP TRIGGER ${guard.name}; DELETE FROM owner_continuity_members WHERE principal_id='owner-2'; ${guard.sql};`);
+    expect(continuity(paths)).toEqual({
+      record: [expect.objectContaining({ origin: "upgrade", owners: 2, identity: hash(["owner-1", "owner-2"]) })],
+      members: [{ principal_id: "owner-1", source_status: "active" }],
+    });
+    // Only the application invariant breaks: the triggers as the schema has them, the step recognised, the file intact, every foreign key valid.
+    expect(triggers(paths)).toEqual(schema);
+    expect(raw(paths, database => inspectSchema(database).version)).toBe(57);
+    expect(raw(paths, database => database.pragma("integrity_check", { simple: true }))).toBe("ok");
+    expect(raw(paths, database => database.prepare("PRAGMA foreign_key_check").all())).toEqual([]);
+    // The reader's classification would be `record`; validation refuses first, with the exact invariant.
+    expect(raw(paths, ownerContinuityFailure)).toBe("record");
+    const validated = raw(paths, database => thrown(() => validateDatabase(database, 57))) as Error;
+    expect(validated.constructor).toBe(Error);
+    expect(validated.message).toBe(INVARIANT);
+    // Both openings refuse with it: the upgrade's (inspection-only) and the fence maintenance's.
+    for (const options of [{ inspectOnly: true }, undefined]) {
+      const opened = await failure<Error>(() => new OwnedSqliteDatabase(paths.databasePath, false, 57, options));
+      expect(opened.constructor).toBe(Error);
+      expect(opened.message).toBe(INVARIANT);
+    }
+    // Taken after those read-only openings, which may leave an empty WAL.
+    const before = { evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), triggers: triggers(paths) };
+
+    // upgrade inspect: the opening's error as it is, with no state, next step, plan or `resolve the owner continuity failure`.
+    const inspected = await failure<Error>(() => inspectSqliteUpgrade(paths));
+    expect(inspected.constructor).toBe(Error);
+    expect(inspected.message).toBe(INVARIANT);
+    for (const key of ["code", "state", "nextStep", "committed", "plan", "planHash"]) expect(inspected).not.toHaveProperty(key);
+    // auth fence inspect: its maintenance reports any failure of its opening that is not the fence's own as
+    // `security_fence_pending`, so no status, witness phase or `ownerContinuity` category is reached.
+    const fenced = await failure<SecurityFenceError>(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF));
+    expect(fenced).toBeInstanceOf(SecurityFenceError);
+    expect(fenced).not.toBeInstanceOf(SecurityFenceOwnerContinuityError);
+    expect(fenced).toMatchObject({ name: "SecurityFenceError", code: "security_fence_pending", committed: false });
+    for (const key of ["ownerContinuity", "trusted", "preflight", "witness"]) expect(fenced).not.toHaveProperty(key);
+
+    // Nothing written: the database, its WAL, the witness, the plan file's absence, the rows and the triggers as they were, no backup.
+    expect(calls.count).toBe(0);
+    expect({ evidence: evidence(paths, calls), principals: principals(paths), continuity: continuity(paths), triggers: triggers(paths) }).toEqual(before);
   }, CYCLE);
 });
 
