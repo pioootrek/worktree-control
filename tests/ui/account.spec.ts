@@ -1700,6 +1700,9 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await expect(dialog.locator("[data-admin-role]")).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
+  // A human's sign-in is never set up or recovered here.
+  await expect(dialog.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
   // Token metadata is shown read-only: no issue, replacement or revocation here.
@@ -2439,4 +2442,440 @@ test("token issue: cancelling an unresolved attempt re-reads the token metadata,
   expect(await persistedText(page)).not.toContain(shown);
   expect(issueCalls(ops)).toHaveLength(2);
   expect(fixture.errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Provider sign-in (D3-1d): set up (`account.enroll`) or recover
+// (`account.recover`) the sign-in of a human account from its detail in the
+// account-mode Accounts view. The password is sent once and kept nowhere.
+// ---------------------------------------------------------------------------
+
+const ENROLL_PATH = "/api/operations/account.enroll";
+const providerCalls = (ops: AccountOperationsFixture, operation: "account.enroll" | "account.recover") => ops.calls.filter(call => call.operation === operation);
+const providerDialog = (page: Page) => page.locator("[data-provider-dialog]");
+/** Surrounding spaces are part of the password: they must reach the server untrimmed. */
+const PASSWORD = "  correct horse battery staple  ";
+const NEW_PASSWORD = "an0ther long passphrase";
+const field = (dialog: Locator, key: TranslationKey) => dialog.getByLabel(en(key), { exact: true });
+const enrollButton = (page: Page) => page.getByRole("button", { name: en("accountAdmin.provider.enroll"), exact: true });
+const recoverButton = (page: Page) => page.getByRole("button", { name: en("accountAdmin.provider.recover"), exact: true });
+
+async function openHuman(page: Page, id: string) {
+  await row(page, id).click();
+  await expect(detailHeading(page, id)).toBeFocused();
+}
+async function fillEnrollment(dialog: Locator, values: { email: string; name: string; password: string }) {
+  await field(dialog, "accountAdmin.provider.email").fill(values.email);
+  await field(dialog, "accountAdmin.provider.name").fill(values.name);
+  await field(dialog, "accountAdmin.provider.password").fill(values.password);
+  await field(dialog, "accountAdmin.provider.repeat").fill(values.password);
+}
+async function fillRecovery(dialog: Locator, password: string) {
+  await field(dialog, "accountAdmin.provider.newPassword").fill(password);
+  await field(dialog, "accountAdmin.provider.repeat").fill(password);
+}
+
+test("sign-in setup: only an active human without a sign-in offers it; the email is normalized and the password sent untrimmed, once, and kept nowhere", async ({ page }) => {
+  const logs: string[] = [];
+  page.on("console", message => logs.push(message.text()));
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  ops.accounts.set("user-02", { ...ops.accounts.get("user-02")!, status: "disabled" });
+  ops.accounts.set("user-03", { ...ops.accounts.get("user-03")!, enrollment: "revoked" });
+  await expect(rows(page)).toHaveCount(20);
+
+  // An agent has no sign-in section; a disabled human and a revoked sign-in say why nothing is offered.
+  await openHuman(page, "agent-ci");
+  await expect(page.locator("[data-provider-credential]")).toHaveCount(0);
+  await openHuman(page, "user-02");
+  await expect(page.locator('[data-provider-note="disabled"]')).toHaveText(en("accountAdmin.provider.disabledNote"));
+  await expect(page.locator("[data-provider-open]")).toHaveCount(0);
+  await openHuman(page, "user-03");
+  await expect(page.locator('[data-provider-note="revoked"]')).toHaveText(en("accountAdmin.provider.revokedNote"));
+  await expect(page.locator("[data-provider-open]")).toHaveCount(0);
+  await openHuman(page, "user-01");
+  await expect(page.locator("[data-provider-open]")).toHaveAttribute("data-provider-open", "recover");
+  await expect(enrollButton(page)).toHaveCount(0);
+
+  await openHuman(page, "human-reader");
+  const detail = page.locator('[data-account-detail="human-reader"]');
+  await expect(detail).toContainText(en("accountAdmin.enrollment.absent"));
+  await expect(recoverButton(page)).toHaveCount(0);
+  await enrollButton(page).click();
+  const dialog = providerDialog(page);
+  await expect(dialog).toHaveAttribute("data-provider-dialog", "enroll");
+  await expect(dialog.getByRole("heading", { name: en("accountAdmin.provider.enrollTitle") })).toBeVisible();
+  await expect(dialog).toContainText(en("accountAdmin.provider.enrollDescription"));
+  await expect(dialog.locator("[data-provider-target]")).toHaveText("human-reader");
+  const email = field(dialog, "accountAdmin.provider.email");
+  const name = field(dialog, "accountAdmin.provider.name");
+  const password = field(dialog, "accountAdmin.provider.password");
+  const repeat = field(dialog, "accountAdmin.provider.repeat");
+  await expect(email).toBeFocused();
+  const submit = dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true });
+
+  // Nothing is sent until every field holds: each problem is named in words and focus goes to the first.
+  await submit.click();
+  await expect(dialog.locator('[data-provider-problem="email"]')).toHaveText(en("accountAdmin.provider.problem.emailRequired"));
+  await expect(dialog.locator('[data-provider-problem="name"]')).toHaveText(en("accountAdmin.provider.problem.nameRequired"));
+  await expect(dialog.locator('[data-provider-problem="password"]')).toHaveText(en("accountAdmin.provider.problem.passwordShort", { min: 12 }));
+  await expect(email).toBeFocused();
+  await expect(email).toHaveAttribute("aria-invalid", "true");
+  await email.fill("ada lovelace@example.test");
+  await expect(dialog.locator('[data-provider-problem="email"]')).toHaveText(en("accountAdmin.provider.problem.emailFormat"));
+  await email.fill("  Ada.Lovelace@Example.TEST ");
+  await name.fill("  Ada Lovelace  ");
+  await password.fill(PASSWORD);
+  // Differing only in the surrounding spaces is a different password.
+  await repeat.fill(PASSWORD.trim());
+  await submit.click();
+  await expect(dialog.locator('[data-provider-problem="repeat"]')).toHaveText(en("accountAdmin.provider.problem.repeatMismatch"));
+  await expect(repeat).toBeFocused();
+  await repeat.fill(PASSWORD);
+  await expect(dialog.locator("[data-provider-problem]")).toHaveCount(0);
+  expect(providerCalls(ops, "account.enroll")).toHaveLength(0);
+
+  // The passwords stay masked until the user asks to see them; no field is named or offered to autofill.
+  const reveal = dialog.getByRole("button", { name: en("accountAdmin.provider.reveal"), exact: true });
+  await expect(password).toHaveAttribute("type", "password");
+  await expect(reveal).toHaveAttribute("aria-pressed", "false");
+  await reveal.click();
+  await expect(reveal).toHaveAttribute("aria-pressed", "true");
+  await expect(password).toHaveAttribute("type", "text");
+  await expect(repeat).toHaveAttribute("type", "text");
+  await reveal.click();
+  await expect(password).toHaveAttribute("type", "password");
+  await expect(repeat).toHaveAttribute("type", "password");
+  for (const input of [email, name, password, repeat]) {
+    await expect(input).toHaveAttribute("autocomplete", "off");
+    expect(await input.getAttribute("name")).toBeNull();
+  }
+
+  const before = await persistedText(page);
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.provider.enrolled", { id: "human-reader" }));
+  // The same control now offers recovery and has focus back; the re-read shows the sign-in.
+  await expect(recoverButton(page)).toBeFocused();
+  await expect(detail).toContainText(en("accountAdmin.enrollment.active"));
+  const [call] = providerCalls(ops, "account.enroll");
+  expect(call!.body).toEqual({ accountId: "human-reader", email: "ada.lovelace@example.test", name: "Ada Lovelace", password: PASSWORD });
+  expect(call!.key).toMatch(UUID);
+  expect(ops.providerChanges).toEqual([{ operation: "account.enroll", accountId: "human-reader", factors: null, revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+  // Sent in that one body only: not in the notice, the page, the URL, storage, history, the console or the retained receipt.
+  expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(PASSWORD.trim()))).toHaveLength(1);
+  expect(await persistedText(page)).toBe(before);
+  expect(await pageText(page)).not.toContain(PASSWORD.trim());
+  expect(logs.join("\n")).not.toContain(PASSWORD.trim());
+  expect(JSON.stringify([...ops.retained.values()])).not.toContain(PASSWORD.trim());
+  for (const entry of ops.calls) expect(entry).toMatchObject({ authorization: null, productToken: null });
+
+  // Polish labels.
+  await page.getByRole("button", { name: en("language.label") }).click();
+  await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.provider.recover"), exact: true })).toBeVisible();
+  await expect(page.locator("[data-provider-credential]")).toContainText(translate("pl", "accountAdmin.provider.heading"));
+  expect(fixture.errors).toEqual([]);
+});
+
+test("password recovery keeps the factors unless removing them is confirmed by the account ID; refusals before any effect change nothing", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, "user-01");
+  const dialog = providerDialog(page);
+  const preserve = dialog.getByRole("radio", { name: en("accountAdmin.provider.factors.preserve") });
+  const reset = dialog.getByRole("radio", { name: en("accountAdmin.provider.factors.reset") });
+  const recoverSubmit = dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true });
+
+  // The default keeps the verification code and passkeys, and says so in the request.
+  await recoverButton(page).click();
+  await expect(dialog).toHaveAttribute("data-provider-dialog", "recover");
+  await expect(field(dialog, "accountAdmin.provider.newPassword")).toBeFocused();
+  await expect(dialog.locator("[data-provider-self]")).toHaveCount(0);
+  await expect(preserve).toBeChecked();
+  await expect(dialog.locator("[data-provider-reset]")).toHaveCount(0);
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await recoverSubmit.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.provider.recovered", { id: "user-01" }));
+  await expect(recoverButton(page)).toBeFocused();
+  expect(providerCalls(ops, "account.recover").map(call => call.body)).toEqual([{ accountId: "user-01", newPassword: NEW_PASSWORD, factors: "preserve" }]);
+
+  // Removing them is destructive: the dialog says so and needs the exact account ID typed.
+  await recoverButton(page).click();
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await reset.check();
+  await expect(dialog.locator("[data-provider-reset]")).toContainText(en("accountAdmin.provider.resetWarning"));
+  const resetSubmit = dialog.getByRole("button", { name: en("accountAdmin.provider.resetSubmit"), exact: true });
+  await expect(resetSubmit).toBeDisabled();
+  const confirm = field(dialog, "accountAdmin.provider.resetConfirm");
+  await confirm.fill("user-1");
+  await expect(resetSubmit).toBeDisabled();
+  // Choosing to keep them forgets the confirmation.
+  await preserve.check();
+  await expect(dialog.locator("[data-provider-reset]")).toHaveCount(0);
+  await reset.check();
+  await expect(confirm).toHaveValue("");
+  await confirm.fill("user-01");
+  await expect(resetSubmit).toBeEnabled();
+  await resetSubmit.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.provider.recoveredReset", { id: "user-01" }));
+  const recovers = providerCalls(ops, "account.recover");
+  expect(recovers.at(-1)!.body).toEqual({ accountId: "user-01", newPassword: NEW_PASSWORD, factors: "reset" });
+  expect(ops.providerChanges.map(change => change.factors)).toEqual(["preserve", "reset"]);
+  // Two intents, two keys.
+  expect(new Set(recovers.map(entry => entry.key)).size).toBe(2);
+
+  // The provider cannot set passwords here: refused before any effect, in words, with nothing to retry.
+  ops.recoveryAvailable = false;
+  await recoverButton(page).click();
+  await expect(notice(page)).toHaveCount(0);
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await recoverSubmit.click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.error.recoveryUnavailable"));
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame") })).toHaveCount(0);
+  await expect(recoverSubmit).toBeEnabled();
+  expect(ops.providerChanges).toHaveLength(2);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(recoverButton(page)).toBeFocused();
+  ops.recoveryAvailable = true;
+
+  // An email another account uses is refused on that field; editing it is a new request with a new key.
+  await openHuman(page, "human-reader");
+  await enrollButton(page).click();
+  const email = field(dialog, "accountAdmin.provider.email");
+  await fillEnrollment(dialog, { email: "USER-01@example.test", name: "Reader", password: PASSWORD });
+  const enrollSubmit = dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true });
+  await enrollSubmit.click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.provider.error.emailInUse"));
+  await expect(email).toHaveAttribute("aria-invalid", "true");
+  await email.fill("reader@example.test");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(email).not.toHaveAttribute("aria-invalid", "true");
+  await enrollSubmit.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.provider.enrolled", { id: "human-reader" }));
+  const enrolls = providerCalls(ops, "account.enroll");
+  expect(enrolls.map(entry => entry.body.email)).toEqual(["user-01@example.test", "reader@example.test"]);
+  expect(enrolls[0]!.key).not.toBe(enrolls[1]!.key);
+  expect(ops.emails.get("human-reader")).toBe("reader@example.test");
+
+  // A login older than ten minutes: guidance to sign in again, nothing changed.
+  ops.loginStale = true;
+  await recoverButton(page).click();
+  await fillRecovery(dialog, NEW_PASSWORD);
+  await recoverSubmit.click();
+  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.loginStale"));
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.reauthenticate") })).toBeVisible();
+  expect(ops.providerChanges).toHaveLength(3);
+  ops.loginStale = false;
+  await page.keyboard.press("Escape");
+  await expect(recoverButton(page)).toBeFocused();
+  for (const entry of ops.calls) expect(entry).toMatchObject({ authorization: null, productToken: null });
+  expect(fixture.errors).toEqual([]);
+});
+
+for (const answer of ["receipt", "refusal stating the commit"] as const) {
+  test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    // The provider ends the sessions of the recovered account.
+    ops.onRecovered = accountId => { if (accountId === fixture.session?.principal.id) fixture.session = null; };
+    if (answer !== "receipt") {
+      ops.override = call => {
+        if (call.operation !== "account.recover") return null;
+        ops.override = null;
+        const committed = answerAccountOperation(ops, call);
+        expect(committed).toMatchObject({ status: 200 });
+        // The release finds the session gone: the refusal states that the change was made.
+        return publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed");
+      };
+    }
+    await expect(rows(page)).toHaveCount(20);
+    await openHuman(page, SELF_ID);
+    await expect(page.locator("[data-provider-credential]")).toContainText(en("accountAdmin.provider.selfRecoverHelp"));
+    await recoverButton(page).click();
+    const dialog = providerDialog(page);
+    await expect(dialog.locator("[data-provider-self]")).toHaveText(en("accountAdmin.provider.self"));
+    // One's own new password may go to a password manager.
+    await expect(field(dialog, "accountAdmin.provider.newPassword")).toHaveAttribute("autocomplete", "new-password");
+    await fillRecovery(dialog, NEW_PASSWORD);
+    await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+    await expect(dialog).toHaveCount(0);
+    expect(ops.providerChanges).toEqual([{ operation: "account.recover", accountId: SELF_ID, factors: "preserve", revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+    // Sent once (the override replays nothing), and kept nowhere.
+    expect(fixture.requests.filter(request => request.path === "/api/operations/account.recover")).toHaveLength(1);
+    expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+    expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("sign-in setup: a lost answer is retried with the same key and exact request only on request; an edit is a new request; a forgotten outcome offers no retry", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  await openHuman(page, "human-reader");
+  const dialog = providerDialog(page);
+  const attempt = dialog.getByRole("alert");
+  const retrySame = dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true });
+
+  // The enrollment commits and its answer is lost.
+  await enrollButton(page).click();
+  await fillEnrollment(dialog, { email: "Ada@Example.test", name: "Ada", password: PASSWORD });
+  ops.dropAnswers.add("account.enroll");
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true }).click();
+  await expect(attempt).toContainText(en("accountAdmin.provider.uncertain"));
+  // What a retry sends, without the password.
+  await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryEnroll", { email: "ada@example.test", name: "Ada" }));
+  await expect(dialog.locator("[data-provider-retry-request]")).not.toContainText(PASSWORD.trim());
+  await expect(notice(page)).toHaveCount(0);
+  expect(ops.providerChanges).toHaveLength(1);
+  expect(providerCalls(ops, "account.enroll")).toHaveLength(1);
+
+  // The explicit retry: the same key and body; the retained receipt answers it, so nothing is enrolled twice.
+  await retrySame.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(notice(page)).toHaveText(en("accountAdmin.provider.enrolled", { id: "human-reader" }));
+  const [first, retry] = providerCalls(ops, "account.enroll");
+  expect(retry!.key).toBe(first!.key);
+  expect(retry!.body).toEqual(first!.body);
+  expect(ops.providerChanges).toHaveLength(1);
+
+  // A recovery whose first delivery is still running: a retry would learn its outcome, but an edit is a new request with a new key.
+  await expect(recoverButton(page)).toBeFocused();
+  await recoverButton(page).click();
+  await fillRecovery(dialog, NEW_PASSWORD);
+  ops.inProgressAnswers.add("account.recover");
+  const recoverSubmit = dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true });
+  await recoverSubmit.click();
+  await expect(attempt).toContainText(en("accountAdmin.provider.inProgress"));
+  await expect(retrySame).toBeVisible();
+  await expect(dialog.locator("[data-provider-retry-request]")).toContainText(en("accountAdmin.provider.retryRecover.preserve"));
+  await field(dialog, "accountAdmin.provider.newPassword").fill(`${NEW_PASSWORD}!`);
+  await expect(dialog.locator("[data-provider-retry-request]")).toHaveCount(0);
+  await expect(retrySame).toHaveCount(0);
+  await expect(attempt).toHaveCount(0);
+  await field(dialog, "accountAdmin.provider.repeat").fill(`${NEW_PASSWORD}!`);
+  await recoverSubmit.click();
+  await expect(dialog).toHaveCount(0);
+  let recovers = providerCalls(ops, "account.recover");
+  expect(recovers.map(entry => entry.body.newPassword)).toEqual([NEW_PASSWORD, `${NEW_PASSWORD}!`]);
+  expect(recovers[1]!.key).not.toBe(recovers[0]!.key);
+
+  // The controller forgot how an attempt ended: no retry of that request is offered; Cancel takes focus and re-reads the account.
+  await recoverButton(page).click();
+  await fillRecovery(dialog, NEW_PASSWORD);
+  ops.dropAnswers.add("account.recover");
+  await recoverSubmit.click();
+  await expect(attempt).toContainText(en("accountAdmin.provider.uncertain"));
+  ops.override = call => (call.operation === "account.recover" && providerCalls(ops, "account.recover").length === 4
+    ? publicError("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown") : null);
+  await retrySame.click();
+  await expect(attempt).toContainText(en("accountAdmin.provider.previousUnknown"));
+  await expect(retrySame).toHaveCount(0);
+  await expect(recoverSubmit).toBeDisabled();
+  const cancel = dialog.getByRole("button", { name: en("common.cancel"), exact: true });
+  await expect(cancel).toBeFocused();
+  recovers = providerCalls(ops, "account.recover");
+  expect(recovers[3]!.key).toBe(recovers[2]!.key);
+  expect(recovers[3]!.body).toEqual(recovers[2]!.body);
+  ops.override = null;
+  const reads = detailReads(ops, "human-reader");
+  await cancel.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(recoverButton(page)).toBeFocused();
+  await expect.poll(() => detailReads(ops, "human-reader")).toBeGreaterThan(reads);
+  await expect(notice(page)).toHaveCount(0);
+  // Nothing was sent on its own.
+  expect(providerCalls(ops, "account.recover")).toHaveLength(4);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("sign-in setup: a refusal closes the dialog and discards a pending answer, a change refused at release is reported only as saved, and leaving the page drops typed passwords", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const self = ops.accounts.get(SELF_ID)!;
+  const denied = page.locator('[data-account-refusal="denied"]');
+  const dialog = providerDialog(page);
+  const enrollSubmit = dialog.getByRole("button", { name: en("accountAdmin.provider.enrollSubmit"), exact: true });
+  const readmit = async () => {
+    ops.accounts.set(SELF_ID, self);
+    await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await expect(savedBeforeLoss(page)).toHaveCount(0);
+    await openHuman(page, "human-reader");
+  };
+  try {
+    await expect(rows(page)).toHaveCount(20);
+    await openHuman(page, "human-reader");
+
+    // A read is pending, then an enrollment is sent and held; the read's refusal closes the dialog and its typed password.
+    const lists = () => fixture.requests.filter(request => request.path === LIST_PATH).length;
+    const listed = lists();
+    fixture.holds.add(LIST_PATH);
+    await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+    await expect.poll(lists).toBe(listed + 1);
+    ops.override = call => (call.operation === "account.enroll" ? "hold" : null);
+    await enrollButton(page).click();
+    await fillEnrollment(dialog, { email: "ada@example.test", name: "Ada", password: PASSWORD });
+    await enrollSubmit.click();
+    await expect.poll(() => providerCalls(ops, "account.enroll").length).toBe(1);
+    fixture.holds.delete(LIST_PATH);
+    await fixture.releaseHeld(LIST_PATH, forbidden());
+    await expect(denied).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    await expect(accountsFocus(page)).toBeFocused();
+    expect(await pageText(page)).not.toContain(PASSWORD.trim());
+
+    // Restart and open a new dialog; the enrollment sent before the refusal answers late: it is never applied.
+    ops.override = null;
+    await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+    await expect(rows(page)).toHaveCount(20);
+    await openHuman(page, "human-reader");
+    await enrollButton(page).click();
+    await expect(field(dialog, "accountAdmin.provider.email")).toHaveValue("");
+    await expect(field(dialog, "accountAdmin.provider.password")).toHaveValue("");
+    await fixture.releaseHeld(ENROLL_PATH, { status: 200, json: { accountId: "human-reader", revision: "f".repeat(32) } });
+    await expect(dialog).toBeVisible();
+    await expect(notice(page)).toHaveCount(0);
+    expect(ops.providerChanges).toHaveLength(0);
+
+    // The enrollment commits; before its release another administrator takes this account's role: reported only as saved.
+    await fillEnrollment(dialog, { email: "ada@example.test", name: "Ada", password: PASSWORD });
+    ops.beforeRelease = () => { ops.beforeRelease = null; ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } }); };
+    await enrollSubmit.click();
+    await expect(denied).toContainText(en("accountAdmin.refusal.denied"));
+    await expect(savedBeforeLoss(page)).toHaveText(en("accountRoles.savedBeforeLoss"));
+    await expect(accountsFocus(page)).toBeFocused();
+    await expect(page.getByText("human-reader")).toHaveCount(0);
+    await expect(page.getByText("ada@example.test")).toHaveCount(0);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
+    expect(ops.providerChanges.map(change => [change.operation, change.accountId])).toEqual([["account.enroll", "human-reader"]]);
+    expect(await pageText(page)).not.toContain(PASSWORD.trim());
+
+    // Leaving the page with typed passwords drops them with the dialog; coming back shows neither.
+    await readmit();
+    await recoverButton(page).click();
+    await fillRecovery(dialog, NEW_PASSWORD);
+    const address = page.url();
+    await page.goto("about:blank");
+    await page.goBack();
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+    expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
+    expect(providerCalls(ops, "account.recover")).toHaveLength(0);
+    for (const entry of ops.calls) expect(entry).toMatchObject({ authorization: null, productToken: null });
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
 });

@@ -1,12 +1,13 @@
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT, accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus,
-  isProjectRole, isRole, isRoleRevision, projectId as parseProjectId, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
-  type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
-  type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt, type AccountTokenRevokeInput,
-  type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId,
-  type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult,
-  type RoleListItem, type RoleListResult, type RoleRevision,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT,
+  accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus, isProjectRole, isRole, isRoleRevision,
+  projectId as parseProjectId, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
+  type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollInput, type AccountEnrollment, type AccountGetResult,
+  type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
+  type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
+  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
+  type ErrorCategory, type ProjectId, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
+  type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 
@@ -14,9 +15,10 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * The one typed browser client of the account and role administration
  * operations: `account.list`, `account.get`, `account.create`,
  * `account.disable` (D3-1a), `role.list`, `role.grant`, `role.revoke`,
- * `admin_role.grant`, `admin_role.revoke` (D3-1b; dispositions 3.11 and 4.8)
- * and `account.token_issue`, `account.token_revoke` (D3-1c; dispositions
- * 3.11 and 4.3).
+ * `admin_role.grant`, `admin_role.revoke` (D3-1b; dispositions 3.11 and 4.8),
+ * `account.token_issue`, `account.token_revoke` (D3-1c; dispositions
+ * 3.11 and 4.3) and `account.enroll`, `account.recover` (D3-1d; dispositions
+ * 3.11, 4.3 and 4.8).
  * Both the account-mode dashboard and the installation dashboard use it; it
  * is the only browser module that imports the operations contract.
  *
@@ -32,16 +34,21 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * An issued agent token is the only secret this client receives. It is
  * returned to the caller once, field-copied from a validated answer, and is
  * never placed in an error, a URL, a header or any storage here.
+ *
+ * A password is the only secret this client sends: in the JSON body of one
+ * `account.enroll` or `account.recover` request, exactly as the user typed it
+ * (never trimmed or normalized), and nowhere else. A validation error names
+ * the field, never its value; the answer is a receipt of IDs only.
  */
 
 export {
   ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT, projectRoles,
-  type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
-  type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt, type AccountTokenRevokeInput,
-  type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId,
-  type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult,
-  type RoleListItem, type RoleListResult, type RoleRevision,
+  type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollInput, type AccountEnrollment, type AccountGetResult,
+  type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
+  type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
+  type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
+  type ErrorCategory, type ProjectId, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
+  type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 };
 
 export type AccountAdminCredential =
@@ -51,7 +58,10 @@ export type AccountAdminCredential =
 
 export type AccountOperationId = "account.list" | "account.get" | "account.create" | "account.disable"
   | "role.list" | "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke"
-  | "account.token_issue" | "account.token_revoke";
+  | "account.token_issue" | "account.token_revoke" | "account.enroll" | "account.recover";
+
+/** Whether `account.recover` keeps the account's verification code and passkeys (the default) or removes them. */
+export type RecoveryFactors = NonNullable<AccountRecoverInput["factors"]>;
 
 const INSTALLATION_TOKEN = /^wsi_[A-Za-z0-9._~+/=-]{1,4096}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -64,6 +74,46 @@ const CANONICAL_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const LOCAL_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/** A deliberately simple address: one `@` with no whitespace on either side; the provider decides the rest. */
+const EMAIL = /^[^\s@]+@[^\s@]+$/;
+/** The provider revision of an enrollment or recovery receipt: 32 lowercase hexadecimal digits. */
+const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
+
+/** Most UTF-16 code units of an enrollment email or name, after trimming. */
+export const ENROLLMENT_TEXT_MAX = ACCOUNT_PROVIDER_TEXT_LENGTH;
+/** Fewest and most UTF-16 code units of a password, counted exactly as typed. */
+export const PASSWORD_MIN = ACCOUNT_PASSWORD_MIN_LENGTH;
+export const PASSWORD_MAX = ACCOUNT_PASSWORD_MAX_LENGTH;
+
+/** Why an enrollment email or name cannot be sent, judged on the value as it would be sent. */
+export type EnrollmentTextProblem = "required" | "length" | "control" | "format";
+/** Why a password cannot be sent. */
+export type PasswordProblem = "short" | "long" | "surrogate";
+
+/** The email as it is sent: trimmed and in lowercase. */
+export const enrollmentEmail = (value: string) => value.trim().toLowerCase();
+/** The name as it is sent: trimmed. */
+export const enrollmentName = (value: string) => value.trim();
+const textProblem = (value: string): EnrollmentTextProblem | null => {
+  if (!value) return "required";
+  if (value.length > ENROLLMENT_TEXT_MAX) return "length";
+  return CONTROL_CHARACTER.test(value) || LONE_SURROGATE.test(value) ? "control" : null;
+};
+/** Why the typed email cannot be sent, or null when its normalized form can. */
+export function emailProblem(typed: string): EnrollmentTextProblem | null {
+  const email = enrollmentEmail(typed);
+  return textProblem(email) ?? (EMAIL.test(email) ? null : "format");
+}
+/** Why the typed name cannot be sent, or null when its trimmed form can. */
+export function nameProblem(typed: string): EnrollmentTextProblem | null {
+  return textProblem(enrollmentName(typed));
+}
+/** Why a password cannot be sent, or null when it can. It is never trimmed: every code unit counts. */
+export function passwordProblem(password: string): PasswordProblem | null {
+  if (password.length < PASSWORD_MIN) return "short";
+  if (password.length > PASSWORD_MAX) return "long";
+  return LONE_SURROGATE.test(password) ? "surrogate" : null;
+}
 
 /** The label the server gives a token issued without one. */
 export const DEFAULT_TOKEN_LABEL = "Agent token";
@@ -345,6 +395,12 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
       const tokenId = typeof body.tokenId === "string" && TOKEN_ID.test(body.tokenId) ? body.tokenId : fail();
       return { accountId: brandedAccountId(body.accountId), tokenId, changed: bool(body.changed) } satisfies AccountTokenRevokeResult;
     }
+    case "account.enroll": case "account.recover": {
+      // A secret-safe receipt: the account and the provider revision, nothing else (never an email, name or password).
+      exactKeys(body, ["accountId", "revision"]);
+      const revision = typeof body.revision === "string" && PROVIDER_REVISION.test(body.revision) ? body.revision : fail();
+      return { accountId: brandedAccountId(body.accountId), revision } satisfies AccountProviderReceipt;
+    }
   }
 }
 
@@ -462,6 +518,19 @@ export function accountOperations(credential: AccountAdminCredential) {
      */
     retryTokenIssue: (input: AccountTokenIssueInput, key: string, signal?: AbortSignal) => issueToken(credential, input, key, signal, "retry"),
     revokeToken: (input: AccountTokenRevokeInput, key: string, signal?: AbortSignal) => revokeToken(credential, input, key, signal),
+    /**
+     * Set up the provider sign-in of a human account that has none. An explicit
+     * retry of an attempt whose outcome is unknown passes the exact input first
+     * sent under the same key.
+     */
+    enroll: (input: AccountEnrollInput, key: string, signal?: AbortSignal) => enroll(credential, input, key, signal),
+    /**
+     * Give an enrolled human account a new password, keeping (`preserve`, the
+     * server's default when `factors` is absent) or removing (`reset`) its
+     * verification code and passkeys. It does not re-enable a disabled
+     * account. Recovering the caller's own account ends the caller's session.
+     */
+    recover: (input: AccountRecoverInput, key: string, signal?: AbortSignal) => recover(credential, input, key, signal),
   };
 }
 
@@ -569,6 +638,38 @@ async function revokeToken(credential: AccountAdminCredential, input: AccountTok
     key, signal, matches: result => result.accountId === accountId && result.tokenId === tokenId,
   });
 }
+
+/**
+ * Enroll one human account. Only the four fields are sent: an email already
+ * normalized (`enrollmentEmail`) and valid, a name already trimmed and valid,
+ * and a valid password exactly as typed; anything else rejects with a
+ * TypeError, naming the field and never its value, before anything is sent.
+ * The receipt must name this account, else its effect is unknown.
+ */
+async function enroll(credential: AccountAdminCredential, input: AccountEnrollInput, key: string, signal?: AbortSignal) {
+  const accountId = checkedAccount(input.accountId);
+  const { email, name, password } = input;
+  if (typeof email !== "string" || email !== enrollmentEmail(email) || emailProblem(email)) throw new TypeError("Invalid enrollment email.");
+  if (typeof name !== "string" || name !== enrollmentName(name) || nameProblem(name)) throw new TypeError("Invalid enrollment name.");
+  if (typeof password !== "string" || passwordProblem(password)) throw new TypeError("Invalid password.");
+  const body: AccountEnrollInput = { accountId, email, name, password };
+  return send<AccountProviderReceipt>(credential, "account.enroll", body, { key, signal, matches: result => result.accountId === accountId });
+}
+
+/**
+ * Recover one enrolled human account with a new password. Only the given
+ * fields are sent: a valid password exactly as typed and, when given, the
+ * factor choice. The receipt must name this account, else its effect is
+ * unknown.
+ */
+async function recover(credential: AccountAdminCredential, input: AccountRecoverInput, key: string, signal?: AbortSignal) {
+  const accountId = checkedAccount(input.accountId);
+  const { newPassword, factors } = input;
+  if (typeof newPassword !== "string" || passwordProblem(newPassword)) throw new TypeError("Invalid password.");
+  if (factors !== undefined && factors !== "preserve" && factors !== "reset") throw new TypeError("Invalid factor choice.");
+  const body: AccountRecoverInput = { accountId, newPassword, ...(factors !== undefined ? { factors } : {}) };
+  return send<AccountProviderReceipt>(credential, "account.recover", body, { key, signal, matches: result => result.accountId === accountId });
+}
 export type AccountOperations = ReturnType<typeof accountOperations>;
 
 export const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
@@ -600,5 +701,24 @@ export const tookEffect = (cause: unknown) => isOperationError(cause) && (cause.
 export const isRevocableTokenId = (value: string) => TOKEN_ID.test(value);
 /** The named token is not one of this account's tokens (unknown, another account's, or not an agent token). */
 export const isTokenNotFound = (cause: unknown) => isOperationError(cause) && cause.reason === "token_not_found";
+/**
+ * The provider refused an enrollment or recovery before any effect, for a
+ * reason with its own wording; null for anything else, including the same
+ * reasons when the answer does not rule out an effect.
+ */
+export type ProviderRefusal = "invalid_email" | "invalid_name" | "invalid_password" | "invalid_factors" | "invalid_account_id"
+  | "account_not_found" | "invalid_account_kind" | "account_disabled" | "subject_conflict" | "email_in_use" | "not_linked"
+  | "provider_unavailable" | "recovery_unavailable";
+/** The status each reason is released with; the same reason under another status is not this refusal. */
+const PROVIDER_REFUSALS: Readonly<Record<ProviderRefusal, number>> = {
+  invalid_email: 400, invalid_name: 400, invalid_password: 400, invalid_factors: 400, invalid_account_id: 400, invalid_account_kind: 400,
+  account_not_found: 404, account_disabled: 409, subject_conflict: 409, email_in_use: 409, not_linked: 409,
+  provider_unavailable: 503, recovery_unavailable: 503,
+};
+export function providerRefusal(cause: unknown): ProviderRefusal | null {
+  if (!isOperationError(cause) || mayHaveTakenEffect(cause) || !Object.hasOwn(PROVIDER_REFUSALS, cause.reason)) return null;
+  const reason = cause.reason as ProviderRefusal;
+  return PROVIDER_REFUSALS[reason] === cause.status ? reason : null;
+}
 /** The same key is still running or its first attempt ended without a known outcome. */
 export const isRequestInProgress = (cause: unknown) => isOperationError(cause) && cause.reason === "request_in_progress";

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations,
-  deliversToken, installationCredential, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ENROLLMENT_TEXT_MAX, PASSWORD_MAX, PASSWORD_MIN,
+  ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations, deliversToken, emailProblem, enrollmentEmail, enrollmentName, installationCredential,
+  nameProblem, passwordProblem, providerRefusal, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
   isResourceHidden, isRevisionConflict, isRevocableTokenId, isSensitiveProjectRole, isTokenNotFound, isUnauthenticated, localInstant,
   mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
   type AccountId, type ProjectId,
@@ -807,5 +808,149 @@ describe("agent token client", () => {
     const lost = await failure(session().issueToken({ accountId: id("bot") }, "k"));
     expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(lost)).toBe(true);
+  });
+});
+
+describe("provider sign-in client", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+  const PASSWORD = "  correct horse battery staple  ";
+  const enrollment = { accountId: id("ada"), email: "ada@example.test", name: "Ada Lovelace", password: PASSWORD };
+  const receipt = { accountId: "ada", revision: REVISION };
+
+  it("normalizes the email and name as sent and judges them, and the password exactly as typed", () => {
+    expect([ENROLLMENT_TEXT_MAX, PASSWORD_MIN, PASSWORD_MAX]).toEqual([1024, 12, 256]);
+    expect(enrollmentEmail("  Ada.Lovelace@Example.TEST \t")).toBe("ada.lovelace@example.test");
+    expect(enrollmentName("  Ada Lovelace  ")).toBe("Ada Lovelace");
+    expect(emailProblem("  Ada@Example.test  ")).toBeNull();
+    expect(emailProblem("   ")).toBe("required");
+    for (const value of ["ada", "@example.test", "ada@", "ada lovelace@example.test", "a@b@c", "ada@exa mple"]) expect(emailProblem(value), value).toBe("format");
+    expect(emailProblem(`${"a".repeat(1012)}@example.test`)).toBe("length");
+    expect(emailProblem(` ${"a".repeat(1011)}@example.test `)).toBeNull();
+    expect(emailProblem("ada\u0007@example.test")).toBe("control");
+    expect(emailProblem("ada\ud800@example.test")).toBe("control");
+    expect(nameProblem("  Ada  ")).toBeNull();
+    expect(nameProblem(" \t ")).toBe("required");
+    expect(nameProblem("x".repeat(1025))).toBe("length");
+    expect(nameProblem("a\u0085b")).toBe("control");
+    expect(nameProblem("a\udc00b")).toBe("control");
+    // Never trimmed: surrounding spaces count, and an emoji is two code units.
+    expect(passwordProblem(" ".repeat(12))).toBeNull();
+    expect(passwordProblem("x".repeat(11))).toBe("short");
+    expect(passwordProblem(` ${"x".repeat(10)} `)).toBeNull();
+    expect(passwordProblem("😀".repeat(6))).toBeNull();
+    expect(passwordProblem("x".repeat(256))).toBeNull();
+    expect(passwordProblem("x".repeat(257))).toBe("long");
+    expect(passwordProblem(`${"x".repeat(12)}\ud800`)).toBe("surrogate");
+    // Control characters are the user's choice in a password.
+    expect(passwordProblem(`${"x".repeat(12)}\u0007`)).toBeNull();
+  });
+
+  it("enroll sends exactly the four fields under the intent key, the password untouched, and returns the receipt", async () => {
+    const fetch = stub(json(200, receipt));
+    await expect(session().enroll(enrollment, "k-enroll")).resolves.toEqual(receipt);
+    const { path, init, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/account.enroll");
+    expect(init.credentials).toBe("same-origin");
+    expect(headers.get("idempotency-key")).toBe("k-enroll");
+    expect(headers.get("authorization")).toBeNull();
+    expect(body).toEqual(enrollment);
+    expect(Object.keys(body as object)).toEqual(["accountId", "email", "name", "password"]);
+    // Extra input fields are never forwarded.
+    const second = stub(json(200, receipt));
+    const extra = { ...enrollment, factors: "reset", role: "admin" } as unknown as typeof enrollment;
+    await session().enroll(extra, "k");
+    expect(sent(second).body).toEqual(enrollment);
+  });
+
+  it("recover sends the new password and the factor choice only when given", async () => {
+    let fetch = stub(json(200, receipt));
+    await expect(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k-recover")).resolves.toEqual(receipt);
+    expect(sent(fetch).path).toBe("/api/operations/account.recover");
+    expect(sent(fetch).body).toEqual({ accountId: "ada", newPassword: PASSWORD });
+    for (const factors of ["preserve", "reset"] as const) {
+      fetch = stub(json(200, receipt));
+      await session().recover({ accountId: id("ada"), newPassword: PASSWORD, factors }, "k");
+      expect(sent(fetch).body).toEqual({ accountId: "ada", newPassword: PASSWORD, factors });
+    }
+  });
+
+  it("rejects invalid input before anything is sent, naming the field and never the secret", async () => {
+    const unsent = stub(json(200, receipt));
+    const enrolls = [
+      { ...enrollment, email: " ada@example.test" }, { ...enrollment, email: "Ada@example.test" }, { ...enrollment, email: "ada" },
+      { ...enrollment, name: " Ada" }, { ...enrollment, name: "" }, { ...enrollment, name: "a\u0000b" },
+      { ...enrollment, password: "short" }, { ...enrollment, password: `${"p".repeat(12)}\udfff` }, { ...enrollment, password: "x".repeat(257) },
+      { ...enrollment, accountId: id("bad id") },
+    ];
+    for (const input of enrolls) {
+      const cause = await failure(session().enroll(input, "k"));
+      expect(cause, JSON.stringify(input)).toBeInstanceOf(TypeError);
+      expect(String(cause)).not.toContain(input.password);
+    }
+    for (const input of [
+      { accountId: id("ada"), newPassword: "short" }, { accountId: id("ada"), newPassword: PASSWORD, factors: "keep" },
+      { accountId: id("bad id"), newPassword: PASSWORD },
+    ]) {
+      const cause = await failure(session().recover(input as Parameters<ReturnType<typeof session>["recover"]>[0], "k"));
+      expect(cause, JSON.stringify(input)).toBeInstanceOf(TypeError);
+      expect(String(cause)).not.toContain(PASSWORD);
+    }
+    await expect(session().enroll(enrollment, "bad key")).rejects.toThrow(TypeError);
+    expect(unsent).not.toHaveBeenCalled();
+  });
+
+  it("accepts only a strict receipt about the requested account: anything else is an unknown outcome without the password", async () => {
+    for (const answer of [
+      { ...receipt, extra: 1 }, { ...receipt, email: "ada@example.test" }, { accountId: "ada" }, { ...receipt, revision: REVISION.toUpperCase() },
+      { ...receipt, revision: REVISION.slice(1) }, { ...receipt, revision: 1 }, { ...receipt, accountId: "operator" }, [receipt],
+    ]) {
+      stub(json(200, answer));
+      const cause = await failure(session().enroll(enrollment, "k"));
+      expect(cause, JSON.stringify(answer)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", effect: "unknown" });
+      expect(JSON.stringify(cause) + String(cause)).not.toContain(PASSWORD.trim());
+    }
+    stub(json(200, { ...receipt, accountId: "other" }));
+    expect(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    // A lost answer may have taken effect: inspect before any retry, which reuses the key.
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
+    const lost = await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"));
+    expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
+    expect(mayHaveTakenEffect(lost)).toBe(true);
+    expect(providerRefusal(lost)).toBeNull();
+  });
+
+  it("classifies each released refusal before any effect, and nothing whose effect is not ruled out", async () => {
+    const refusals = [
+      ["invalid_request", 400, "invalid_email"], ["invalid_request", 400, "invalid_name"], ["invalid_request", 400, "invalid_password"],
+      ["invalid_request", 400, "invalid_factors"], ["invalid_request", 400, "invalid_account_id"], ["not_found", 404, "account_not_found"],
+      ["invalid_request", 400, "invalid_account_kind"], ["conflict", 409, "account_disabled"], ["conflict", 409, "subject_conflict"],
+      ["conflict", 409, "email_in_use"], ["conflict", 409, "not_linked"], ["unavailable", 503, "provider_unavailable"],
+      ["unavailable", 503, "recovery_unavailable"],
+    ] as const;
+    for (const [category, status, reason] of refusals) {
+      stub(json(status, error(category, status, reason, status === 503 ? "retry" : "none", "not_started")));
+      const cause = await failure(session().enroll(enrollment, "k"));
+      expect(cause).toBeInstanceOf(AccountOperationError);
+      expect(providerRefusal(cause), reason).toBe(reason);
+      expect(mayHaveTakenEffect(cause)).toBe(false);
+    }
+    // The same reason with an unknown effect, or under another status, is not that refusal.
+    stub(json(503, error("unavailable", 503, "provider_unavailable", "inspect_first", "unknown")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    stub(json(400, error("invalid_request", 400, "email_in_use", "none", "not_started")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    stub(json(409, error("conflict", 409, "request_in_progress", "none", "not_started")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    expect(providerRefusal(new TypeError("Invalid password."))).toBeNull();
+    // A self-recovery that ended this session before its answer: unauthenticated, with the committed effect stated.
+    stub(json(401, error("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed")));
+    const ended = await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"));
+    expect(isUnauthenticated(ended)).toBe(true);
+    expect(tookEffect(ended)).toBe(true);
+    stub(json(403, error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started")));
+    expect(isLoginStale(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k")))).toBe(true);
+    stub(json(403, error("forbidden", 403, "agent_not_allowed", "none", "not_started")));
+    expect(isForbidden(await failure(session().enroll(enrollment, "k")))).toBe(true);
   });
 });
