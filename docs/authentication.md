@@ -858,20 +858,23 @@ scheduled for D3-1b.
 
 The fence first checks whether the database still matches the recorded
 owners. An oversized or unreadable historical owner ID can stop the upgrade
-at this check, before an account report is available. If the next step is
-`resolve the owner continuity failure`, check `ownerContinuity.reason`
-in the output of `auth fence inspect`.
+at this check, before an account report is available. If inspection returns
+a pre-fence or fenced state with the next step `resolve the owner continuity
+failure`, look for `ownerContinuity.reason` in the output of
+`auth fence inspect`.
 
 - `owner_id` means the reader cannot recover an exact historical owner ID.
 - `owner_count` means the database has more than 64 owners.
 - `record` means the reader found inconsistent conversion data.
 
-After conversion at schema 57, a mismatch between the record and its
-members stops the database from opening. In this case `upgrade inspect`
-returns `upgrade_failed` and `auth fence inspect` returns
-`security_fence_pending`. Check the accompanying message for the owner
-continuity failure. Those codes can also indicate other problems.
-Neither command can return the normal inspection result in this case.
+After conversion at schema 57, the database cannot open if its conversion
+record is missing or inconsistent, or if an old owner session lacks a
+recorded revocation. No inspection result or reason field is available.
+`upgrade inspect` and `upgrade apply` return `upgrade_failed` with the next
+step `resolve the owner continuity failure`. The three `auth fence` commands
+(`inspect`, `establish` and `resume`) return `security_fence_pending`.
+Check the accompanying message for the owner continuity failure. Both
+codes can also indicate other problems.
 
 In all these cases, stop the upgrade.
 Both `auth fence establish` and `auth fence resume` need the same owner

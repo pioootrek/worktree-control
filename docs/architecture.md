@@ -1657,12 +1657,16 @@ failure before establishment or resume can proceed. Both commands use the
 same reader before publishing a witness. A reserved operator ID collision
 takes precedence. The `ownerContinuity.reason` field in `auth fence inspect`
 discloses only a category (`owner_id`, `owner_count` or `record`). This
-classification requires a successful read-only opening. At schema 57,
-`validateDatabase` checks the conversion record against its members during
-that opening. A mismatch fails the owner continuity invariant before either
-inspection command can classify the witness. The CLI reports the failure
-through its error response and directs the operator to preserve the evidence
-for review.
+classification requires a successful database opening. Upgrade inspection
+opens the database read-only. Fence maintenance takes ordinary ownership
+and may finish an interrupted restore before validation.
+
+At schema 57, `validateDatabase` checks the conversion record, its members
+and the revocation of old owner sessions. A failed check during opening
+stops the requested operation before it can classify the witness. The
+[CLI error](authentication.md#unsupported-account-ids) directs the operator
+to preserve the evidence for review. A failure during validation after a
+commit retains the operation's existing commit and uncertainty reporting.
 
 For target 57, in the `upgrade_needed` state, inspection and application
 check owner, human and agent IDs against the shared account ID grammar.
