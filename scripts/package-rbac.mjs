@@ -70,9 +70,20 @@ let controller, cleanupConfirmed = false;
 let native, operationsSdk, storedCredential;
 /** The email of the one enrolled human of the fixture: the converted former owner, or the fresh lane's operator-created human. */
 const HUMAN_EMAIL = "human@fixture.invalid";
+/** D3-1d: the human an administrator enrolls over the API, and the address of every refused enrollment. */
+const SECOND_EMAIL = "second@fixture.invalid", MATRIX_EMAIL = "refused@fixture.invalid";
+/** Addresses and names the fixture enrolls with: no retained record or audit row may hold one (the provider's own tables do). */
+const enrollmentNeedles = new Set([HUMAN_EMAIL, SECOND_EMAIL, MATRIX_EMAIL, "Fresh human", "Converted human", "Second human", "Refused enrollment"]);
 const secretValues = new Set();
-const password = `finite-${randomBytes(20).toString("hex")}`, replacement = `finite-${randomBytes(20).toString("hex")}`;
-secretValues.add(password); secretValues.add(replacement);
+/**
+ * D3-1d: every password this fixture sends (enrollment, recovery and the refusal matrices). None may reach CLI output,
+ * the controller's output, a retained record, an audit row, the database file, its WAL or a copy of it, or the report.
+ */
+const passwordNeedles = new Set();
+const fixturePassword = () => { const value = `finite-${randomBytes(20).toString("hex")}`; secretValues.add(value); passwordNeedles.add(value); return value; };
+const password = fixturePassword(), replacement = fixturePassword();
+/** The one human's current password: every recovery of that account changes it. */
+let humanPassword = password;
 const data = join(root, "data"), state = join(root, "state"), origin = "https://controller.test";
 let directoryArgs = ["--data-dir", data, "--state-dir", state];
 const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" };
@@ -130,7 +141,7 @@ async function command(cli, args, extra = {}, body) {
   child.stdin.on("error", () => {}); child.stdin.end(body === undefined ? undefined : JSON.stringify(body));
   const code = await new Promise((accept, reject) => { child.once("error", reject); child.once("close", code => { clearTimeout(timer); children.delete(child); accept(code); }); });
   assert(!forced, "Finite CLI duration/output bound exceeded.");
-  for (const secret of [password, replacement]) assert(!stdout.includes(secret) && !stderr.includes(secret), "Passwords must not appear in CLI output.");
+  for (const secret of passwordNeedles) assert(!stdout.includes(secret) && !stderr.includes(secret), "Passwords must not appear in CLI output.");
   return { code, stdout, stderr };
 }
 async function json(cli, args, extra, body) {
@@ -139,9 +150,9 @@ async function json(cli, args, extra, body) {
   assert.equal(result.code, 0, `Finite CLI failed (${code ?? "unclassified"}): ${args[0]} ${args[1] ?? ""}`);
   const value = JSON.parse(result.stdout); if (value.token) secretValues.add(value.token); return value;
 }
-/** A refused CLI call: exit code 1 and the JSON error body on the last line of stderr. */
-async function refusal(cli, args, extra) {
-  const result = await command(cli, args, extra);
+/** A refused CLI call: exit code 1 and the JSON error body on the last line of stderr. `body` is its standard input, if any. */
+async function refusal(cli, args, extra, body) {
+  const result = await command(cli, args, extra, body);
   assert.equal(result.code, 1, `Expected a refusal: ${args[0]} ${args[1] ?? ""}`);
   return JSON.parse(result.stderr.trim().split("\n").at(-1));
 }
@@ -150,8 +161,8 @@ async function refusal(cli, args, extra) {
  * product's SecurityFenceError message for exactly that code ("<code>: Use protected offline auth
  * fence inspect, ..."); outside `auth fence` the CLI prints fence refusals as that text, not JSON.
  */
-async function fenceRefusal(cli, args, code, extra) {
-  const result = await command(cli, args, extra);
+async function fenceRefusal(cli, args, code, extra, body) {
+  const result = await command(cli, args, extra, body);
   assert.equal(result.code, 1, `Expected a fence refusal: ${args[0]} ${args[1] ?? ""}`);
   const last = result.stderr.trim().split("\n").at(-1);
   assert(last.startsWith(`${code}: Use protected offline auth fence inspect`), `${args[0]} must be refused with ${code}`);
@@ -258,7 +269,7 @@ async function faultedCommand(fault, args) {
   const ended = await new Promise((accept, reject) => { child.once("error", reject); child.once("close", (code, signal) => accept({ code, signal })); });
   clearTimeout(timer); children.delete(child);
   assert(!forced, "The faulted command ended within its deadline.");
-  for (const secret of [password, replacement]) assert(!stdout.includes(secret) && !stderr.includes(secret));
+  for (const secret of passwordNeedles) assert(!stdout.includes(secret) && !stderr.includes(secret));
   return { ...ended, stdout, stderr };
 }
 let currentCli, currentRoot, endpoint, mcpURL, workerPort, workerCa, storedWorker;
@@ -277,6 +288,8 @@ let controllerOutputHolds = () => false;
  */
 const tokenNeedles = new Set();
 let controllerTokenLeak = false;
+/** D3-1d: whether any controller's output, scanned chunk by chunk, ever held a fixture password (see passwordNeedles). */
+let controllerPasswordLeak = false;
 /**
  * The real Git repositories of the fixture (set while seeding): the linked registration's repository (`main`) with one
  * linked worktree (`feature`, dirty), and the neighbouring registration's repository. After an upgrade `projectId` and
@@ -318,6 +331,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
       const scanned = tails[name].slice(-OUTPUT_CARRY) + chunk;
       tails[name] = (tails[name] + chunk).slice(-OUTPUT_WINDOW);
       for (const needle of tokenNeedles) if (scanned.includes(needle)) controllerTokenLeak = true;
+      for (const needle of passwordNeedles) if (scanned.includes(needle)) controllerPasswordLeak = true;
       for (const value of secretValues) if (scanned.includes(value)) credentialSeen = true;
     });
   }
@@ -492,14 +506,18 @@ async function operationWorker(mode, secret) {
     const cookie = await call(undefined, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookie.status, 401); assert.deepEqual(cookie.body, operationRefusal("provider_cookie_not_supported"));
     // D3-1a: the worker listener never serves an account operation, in any mode, keyed or not, even to a caller it accepts.
-    const before = accountState();
+    // D3-1d: nor enrollment or recovery, even with a valid password, and no refusal echoes one.
+    const before = accountState(), provider = providerState();
     for (const id of ACCOUNT_OPERATIONS) {
       for (const headers of isAccountMutation(id) ? [{}, { "Idempotency-Key": `installed-worker-account-${mode}` }] : [{}]) {
-        assert.deepEqual(await call(secret, headers, id, accountInputs(MISSING_ACCOUNT)[id]), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+        const reply = await call(secret, headers, id, accountInputs(MISSING_ACCOUNT)[id]);
+        assert.deepEqual(reply, { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
       }
     }
     assert.deepEqual(accountState(), before, `worker/${mode}: no account request was served`);
+    assert.deepEqual(providerState(), provider, `worker/${mode}: no enrollment or recovery was served`);
     accountEvidence.refusals.push({ surfaces: ["worker-tls"], mode, reason: "operation_not_found", written: false });
+    providerEvidence.refusals.push({ surfaces: ["worker-tls"], mode, reason: "operation_not_found", written: false });
     // D3-1b: nor a role operation.
     const roles = roleState();
     for (const id of ROLE_OPERATIONS) {
@@ -593,7 +611,7 @@ async function accountsOverMcp(mode, secret) {
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name, arguments: args } }) });
     return { status: response.status, body: await response.json() };
   };
-  const before = accountState();
+  const before = accountState(), provider = providerState();
   if (mode !== "better-auth") {
     for (const id of ACCOUNT_OPERATIONS) {
       const input = accountInputs(MISSING_ACCOUNT)[id];
@@ -602,8 +620,13 @@ async function accountsOverMcp(mode, secret) {
       if (isAccountMutation(id)) assert.deepEqual(mcpError((await rpc(MCP_TOOL(id), { ...input, idempotencyKey: `installed-mcp-account-${mode}` })).body), accountsNotEnabled(id), `mcp/${mode} keyed ${id}`);
     }
     assert.deepEqual(mcpError((await rpc("account_create", { kind: "robot" })).body), invalidAccountKind, `mcp/${mode}: the input refusal precedes the mode gate`);
+    // D3-1d: the password check of enrollment and recovery precedes the mode gate too.
+    assert.deepEqual(mcpError((await rpc("account_enroll", { ...accountInputs(MISSING_ACCOUNT)["account.enroll"], password: SHORT_PASSWORD })).body), invalidPassword, `mcp/${mode}: enroll input first`);
+    assert.deepEqual(mcpError((await rpc("account_recover", { accountId: MISSING_ACCOUNT, newPassword: SHORT_PASSWORD })).body), invalidPassword, `mcp/${mode}: recover input first`);
     assert.deepEqual(accountState(), before, `mcp/${mode}: the refused account calls wrote nothing`);
+    assert.deepEqual(providerState(), provider, `mcp/${mode}: the refused enrollment and recovery calls wrote nothing`);
     accountEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "installation", reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_account_kind", written: false });
+    providerEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "installation", reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_password", written: false });
     // D3-1b: the five role tools answer the same, after the input refusal.
     const roles = roleState();
     for (const id of ROLE_OPERATIONS) {
@@ -626,8 +649,10 @@ async function accountsOverMcp(mode, secret) {
     }
   }
   assert.deepEqual(accountState(), before, "mcp/better-auth: the hidden account and role tools wrote nothing");
+  assert.deepEqual(providerState(), provider, "mcp/better-auth: the hidden enrollment and recovery tools wrote nothing");
   assert.deepEqual(roleState(), roles, "mcp/better-auth: the hidden role tools wrote nothing");
   accountEvidence.agent.push({ surface: "mcp", catalogue: OPERATION_TOOLS.length, hiddenCalls: (ACCOUNT_OPERATIONS.length + ROLE_OPERATIONS.length) * 3, answer: "operation_not_found (identical to an unknown tool)", written: false });
+  providerEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "agent", hiddenTools: ["account_enroll", "account_recover"], answer: "operation_not_found (identical to an unknown tool)", written: false });
   roleEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "agent", hiddenTools: ROLE_TOOLS, answer: "operation_not_found (identical to an unknown tool)", written: false });
 }
 async function operationApi(mode, secret) {
@@ -651,15 +676,23 @@ async function operationApi(mode, secret) {
         ...(key ? { "Idempotency-Key": key } : {}), ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(input) });
       return { status: response.status, body: await response.json() };
     };
-    const before = accountState();
+    const before = accountState(), provider = providerState();
     for (const id of ACCOUNT_OPERATIONS) {
       const expected = mode === "better-auth" ? { status: 403, body: accountRefusal(id, "human_only", "forbidden", 403) } : { status: 503, body: accountsNotEnabled(id) };
       const input = accountInputs(MISSING_ACCOUNT)[id];
       assert.deepEqual(await account(id, input), expected, `api-bearer/${mode} ${id}`);
       if (isAccountMutation(id)) assert.deepEqual(await account(id, input, `installed-api-account-${mode}`), expected, `api-bearer/${mode} keyed ${id}`);
     }
-    if (mode !== "better-auth") assert.deepEqual(await account("account.create", { kind: "robot" }), { status: 400, body: invalidAccountKind });
+    if (mode !== "better-auth") {
+      assert.deepEqual(await account("account.create", { kind: "robot" }), { status: 400, body: invalidAccountKind });
+      // D3-1d: the password check of enrollment and recovery precedes the mode gate too.
+      assert.deepEqual(await account("account.enroll", { ...accountInputs(MISSING_ACCOUNT)["account.enroll"], password: SHORT_PASSWORD }), { status: 400, body: invalidPassword });
+      assert.deepEqual(await account("account.recover", { accountId: MISSING_ACCOUNT, newPassword: SHORT_PASSWORD }), { status: 400, body: invalidPassword });
+    }
     assert.deepEqual(accountState(), before, `api-bearer/${mode}: the refused account requests wrote nothing`);
+    assert.deepEqual(providerState(), provider, `api-bearer/${mode}: the refused enrollment and recovery requests wrote nothing`);
+    providerEvidence.refusals.push({ surfaces: ["api-bearer"], mode, actor: mode === "better-auth" ? "agent" : "installation",
+      reason: mode === "better-auth" ? "human_only" : "accounts_not_enabled", inputFirst: mode === "better-auth" ? null : "invalid_password", written: false });
     // D3-1b over the API bearer: the installation gets accounts_not_enabled outside better-auth mode (the input refusal
     // first); a zero-role better-auth agent is human_only on the installation role and cannot find a project to manage.
     const roles = roleState();
@@ -797,13 +830,18 @@ async function accountsAsHuman(browser, accountId) {
   const call = (id, input, key) => browser.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
   const before = accountState();
   if (!admin) {
+    // D3-1d: also enrollment and its own recovery, with a fresh login: the role is missing, not the freshness.
+    const provider = providerState();
     for (const id of ACCOUNT_OPERATIONS) {
       const input = accountInputs(accountId)[id], expected = { status: 403, body: accountRefusal(id, "permission_denied", "forbidden", 403) };
       assert.deepEqual(await call(id, input), expected, `api-cookie/better-auth no-role ${id}`);
       if (isAccountMutation(id)) assert.deepEqual(await call(id, input, `installed-cookie-account-no-role-${id}`), expected, `api-cookie/better-auth no-role keyed ${id}`);
     }
     assert.deepEqual(accountState(), before, "The no-role human's account requests wrote nothing.");
+    assert.deepEqual(providerState(), provider, "The no-role human's enrollment and recovery requests wrote nothing.");
+    assert.equal((await browser.call("/api/operations/session.describe", {})).status, 200, "The refused recovery of its own account did not end the session.");
     accountEvidence.human.push({ role: "none", lane: "fresh", reason: "permission_denied", operations: ACCOUNT_OPERATIONS.length, written: false });
+    providerEvidence.refusals.push({ surfaces: ["api-cookie"], mode: "better-auth", actor: "human without a role", reason: "permission_denied", sessionKept: true, written: false });
     return;
   }
   const listed = await call("account.list", {});
@@ -1068,17 +1106,21 @@ const installationMethod = mode => mode === "token" ? "installation_token" : "no
  * answer every valid request with unavailable/accounts_not_enabled after the input and key refusals. MCP lists the
  * account tools only to a full-authority caller (the installation in open and token mode).
  */
-const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "account.disable", "account.token_issue", "account.token_revoke"];
-/** D3-1c adds the two token tools, listed to full authority only (`M†`) like every account tool. */
-const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "account_token_issue", "account_token_revoke"];
+const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "account.disable", "account.enroll", "account.recover", "account.token_issue", "account.token_revoke"];
+/**
+ * D3-1c adds the two token tools and D3-1d the two provider tools (enrollment and recovery), each listed to full
+ * authority only (`M†`) like every account tool.
+ */
+const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke"];
 const OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-/** The full-authority catalogue: every operations tool in operation-ID order (16 tools). */
-const FULL_TOOLS = ["account_create", "account_disable", "account_get", "account_list", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-  "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
+/** The full-authority catalogue: every operations tool in operation-ID order (18 tools). */
+const FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
+  "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...OPERATION_TOOLS].sort(), FULL_TOOLS);
-/** The operations catalogue of one MCP caller in `mode`: 16 tools for the installation, 5 for a better-auth agent. */
+assert.equal(FULL_TOOLS.length, 18); assert.equal(OPERATION_TOOLS.length, 5);
+/** The operations catalogue of one MCP caller in `mode`: 18 tools for the installation, 5 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -1086,12 +1128,37 @@ const MISSING_ACCOUNT = "missing-account";
 const MISSING_TOKEN = "00000000-0000-4000-8000-000000000000";
 /** A token ID outside the lowercase grammar: fixed, with hexadecimal letters, so it is never a valid ID by chance. */
 const UPPERCASE_TOKEN = "ABCDEF01-2345-4678-89AB-CDEF01234567";
-/** One valid input of each account operation; `accountId` names the account of get, disable and the token operations. */
+/** The password of every refused enrollment and recovery of the denial matrices: valid, so only a gate can refuse it. */
+const matrixPassword = fixturePassword();
+/**
+ * One valid input of each account operation; `accountId` names the account of get, disable, the provider operations
+ * and the token operations.
+ */
 const accountInputs = accountId => ({ "account.list": {}, "account.get": { accountId }, "account.create": { kind: "agent" }, "account.disable": { accountId },
+  "account.enroll": { accountId, email: MATRIX_EMAIL, name: "Refused enrollment", password: matrixPassword }, "account.recover": { accountId, newPassword: matrixPassword },
   "account.token_issue": { accountId }, "account.token_revoke": { accountId, tokenId: MISSING_TOKEN } });
-const isAccountMutation = id => id === "account.create" || id === "account.disable" || id === "account.token_issue" || id === "account.token_revoke";
+const isProviderOperation = id => id === "account.enroll" || id === "account.recover";
+const isAccountMutation = id => id === "account.create" || id === "account.disable" || isProviderOperation(id) || id === "account.token_issue" || id === "account.token_revoke";
 /** The operation of one installed `account` CLI verb: `token-issue` is account.token_issue. */
 const cliAccountOperation = verb => `account.${verb.replace("-", "_")}`;
+/**
+ * D3-1d: the protected standard input of `account enroll|recover ID --input-stdin`: the operation input without
+ * `accountId`, which only the argument names.
+ */
+const providerBody = input => { const { accountId, ...body } = input; assert.equal(typeof accountId, "string"); return body; };
+/**
+ * The installed CLI arguments and standard input of `account enroll` and `account recover` on `accountId`, `extra`
+ * appended (a key): the provider rows of the refusal matrices of the connected and the offline CLI.
+ */
+const cliProviderMatrix = (accountId, extra = []) => [
+  [["enroll", accountId, "--input-stdin", ...extra], providerBody(accountInputs(accountId)["account.enroll"])],
+  [["recover", accountId, "--input-stdin", ...extra], providerBody(accountInputs(accountId)["account.recover"])],
+];
+/** The input refusal of a short password: the operation's own parse, before every gate, on every network and socket path. */
+const invalidPassword = mutationRefusal("invalid_password", "invalid_request", 400);
+/** The CLI's own refusal of protected input it does not send (a short password, or an `accountId` in the object). */
+const invalidProviderInput = mutationRefusal("invalid_input", "invalid_request", 400);
+const SHORT_PASSWORD = "too-short";
 /** A refusal of an account operation: a mutation's with effect not_started, a read's with effect null. */
 const accountRefusal = (id, reason, category, status, retry = "none") =>
   isAccountMutation(id) ? mutationRefusal(reason, category, status, retry) : operationRefusal(reason, category, status, retry);
@@ -1238,6 +1305,88 @@ async function assertNoTokenLeak(label) {
   assert(!controllerTokenLeak, `${label}: the controller wrote no delivered token`);
   for (const needle of tokenNeedles) assert(!controllerOutputHolds(needle), `${label}: the controller's output holds no delivered token`);
   tokenEvidence.leaks.push({ label, tokens: issuedTokens.length, places: ["state.sqlite3", "state.sqlite3-wal", "database copy", "operation_idempotency", "controller_audit_events", "controller output"], found: 0 });
+}
+/**
+ * D3-1d human enrollment and recovery on the installed package (dispositions 3.11, 4.3 and 4.8; rows 11.35 and 11.36).
+ * account.enroll and account.recover need installation accounts:manage and a fresh login (the local operator is
+ * exempt), are human-only, never on the worker listener, better-auth only (accounts_not_enabled otherwise, after the
+ * input and key refusals), retain their result and release, retain and replay exactly the receipt
+ * `{ accountId, revision }`. The revision is recorded with the trusted author in the provider's audit event of the
+ * change. Neither grants a role or issues a session; a recovery ends every session of its target. `auth provider
+ * enroll` and `auth provider recover` are removed: `auth provider` keeps status and configure only.
+ */
+/** The provider audit rows naming `accountId`: event, author, method and revision. Never a subject, address or password. */
+const providerAudit = accountId => observe(db => db.prepare(`SELECT event_type AS event, actor, json_extract(details_json,'$.authenticationMethod') AS method,
+  json_extract(details_json,'$.revision') AS revision FROM controller_audit_events
+  WHERE event_type LIKE 'authentication.provider.%' AND json_extract(details_json,'$.principalId')=? ORDER BY id`).all(accountId));
+/** The audit row of an enrollment by `author` (`{ actor, method }`) with the receipt's `revision`. */
+const provisioned = (author, revision) => ({ event: "authentication.provider.account_provisioned", actor: author.actor, method: author.method, revision });
+/** The audit rows of a recovery, sorted by event: the password, and with `reset` the factors, in the same change. */
+const recoveredRows = (author, revision, reset = false) => byEvent([{ event: "authentication.provider.password_recovered", actor: author.actor, method: author.method, revision },
+  ...(reset ? [{ event: "authentication.provider.factors_reset", actor: author.actor, method: author.method, revision }] : [])]);
+const byEvent = rows => [...rows].sort((a, b) => a.event < b.event ? -1 : a.event > b.event ? 1 : 0);
+/** The rows `providerAudit(accountId)` gained since `before` (an earlier read of it), sorted by event. */
+const providerAuditSince = (accountId, before) => {
+  const now = providerAudit(accountId);
+  assert.deepEqual(now.slice(0, before.length), before, "Provider audit rows are only ever appended.");
+  return byEvent(now.slice(before.length));
+};
+/** A first answer or a replay: exactly the receipt of a change of `accountId`, with a 32-hex revision. */
+function providerReceipt(value, accountId, label) {
+  assert.deepEqual(Object.keys(value).sort(), ["accountId", "revision"], `${label}: the answer is exactly accountId and revision`);
+  assert.equal(value.accountId, accountId, `${label}: the receipt names the account`); assert.match(value.revision, REVISION_HEX, `${label}: a 32-hex revision`);
+  for (const needle of [...passwordNeedles, ...enrollmentNeedles]) assert(!JSON.stringify(value).includes(needle), `${label}: the receipt carries no input`);
+  return value;
+}
+/**
+ * What only an enrollment or a recovery changes: the provider mappings, the provider's users and password columns (as
+ * digests, never copied), the factor rows and the provider audit rows. Sessions are left out: a sign-in adds one.
+ */
+const providerState = () => observe(db => ({
+  subjects: db.prepare("SELECT provider_id, subject, principal_id, status, linked_at, revoked_at FROM authentication_provider_subjects ORDER BY provider_id, subject").all(),
+  users: digest(JSON.stringify(db.prepare('SELECT "id", "email", "twoFactorEnabled" FROM "authentication_ba_user" ORDER BY "id"').all())),
+  passwords: digest(JSON.stringify(db.prepare('SELECT "id", "userId", "password" FROM "authentication_ba_account" ORDER BY "id"').all())),
+  factors: db.prepare('SELECT (SELECT count(*) FROM "authentication_ba_two_factor") + (SELECT count(*) FROM "authentication_ba_passkey") AS n').get().n,
+  audit: db.prepare("SELECT count(*) n FROM controller_audit_events WHERE event_type LIKE 'authentication.provider.%'").get().n,
+}));
+/** The provider subject of `accountId`'s active mapping, and its factor rows. */
+const activeSubject = accountId => observe(db => db.prepare("SELECT subject FROM authentication_provider_subjects WHERE principal_id=? AND status='active' AND revoked_at IS NULL").get(accountId)?.subject);
+const factorRows = subject => observe(db => ({
+  totp: db.prepare('SELECT count(*) n FROM "authentication_ba_two_factor" WHERE "userId"=?').get(subject).n,
+  passkeys: db.prepare('SELECT count(*) n FROM "authentication_ba_passkey" WHERE "userId"=?').get(subject).n,
+  enabled: Number(db.prepare('SELECT "twoFactorEnabled" AS enabled FROM "authentication_ba_user" WHERE "id"=?').get(subject).enabled),
+}));
+/** The installation admins: account IDs holding the installation admin role. */
+const installationAdmins = () => observe(db => db.prepare("SELECT account_id FROM account_grants WHERE role='admin' AND scope_kind='installation' ORDER BY account_id").all().map(row => row.account_id));
+const subjectConflict = mutationRefusal("subject_conflict", "conflict", 409), notLinked = mutationRefusal("not_linked", "conflict", 409);
+const emailInUse = mutationRefusal("email_in_use", "conflict", 409), idempotencyConflict = mutationRefusal("idempotency_conflict", "conflict", 409);
+/** D3-1d installed evidence for the report: what each step observed. Never a password, an address or a subject. */
+const providerEvidence = { retired: null, operatorFirst: null, refusals: [], admin: null, selfRecovery: null, lastAdmin: null, factors: null, quarantine: null, leaks: [] };
+/**
+ * No fixture password is stored or written anywhere the fixture can read: the database file and its WAL, a copy of the
+ * database, any retained record or audit row, or any controller's output. No retained record or provider audit row
+ * holds an enrollment address or name either (the provider's own user table holds the address, as it must).
+ */
+async function assertNoProviderSecretLeak(label) {
+  const files = ["state.sqlite3", "state.sqlite3-wal"].map(name => join(directoryArgs[1], name)), copy = join(root, `password-leak-${randomUUID()}.sqlite3`);
+  const source = new native.Database(files[0], { readonly: true }); try { await source.backup(copy); } finally { source.close(); }
+  try {
+    for (const path of [...files, copy]) {
+      let bytes; try { bytes = await readFile(path); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+      const text = bytes.toString("latin1"), place = path === copy ? "a copy of the database" : path.slice(path.lastIndexOf("/") + 1);
+      for (const needle of passwordNeedles) assert(!text.includes(needle), `${label}: ${place} holds no fixture password`);
+    }
+  } finally { await rm(copy, { force: true }); }
+  const rows = observe(db => JSON.stringify([db.prepare("SELECT * FROM operation_idempotency").all(), db.prepare("SELECT * FROM controller_audit_events").all()]));
+  for (const needle of passwordNeedles) assert(!rows.includes(needle), `${label}: no retained record or audit row holds a fixture password`);
+  // Sign-in and earlier releases' events are not the provider operations' to judge: the address check covers every
+  // retained record and every provider audit row.
+  const provided = observe(db => JSON.stringify([db.prepare("SELECT * FROM operation_idempotency").all(),
+    db.prepare("SELECT * FROM controller_audit_events WHERE event_type LIKE 'authentication.provider.%'").all()]));
+  for (const needle of enrollmentNeedles) assert(!provided.includes(needle), `${label}: no retained record or provider audit row holds an enrollment address or name`);
+  assert(!controllerPasswordLeak, `${label}: no controller wrote a fixture password`);
+  for (const needle of passwordNeedles) assert(!controllerOutputHolds(needle), `${label}: the controller's output holds no fixture password`);
+  providerEvidence.leaks.push({ label, passwords: passwordNeedles.size, places: ["state.sqlite3", "state.sqlite3-wal", "database copy", "operation_idempotency", "controller_audit_events", "controller output"], found: 0 });
 }
 /**
  * D3-1b role administration on the installed package (dispositions 3.11 and 4.8; rows 11.12 to 11.20 and 11.29 to
@@ -1889,7 +2038,7 @@ async function tokenLifecycle(admin, humanId) {
  * payload conflicts; get and list agree on both paths; the keyed disable replays and a repeat changes nothing.
  */
 async function accountsOverSocket(mode) {
-  const before = accountState();
+  const before = accountState(), provider = providerState();
   if (mode !== "better-auth") {
     for (const id of ACCOUNT_OPERATIONS) {
       const input = accountInputs(MISSING_ACCOUNT)[id];
@@ -1904,11 +2053,23 @@ async function accountsOverSocket(mode) {
       ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN, "--idempotency-key", `installed-cli-account-${mode}`]]) {
       assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(cliAccountOperation(args[0])), `cli-socket/${mode} account ${args.join(" ")}`);
     }
+    // D3-1d: enrollment and recovery through the connected CLI, unkeyed and keyed, with valid protected input.
+    for (const [args, body] of [...cliProviderMatrix(MISSING_ACCOUNT), ...cliProviderMatrix(MISSING_ACCOUNT, ["--idempotency-key", `installed-cli-account-${mode}`])]) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args], {}, body), accountsNotEnabled(cliAccountOperation(args[0])), `cli-socket/${mode} account ${args.join(" ")}`);
+    }
     // The input refusal precedes the mode gate on both paths.
     assert.deepEqual(await socketOperation("account.create", { kind: "robot" }), { status: 400, body: invalidAccountKind });
     assert.deepEqual(await refusal(currentCli, ["account", "create", "robot"]), invalidAccountKind);
+    assert.deepEqual(await socketOperation("account.enroll", { ...accountInputs(MISSING_ACCOUNT)["account.enroll"], password: SHORT_PASSWORD }), { status: 400, body: invalidPassword });
+    assert.deepEqual(await socketOperation("account.recover", { accountId: MISSING_ACCOUNT, newPassword: SHORT_PASSWORD }), { status: 400, body: invalidPassword });
+    // The CLI sends neither a short password nor an object naming the account: the argument alone names it.
+    assert.deepEqual(await refusal(currentCli, ["account", "recover", MISSING_ACCOUNT, "--input-stdin"], {}, { newPassword: SHORT_PASSWORD }), invalidProviderInput);
+    assert.deepEqual(await refusal(currentCli, ["account", "enroll", MISSING_ACCOUNT, "--input-stdin"], {}, accountInputs(MISSING_ACCOUNT)["account.enroll"]), invalidProviderInput);
     assert.deepEqual(accountState(), before, `unix/${mode}: the refused account requests wrote nothing`);
+    assert.deepEqual(providerState(), provider, `unix/${mode}: the refused enrollment and recovery requests wrote nothing`);
     accountEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_account_kind", written: false });
+    providerEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, reason: "accounts_not_enabled", keyed: "accounts_not_enabled",
+      inputFirst: { socket: "invalid_password", cli: "invalid_input (not sent)" }, written: false });
     return;
   }
   const key = "installed-unix-account-create", createArgs = ["account", "create", "human", "--idempotency-key", key];
@@ -1940,6 +2101,29 @@ async function accountsOverSocket(mode) {
     [{ key, principal: OPERATOR, state: "completed" }, { key: disableKey, principal: OPERATOR, state: "completed" }]);
   accountEvidence.operator.push({ surfaces: ["unix", "cli-socket"], mode, created: "human", replayed: true, conflict: "idempotency_conflict", disabled: true,
     repeatChanged: false, audit: "operator/local_socket", records: 2, implicitAdmin: false });
+  /**
+   * D3-1d on the private socket, raw and through the connected CLI, in better-auth: the target refusals before any
+   * effect, keyed or not. No account (a missing ID, the reserved operator) is account_not_found; the disabled human is
+   * account_disabled for enrollment and for recovery alike (a recovery never re-enables). Nothing is written, no key is
+   * retained, and the disabled human stays unenrolled.
+   */
+  const provider = providerState(), records = accountRecords();
+  const targetKey = "installed-unix-provider-target";
+  for (const [target, expected] of [[MISSING_ACCOUNT, accountNotFound], [OPERATOR, accountNotFound], [accountId, accountDisabled]]) {
+    for (const id of ["account.enroll", "account.recover"]) {
+      const input = accountInputs(target)[id];
+      assert.deepEqual(await socketOperation(id, input), { status: expected.error.status, body: expected }, `unix/better-auth ${id} on ${target === accountId ? "a disabled human" : target}`);
+      assert.deepEqual(await socketOperation(id, input, { "Idempotency-Key": targetKey }), { status: expected.error.status, body: expected }, `unix/better-auth keyed ${id}`);
+    }
+    for (const [args, body] of [...cliProviderMatrix(target), ...cliProviderMatrix(target, ["--idempotency-key", targetKey])]) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args], {}, body), expected, `cli-socket/better-auth account ${args.slice(0, 1).join(" ")}`);
+    }
+  }
+  assert.deepEqual(providerState(), provider, "unix/better-auth: the refused enrollments and recoveries wrote nothing.");
+  assert.deepEqual(accountRecords(), records, "unix/better-auth: a refusal before the commit point retains no key.");
+  assert.equal((await json(currentCli, ["account", "get", accountId])).account.enrollment, "absent", "The disabled human was not enrolled.");
+  providerEvidence.refusals.push({ surfaces: ["unix", "cli-socket"], mode, actor: "operator", targets: { missing: "account_not_found", operator: "account_not_found", disabledHuman: "account_disabled" },
+    keyed: "same refusal, no record", written: false });
 }
 /**
  * D3-1a under the offline controller lock (the reserved operator, by local_lock). A keyed mutation is
@@ -1948,28 +2132,49 @@ async function accountsOverSocket(mode) {
  * an agent without retaining a record.
  */
 async function accountsOffline(mode) {
-  const before = accountState();
-  for (const args of [["create", "agent"], ["disable", MISSING_ACCOUNT], ["token-issue", MISSING_ACCOUNT], ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]) {
-    const keyed = await command(currentCli, ["account", ...args, "--idempotency-key", `installed-offline-account-${mode}`]);
+  const before = accountState(), provider = providerState();
+  for (const [args, body] of [[["create", "agent"]], [["disable", MISSING_ACCOUNT]], ...cliProviderMatrix(MISSING_ACCOUNT), [["token-issue", MISSING_ACCOUNT]], [["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]]) {
+    const keyed = await command(currentCli, ["account", ...args, "--idempotency-key", `installed-offline-account-${mode}`], {}, body);
     assert.equal(keyed.code, 1); assert.equal(keyed.stdout, "");
     assert.equal(keyed.stderr, `${JSON.stringify(mutationRefusal("idempotency_unavailable", "unavailable", 503))}\n`, `cli-offline/${mode}: keyed account ${args[0]}`);
   }
   assert.deepEqual(await refusal(currentCli, ["account", "create", "robot"]), invalidAccountKind);
+  // D3-1d: the CLI sends neither a short password nor an object naming the account, in every mode.
+  assert.deepEqual(await refusal(currentCli, ["account", "recover", MISSING_ACCOUNT, "--input-stdin"], {}, { newPassword: SHORT_PASSWORD }), invalidProviderInput);
+  assert.deepEqual(await refusal(currentCli, ["account", "enroll", MISSING_ACCOUNT, "--input-stdin"], {}, { ...providerBody(accountInputs(MISSING_ACCOUNT)["account.enroll"]), password: SHORT_PASSWORD }), invalidProviderInput);
+  assert.deepEqual(await refusal(currentCli, ["account", "recover", MISSING_ACCOUNT, "--input-stdin"], {}, accountInputs(MISSING_ACCOUNT)["account.recover"]), invalidProviderInput);
+  assert.deepEqual(providerState(), provider, `cli-offline/${mode}: the keyed and malformed enrollments and recoveries wrote nothing`);
   // D3-1c: the token input refusals precede the mode gate too (an empty label, a non-canonical expiry, a malformed token ID).
   for (const args of [["token-issue", MISSING_ACCOUNT, "--label", "  "], ["token-issue", MISSING_ACCOUNT, "--expires-at", "2099-01-01T00:00:00Z"], ["token-revoke", MISSING_ACCOUNT, "not-a-token"]]) {
     assertInvalidTokenInput({ status: 400, body: await refusal(currentCli, ["account", ...args]) }, `cli-offline/${mode} account ${args.join(" ")}`);
   }
   if (mode !== "better-auth") {
-    for (const args of [["list"], ["get", MISSING_ACCOUNT], ["create", "agent"], ["disable", MISSING_ACCOUNT], ["token-issue", MISSING_ACCOUNT], ["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]) {
-      assert.deepEqual(await refusal(currentCli, ["account", ...args]), accountsNotEnabled(cliAccountOperation(args[0])), `cli-offline/${mode} account ${args[0]}`);
+    for (const [args, body] of [[["list"]], [["get", MISSING_ACCOUNT]], [["create", "agent"]], [["disable", MISSING_ACCOUNT]], ...cliProviderMatrix(MISSING_ACCOUNT),
+      [["token-issue", MISSING_ACCOUNT]], [["token-revoke", MISSING_ACCOUNT, MISSING_TOKEN]]]) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args], {}, body), accountsNotEnabled(cliAccountOperation(args[0])), `cli-offline/${mode} account ${args[0]}`);
     }
     assert.deepEqual(accountState(), before, `cli-offline/${mode}: the refused account requests wrote nothing`);
+    assert.deepEqual(providerState(), provider, `cli-offline/${mode}: the refused enrollment and recovery requests wrote nothing`);
     accountEvidence.refusals.push({ surfaces: ["cli-offline"], mode, reason: "accounts_not_enabled", keyed: "idempotency_unavailable", inputFirst: "invalid_account_kind", written: false });
+    providerEvidence.refusals.push({ surfaces: ["cli-offline"], mode, reason: "accounts_not_enabled", keyed: "idempotency_unavailable", inputFirst: "invalid_input (not sent)", written: false });
     return;
   }
   assert.deepEqual(accountState(), before, "cli-offline/better-auth: the refused account requests wrote nothing");
   const created = await json(currentCli, ["account", "create", "agent"]), accountId = created.account.accountId;
   assert.deepEqual(created, { account: newAccount(accountId, "agent") });
+  /**
+   * D3-1d under the lock in better-auth: an agent is never enrolled or recovered (invalid_account_kind), and no account
+   * (a missing ID, the reserved operator) is account_not_found, before the provider hashes anything. Nothing is written.
+   */
+  const unenrolled = providerState();
+  for (const [target, expected] of [[accountId, invalidAccountKind], [MISSING_ACCOUNT, accountNotFound], [OPERATOR, accountNotFound]]) {
+    for (const [args, body] of cliProviderMatrix(target)) {
+      assert.deepEqual(await refusal(currentCli, ["account", ...args], {}, body), expected, `cli-offline/better-auth account ${args[0]} on ${target === accountId ? "an agent" : target}`);
+    }
+  }
+  assert.deepEqual(providerState(), unenrolled, "cli-offline/better-auth: the refused enrollments and recoveries wrote nothing.");
+  providerEvidence.refusals.push({ surfaces: ["cli-offline"], mode, actor: "operator", targets: { agent: "invalid_account_kind", missing: "account_not_found", operator: "account_not_found" },
+    keyed: "idempotency_unavailable", written: false });
   assert.deepEqual(await json(currentCli, ["account", "get", accountId]), { account: accountDetail(accountId, "agent") });
   assertAccountList("cli-offline/better-auth", await json(currentCli, ["account", "list"]));
   assert.deepEqual(await refusal(currentCli, ["account", "get", MISSING_ACCOUNT]), operationRefusal("account_not_found", "not_found", 404, "none"));
@@ -2722,11 +2927,61 @@ try {
     const anonymous = await fetch(endpoint + "/api/dashboard"); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 200);
     await stop(); await json(currentCli, ["auth", "mode", "set", "token"]);
   });
-  await step(fresh ? "real-provider-enroll-operator-created-human" : "real-provider-configure-enroll-converted-human", async () => {
-    // The fresh lane configured the provider once, before selecting better-auth with zero accounts.
+  /**
+   * D3-1d, operator-first enrollment with the real provider, while the controller is stopped. The provider is
+   * configured first (the fresh lane did so once, before selecting better-auth with zero accounts). The removed
+   * `auth provider enroll` and `auth provider recover` are refused as invalid input before the store is opened, and in
+   * token mode `account enroll` and `account recover` are accounts_not_enabled. In better-auth the operator, under the
+   * controller lock (local_lock), is refused a key (nothing is retained offline) and a recovery of the unenrolled
+   * human (not_linked), then enrolls the one human: exactly the receipt, the enrollment active, the audit row with the
+   * operator as author and the receipt's revision, no grant, no retained record. A second enrollment is
+   * subject_conflict. In the fresh lane no administrator exists: the operator alone can make the first sign-in.
+   * Token mode is selected again for the steps that follow.
+   */
+  await step(fresh ? "real-provider-account-enroll-operator-created-human" : "real-provider-configure-account-enroll-converted-human", async () => {
     if (!fresh) await json(currentCli, ["auth", "provider", "configure", "--input-stdin"], {}, { module: entry, origin, signingSecret: { kind: "generate" } });
-    await json(currentCli, ["auth", "provider", "enroll", "--principal-id", humanId, "--input-stdin"], {}, { email: HUMAN_EMAIL, name: fresh ? "Fresh human" : "Converted human", password });
+    assert.equal((await json(currentCli, ["auth", "provider", "status"])).configuration, "valid", "The provider is configured before any enrollment.");
+    const enrollment = { email: HUMAN_EMAIL, name: fresh ? "Fresh human" : "Converted human", password };
+    // The removed provider commands: refused before any input is read or the store is opened.
+    const files = await sourceFiles(), unchanged = { accounts: accountState(), provider: providerState() };
+    const removed = [[["enroll", "--principal-id", humanId, "--input-stdin"], enrollment], [["recover", "--principal-id", humanId, "--input-stdin"], { newPassword: replacement }],
+      [["recover", "--principal-id", humanId, "--input-stdin"], { newPassword: replacement, factors: "reset" }], [["enroll", humanId, "--input-stdin"], enrollment]];
+    for (const [args, body] of removed) {
+      assert.equal((await refusal(currentCli, ["auth", "provider", ...args], {}, body)).code, "invalid_input", `auth provider ${args[0]} is removed`);
+    }
+    assert.deepEqual(await sourceFiles(), files, "The removed provider commands left the database, WAL, witness and plan as they were.");
+    // Token mode: the account commands are accounts_not_enabled (after the input checks), and nothing changes.
+    assert.equal((await json(currentCli, ["auth", "status"])).configuredMode, "token");
+    assert.deepEqual(await refusal(currentCli, ["account", "enroll", humanId, "--input-stdin"], {}, enrollment), accountsNotEnabled("account.enroll"), "No enrollment in token mode.");
+    assert.deepEqual(await refusal(currentCli, ["account", "recover", humanId, "--input-stdin"], {}, { newPassword: replacement }), accountsNotEnabled("account.recover"), "No recovery in token mode.");
+    assert.deepEqual({ accounts: accountState(), provider: providerState() }, unchanged, "The removed and refused commands wrote nothing.");
+    await json(currentCli, ["auth", "mode", "set", "better-auth"]);
+    const lock = { actor: OPERATOR, method: "local_lock" }, roles = roleState(), auditBefore = providerAudit(humanId), admins = installationAdmins();
+    const detail = (await json(currentCli, ["account", "get", humanId])).account;
+    assert.deepEqual([detail.kind, detail.status, detail.enrollment], ["human", "active", "absent"], "The human is not enrolled yet.");
+    assert.deepEqual(admins, fresh ? [] : [humanId], fresh ? "No administrator exists: the operator enrolls first." : "The converted owner is the one administrator.");
+    // Offline, a key is refused before any effect; a recovery of an unenrolled human is not_linked.
+    const keyed = await command(currentCli, ["account", "enroll", humanId, "--input-stdin", "--idempotency-key", "installed-offline-enroll"], {}, enrollment);
+    assert.equal(keyed.code, 1); assert.equal(keyed.stdout, "");
+    assert.equal(keyed.stderr, `${JSON.stringify(mutationRefusal("idempotency_unavailable", "unavailable", 503))}\n`, "An offline key is refused.");
+    assert.deepEqual(await refusal(currentCli, ["account", "recover", humanId, "--input-stdin"], {}, { newPassword: replacement }), notLinked, "An unenrolled human is not recovered.");
+    assert.deepEqual(providerState(), unchanged.provider, "The refused requests wrote nothing.");
+    const receipt = providerReceipt(await json(currentCli, ["account", "enroll", humanId, "--input-stdin"], {}, enrollment), humanId, "operator-first enrollment");
+    assert.equal((await json(currentCli, ["account", "get", humanId])).account.enrollment, "active", "The human is enrolled.");
+    assert.deepEqual(providerAuditSince(humanId, auditBefore), [provisioned(lock, receipt.revision)], "One audit row, by the operator under the lock, with the receipt's revision.");
+    assert.deepEqual(roleState(), roles, "Enrollment grants no role."); assert.deepEqual(installationAdmins(), admins, "Enrollment makes no administrator.");
+    assert.equal(accountState().records, unchanged.accounts.records, "Offline enrollment retains no record.");
+    const enrolled = providerState();
+    assert.deepEqual(await refusal(currentCli, ["account", "enroll", humanId, "--input-stdin"], {}, enrollment), subjectConflict, "An enrolled human is never enrolled again.");
+    assert.deepEqual(providerState(), enrolled, "The second enrollment wrote nothing.");
+    await json(currentCli, ["auth", "mode", "set", "token"]);
     assert.deepEqual(await refusal(currentCli, ["account", "get", humanId]), accountsNotEnabled("account.get"), "Account commands stay unavailable in token mode.");
+    await assertNoProviderSecretLeak(`${fresh ? "fresh" : "upgraded"} operator-first enrollment`);
+    providerEvidence.retired = { commands: ["auth provider enroll", "auth provider recover"], refusal: "invalid_input", storeTouched: false,
+      remaining: ["auth provider status", "auth provider configure"], replacedBy: ["account enroll", "account recover"] };
+    providerEvidence.operatorFirst = { lane: fresh ? "fresh" : "upgraded", adminsBefore: admins.length, by: "operator/local_lock", tokenMode: "accounts_not_enabled",
+      offlineKey: "idempotency_unavailable", unenrolledRecovery: "not_linked", receipt: ["accountId", "revision"], audit: "authentication.provider.account_provisioned",
+      grants: "unchanged", records: 0, again: "subject_conflict" };
   });
   if (!fresh) assert.equal(observe(db => db.prepare("SELECT status FROM principal_credentials WHERE id=?").get(revokedAfter.id).status), "revoked", "The upgrade already revoked it.");
   const repo = join(root, "project"); await mkdir(repo);
@@ -3033,10 +3288,141 @@ try {
     assert.equal((await browser.call("/api/auth/get-session", undefined, { Cookie: `__Secure-wtc.session_token=${old}` })).body.authenticated, false);
     await stop(); await start(); assert.equal((await cookieJar().call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password })).status, 200); await stop();
   });
+  /**
+   * D3-1d with the real provider operations on the running controller, in better-auth. The provider limits password
+   * sign-ins to five a minute per client, in memory: each controller run below signs in at most four times.
+   *
+   * 1. A freshly signed-in human administrator (the role steps left the one human an admin in both lanes) creates a
+   *    second human and enrolls it over the API with a key: exactly the receipt; the same key and input replay it, a
+   *    changed password under that key is idempotency_conflict, an unkeyed second enrollment subject_conflict, and
+   *    another human cannot take the (normalized) address: email_in_use. The admin then recovers the second human
+   *    with a key: the receipt, its replay, idempotency_conflict for a changed password and for an explicit
+   *    `factors: "preserve"` (another request although it names the default). The second human's session ends, its
+   *    old password no longer signs in and the new one does. Each change is audited with the admin as author
+   *    (provider_session) and the receipt's revision; each record is the admin's; no grant changes.
+   * 2. The admin recovers its own account: the change commits and ends every session of the account, so the answer
+   *    is a refusal with effect committed, never the receipt. The admin's cookie and an earlier cookie of the same
+   *    human are refused. After a restart, the new password signs in and the same key and input replay the receipt of
+   *    the committed change, which ran once; the admin keeps its role.
+   * 3. The local operator recovers the last administrator through the connected CLI with a key: the receipt, its
+   *    replay on the CLI and the raw socket, idempotency_conflict for a changed password on both; the audit names the
+   *    operator by local_socket. The admin's session ends; the new password signs in and the admin keeps its role.
+   */
+  await step("account-enroll-recover-admin-api-session-loss-and-operator-last-admin-recovery", async () => {
+    const roles = roleState(), conflict = { status: 409, body: idempotencyConflict };
+    const signIn = (jar, email, secret) => jar.call("/api/auth/sign-in/email", { email, password: secret });
+    const describe = jar => jar.call("/api/operations/session.describe", {});
+    const lost = { status: 401, body: operationRefusal("invalid_credential") };
+    const secondPassword = fixturePassword(), secondReplacement = fixturePassword(), changedPassword = fixturePassword();
+    const selfPassword = fixturePassword(), lastAdminPassword = fixturePassword();
+    let secondId, thirdId, enrollReceipt, recoverReceipt, selfRevision, selfRefusal, lastReceipt;
+    await start();
+    try {
+      const admin = cookieJar();
+      assert.equal((await signIn(admin, HUMAN_EMAIL, humanPassword)).status, 200);
+      const described = await describe(admin);
+      assert.deepEqual([described.body.actor, described.body.freshLogin.state], [{ kind: "human", accountId: humanId }, "satisfied"]);
+      assert.deepEqual(installationAdmins(), [humanId], "The one human is the last installation administrator.");
+      assert.equal((await describe(tokenAdmin)).status, 200, "An earlier session of the same human is still live.");
+      const human = { actor: humanId, method: "provider_session" };
+      const call = (id, input, key) => admin.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
+      // 1. Enrollment of a new human by the admin.
+      const created = await call("account.create", { kind: "human" }, "installed-cookie-human-for-enrollment");
+      assert.equal(created.status, 200); secondId = created.body.account.accountId;
+      assert.deepEqual(created.body, { account: newAccount(secondId, "human") });
+      const enrollInput = { accountId: secondId, email: SECOND_EMAIL, name: "Second human", password: secondPassword }, enrollKey = "installed-cookie-account-enroll";
+      const enrolled = await call("account.enroll", enrollInput, enrollKey);
+      assert.equal(enrolled.status, 200, "The admin enrolls the new human."); enrollReceipt = providerReceipt(enrolled.body, secondId, "api-cookie enroll");
+      assert.deepEqual(await call("account.enroll", enrollInput, enrollKey), enrolled, "The keyed enrollment replays exactly its receipt.");
+      assert.deepEqual(await call("account.enroll", { ...enrollInput, password: changedPassword }, enrollKey), conflict, "A changed password under the same key is another request.");
+      const enrolledState = providerState();
+      assert.deepEqual(await call("account.enroll", enrollInput), { status: 409, body: subjectConflict }, "An enrolled human is never enrolled again.");
+      thirdId = (await call("account.create", { kind: "human" })).body.account.accountId;
+      assert.deepEqual(await call("account.enroll", { accountId: thirdId, email: " SECOND@Fixture.Invalid ", name: "Refused enrollment", password: matrixPassword }),
+        { status: 409, body: emailInUse }, "The trimmed, lowercased address is already in use.");
+      assert.deepEqual(providerState(), enrolledState, "The refused enrollments wrote nothing.");
+      assert.deepEqual((await call("account.get", { accountId: secondId })).body.account, { ...accountDetail(secondId, "human"), enrollment: "active" },
+        "The new human is enrolled, with no role.");
+      assert.equal((await call("account.get", { accountId: thirdId })).body.account.enrollment, "absent");
+      assert.deepEqual(providerAudit(secondId), [provisioned(human, enrollReceipt.revision)], "The enrollment is audited as the admin's, with the receipt's revision.");
+      assert.deepEqual(providerAudit(thirdId), [], "A refused enrollment is not audited.");
+      // The second human signs in, then the admin recovers it.
+      const second = cookieJar();
+      assert.equal((await signIn(second, SECOND_EMAIL, secondPassword)).status, 200);
+      assert.deepEqual((await describe(second)).body.actor, { kind: "human", accountId: secondId });
+      const recoverInput = { accountId: secondId, newPassword: secondReplacement }, recoverKey = "installed-cookie-account-recover";
+      const recovered = await call("account.recover", recoverInput, recoverKey);
+      assert.equal(recovered.status, 200, "The admin recovers the second human."); recoverReceipt = providerReceipt(recovered.body, secondId, "api-cookie recover");
+      assert.notEqual(recoverReceipt.revision, enrollReceipt.revision, "Each change has its own revision.");
+      assert.deepEqual(await call("account.recover", recoverInput, recoverKey), recovered, "The keyed recovery replays exactly its receipt.");
+      assert.deepEqual(await call("account.recover", { ...recoverInput, newPassword: changedPassword }, recoverKey), conflict, "A changed password under the same key is another request.");
+      assert.deepEqual(await call("account.recover", { ...recoverInput, factors: "preserve" }, recoverKey), conflict, "Naming the default factor choice is another request.");
+      assert.deepEqual(await describe(second), lost, "The recovery ended the second human's session.");
+      assert.deepEqual(providerAudit(secondId), [provisioned(human, enrollReceipt.revision), ...recoveredRows(human, recoverReceipt.revision)], "The recovery ran once, as the admin's.");
+      assert.equal((await signIn(cookieJar(), SECOND_EMAIL, secondPassword)).status, 401, "The old password no longer signs in.");
+      assert.equal((await signIn(cookieJar(), SECOND_EMAIL, secondReplacement)).status, 200, "The new password signs in.");
+      assert.deepEqual(accountRecords().filter(record => [enrollKey, recoverKey].includes(record.key)),
+        [{ key: enrollKey, principal: `account:${humanId}`, state: "completed" }, { key: recoverKey, principal: `account:${humanId}`, state: "completed" }]);
+      assert.deepEqual(accountGrantRows(secondId), [], "The enrolled and recovered human holds no grant.");
+      // 2. The admin recovers its own account: committed, the session gone.
+      const selfInput = { accountId: humanId, newPassword: selfPassword }, selfKey = "installed-cookie-account-recover-self", selfBefore = providerAudit(humanId);
+      const self = await call("account.recover", selfInput, selfKey);
+      assert.equal(self.status, 401, "The release finds the admin's session gone.");
+      assert.deepEqual([self.body.error.category, self.body.error.status, self.body.error.effect], ["unauthenticated", 401, "committed"], "The refusal states that the change committed.");
+      assert(["credential_no_longer_valid", "invalid_credential"].includes(self.body.error.reason), "The refusal names the lost credential.");
+      assert.deepEqual(Object.keys(self.body), ["error"], "The refusal carries no receipt.");
+      selfRefusal = { category: self.body.error.category, reason: self.body.error.reason, retry: self.body.error.retry, effect: self.body.error.effect };
+      const selfRows = providerAuditSince(humanId, selfBefore);
+      assert.equal(selfRows.length, 1, "The self-recovery committed once."); selfRevision = selfRows[0].revision;
+      assert.deepEqual(selfRows, recoveredRows(human, selfRevision), "It is audited as the admin's own change.");
+      assert.deepEqual(await describe(admin), lost, "The admin's own cookie is refused.");
+      assert.deepEqual(await describe(tokenAdmin), lost, "An earlier cookie of the same human is refused.");
+    } finally { await stop(); }
+    await start();
+    try {
+      const renewed = cookieJar();
+      assert.equal((await signIn(renewed, HUMAN_EMAIL, humanPassword)).status, 401, "The admin's old password no longer signs in.");
+      assert.equal((await signIn(renewed, HUMAN_EMAIL, selfPassword)).status, 200, "The admin's new password signs in.");
+      humanPassword = selfPassword;
+      const selfInput = { accountId: humanId, newPassword: selfPassword }, selfKey = "installed-cookie-account-recover-self";
+      const auditBefore = providerAudit(humanId);
+      assert.deepEqual(await renewed.call("/api/operations/account.recover", selfInput, { "Idempotency-Key": selfKey }), { status: 200, body: { accountId: humanId, revision: selfRevision } },
+        "The same principal, key and input replay the receipt of the committed change.");
+      assert.deepEqual(providerAudit(humanId), auditBefore, "The replay ran nothing again."); assert.equal((await describe(renewed)).status, 200, "The replay ended no session.");
+      const listed = await renewed.call("/api/operations/account.list", {}); assert.equal(listed.status, 200, "The recovered admin keeps its role."); assertAccountList("api-cookie/better-auth recovered admin", listed.body);
+      // 3. The operator recovers the last administrator through the connected CLI.
+      assert.deepEqual(installationAdmins(), [humanId], "The recovered human is still the last administrator.");
+      const lastBody = { newPassword: lastAdminPassword }, lastKey = "installed-operator-recover-last-admin", lastArgs = ["account", "recover", humanId, "--input-stdin", "--idempotency-key", lastKey];
+      const socket = { actor: OPERATOR, method: "local_socket" }, lastBefore = providerAudit(humanId);
+      lastReceipt = providerReceipt(await json(currentCli, lastArgs, {}, lastBody), humanId, "operator last-admin recovery");
+      assert.deepEqual(await json(currentCli, lastArgs, {}, lastBody), lastReceipt, "The connected CLI replays its keyed recovery.");
+      assert.deepEqual(await socketOperation("account.recover", { accountId: humanId, ...lastBody }, { "Idempotency-Key": lastKey }), { status: 200, body: lastReceipt }, "The socket replays it.");
+      assert.deepEqual(await refusal(currentCli, lastArgs, {}, { newPassword: changedPassword }), idempotencyConflict, "A changed password under the same key is another request (CLI).");
+      assert.deepEqual(await socketOperation("account.recover", { accountId: humanId, newPassword: changedPassword }, { "Idempotency-Key": lastKey }), conflict, "... and on the socket.");
+      assert.deepEqual(providerAuditSince(humanId, lastBefore), recoveredRows(socket, lastReceipt.revision), "One recovery, by the operator on the socket.");
+      assert.deepEqual(accountRecords().filter(record => record.key === lastKey), [{ key: lastKey, principal: OPERATOR, state: "completed" }]);
+      assert.deepEqual(await describe(renewed), lost, "The last administrator's session ended with the recovery.");
+      const after = cookieJar();
+      assert.equal((await signIn(after, HUMAN_EMAIL, selfPassword)).status, 401, "The replaced password no longer signs in.");
+      assert.equal((await signIn(after, HUMAN_EMAIL, lastAdminPassword)).status, 200, "The operator's new password signs in.");
+      humanPassword = lastAdminPassword;
+      assert.equal((await after.call("/api/operations/account.list", {})).status, 200, "The last administrator keeps its role.");
+      assert.deepEqual(installationAdmins(), [humanId]);
+    } finally { await stop(); }
+    assert.deepEqual(roleState(), roles, "No enrollment or recovery granted or revoked a role.");
+    await assertNoProviderSecretLeak("admin API, self-recovery and operator last-admin recovery");
+    providerEvidence.admin = { by: "human admin/provider_session (fresh login)", enrolled: "new human", receipt: ["accountId", "revision"], replay: "receipt",
+      conflict: "idempotency_conflict (changed password; explicit factors preserve)", again: "subject_conflict", address: "email_in_use (trimmed, lowercased)",
+      recovered: true, sessionEnded: true, oldPasswordRefused: true, newPasswordSignsIn: true, audit: "author and revision per change", records: 2, grants: "unchanged" };
+    providerEvidence.selfRecovery = { refusal: selfRefusal, committedOnce: true, ownCookie: "invalid_credential", earlierCookie: "invalid_credential",
+      replayAfterNewSignIn: "the committed receipt, nothing run again", roleKept: true };
+    providerEvidence.lastAdmin = { by: "operator/local_socket (connected CLI)", admins: 1, replay: ["cli", "socket"], conflict: "idempotency_conflict (cli, socket)",
+      sessionEnded: true, newPasswordSignsIn: true, roleKept: true, receiptRevision: REVISION_HEX.test(lastReceipt.revision) };
+  });
   await step("installed-public-integrated-totp-replay-and-durable-budget", async () => {
     await start(); const enrollment = cookieJar();
-    assert.equal((await enrollment.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password })).body.authenticated, true);
-    const enabled = await enrollment.call("/api/auth/two-factor/enable", { password }); assert.equal(enabled.status, 200);
+    assert.equal((await enrollment.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword })).body.authenticated, true);
+    const enabled = await enrollment.call("/api/auth/two-factor/enable", { password: humanPassword }); assert.equal(enabled.status, 200);
     const url = new URL(enabled.body.totpURI); secretValues.add(enabled.body.totpURI);
     let bits = ""; for (const char of url.searchParams.get("secret").toUpperCase().replace(/=+$/, "")) bits += "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char).toString(2).padStart(5, "0");
     const key = Buffer.from(bits.match(/.{8}/g).map(byte => Number.parseInt(byte, 2)));
@@ -3044,17 +3430,17 @@ try {
       const hash = createHmac("sha1", key).update(counter).digest(); return String((hash.readUInt32BE(hash.at(-1)&15)&0x7fffffff)%1_000_000).padStart(6,"0"); };
     const used = code(), enrolledStep = Math.floor(Date.now()/30_000);
     assert.equal((await enrollment.call("/api/auth/two-factor/verify-totp", { code: used })).status, 200);
-    const one = cookieJar(); assert.equal((await one.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password })).body.outcome, "challenge");
+    const one = cookieJar(); assert.equal((await one.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword })).body.outcome, "challenge");
     assert.equal((await one.call("/api/auth/two-factor/verify-totp", { code: used })).status, 401, "Enrollment-code replay must be rejected.");
     // Better Auth also limits this native endpoint to three requests per 10 seconds.
     // A nearby TOTP step boundary alone may leave that independent window full.
     const nativeWindowEnds = Date.now() + 11_000;
     await wait(() => Math.floor(Date.now()/30_000) > enrolledStep && Date.now() >= nativeWindowEnds, 35_000);
     const next = code(); assert.equal((await one.call("/api/auth/two-factor/verify-totp", { code: next })).status, 200, "A fresh TOTP step must authenticate.");
-    const two = cookieJar(); await two.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password });
+    const two = cookieJar(); await two.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword });
     assert.equal((await two.call("/api/auth/two-factor/verify-totp", { code: next })).status, 401, "Independent-challenge replay must be rejected.");
     const freshWindow = Date.now() + 61_000; await wait(() => Date.now() >= freshWindow, 65_000);
-    const invalid = cookieJar(); await invalid.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password });
+    const invalid = cookieJar(); await invalid.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword });
     const accepted = new Set([-1,0,1].map(code)); let wrong = 0; while (accepted.has(String(wrong).padStart(6,"0"))) wrong++;
     const charged = () => observe(db => db.prepare("SELECT coalesce(sum(charged),0) n FROM authentication_factor_budgets WHERE scope='totp' AND epoch=?").get(Math.floor(Date.now()/60_000)).n);
     const before = charged(); assert.equal((await invalid.call("/api/auth/two-factor/verify-totp", { code: String(wrong).padStart(6,"0") })).status, 401, "A fresh-window invalid guess must fail authentication.");
@@ -3062,6 +3448,48 @@ try {
     for (let i=0;i<5;i++) assert([401,429].includes((await invalid.call("/api/auth/two-factor/verify-totp", { code: String(wrong).padStart(6,"0") })).status));
     assert.equal((await invalid.call("/api/auth/two-factor/verify-totp", { code: code() })).status, 429);
     await stop();
+  });
+  /**
+   * D3-1d factor choice with the real provider, by the local operator under the controller lock (the controller is
+   * stopped, better-auth selected). The human holds the TOTP factor the step above enrolled. A recovery that names
+   * `factors: "preserve"` changes the password only: the new password still meets the TOTP challenge. A recovery with
+   * `factors: "reset"` deletes the TOTP and passkey rows and clears the two-factor flag in the same change: the new
+   * password signs in with no challenge. Each is audited with the operator as author (local_lock) and the receipt's
+   * revision; the reset adds factors_reset under the same revision. No role changes. Two sign-ins per controller run.
+   */
+  await step("account-recover-factors-preserved-then-reset", async () => {
+    const roles = roleState(), lock = { actor: OPERATOR, method: "local_lock" }, args = ["account", "recover", humanId, "--input-stdin"];
+    const signIn = secret => cookieJar().call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: secret });
+    const subject = activeSubject(humanId); assert.equal(typeof subject, "string", "The human has an active provider mapping.");
+    assert.deepEqual(factorRows(subject), { totp: 1, passkeys: 0, enabled: 1 }, "The human holds the TOTP factor enrolled above.");
+    const preservedPassword = fixturePassword(), resetPassword = fixturePassword();
+    const beforePreserve = providerAudit(humanId);
+    const kept = providerReceipt(await json(currentCli, args, {}, { newPassword: preservedPassword, factors: "preserve" }), humanId, "offline recover, factors preserved");
+    assert.deepEqual(factorRows(subject), { totp: 1, passkeys: 0, enabled: 1 }, "Preserving keeps every factor.");
+    assert.deepEqual(providerAuditSince(humanId, beforePreserve), recoveredRows(lock, kept.revision), "The preserving recovery changed the password only.");
+    await start();
+    try {
+      assert.equal((await signIn(humanPassword)).status, 401, "The replaced password no longer signs in.");
+      assert.equal((await signIn(preservedPassword)).body.outcome, "challenge", "The new password still meets the kept TOTP challenge.");
+    } finally { await stop(); }
+    humanPassword = preservedPassword;
+    const beforeReset = providerAudit(humanId);
+    const cleared = providerReceipt(await json(currentCli, args, {}, { newPassword: resetPassword, factors: "reset" }), humanId, "offline recover, factors reset");
+    assert.notEqual(cleared.revision, kept.revision, "Each change has its own revision.");
+    assert.deepEqual(factorRows(subject), { totp: 0, passkeys: 0, enabled: 0 }, "The reset removed every factor.");
+    assert.deepEqual(providerAuditSince(humanId, beforeReset), recoveredRows(lock, cleared.revision, true), "The password and the factors are audited under one revision.");
+    await start();
+    try {
+      assert.equal((await signIn(preservedPassword)).status, 401, "The replaced password no longer signs in.");
+      const login = await signIn(resetPassword);
+      assert.equal(login.status, 200); assert.equal(login.body.authenticated, true, "With no factor left, the new password signs in without a challenge.");
+    } finally { await stop(); }
+    humanPassword = resetPassword;
+    assert.deepEqual(roleState(), roles, "A recovery grants or revokes no role.");
+    await assertNoProviderSecretLeak("factor preserve and reset");
+    providerEvidence.factors = { by: "operator/local_lock", before: { totp: 1, passkeys: 0 }, preserve: { factorsKept: true, newPasswordMeets: "challenge", audit: ["password_recovered"] },
+      reset: { factorsLeft: 0, twoFactorEnabled: false, newPasswordSignsIn: "without challenge", audit: ["factors_reset", "password_recovered"], oneRevision: true },
+      oldPasswordsRefused: 2, roles: "unchanged" };
   });
   const retained = await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
   await shutdownBeforeCompletionAcceptance();
@@ -3076,13 +3504,21 @@ try {
     assert.equal(original.threads.length, 2); assert.equal(original.history.length, 2);
     for (const thread of original.threads) assert.equal(thread.created_by, OPERATOR);
     for (const entry of original.history) assert.deepEqual([entry.operation, entry.principal_id, entry.authentication_method], ["created", OPERATOR, "local_socket"]);
-    await json(currentCli, ["auth", "provider", "recover", "--principal-id", humanId, "--input-stdin"], {}, { newPassword: replacement });
+    // D3-1d: an operator recovery after the copy, which the rollback loses with everything else after it.
+    const recoverArgs = ["account", "recover", humanId, "--input-stdin"], lock = { actor: OPERATOR, method: "local_lock" };
+    const rolledBack = providerReceipt(await json(currentCli, recoverArgs, {}, { newPassword: replacement }), humanId, "recovery after the copy");
+    assert(providerAudit(humanId).some(row => row.revision === rolledBack.revision), "The recovery after the copy is audited.");
     await cp(backup, join(data, "state.sqlite3")); await rm(join(data, "state.sqlite3-wal"), { force: true }); await rm(join(data, "state.sqlite3-shm"), { force: true });
     // S1-4: the restored image still holds both completed keys of the S1-3 flow; the explicit quarantine invalidates them.
     const surviving = () => [retained.controlKey, retained.key].map(key => idempotencyRecords(key).map(({ state, retained: kept }) => ({ state, retained: kept })));
     assert.deepEqual(surviving(), [[{ state: "completed", retained: 1 }], [{ state: "completed", retained: 1 }]], "The restored image holds both completed keys.");
     assert.deepEqual(operatorThreads(), original, "The restored image holds both operator threads and their history.");
+    assert(!providerAudit(humanId).some(row => row.revision === rolledBack.revision), "The restored image lost the later recovery.");
     await fenceRefusal(currentCli, ["auth", "status"], "security_fence_recovery_required");
+    // D3-1d: the fenced image refuses an operator recovery before any effect, as every ordinary command.
+    const fenced = await sourceFiles();
+    await fenceRefusal(currentCli, recoverArgs, "security_fence_recovery_required", {}, { newPassword: replacement });
+    assert.deepEqual(await sourceFiles(), fenced, "The fenced recovery left the database, WAL, witness and plan as they were.");
     const inspected = await json(currentCli, ["auth", "fence", "inspect"]);
     await json(currentCli, ["auth", "fence", "resume", "--expect", inspected.preflight, "--mode", "better-auth"]);
     assert.deepEqual(surviving(), [[{ state: "unknown", retained: 0 }], [{ state: "unknown", retained: 0 }]], "The quarantine turned every surviving completed key into unknown without its result.");
@@ -3090,6 +3526,10 @@ try {
       "No record keeps a replayable result after the quarantine.");
     // The resumed database needs the upgrade again before any credential recovery.
     assert.deepEqual(await refusal(currentCli, ["auth", "status"]), UPGRADE_REQUIRED);
+    // D3-1d: while the upgrade is pending, an operator recovery is refused before any effect.
+    const pending = await sourceFiles();
+    assert.deepEqual(await refusal(currentCli, recoverArgs, {}, { newPassword: replacement }), UPGRADE_REQUIRED, "No recovery while the upgrade is pending.");
+    assert.deepEqual(await sourceFiles(), pending, "The refused recovery left the database, WAL, witness and plan as they were.");
     // The quarantine cleared every parent; the operator accepts the same links again (link rows are never changed).
     const upgrade = await json(currentCli, ["upgrade", "inspect", ...await decisionsArgs()]); assert.equal(upgrade.state, "upgrade_needed"); assert.equal(upgrade.marker, "pending");
     if (repositories.projectId) assertLinkedReview(upgrade);
@@ -3111,9 +3551,20 @@ try {
       assert.equal(db.prepare("SELECT count(*) n FROM principal_credentials WHERE status='active'").get().n, 0);
       for (const table of ["knowledge_project_grants", "runtime_delegations", "runtime_human_memberships"]) assert.equal(db.prepare(`SELECT count(*) n FROM ${table} WHERE revoked_at IS NULL`).get().n, 0);
     });
-    await json(currentCli, ["auth", "provider", "recover", "--principal-id", humanId, "--input-stdin"], {}, { newPassword: replacement });
+    // D3-1d: the protected recovery of the quarantined human is the operator's account.recover under the lock.
+    const quarantinedAudit = providerAudit(humanId);
+    const restored = providerReceipt(await json(currentCli, recoverArgs, {}, { newPassword: replacement }), humanId, "recovery after the quarantine and the upgrade");
+    assert.notEqual(restored.revision, rolledBack.revision, "The recovery after the quarantine is a new change.");
+    assert.deepEqual(providerAuditSince(humanId, quarantinedAudit), recoveredRows(lock, restored.revision), "One recovery, by the operator under the lock.");
     await start(); const recovered = cookieJar();
+    // The quarantine cleared every password: neither the first nor the last one before it signs in.
     assert.equal((await recovered.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password })).status, 401);
+    assert.equal((await recovered.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: humanPassword })).status, 401);
+    humanPassword = replacement;
+    providerEvidence.quarantine = { lostByRollback: "the recovery after the copy (its audit row is gone from the restored image)",
+      fenced: "security_fence_recovery_required, nothing written", upgradePending: "upgrade_required, nothing written",
+      after: { by: "operator/local_lock (account recover)", receipt: ["accountId", "revision"], audit: "authentication.provider.password_recovered" },
+      earlierPasswordsRefused: 2, newPasswordSignsIn: true };
     const login = await recovered.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: replacement }); assert.equal(login.status, 200);
     assert.equal((await recovered.call("/api/auth/get-session")).body.principal.id, humanId);
     const empty = await recovered.call("/api/runtime/read", { operation: "list-projects" }); assert.equal(empty.status, 200); assert.deepEqual(empty.body.projects, []);
@@ -3338,7 +3789,7 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 16, accountTools: true }, token: { caller: "installation", tools: 16, accountTools: true },
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 18, accountTools: true }, token: { caller: "installation", tools: 18, accountTools: true },
     "better-auth": { caller: "agent", tools: 5, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
@@ -3390,6 +3841,18 @@ try {
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
   }
+  // D3-1d: the provider operations were refused on every surface where they must be, and ran for real in this lane.
+  for (const mode of ["open", "token"]) for (const surface of ["worker-tls", "mcp", "api-bearer", "unix", "cli-socket", "cli-offline"]) {
+    assert(providerEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} enroll and recover refusals`);
+  }
+  for (const surface of ["worker-tls", "mcp", "api-bearer", "api-cookie", "unix", "cli-socket", "cli-offline"]) {
+    assert(providerEvidence.refusals.some(entry => entry.mode === "better-auth" && entry.surfaces.includes(surface)), `${surface}/better-auth enroll and recover refusals`);
+  }
+  for (const key of ["retired", "operatorFirst", "admin", "selfRecovery", "lastAdmin", "factors", "quarantine"]) assert(providerEvidence[key], `provider evidence: ${key}`);
+  assert.equal(providerEvidence.operatorFirst.lane, fresh ? "fresh" : "upgraded");
+  assert.equal(providerEvidence.selfRecovery.refusal.effect, "committed", "The self-recovery refusal states that the change committed.");
+  assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
+  await assertNoProviderSecretLeak("end of the lane");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
@@ -3401,11 +3864,14 @@ try {
     accounts: { ...accountEvidence, continuity: ownerContinuity().record.map(({ origin, owners }) => ({ origin, owners })),
       projectGrants: "through role.grant and role.revoke only (evidence.roles); the legacy grant writers are refused" },
     roles: roleEvidence,
+    provider: { ...providerEvidence, operations: ["account.enroll", "account.recover"], retiredCommands: ["auth provider enroll", "auth provider recover"] },
     tokens: { ...tokenEvidence, delivered: issuedTokens.length, removedIssuers: "identity issue-agent-token, revoke-token, issue-runtime-credential, rotate-runtime-credential",
       workers: "remote-verification provision and the worker-only revoke stay as they are (D3-12)" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   const evidenceText = JSON.stringify(snapshot);
   for (const needle of tokenNeedles) assert(!evidenceText.includes(needle), "The report carries no delivered token.");
+  for (const needle of passwordNeedles) assert(!evidenceText.includes(needle), "The report carries no fixture password.");
+  for (const needle of enrollmentNeedles) assert(!evidenceText.includes(needle), "The report carries no enrollment address or name.");
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),
     community: { path: tarball, sha256: communitySha256 }, provider: artifact,

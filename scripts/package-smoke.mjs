@@ -75,6 +75,22 @@ async function run(file, args, options = {}) {
   }
 }
 
+/** A bounded CLI run with a JSON body on stdin; it never rejects for an exit code, and keeps at most 16 KiB of output. */
+async function runWithInput(file, args, input, options = {}) {
+  return await new Promise((accept, reject) => {
+    const child = spawn(file, args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
+    const output = { stdout: "", stderr: "" };
+    let size = 0;
+    const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout ?? STEP_TIMEOUT);
+    for (const name of ["stdout", "stderr"]) child[name].on("data", (chunk) => { size += chunk.length; if (size <= 16 * 1024) output[name] += chunk.toString("utf8"); });
+    // A command refused before it reads its input may close stdin first.
+    child.stdin.on("error", () => {});
+    child.once("error", (error) => { clearTimeout(timer); reject(new Error(`${basename(file)} ${args[0] ?? ""} failed to start: ${redact(error.message)}`)); });
+    child.once("close", (code, signal) => { clearTimeout(timer); accept({ code, signal, truncated: size > 16 * 1024, ...output }); });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
 function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
@@ -468,9 +484,9 @@ async function main() {
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
       // The installation is a full-authority caller: it also lists the four account tools (D3-1a), the five role
-      // tools (D3-1b) and the two token tools (D3-1c), sixteen in all, which answer accounts_not_enabled outside
-      // better-auth mode.
-      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,account_token_issue,account_token_revoke,admin_role_grant,admin_role_revoke,knowledge_create_thread,project_list,project_status,project_worktrees,role_grant,role_list,role_revoke,session_describe", "Installed operations descriptors differ.");
+      // tools (D3-1b), the two token tools (D3-1c) and the enrollment and recovery tools (D3-1d), eighteen in all,
+      // which answer accounts_not_enabled outside better-auth mode.
+      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_enroll,account_get,account_list,account_recover,account_token_issue,account_token_revoke,admin_role_grant,admin_role_revoke,knowledge_create_thread,project_list,project_status,project_worktrees,role_grant,role_list,role_revoke,session_describe", "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -486,11 +502,14 @@ async function main() {
       check(grant.error instanceof McpError && grant.error.code === -32000
         && JSON.stringify({ error: grant.error.data }) === notEnabled("not_started"),
       `Installed role mutations are not gated outside better-auth mode: ${grant.error instanceof Error ? grant.error.message : String(grant.error)}`);
-      // Both token mutations, with valid input on a missing account and token, are refused the same way in token mode,
-      // before any effect, and no refusal carries a token.
+      // Both token mutations, and enrollment and recovery (D3-1d), with valid input on a missing account and token, are
+      // refused the same way in token mode, before any effect; no refusal carries a token or the password it was given.
+      const password = `smoke-${randomUUID()}`;
       for (const [name, args] of [
         ["account_token_issue", { accountId: "missing-account", label: "smoke" }],
         ["account_token_revoke", { accountId: "missing-account", tokenId: "00000000-0000-4000-8000-000000000000" }],
+        ["account_enroll", { accountId: "missing-account", email: "smoke@fixture.invalid", name: "Smoke human", password }],
+        ["account_recover", { accountId: "missing-account", newPassword: password }],
       ]) {
         const refused = await operations.callTool({ name, arguments: args }).then(value => ({ value }), error => ({ error }));
         check(!("value" in refused), `Installed ${name} resolved instead of rejecting outside better-auth mode.`);
@@ -498,6 +517,7 @@ async function main() {
           && JSON.stringify({ error: refused.error.data }) === notEnabled("not_started"),
         `Installed ${name} is not gated outside better-auth mode: ${refused.error instanceof Error ? redact(refused.error.message) : "not an error"}`);
         check(!/wts_|wsi_|"token"/.test(`${refused.error.message} ${JSON.stringify(refused.error.data)}`), `Installed ${name} refusal carries a token.`);
+        check(!`${refused.error.message} ${JSON.stringify(refused.error.data)}`.includes(password), `Installed ${name} refusal carries its password.`);
       }
       const result = await operations.callTool({ name: "session_describe", arguments: {} });
       check(!result.isError && result.structuredContent.actor.kind === "installation" && result.structuredContent.listener === "mcp" && result.structuredContent.mode === "token", "Installed MCP operations actor differs.");
@@ -553,6 +573,23 @@ async function main() {
     try { await exec(cliCommand, ["account", "list", ...common], { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
     catch (error) { check(error.code === 1 && error.stdout === "", "Installed offline account list returned the wrong exit code."); refused = JSON.parse(error.stderr.trim().split("\n").at(-1)); }
     check(refused?.error?.reason === "accounts_not_enabled" && refused.error.status === 503, "Installed offline account commands are not gated outside better-auth mode.");
+    // D3-1d: enrollment and recovery read their input from stdin, never from arguments. In token mode both answer
+    // accounts_not_enabled before any effect and echo nothing of the input; the removed `auth provider enroll` and
+    // `auth provider recover` are invalid input.
+    const password = `smoke-${randomUUID()}`, lastLine = (result) => JSON.parse(result.stderr.trim().split("\n").at(-1));
+    const enrollment = { email: "smoke@fixture.invalid", name: "Smoke human", password };
+    for (const [args, body] of [[["account", "enroll", "missing-account", "--input-stdin"], enrollment], [["account", "recover", "missing-account", "--input-stdin"], { newPassword: password }]]) {
+      const result = await runWithInput(cliCommand, [...args, ...common], body, { cwd: root, env: runtimeEnv });
+      check(result.code === 1 && result.stdout === "" && !result.truncated, `Installed offline account ${args[1]} returned the wrong exit code.`);
+      check(!result.stderr.includes(password), `Installed offline account ${args[1]} echoed its password.`);
+      const error = lastLine(result).error;
+      check(error?.reason === "accounts_not_enabled" && error.status === 503 && error.effect === "not_started", `Installed offline account ${args[1]} is not gated outside better-auth mode.`);
+    }
+    for (const [name, body] of [["enroll", enrollment], ["recover", { newPassword: password }]]) {
+      const result = await runWithInput(cliCommand, ["auth", "provider", name, "--principal-id", "missing-account", "--input-stdin", ...common], body, { cwd: root, env: runtimeEnv });
+      check(result.code === 1 && result.stdout === "" && !result.truncated && !result.stderr.includes(password), `Installed auth provider ${name} returned the wrong exit code.`);
+      check(lastLine(result).code === "invalid_input", `Installed auth provider ${name} is not removed.`);
+    }
   });
   await step("backup-monitor-controller-absent", async () => {
     let stopped;
