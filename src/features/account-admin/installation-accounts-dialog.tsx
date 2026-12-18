@@ -16,7 +16,8 @@ import { useAccountAdministration } from "./use-account-administration";
  * bearer only, or nothing in open mode; any other dashboard credential is
  * never sent. These modes answer `accounts_not_enabled`, which is explained
  * with a refresh and no privileged action. A released result is shown
- * read-only: creating and disabling belong to the account-mode Accounts view.
+ * read-only, roles included: creating, disabling and every role grant or
+ * revocation belong to the account-mode Accounts and Roles views.
  * Mounted only while open, under a key of the token, so closing it or
  * changing the credential cancels reads and drops every row.
  */
@@ -77,7 +78,10 @@ function InstallationAccounts({ credential }: { credential: AccountAdminCredenti
   return (
     <div className="grid gap-4" data-installation-accounts>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="max-w-prose text-xs text-muted-foreground">{t("accountAdmin.installation.readOnly")}</p>
+        <div className="grid max-w-prose gap-1 text-xs text-muted-foreground">
+          <p>{t("accountAdmin.installation.readOnly")}</p>
+          <p data-installation-roles-note>{t("accountAdmin.installation.roles")}</p>
+        </div>
         {!refusal && (
           <Button type="button" variant="outline" size="sm" onClick={admin.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}

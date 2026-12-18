@@ -1443,7 +1443,7 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await fixture.releaseHeld(LIST_PATH, forbidden());
   await expect(page.locator('[data-account-refusal="denied"]')).toContainText(en("accountAdmin.refusal.denied"));
   // The detail read answered after the refusal is discarded: no detail comes back.
-  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: ops.accounts.get("agent-ci") } });
+  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: { ...ops.accounts.get("agent-ci"), adminRevision: "0" } } });
   await expect(rows(page)).toHaveCount(0);
   await expect(page.locator("[data-account-detail]")).toHaveCount(0);
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
@@ -1469,7 +1469,7 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await row(page, "human-reader").click();
   await expect(page.locator('[data-account-detail="human-reader"]')).toContainText(en("accountAdmin.enrollment.absent"));
   expect(since(mark, GET_PATH)).toEqual([{ accountId: "agent-ci" }, { accountId: "human-reader" }]);
-  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: ops.accounts.get("agent-ci") } });
+  await fixture.releaseHeld(GET_PATH, { status: 200, json: { account: { ...ops.accounts.get("agent-ci"), adminRevision: "0" } } });
   await expect(page.locator('[data-account-detail="agent-ci"]')).toHaveCount(0);
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
 
@@ -1550,6 +1550,8 @@ test("installation dashboard: the System menu explains disabled account administ
   await openSystemDialog(page, "accountAdmin.title");
   const dialog = page.getByRole("dialog");
   await expect(dialog.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
+  // Roles do not exist in open and token mode; the dialog says so instead of offering them.
+  await expect(dialog.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
   await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
@@ -1599,6 +1601,9 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await expect(detailHeading(page, "human-reader")).toBeFocused();
   await expect(dialog.locator('[data-account-detail="human-reader"]')).toContainText("reader");
   await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
+  // Roles are shown, never changed, here: no administrator control and no link into role management.
+  await expect(dialog.locator("[data-admin-role]")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();

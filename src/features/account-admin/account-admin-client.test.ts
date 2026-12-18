@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, accountOperations, installationCredential, isAccountsDisabled, isForbidden,
-  isLastAdmin, isLoginStale, isUnauthenticated, mayHaveTakenEffect, newIntentKey, tookEffect, type AccountId,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, ROLE_LIST_LIMIT, accountOperations, installationCredential, isAccountsDisabled,
+  isForbidden, isLastAdmin, isLoginStale, isRevisionConflict, isSensitiveProjectRole, isUnauthenticated, mayHaveTakenEffect, newIntentKey, projectRoles,
+  roleRecipient, toAccountId, toProjectId, tookEffect, type AccountId, type ProjectId,
 } from "./account-admin-client";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const OPEN = "open-mode";
 const id = (value: string) => value as AccountId;
+const project = (value: string) => value as ProjectId;
+const REVISION = "0123456789abcdef0123456789abcdef";
+const NEXT_REVISION = "fedcba9876543210fedcba9876543210";
 
 function stub(answer: Response | ((init: RequestInit) => Response | Promise<Response>)) {
   const fetch = vi.fn((_input: string, init: RequestInit) => Promise.resolve(typeof answer === "function" ? answer(init) : answer.clone()));
@@ -128,8 +132,8 @@ describe("account administration client: released shapes", () => {
     expect(JSON.stringify(list)).not.toMatch(/secret|lastUsed|extra/);
 
     const roles = { installation: ["admin"], projects: [{ projectId: "web", roles: ["reader", "operator"] }] };
-    stub(json(200, { account: { ...human, roles, subject: "provider-subject" } }));
-    expect(await accountOperations({ kind: "session" }).get(id("ada"))).toEqual({ account: { ...human, roles } });
+    stub(json(200, { account: { ...human, roles, adminRevision: REVISION, subject: "provider-subject" } }));
+    expect(await accountOperations({ kind: "session" }).get(id("ada"))).toEqual({ account: { ...human, roles, adminRevision: REVISION } });
 
     const disabled = { account: { accountId: "bot", kind: "agent", status: "disabled" }, changed: true, revokedTokens: 1, reclaimedSessions: 0, sessionsRemaining: false };
     stub(json(200, disabled));
@@ -155,12 +159,23 @@ describe("account administration client: released shapes", () => {
       expect(await accountOperations({ kind: "session" }).list({}).catch((value: unknown) => value), JSON.stringify(body).slice(0, 80))
         .toMatchObject({ reason: "malformed_response" });
     }
-    for (const roles of [
-      { installation: ["reader"], projects: [] },
-      { installation: [], projects: [{ projectId: "web", roles: ["admin"] }] },
-      { installation: [], projects: [{ projectId: "web", roles: [] }] },
-    ]) {
-      stub(json(200, { account: { ...human, roles } }));
+    for (const [account, roles] of [
+      [human, { installation: ["reader"], projects: [] }],
+      [human, { installation: [], projects: [{ projectId: "web", roles: ["admin"] }] }],
+      [human, { installation: [], projects: [{ projectId: "web", roles: [] }] }],
+      // Out of the contract's role order, repeated, or held by a kind that cannot hold it.
+      [human, { installation: [], projects: [{ projectId: "web", roles: ["operator", "reader"] }] }],
+      [human, { installation: [], projects: [{ projectId: "web", roles: ["reader", "reader"] }] }],
+      [human, { installation: [], projects: [{ projectId: "web", roles: ["executor"] }] }],
+      [agent, { installation: [], projects: [{ projectId: "web", roles: ["maintainer"] }] }],
+      [agent, { installation: ["admin"], projects: [] }],
+    ] as const) {
+      stub(json(200, { account: { ...account, roles, adminRevision: REVISION } }));
+      expect(await accountOperations({ kind: "session" }).get(account.accountId as AccountId).catch((value: unknown) => value)).toMatchObject({ reason: "malformed_response" });
+    }
+    // The admin revision is required and is exactly 0 or 32 lowercase hex digits.
+    for (const adminRevision of [undefined, "", "1", REVISION.toUpperCase(), `${REVISION}0`, 0]) {
+      stub(json(200, { account: { ...human, roles: { installation: [], projects: [] }, adminRevision } }));
       expect(await accountOperations({ kind: "session" }).get(id("ada")).catch((value: unknown) => value)).toMatchObject({ reason: "malformed_response" });
     }
     // A created account must be empty and active.
@@ -204,7 +219,7 @@ describe("account administration client: answers about the request", () => {
   const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
 
   it("a detail about another account is malformed, never shown as the requested one", async () => {
-    stub(json(200, { account: { ...human, accountId: "bob", roles: { installation: [], projects: [] } } }));
+    stub(json(200, { account: { ...human, accountId: "bob", roles: { installation: [], projects: [] }, adminRevision: "0" } }));
     expect(await failure(session().get(id("ada")))).toMatchObject({ category: "internal", reason: "mismatched_response", effect: null });
   });
 
@@ -259,5 +274,145 @@ describe("account administration client: answers about the request", () => {
     expect(tookEffect(make("not_started"))).toBe(false);
     expect(tookEffect(make(null))).toBe(false);
     expect(tookEffect(new Error("x"))).toBe(false);
+  });
+});
+
+describe("role administration client", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+  const item = (accountId: string, roles: string[], kind = "human", status = "active") => ({ accountId, kind, status, roles });
+  const page = (items: unknown[], nextCursor: string | null = null, projectId = "web", revision = REVISION) => ({ projectId, revision, items, nextCursor });
+  const change = (values: Record<string, unknown> = {}) => ({ projectId: "web", accountId: "ada", role: "reader", granted: true, changed: true, revision: NEXT_REVISION, ...values });
+
+  it("parses user input exactly and names the sensitive roles", () => {
+    expect(toAccountId("ada")).toBe("ada");
+    expect(toAccountId(" ada")).toBeNull();
+    expect(toAccountId("../x")).toBeNull();
+    expect(toProjectId("web")).toBe("web");
+    expect(toProjectId("")).toBeNull();
+    expect(projectRoles).toEqual(["reader", "operator", "maintainer", "secrets", "executor"]);
+    expect(projectRoles.filter(isSensitiveProjectRole)).toEqual(["maintainer", "secrets"]);
+    expect(roleRecipient("maintainer")).toBe("human");
+    expect(roleRecipient("executor")).toBe("agent");
+    expect(roleRecipient("reader")).toBe("any");
+  });
+
+  it("role.list sends the project, the bounded size and the cursor with the session cookie only", async () => {
+    const fetch = stub(json(200, page([item("bob", ["reader", "operator"])])));
+    const result = await session().roles({ projectId: project("web"), cursor: "ada", limit: 5 });
+    expect(result).toEqual(page([item("bob", ["reader", "operator"])]));
+    const { path, init, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/role.list");
+    expect(init.credentials).toBe("same-origin");
+    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("idempotency-key")).toBeNull();
+    expect(body).toEqual({ projectId: "web", cursor: "ada", limit: 5 });
+    stub(json(200, page([])));
+    await session().roles({ projectId: project("web") });
+    // Out-of-range sizes and invalid IDs never leave the browser.
+    const guard = stub(json(200, page([])));
+    for (const input of [{ limit: 0 }, { limit: ROLE_LIST_LIMIT + 1 }, { limit: 1.5 }, { cursor: "../x" }]) {
+      await expect(session().roles({ projectId: project("web"), ...input })).rejects.toThrow(TypeError);
+    }
+    await expect(session().roles({ projectId: project("bad id") })).rejects.toThrow(TypeError);
+    expect(guard).not.toHaveBeenCalled();
+  });
+
+  it("copies only released fields and refuses role lists outside the contract or about another request", async () => {
+    stub(json(200, { ...page([{ ...item("bob", ["secrets"]), email: "x@example.test", grantedBy: "acct-1" }]), audit: [] }));
+    const list = await session().roles({ projectId: project("web") });
+    expect(list).toEqual(page([item("bob", ["secrets"])]));
+    expect(JSON.stringify(list)).not.toMatch(/email|grantedBy|audit/);
+
+    const tooMany = Array.from({ length: ROLE_LIST_LIMIT + 1 }, (_, index) => item(`u-${String(index).padStart(2, "0")}`, ["reader"]));
+    for (const [body, input] of [
+      [page(tooMany), {}],
+      [page([item("bob", [])]), {}],
+      [page([item("bob", ["admin"])]), {}],
+      [page([item("bob", ["operator", "reader"])]), {}],
+      [page([item("bob", ["executor"])]), {}],
+      [page([item("bot", ["maintainer"], "agent")]), {}],
+      [page([item("bob", ["reader"], "human", "revoked")]), {}],
+      [page([item("bob", ["reader"]), item("ada", ["reader"])]), {}],
+      [page([item("bob", ["reader"]), item("bob", ["operator"])]), {}],
+      [page([], null, "web", "1"), {}],
+      [page([], null, "web", REVISION.toUpperCase()), {}],
+      [page([], "../x"), {}],
+      [{ ...page([]), revision: undefined }, {}],
+      ["<html>", {}],
+    ] as const) {
+      stub(json(200, body));
+      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body).slice(0, 80)).toMatchObject({ category: "internal", reason: "malformed_response", effect: null });
+    }
+    for (const [body, input] of [
+      // Another project, more rows than requested, a page that does not continue after the cursor, a cursor that does not advance.
+      [page([], null, "other"), {}],
+      [page([item("a", ["reader"]), item("b", ["reader"])]), { limit: 1 }],
+      [page([item("ada", ["reader"])]), { cursor: "ada" }],
+      [page([item("bob", ["reader"])], "ada"), { cursor: "ada" }],
+      [page([], "bob"), {}],
+    ] as const) {
+      stub(json(200, body));
+      expect(await failure(session().roles({ projectId: project("web"), ...input })), JSON.stringify(body)).toMatchObject({ category: "internal", reason: "mismatched_response" });
+    }
+  });
+
+  it("grant and revoke send exactly the four fields with the caller's key, once", async () => {
+    for (const [method, operation, granted] of [["grantRole", "role.grant", true], ["revokeRole", "role.revoke", false]] as const) {
+      const fetch = stub(json(200, change({ granted })));
+      const input = { projectId: project("web"), accountId: id("ada"), role: "reader" as const, expectedRevision: REVISION };
+      await expect(session()[method]({ ...input, extra: "x" } as typeof input, "k-1")).resolves.toEqual(change({ granted }));
+      const { path, headers, body } = sent(fetch);
+      expect(path).toBe(`/api/operations/${operation}`);
+      expect(headers.get("idempotency-key")).toBe("k-1");
+      expect(body).toEqual(input);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    const guard = stub(json(200, change()));
+    const valid = { projectId: project("web"), accountId: id("ada"), role: "reader" as const, expectedRevision: REVISION };
+    for (const input of [{ role: "admin" }, { expectedRevision: "abc" }, { accountId: "bad id" }, { projectId: "" }]) {
+      await expect(session().grantRole({ ...valid, ...input } as typeof valid, "k")).rejects.toThrow(TypeError);
+    }
+    await expect(session().grantRole(valid, "bad key")).rejects.toThrow(TypeError);
+    expect(guard).not.toHaveBeenCalled();
+  });
+
+  it("admin grant and revoke name no project and only the admin role", async () => {
+    const fetch = stub(json(200, change({ projectId: null, role: "admin", granted: false })));
+    await expect(session().revokeAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k")).resolves.toMatchObject({ projectId: null, role: "admin", granted: false });
+    expect(sent(fetch)).toMatchObject({ path: "/api/operations/admin_role.revoke", body: { accountId: "ada", expectedRevision: "0" } });
+    for (const body of [change({ projectId: null, role: "admin", granted: false }), change({ role: "admin" }), change({ projectId: null })]) {
+      stub(json(200, body));
+      // Wrong direction, a project on the installation role, or no project on a project role.
+      expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k")), JSON.stringify(body)).toMatchObject({ category: "outcome_unknown", effect: "unknown" });
+    }
+  });
+
+  it("a change result about another target or state is an unknown outcome, never a confirmation", async () => {
+    const input = { projectId: project("web"), accountId: id("ada"), role: "reader" as const, expectedRevision: REVISION };
+    for (const body of [
+      change({ projectId: "other" }), change({ accountId: "bob" }), change({ role: "operator" }), change({ granted: false }),
+      change({ revision: "x" }), change({ changed: "yes" }), { ...change(), granted: undefined },
+    ]) {
+      stub(json(200, body));
+      const cause = await failure(session().grantRole(input, "k"));
+      expect(cause, JSON.stringify(body)).toMatchObject({ category: "outcome_unknown", retry: "inspect_first", effect: "unknown" });
+      expect(mayHaveTakenEffect(cause)).toBe(true);
+    }
+  });
+
+  it("classifies a revision conflict, a last-admin refusal and disabled mode", async () => {
+    stub(json(409, error("conflict", 409, "role_revision_conflict", "none", "not_started")));
+    const conflict = await failure(session().revokeRole({ projectId: project("web"), accountId: id("ada"), role: "maintainer", expectedRevision: REVISION }, "k"));
+    expect(isRevisionConflict(conflict)).toBe(true);
+    expect(mayHaveTakenEffect(conflict)).toBe(false);
+    stub(json(409, error("conflict", 409, "last_admin", "none", "not_started")));
+    expect(isLastAdmin(await failure(session().revokeAdmin({ accountId: id("ada"), expectedRevision: REVISION }, "k")))).toBe(true);
+    stub(json(503, error("unavailable", 503, "accounts_not_enabled", "none", null)));
+    expect(isAccountsDisabled(await failure(accountOperations({ kind: "open" }).roles({ projectId: project("web") })))).toBe(true);
+    // A transport failure of a role mutation is an unknown outcome; of role.list, a plain retryable failure.
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
+    expect(await failure(session().grantAdmin({ accountId: id("ada"), expectedRevision: "0" }, "k"))).toMatchObject({ category: "outcome_unknown" });
+    expect(await failure(session().roles({ projectId: project("web") }))).toMatchObject({ category: "unavailable", retry: "retry", effect: null });
   });
 });

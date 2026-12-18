@@ -6,10 +6,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, RefreshCw } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, LogOut, RefreshCw, Settings2 } from "lucide-react";
 import {
-  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, mayHaveTakenEffect,
-  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary,
+  ACCOUNT_TOKENS_LIMIT, isAccountNotFound, isLastAdmin, isLoginStale, isRequestInProgress, isRevisionConflict, mayHaveTakenEffect,
+  type AccountDetail, type AccountId, type AccountOperationError, type AccountSummary, type ProjectId,
 } from "./account-admin-client";
 import type { AccountDetailView, AccountListView, AdminAccess } from "./use-account-administration";
 
@@ -20,6 +20,7 @@ export function describeAdminError(t: T, error: AccountOperationError | null): s
   if (!error) return t("accountAdmin.error.unavailable");
   if (isLastAdmin(error)) return t("accountAdmin.error.lastAdmin");
   if (isLoginStale(error)) return t("accountAdmin.error.loginStale");
+  if (isRevisionConflict(error)) return t("accountRoles.conflict");
   if (isRequestInProgress(error)) return t("accountAdmin.error.inProgress");
   if (error.reason === "idempotency_conflict") return t("accountAdmin.error.keyConflict");
   if (mayHaveTakenEffect(error)) return t("accountAdmin.error.outcomeUnknown");
@@ -43,17 +44,59 @@ function StatusBadge({ status }: { status: AccountSummary["status"] }) {
   return <Badge variant={status === "active" ? "secondary" : "outline"}>{t(`accountAdmin.status.${status}`)}</Badge>;
 }
 
-/** A refusal that cleared the rows: administration disabled by mode, denied by authority, or a rejected credential. */
-export function AdminRefusal({ access, onRetry }: { access: Exclude<AdminAccess, "pending" | "allowed">; onRetry: () => void }) {
+/**
+ * A refusal that cleared the rows: administration disabled by mode, denied by
+ * authority, or a rejected credential. `scope` picks the account or the
+ * project-role wording; `children` adds context that names no other account.
+ */
+export function AdminRefusal({ access, onRetry, scope = "accountAdmin", children }: {
+  access: Exclude<AdminAccess, "pending" | "allowed">;
+  onRetry: () => void;
+  scope?: "accountAdmin" | "accountRoles";
+  children?: ReactNode;
+}) {
   const { t } = useI18n();
   const disabled = access === "disabled";
   return (
     <Alert variant={disabled ? "default" : "destructive"} data-account-refusal={access}>
       <AlertTriangle aria-hidden />
-      <AlertTitle>{t(`accountAdmin.refusal.${access}.title`)}</AlertTitle>
+      <AlertTitle>{t(`${scope}.refusal.${access}.title`)}</AlertTitle>
       <AlertDescription className="grid gap-2">
-        <span className="max-w-prose">{t(`accountAdmin.refusal.${access}`)}</span>
+        {children}
+        <span className="max-w-prose">{t(`${scope}.refusal.${access}`)}</span>
         <span><Button type="button" variant="outline" size="sm" onClick={onRetry}><RefreshCw aria-hidden />{t("accountAdmin.refusal.retry")}</Button></span>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+/** Guidance for a stale login: the change needs a sign-in from the last ten minutes. */
+export function FreshLoginHint({ onReauthenticate }: { onReauthenticate: () => void }) {
+  const { t } = useI18n();
+  return <Button type="button" variant="outline" size="sm" onClick={onReauthenticate}><LogOut aria-hidden />{t("accountAdmin.reauthenticate")}</Button>;
+}
+
+/**
+ * The failure of one mutation attempt inside its dialog. A stale login offers
+ * the explicit fresh sign-in; a revision conflict offers an explicit refresh
+ * when the caller gives one. `message` overrides the generic description.
+ */
+export function AttemptError({ error, onReauthenticate, onConflictRefresh, message }: {
+  error: AccountOperationError | null;
+  onReauthenticate: () => void;
+  onConflictRefresh?: () => void;
+  message?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <Alert variant="destructive" role="alert">
+      <AlertTriangle aria-hidden />
+      <AlertDescription className="grid gap-2">
+        <span>{message ?? describeAdminError(t, error)}</span>
+        {isLoginStale(error) && <span><FreshLoginHint onReauthenticate={onReauthenticate} /></span>}
+        {isRevisionConflict(error) && onConflictRefresh && (
+          <span><Button type="button" variant="outline" size="sm" onClick={onConflictRefresh}><RefreshCw aria-hidden />{t("accountRoles.conflictRefresh")}</Button></span>
+        )}
       </AlertDescription>
     </Alert>
   );
@@ -133,7 +176,7 @@ export const AccountList = forwardRef<HTMLHeadingElement, {
   );
 });
 
-function Roles({ account }: { account: AccountDetail }) {
+function Roles({ account, onManageProject }: { account: AccountDetail; onManageProject?: (projectId: ProjectId) => void }) {
   const { t } = useI18n();
   return (
     <>
@@ -147,6 +190,12 @@ function Roles({ account }: { account: AccountDetail }) {
               <li key={entry.projectId} className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <span className="break-all font-mono text-xs">{entry.projectId}</span>
                 {entry.roles.map(role => <Badge key={role} variant="outline" className="font-mono">{role}</Badge>)}
+                {onManageProject && (
+                  <Button type="button" variant="ghost" size="sm" className="h-7 px-2" onClick={() => onManageProject(entry.projectId)}
+                    aria-label={t("accountAdmin.detail.manageRoles", { id: entry.projectId })}>
+                    <Settings2 aria-hidden />{t("accountAdmin.detail.manage")}
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -192,8 +241,10 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
   /** Shown only where the back control is needed: always in a stacked layout, otherwise on small screens. */
   backClassName?: string;
   actions?: ReactNode;
+  /** Opens the project's role management; absent where roles are read-only. */
+  onManageProject?: (projectId: ProjectId) => void;
   className?: string;
-}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, className }, heading) {
+}>(function AccountDetailPanel({ detail, isSelf, onBack, backClassName, actions, onManageProject, className }, heading) {
   const { t } = useI18n();
   const account = detail.account;
   return (
@@ -223,7 +274,7 @@ export const AccountDetailPanel = forwardRef<HTMLHeadingElement, {
             <dt className="text-muted-foreground">{t("accountAdmin.detail.kind")}</dt><dd>{t(`accountAdmin.kind.${account.kind}`)}</dd>
             <dt className="text-muted-foreground">{t("accountAdmin.detail.status")}</dt><dd><StatusBadge status={account.status} /></dd>
             <dt className="text-muted-foreground">{t("accountAdmin.detail.enrollment")}</dt><dd>{enrollmentText(t, account)}</dd>
-            <Roles account={account} />
+            <Roles account={account} onManageProject={onManageProject} />
           </dl>
           {account.status === "disabled" && <p className="max-w-prose text-sm text-muted-foreground">{t("accountAdmin.detail.retained")}</p>}
           <section aria-labelledby="account-tokens-heading" className="grid gap-2">

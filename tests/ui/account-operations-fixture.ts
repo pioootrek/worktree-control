@@ -1,14 +1,19 @@
-import type {
-  AccountCreateResult, AccountDetail, AccountDisableResult, AccountGetResult, AccountId, AccountListResult, AccountProjectRoles, AccountSummary,
-  AccountTokenSummary,
+import {
+  projectRoles,
+  type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountGetResult, type AccountId, type AccountListResult,
+  type AccountProjectRoles, type AccountSummary, type AccountTokenSummary, type ProjectRole, type RoleChangeResult, type RoleListResult,
 } from "../../src/features/account-admin/account-admin-client";
 
 /**
- * Fixture-side state of the four account operations for the static-export
- * browser tests. Answers follow the released contract (docs/authorization-
- * contract.md, account administration): the direct success shape, the public
- * error envelope, ascending-ID pages of at most 20, retained results per
- * idempotency key, and the last-admin rule. The shapes are typed against the
+ * Fixture-side state of the account and role operations for the
+ * static-export browser tests. Answers follow the released contract
+ * (docs/authorization-contract.md, account and role administration): the
+ * direct success shape, the public error envelope, ascending-ID pages of at
+ * most 20, retained results per idempotency key, role revisions with
+ * `role_revision_conflict`, and the last-admin rule. Authority follows the
+ * stored roles of the signed-in account: `accounts:manage` while it is an
+ * active admin, `roles:manage` on a project while it is an admin or that
+ * project's maintainer. The shapes are typed against the
  * contract through the browser client's re-exports, so a drift fails the
  * typecheck. Real authority, freshness and transport checks are proven by
  * the installed transport tests, not here.
@@ -24,9 +29,16 @@ export interface AccountOperationCall {
   cookie: string | null;
 }
 
+/** An account as stored; `account.get` adds its admin revision. */
+export type StoredAccount = Omit<AccountDetail, "adminRevision">;
+
 export interface AccountOperationsFixture {
-  accounts: Map<string, AccountDetail>;
-  /** `disabled` answers accounts_not_enabled (open/token mode); `denied` a current-authority refusal. */
+  accounts: Map<string, StoredAccount>;
+  /**
+   * `disabled` answers accounts_not_enabled (open/token mode) to every
+   * operation; `denied` refuses `accounts:manage` whatever the stored roles,
+   * leaving project role authority to a stored maintainer role.
+   */
   mode: "allowed" | "denied" | "disabled";
   /** Mutations answer login_stale while set. */
   loginStale: boolean;
@@ -37,22 +49,30 @@ export interface AccountOperationsFixture {
   created: number;
   /** Operations whose next answer is committed and retained, then lost: the connection drops before the reply. */
   dropAnswers: Set<string>;
+  /** Role revision per project; absent is `0`. */
+  projectRevisions: Map<string, string>;
+  /** Admin-role revision per account; absent is `0`. */
+  adminRevisions: Map<string, string>;
+  revisions: number;
 }
 
 export const SELF_ID = "acct-1";
 export const PROJECT = "fixture-web";
+/** A second project on which only the agent holds a role. */
+export const OTHER_PROJECT = "fixture-api";
 const project = PROJECT as AccountProjectRoles["projectId"];
 const NOW = "2030-01-01T00:00:00.000Z";
 export const LONG_LABEL = `Deployment runner for the nightly release pipeline ${"x".repeat(80)} end`;
 
 export const publicError = (category: string, status: number, reason: string, retry: string, effect: string | null) => ({ status, json: { error: { category, status, reason, retry, effect } } });
-const isMutation = (operation: string) => operation === "account.create" || operation === "account.disable";
+const OPERATIONS = ["account.list", "account.get", "account.create", "account.disable", "role.list", "role.grant", "role.revoke", "admin_role.grant", "admin_role.revoke"];
+const isMutation = (operation: string) => !["account.list", "account.get", "role.list"].includes(operation);
 
 function token(index: number, overrides: Partial<AccountTokenSummary> = {}): AccountTokenSummary {
   return { tokenId: `tok-${String(index).padStart(2, "0")}`, label: `token ${index}`, status: "active", createdAt: NOW, expiresAt: null, revokedAt: null, ...overrides };
 }
 
-function account(accountId: string, values: Partial<AccountDetail> & Pick<AccountDetail, "kind">): AccountDetail {
+function account(accountId: string, values: Partial<StoredAccount> & Pick<StoredAccount, "kind">): StoredAccount {
   return {
     accountId: accountId as AccountId, status: "active", enrollment: values.kind === "human" ? "active" : null, tokens: [], tokensTruncated: false,
     roles: { installation: [], projects: [] }, ...values,
@@ -61,8 +81,8 @@ function account(accountId: string, values: Partial<AccountDetail> & Pick<Accoun
 
 /** 23 accounts: two pages. The signed-in human `acct-1` is the only installation admin. */
 export function accountOperationsFixture(): AccountOperationsFixture {
-  const accounts = new Map<string, AccountDetail>();
-  const add = (detail: AccountDetail) => accounts.set(detail.accountId, detail);
+  const accounts = new Map<string, StoredAccount>();
+  const add = (detail: StoredAccount) => accounts.set(detail.accountId, detail);
   add(account(SELF_ID, { kind: "human", roles: { installation: ["admin"], projects: [] } }));
   add(account("agent-ci", {
     kind: "agent",
@@ -73,10 +93,28 @@ export function accountOperationsFixture(): AccountOperationsFixture {
   add(account("agent-old", { kind: "agent", status: "disabled", tokens: [token(9, { status: "revoked", revokedAt: NOW })] }));
   add(account("human-reader", { kind: "human", enrollment: "absent", roles: { installation: [], projects: [{ projectId: project, roles: ["reader"] }] } }));
   for (let index = 1; index <= 19; index += 1) add(account(`user-${String(index).padStart(2, "0")}`, { kind: "human" }));
-  return { accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set() };
+  return {
+    accounts, mode: "allowed", loginStale: false, override: null, calls: [], retained: new Map(), created: 0, dropAnswers: new Set(),
+    projectRevisions: new Map(), adminRevisions: new Map(), revisions: 0,
+  };
 }
 
-const summary = (detail: AccountDetail): AccountSummary => ({
+/** Give one account roles on one project, in the contract's order, as stored state (no revision change). */
+export function setProjectRoles(f: AccountOperationsFixture, accountId: string, projectId: string, roles: ProjectRole[]): void {
+  const target = f.accounts.get(accountId)!;
+  const others = target.roles.projects.filter(entry => entry.projectId !== projectId);
+  const ordered = projectRoles.filter(role => roles.includes(role));
+  const projects = ordered.length ? [...others, { projectId: projectId as AccountProjectRoles["projectId"], roles: ordered }] : others;
+  f.accounts.set(accountId, { ...target, roles: { ...target.roles, projects: projects.sort((left, right) => (left.projectId < right.projectId ? -1 : 1)) } });
+}
+
+/** A new valid revision: 32 lowercase hex digits. */
+export function nextRevision(f: AccountOperationsFixture): string {
+  f.revisions += 1;
+  return f.revisions.toString(16).padStart(32, "0");
+}
+
+const summary = (detail: StoredAccount): AccountSummary => ({
   accountId: detail.accountId, kind: detail.kind, status: detail.status, enrollment: detail.enrollment, tokens: detail.tokens, tokensTruncated: detail.tokensTruncated,
 });
 
@@ -86,9 +124,10 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   const overridden = f.override?.(call);
   if (overridden) return overridden;
   const { operation, body, key } = call;
-  if (!["account.list", "account.get", "account.create", "account.disable"].includes(operation)) return publicError("not_found", 404, "operation_not_found", "none", null);
+  if (!OPERATIONS.includes(operation)) return publicError("not_found", 404, "operation_not_found", "none", null);
   if (f.mode === "disabled") return publicError("unavailable", 503, "accounts_not_enabled", "none", isMutation(operation) ? "not_started" : null);
-  if (f.mode === "denied") return publicError("forbidden", 403, "permission_denied", "none", isMutation(operation) ? "not_started" : null);
+  const permitted = operation.startsWith("role.") ? managesRoles(f, String(body.projectId)) : managesAccounts(f);
+  if (!permitted) return publicError("forbidden", 403, "permission_denied", "none", isMutation(operation) ? "not_started" : null);
   if (key !== null && !isMutation(operation)) return publicError("invalid_request", 400, "idempotency_not_supported", "none", null);
   if (isMutation(operation) && f.loginStale) return publicError("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started");
   const fingerprint = JSON.stringify([operation, body]);
@@ -101,6 +140,21 @@ export function answerAccountOperation(f: AccountOperationsFixture, call: Accoun
   if (f.dropAnswers.delete(operation)) return "abort";
   return answer;
 }
+
+/** `accounts:manage`: the signed-in account is an active admin and the mode does not deny it. */
+function managesAccounts(f: AccountOperationsFixture): boolean {
+  const self = f.accounts.get(SELF_ID);
+  return f.mode === "allowed" && self?.status === "active" && self.roles.installation.includes("admin");
+}
+
+/** `roles:manage` on one project: an admin, or that project's maintainer. */
+function managesRoles(f: AccountOperationsFixture, projectId: string): boolean {
+  const self = f.accounts.get(SELF_ID);
+  if (!self || self.status !== "active") return false;
+  return managesAccounts(f) || self.roles.projects.some(entry => entry.projectId === projectId && entry.roles.includes("maintainer"));
+}
+
+const recipientAccepts = (role: string, kind: string) => (role === "maintainer" || role === "admin" ? kind === "human" : role === "executor" ? kind === "agent" : true);
 
 function run(f: AccountOperationsFixture, operation: string, body: Record<string, unknown>): { status: number; json: unknown } {
   const sorted = [...f.accounts.values()].sort((left, right) => (left.accountId < right.accountId ? -1 : 1));
@@ -116,7 +170,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
     case "account.get": {
       const found = f.accounts.get(String(body.accountId));
       if (!found) return publicError("not_found", 404, "account_not_found", "none", null);
-      const json: AccountGetResult = { account: found };
+      const json: AccountGetResult = { account: { ...found, adminRevision: f.adminRevisions.get(found.accountId) ?? "0" } };
       return { status: 200, json };
     }
     case "account.create": {
@@ -139,6 +193,62 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       f.accounts.set(target.accountId, { ...target, status: "disabled", tokens: target.tokens.map(entry => entry.status === "active" ? { ...entry, status: "revoked", revokedAt: NOW } : entry) });
       const json: AccountDisableResult = {
         account: { accountId: target.accountId, kind: target.kind, status: "disabled" }, changed, revokedTokens: revoked, reclaimedSessions: changed ? 2 : 0, sessionsRemaining: false,
+      };
+      return { status: 200, json };
+    }
+    case "role.list": {
+      const projectId = String(body.projectId);
+      const limit = typeof body.limit === "number" ? body.limit : 20;
+      const after = typeof body.cursor === "string" ? body.cursor : null;
+      const holders = sorted.flatMap(entry => {
+        const held = entry.roles.projects.find(roles => roles.projectId === projectId);
+        return held ? [{ accountId: entry.accountId, kind: entry.kind, status: entry.status, roles: held.roles as ProjectRole[] }] : [];
+      });
+      const rest = after === null ? holders : holders.filter(entry => entry.accountId > after);
+      const items = rest.slice(0, limit);
+      const json: RoleListResult = {
+        projectId: projectId as RoleListResult["projectId"], revision: f.projectRevisions.get(projectId) ?? "0", items,
+        nextCursor: rest.length > limit ? items.at(-1)!.accountId : null,
+      };
+      return { status: 200, json };
+    }
+    case "role.grant": case "role.revoke": {
+      const projectId = String(body.projectId);
+      const role = String(body.role) as ProjectRole;
+      if ((f.projectRevisions.get(projectId) ?? "0") !== body.expectedRevision) return publicError("conflict", 409, "role_revision_conflict", "none", "not_started");
+      const target = f.accounts.get(String(body.accountId));
+      if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
+      if (!projectRoles.includes(role)) return publicError("invalid_request", 400, "invalid_role", "none", "not_started");
+      const granted = operation === "role.grant";
+      if (granted && !recipientAccepts(role, target.kind)) return publicError("invalid_request", 400, "role_recipient_kind", "none", "not_started");
+      const held = target.roles.projects.find(entry => entry.projectId === projectId)?.roles ?? [];
+      const changed = held.includes(role) !== granted;
+      if (changed) {
+        setProjectRoles(f, target.accountId, projectId, granted ? [...held, role] : held.filter(entry => entry !== role));
+        f.projectRevisions.set(projectId, nextRevision(f));
+      }
+      const json: RoleChangeResult = {
+        projectId: projectId as RoleListResult["projectId"], accountId: target.accountId, role, granted, changed, revision: f.projectRevisions.get(projectId) ?? "0",
+      };
+      return { status: 200, json };
+    }
+    case "admin_role.grant": case "admin_role.revoke": {
+      const target = f.accounts.get(String(body.accountId));
+      if (!target) return publicError("not_found", 404, "account_not_found", "none", "not_started");
+      if ((f.adminRevisions.get(target.accountId) ?? "0") !== body.expectedRevision) return publicError("conflict", 409, "role_revision_conflict", "none", "not_started");
+      const granted = operation === "admin_role.grant";
+      if (granted && target.kind !== "human") return publicError("invalid_request", 400, "role_recipient_kind", "none", "not_started");
+      const admins = sorted.filter(entry => entry.kind === "human" && entry.status === "active" && entry.roles.installation.includes("admin"));
+      if (!granted && target.status === "active" && admins.length === 1 && admins[0]!.accountId === target.accountId) {
+        return publicError("conflict", 409, "last_admin", "none", "not_started");
+      }
+      const changed = target.roles.installation.includes("admin") !== granted;
+      if (changed) {
+        f.accounts.set(target.accountId, { ...target, roles: { ...target.roles, installation: granted ? ["admin"] : [] } });
+        f.adminRevisions.set(target.accountId, nextRevision(f));
+      }
+      const json: RoleChangeResult = {
+        projectId: null, accountId: target.accountId, role: "admin", granted, changed, revision: f.adminRevisions.get(target.accountId) ?? "0",
       };
       return { status: 200, json };
     }

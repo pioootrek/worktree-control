@@ -1,17 +1,20 @@
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus,
-  isRole, projectId as parseProjectId, retryDispositions,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT, accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus,
+  isProjectRole, isRole, isRoleRevision, projectId as parseProjectId, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
   type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenSummary, type EffectState, type ErrorCategory, type PublicOperationError, type RetryDisposition,
+  type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId, type ProjectRole,
+  type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem,
+  type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
 
 /**
- * The one typed browser client of the four account administration operations
- * (`account.list`, `account.get`, `account.create`, `account.disable`; D3-1a,
- * dispositions 3.11 and 4.8). Both the account-mode dashboard and the
- * installation dashboard use it; it is the only browser module that imports
- * the operations contract.
+ * The one typed browser client of the account and role administration
+ * operations: `account.list`, `account.get`, `account.create`,
+ * `account.disable` (D3-1a) and `role.list`, `role.grant`, `role.revoke`,
+ * `admin_role.grant`, `admin_role.revoke` (D3-1b; dispositions 3.11 and 4.8).
+ * Both the account-mode dashboard and the installation dashboard use it; it
+ * is the only browser module that imports the operations contract.
  *
  * The credential is explicit and exclusive:
  * - `session`: the same-origin HttpOnly provider cookie, never a header;
@@ -23,10 +26,12 @@ import {
  */
 
 export {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT, projectRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollment, type AccountGetResult, type AccountId,
   type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountRoles, type AccountStatus, type AccountSummary,
-  type AccountTokenSummary, type EffectState, type ErrorCategory, type PublicOperationError, type RetryDisposition,
+  type AccountTokenSummary, type AdminRoleChangeInput, type EffectState, type ErrorCategory, type ProjectId, type ProjectRole,
+  type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem,
+  type RoleListResult, type RoleRevision,
 };
 
 export type AccountAdminCredential =
@@ -34,7 +39,8 @@ export type AccountAdminCredential =
   | { kind: "installation"; token: string }
   | { kind: "open" };
 
-export type AccountOperationId = "account.list" | "account.get" | "account.create" | "account.disable";
+export type AccountOperationId = "account.list" | "account.get" | "account.create" | "account.disable"
+  | "role.list" | "role.grant" | "role.revoke" | "admin_role.grant" | "admin_role.revoke";
 
 const INSTALLATION_TOKEN = /^wsi_[A-Za-z0-9._~+/=-]{1,4096}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -49,6 +55,29 @@ export function installationCredential(token: string, openAccess: string): Accou
   if (token === openAccess) return { kind: "open" };
   return INSTALLATION_TOKEN.test(token) ? { kind: "installation", token } : null;
 }
+
+/** A typed account ID, or null when the text is not one (surrounding whitespace is not trimmed: an ID is exact). */
+export function toAccountId(value: string): AccountId | null {
+  try { return parseAccountId(value); } catch { return null; }
+}
+/** A typed durable project ID, or null when the text is not one. */
+export function toProjectId(value: string): ProjectId | null {
+  try { return parseProjectId(value); } catch { return null; }
+}
+/** Which account kind may hold a project role: `maintainer` only a human, `executor` only an agent. */
+export function roleRecipient(role: ProjectRole): "any" | AccountKind {
+  return roleDefinitions[role].recipient;
+}
+const recipientAccepts = (role: Role, kind: AccountKind) => {
+  const recipient = roleDefinitions[role].recipient;
+  return recipient === "any" || recipient === kind;
+};
+/**
+ * Project roles that let the holder widen access or read secrets: `maintainer`
+ * grants roles on the project, `secrets` reads and writes its secrets. Granting
+ * one, or taking one's own `maintainer` away, needs a typed confirmation.
+ */
+export const isSensitiveProjectRole = (role: ProjectRole) => role === "maintainer" || role === "secrets";
 
 /** One stable key per user intent; an explicit retry of that intent reuses it. */
 export function newIntentKey(): string {
@@ -73,7 +102,7 @@ export class AccountOperationError extends Error {
   }
 }
 
-const mutation = (operation: AccountOperationId) => operation === "account.create" || operation === "account.disable";
+const mutation = (operation: AccountOperationId) => operation !== "account.list" && operation !== "account.get" && operation !== "role.list";
 
 /** A failure whose effect is not known to be absent: the user must inspect before any retry. */
 function unknownOutcome(reason: string): AccountOperationError {
@@ -126,6 +155,16 @@ const count = (value: unknown): number => (typeof value === "number" && Number.i
 const brandedAccountId = (value: unknown): AccountId => { try { return parseAccountId(value); } catch { return fail(); } };
 const array = (value: unknown, max: number): unknown[] => (Array.isArray(value) && value.length <= max ? value : fail());
 const kindOf = (value: unknown): AccountKind => (value === "human" || value === "agent" ? value : fail());
+const statusOf = (value: unknown): AccountStatus => (value === "active" || value === "disabled" ? value : fail());
+const brandedProjectId = (value: unknown): ProjectId => { try { return parseProjectId(value); } catch { return fail(); } };
+const revisionOf = (value: unknown): RoleRevision => (isRoleRevision(value) ? value : fail());
+/** Roles as the contract releases them: distinct, in its role order, never empty. */
+function orderedRoles<R extends Role>(value: unknown, max: number, accept: (role: unknown) => role is R): R[] {
+  const held = array(value, max).map(role => (accept(role) ? role : fail()));
+  if (!held.length) fail();
+  held.forEach((role, index) => { if (index > 0 && contractRoles.indexOf(held[index - 1]!) >= contractRoles.indexOf(role)) fail(); });
+  return held;
+}
 
 function parseToken(value: unknown): AccountTokenSummary {
   const token = object(value);
@@ -141,7 +180,7 @@ function parseToken(value: unknown): AccountTokenSummary {
 function parseSummary(value: unknown): AccountSummary {
   const account = object(value);
   const kind = kindOf(account.kind);
-  const status: AccountStatus = account.status === "active" || account.status === "disabled" ? account.status : fail();
+  const status = statusOf(account.status);
   const enrollment: AccountEnrollment | null = kind === "agent"
     ? (account.enrollment === null ? null : fail())
     : (account.enrollment === "absent" || account.enrollment === "active" || account.enrollment === "revoked" ? account.enrollment : fail());
@@ -155,11 +194,27 @@ function parseRoles(value: unknown): AccountRoles {
   const installation = array(roles.installation, 1).map(role => (role === "admin" ? "admin" as const : fail()));
   const projects = array(roles.projects, 5001).map((entry): AccountProjectRoles => {
     const item = object(entry);
-    const project = (() => { try { return parseProjectId(item.projectId); } catch { return fail(); } })();
-    const held = array(item.roles, 5).map(role => (isRole(role) && role !== "admin" ? role : fail()));
-    return { projectId: project, roles: held.length ? held : fail() };
+    return { projectId: brandedProjectId(item.projectId), roles: orderedRoles(item.roles, projectRoles.length, isProjectRole) };
   });
   return { installation, projects };
+}
+
+function parseRoleItem(value: unknown): RoleListItem {
+  const item = object(value);
+  const kind = kindOf(item.kind);
+  const held = orderedRoles(item.roles, projectRoles.length, isProjectRole);
+  // A role the account's kind cannot hold is not a released answer.
+  if (!held.every(role => recipientAccepts(role, kind))) fail();
+  return { accountId: brandedAccountId(item.accountId), kind, status: statusOf(item.status), roles: held };
+}
+
+function parseRoleChange(value: unknown): RoleChangeResult {
+  const body = object(value);
+  const projectId = body.projectId === null ? null : brandedProjectId(body.projectId);
+  const role = isRole(body.role) ? body.role : fail();
+  // The installation role has no project; a project role always names one.
+  if ((role === "admin") !== (projectId === null)) fail();
+  return { projectId, accountId: brandedAccountId(body.accountId), role, granted: bool(body.granted), changed: bool(body.changed), revision: revisionOf(body.revision) };
 }
 
 function parseResult(operation: AccountOperationId, value: unknown): unknown {
@@ -170,8 +225,14 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
       const nextCursor = body.nextCursor === null ? null : text(body.nextCursor, 160);
       return { items, nextCursor } satisfies AccountListResult;
     }
-    case "account.get":
-      return { account: { ...parseSummary(body.account), roles: parseRoles(object(body.account).roles) } } satisfies AccountGetResult;
+    case "account.get": {
+      const account = object(body.account);
+      const detail: AccountDetail = { ...parseSummary(account), roles: parseRoles(account.roles), adminRevision: revisionOf(account.adminRevision) };
+      // Only a human holds the installation role.
+      if (detail.roles.installation.length && detail.kind !== "human") fail();
+      for (const entry of detail.roles.projects) if (!entry.roles.every(role => recipientAccepts(role, detail.kind))) fail();
+      return { account: detail } satisfies AccountGetResult;
+    }
     case "account.create": {
       const account = parseSummary(body.account);
       // A created account holds no token, role or enrollment and starts active.
@@ -186,6 +247,16 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
         sessionsRemaining: bool(body.sessionsRemaining),
       } satisfies AccountDisableResult;
     }
+    case "role.list": {
+      const items = array(body.items, ROLE_LIST_LIMIT).map(parseRoleItem);
+      // Sorted by account ID, each account once.
+      items.forEach((item, index) => { if (index > 0 && !(items[index - 1]!.accountId < item.accountId)) fail(); });
+      // The cursor is an account ID: the next page starts after it.
+      const nextCursor = body.nextCursor === null ? null : brandedAccountId(body.nextCursor);
+      return { projectId: brandedProjectId(body.projectId), revision: revisionOf(body.revision), items, nextCursor } satisfies RoleListResult;
+    }
+    case "role.grant": case "role.revoke": case "admin_role.grant": case "admin_role.revoke":
+      return parseRoleChange(body);
   }
 }
 
@@ -266,7 +337,65 @@ export function accountOperations(credential: AccountAdminCredential) {
     disable: (accountId: AccountId, key: string, signal?: AbortSignal) =>
       send<AccountDisableResult>(credential, "account.disable", { accountId },
         { key, signal, matches: result => result.account.accountId === accountId }),
+    /**
+     * One page of the accounts holding roles on one project. The answer must
+     * name the requested project, stay within the requested size and continue
+     * strictly after the cursor; a cursor that does not advance is malformed.
+     * Invalid input rejects with a TypeError before anything is sent.
+     */
+    roles: async (input: { projectId: ProjectId; cursor?: string | null; limit?: number }, signal?: AbortSignal) => {
+      const projectId = checkedProject(input.projectId);
+      const limit = input.limit ?? ROLE_LIST_LIMIT;
+      if (!Number.isInteger(limit) || limit < 1 || limit > ROLE_LIST_LIMIT) throw new TypeError("Invalid role list limit.");
+      const cursor = input.cursor ? checkedAccount(input.cursor) : null;
+      return send<RoleListResult>(credential, "role.list", {
+        projectId,
+        ...(input.limit !== undefined ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
+      }, {
+        signal,
+        matches: result => result.projectId === projectId && result.items.length <= limit
+          && (cursor === null || result.items.every(item => item.accountId > cursor))
+          && (result.nextCursor === null || (result.items.length > 0 && (cursor === null || result.nextCursor > cursor))),
+      });
+    },
+    grantRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.grant", input, key, signal),
+    revokeRole: (input: RoleChangeInput, key: string, signal?: AbortSignal) => changeProjectRole(credential, "role.revoke", input, key, signal),
+    grantAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.grant", input, key, signal),
+    revokeAdmin: (input: AdminRoleChangeInput, key: string, signal?: AbortSignal) => changeAdminRole(credential, "admin_role.revoke", input, key, signal),
   };
+}
+
+const checkedProject = (value: unknown): ProjectId => { try { return parseProjectId(value); } catch { throw new TypeError("Invalid project ID."); } };
+const checkedAccount = (value: unknown): AccountId => { try { return parseAccountId(value); } catch { throw new TypeError("Invalid account ID."); } };
+const checkedRevision = (value: unknown): RoleRevision => { if (!isRoleRevision(value)) throw new TypeError("Invalid role revision."); return value; };
+
+/**
+ * A project role grant or revocation. Only the four named fields are sent; the
+ * answer must describe exactly this project, account and role in the state
+ * the request asked for, else its effect is unknown.
+ */
+async function changeProjectRole(credential: AccountAdminCredential, operation: "role.grant" | "role.revoke", input: RoleChangeInput, key: string, signal?: AbortSignal) {
+  const body: RoleChangeInput = {
+    projectId: checkedProject(input.projectId), accountId: checkedAccount(input.accountId),
+    role: isProjectRole(input.role) ? input.role : (() => { throw new TypeError("Invalid project role."); })(),
+    expectedRevision: checkedRevision(input.expectedRevision),
+  };
+  const granted = operation === "role.grant";
+  return send<RoleChangeResult>(credential, operation, body, {
+    key, signal,
+    matches: result => result.projectId === body.projectId && result.accountId === body.accountId && result.role === body.role && result.granted === granted,
+  });
+}
+
+/** The installation `admin` role of one account; the answer must name no project and that account. */
+async function changeAdminRole(credential: AccountAdminCredential, operation: "admin_role.grant" | "admin_role.revoke", input: AdminRoleChangeInput, key: string, signal?: AbortSignal) {
+  const body: AdminRoleChangeInput = { accountId: checkedAccount(input.accountId), expectedRevision: checkedRevision(input.expectedRevision) };
+  const granted = operation === "admin_role.grant";
+  return send<RoleChangeResult>(credential, operation, body, {
+    key, signal,
+    matches: result => result.projectId === null && result.accountId === body.accountId && result.role === "admin" && result.granted === granted,
+  });
 }
 export type AccountOperations = ReturnType<typeof accountOperations>;
 
@@ -281,6 +410,8 @@ export const isForbidden = (cause: unknown) => isOperationError(cause) && cause.
 export const isLoginStale = (cause: unknown) => isOperationError(cause) && cause.category === "login_stale";
 export const isLastAdmin = (cause: unknown) => isOperationError(cause) && cause.reason === "last_admin";
 export const isAccountNotFound = (cause: unknown) => isOperationError(cause) && cause.category === "not_found" && cause.reason === "account_not_found";
+/** The role revision the request was decided on is no longer current: nothing changed, the user refreshes and decides again. */
+export const isRevisionConflict = (cause: unknown) => isOperationError(cause) && cause.reason === "role_revision_conflict";
 /** The effect may have happened: never retried blindly; the user inspects first, and an explicit retry reuses the intent key. */
 export const mayHaveTakenEffect = (cause: unknown) => isOperationError(cause)
   && (cause.category === "outcome_unknown" || cause.effect === "committed" || cause.effect === "unknown" || cause.effect === "cleanup_unconfirmed");

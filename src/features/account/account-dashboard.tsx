@@ -11,6 +11,7 @@ import { useTheme } from "@/features/dashboard/theme-toggle";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { ACCOUNT_SESSION } from "@/features/knowledge/knowledge-client";
 import { AccountAdministration } from "@/features/account-admin/account-administration";
+import { ProjectRolesView } from "@/features/account-admin/project-roles";
 import type { ScopedProjectStatus, ScopedProjectSummary, ScopedWorktree } from "@/shared/contracts/runtime-access";
 import type { ScopedEnvironmentProfiles, ScopedProjectConfiguration } from "@/shared/contracts/scoped-configuration";
 import { AlertTriangle, Languages, LoaderCircle, LogOut, Moon, RefreshCw, Sun } from "lucide-react";
@@ -21,12 +22,14 @@ import {
 } from "./runtime-client";
 import type { AccountSession } from "./use-account-session";
 
-type AccountTab = "projects" | "knowledge" | "accounts" | "security";
+type AccountTab = "projects" | "knowledge" | "accounts" | "roles" | "security";
 const subscribeLocation = (listener: () => void) => { window.addEventListener("popstate", listener); return () => window.removeEventListener("popstate", listener); };
 const accountTabSnapshot = (): AccountTab => {
   const view = new URLSearchParams(window.location.search).get("view");
-  return view === "knowledge" || view === "accounts" || view === "security" ? view : "projects";
+  return view === "knowledge" || view === "accounts" || view === "roles" || view === "security" ? view : "projects";
 };
+/** The project of the Roles view (`rolesProject`), as typed in the URL; the view validates it before any request. */
+const rolesProjectSnapshot = (): string | null => new URLSearchParams(window.location.search).get("rolesProject");
 // Wait for the browser URL before mounting a privileged panel during hydration.
 const serverAccountTabSnapshot = () => null;
 
@@ -53,10 +56,14 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
   const { t, locale, setLocale } = useI18n();
   const { dark, toggle: toggleTheme } = useTheme();
   const tab = useSyncExternalStore(subscribeLocation, accountTabSnapshot, serverAccountTabSnapshot);
-  const navigate = (next: AccountTab) => {
+  const rolesProject = useSyncExternalStore(subscribeLocation, rolesProjectSnapshot, serverAccountTabSnapshot);
+  /** A tab change drops the Roles project; opening a project in the Roles view records it, so Back returns to the previous one. */
+  const navigate = (next: AccountTab, project?: string) => {
     const url = new URL(window.location.href);
     if (next === "projects") url.searchParams.delete("view");
     else url.searchParams.set("view", next);
+    if (next === "roles" && project !== undefined) url.searchParams.set("rolesProject", project);
+    else url.searchParams.delete("rolesProject");
     if (url.href === window.location.href) return;
     window.history.pushState(null, "", url);
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -71,6 +78,7 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
             <TabsTrigger className="min-h-9" value="projects">{t("account.tab.projects")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="knowledge">{t("knowledge.title")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="accounts">{t("account.tab.accounts")}</TabsTrigger>
+            <TabsTrigger className="min-h-9" value="roles">{t("account.tab.roles")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="security">{t("account.tab.security")}</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -101,7 +109,19 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
         )}
         {tab === "accounts" && (
           // Keyed by the signed-in account: another identity never sees this one's rows, notices or pending mutations.
-          <AccountAdministration key={session.principal.id} currentAccountId={session.principal.id} onSessionLost={onSessionLost} onReauthenticate={onSignOut} />
+          <AccountAdministration key={session.principal.id} currentAccountId={session.principal.id} onSessionLost={onSessionLost} onReauthenticate={onSignOut}
+            onManageProject={projectId => navigate("roles", projectId)} />
+        )}
+        {tab === "roles" && (
+          // Keyed by the signed-in account; the view keys each project's panel by its ID.
+          <ProjectRolesView
+            key={session.principal.id}
+            currentAccountId={session.principal.id}
+            projectId={rolesProject}
+            onOpenProject={projectId => navigate("roles", projectId)}
+            onSessionLost={() => onSessionLost()}
+            onReauthenticate={onSignOut}
+          />
         )}
         {tab === "security" && <AccountSecurity onEnrollmentComplete={message => onSignOutAfterEnrollment(message)} onSessionLost={onSessionLost} />}
       </main>
