@@ -148,7 +148,8 @@ describe("how a refused account ID is reported", () => {
   });
 
   it("stores each numeric case in the storage class its finding names", () => {
-    const database = principals([[{ sql: "42" }, "human"], [42n, "human"], [42, "human"], [4.5, "human"]]);
+    // The same values as the cases above, made distinct: the ID is the key, and 42 as an integer equals 42 as a real.
+    const database = principals([[{ sql: "42" }, "human"], [43n, "human"], [44, "human"], [4.5, "human"]]);
     expect(database.prepare("SELECT typeof(id) FROM remote_principals ORDER BY rowid").pluck().all()).toEqual(["integer", "integer", "real", "real"]);
   });
 
