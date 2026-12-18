@@ -151,9 +151,15 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   const heading = useRef<HTMLHeadingElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const grantTrigger = useRef<HTMLButtonElement>(null);
+  /**
+   * A grant dialog closed into its own re-read (a success or a conflict
+   * refresh) while that re-read disabled the trigger: focus waits on the
+   * heading and returns to the trigger once the page is ready again.
+   */
+  const triggerAfterRead = useRef(false);
   /** The session ended: the sign-in screen owns focus from now on. */
   const signInOwnsFocus = useRef(false);
-  const reset = useCallback(() => { setNotice(null); setGranting(null); setRevoking(null); }, []);
+  const reset = useCallback(() => { triggerAfterRead.current = false; setNotice(null); setGranting(null); setRevoking(null); }, []);
   const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
   const { access, list } = roles;
@@ -182,6 +188,14 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
     const active = document.activeElement;
     if (active === document.body || !focusable(active)) heading.current?.focus();
   }, [access, refusal]);
+  // The re-read a grant dialog closed into is ready: the trigger takes focus back, unless the user already moved it.
+  useEffect(() => {
+    if (!ready || !triggerAfterRead.current) return;
+    triggerAfterRead.current = false;
+    const active = document.activeElement;
+    if (signInOwnsFocus.current || (active !== heading.current && active !== document.body)) return;
+    if (focusable(grantTrigger.current)) grantTrigger.current.focus();
+  }, [ready]);
 
   const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; roles.reload(); };
   const changed = (result: RoleChangeResult, expectedRevision: RoleRevision) => {
@@ -242,8 +256,10 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
           revision={page.revision}
           roles={roles}
           onClose={() => { const opening = granting; setGranting(current => (current === opening ? null : current)); }}
-          returnFocus={() => {
-            // The trigger stays, but it is disabled while the page is re-read and after a refusal.
+          returnFocus={rereading => {
+            // The trigger stays, but it is disabled while the page is re-read and after a refusal. A re-read this dialog
+            // started gives it focus back once the page is ready; a refusal leaves focus on the heading.
+            triggerAfterRead.current = rereading && grantTrigger.current?.disabled === true && !signInOwnsFocus.current;
             restoreFocus(grantTrigger.current);
           }}
           onGranted={changed}
@@ -402,7 +418,8 @@ function Target({ label, children, data }: { label: string; children: string; da
  * the revision of the page shown when the dialog opened. One intent key per
  * account and role: changing either is a different request with a new key,
  * and only an explicit retry of the same request after an unknown outcome
- * reuses it. A sensitive role needs the account ID typed again.
+ * reuses it. A sensitive role needs the account ID typed again. Text that is
+ * not an account ID is marked invalid as it is typed and cannot be sent.
  */
 function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onGranted, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
   projectId: ProjectId;
@@ -410,7 +427,8 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
   revision: RoleRevision;
   roles: Roles;
   onClose: () => void;
-  returnFocus: () => void;
+  /** `rereading` when the grant succeeded or a conflict refresh started: the page is re-read and its trigger disabled meanwhile. */
+  returnFocus: (rereading: boolean) => void;
   onGranted: (result: RoleChangeResult, expectedRevision: RoleRevision) => void;
   /** This dialog's own grant committed and its release was refused; the refusal already closed the dialog. */
   onSavedBeforeLoss: () => void;
@@ -426,14 +444,16 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<AccountOperationError | null>(null);
   const [attempted, setAttempted] = useState(false);
-  const [touched, setTouched] = useState(false);
   const group = useId();
   const accountInput = useId();
   const confirmInput = useId();
+  const completed = useRef(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const accountId = toAccountId(accountText);
+  /** Every non-empty prefix of a valid ID is valid, so this never flags an ID still being typed. */
+  const accountInvalid = accountText !== "" && accountId === null;
   const sensitive = isSensitiveProjectRole(role);
   const confirmed = accountId !== null && (!sensitive || typed === accountId);
   const conflict = isRevisionConflict(error);
@@ -441,7 +461,6 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
   const changeIntent = () => { setKey(newIntentKey()); setError(null); setAttempted(false); };
 
   const submit = async () => {
-    setTouched(true);
     if (pending || !accountId || !confirmed || conflict) return;
     setPending(true); setError(null);
     const input = { projectId, accountId, role, expectedRevision };
@@ -450,16 +469,17 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
     if (committedBeforeRefusal(result)) onSavedBeforeLoss();
     if (!alive.current) return;
     setPending(false);
-    if (result.outcome === "done") { onClose(); onGranted(result.value, expectedRevision); return; }
+    if (result.outcome === "done") { completed.current = true; onClose(); onGranted(result.value, expectedRevision); return; }
     if (result.outcome === "refused" || result.outcome === "discarded") { onClose(); return; }
     setAttempted(true);
     setError(result.error);
   };
   const uncertain = attempted && mayHaveTakenEffect(error);
+  const conflictRefresh = () => { completed.current = true; onConflictRefresh(); };
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !pending) onClose(); }}>
-      <DialogContent closeLabel={t("common.close")} className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={event => { event.preventDefault(); returnFocus(); }}>
+      <DialogContent closeLabel={t("common.close")} className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={event => { event.preventDefault(); returnFocus(completed.current); }}>
         <DialogHeader>
           <DialogTitle>{t("accountRoles.grant.title")}</DialogTitle>
           <DialogDescription>{t("accountRoles.grant.description")}</DialogDescription>
@@ -475,12 +495,12 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
               spellCheck={false}
               className="font-mono"
               disabled={pending}
-              aria-invalid={(touched && !accountId) || undefined}
+              aria-invalid={accountInvalid || undefined}
               aria-describedby={`${accountInput}-help`}
               onChange={event => { setAccountText(event.target.value); setTyped(""); changeIntent(); }}
             />
-            <p id={`${accountInput}-help`} className={cn("text-xs", touched && !accountId ? "text-destructive" : "text-muted-foreground")}>
-              {t(touched && !accountId ? "accountRoles.grant.invalidAccount" : "accountRoles.grant.accountHelp")}
+            <p id={`${accountInput}-help`} className={cn("text-xs", accountInvalid ? "text-destructive" : "text-muted-foreground")}>
+              {t(accountInvalid ? "accountRoles.grant.invalidAccount" : "accountRoles.grant.accountHelp")}
             </p>
           </div>
           <fieldset className="grid gap-2" disabled={pending}>
@@ -510,7 +530,7 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
             </div>
           )}
           {error && (
-            <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={onConflictRefresh} message={describeGrantError(t, error)} />
+            <AttemptError error={error} onReauthenticate={onReauthenticate} onConflictRefresh={conflictRefresh} message={describeGrantError(t, error)} />
           )}
           <DialogFooter>
             <DialogClose asChild><Button type="button" variant="outline" disabled={pending}>{t("common.cancel")}</Button></DialogClose>

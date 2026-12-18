@@ -29,6 +29,13 @@ const rolesFocus = (page: Page) => page.locator("[data-roles-focus]");
 const accountsFocus = (page: Page) => page.locator("[data-accounts-focus]");
 const savedBeforeLoss = (page: Page) => page.getByText(en("accountRoles.savedBeforeLoss"));
 const ineffective = (scope: Page | Locator) => scope.getByText(en("accountRoles.ineffective"));
+/** Warnings a dialog shows before any attempt. Each is an alert of its own, apart from the answer to an attempt. */
+const DIALOG_WARNINGS: readonly TranslationKey[] = [
+  "accountRoles.grant.sensitive.maintainer", "accountRoles.grant.sensitive.secrets", "accountRoles.revoke.self", "accountAdmin.admin.self",
+];
+const warningAlert = (dialog: Locator, key: TranslationKey) => dialog.getByRole("alert").filter({ hasText: en(key) });
+/** The alert that answers this dialog's attempt: every alert that is not one of its warnings. */
+const answerAlert = (dialog: Locator) => DIALOG_WARNINGS.reduce((alerts, key) => alerts.filter({ hasNotText: en(key) }), dialog.getByRole("alert"));
 
 /** Every call rides the session cookie only: never a bearer or a product token. */
 function expectCookieOnly(list: AccountOperationCall[]) {
@@ -174,19 +181,36 @@ test("grant: exact account ID, a sensitive role needs the typed ID, one key per 
   let dialog = await openGrant(page);
   const submit = dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true });
   const account = dialog.getByLabel(en("accountRoles.grant.account"), { exact: true });
+  // Text that is not an account ID is marked as it is typed; neither the button nor Enter sends it.
   await account.fill(" user-05");
-  await submit.click();
+  await expect(account).toHaveAttribute("aria-invalid", "true");
+  await expect(account).toHaveAccessibleDescription(en("accountRoles.grant.invalidAccount"));
   await expect(dialog).toContainText(en("accountRoles.grant.invalidAccount"));
+  await expect(submit).toBeDisabled();
+  await account.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(account).toHaveAttribute("aria-invalid", "true");
+  await expect(answerAlert(dialog)).toHaveCount(0);
   expect(calls(ops, "role.grant")).toHaveLength(0);
+  // The corrected ID clears the mark and can be sent.
   await account.fill("nobody");
+  await expect(account).not.toHaveAttribute("aria-invalid");
+  await expect(account).toHaveAccessibleDescription(en("accountRoles.grant.accountHelp"));
+  await expect(dialog.getByText(en("accountRoles.grant.invalidAccount"))).toHaveCount(0);
+  await expect(submit).toBeEnabled();
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.noAccount"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.error.noAccount"));
   await account.fill("agent-ci");
   await roleRadio(dialog, "maintainer").check();
-  await expect(dialog).toContainText(en("accountRoles.grant.sensitive.maintainer"));
+  // The sensitive-role warning is an alert of its own; the new request cleared the earlier answer.
+  await expect(warningAlert(dialog, "accountRoles.grant.sensitive.maintainer")).toHaveText(en("accountRoles.grant.sensitive.maintainer"));
+  await expect(answerAlert(dialog)).toHaveCount(0);
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("agent-ci");
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.recipient"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.error.recipient"));
+  await expect(warningAlert(dialog, "accountRoles.grant.sensitive.maintainer")).toHaveCount(1);
   const refused = calls(ops, "role.grant");
   expect(refused.map(call => call.body)).toEqual([
     { projectId: PROJECT, accountId: "nobody", role: "reader", expectedRevision: "0" },
@@ -208,8 +232,12 @@ test("grant: exact account ID, a sensitive role needs the typed ID, one key per 
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("user-0");
   await expect(submit).toBeDisabled();
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("user-05");
+  await expect(warningAlert(dialog, "accountRoles.grant.sensitive.secrets")).toHaveText(en("accountRoles.grant.sensitive.secrets"));
+  await expect(answerAlert(dialog)).toHaveCount(0);
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(warningAlert(dialog, "accountRoles.grant.sensitive.secrets")).toHaveCount(1);
   expect(calls(ops, "role.grant")).toHaveLength(3);
   await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
   await expect(dialog).toHaveCount(0);
@@ -231,7 +259,7 @@ test("grant: exact account ID, a sensitive role needs the typed ID, one key per 
   dialog = await openGrant(page);
   await dialog.getByLabel(en("accountRoles.grant.account"), { exact: true }).fill("user-06");
   await dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.loginStale"));
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.error.loginStale"));
   await expect(dialog.getByRole("button", { name: en("accountAdmin.reauthenticate"), exact: true })).toBeVisible();
   expect(calls(ops, "role.grant").at(-1)!.body).toMatchObject({ accountId: "user-06", expectedRevision: ops.projectRevisions.get(PROJECT) });
   expect(calls(ops, "role.grant").at(-1)!.key).not.toBe(sent[0]!.key);
@@ -253,7 +281,7 @@ test("revoke: a revision conflict changes nothing, an explicit refresh shows the
   await expect(dialog.locator('[data-role-target="role"]')).toHaveText(en("accountRoles.role.reader"));
   const submit = dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true });
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.conflict"));
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.conflict"));
   await expect(submit).toBeDisabled();
   expect(calls(ops, "role.revoke")).toHaveLength(1);
   expect(calls(ops, "role.revoke")[0]!.body).toEqual({ projectId: PROJECT, accountId: "human-reader", role: "reader", expectedRevision: "0" });
@@ -299,7 +327,7 @@ test("a conflict refresh that removes the role being revoked leaves keyboard foc
   await revokeButton(page, "reader", "human-reader").click();
   const dialog = page.getByRole("alertdialog");
   await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.conflict"));
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.conflict"));
   await dialog.getByRole("button", { name: en("accountRoles.conflictRefresh"), exact: true }).click();
   await expect(dialog).toHaveCount(0);
   // The refreshed page no longer has the row or its revoke control; focus did not go with them.
@@ -323,7 +351,7 @@ test("a per-recipient role limit refuses only that recipient: the dialog stays, 
   const submit = dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true });
   await account.fill("user-05");
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.limit"));
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.error.limit"));
   // Only this request failed: no refusal, the rows stay, and the view may still write.
   await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
   await expect(rows(page)).toHaveCount(2);
@@ -367,9 +395,13 @@ test("stored roles the holder's kind cannot hold are shown as ineffective, give 
   await expect(ineffective(page.locator(`[data-account-detail="${SELF_ID}"]`))).toHaveCount(0);
   await page.getByRole("button", { name: en("accountAdmin.admin.revoke"), exact: true }).click();
   let dialog = page.getByRole("alertdialog");
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveText(en("accountAdmin.admin.self"));
+  await expect(answerAlert(dialog)).toHaveCount(0);
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
   await dialog.getByRole("button", { name: en("accountAdmin.admin.revokeSubmit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.admin.lastAdmin"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.admin.lastAdmin"));
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
 
@@ -378,6 +410,7 @@ test("stored roles the holder's kind cannot hold are shown as ineffective, give 
   await page.getByRole("button", { name: en("accountAdmin.admin.revoke"), exact: true }).click();
   dialog = page.getByRole("alertdialog");
   await expect(dialog.locator("[data-admin-role-target]")).toHaveText("agent-ci");
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveCount(0);
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("agent-ci");
   await dialog.getByRole("button", { name: en("accountAdmin.admin.revokeSubmit"), exact: true }).click();
   await expect(dialog).toHaveCount(0);
@@ -486,8 +519,12 @@ test("self-demotion while still a reader: a committed 403 confirms it; a refusal
   await readmit();
   ops.dropAnswers.add("role.revoke");
   dialog = await demote();
+  await expect(warningAlert(dialog, "accountRoles.revoke.self")).toHaveText(en("accountRoles.revoke.self"));
+  await expect(answerAlert(dialog)).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountRoles.revoke.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(warningAlert(dialog, "accountRoles.revoke.self")).toHaveCount(1);
   await expect(page.getByText(en("accountRoles.selfDemoted"))).toHaveCount(0);
   await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
@@ -631,7 +668,7 @@ test("another account's change saved before this session lost access: a committe
   dialog = await openGrant(page);
   await dialog.getByLabel(en("accountRoles.grant.account"), { exact: true }).fill("user-08");
   await dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.error.outcomeUnknown"));
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.error.outcomeUnknown"));
   await expect(refusal).toHaveCount(0);
   await expect(savedBeforeLoss(page)).toHaveCount(0);
   expect(calls(ops, "role.grant").map(call => call.body.accountId)).toEqual(["user-05", "user-06", "user-07", "user-08"]);
@@ -749,7 +786,7 @@ test("a grant answered 404 for the project fails closed; an unknown recipient st
   const submit = dialog.getByRole("button", { name: en("accountRoles.grant.submit"), exact: true });
   await account.fill("nobody");
   await submit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.error.noAccount"));
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.error.noAccount"));
   await expect(page.locator("[data-account-refusal]")).toHaveCount(0);
   await expect(rows(page)).toHaveCount(3);
 
@@ -800,11 +837,15 @@ test("administrator role from the account detail: typed confirmation, last-admin
   let dialog = page.getByRole("alertdialog");
   await expect(dialog.locator("[data-admin-role-target]")).toHaveText(SELF_ID);
   await expect(dialog).toContainText(en("accountAdmin.admin.self"));
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveText(en("accountAdmin.admin.self"));
+  await expect(answerAlert(dialog)).toHaveCount(0);
   const revokeSubmit = dialog.getByRole("button", { name: en("accountAdmin.admin.revokeSubmit"), exact: true });
   await expect(revokeSubmit).toBeDisabled();
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill(SELF_ID);
   await revokeSubmit.click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountAdmin.admin.lastAdmin"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountAdmin.admin.lastAdmin"));
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("accountAdmin.admin.revoke"), exact: true })).toBeFocused();
@@ -817,7 +858,9 @@ test("administrator role from the account detail: typed confirmation, last-admin
   dialog = page.getByRole("alertdialog");
   await dialog.getByLabel(en("accountRoles.confirmLabel"), { exact: true }).fill("user-01");
   await dialog.getByRole("button", { name: en("accountAdmin.admin.grantSubmit"), exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText(en("accountRoles.conflict"));
+  await expect(answerAlert(dialog)).toHaveCount(1);
+  await expect(answerAlert(dialog)).toContainText(en("accountRoles.conflict"));
+  await expect(warningAlert(dialog, "accountAdmin.admin.self")).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountRoles.conflictRefresh"), exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => calls(ops, "account.get").filter(call => call.body.accountId === "user-01").length).toBe(2);
