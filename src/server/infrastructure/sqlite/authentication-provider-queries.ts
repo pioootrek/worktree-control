@@ -16,13 +16,12 @@ const map = (row: SubjectRow): ProviderSubjectMapping => ({
 export class AuthenticationProviderQueries implements ProviderSubjectStore {
   constructor(private readonly database: Database.Database, private readonly providerId: string) {}
 
-  isActiveOwner(principalId: string): boolean {
-    return Boolean(this.database.prepare("SELECT 1 FROM remote_principals WHERE id = ? AND kind = 'owner' AND status = 'active' AND (SELECT count(*) FROM remote_principals WHERE kind='owner')=1").get(principalId));
-  }
-
-  activeAccountKind(principalId: string): "owner" | "human" | null {
-    const row = this.database.prepare("SELECT kind FROM remote_principals WHERE id=? AND kind IN ('owner','human') AND status='active'").get(principalId) as { kind: "owner" | "human" } | undefined;
-    return row?.kind ?? null;
+  /**
+   * Only an active human is a current provider account. A stored `owner`
+   * (retired at schema 57, refused by its guards) is never one.
+   */
+  activeAccountKind(principalId: string): "human" | null {
+    return this.database.prepare("SELECT 1 FROM remote_principals WHERE id=? AND kind='human' AND status='active'").get(principalId) ? "human" : null;
   }
 
   hasSubjectHistory(principalId: string): boolean {
@@ -32,7 +31,7 @@ export class AuthenticationProviderQueries implements ProviderSubjectStore {
   link(input: { subject: string; principalId: string; actor: string }): ProviderSubjectMapping {
     return this.database.transaction(() => {
       const principal = this.database.prepare("SELECT kind, status FROM remote_principals WHERE id = ?").get(input.principalId) as { kind: string; status: string } | undefined;
-      if (!principal || !["owner", "human"].includes(principal.kind) || principal.status !== "active") throw new AuthenticationProviderError("principal_unavailable", "Only an existing active account principal can be linked.");
+      if (!principal || principal.kind !== "human" || principal.status !== "active") throw new AuthenticationProviderError("principal_unavailable", "Only an existing active account principal can be linked.");
       if (!this.database.prepare('SELECT 1 FROM "authentication_ba_user" WHERE "id" = ?').get(input.subject)) throw new AuthenticationProviderError("invalid_input", "The provider account does not exist.");
       const existing = this.find(input.subject);
       if (existing) {
@@ -75,7 +74,7 @@ export class AuthenticationProviderQueries implements ProviderSubjectStore {
   resolveActivePrincipal(subject: string): string | null {
     const row = this.database.prepare(`SELECT s.principal_id FROM authentication_provider_subjects s
       JOIN remote_principals p ON p.id = s.principal_id
-      WHERE s.provider_id = ? AND s.subject = ? AND s.status = 'active' AND s.revoked_at IS NULL AND p.kind IN ('owner','human') AND p.status = 'active'`)
+      WHERE s.provider_id = ? AND s.subject = ? AND s.status = 'active' AND s.revoked_at IS NULL AND p.kind = 'human' AND p.status = 'active'`)
       .get(this.providerId, subject) as { principal_id: string } | undefined;
     return row?.principal_id ?? null;
   }

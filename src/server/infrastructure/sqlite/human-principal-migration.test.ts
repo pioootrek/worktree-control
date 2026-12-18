@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
-import { HumanAccountService } from "@/server/modules/identity";
+import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { validateDatabase } from "./database-validation";
@@ -114,7 +114,9 @@ describe("ordinary human principal migration 42", () => {
   it("creates fresh schema 42 and reopens/full-backs-up human mappings without changing provider revision or restore provenance", async () => {
     const root = mkdtempSync(join(tmpdir(), "human-migration-")); roots.push(root);
     const path = join(root, "data", "state.sqlite3"), store = new SqliteStateStore(path);
-    const human = new HumanAccountService(store.humanAccounts(), "local-cli").create();
+    // The account.create writer; provider administration no longer creates accounts (D3-1a).
+    const human = { id: "fresh-human", kind: "human" as const, status: "active" as const };
+    store.accountAdministration().create(human.id, "human", "2026-11-01T00:00:00.000Z", { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_operator" });
     expect(store.schemaVersion()).toBe(57); expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     const storage = store.authenticationProviderStorage(), connection = storage.createProviderConnection();
     await storage.borrow(async () => {

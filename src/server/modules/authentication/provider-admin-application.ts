@@ -19,9 +19,12 @@ export interface ProviderAdministrationRuntime {
   configurationRestartRequired(current: ProviderConfiguration | null): boolean;
   get(current: ProviderConfiguration): Promise<AuthenticationProviderRuntime>;
 }
+/**
+ * Per-principal reads only. Accounts are created, listed and disabled by the
+ * shared account operations (account.create, list, get, disable); provider
+ * administration has no account writer and no owner.
+ */
 export interface ProviderAdministrationIdentity {
-  ownerStatus(): { state: "none" | "single" | "ambiguous"; principal?: Principal };
-  createOwner(actor: "local-cli" | "local-admin"): Principal;
   principal(id: string): (Principal & { enrollment: "absent" | "active" | "revoked" }) | null;
   hasProviderData(): boolean;
 }
@@ -55,24 +58,12 @@ export class ProviderAdminApplication {
           modeRestartRequired: mode.restartRequired, maintenance: d.runtime.state(),
           configurationRestartRequired: d.runtime.configurationRestartRequired(current),
           recovery: { password: "protected-local", factors: "preserve-by-default", reset: d.runtime.factorResetSupport?.() ?? "not_loaded" },
-          productionAccountModeAvailable: d.productionAccountModeAvailable?.() ?? false, owner: d.identity.ownerStatus(), ...(principal ? { principal } : {}) };
+          productionAccountModeAvailable: d.productionAccountModeAvailable?.() ?? false, ...(principal ? { principal } : {}) };
       });
       if (request.action === "configure") return await phase(() => {
         d.configuration.configure(request.input, d.identity.hasProviderData());
         return { configured: true, configurationRestartRequired: d.runtime.configurationRestartRequired(d.configuration.read()) };
       });
-      if (request.action === "owner-create") return await phase(() => ({ principal: d.identity.createOwner(d.actor) }));
-      if (request.action === "human-create") return await phase(() => ({ principal: d.humans.create() }));
-      if (request.action === "human-list") return await phase(() => d.humans.list(request.input));
-      if (request.action === "human-disable") {
-        const result = await phase(() => d.humans.disable(request.principalId));
-        // Authority ends at the first commit. Yield the sole connection between
-        // one-row reclamation transactions; a repeated disable resumes safely.
-        try {
-          while (await phase(() => d.humans.reclaimDisabledSession(request.principalId))) { /* Bounded phases, no provider load. */ }
-        } catch (error) { throw new ProviderAdminError(providerAdminFailure(error).code, true); }
-        return result;
-      }
       if (request.action === "knowledge-access-list") return await phase(() => d.humans.memberships(request.input));
       if (request.action === "knowledge-access-set") return await phase(() => d.humans.set(request.input));
       if (request.action === "knowledge-access-revoke") return await phase(() => d.humans.revoke(request.input));

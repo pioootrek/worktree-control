@@ -1,5 +1,5 @@
 import { runtimeMembershipPageSchema, runtimeMembershipSetSchema, runtimeMembershipRevokeSchema } from "@/shared/contracts/runtime-memberships";
-import { humanPageSchema, humanMembershipPageSchema, humanKnowledgeSetSchema, humanKnowledgeRevokeSchema } from "@/shared/contracts/human-accounts";
+import { humanMembershipPageSchema, humanKnowledgeSetSchema, humanKnowledgeRevokeSchema } from "@/shared/contracts/human-accounts";
 import { HumanAccountError } from "../identity";
 import { z } from "zod";
 import { databaseAdmissionFailure } from "../../database-admission";
@@ -18,13 +18,15 @@ export type ProviderConfigurationInput = z.infer<typeof providerConfigurationInp
 export const providerEnrollmentInputSchema = z.object({ email: text, name: text, password: text }).strict();
 export const providerRecoveryInputSchema = z.object({ newPassword: text, factors: z.enum(["preserve", "reset"]).optional() }).strict();
 const command = z.literal("auth-provider");
+/**
+ * The protected provider maintenance actions. Owner creation and the human
+ * create, list and disable actions are retired (D3-1a): accounts are managed
+ * only by the shared account operations, and a body naming a retired action
+ * is invalid input like any other unknown action.
+ */
 const commandSchema = z.discriminatedUnion("action", [
   z.object({ command, action: z.literal("status"), principalId: text.optional() }).strict(),
   z.object({ command, action: z.literal("configure"), input: providerConfigurationInputSchema }).strict(),
-  z.object({ command, action: z.literal("owner-create") }).strict(),
-  z.object({ command, action: z.literal("human-create") }).strict(),
-  z.object({ command, action: z.literal("human-list"), input: humanPageSchema }).strict(),
-  z.object({ command, action: z.literal("human-disable"), principalId: z.string().min(1).max(160) }).strict(),
   z.object({ command, action: z.literal("knowledge-access-list"), input: humanMembershipPageSchema }).strict(),
   z.object({ command, action: z.literal("knowledge-access-set"), input: humanKnowledgeSetSchema }).strict(),
   z.object({ command, action: z.literal("knowledge-access-revoke"), input: humanKnowledgeRevokeSchema }).strict(),
@@ -50,7 +52,6 @@ const messages = {
   provider_failed: "The authentication provider operation failed; inspect state before another explicit operation.",
   principal_unavailable: "The requested account principal is unavailable.",
   membership_revision_conflict: "Human membership revision changed; inspect current state before another explicit operation.",
-  owner_already_initialized: "An owner principal already exists. Inspect private provider status.",
   subject_conflict: "The principal has provider enrollment history; enrollment is refused.",
   not_linked: "The principal has no active provider enrollment.",
   invalidation_failed: "The committed change could not notify provider consumers.",

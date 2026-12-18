@@ -36,7 +36,8 @@ export interface ProviderAccountState {
 
 /** Nonsecret current-state projection. Holds digests, never tokens, passwords or ciphertext. */
 export interface ProviderSessionState {
-  principalKind: "owner" | "human";
+  /** The SQL projection selects active humans only; anything else is no state. */
+  principalKind: "human";
   mappingLinkedAt: string;
   subject: string;
   principalId: string;

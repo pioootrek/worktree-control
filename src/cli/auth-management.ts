@@ -111,8 +111,7 @@ async function runProviderCommand(args: string[], paths: AppPaths, dependencies:
     await closeOfflineStore(store, lock);
   } catch {
     retainAuthenticationOwnership({ store, administration, lock });
-    const mutation = !["status", "human-list", "knowledge-access-list", "runtime-access-list"].includes(request.action)
-      && !(request.action === "human-disable" && (result as { changed?: boolean } | undefined)?.changed === false);
+    const mutation = !["status", "knowledge-access-list", "runtime-access-list"].includes(request.action);
     const committed = (result !== undefined && mutation) || providerAdminFailure(effectFailure).committed;
     throw new ProviderAdminError("disposal_unconfirmed", committed ? true : undefined, false);
   }

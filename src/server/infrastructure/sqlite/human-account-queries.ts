@@ -1,13 +1,18 @@
 import { effectiveKnowledgePermissions } from "@/server/modules/authorization";
 import type Database from "better-sqlite3";
 import { assertNotReservedOperator, HumanAccountError, type HumanAccountStore, type Principal } from "@/server/modules/identity";
-import type { HumanKnowledgeMembership, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanMembershipPage, HumanPage } from "@/shared/contracts/human-accounts";
+import type { HumanKnowledgeMembership, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanMembershipPage } from "@/shared/contracts/human-accounts";
 import { IdentityQueries } from "./identity-queries";
 
 /** One owner connection; aggregate CAS, grant, binding and audit commit together. */
 export class HumanAccountQueries implements HumanAccountStore {
   private readonly identity: IdentityQueries;
   constructor(private readonly database: Database.Database) { this.identity = new IdentityQueries(database); }
+  /**
+   * Synthetic fixture seed of an active human row, kept only for existing
+   * tests outside provider administration. No production path calls it:
+   * accounts are created by account.create (AccountAdministrationQueries).
+   */
   createHumanPrincipal(principal: Principal, actor: string): void {
     if (principal.kind !== "human" || principal.status !== "active") throw new HumanAccountError("invalid_input");
     assertNotReservedOperator(principal);
@@ -15,37 +20,6 @@ export class HumanAccountQueries implements HumanAccountStore {
       this.database.prepare("INSERT INTO remote_principals(id,kind,status) VALUES(?,'human','active')").run(principal.id);
       this.audit("identity.human_created", actor, { principalId: principal.id });
     }).immediate();
-  }
-  listHumanPrincipals(page: HumanPage) {
-    const rows = this.database.prepare(`SELECT p.id,p.kind,p.status,
-      CASE WHEN EXISTS(SELECT 1 FROM authentication_provider_subjects s WHERE s.principal_id=p.id AND s.provider_id='better-auth' AND s.status='active' AND s.revoked_at IS NULL)
-        THEN 'active' WHEN EXISTS(SELECT 1 FROM authentication_provider_subjects s WHERE s.principal_id=p.id AND s.provider_id='better-auth') THEN 'revoked' ELSE 'absent' END AS enrollment
-      FROM remote_principals p WHERE p.kind='human' AND p.id>? ORDER BY p.id LIMIT ?`)
-      .all(page.after ?? "", page.limit + 1) as Array<Principal & { enrollment: "absent" | "active" | "revoked" }>;
-    return { items: rows.slice(0, page.limit), nextAfter: rows.length > page.limit ? rows[page.limit - 1].id : null };
-  }
-  disableHumanPrincipal(id: string, actor: string) {
-    return this.database.transaction(() => {
-      const principal = this.human(id);
-      const changed = this.database.prepare("UPDATE remote_principals SET status='revoked' WHERE id=? AND kind='human' AND status='active'").run(id).changes === 1;
-      if (changed) this.audit("identity.human_disabled", actor, { principalId: id });
-      this.removeSession(id);
-      return { principal: { ...principal, status: "revoked" as const }, changed };
-    }).immediate();
-  }
-  /** One native row per transaction; repeated calls resume after interruption. */
-  removeDisabledHumanSession(id: string): boolean {
-    return this.database.transaction(() => {
-      if (this.human(id).status !== "revoked") throw new HumanAccountError("principal_unavailable");
-      return this.removeSession(id);
-    }).immediate();
-  }
-  private removeSession(id: string): boolean {
-    // Include revoked mapping history, never a different principal's sessions.
-    // Native FK cascades remove that exact session's evidence and issuance too.
-    return this.database.prepare(`DELETE FROM authentication_ba_session WHERE id IN
-      (SELECT s.id FROM authentication_provider_subjects m JOIN authentication_ba_session s ON s.userId=m.subject
-        WHERE m.provider_id='better-auth' AND m.principal_id=? LIMIT 1)`).run(id).changes === 1;
   }
   listHumanMemberships(page: HumanMembershipPage) {
     const principal = this.human(page.principalId);
