@@ -59,6 +59,10 @@ export {
   type AccountTokenOperationPorts, type AccountTokenStore, type TokenOperationId,
 } from "./account-tokens";
 export {
+  ACCOUNT_PROVIDER_OPERATION_IDS, assertAccountProviderTarget, createAccountProviderOperations, isAccountProviderInput, isReleasedAccountProviderResult,
+  type AccountProviderHooks, type AccountProviderOperationId, type AccountProviderOperationPorts, type AccountProviderPort, type AccountProviderStore,
+} from "./account-provider";
+export {
   createRoleOperations, isReleasedRoleResult, ROLE_GRANTS_LIMIT, ROLE_OPERATION_IDS,
   type RoleAdministrationStore, type RoleChangeRequest, type RoleOperationId, type RoleOperationPorts,
 } from "./role-administration";
