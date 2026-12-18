@@ -6,16 +6,21 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
+import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { ControlService } from "./control-service";
 import type { GitWorktreeReader } from "./git-worktrees";
 import type { LaunchCommandResolver } from "./launch-command";
 import { IdentityService, type AuthenticatedPrincipal } from "./modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "./modules/runtime";
 import type { ProcessManager } from "./process-manager";
+import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 
 // Real application service, SQLite and IdentityService; Git and the managed
 // process are fakes whose hooks change authority at the exact await points.
+// Runtime delegations and scoped credentials are synthetic rows sponsored by
+// an active human account (no live issuer exists since D3-1a); the real
+// runtime authorization reads them at every recheck.
 
 const directories: string[] = [];
 afterEach(() => {
@@ -31,7 +36,7 @@ function fixture() {
   directories.push(directory);
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+  const authority = syntheticRuntimeAuthority(store);
   const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3610, executable: "pnpm", args: ["run", "dev"] });
   const foreign = store.addProject({ name: `Foreign-${SENTINEL}`, repositoryPath: "/code/foreign", port: 3611, executable: "pnpm", args: ["run", "dev"] });
   store.updateProjectEnvironment(project.id, { API_KEY: SENTINEL }, "test");
@@ -70,20 +75,20 @@ function fixture() {
   const service = new ControlService(store, git, processes, undefined,
     { resolve },
     undefined, undefined, undefined, undefined, undefined, undefined, undefined, identity);
-  const agent = identity.createAgent(owner);
-  const grant = (actions: readonly string[], projectId = project.id, expectedRevision = 0) =>
-    identity.setRuntimeDelegation({ principalId: agent.id, projectId, actions: [...actions], expectedRevision }, owner);
-  const credential = (actions: readonly string[]): AuthenticatedPrincipal => identity.authenticateBearer(
-    identity.issueRuntimeCredential({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions: [...actions] }] }, owner).token);
+  const agent = authority.agent();
+  const grant = (actions: readonly RuntimeAction[], projectId = project.id, expectedRevision = 0) =>
+    authority.delegate({ principalId: agent.id, projectId, actions, expectedRevision });
+  const credential = (actions: readonly RuntimeAction[]): AuthenticatedPrincipal => identity.authenticateBearer(
+    authority.issue({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions }] }).token);
   const revoke = () => {
     const current = store.getRuntimeDelegation(agent.id, project.id)!;
-    identity.revokeRuntimeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: current.revision }, owner);
+    authority.revokeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: current.revision });
   };
   const session = { owner: "agent:mcp:scoped-session" };
   const claim = (actor: AuthenticatedPrincipal, extra: { start?: boolean; worktreePath?: string; idempotencyKey?: string; ttlSeconds?: number } = {}) => service.claimScopedProject(actor, session, {
     projectId: project.id, worktreePath: extra.worktreePath ?? "/code/web", reason: "scoped test", idempotencyKey: extra.idempotencyKey ?? "claim", start: extra.start, ttlSeconds: extra.ttlSeconds,
   });
-  return { store, identity, owner, project, foreign, service, git, list, statusSummary, start, stop, resolve, hooks, runtime, grant, credential, revoke, session, claim, agent, spawned: () => spawned };
+  return { store, identity, authority, project, foreign, service, git, list, statusSummary, start, stop, resolve, hooks, runtime, grant, credential, revoke, session, claim, agent, spawned: () => spawned };
 }
 
 describe("scoped agent runtime", () => {
@@ -162,19 +167,19 @@ describe("scoped agent runtime", () => {
     const f = fixture();
     f.grant(["projects:read"]);
     const expiresAt = new Date(Date.now() + 500).toISOString();
-    const issued = f.identity.issueRuntimeCredential({ principalId: f.agent.id, label: "waiter",
+    const issued = f.authority.issue({ principalId: f.agent.id, label: "waiter",
       projects: [{ projectId: f.project.id, actions: ["projects:read"] }],
       ...(mode === "credential-expired" ? { expiresAt } : {}),
-    }, f.owner);
+    });
     const actor = f.identity.authenticateBearer(issued.token);
-    if (mode === "delegation-expired") f.identity.setRuntimeDelegation({ principalId: f.agent.id, projectId: f.project.id,
-      actions: ["projects:read"], expiresAt, expectedRevision: 1 }, f.owner);
+    if (mode === "delegation-expired") f.authority.delegate({ principalId: f.agent.id, projectId: f.project.id,
+      actions: ["projects:read"], expiresAt, expectedRevision: 1 });
     const current = f.service.scopedCompactProjectStatus(actor, f.session, f.project.id);
     const waiting = f.service.waitForScopedStatusChange(actor, f.session, { projectId: f.project.id, cursor: current.cursor });
     const denied = expect(waiting).rejects.toThrow(RuntimeAccessDenied);
-    if (mode === "credential-revoked") f.identity.revokeCredential(issued.credential.id, f.owner);
+    if (mode === "credential-revoked") f.authority.revokeCredential(issued.credential.id);
     if (mode === "delegation-revoked") f.revoke();
-    if (mode === "sponsor-disabled") f.store.savePrincipal({ ...f.store.getOwnerPrincipal()!, status: "revoked" }, "test");
+    if (mode === "sponsor-disabled") f.authority.disableSponsor();
     await vi.advanceTimersByTimeAsync(1_000);
     await denied;
     expect(f.service.statusWaitDiagnostics()).toEqual({ waiters: 0, waiterTimers: 0, targets: 0, samplerTimers: 0 });

@@ -34,8 +34,8 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
       return authentication.authenticateInstallation(issued.token)!;
     }
     if (scoped) {
-      // Scoped runtime agents needed an owner sponsor; with none at schema 57 the delegation is seeded under a
-      // human sponsor and no longer authorizes runtime actions (rows 11.18 to 11.22). These cases expect the old grant.
+      // No caller can issue a scoped runtime credential since D3-1a: the delegation and credential are synthetic
+      // rows under an active human sponsor, which the runtime policy accepts, so these cases keep the stored grant.
       const issued = seedScopedRuntimeAgent(f.store, project.id, ["projects:read", "claims:manage", "runtime:control"], f.human.principalId, "MCP fixture", expiresAt ?? null);
       return f.identity.authenticateBearer(issued.token);
     }

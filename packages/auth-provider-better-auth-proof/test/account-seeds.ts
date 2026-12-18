@@ -89,19 +89,40 @@ export function revokeAgentKnowledgeGrant(store: SqliteStateStore, principalId: 
 }
 
 /**
- * An agent with a runtime delegation and one scoped runtime credential. The
- * delegation's sponsor is the given principal; authorization accepts only an
- * active owner sponsor, which schema 57 retired, so such a credential no
- * longer authorizes runtime actions (disposition rows 11.18 to 11.22 remove
- * the delegation family). Kept to exercise exactly that refusal.
+ * A synthetic runtime delegation at `expectedRevision + 1` through the CAS
+ * writer, sponsored by `sponsorId`. Runtime delegation administration is
+ * refused to every caller since D3-1a (no owner session can sponsor), so no
+ * live issuer exists; authorization still reads stored rows and accepts an
+ * active human sponsor (`effectiveRuntimeActions`), which keeps these proofs
+ * of scoped runtime behaviour meaningful. The explicit upgrade revokes every
+ * delegation of a real installation; these rows exist only on fresh fixtures.
+ */
+export function seedRuntimeDelegation(store: SqliteStateStore, principalId: string, projectId: string, actions: RuntimeAction[], sponsorId: string, expectedRevision = 0, expiresAt: string | null = null): void {
+  if (!store.saveRuntimeDelegation({ principalId, projectId, sponsorId, actions, revision: expectedRevision + 1, expiresAt, updatedAt: now(), revokedAt: null }, expectedRevision, "fixture")) {
+    throw new Error("Stale seeded delegation revision.");
+  }
+}
+
+/** One scoped runtime credential (ceiling rows with it) in the product's token format, through the scoped issuance writer. */
+export function seedScopedCredential(store: SqliteStateStore, agentId: string, scopes: Array<{ projectId: string; actions: RuntimeAction[] }>, label = "fixture", expiresAt: string | null = null): SeededToken {
+  const at = now(), id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+  store.issueScopedCredential({ id, principalId: agentId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token, "utf8").digest("hex"),
+    status: "active", expiresAt, createdAt: at, revokedAt: null, lastUsedAt: null }, scopes.map(scope => ({ credentialId: id, ...scope, createdAt: at })), "fixture");
+  return { token, credential: { id }, actor: { principalId: agentId, principalKind: "agent", credentialId: id, authenticationMethod: "agent_token" } };
+}
+
+/**
+ * An agent with a synthetic runtime delegation and one scoped runtime
+ * credential on one project. The delegation names `sponsorId`; while that is
+ * an active human account the credential authorizes the intersection of its
+ * ceiling and the delegation, as stored scoped credentials always did. A
+ * sponsor that is not an active human (disabled, an agent, a worker) yields
+ * no runtime action.
  */
 export function seedScopedRuntimeAgent(store: SqliteStateStore, projectId: string, actions: RuntimeAction[], sponsorId: string, label = "fixture", expiresAt: string | null = null): SeededToken & { agentId: string } {
-  const agentId = seedAgent(store), at = now();
-  store.saveRuntimeDelegation({ principalId: agentId, projectId, sponsorId, actions, revision: 1, expiresAt: null, updatedAt: at, revokedAt: null }, 0, "fixture");
-  const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
-  store.issueScopedCredential({ id, principalId: agentId, kind: "agent_token", label, tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token, "utf8").digest("hex"),
-    status: "active", expiresAt, createdAt: at, revokedAt: null, lastUsedAt: null }, [{ credentialId: id, projectId, actions, createdAt: at }], "fixture");
-  return { agentId, token, credential: { id }, actor: { principalId: agentId, principalKind: "agent", credentialId: id, authenticationMethod: "agent_token" } };
+  const agentId = seedAgent(store);
+  seedRuntimeDelegation(store, agentId, projectId, actions, sponsorId);
+  return { agentId, ...seedScopedCredential(store, agentId, [{ projectId, actions }], label, expiresAt) };
 }
 
 /**

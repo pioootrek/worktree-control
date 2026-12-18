@@ -13,11 +13,15 @@ import type { ScopedConfigurationSession } from "./modules/environments";
 import { IdentityService, type AuthenticatedPrincipal } from "./modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "./modules/runtime";
 import type { ProcessManager } from "./process-manager";
+import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import type { ProjectTestCommandResolver } from "./test-command";
 
 // Real ControlService, SQLite and IdentityService; Git, preset discovery and the
 // managed process are fakes whose hooks change authority at exact await points.
+// Delegations and scoped credentials are synthetic rows sponsored by an active
+// human account (no live issuer exists since D3-1a); the real runtime
+// authorization reads them at every recheck.
 
 const directories: string[] = [];
 afterEach(() => {
@@ -37,7 +41,7 @@ function fixture(withWorktreeErrors = true) {
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   const database = (store as unknown as { database: Database }).database;
   const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+  const authority = syntheticRuntimeAuthority(store);
   const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3620, executable: "pnpm", args: ["run", "dev"] });
   const tests = store.addProject({ name: "Tests", repositoryPath: "/code/tests", port: 3621, launchPreset: "none", executable: "", args: [] });
   const foreign = store.addProject({ name: `Foreign-${SENTINEL}`, repositoryPath: "/code/foreign", port: 3622, executable: "pnpm", args: ["run", "dev"] });
@@ -77,20 +81,20 @@ function fixture(withWorktreeErrors = true) {
   } as unknown as ProcessManager;
   const service = new ControlService(store, { list } as unknown as GitWorktreeReader, processes, undefined,
     { resolve: vi.fn() }, undefined, undefined, testCommands, undefined, undefined, undefined, undefined, identity);
-  const agent = identity.createAgent(owner);
+  const agent = authority.agent();
   const revision = new Map<string, number>();
   const grant = (actions: readonly RuntimeAction[], projectId = project.id, expiresAt?: string) => {
-    const delegation = identity.setRuntimeDelegation({
-      principalId: agent.id, projectId, actions: [...actions], expectedRevision: revision.get(projectId) ?? 0, ...(expiresAt ? { expiresAt } : {}),
-    }, owner);
+    const delegation = authority.delegate({
+      principalId: agent.id, projectId, actions, expectedRevision: revision.get(projectId) ?? 0, ...(expiresAt ? { expiresAt } : {}),
+    });
     revision.set(projectId, delegation.revision);
   };
   const revoke = (projectId = project.id) => {
-    const delegation = identity.revokeRuntimeDelegation({ principalId: agent.id, projectId, expectedRevision: revision.get(projectId)! }, owner);
+    const delegation = authority.revokeDelegation({ principalId: agent.id, projectId, expectedRevision: revision.get(projectId)! });
     revision.set(projectId, delegation.revision);
   };
   const issue = (actions: readonly RuntimeAction[], projectIds = [project.id, tests.id]) =>
-    identity.issueRuntimeCredential({ principalId: agent.id, label: "scoped", projects: projectIds.map(projectId => ({ projectId, actions: [...actions] })) }, owner);
+    authority.issue({ principalId: agent.id, label: "scoped", projects: projectIds.map(projectId => ({ projectId, actions })) });
   const credential = (actions: readonly RuntimeAction[], projectIds?: string[]) => identity.authenticateBearer(issue(actions, projectIds).token);
   // The MCP session port: it resolves only lease secrets this session tracks.
   const sessionFor = (owner: string) => {
@@ -112,7 +116,7 @@ function fixture(withWorktreeErrors = true) {
   };
   const current = (projectId = project.id) => store.getProjectConfigurationRevision(projectId)!;
   const audits = (projectId = project.id) => database.prepare("SELECT event_type, actor, details_json FROM audit_events WHERE project_id = ? AND event_type LIKE 'configuration.%' ORDER BY id").all(projectId);
-  return { store, database, identity, owner, agent, project, tests, foreign, service, list, discover, hooks, runtime, start, stop, grant, revoke, issue, credential, sessionFor, current, audits };
+  return { store, database, identity, authority, agent, project, tests, foreign, service, list, discover, hooks, runtime, start, stop, grant, revoke, issue, credential, sessionFor, current, audits };
 }
 
 const failure = (promise: Promise<unknown> | (() => unknown)) =>
@@ -406,7 +410,7 @@ describe("scoped configuration ownership and current authority", () => {
     expect(await failure(set(mine.session, { reservationId: MISSING }))).toMatchObject({ code: "claim_stale" });
 
     // A rotated credential cannot use the lease bound to its predecessor.
-    const rotated = f.identity.authenticateBearer(f.identity.rotateRuntimeCredential({ credentialId: actor.credentialId }, f.owner).token);
+    const rotated = f.identity.authenticateBearer(f.authority.rotate({ credentialId: actor.credentialId }).token);
     expect(await failure(f.service.setScopedTestPresetTimeout(rotated, mine.session, { projectId: f.project.id, worktreePath: "/code/web-feature", presetId: "node:test", timeoutMs: 7, expectedRevision: f.current(), idempotencyKey: "r", reservationId: claim.reservationId })))
       .toMatchObject({ code: "claim_stale" });
     expect(await failure(set(mine.session, { reservationId: claim.reservationId }))).toBeInstanceOf(RuntimeAccessDenied);
@@ -467,7 +471,7 @@ describe("scoped configuration ownership and current authority", () => {
 
     // A revoked credential is denied before any write.
     const revision = f.current();
-    f.identity.revokeCredential(actor.credentialId, f.owner);
+    f.authority.revokeCredential(actor.credentialId);
     expect(await failure(timeout("revoked"))).toBeInstanceOf(RuntimeAccessDenied);
     expect(f.current()).toBe(revision);
     expect(f.audits().map(row => JSON.parse(String(row.details_json)).operationId)).toHaveLength(1);

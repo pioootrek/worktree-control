@@ -44,8 +44,8 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
   const legacyBearer = oldIdentity.authenticateBearer(author.token);
   new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, legacyBearer);
-  // A scoped runtime agent with an unchanged lease. Its delegation names a human sponsor: no owner can sponsor one at
-  // schema 57, so this credential authorizes no runtime action (dispositions 11.18 to 11.22).
+  // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
+  // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
   const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent");
   const agent = { id: scoped.agentId }, agentActor = oldIdentity.authenticateBearer(scoped.token);
   store.acquireReservation({ projectId: a.id, worktreePath: repoA, kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET, ttlSeconds: 600,

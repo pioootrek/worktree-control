@@ -47,12 +47,12 @@ describe("real shared provider human runtime reader", () => {
     try {
       const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
-      const http = await login(f), owner = await f.actor(http.existing), human = await f.actor(http.human);
+      const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
       for (const client of [http.existing, http.human]) expect(await client.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
       await f.run(["knowledge-access", "set", ...f.input({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 })]);
       expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
       await f.set(EXISTING_HUMAN); await f.set(f.human, f.b.id);
-      expect(await f.app.execute(list, owner)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
+      expect(await f.app.execute(list, existing)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
       expect(await http.existing.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.a.id }] } });
       expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.b.id }] } });
       expect((await f.app.execute(list, human) as { projects: unknown[] }).projects).toHaveLength(1);
@@ -68,7 +68,7 @@ describe("real shared provider human runtime reader", () => {
       expect(JSON.stringify([status.body, trees.body, await f.core(() => f.composition.identity.describeIdentity(human))])).not.toContain(SECRET);
       // Even a caller supplying an agent's real owner string cannot make a provider actor own it.
       expect(await f.core(() => f.service.scopedProjectStatus(human, { owner: `agent:mcp:${SECRET}` }, f.a.id))).toMatchObject({ claim: "other", ownClaim: null });
-      expect(await f.core(() => f.composition.identity.describeIdentity(owner))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
+      expect(await f.core(() => f.composition.identity.describeIdentity(existing))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
       expect(await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
       expect(await f.core(() => f.store.listPrincipals("owner"))).toEqual([]);

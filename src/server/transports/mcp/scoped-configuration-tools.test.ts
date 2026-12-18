@@ -14,10 +14,13 @@ import type { GitWorktreeReader } from "../../git-worktrees";
 import { createMcpControllerServer } from "../../mcp-http-server";
 import { IdentityService } from "../../modules/identity";
 import type { ProcessManager } from "../../process-manager";
+import { syntheticRuntimeAuthority } from "../../scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "../../sqlite-store";
 import type { ProjectTestCommandResolver } from "../../test-command";
 
 // Real SDK client, MCP session ledger, ControlService, IdentityService and SQLite.
+// The delegation and scoped credential are synthetic rows sponsored by an active
+// human account (no live issuer exists since D3-1a).
 
 const SENTINEL = "SENTINEL-mcp-config";
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -29,7 +32,7 @@ async function fixture(actions: RuntimeAction[]) {
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   cleanups.push(() => store.close());
   const identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const owner = identity.authenticateBearer(identity.bootstrapOwnerSession().token);
+  const authority = syntheticRuntimeAuthority(store);
   const project = store.addProject({ name: "Config", repositoryPath: "/code/config", port: 3295, executable: "pnpm", args: ["run", "dev"] });
   store.updateProjectEnvironment(project.id, { SECRET_VALUE: SENTINEL }, "test");
   store.saveProjectEnvironmentProfile(project.id, { name: "staging", environment: { STAGING_TOKEN: SENTINEL } }, "test");
@@ -42,12 +45,12 @@ async function fixture(actions: RuntimeAction[]) {
   const testCommands = { discover: () => [{ id: "node:test", name: "test", adapter: "node", timeoutMs: 900_000 }], resolve: vi.fn() } as unknown as ProjectTestCommandResolver;
   const service = new ControlService(store, { list: vi.fn(async () => [worktree]) } as unknown as GitWorktreeReader, processes, undefined,
     { resolve: vi.fn() }, undefined, undefined, testCommands, undefined, undefined, undefined, undefined, identity);
-  const agent = identity.createAgent(owner);
-  let revision = identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions, expectedRevision: 0 }, owner).revision;
+  const agent = authority.agent();
+  let revision = authority.delegate({ principalId: agent.id, projectId: project.id, actions, expectedRevision: 0 }).revision;
   const delegate = (next: RuntimeAction[]) => {
-    revision = identity.setRuntimeDelegation({ principalId: agent.id, projectId: project.id, actions: next, expectedRevision: revision }, owner).revision;
+    revision = authority.delegate({ principalId: agent.id, projectId: project.id, actions: next, expectedRevision: revision }).revision;
   };
-  const issued = identity.issueRuntimeCredential({ principalId: agent.id, label: "config", projects: [{ projectId: project.id, actions }] }, owner);
+  const issued = authority.issue({ principalId: agent.id, label: "config", projects: [{ projectId: project.id, actions }] });
   const controller = createMcpControllerServer({ service, port: 0, accessToken: "installation-fixture-secret", identity });
   cleanups.push(() => controller.close());
   await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
