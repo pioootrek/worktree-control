@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type {
   AuthenticatedPrincipal, CredentialAuthenticatedPrincipal, IdentityService, IdentityStore, InstallationAuthority, KnowledgePermission, KnowledgeProject,
+  KnowledgeProjectGrant,
 } from "../../../modules/identity";
 
 /**
@@ -165,9 +166,13 @@ export function legacyOwnerAuthority(identity: LegacyAuthority, owner: Pick<Lega
  * A Knowledge project and the owner's grant on it, as the owner-session
  * administration wrote them before step 57: the store's own writers, with the
  * owner as the audit actor. (The identity service no longer grants to an
- * owner or a human, and grants `knowledge:approve` to no one.)
+ * owner or a human, and grants `knowledge:approve` to no one.) The grant
+ * writer is the concrete store's own: the `IdentityStore` port no longer
+ * exposes one (D3-1b).
  */
-export function seedLegacyOwnerKnowledge(store: Pick<IdentityStore, "saveKnowledgeProject" | "saveKnowledgeProjectGrant">, owner: string,
+export function seedLegacyOwnerKnowledge(store: Pick<IdentityStore, "saveKnowledgeProject"> & {
+  saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void;
+}, owner: string,
   input: { readonly name: string; readonly permissions: readonly KnowledgePermission[]; readonly at?: string; readonly id?: string }): KnowledgeProject {
   const at = input.at ?? new Date().toISOString();
   const project: KnowledgeProject = { id: input.id ?? randomUUID(), name: input.name, status: "active", revision: 1, createdAt: at, updatedAt: at };

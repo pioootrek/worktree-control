@@ -93,7 +93,6 @@ function fixture(installationAuthority: InstallationAuthority | null = { isCurre
     saveKnowledgeProject: (project) => { projects.set(project.id, project); },
     getKnowledgeProjectGrant: (principalId, projectId) => grants.get(`${principalId}:${projectId}`) ?? null,
     listKnowledgeProjectGrants: (principalId) => [...grants.values()].filter((grant) => grant.principalId === principalId),
-    saveKnowledgeProjectGrant: (grant) => { grants.set(`${grant.principalId}:${grant.projectId}`, grant); },
     getKnowledgeRoleBinding: (principalId, projectId) => roles.get(`${principalId}:${projectId}`) ?? null,
     getKnowledgeProjectRuntimeLink: (projectId) => links.get(projectId) ?? null,
   };

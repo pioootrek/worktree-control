@@ -31,11 +31,7 @@ export type IdentityErrorCode =
   | "principal_forbidden"
   | "knowledge_forbidden"
   | "invalid_request"
-  /** No longer produced since the legacy role writers were removed (D3-1b); still mapped by the HTTP route. */
-  | "role_revision_conflict"
-  | "runtime_forbidden"
-  /** No longer produced since the runtime delegation writers were removed (D3-1b); still mapped by the HTTP route. */
-  | "runtime_revision_conflict";
+  | "runtime_forbidden";
 
 export class IdentityError extends Error {
   constructor(readonly code: IdentityErrorCode, message: string) {

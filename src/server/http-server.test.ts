@@ -262,6 +262,54 @@ describe("controller access boundary", () => {
     for (const spy of Object.values(removed)) expect(spy).not.toHaveBeenCalled();
   });
 
+  it("refuses all nine retired grant, role and runtime delegation actions with 400 before any service call (D3-1b)", async () => {
+    // The authority that once administered them, so a refusal cannot be a missing permission.
+    const actor = {
+      principalId: "installation", principalKind: "installation" as const,
+      credentialId: "installation-token", authenticationMethod: "installation_token" as const,
+    };
+    const removed = {
+      setKnowledgeGrant: vi.fn(), listKnowledgeGrants: vi.fn(), revokeKnowledgeGrant: vi.fn(),
+      setKnowledgeRole: vi.fn(), listKnowledgeRoles: vi.fn(), revokeKnowledgeRole: vi.fn(),
+      setRuntimeDelegation: vi.fn(), revokeRuntimeDelegation: vi.fn(), listRuntimeAccess: vi.fn(),
+    };
+    const retained = {
+      issueRuntimeCredential: vi.fn(), rotateRuntimeCredential: vi.fn(), issueAgentToken: vi.fn(),
+      revokeCredential: vi.fn(), createKnowledgeProject: vi.fn(),
+    };
+    const authenticateBearer = vi.fn((token: string) => {
+      if (token !== "installation-bearer") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+      return actor;
+    });
+    const identity = { authenticateBearer, ...removed, ...retained } as unknown as IdentityService;
+    const { base } = await fixture({ identity });
+
+    // Each with the fields it once accepted, so only the action name decides the refusal.
+    const retired = [
+      { action: "grant-knowledge", principalId: "agent-1", projectId: "knowledge-a", permissions: ["knowledge:read"] },
+      { action: "list-knowledge-grants", principalId: "agent-1" },
+      { action: "revoke-knowledge-grant", principalId: "agent-1", projectId: "knowledge-a" },
+      { action: "set-knowledge-role", principalId: "agent-1", projectId: "knowledge-a", role: "reader", expectedRevision: 0 },
+      { action: "list-knowledge-roles", principalId: "agent-1" },
+      { action: "revoke-knowledge-role", principalId: "agent-1", projectId: "knowledge-a", expectedRevision: 1 },
+      { action: "set-runtime-delegation", principalId: "agent-1", projectId: "project-1", actions: ["projects:read"], expectedRevision: 0 },
+      { action: "revoke-runtime-delegation", principalId: "agent-1", projectId: "project-1", expectedRevision: 1 },
+      { action: "list-runtime-access", principalId: "agent-1" },
+    ];
+    expect(new Set(retired.map(body => body.action)).size).toBe(9);
+    for (const body of retired) {
+      const response = await fetch(`${base}/api/identity/admin`, {
+        method: "POST",
+        headers: { Authorization: "Bearer installation-bearer", "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status, body.action).toBe(400);
+    }
+    // Authenticated, so the refusal is the unknown action and not a missing credential.
+    expect(authenticateBearer).toHaveBeenCalledWith("installation-bearer");
+    for (const [name, spy] of Object.entries({ ...removed, ...retained })) expect(spy, name).not.toHaveBeenCalled();
+  });
+
   it("requires the event token in a header and rejects cross-origin event reads", async () => {
     const { base } = await fixture({ publicOrigin: "https://switcher.example.test" });
     expect((await fetch(`${base}/api/events?token=test-access-token`)).status).toBe(401);

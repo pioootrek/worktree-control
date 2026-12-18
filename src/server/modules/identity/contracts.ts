@@ -164,11 +164,12 @@ export interface IdentityStore {
   saveKnowledgeProject(project: KnowledgeProject, actor: string): void;
   getKnowledgeProjectGrant(principalId: string, projectId: string): KnowledgeProjectGrant | null;
   listKnowledgeProjectGrants(principalId: string): KnowledgeProjectGrant[];
-  saveKnowledgeProjectGrant(grant: KnowledgeProjectGrant, actor: string): void;
   /**
    * Read by the remaining legacy Knowledge consumers. The legacy role and
-   * grant administration was removed (D3-1b): the identity service has no
-   * role-binding writer, and `role.grant` writes account grants instead.
+   * grant administration was removed (D3-1b): the identity service writes
+   * neither grants nor role bindings, and `role.grant` writes account grants
+   * instead. The concrete store keeps its grant writer for the fresh sandbox
+   * setup and test fixtures; this port does not expose it.
    */
   getKnowledgeRoleBinding(principalId: string, projectId: string): KnowledgeRoleBinding | null;
   getKnowledgeProjectRuntimeLink(projectId: string): KnowledgeProjectRuntimeLink | null;

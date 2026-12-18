@@ -531,10 +531,6 @@ export function createControllerServer(options: {
           try {
             json(response, 200, identityAdministration(options.identity, actor, await readJson(request)));
           } catch (error) {
-            if (error instanceof IdentityError && (error.code === "role_revision_conflict" || error.code === "runtime_revision_conflict")) {
-              json(response, 409, { code: error.code, error: localizeServerMessage(error.message, locale) });
-              return;
-            }
             if (error instanceof IdentityError && error.code === "owner_authentication_required") {
               json(response, 403, { error: localizeServerMessage(error.message, locale) });
               return;
