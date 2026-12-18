@@ -3,7 +3,7 @@ import packageJson from "../../package.json";
 import { ProviderAdminError } from "../server/modules/authentication";
 import type { AppPaths } from "../server/paths";
 import { establishSecurityFenceWithBackup, maintainSecurityFence, type SecurityMaintenanceCommand } from "../server/bootstrap/security-maintenance";
-import { OPERATOR_COLLISION_NEXT_STEP } from "../server/infrastructure/sqlite";
+import { OPERATOR_COLLISION_NEXT_STEP, OWNER_CONTINUITY_GUIDANCE, OWNER_CONTINUITY_NEXT_STEP, SecurityFenceOwnerContinuityError } from "../server/infrastructure/sqlite";
 
 /**
  * What the operator runs after a fence command. A trusted fence (after a
@@ -15,12 +15,29 @@ import { OPERATOR_COLLISION_NEXT_STEP } from "../server/infrastructure/sqlite";
  * of `auth fence resume` stays the step of an explicit recovery only. An
  * inspection that names a principal holding the reserved operator ID needs a
  * reviewed migration of it first: establish, resume and the upgrade refuse it.
+ * An inspection that names an owner continuity failure (from target 57, the
+ * versioned owner reader refuses the database) needs a reviewed migration
+ * too, after a collision: establish and resume refuse it.
  */
-function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; witness?: { recovery: string }; operatorCollision?: unknown }): string {
+function nextStep(status: { trusted: boolean; establishmentAllowed: boolean; witness?: { recovery: string }; operatorCollision?: unknown; ownerContinuity?: unknown }): string {
   if (status.operatorCollision) return OPERATOR_COLLISION_NEXT_STEP;
   if (status.trusted) return "upgrade inspect";
   if (status.witness?.recovery === "automatic") return "start the controller";
+  if (status.ownerContinuity) return OWNER_CONTINUITY_NEXT_STEP;
   return status.establishmentAllowed ? "auth fence establish" : "auth fence resume";
+}
+/**
+ * The public refusal of establish and resume when the owner reader refuses
+ * the database: the public code (`security_fence_recovery_required`) and
+ * shape are unchanged, with the owner continuity guidance in place of the
+ * generic "use auth fence inspect", which would lead back to the same
+ * refusal. Every other error is as it was.
+ */
+function fenceFailure(error: unknown): unknown {
+  if (!(error instanceof SecurityFenceOwnerContinuityError)) return error;
+  const refusal = new ProviderAdminError("security_fence_recovery_required");
+  refusal.message = OWNER_CONTINUITY_GUIDANCE;
+  return refusal;
 }
 
 /**
@@ -46,7 +63,8 @@ export async function runSecurityFenceCommand(args: readonly string[], paths: Ap
   const action=positional[1], expect=flags.get("--expect"), mode=flags.get("--mode"), directory=flags.get("--backup-dir");
   if (action==="establish") {
     if (!expect || !/^[0-9a-f]{64}$/.test(expect) || mode!==undefined || directory===undefined || !directory.trim() || directory.includes("\0")) throw new ProviderAdminError("invalid_input");
-    const result=await establishSecurityFenceWithBackup(paths,{action,expect},{directory:resolve(directory),applicationVersion});
+    let result: Awaited<ReturnType<typeof establishSecurityFenceWithBackup>>;
+    try { result=await establishSecurityFenceWithBackup(paths,{action,expect},{directory:resolve(directory),applicationVersion}); } catch (error) { throw fenceFailure(error); }
     write(JSON.stringify({...result,nextStep:nextStep(result)},null,2));
     return;
   }
@@ -55,6 +73,7 @@ export async function runSecurityFenceCommand(args: readonly string[], paths: Ap
   if (action==="inspect" && !expect && !mode) command={action};
   else if (action==="resume" && expect && /^[0-9a-f]{64}$/.test(expect) && (mode==="token"||mode==="open"||mode==="better-auth")) command={action,expect,mode};
   else throw new ProviderAdminError("invalid_input");
-  const result=maintainSecurityFence(paths,command);
+  let result: ReturnType<typeof maintainSecurityFence>;
+  try { result=maintainSecurityFence(paths,command); } catch (error) { throw fenceFailure(error); }
   write(JSON.stringify({...result,nextStep:nextStep(result)},null,2));
 }

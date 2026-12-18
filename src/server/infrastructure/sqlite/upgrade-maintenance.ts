@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import type { AppPaths } from "../../paths";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../../controller-lock";
-import { SecurityFence, securityFenceBinding } from "./security-fence";
+import { ownerContinuityRefusal, SecurityFence, securityFenceBinding } from "./security-fence";
 import { OwnedSqliteDatabase, ReopenedDatabaseChangedError, UnfinishedRestoreError } from "./owned-database";
 import { assertDurability, configureDurability, validateDatabase } from "./database-validation";
 import { initializeSchema } from "./migrations";
@@ -16,11 +16,12 @@ import {
   UPGRADE_PLAN_FORMAT, UPGRADE_PLAN_KIND, UPGRADE_PLAN_LIMITS, UpgradeError, upgradePlanPath, upgradeTarget, validateUpgradeProposal, writeUpgradePlan,
   type UpgradeAct, type UpgradeNextStep, type UpgradePlan, type UpgradeState,
 } from "./upgrade-plan";
+import { OWNER_CONTINUITY_NEXT_STEP } from "./upgrade-contract";
 import { readUpgradeMarker, UPGRADE_NEXT_STEP, upgradeState, type UpgradeMarkerState } from "./upgrade-state";
 import { inspectProjectIds, type ProjectIdReport } from "./upgrade-project-ids";
 import { SECURITY_FENCE_SCHEMA_VERSION } from "./migration-registry";
 import { invalidateOperationIdempotency, OPERATION_IDEMPOTENCY_VERSION } from "./operation-idempotency-migration";
-import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
+import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { refuseOperatorCollision } from "./operator-upgrade-acts";
 import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
 import { refuseUnsupportedAccountIds } from "./account-upgrade-acts";
@@ -120,11 +121,24 @@ function recognize(path: string, database: Database.Database, schemaVersion: num
  * `automatic` recovery: no pending restore, handoff or upgrade, the current
  * schema with a complete marker) needs that start, never the quarantine of
  * `auth fence resume`; every other fenced state keeps the explicit recovery.
- * The inspection is read-only and never throws.
+ *
+ * From target 57, a pre-fence or fenced database whose owner identity the
+ * versioned owner reader refuses (`ownerContinuityRefusal`) can be neither
+ * established nor resumed: its next step is {@link OWNER_CONTINUITY_NEXT_STEP}.
+ * A reserved-operator collision keeps its priority (inspect refuses it after
+ * recognition, and `auth fence resume` or `establish` refuses it first), as
+ * does a collision that cannot be checked. The state itself is the fence's.
+ * Both inspections are read-only and bounded, and never throw.
  */
 function fencedStep(path: string, database: Database.Database, schemaVersion: number, target: number, state: UpgradeState): UpgradeNextStep {
   if (state === "fenced" && SecurityFence.inspectWitness(path, database, schemaVersion, target).recovery === "automatic") return "start the controller";
+  if ((state === "pre_fence" || state === "fenced") && !collisionPossible(database, target) && ownerContinuityRefusal(database, target)) return OWNER_CONTINUITY_NEXT_STEP;
   return UPGRADE_NEXT_STEP[state];
+}
+/** Whether a reserved-operator collision exists at a target from step 56 on, or cannot be ruled out because the check failed. */
+function collisionPossible(database: Database.Database, target: number): boolean {
+  if (target < OPERATOR_PRINCIPAL_VERSION) return false;
+  try { return operatorCollision(database) !== null; } catch { return true; }
 }
 /**
  * The supported sources of an upgrade to step 53 or above are the released 49

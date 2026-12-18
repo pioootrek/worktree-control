@@ -21,9 +21,14 @@ export type UpgradeState = "current" | "upgrade_needed" | "pre_fence" | "fenced"
  * account whose ID the account operations cannot represent stops the plan;
  * the upgrade never renames, drops or changes it, so a reviewed migration of
  * those accounts comes first, and inspecting again changes nothing.
+ * `resolve the owner continuity failure`: from target 57 the fence cannot be
+ * established or resumed because the versioned owner reader refuses the
+ * database (an owner ID it cannot read exactly, more than 64 owners, or a
+ * continuity record that does not match); a reviewed migration comes first,
+ * and inspecting, establishing or resuming again changes nothing.
  */
 export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "auth fence inspect" | "auth fence establish" | "auth fence resume" | "stop the controller"
-  | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs";
+  | "start the controller" | "resolve the operator ID collision" | "resolve the unsupported account IDs" | "resolve the owner continuity failure";
 /**
  * The next step of every report of the reserved operator ID held by another
  * principal (`auth fence inspect`, the upgrade's refusal): a reviewed
@@ -33,6 +38,12 @@ export type UpgradeNextStep = "none" | "upgrade inspect" | "upgrade apply" | "au
 export const OPERATOR_COLLISION_NEXT_STEP: UpgradeNextStep = "resolve the operator ID collision";
 /** The next step of the refusal of account IDs the account operations cannot represent (`upgrade_account_id_unsupported`). */
 export const UNSUPPORTED_ACCOUNT_ID_NEXT_STEP: UpgradeNextStep = "resolve the unsupported account IDs";
+/**
+ * The next step, from target 57, of a pre-fence or fenced database whose
+ * owner identity the versioned owner reader refuses (`upgrade inspect` and
+ * `apply`, `auth fence inspect`), after a reserved-operator collision.
+ */
+export const OWNER_CONTINUITY_NEXT_STEP: UpgradeNextStep = "resolve the owner continuity failure";
 export type UpgradeErrorCode =
   | "upgrade_unsupported" | "upgrade_invalid_input" | "upgrade_owner_running" | "upgrade_wrong_state" | "upgrade_owner_changed"
   | "upgrade_plan_missing" | "upgrade_plan_invalid" | "upgrade_plan_foreign" | "upgrade_plan_mismatch" | "upgrade_base_changed"

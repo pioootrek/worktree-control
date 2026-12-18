@@ -186,14 +186,23 @@ export function applyOwnerContinuityMigration(database: Database.Database, fresh
  * schema 49; a list longer than {@link OWNER_CONTINUITY_LIMIT} has none.
  */
 export function ownerIdentityOf(ids: readonly string[]): string | null {
-  if (ids.length > OWNER_CONTINUITY_LIMIT) throw new OwnerContinuityError();
+  if (ids.length > OWNER_CONTINUITY_LIMIT) throw new OwnerContinuityError("owner_count");
   return ids.length > 1 ? hash(ids) : ids[0] ?? null;
 }
 
+/**
+ * Why the owner identity cannot be read, as a bounded category (never a stored
+ * value): `owner_id`, an owner principal's ID is not text of 1 to 640 bytes
+ * that reads back exactly as 1 to 160 UTF-16 units; `owner_count`, more than
+ * {@link OWNER_CONTINUITY_LIMIT} owners; `record`, from step 57, the
+ * continuity record, its members (their IDs included) or the marker beside
+ * them do not match the database.
+ */
+export type OwnerContinuityReason = "owner_id" | "owner_count" | "record";
 /** The continuity of the owner identity cannot be established from the database: the caller fails closed. The message carries no stored value. */
 export class OwnerContinuityError extends Error {
   readonly code = "owner_continuity_unavailable";
-  constructor() {
+  constructor(readonly reason: OwnerContinuityReason = "record") {
     super("owner_continuity_unavailable: The recorded owner identity does not match the database; nothing is inferred from it.");
     this.name = "OwnerContinuityError";
   }
@@ -224,10 +233,10 @@ const boundedBytes = (column: string) => `CASE WHEN ${boundedText(column)} THEN 
  * of another ID. Anything else throws {@link OwnerContinuityError}: the
  * identity is never truncated, replaced or inferred.
  */
-function storedId(bytes: unknown): string {
-  if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > OWNER_ID_BYTES) throw new OwnerContinuityError();
+function storedId(bytes: unknown, reason: OwnerContinuityReason): string {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > OWNER_ID_BYTES) throw new OwnerContinuityError(reason);
   const text = bytes.toString("utf8");
-  if (text.length > OWNER_ID_UNITS || !Buffer.from(text, "utf8").equals(bytes)) throw new OwnerContinuityError();
+  if (text.length > OWNER_ID_UNITS || !Buffer.from(text, "utf8").equals(bytes)) throw new OwnerContinuityError(reason);
   return text;
 }
 
@@ -251,10 +260,10 @@ function storedId(bytes: unknown): string {
  */
 export function legacyOwnerIdentity(database: Database.Database): string | null {
   if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_principals'").get()) return null;
-  if (database.prepare(`SELECT 1 FROM remote_principals WHERE kind='owner' AND NOT (${boundedText("id")}) LIMIT 1`).get()) throw new OwnerContinuityError();
+  if (database.prepare(`SELECT 1 FROM remote_principals WHERE kind='owner' AND NOT (${boundedText("id")}) LIMIT 1`).get()) throw new OwnerContinuityError("owner_id");
   const rows = database.prepare(`SELECT ${boundedBytes("id")} FROM remote_principals WHERE kind='owner' ORDER BY id LIMIT ${OWNER_CONTINUITY_LIMIT + 1}`).pluck().all();
-  if (rows.length > OWNER_CONTINUITY_LIMIT) throw new OwnerContinuityError();
-  return ownerIdentityOf(rows.map(storedId));
+  if (rows.length > OWNER_CONTINUITY_LIMIT) throw new OwnerContinuityError("owner_count");
+  return ownerIdentityOf(rows.map(row => storedId(row, "owner_id")));
 }
 
 /** The record as the reader compares it: each field only in its stored type and bounds, otherwise null (`identityType` names the identity's storage class). */
@@ -326,10 +335,26 @@ export function readOwnerIdentity(database: Database.Database): string | null {
     || members.some(member => member.id === null || member.human !== 1)
     || database.prepare("SELECT 1 FROM remote_principals WHERE kind='owner' LIMIT 1").get()) throw new OwnerContinuityError();
   if (record.identityType !== "null" && record.identityType !== "text") throw new OwnerContinuityError();
-  const recordedIdentity = record.identityType === "null" ? null : storedId(record.identity);
-  const identity = ownerIdentityOf(members.map(member => storedId(member.id)));
+  const recordedIdentity = record.identityType === "null" ? null : storedId(record.identity, "record");
+  // The members are as many as the record's count (at most the limit), so this is never `owner_count`.
+  const identity = ownerIdentityOf(members.map(member => storedId(member.id, "record")));
   if (identity !== recordedIdentity) throw new OwnerContinuityError();
   return identity;
+}
+
+/**
+ * The bounded classification shared by the upgrade's recognition and the
+ * fence's maintenance (through `ownerContinuityRefusal` in
+ * `security-fence.ts`): the category of the refusal of
+ * {@link readOwnerIdentity} on this database, exactly when that reader throws
+ * {@link OwnerContinuityError}, otherwise null. Read-only and bounded as the
+ * reader; nothing is retried, repaired or written. Every other failure is not
+ * this classification: it is not reported as one, and the caller's own
+ * handling of the database stands as it was.
+ */
+export function ownerContinuityFailure(database: Database.Database): OwnerContinuityReason | null {
+  try { readOwnerIdentity(database); return null; }
+  catch (error) { return error instanceof OwnerContinuityError ? error.reason : null; }
 }
 
 /**

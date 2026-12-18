@@ -11,17 +11,19 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SqliteStateStore } from "./sqlite-state-store";
-import { SecurityFence, securityFenceRoot } from "./security-fence";
-import { maintainSqliteSecurityFence } from "./security-maintenance";
+import { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceOwnerContinuityError, securityFenceRoot } from "./security-fence";
+import { establishSqliteSecurityFence, maintainSqliteSecurityFence } from "./security-maintenance";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeInspection } from "./upgrade-maintenance";
 import { upgradePlanHash, upgradePlanPath, type UpgradePlan } from "./upgrade-plan";
 import { ACCOUNT_RECORD_GRANTS_NOTHING, CONVERT_OWNERS } from "./account-upgrade-acts";
 import { GRANT_ADMIN, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER } from "./authority-upgrade-acts";
-import { UNSUPPORTED_ACCOUNT_ID_NEXT_STEP } from "./upgrade-contract";
+import { OWNER_CONTINUITY_NEXT_STEP, UNSUPPORTED_ACCOUNT_ID_NEXT_STEP } from "./upgrade-contract";
 import { hash } from "./security-fence-record";
 import { readOwnerIdentity } from "./owner-continuity-migration";
 import { createFencedAt49, createFencedDatabase } from "./fixtures/released-schema";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
+import { runSecurityFenceCommand } from "../../../cli/security-fence";
+import { providerAdminErrorBody } from "../../modules/authentication";
 
 /**
  * Step 57 (D3-1a) through the offline maintenance: the explicit upgrade's
@@ -116,6 +118,18 @@ const continuityTables = (paths: AppPaths) => raw(paths, database =>
   database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_continuity','owner_continuity_members') ORDER BY name").pluck().all());
 const markerState = (paths: AppPaths) => raw(paths, database => database.prepare("SELECT state FROM upgrade_marker").pluck().get());
 const identity = (paths: AppPaths) => raw(paths, readOwnerIdentity);
+/** `auth fence <args>` through the command, as the operator runs it, and its JSON output. */
+async function fenceCommand(paths: AppPaths, ...args: string[]): Promise<Record<string, unknown>> {
+  const lines: string[] = [];
+  await runSecurityFenceCommand(["fence", ...args], paths, line => { lines.push(line); });
+  return JSON.parse(lines.join("\n")) as Record<string, unknown>;
+}
+/** The public body of a refused `auth fence <args>`, as the CLI prints it. */
+async function fenceRefusal(paths: AppPaths, ...args: string[]) {
+  return providerAdminErrorBody(await failure<unknown>(() => runSecurityFenceCommand(["fence", ...args], paths, () => undefined)));
+}
+/** The upgrade's state-refusal message with the owner continuity next step. */
+const WRONG_STATE_OWNER_CONTINUITY = "upgrade_wrong_state: The database is not in the state this command needs. Next step: resolve the owner continuity failure.";
 
 const CASES: Array<[string, Owner[], string | null, { decision: "grant"; accountId: string } | { decision: "none"; reason: string }]> = [
   ["no owner", [], null, { decision: "none", reason: "no_owner" }],
@@ -545,14 +559,16 @@ async function largestRead(operation: () => unknown): Promise<{ largest: number;
 
 describe("owner IDs the fence's identity cannot read exactly", () => {
   const MEGABYTE = "replace(hex(zeroblob(500000)),'0','x')";
-  /** [name, the owners seeded, the SQL expression of the owner written outside the owner, the IDs the historical reader returns afterwards] */
-  const CASES_OWNER: Array<[string, Owner[], string, string[]]> = [
-    ["an owner stored as the bytes 6f 80 beside owner-1", [{ id: "owner-1", status: "active" }], "CAST(X'6F80' AS TEXT)", ["owner-1", "o\uFFFD"]],
-    ["the only owner, stored as the bytes 6f 80", [], "CAST(X'6F80' AS TEXT)", ["o\uFFFD"]],
-    ["an owner ID of a megabyte beside owner-1", [{ id: "owner-1", status: "active" }], MEGABYTE, ["owner-1", "x".repeat(1_000_000)]],
+  const SIXTY_FOUR: Owner[] = Array.from({ length: 64 }, (_, index) => ({ id: `owner-${String(index).padStart(2, "0")}`, status: "active" }));
+  /** [name, the owners seeded, the SQL expression of the owner written outside the owner, the IDs the historical reader returns afterwards, the reader's bounded category] */
+  const CASES_OWNER: Array<[string, Owner[], string, string[], string]> = [
+    ["an owner stored as the bytes 6f 80 beside owner-1", [{ id: "owner-1", status: "active" }], "CAST(X'6F80' AS TEXT)", ["owner-1", "o\uFFFD"], "owner_id"],
+    ["the only owner, stored as the bytes 6f 80", [], "CAST(X'6F80' AS TEXT)", ["o\uFFFD"], "owner_id"],
+    ["an owner ID of a megabyte beside owner-1", [{ id: "owner-1", status: "active" }], MEGABYTE, ["owner-1", "x".repeat(1_000_000)], "owner_id"],
+    ["a sixty-fifth owner", SIXTY_FOUR, "'owner-64'", [...SIXTY_FOUR.map(owner => owner.id), "owner-64"], "owner_count"],
   ];
 
-  it.each(CASES_OWNER)("%s: the fence trusts nothing, and inspect and apply refuse with no ID read whole, no plan change, backup or write", async (_name, owners, expression, read) => {
+  it.each(CASES_OWNER)("%s: the fence trusts nothing; inspect, apply, auth fence inspect and a real resume name the owner continuity failure, bounded, with no plan change, backup or write", async (_name, owners, expression, read, reason) => {
     const paths = installation(), calls = { count: 0 };
     createFencedAt49(paths.databasePath);
     write(paths, seed(owners));
@@ -561,6 +577,7 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     rewitness(paths, raw(paths, database => historicalIdentity(historicalOwners(database))));
     const genuine = inspectSqliteUpgrade(paths);
     expect(genuine).toMatchObject({ state: "upgrade_needed", target: 57 });
+    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).not.toHaveProperty("ownerContinuity");
     const planFile = upgradePlanPath(canonical(paths)), plan = readFileSync(planFile, "utf8");
 
     // The owner written outside the owner, and the witness a build with the historical reader would have confirmed for it.
@@ -571,19 +588,45 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     // The measurement's positive control: the historical query hands JavaScript every ID whole.
     expect((await largestRead(() => raw(paths, historicalOwners))).largest).toBe(Math.max(...read.map(id => Buffer.byteLength(id, "utf8"))));
     const before = { evidence: evidence(paths, calls), principals: principals(paths) };
+    /** No ID the reader refused, nor any other, reaches an answer. */
+    const noIds = (outcome: unknown) => { const text = JSON.stringify(outcome); for (const id of new Set(read)) expect(text.includes(id), "an owner ID in an answer").toBe(false); };
 
-    // Inspect: the fence's verdict comes first. The owner identity cannot be read exactly, so the fence trusts nothing,
-    // and no account check, plan or review follows (the operator collision check of a fenced database finds nothing).
+    // Inspect: the fence's verdict comes first and the state stays `fenced`. The owner identity cannot be read exactly, so no
+    // resume can succeed: the next step is the owner continuity failure, and no account check, plan or review follows.
     const inspected = await largestRead(() => inspectSqliteUpgrade(paths));
-    expect(inspected.outcome).toMatchObject({ state: "fenced", nextStep: "auth fence resume", schemaVersion: 49, target: 57 });
+    expect(inspected.outcome).toMatchObject({ state: "fenced", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 49, target: 57 });
     for (const key of ["plan", "planHash", "acts", "review", "decisions", "projectIds"]) expect(inspected.outcome).not.toHaveProperty(key);
     // Apply with the genuine plan: refused at recognition, before the plan is read or a backup is taken.
     const applied = await largestRead(() => applySqliteUpgrade(paths, { expect: genuine.planHash! }, backups(paths, calls)));
-    expect(applied.outcome).toMatchObject({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: "auth fence resume", state: "fenced", committed: false, details: undefined });
-    expect((applied.outcome as Error).message).toBe("upgrade_wrong_state: The database is not in the state this command needs. Next step: auth fence resume.");
+    expect(applied.outcome).toMatchObject({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: OWNER_CONTINUITY_NEXT_STEP, state: "fenced", committed: false, details: undefined });
+    expect((applied.outcome as Error).message).toBe(WRONG_STATE_OWNER_CONTINUITY);
+    // auth fence inspect: the public status as it was (untrusted, recovery required), with the reader's bounded category.
+    const fence = await largestRead(() => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF));
+    expect(fence.outcome).toMatchObject({ code: "security_fence_recovery_required", trusted: false, establishmentAllowed: false, schemaVersion: 49, ownerContinuity: { reason } });
+    expect((fence.outcome as { ownerContinuity: object }).ownerContinuity).toEqual({ reason });
+    expect(fence.outcome).not.toHaveProperty("operatorCollision");
+    const command = await fenceCommand(paths, "inspect");
+    expect(command).toMatchObject({ ownerContinuity: { reason }, nextStep: OWNER_CONTINUITY_NEXT_STEP });
+    // The preflight token is still checked first: a stale one is refused as before.
+    expect(code(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: "0".repeat(64), mode: "token" }, HANDOFF))).toBe("security_fence_preflight_changed");
+    // A real resume with the current preflight: refused before any witness or write, with the reviewed-migration guidance.
+    const preflight = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF).preflight;
+    const resumed = await largestRead(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF));
+    expect(resumed.outcome).toBeInstanceOf(SecurityFenceOwnerContinuityError);
+    expect(resumed.outcome).toMatchObject({ code: "security_fence_recovery_required", ownerContinuity: reason, message: `security_fence_recovery_required: ${OWNER_CONTINUITY_GUIDANCE}` });
+    expect((resumed.outcome as { committed?: boolean }).committed).toBeFalsy();
+    expect(await fenceRefusal(paths, "resume", "--expect", preflight, "--mode", "token")).toEqual({ code: "security_fence_recovery_required", error: OWNER_CONTINUITY_GUIDANCE });
+    for (const outcome of [inspected.outcome, applied.outcome, fence.outcome, command, resumed.outcome, (resumed.outcome as Error).message]) noIds(outcome);
     // Bounded: nothing near the megabyte ID reaches JavaScript (the largest values read are the schema's own text).
-    expect(inspected.largest).toBeLessThan(100_000);
-    expect(applied.largest).toBeLessThan(100_000);
+    for (const measured of [inspected, applied, fence, resumed]) expect(measured.largest).toBeLessThan(100_000);
+    // Below 57 nothing changes: the old next step, no category, and resume refuses as it did.
+    expect(inspectSqliteUpgrade(paths, 52)).toMatchObject({ state: "fenced", nextStep: "auth fence resume", target: 52 });
+    const lower = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 52);
+    expect(lower).toMatchObject({ code: "security_fence_recovery_required", trusted: false });
+    expect(lower).not.toHaveProperty("ownerContinuity");
+    const lowerResume = await failure<Error & { code: string }>(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, 52));
+    expect(lowerResume).toMatchObject({ name: "SecurityFenceError", code: "security_fence_recovery_required" });
+    expect(lowerResume).not.toBeInstanceOf(SecurityFenceOwnerContinuityError);
     // Nothing written: the database, its WAL, the witness, the principals and the plan file as they were, no backup.
     expect(calls.count).toBe(0);
     expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
@@ -593,6 +636,23 @@ describe("owner IDs the fence's identity cannot read exactly", () => {
     expect(continuityTables(paths)).toEqual([]);
     // The reader itself refuses, with no stored value in its message.
     expect(code(() => identity(paths))).toBe("owner_continuity_unavailable");
+  }, CYCLE);
+
+  it("keeps the reserved-operator collision first: it outranks the owner continuity failure in every next step and refusal", async () => {
+    const paths = installation(), calls = { count: 0 };
+    createFencedAt49(paths.databasePath);
+    write(paths, seed([{ id: "owner-1", status: "active" }]) + "INSERT INTO remote_principals(id,kind,status) VALUES('operator','human','active');");
+    rawWrite(paths, "INSERT INTO remote_principals(id,kind,status) VALUES(CAST(X'6F80' AS TEXT),'owner','active')");
+    const before = { evidence: evidence(paths, calls), principals: principals(paths) };
+    expect(await failure(() => inspectSqliteUpgrade(paths))).toMatchObject({ code: "upgrade_operator_collision", state: "fenced" });
+    // Apply keeps the fence's own step, whose resume then refuses the collision first.
+    expect(await failure(() => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls)))).toMatchObject({ code: "upgrade_wrong_state", nextStep: "auth fence resume", state: "fenced" });
+    const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
+    expect(status).toMatchObject({ trusted: false, ownerContinuity: { reason: "owner_id" }, operatorCollision: { count: 1 } });
+    expect(await fenceCommand(paths, "inspect")).toMatchObject({ nextStep: "resolve the operator ID collision" });
+    expect(await failure(() => maintainSqliteSecurityFence(paths, { action: "resume", expect: status.preflight, mode: "token" }, HANDOFF))).toMatchObject({ code: "security_fence_operator_collision" });
+    expect(calls.count).toBe(0);
+    expect({ evidence: evidence(paths, calls), principals: principals(paths) }).toEqual(before);
   }, CYCLE);
 });
 
@@ -683,5 +743,55 @@ describe("a pre-fence installation with owners", () => {
     expect(continuity(paths).record).toEqual([expect.objectContaining({ origin: "upgrade", owners: 1, identity: "owner-1", plan_hash: inspection.planHash })]);
     expect(witness(paths)).toMatchObject({ state: "confirmed", owner: "owner-1" });
     new SqliteStateStore(paths.databasePath).close();
+  }, CYCLE);
+
+  it("refuses to establish one whose owner ID cannot be read exactly: every command names the owner continuity failure, with no backup, witness or write", async () => {
+    const paths = installation(), calls = { count: 0 };
+    mkdirSync(paths.dataDirectory, { recursive: true, mode: 0o700 });
+    const database = unmanagedFixtureDatabase(paths.databasePath);
+    try {
+      database.exec(readFileSync(new URL("./fixtures/schema-v40.sql", import.meta.url), "utf8"));
+      database.exec("INSERT INTO remote_principals(id,kind,status) VALUES('owner-1','owner','active'),('agent-1','agent','active')");
+    } finally { database.close(); }
+    chmodSync(paths.databasePath, 0o600);
+    // The positive control: with readable owners the next step is establishment, and no category is named.
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "pre_fence", nextStep: "auth fence establish", schemaVersion: 40 });
+    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF)).not.toHaveProperty("ownerContinuity");
+    rawWrite(paths, "INSERT INTO remote_principals(id,kind,status) VALUES(CAST(X'6F80' AS TEXT),'owner','active')");
+    const directory = join(paths.dataDirectory, "..", "establish-backups");
+    const image = () => ({
+      database: [paths.databasePath, `${paths.databasePath}-wal`].map(file => existsSync(file) && statSync(file).size > 0 ? readFileSync(file).toString("base64") : "empty"),
+      fence: existsSync(securityFenceRoot(canonical(paths))), plan: existsSync(upgradePlanPath(canonical(paths))), directory: existsSync(directory), backups: calls.count,
+    });
+    const before = { image: image(), principals: principals(paths) };
+
+    expect(inspectSqliteUpgrade(paths)).toMatchObject({ state: "pre_fence", nextStep: OWNER_CONTINUITY_NEXT_STEP, schemaVersion: 40, target: 57 });
+    const applied = await failure<Error>(() => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, backups(paths, calls)));
+    expect(applied).toMatchObject({ name: "UpgradeError", code: "upgrade_wrong_state", nextStep: OWNER_CONTINUITY_NEXT_STEP, state: "pre_fence", committed: false });
+    expect(applied.message).toBe(WRONG_STATE_OWNER_CONTINUITY);
+    const status = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF);
+    expect(status).toMatchObject({ code: "security_fence_establishment_required", trusted: false, establishmentAllowed: true, schemaVersion: 40, ownerContinuity: { reason: "owner_id" } });
+    expect(await fenceCommand(paths, "inspect")).toMatchObject({ ownerContinuity: { reason: "owner_id" }, nextStep: OWNER_CONTINUITY_NEXT_STEP });
+    // Establishment, without and with its backup, and through the command: refused after the preflight, before any backup.
+    const guidance = { code: "security_fence_recovery_required", ownerContinuity: "owner_id", message: `security_fence_recovery_required: ${OWNER_CONTINUITY_GUIDANCE}` };
+    const plain = await failure(() => maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF));
+    expect(plain).toBeInstanceOf(SecurityFenceOwnerContinuityError);
+    expect(plain).toMatchObject(guidance);
+    const backed = await failure(() => establishSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF, backups(paths, calls)));
+    expect(backed).toBeInstanceOf(SecurityFenceOwnerContinuityError);
+    expect(backed).toMatchObject(guidance);
+    expect(await fenceRefusal(paths, "establish", "--expect", status.preflight, "--backup-dir", directory)).toEqual({ code: "security_fence_recovery_required", error: OWNER_CONTINUITY_GUIDANCE });
+    // A stale preflight is still refused first.
+    expect(code(() => maintainSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF))).toBe("security_fence_preflight_changed");
+    // Below 57 nothing changes: establishment stays the next step and its refusal is the plain one.
+    expect(inspectSqliteUpgrade(paths, 52)).toMatchObject({ state: "pre_fence", nextStep: "auth fence establish", target: 52 });
+    expect(maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 52)).not.toHaveProperty("ownerContinuity");
+    const lower = await failure(() => maintainSqliteSecurityFence(paths, { action: "establish", expect: status.preflight }, HANDOFF, 52));
+    expect(lower).toMatchObject({ name: "SecurityFenceError", code: "security_fence_recovery_required" });
+    expect(lower).not.toBeInstanceOf(SecurityFenceOwnerContinuityError);
+    // Nothing written: the database and its WAL, no witness, plan, backup or backup directory, the principals as they were.
+    expect({ image: image(), principals: principals(paths) }).toEqual(before);
+    expect(before.image).toMatchObject({ fence: false, plan: false, directory: false, backups: 0 });
+    expect(raw(paths, database => database.prepare("SELECT max(version) FROM schema_migrations").pluck().get())).toBe(40);
   }, CYCLE);
 });

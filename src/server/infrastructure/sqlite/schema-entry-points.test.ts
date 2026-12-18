@@ -123,7 +123,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OPERATOR_STEP]: "accepts the reserved operator kind in its unknown-kind check from step 56",
     [OWNER_STEP]: "states from target 57 that owner sessions are never issued again" },
   [OPERATOR_ACTS]: { [OPERATOR_STEP]: "passes the step-56 gate, refuses a collision and writes the reserved row with the step's own statement" },
-  [`${SQLITE}/upgrade-maintenance.ts`]: { [OPERATOR_STEP]: "reads the step-56 version before refusing a reserved-operator collision",
+  [`${SQLITE}/upgrade-maintenance.ts`]: { [OPERATOR_STEP]: "reads the step-56 version before refusing a reserved-operator collision, which outranks the owner continuity next step",
     [OPERATOR_ACTS]: "refuses a reserved-operator collision in inspect (also before establishment or resume) and apply before any plan, backup or write",
     [OWNER_STEP]: "reads the step-57 version before refusing account IDs the account operations cannot use",
     [ACCOUNT_ACTS]: "refuses account IDs the account operations cannot use in inspect and apply before any plan, backup or write" },
