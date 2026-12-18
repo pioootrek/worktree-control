@@ -398,6 +398,40 @@ export interface AccountTokenRevokeInput { accountId: AccountId; tokenId: string
 export interface AccountTokenRevokeResult { accountId: AccountId; tokenId: string; changed: boolean }
 
 /**
+ * Provider account administration (D3-1d; dispositions 3.11, 4.3 and 4.8):
+ * `account.enroll` and `account.recover`. Like account administration they
+ * act on better-auth accounts only; in open and token mode they answer
+ * `unavailable`/`accounts_not_enabled`. Both carry a password and are
+ * secret-bearing: what is retained and replayed is the receipt alone.
+ */
+/** Most UTF-16 code units of an email or a name, after trimming. */
+export const ACCOUNT_PROVIDER_TEXT_LENGTH = 1024;
+/** Fewest and most UTF-16 code units of a password, which is never trimmed or normalized. */
+export const ACCOUNT_PASSWORD_MIN_LENGTH = 12;
+export const ACCOUNT_PASSWORD_MAX_LENGTH = 256;
+/**
+ * Enrolls a human account with the provider. `email` is trimmed and
+ * lowercased and must look like `local@domain`; `name` is trimmed. Both are
+ * 1 to 1024 code units without control characters or lone surrogates.
+ * Factor enrollment stays with the provider ceremonies.
+ */
+export interface AccountEnrollInput { accountId: AccountId; email: string; name: string; password: string }
+/**
+ * Gives an enrolled human account a new password. `factors` absent or
+ * `preserve` keeps its factors; `reset` removes them. It does not by itself
+ * re-enable a disabled account.
+ */
+export interface AccountRecoverInput { accountId: AccountId; newPassword: string; factors?: "preserve" | "reset" }
+/**
+ * The whole result of `account.enroll` and `account.recover`, first response
+ * and replay alike. `revision` (32 lowercase hexadecimal digits) is a random
+ * ID of this administration change, recorded in its audit event. It names
+ * the change only: never the password, the email, factor data or whether a
+ * later change superseded it.
+ */
+export interface AccountProviderReceipt { accountId: AccountId; revision: string }
+
+/**
  * Role administration (D3-1b; dispositions 3.11 and 4.8). Like account
  * administration it acts on better-auth accounts only; in open and token mode
  * it answers `unavailable`/`accounts_not_enabled`. Project roles are granted
