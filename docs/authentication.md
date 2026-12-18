@@ -525,8 +525,16 @@ Assign [project roles](#manage-roles-integration-branch) separately.
 **Issuing a token immediately replaces the previous one.** Arrange the
 switch with the agent first. Stop clients using the old credential, issue
 the replacement, put it in the agent's secret store and start the clients
-again. Clients using the old token lose access even if they had already
-connected. Issuing a token leaves the agent's roles unchanged.
+again. The controller denies the next authenticated request with the old
+token, including on an established connection. Issuing a token leaves the
+agent's roles unchanged.
+
+**Before switching modes**, revoke any token you want to retire.
+An account token works only in `better-auth`. Restarting in `token` mode
+blocks it on the older HTTP and MCP endpoints too. Switching modes does
+not revoke the credential. If you return to `better-auth`, an unexpired,
+unrevoked token can work again. The isolated `sandbox` command creates a
+separate temporary credential for use inside its own installation.
 
 Use the agent's account ID from `account get`. Choose a private terminal
 where stdout is neither logged nor recorded.
@@ -2142,7 +2150,8 @@ Leaving account mode is an explicit operator decision to give up individual
 isolation. Stop the controller. If no installation token exists, run
 `worktree-control auth token generate` and save it. Then run
 `worktree-control auth mode set token` and start the controller. Individual
-agent credentials keep working in token mode.
+agent credentials keep working in token mode on the release candidate.
+On the integration branch, see the [mode change instructions for agent tokens](#manage-agent-tokens-integration-branch).
 
 If the provider is lost or broken, the controller refuses to start in account
 mode. Restore the provider directory and the separately backed-up

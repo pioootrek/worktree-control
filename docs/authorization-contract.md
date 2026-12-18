@@ -919,11 +919,13 @@ visible to the same acceptance table. Unrecognized bearers `unrecognized_credent
 after the shared Origin check, without body, budget, provider or database work.
 Legacy mode is unsupported (`unknown_mode`). Session IDs alone never authenticate.
 
-The legacy endpoint differs: open ignores presented credentials; token accepts
-installation and scoped identity credentials (including stored owner/worker
-kinds); legacy accepts its MCP secret and scoped credentials. Better-auth keeps
-its existing agent-only path. It requires a session ID after initialize and binds
-that ID to the original authentication key. Operations are request-scoped.
+The legacy MCP endpoint ignores presented credentials in open mode. In
+token mode it accepts installation credentials and retains the deferred
+worker and isolated sandbox paths. It refuses account-issued agent tokens.
+Owner sessions no longer authenticate in any mode. Legacy mode accepts
+its MCP secret and scoped credentials. Better-auth keeps its agent-only
+path. This endpoint requires a session ID after initialize and binds that
+ID to the original authentication key. Operations are request-scoped.
 
 Both surfaces use one legacy Origin function. Neither imposes Host or peer
 validation, DNS-rebinding checks or a canonical Host requirement; production

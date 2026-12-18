@@ -1748,6 +1748,14 @@ principal cannot revive a context bound to the old one. Shared operations
 leave `last_used_at` untouched. Historical principal and credential rows
 remain available for attribution.
 
+Account credentials remain bound to `better-auth` on the older transports
+too. The isolated sandbox runs in token mode and creates a temporary
+agent with its own Knowledge grant. The sandbox issuer and the token-mode
+agent check use a separate SHA-256 input domain. The verifier selects one
+domain from the active mode and credential kind. It never tries the other
+domain after a failed comparison. Changing the configured next-start mode
+does not change authentication in a running controller.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The
