@@ -1282,8 +1282,9 @@ upgrade again.
 
 ### Operation idempotency records and their key (integration branch)
 
-Schema step 53 introduced `operation_idempotency`. The new operations runner
-uses it for `knowledge.create_thread`. The legacy Knowledge write has its own
+Schema step 53 introduced `operation_idempotency`. The operations runner
+uses it for keyed writes including `knowledge.create_thread`, `account.enroll`
+and `account.recover`. The legacy Knowledge write has its own
 records. Retry on the original surface with the original identity and key.
 
 - **The key file.** At each start the controller loads, or on first start
@@ -1296,6 +1297,11 @@ records. Retry on the original surface with the original identity and key.
 - **Backups.** A backup holds the database image, the attachments and the
   manifest only; the key file is not in it. A restore into the same data
   directory keeps the key that is there.
+- **Password changes.** Protect the key separately from database copies.
+  A full directory snapshot can contain both. Someone with the key, a
+  retained request fingerprint and the other input fields can check password
+  guesses much faster than the sign-in provider does. The 24-hour retry
+  limit does not remove fingerprints from earlier backups or snapshots.
 - **A lost or replaced key.** Deleting or replacing the file deletes no record.
   At the next start every record written under the old key becomes
   `unknown`, and a retry of such a key answers `idempotency_conflict` or

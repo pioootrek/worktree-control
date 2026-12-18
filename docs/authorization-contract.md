@@ -2259,6 +2259,13 @@ method. An authorized replay identifies the original change even if the
 password has since changed. Neither the receipt nor the request fingerprint
 stores the password, email, name or provider subject in plain text.
 
+The fingerprint covers the whole request, including the password. Its
+confidentiality depends on keeping the fingerprint key separate from
+exported records. Anyone who obtains both the key and a record and knows
+the other input fields can check password guesses without paying the cost
+of the provider's password hash. Expiry ends replay eligibility. It cannot
+erase records already copied into a snapshot.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
