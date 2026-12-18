@@ -1,5 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
-import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer } from "node:http";
+import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -77,7 +77,7 @@ async function world(mode: Mode, setup: { retention?: boolean } = {}) {
     },
   };
   const servers = {} as Record<Listener | "mcp", HttpServer>;
-  const listen = async (name: Listener | "mcp", handler: Parameters<typeof createServer>[0]) => {
+  const listen = async (name: Listener | "mcp", handler: (request: IncomingMessage, response: ServerResponse) => void) => {
     const server = createServer(handler);
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     cleanups.push(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
