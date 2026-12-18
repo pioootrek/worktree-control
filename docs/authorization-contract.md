@@ -2953,25 +2953,30 @@ A source file cannot hide an import behind a helper under `tests/`: that
 helper is itself scanned. Negative controls cover direct module and contract
 imports under `tests/`, and a `src/` importer of such a helper.
 
-The approved importers of the module and shared contract are
-`src/server/bootstrap/operations-runtime.ts` (store-owner composition) and
-`src/server/transports/operations-http.ts` (the public wire classifier, error
-serializer and runtime types), plus the mounted
-`src/server/transports/operations-mcp.ts` request adapter. A separate import guard
-permits only `src/server/mcp-http-server.ts` to import that adapter, owning its
-mount, shared Origin policy and shutdown drain. The exact provider proof importer
-`packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts`
-reuses the listener driver and conformance assertions under real production
-bootstrap. It is test-only and mounts no additional operation. The adapter receives the built runtime as a
-value and creates no boundary. Approved entries must exist and really import
-the module or contract. Missing and stale entries fail, with negative controls.
-The offline bootstrap and `src/cli/session-describe.ts` are also approved
-module/contract importers. The CLI test is an explicitly approved test consumer
-of the credential and provider fixtures. A second exact-importer guard permits
-only controller start and the offline composition to import the shared
-composition. A third permits only `src/cli/session-describe.ts` to import the
-offline composition. It still rejects imports from inside the operations module and
-computed composition imports in allowlisted production files.
+`APPROVED_IMPORTERS` in the [guard test](../src/server/modules/operations/unmounted.test.ts)
+names each permitted importer of the module or shared contract and gives
+its reason. Missing files and stale entries fail. For the D3-1a through
+D3-1d entries in `NARROW_IMPORTERS`, the guard also checks the exact files
+that each direct import may reach. For example, the browser account client
+can import only the shared contract from this set. It cannot import Node
+builtins or server or CLI code. The provider lifetime can use the operations
+index and shared contract. The CLI credential input parser uses the index
+for the operation ID type.
+
+Separate guards limit where the application can mount the runtime.
+
+- Only `src/server/mcp-http-server.ts` may import the MCP request adapter
+  in production. It owns the mount, shared Origin policy and shutdown drain.
+  The adapter receives the built runtime.
+- Controller startup and the offline composition import the shared
+  composition. The CLI provider proof also builds it in
+  `cli-provider-fixture.ts` for the private socket. Outside test files,
+  only `runtime-reader-fixture.ts` may import that fixture. Only tests
+  may import the latter. These fixture checks follow imports through
+  test files reachable from production.
+- Only `src/cli/session-describe.ts` may import the offline composition
+  in production. The guard checks the operations module itself and
+  rejects computed composition imports in allowlisted production files.
 
 Within the inventory, the guard does three things:
 
