@@ -68,7 +68,11 @@ export function retiredOwnerAuthority(identity: VaultIdentity, owner: Credential
  *   connection writes a credential.
  * - `first` and `second`: agent accounts from the account.create writer
  *   (author: the reserved local operator) with one historical agent token
- *   each, which the identity service authenticates unchanged.
+ *   each, which the identity service authenticates unchanged. Their `actor`
+ *   is the value the first connection authenticated. In token mode a
+ *   restarted identity service authorizes a retained agent actor only after
+ *   its token is presented again (OPEN-19), so after `reopen()` a test calls
+ *   `authenticate` with the original token before relying on that actor.
  * - `human`: an active human account with no credential, grant or enrollment.
  * - `owner`: a synthetic historical owner session that exists only as an
  *   actor value. No owner row or owner-session credential is stored. `vault`
@@ -141,6 +145,12 @@ export function vaultFixture() {
     /** The Vault as the controller composes it: the real identity service, which refuses every owner. */
     get productVault() { return connection.productVault; },
     get now() { return now; },
+    /**
+     * Presents an agent's original token to the current connection's identity service, as a client of a
+     * restarted controller does, and returns the actor it authenticates. It throws for a revoked, expired or
+     * disabled credential: it never makes a credential current that the identity service refuses.
+     */
+    authenticate(agent: { token: string }) { return connection.identity.authenticateBearer(agent.token); },
     /** Revokes one historical agent token by the installation actor through the test-only writer, on the fixture clock. */
     revokeCredential(credentialId: string) { agentTokens().revoke(credentialId); },
     /** Disables an account through the account.disable writer (status, credentials and sessions), as the trusted operator would. */

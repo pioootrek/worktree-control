@@ -138,7 +138,12 @@ describe("vault authorization, persistence and versioning", () => {
     expect(() => f.execute({ operation: "read", ...f.imported, revision: 2, grantId: grant.id }, f.first.actor)).toThrow("vault_denied");
     expect(() => f.execute({ operation: "write", grantId: grant.id }, f.first.actor)).toThrow("vault_denied");
     expect(f.execute({ operation: "read", ...f.imported, revision: 2 })).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321", NEW_FAKE_KEY: "NEW_FAKE_VALUE" } });
-    f.reopen(); expect(f.execute(write, f.first.actor)).toEqual(result);
+    f.reopen();
+    // A restarted controller authorizes the retained actor only after its token is presented again (OPEN-19).
+    expect(() => f.execute(write, f.first.actor)).toThrow("vault_denied");
+    const first = f.authenticate(f.first);
+    expect(first).toEqual(f.first.actor);
+    expect(f.execute(write, first)).toEqual(result);
   });
   it("does not let a read grant authorize writes or a write request change source", () => {
     const f = fixture(), grant = f.approve(f.request("read"));
@@ -163,14 +168,21 @@ describe("vault authorization, persistence and versioning", () => {
     const raced = await Promise.allSettled([Promise.resolve().then(() => f.execute(first, f.first.actor)), Promise.resolve().then(() => f.execute(second, f.first.actor))]);
     expect(raced.map(r => r.status)).toEqual(["fulfilled", "rejected"]);
     expect(f.execute(first, f.first.actor)).toEqual((raced[0] as PromiseFulfilledResult<unknown>).value);
-    f.reopen(); expect(f.execute(first, f.first.actor)).toEqual((raced[0] as PromiseFulfilledResult<unknown>).value);
-    f.execute({ operation: "revoke", grantId: grant.id });
+    f.reopen();
+    // The retained actor replays nothing until its original token authenticates through the restarted controller.
     expect(() => f.execute(first, f.first.actor)).toThrow("vault_denied");
+    const agent = f.authenticate(f.first);
+    expect(agent).toEqual(f.first.actor);
+    expect(f.execute(first, agent)).toEqual((raced[0] as PromiseFulfilledResult<unknown>).value);
+    f.execute({ operation: "revoke", grantId: grant.id });
+    expect(() => f.execute(first, agent)).toThrow("vault_denied");
   });
   it("persists fifteen-minute expiry and blocks plaintext receipt replay", () => {
     const f = fixture(), grant = f.approve(f.request("read"), "15-minutes");
     const read = f.command({ operation: "read", ...f.imported, grantId: grant.id });
     f.execute(read, f.first.actor); f.advance(15 * 60_000); f.reopen();
+    // The token itself is current again, so the denial is the grant's expiry.
+    f.authenticate(f.first);
     expect(() => f.execute(read, f.first.actor)).toThrow("vault_denied");
   });
   it("keeps once consumption after receipt eviction and bounds audit history", () => {
@@ -180,7 +192,7 @@ describe("vault authorization, persistence and versioning", () => {
     for (let n = 0; n < 66; n++) {
       const r = f.request("read"); f.execute({ operation: "reject", requestId: r.id });
     }
-    f.reopen();
+    f.reopen(); f.authenticate(f.first);
     expect(() => f.execute(read, f.first.actor)).toThrow("vault_denied");
     expect(f.execute({ operation: "audit" })).toMatchObject({ events: expect.any(Array) });
     expect((f.execute({ operation: "audit" }) as { events: unknown[] }).events).toHaveLength(128);
@@ -188,15 +200,23 @@ describe("vault authorization, persistence and versioning", () => {
   it("expires unused once grants and retains until-revoked grants beyond receipt retention", () => {
     const f = fixture(), once = f.approve(f.request("read")), indefinite = f.approve(f.request("read"), "until-revoked");
     f.advance(2 * 86_400_000); f.reopen();
-    expect(() => f.execute({ operation: "read", ...f.imported, grantId: once.id }, f.first.actor)).toThrow("vault_denied");
-    expect(f.execute({ operation: "read", ...f.imported, grantId: indefinite.id }, f.first.actor)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
+    const agent = f.authenticate(f.first);
+    expect(() => f.execute({ operation: "read", ...f.imported, grantId: once.id }, agent)).toThrow("vault_denied");
+    expect(f.execute({ operation: "read", ...f.imported, grantId: indefinite.id }, agent)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
   });
   it("persists revocation and current credential checks across restart", () => {
     const f = fixture(), grant = f.approve(f.request("read"), "until-revoked");
     f.execute({ operation: "revoke", grantId: grant.id }); f.reopen();
+    // The unrevoked token authenticates again, so the denial is the grant's persisted revocation.
+    f.authenticate(f.first);
     expect(() => f.execute({ operation: "read", ...f.imported, grantId: grant.id }, f.first.actor)).toThrow("vault_denied");
     const next = f.approve(f.request("read"), "until-revoked");
     f.revokeCredential(f.first.actor.credentialId);
+    expect(() => f.execute({ operation: "read", ...f.imported, grantId: next.id }, f.first.actor)).toThrow("vault_denied");
+    // A revoked token cannot be made current again, in this connection or after a restart.
+    expect(() => f.authenticate(f.first)).toThrow();
+    f.reopen();
+    expect(() => f.authenticate(f.first)).toThrow();
     expect(() => f.execute({ operation: "read", ...f.imported, grantId: next.id }, f.first.actor)).toThrow("vault_denied");
   });
   it("can revoke near the byte cap with a partially filled receipt ring, including after reopen", () => {
@@ -273,6 +293,8 @@ describe("vault authorization, persistence and versioning", () => {
     f.execute({ operation: "reject", requestId: r.id });
     expect(() => f.approve(r)).toThrow("vault_denied");
     const expired = f.request("read"); f.advance(15 * 60_000); f.reopen();
+    // The requester's token is current again, so the denial is the request's expiry.
+    f.authenticate(f.first);
     expect(() => f.approve(expired)).toThrow("vault_denied");
     for (let n = 0; n < 8; n++) f.request("read");
     expect(() => f.request("read")).toThrow("vault_limit");
@@ -295,6 +317,8 @@ describe("vault authorization, persistence and versioning", () => {
     const f = fixture(), grant = f.approve(f.request("read"), "until-revoked");
     const cmd = f.command({ operation: "read", ...f.imported, grantId: grant.id });
     f.execute(cmd, f.first.actor); f.advance(1000); f.restoreFence(); f.reopen(); f.advance(1);
+    // The token is current again, so the denial is the restore fence.
+    f.authenticate(f.first);
     expect(() => f.execute(cmd, f.first.actor)).toThrow("vault_denied");
     expect(f.execute({ operation: "read", ...f.imported })).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
   });
@@ -398,11 +422,16 @@ describe("retired owner sessions and current accounts (D3-1a)", () => {
     // No new credential can restore the disabled account's access.
     expect(() => f.issueToken(f.first.principalId)).toThrow();
     f.reopen();
+    // The disabled account's token never authenticates again, and its retained actor stays refused.
+    expect(() => f.authenticate(f.first)).toThrow();
     expect(() => f.execute(read, f.first.actor)).toThrow("vault_denied");
     expect(() => f.execute({ operation: "requests" }, f.first.actor)).toThrow("vault_denied");
-    // Another agent's own request and grant are unaffected.
-    const other = f.approve(f.request("read", {}, f.second.actor));
-    expect(f.execute({ operation: "read", ...f.imported, grantId: other.id }, f.second.actor)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
+    // Another agent's own request and grant are unaffected once its own token is presented to the restarted controller.
+    expect(() => f.request("read", {}, f.second.actor)).toThrow("vault_denied");
+    const second = f.authenticate(f.second);
+    expect(second).toEqual(f.second.actor);
+    const other = f.approve(f.request("read", {}, second));
+    expect(f.execute({ operation: "read", ...f.imported, grantId: other.id }, second)).toMatchObject({ environment: { FAKE_DEV_KEY_NAME: "FAKE_DEV_ONLY_VALUE_987654321" } });
   });
 
   it("keeps historical owner-authored Vault audit readable without granting the former ID anything", () => {
