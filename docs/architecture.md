@@ -1756,6 +1756,13 @@ domain from the active mode and credential kind. It never tries the other
 domain after a failed comparison. Changing the configured next-start mode
 does not change authentication in a running controller.
 
+When checking a queued action in token mode, a credential ID alone
+cannot establish that the agent authenticated with a sandbox token.
+The identity service checks the stored verifier against a bounded
+in-memory record of successful sandbox authentications. After a restart
+or eviction, the agent must present the token again. Each check still
+requires an active principal and a current credential.
+
 ### Explicit offline upgrade (integration branch only)
 
 This section describes `integration/auth-unification`, not a release. The

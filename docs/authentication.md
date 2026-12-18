@@ -557,6 +557,9 @@ issue, screenshot or log.
 If you supplied `--idempotency-key` on the original connected request,
 the same caller can repeat the identical request with that key.
 
+- If the request is still in progress, wait before retrying. The dashboard
+  sends the original label and expiry with the same key, even after that
+  expiry has passed. Editing either field starts a separate request.
 - A completed request returns only its receipt while the controller
   retains it. The receipt identifies the original issue even if someone
   has since replaced or revoked the token. It cannot recover the secret.
@@ -567,6 +570,12 @@ the same caller can repeat the identical request with that key.
   expired, the command can issue a new token. The controller keeps a
   completed or unknown result for 24 hours after its last write. Offline
   commands do not accept keys.
+
+If you lose permission while the controller is processing the request,
+it may confirm that it saved the change while withholding the result.
+For an issue, the old token has already stopped working. Ask an
+administrator or the local operator to check the account and arrange a
+replacement if needed.
 
 To revoke a particular token without issuing another, use its ID.
 
