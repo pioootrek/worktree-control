@@ -144,6 +144,7 @@ export interface AdminSocketReply {
     | "/api/operations/knowledge.create_thread"
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"
     | "/api/operations/account.token_issue" | "/api/operations/account.token_revoke"
+    | "/api/operations/account.enroll" | "/api/operations/account.recover"
     | "/api/operations/role.list" | "/api/operations/role.grant" | "/api/operations/role.revoke"
     | "/api/operations/admin_role.grant" | "/api/operations/admin_role.revoke";
   decode(status: number | undefined, value: unknown): unknown;
