@@ -11,6 +11,13 @@ import { seedHuman } from "./account-seeds";
 const REVISION = "fedcba9876543210fedcba9876543210";
 const METHOD = "provider_session";
 const NEXT_PASSWORD = "fixture-administered-password-2";
+/**
+ * One fixed documentation-range client address per test. The provider's
+ * sign-in limit (5 a minute) counts per address and path in a store shared by
+ * every runtime in this file, so a shared address would refuse a later test's
+ * proof with 429. No test signs in more than three times.
+ */
+const IP = { enroll: "203.0.113.130", recover: "203.0.113.131", refusedRecheck: "203.0.113.132" } as const;
 const opened: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of opened.splice(0).reverse()) await close(); cleanupRoots(); });
 
@@ -50,7 +57,7 @@ describe("hooked local administration on the pinned proof", () => {
     expect(audits[0]!.details_json).not.toContain(HUMAN_EMAIL);
     expect(audits[0]!.details_json).not.toContain(HUMAN_PASSWORD);
     // The enrolled password works through the ordinary sign-in.
-    expect((await new Client(f.runtime).signIn()).status).toBe(200);
+    expect((await new Client(f.runtime, IP.enroll).signIn()).status).toBe(200);
   });
 
   it.each(["commit", "recheck"] as const)("returns the caller's %s refusal and leaves no account behind", async hook => {
@@ -78,7 +85,7 @@ describe("hooked local administration on the pinned proof", () => {
   it("recovers with preserved factors, ends every session, notifies and audits the revision", async () => {
     const f = await proof();
     const { subject } = await f.enroll();
-    const client = new Client(f.runtime);
+    const client = new Client(f.runtime, IP.recover);
     expect((await client.signIn()).status).toBe(200);
     expect(await client.resolve()).not.toBeNull();
     f.calls.length = 0;
@@ -91,8 +98,8 @@ describe("hooked local administration on the pinned proof", () => {
       ["authentication.provider.account_provisioned", expect.objectContaining({ revision: REVISION })],
       ["authentication.provider.password_recovered", { providerId: "better-auth", subject, principalId: f.human.principalId, revision: REVISION, authenticationMethod: METHOD }],
     ]);
-    expect((await new Client(f.runtime).signIn()).status).not.toBe(200);
-    expect((await new Client(f.runtime).signIn(NEXT_PASSWORD)).status).toBe(200);
+    expect((await new Client(f.runtime, IP.recover).signIn()).status).toBe(401);
+    expect((await new Client(f.runtime, IP.recover).signIn(NEXT_PASSWORD)).status).toBe(200);
   });
 
   it("resets factors under the same revision", async () => {
@@ -108,14 +115,14 @@ describe("hooked local administration on the pinned proof", () => {
   it("keeps the password and sessions when the caller refuses at recheck", async () => {
     const f = await proof();
     await f.enroll();
-    const client = new Client(f.runtime);
+    const client = new Client(f.runtime, IP.refusedRecheck);
     expect((await client.signIn()).status).toBe(200);
     const refusal = new Error("fixture recovery refusal");
     await expect(f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEXT_PASSWORD, actor: "fixture-operator" },
       f.hooks({ recheck: vi.fn(() => { throw refusal; }) }))).rejects.toBe(refusal);
     expect(await client.resolve()).not.toBeNull();
     expect(f.audits()).toHaveLength(1);
-    expect((await new Client(f.runtime).signIn()).status).toBe(200);
+    expect((await new Client(f.runtime, IP.refusedRecheck).signIn()).status).toBe(200);
   });
 
   it("keeps the low-level calls without decision points", async () => {
