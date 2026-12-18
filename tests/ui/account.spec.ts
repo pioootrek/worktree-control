@@ -1045,6 +1045,101 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   expect(fixture.errors).toEqual([]);
 });
 
+const ACCOUNT_TABS = ["account.tab.projects", "knowledge.title", "account.tab.accounts", "account.tab.roles", "account.tab.security"] as const satisfies readonly TranslationKey[];
+
+/**
+ * The account header's geometry: nothing scrolls sideways, every tab lies
+ * inside its list and the header, no tab, control or the title overlaps
+ * another, and the topmost element at the centre of each tab and control is
+ * that tab or control, so a pointer reaches it.
+ */
+async function headerLayout(page: Page) {
+  return page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>("[data-account-header]")!;
+    const list = header.querySelector<HTMLElement>('[role="tablist"]')!;
+    const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
+    const controls = [...header.querySelectorAll<HTMLElement>('button:not([role="tab"])')];
+    const title = header.querySelector<HTMLElement>("h1")!;
+    const name = (element: HTMLElement) => (element.getAttribute("aria-label") ?? element.textContent ?? "").trim();
+    const box = (element: HTMLElement) => element.getBoundingClientRect();
+    const inside = (inner: DOMRect, outer: DOMRect) =>
+      inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+    const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const reachable = (element: HTMLElement) => {
+      const rect = box(element);
+      const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return top !== null && element.contains(top);
+    };
+    const items = [title, ...tabs, ...controls];
+    const overlapping: string[] = [];
+    items.forEach((a, index) => items.slice(index + 1).forEach(b => { if (overlap(box(a), box(b))) overlapping.push(`${name(a)} / ${name(b)}`); }));
+    return {
+      overflow: header.scrollWidth > header.clientWidth + 1 || list.scrollWidth > list.clientWidth + 1 || box(header).right > window.innerWidth + 0.5,
+      outsideList: tabs.filter(tab => !inside(box(tab), box(list))).map(name),
+      outsideHeader: items.filter(item => !inside(box(item), box(header))).map(name),
+      overlapping,
+      unreachable: [...tabs, ...controls].filter(element => !reachable(element)).map(name),
+      tabRows: new Set(tabs.map(tab => Math.round(box(tab).top))).size,
+      headerHeight: box(header).height,
+    };
+  });
+}
+
+async function expectUsableHeader(page: Page) {
+  const { tabRows, headerHeight, ...problems } = await headerLayout(page);
+  expect(problems).toEqual({ overflow: false, outsideList: [], outsideHeader: [], overlapping: [], unreachable: [] });
+  return { tabRows, headerHeight };
+}
+
+test("account header: five tabs and the controls stay reachable without overflow at phone widths in English and Polish, compact on desktop", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+
+  for (const locale of ["en", "pl"] as const) {
+    const tab = (key: TranslationKey) => page.getByRole("tab", { name: translate(locale, key), exact: true });
+    await expect(page.getByRole("tablist", { name: translate(locale, "account.navigation"), exact: true }).getByRole("tab")).toHaveCount(ACCOUNT_TABS.length);
+
+    // Desktop keeps one compact row.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const desktop = await expectUsableHeader(page);
+    expect(desktop.tabRows).toBe(1);
+    expect(desktop.headerHeight).toBeLessThanOrEqual(60);
+
+    for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {
+      await page.setViewportSize(viewport);
+      await expectUsableHeader(page);
+
+      // Pointer: every tab takes a real click and becomes the selected view.
+      for (const key of ACCOUNT_TABS) {
+        await tab(key).click();
+        await expect(tab(key)).toHaveAttribute("aria-selected", "true");
+        await expectUsableHeader(page);
+      }
+
+      // Keyboard: the selected tab is in the Tab order, and the arrow keys move through all five and loop.
+      await tab(ACCOUNT_TABS[0]).click();
+      for (const [index, key] of ACCOUNT_TABS.entries()) {
+        const next = ACCOUNT_TABS[(index + 1) % ACCOUNT_TABS.length]!;
+        await expect(tab(key)).toHaveAttribute("tabindex", "0");
+        await tab(key).focus();
+        await expect(tab(key)).toBeFocused();
+        await page.keyboard.press("ArrowRight");
+        await expect(tab(next)).toHaveAttribute("aria-selected", "true");
+      }
+      await expect(tab(ACCOUNT_TABS[0])).toHaveAttribute("aria-selected", "true");
+    }
+
+    // The language control takes a real click at the smallest width.
+    await page.getByRole("button", { name: translate(locale, "language.label"), exact: true }).click();
+    const other = locale === "en" ? "pl" : "en";
+    await expect(page.getByRole("tab", { name: translate(other, "account.tab.projects"), exact: true })).toHaveAttribute("aria-selected", "true");
+  }
+
+  // Back in English after two real switches.
+  await expect(page.getByRole("tab", { name: en("account.tab.security"), exact: true })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
 test("create: no issuance, one stable intent key across an explicit retry of an unknown outcome, a new key per intent", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
   const ops = fixture.accountOperations;

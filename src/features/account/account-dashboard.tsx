@@ -71,10 +71,17 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-30 flex min-h-14 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-background/95 px-3 py-1 backdrop-blur-xl sm:px-5">
+      {/*
+        Below lg the tabs take a full row under the title and the controls, and
+        wrap inside a list that grows with them: the shared list's horizontal
+        variant fixes its height, which a plain h-auto does not override, so
+        wrapped tabs would spill over the controls. From lg everything shares
+        one compact row.
+      */}
+      <header data-account-header className="sticky top-0 z-30 flex min-h-14 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-background/95 px-3 py-1 backdrop-blur-xl sm:px-5">
         <h1 className="text-base font-semibold">Worktree Control</h1>
-        <Tabs value={tab ?? "projects"} onValueChange={value => navigate(value as AccountTab)}>
-          <TabsList aria-label={t("account.navigation")} className="h-auto min-h-10 flex-wrap">
+        <Tabs className="order-last w-full min-w-0 lg:order-none lg:w-auto" value={tab ?? "projects"} onValueChange={value => navigate(value as AccountTab)}>
+          <TabsList aria-label={t("account.navigation")} className="min-h-10 w-full flex-wrap group-data-horizontal/tabs:h-auto sm:w-fit">
             <TabsTrigger className="min-h-9" value="projects">{t("account.tab.projects")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="knowledge">{t("knowledge.title")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="accounts">{t("account.tab.accounts")}</TabsTrigger>
@@ -92,7 +99,7 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
           </span>
           <Button variant="ghost" size="sm" aria-label={t("language.label")} onClick={() => setLocale(locale === "pl" ? "en" : "pl")}><Languages aria-hidden /></Button>
           <Button variant="ghost" size="sm" aria-label={dark ? t("theme.light") : t("theme.dark")} onClick={toggleTheme}>{dark ? <Sun aria-hidden /> : <Moon aria-hidden />}</Button>
-          <Button variant="ghost" size="sm" onClick={onSignOut}><LogOut aria-hidden className="size-4" />{t("access.signOut")}</Button>
+          <Button variant="ghost" size="sm" onClick={onSignOut}><LogOut aria-hidden className="size-4" /><span className="max-[359px]:sr-only">{t("access.signOut")}</span></Button>
         </div>
       </header>
       <main className="mx-auto max-w-5xl px-3 py-5 sm:px-5">
