@@ -13,8 +13,11 @@ export const MAX_SYNTHETIC_AGENTS = 8;
  * better-auth, which these token-mode suites do not use. So before the first
  * controller start this writes `count` active agent principals through the
  * store's own writer, as the sandbox's private step does, and nothing else:
- * no credential, grant, role, enrollment or session. Grants and tokens stay
- * with the existing installation identity administration over HTTP.
+ * no credential, grant, role, enrollment or session. Tokens stay with the
+ * installation's identity administration over HTTP. The Knowledge grant
+ * administration was removed (D3-1b), so the legacy grant rows the Knowledge
+ * consumers still read come from `legacy-knowledge-grants.ts`, offline and as
+ * the installation actor.
  *
  * It runs only on the fixture's own temporary directories, holding the
  * controller lock (so it refuses while a controller runs), and only while the
