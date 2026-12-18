@@ -34,6 +34,19 @@ export interface AccountDetailView {
   error: AccountOperationError | null;
 }
 
+/**
+ * The settled outcome of one mutation attempt. Each outcome is its own member,
+ * so a comparison on `outcome` narrows to exactly the fields it carries:
+ * `refused` and `discarded` carry nothing; `failed` and `intercepted` carry
+ * the typed operation error when the cause was one.
+ */
+export type AccountMutationResult<T> =
+  | { outcome: "done"; value: T }
+  | { outcome: "refused" }
+  | { outcome: "discarded" }
+  | { outcome: "failed"; error: AccountOperationError | null }
+  | { outcome: "intercepted"; error: AccountOperationError | null };
+
 const unexpected = (cause: unknown): AccountOperationError | null => (isOperationError(cause) ? cause : null);
 
 /**
@@ -226,9 +239,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     run: (operations: AccountOperations, signal: AbortSignal) => Promise<T>,
     /** A failure the caller handles before the generic refusal rules, such as a committed self-disable; it ends this epoch. */
     intercept?: (cause: unknown) => boolean,
-  ): Promise<
-    { outcome: "done"; value: T } | { outcome: "refused" | "discarded" } | { outcome: "failed" | "intercepted"; error: AccountOperationError | null }
-  > => {
+  ): Promise<AccountMutationResult<T>> => {
     if (!allowedRef.current) return { outcome: "discarded" };
     const controller = new AbortController();
     mutationAbort.current.add(controller);

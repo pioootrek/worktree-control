@@ -789,8 +789,10 @@ describe("account operations: stored answers are validated", () => {
       expect(result, name).toEqual(unknown);
       expect(JSON.stringify(result), name).not.toContain("secret");
       // The retry under the same key never runs the effect again and never reports a success.
-      expect(reasonOf(await c.runner.run(kind === "create" ? ops.create : ops.disable, unix, kind === "create" ? { kind: "agent" } : { accountId: "bot" },
-        { idempotencyKey: `async-${index}` })), name).toMatchObject({ category: "outcome_unknown", reason: "previous_attempt_outcome_unknown" });
+      const retry = kind === "create"
+        ? await c.runner.run(ops.create, unix, { kind: "agent" }, { idempotencyKey: `async-${index}` })
+        : await c.runner.run(ops.disable, unix, { accountId: "bot" }, { idempotencyKey: `async-${index}` });
+      expect(reasonOf(retry), name).toMatchObject({ category: "outcome_unknown", reason: "previous_attempt_outcome_unknown" });
     }
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(settled.sort()).toEqual(["create rejecting", "create resolving", "disable rejecting", "disable resolving"]);

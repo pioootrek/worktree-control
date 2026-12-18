@@ -19,7 +19,7 @@ const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function directory() { const root = mkdtempSync(join(tmpdir(), "wtc-remote-cli-")); roots.push(root); return root; }
 /** Offers exactly one CLI credential: the retired owner variable stays empty. */
-function useCredential(token: string) { vi.stubEnv("WORKTREE_CONTROL_OWNER_TOKEN", ""); vi.stubEnv("WORKTREE_CONTROL_TOKEN", token); }
+function stubCredential(token: string) { vi.stubEnv("WORKTREE_CONTROL_OWNER_TOKEN", ""); vi.stubEnv("WORKTREE_CONTROL_TOKEN", token); }
 /**
  * Token-mode credentials of a fresh installation (D3-1a): the installation
  * token, and an agent and a worker whose tokens the installation issued.
@@ -66,7 +66,7 @@ it("provisions a worker-only revocable token into a private file with the instal
   store.savePrincipal({ id: "remote-caller", kind: "agent", status: "active" }, "fixture");
   const local = store.addProject({ name: "Fixture", repositoryPath: root, port: 3199, executable: "", args: [], launchPreset: "none" });
   store.close();
-  useCredential(installationToken);
+  stubCredential(installationToken);
   const file = join(root, "provision.json");
   writeFileSync(file, JSON.stringify({ project: { id: "project", name: "Fixture", sourceRemote: "origin" }, worker: { id: "worker", name: "Fixture" }, localProjectId: local.id, presetIds: ["node:test"], callerPrincipalIds: ["remote-caller"], workerTokenFile: tokenFile }));
   const lines: string[] = [];
@@ -100,7 +100,7 @@ it("refuses offline inspect to every current credential without creating evidenc
   store.close();
   const before = readFileSync(paths.databasePath), lines: string[] = [];
   for (const token of [credentials.installation, credentials.agent, credentials.worker]) {
-    useCredential(token);
+    stubCredential(token);
     await expect(runRemoteVerificationCommand(["inspect"], paths, line => lines.push(line))).rejects.toThrow();
     await expect(runRemoteVerificationCommand(["inspect", "--attempt-id", "legacy-attempt"], paths, line => lines.push(line))).rejects.toThrow();
   }
@@ -108,7 +108,7 @@ it("refuses offline inspect to every current credential without creating evidenc
   expect(readFileSync(paths.databasePath)).toEqual(before);
   expect(existsSync(`${paths.databasePath}.worker-recovery-key`)).toBe(false);
   for (const token of [credentials.installation, credentials.agent, credentials.worker]) {
-    useCredential(token);
+    stubCredential(token);
     await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "legacy-attempt", "--operation-id", "operation"], paths, line => lines.push(line))).rejects.toThrow();
   }
   expect(lines).toEqual([]);
@@ -133,7 +133,7 @@ it("refuses offline inspect to every current credential without creating evidenc
 it("rejects inspect and reconcile while the controller singleton lock is live", async () => {
   const root = directory(), paths = resolveAppPaths(root);
   const store = new SqliteStateStore(paths.databasePath), { installationToken } = tokenModeIdentity(store);
-  store.close(); useCredential(installationToken);
+  store.close(); stubCredential(installationToken);
   const lock = acquireControllerLock(paths.controllerLockPath);
   try {
     await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
@@ -154,7 +154,7 @@ it("rejects agent, worker, install-wide and retired owner-session credentials at
     await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
     await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "legacy-attempt", "--operation-id", "operation"], paths)).rejects.toThrow();
   }
-  useCredential("");
+  stubCredential("");
   await expect(runRemoteVerificationCommand(["inspect"], paths)).rejects.toThrow();
   await expect(runRemoteVerificationCommand(["reconcile", "--attempt-id", "attempt", "--operation-id", "operation", "--yes"], paths)).rejects.toThrow("invalid_recovery_arguments");
 });

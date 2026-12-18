@@ -81,7 +81,8 @@ describe("runner: account-mode gate", () => {
  * left, became ineligible or ran out of time while it was staged.
  */
 describe("runner: account-mode gate and staged refusals", () => {
-  type AccountRead = ReadOperation<{ accountId: string }, { accountId: string }, { accountId: string }>;
+  type AccountReference = { accountId: string };
+  type AccountRead = ReadOperation<AccountReference, AccountReference, AccountReference>;
   const NOT_ENABLED_READ = answer("unavailable", 503, "accounts_not_enabled", "none", null);
   const INVALID_ID = answer("invalid_request", 400, "invalid_account_id", "none", null);
   const CANCELLED = answer("unavailable", 503, "request_cancelled", "retry", null);
@@ -107,9 +108,9 @@ describe("runner: account-mode gate and staged refusals", () => {
     const runner = new OperationRunner({ ...world.runtime(), grants: () => { lookups.grants++; return world.grants; } });
     const policy = { eligible: true, connected: true };
     /** One buffered read; `during` runs while the refusal is staged, outside admission. */
-    const release = (context: AuthenticationContext, raw: unknown, during: () => void = () => undefined, extra: Partial<ReadReleaseOptions<object>> = {}) => {
+    const release = (context: AuthenticationContext, raw: unknown, during: () => void = () => undefined, extra: Partial<ReadReleaseOptions<AccountReference>> = {}) => {
       const log = { staged: [] as unknown[], committed: [] as unknown[], success: [] as unknown[], admittedCommit: [] as boolean[] };
-      const options: ReadReleaseOptions<object> = {
+      const options: ReadReleaseOptions<AccountReference> = {
         eligible: () => policy.eligible, connected: () => policy.connected, deadline: world.clock.now + 1_000,
         commit: value => { log.success.push(value); },
         refusal: {

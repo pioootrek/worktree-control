@@ -13,7 +13,7 @@ import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } f
 import { SqliteStateStore } from "./sqlite-state-store";
 import { SecurityFence, securityFenceRoot } from "./security-fence";
 import { maintainSqliteSecurityFence } from "./security-maintenance";
-import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./upgrade-maintenance";
+import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup, type UpgradeInspection } from "./upgrade-maintenance";
 import { upgradePlanHash, upgradePlanPath, type UpgradePlan } from "./upgrade-plan";
 import { ACCOUNT_RECORD_GRANTS_NOTHING, CONVERT_OWNERS } from "./account-upgrade-acts";
 import { GRANT_ADMIN, REISSUE_CREDENTIALS, REISSUE_CREDENTIALS_RETIRED_OWNER } from "./authority-upgrade-acts";
@@ -53,6 +53,11 @@ const backups = (paths: AppPaths, calls = { count: 0 }): UpgradeBackup => async 
 const raw = <T,>(paths: AppPaths, read: (database: Database.Database) => T): T => {
   const database = new Database(paths.databasePath, { readonly: true, fileMustExist: true });
   try { return read(database); } finally { database.close(); }
+};
+/** The review's act lines: an inspection without them fails here instead of passing a negative match vacuously. */
+const requireActs = (inspection: UpgradeInspection): string[] => {
+  if (!inspection.acts) throw new Error("expected the upgrade review to state its acts");
+  return inspection.acts;
 };
 async function failure<T = { code: string; committed?: boolean }>(operation: () => unknown): Promise<T> {
   try { await operation(); } catch (error) { return error as T; }
@@ -136,7 +141,7 @@ describe("owner conversion through the explicit upgrade from the released 49", (
     if (admin.decision === "none") {
       expect(inspection.acts).toContain(`No former owner holds admin after the upgrade (${NO_ADMIN_REASON[admin.reason]}). No operation of this release grants admin: in better-auth mode `
         + "the local operator can list, create and disable accounts, and an installation without an admin keeps none until a later release adds admin grants.");
-      expect(inspection.acts.join("\n")).not.toContain("the local operator creates the first admin");
+      expect(requireActs(inspection).join("\n")).not.toContain("the local operator creates the first admin");
     }
     expect(result).toMatchObject({ state: "current", schemaVersion: 57 });
     expect(calls.count).toBe(1);
@@ -495,7 +500,7 @@ describe("the upgrade review's wording about owners", () => {
         + "a former owner signs in as a human account through the authentication provider. No principal of kind owner remains.",
       "The single active former owner owner-1 holds the installation admin grant this plan writes.",
     ]));
-    expect(inspection.acts.join("\n")).not.toMatch(/owner sessions must be issued/i);
+    expect(requireActs(inspection).join("\n")).not.toMatch(/owner sessions must be issued/i);
     resumeAt(paths);
     const { inspection: recorded } = await upgrade(paths);
     expect(recorded.review).toMatchObject({ accounts: { conversion: "recorded", ownerSessions: { active: 0, revoked: 2 } } });
@@ -504,7 +509,7 @@ describe("the upgrade review's wording about owners", () => {
       "Owner-session credentials: 2 stored, every one revoked and kept as history; none is accepted or issued again.",
       ACCOUNT_RECORD_GRANTS_NOTHING,
     ]));
-    expect(recorded.acts.join("\n")).not.toMatch(/^Convert every owner|admin grant this plan writes|owner sessions must be issued/im);
+    expect(requireActs(recorded).join("\n")).not.toMatch(/^Convert every owner|admin grant this plan writes|owner sessions must be issued/im);
   }, CYCLE);
 
   it("calls a quarantined installation created at 57 fresh: it never had an owner, nothing is converted or granted", async () => {
@@ -521,7 +526,7 @@ describe("the upgrade review's wording about owners", () => {
       "This installation was created at schema 57 with an empty owner-continuity record: it never had an owner account, and nothing is converted.",
       ACCOUNT_RECORD_GRANTS_NOTHING,
     ]));
-    expect(inspection.acts.join("\n")).not.toMatch(/converted to human accounts by an earlier upgrade|^Convert every owner/m);
+    expect(requireActs(inspection).join("\n")).not.toMatch(/converted to human accounts by an earlier upgrade|^Convert every owner/m);
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(CONVERT_OWNERS);
     expect(inspection.plan!.acts.map(act => act.kind)).not.toContain(GRANT_ADMIN);
     expect(result).toMatchObject({ state: "current", schemaVersion: 57 });

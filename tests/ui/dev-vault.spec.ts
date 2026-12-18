@@ -168,7 +168,7 @@ test("historical owner unlock (test-only stand-in) rejects agent tokens, signs e
 });
 
 test("a key that does not match the controller verifier is denied without exposing anything", async ({ page }) => {
-  const { f } = await mount(page);
+  await mount(page);
   await openVault(page);
   await unlock(page, HISTORICAL_OWNER_SESSION, generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString());
   await expect(page.locator("[data-dev-vault]").getByRole("alert")).toContainText(translate("en", "vault.error.vault_denied"));
@@ -176,7 +176,7 @@ test("a key that does not match the controller verifier is denied without exposi
 });
 
 test("expired refresh proof keeps signing unlocked and retries without reconnecting", async ({ page }) => {
-  const { f, pem, calls, expireNextProof, errors } = await mount(page);
+  const { pem, calls, expireNextProof, errors } = await mount(page);
   await openVault(page);
   await unlock(page, HISTORICAL_OWNER_SESSION, pem);
   await expect(page.locator("[data-vault-profile]")).toHaveCount(1);

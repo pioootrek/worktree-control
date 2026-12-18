@@ -87,7 +87,7 @@ describe("SQLite grants adapter: stored kinds", () => {
   });
 
   it("gives an installation admin exactly the admin role's permissions, and none once revoked while its grant row remains", () => {
-    const { grants, store, database, projectA } = accounts();
+    const { grants, database, projectA } = accounts();
     const owner = { kind: "human" as const, accountId: A("admin-h") };
     const permissions = effectivePermissions(owner, grants());
     const admin = roleDefinitions.admin.permissions;

@@ -152,7 +152,6 @@ function mcpError(reply: Reply): unknown {
   if (body.error) return { error: body.error.data };
   return body.result?.isError ? body.result.structuredContent : undefined;
 }
-const success = (reply: Reply) => (reply.body as { result?: { structuredContent?: unknown } }).result?.structuredContent;
 
 /** Nothing account-shaped was written: rows, records and credential use as they were. */
 async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) {

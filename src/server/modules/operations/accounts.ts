@@ -6,7 +6,7 @@ import {
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { trustedAuthor, verifyAuthorRow } from "./author";
 import { OperationError } from "./errors";
-import type { AdmittedCommitScope, MutationOperation, PhaseScope, ReadOperation } from "./operation";
+import type { AdmittedCommitScope, MutationOperation, ReadOperation } from "./operation";
 import { canonicalJson, pick } from "./release";
 import { installation, type OperationRequirement } from "./requirements";
 import { absorb, isThenable } from "./synchronous";
@@ -329,7 +329,7 @@ function listOperation(ports: AccountOperationPorts): ReadOperation<ListInput, A
       return { limit: limit as number, cursor };
     },
     resources: NO_RESOURCES,
-    read(input: ListInput, _scope: PhaseScope): AccountListResult {
+    read(input: ListInput): AccountListResult {
       const rows = port(() => ports.store.page(input.cursor, input.limit, ACCOUNT_TOKENS_LIMIT), "account_read_failed");
       if (!Array.isArray(rows) || rows.length > input.limit + 1) throw corrupt("invalid_stored_account");
       const items = rows.slice(0, input.limit).map(storedSummary);

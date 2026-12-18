@@ -34,7 +34,7 @@ import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/relea
 import { OwnedSqliteDatabase } from "../server/infrastructure/sqlite/owned-database";
 import { ownedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
 import { hash, token, presentedBearer, none } from "../server/modules/operations/adapters/credential-verifier-fixture";
-import { FRESH_LOGIN_WINDOW_MS } from "../shared/contracts/operations";
+import { FRESH_LOGIN_WINDOW_MS, type AccountCreateResult, type AccountDisableResult, type AccountGetResult, type AccountListResult } from "../shared/contracts/operations";
 import { createProviderWorld } from "../server/modules/operations/adapters/provider-session-fixture";
 import { sessionDescribe } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
@@ -1003,11 +1003,13 @@ describe("account CLI mount (D3-1a)", () => {
     expect(errors).toHaveLength(1);
     return (JSON.parse(errors[0]) as { error: unknown }).error;
   };
-  const run = async (f: ReturnType<typeof fixture>, args: string[]) => {
+  /** The released answer of each account command; the assertions check its values. */
+  type AccountAnswers = { list: AccountListResult; get: AccountGetResult; create: AccountCreateResult; disable: AccountDisableResult };
+  const run = async <C extends keyof AccountAnswers>(f: ReturnType<typeof fixture>, args: readonly [C, ...string[]]): Promise<AccountAnswers[C]> => {
     const { output, errors } = io(f);
     await runAccountCommand([...args, ...dirs(f)], output, 2_000);
     expect(errors).toEqual([]);
-    return JSON.parse(f.lines.pop()!) as Record<string, any>;
+    return JSON.parse(f.lines.pop()!) as AccountAnswers[C];
   };
   const rows = (f: ReturnType<typeof fixture>, store?: stores.SqliteStateStore) => {
     const read = (db: ReturnType<typeof ownedFixtureDatabase>) => ({

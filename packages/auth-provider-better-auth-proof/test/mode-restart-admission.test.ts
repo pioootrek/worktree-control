@@ -22,6 +22,7 @@ import { resolveAppPaths, type AppPaths } from "@/server/paths";
 import { ProcessManager } from "@/server/process-manager";
 import type { ProofFaultInjection } from "../src/index";
 import { loadProof } from "./fixture";
+import { seedHuman } from "./account-seeds";
 import { pauseProvisioning } from "./strict-fixture";
 
 const roots: string[] = [];
@@ -166,7 +167,9 @@ describe("restart-only CLI mode selection across real private/public listeners",
 
   it("selects after a queued rotation using its fresh verifier and generation", async () => {
     const f = await fixture("token"), live = await boot(f.root, f.paths);
-    const hold = pauseProvisioning(live, live.faults, "rollback");
+    // A real human account (account.create writer) whose provider provisioning is held.
+    const human = { principalId: await live.run(() => seedHuman(live.store)) };
+    const hold = pauseProvisioning({ runtime: live.runtime, human }, live.faults, "rollback");
     try {
       await hold.paused;
       const rotation = live.run(() => live.authentication.rotateToken("fixture"));
@@ -201,7 +204,9 @@ describe("restart-only CLI mode selection across real private/public listeners",
   it("refuses a queued selector after maintenance starts, preserving fresh rotated credentials", async () => {
     const f = await fixture("token"), live = await boot(f.root, f.paths);
     const save = vi.spyOn(live.store, "saveAuthenticationPolicy");
-    const hold = pauseProvisioning(live, live.faults, "rollback");
+    // A real human account (account.create writer) whose provider provisioning is held.
+    const human = { principalId: await live.run(() => seedHuman(live.store)) };
+    const hold = pauseProvisioning({ runtime: live.runtime, human }, live.faults, "rollback");
     try {
       await hold.paused;
       const rotation = live.run(() => live.authentication.rotateToken("fixture"));

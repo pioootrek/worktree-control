@@ -136,7 +136,7 @@ describe("live admission of controller work beside the real provider", () => {
     const faults: ProofFaultInjection = {};
     const f = await strictProof(faults);
     try {
-      const issued = await f.run(() => seedAgentWithToken(f.store, "fixture")), agent = { id: issued.agentId };
+      const issued = await f.run(() => seedAgentWithToken(f.store, "fixture"));
       const dependencies = { identity: f.identity };
       const credentials = { bearer: issued.token, legacySecretValid: () => false };
       expect((await f.run(() => resolveControllerAuthentication(dependencies, credentials)))?.kind).toBe("principal");

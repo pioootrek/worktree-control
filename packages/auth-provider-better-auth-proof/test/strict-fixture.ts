@@ -32,7 +32,7 @@ export async function strictProof(faults: ProofFaultInjection = {}, options: Exc
 }
 export type StrictProof = Awaited<ReturnType<typeof strictProof>>;
 /** Holds a real Better Auth transaction after its first write. Always release in finally. */
-export function pauseProvisioning(f: StrictProof, faults: ProofFaultInjection, outcome: "rollback" | "commit") {
+export function pauseProvisioning(f: Pick<StrictProof, "runtime" | "human">, faults: ProofFaultInjection, outcome: "rollback" | "commit") {
   const paused = gate(), resume = gate();
   faults.afterProvisionedUser = async () => { paused.open(); await resume.opened; if (outcome === "rollback") throw new Error("abort after write"); };
   const pending = f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" })
