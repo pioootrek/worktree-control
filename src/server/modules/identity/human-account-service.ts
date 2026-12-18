@@ -1,7 +1,4 @@
-import {
-  humanMembershipPageSchema, humanKnowledgeSetSchema, humanKnowledgeRevokeSchema,
-  type HumanMembershipPage, type HumanKnowledgeSet, type HumanKnowledgeRevoke, type HumanKnowledgeMembership,
-} from "@/shared/contracts/human-accounts";
+import type { HumanMembershipPage, HumanKnowledgeSet, HumanKnowledgeRevoke, HumanKnowledgeMembership } from "@/shared/contracts/human-accounts";
 
 export class HumanAccountError extends Error {
   constructor(readonly code: "principal_unavailable" | "membership_revision_conflict" | "invalid_input") {
@@ -10,31 +7,13 @@ export class HumanAccountError extends Error {
   }
 }
 /**
- * Knowledge memberships of human accounts. The accounts themselves are
- * created, listed and disabled only by the shared account operations
- * (D3-1a); this port has no account writer.
+ * Legacy Knowledge memberships of human accounts, retained for the reads of
+ * families that have not moved to project roles yet. No production
+ * administration writes through this port: the accounts are managed by the
+ * shared account operations (D3-1a) and project roles by role.list, grant and
+ * revoke (D3-1b), and the former local-operator facade is removed.
  */
 export interface HumanAccountStore {
   listHumanMemberships(page: HumanMembershipPage): { items: HumanKnowledgeMembership[]; nextAfter: string | null };
   saveHumanMembership(input: HumanKnowledgeSet | HumanKnowledgeRevoke, actor: string, now: string): HumanKnowledgeMembership;
-}
-
-/** Trusted local composition owns this service. No request actor/context is accepted. */
-export class HumanAccountService {
-  constructor(private readonly store: HumanAccountStore, private readonly actor: "local-cli" | "local-admin", private readonly clock = () => new Date().toISOString()) {}
-  memberships(input: unknown) {
-    const parsed = humanMembershipPageSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.listHumanMemberships(parsed.data);
-  }
-  set(input: unknown) {
-    const parsed = humanKnowledgeSetSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.saveHumanMembership(parsed.data, this.actor, this.clock());
-  }
-  revoke(input: unknown) {
-    const parsed = humanKnowledgeRevokeSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.saveHumanMembership(parsed.data, this.actor, this.clock());
-  }
 }

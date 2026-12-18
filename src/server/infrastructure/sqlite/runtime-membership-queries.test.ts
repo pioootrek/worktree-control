@@ -1,7 +1,7 @@
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 
 import { describe, expect, it } from "vitest";
-import { RuntimeMembershipService } from "@/server/modules/identity";
+import type { RuntimeMembershipRevoke, RuntimeMembershipSet } from "@/shared/contracts/runtime-memberships";
 import { initializeSchema } from "./migrations";
 import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 
@@ -14,9 +14,19 @@ function fixture() {
     INSERT INTO projects(id,name,repository_path,port,executable,args_json,healthcheck_path,startup_timeout_ms,created_at,updated_at)
     VALUES('runtime','Runtime','/code/runtime',3601,'node','[]','/',45000,'now','now');
     INSERT INTO knowledge_projects VALUES('runtime','Same ID, separate namespace','active',1,'now','now'),('knowledge-only','Knowledge','active',1,'now','now');`);
-  const queries = new RuntimeMembershipQueries(db), service = new RuntimeMembershipService(queries, "local-cli", () => now);
-  const input = { principalId: "human", scope: { kind: "runtime-project" as const, id: "runtime" }, role: "reader" as const,
-    permissions: ["projects:read"] as ["projects:read"], expectedRevision: 0 };
+  const queries = new RuntimeMembershipQueries(db);
+  /**
+   * Test-only writers over the retained store, which validates its own input.
+   * The local-operator facade and its provider runtime-access actions are
+   * retired (D3-1b); no production path writes these legacy memberships.
+   */
+  const service = {
+    list: (page: { principalId: string; after?: string; limit?: number }) => queries.listRuntimeMemberships({ limit: 20, ...page }),
+    set: (value: RuntimeMembershipSet) => queries.saveRuntimeMembership(value, "local-cli", now),
+    revoke: (value: RuntimeMembershipRevoke) => queries.saveRuntimeMembership(value, "local-cli", now),
+  };
+  const input: RuntimeMembershipSet = { principalId: "human", scope: { kind: "runtime-project", id: "runtime" }, role: "reader",
+    permissions: ["projects:read"], expectedRevision: 0 };
   return { db, queries, service, input };
 }
 describe("human runtime membership aggregate", () => {
@@ -40,11 +50,11 @@ describe("human runtime membership aggregate", () => {
     try {
       f.service.set(f.input);
       expect(() => f.service.set(f.input)).toThrowError(expect.objectContaining({ code: "membership_revision_conflict" }));
-      const revoke = { principalId: "human", scope: f.input.scope, expectedRevision: 1 };
+      const revoke: RuntimeMembershipRevoke = { principalId: "human", scope: f.input.scope, expectedRevision: 1 };
       expect(f.service.revoke(revoke)).toMatchObject({ revision: 2, revokedAt: now });
       expect(() => f.service.revoke({ ...revoke, expectedRevision: 2 })).toThrow();
       expect(() => f.service.set({ ...f.input, expectedRevision: 1 })).toThrow();
-      expect(() => f.service.set({ ...revoke, expectedRevision: 2, role: "reader" })).toThrow();
+      expect(() => f.service.set({ ...revoke, expectedRevision: 2, role: "reader" } as never)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
       expect(f.service.set({ ...f.input, expectedRevision: 2 })).toMatchObject({ revision: 3, revokedAt: null });
       const before = ["runtime_human_memberships", "controller_audit_events"].map(t => f.db.prepare(`SELECT * FROM ${t}`).all());
       f.db.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON controller_audit_events BEGIN SELECT RAISE(ABORT,'audit rollback'); END");
@@ -81,7 +91,7 @@ describe("human runtime membership aggregate", () => {
       f.service.revoke({ principalId: "human", scope: { kind: "runtime-project", id: "r01" }, expectedRevision: 1 });
       f.service.set({ ...f.input, principalId: "second" });
       const first = f.service.list({ principalId: "human", limit: 20 });
-      const next = f.service.list({ principalId: "human", after: first.nextAfter, limit: 20 });
+      const next = f.service.list({ principalId: "human", after: first.nextAfter ?? undefined, limit: 20 });
       expect(first.items).toHaveLength(20); expect(next.items).toHaveLength(3); expect(next.nextAfter).toBeNull();
       expect(first.items[1].revokedAt).toBe(now);
       expect(new Set([...first.items, ...next.items].map(x => x.scope.id)).size).toBe(23);

@@ -5,11 +5,7 @@ export {
   type IdentityErrorCode,
   type IssueAgentTokenInput,
   type IssuedAgentToken,
-  type IssuedRuntimeCredential,
-  type RotatedRuntimeCredential,
   RUNTIME_ACCESS_DENIED,
-  type RuntimeAccessReport,
-  type SetKnowledgeGrantInput,
 } from "./identity-service";
 export type {
   AuthenticatedPrincipal,
@@ -48,8 +44,8 @@ export type {
 export { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "./contracts";
 export { assertNotReservedOperator, assertNotReservedOperatorId, isReservedOperator, ReservedOperatorPrincipalError } from "./reserved-operator";
 
-export { HumanAccountService, HumanAccountError, type HumanAccountStore } from "./human-account-service";
+export { HumanAccountError, type HumanAccountStore } from "./human-account-service";
 
-export { RuntimeMembershipService, type RuntimeMembershipStore } from "./runtime-membership-service";
+export type { RuntimeMembershipStore } from "./runtime-membership-service";
 
 export { identityAdministration } from "./identity-administration";

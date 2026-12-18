@@ -1,31 +1,14 @@
-import {
-  runtimeMembershipPageSchema, runtimeMembershipSetSchema, runtimeMembershipRevokeSchema,
-  type RuntimeMembership, type RuntimeMembershipPage, type RuntimeMembershipSet, type RuntimeMembershipRevoke,
-} from "@/shared/contracts/runtime-memberships";
-import { HumanAccountError } from "./human-account-service";
+import type { RuntimeMembership, RuntimeMembershipPage, RuntimeMembershipSet, RuntimeMembershipRevoke } from "@/shared/contracts/runtime-memberships";
 
+/**
+ * Legacy human runtime memberships, retained for the runtime authority reads
+ * of families that have not moved to project roles yet. No production
+ * administration writes through this port: project roles are managed by
+ * role.list, grant and revoke (D3-1b), and the former local-operator facade
+ * is removed.
+ */
 export interface RuntimeMembershipStore {
   getRuntimeMembership(principalId: string, projectId: string): RuntimeMembership | null;
   listRuntimeMemberships(page: RuntimeMembershipPage): { items: RuntimeMembership[]; nextAfter: string | null };
   saveRuntimeMembership(input: RuntimeMembershipSet | RuntimeMembershipRevoke, actor: string, now: string): RuntimeMembership;
-}
-
-/** Protected local operator composition only. No caller-supplied actor or provider load. */
-export class RuntimeMembershipService {
-  constructor(private readonly store: RuntimeMembershipStore, private readonly actor: "local-cli" | "local-admin", private readonly clock = () => new Date().toISOString()) {}
-  list(input: unknown) {
-    const parsed = runtimeMembershipPageSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.listRuntimeMemberships(parsed.data);
-  }
-  set(input: unknown) {
-    const parsed = runtimeMembershipSetSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.saveRuntimeMembership(parsed.data, this.actor, this.clock());
-  }
-  revoke(input: unknown) {
-    const parsed = runtimeMembershipRevokeSchema.safeParse(input);
-    if (!parsed.success) throw new HumanAccountError("invalid_input");
-    return this.store.saveRuntimeMembership(parsed.data, this.actor, this.clock());
-  }
 }

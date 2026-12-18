@@ -130,31 +130,6 @@ describe("protected provider input", () => {
   });
 });
 
-describe("human protected command grammar", () => {
-  it("parses bounded lists and strict typed membership input without caller authority", async () => {
-    expect(await providerCommandFromArgs(["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "2", "--after", "q"]))
-      .toEqual({ command: "auth-provider", action: "knowledge-access-list", input: { principalId: "p", limit: 2, after: "q" } });
-    expect(await providerCommandFromArgs(["provider", "knowledge-access", "list", "--principal-id", "p"]))
-      .toEqual({ command: "auth-provider", action: "knowledge-access-list", input: { principalId: "p", limit: 20 } });
-    const input = { principalId: "p", scope: { kind: "knowledge-project", id: "k" }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
-    const args = ["provider", "knowledge-access", "set", "--input-stdin"];
-    expect(await providerCommandFromArgs(args, Readable.from([JSON.stringify(input)]))).toEqual({ command: "auth-provider", action: "knowledge-access-set", input });
-    for (const change of [{ actor: "local-cli" }, { sponsor: "owner" }, { principalKind: "owner" }, { strength: 2 }, { permissions: ["knowledge:export"] },
-      { scope: { kind: "runtime-project", id: "k" } }, { role: "manager" }, { expectedRevision: -1 }]) {
-      await expect(providerCommandFromArgs(args, Readable.from([JSON.stringify({ ...input, ...change })]))).rejects.toMatchObject({ code: "invalid_input" });
-    }
-  });
-  it.each([
-    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "21"],
-    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "0"],
-    ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "01"],
-    ["provider", "knowledge-access", "list", "--limit", "2"],
-    ["provider", "knowledge-access", "set", "--principal-id", "p", "--input-stdin"],
-  ])("refuses malformed new flags before ownership: %j", (...args) => {
-    expect(() => parseProviderArguments(args)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
-  });
-});
-
 describe("retired provider account actions (D3-1a)", () => {
   it.each([
     ["provider", "owner", "create"],
@@ -175,24 +150,45 @@ describe("retired provider account actions (D3-1a)", () => {
 });
 
 
-describe("protected runtime reader input", () => {
-  it("accepts bounded list and private stdin with a typed explicit aggregate", async () => {
-    expect(await providerCommandFromArgs(["provider", "runtime-access", "list", "--principal-id", "owner", "--limit", "2", "--after", "p"]))
-      .toEqual({ command: "auth-provider", action: "runtime-access-list", input: { principalId: "owner", limit: 2, after: "p" } });
-    const input = { principalId: "owner", scope: { kind: "runtime-project", id: "p" }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 };
-    expect(await providerCommandFromArgs(["provider", "runtime-access", "set", "--input-stdin"], Readable.from([JSON.stringify(input)])))
-      .toEqual({ command: "auth-provider", action: "runtime-access-set", input });
-    for (const extra of [{ role: "manager" }, { permissions: ["tests:run"] }, { scope: { kind: "knowledge-project", id: "p" } }, { actor: "local-admin" }, { sponsorId: "owner" }]) {
-      await expect(providerCommandFromArgs(["provider", "runtime-access", "set", "--input-stdin"], Readable.from([JSON.stringify({ ...input, ...extra })])))
-        .rejects.toMatchObject({ code: "invalid_input" });
-    }
-    const repeated = JSON.stringify(input).replace('"role":"reader"', '"role":"manager","role":"reader"');
-    await expect(providerCommandFromArgs(["provider", "runtime-access", "set", "--input-stdin"], Readable.from([repeated])))
-      .rejects.toMatchObject({ code: "invalid_input" });
-    for (const args of [["list", "--principal-id", "p", "--limit", "21"], ["list", "--principal-id", "p", "--input-stdin"],
-      ["set", "--principal-id", "owner", "--input-stdin"], ["set", "--input-stdin", "--actor", "local-admin"]]) {
-      expect(() => parseProviderArguments(["provider", "runtime-access", ...args])).toThrow();
-    }
+describe("retired provider access actions (D3-1b, dispositions 11.29 to 11.34)", () => {
+  const knowledge = { principalId: "p", scope: { kind: "knowledge-project", id: "k" }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
+  const runtime = { principalId: "p", scope: { kind: "runtime-project", id: "r" }, role: "reader", permissions: ["projects:read"], expectedRevision: 0 };
+  const revoke = (scope: unknown) => ({ principalId: "p", scope, expectedRevision: 1 });
+  const cases: Array<{ args: string[]; body?: unknown }> = [
+    { args: ["provider", "knowledge-access", "list", "--principal-id", "p"] },
+    { args: ["provider", "knowledge-access", "list", "--principal-id", "p", "--limit", "2", "--after", "q"] },
+    { args: ["provider", "knowledge-access", "set", "--input-stdin"], body: knowledge },
+    { args: ["provider", "knowledge-access", "revoke", "--input-stdin"], body: revoke(knowledge.scope) },
+    { args: ["provider", "runtime-access", "list", "--principal-id", "p"] },
+    { args: ["provider", "runtime-access", "set", "--input-stdin"], body: runtime },
+    { args: ["provider", "runtime-access", "revoke", "--input-stdin"], body: revoke(runtime.scope) },
+    { args: ["provider", "knowledge-access-set", "--input-stdin"], body: knowledge },
+    { args: ["provider", "runtime-access-list", "--principal-id", "p"] },
+    { args: ["provider", "role", "grant", "--input-stdin"], body: runtime },
+    { args: ["provider", "role", "list", "--principal-id", "p"] },
+  ];
+  it.each(cases)("refuses $args as an unknown action before reading input or taking ownership", async ({ args, body }) => {
+    expect(() => parseProviderArguments(args)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
+    let reads = 0;
+    const input = new Readable({ read() { reads++; this.push(JSON.stringify(body ?? {})); this.push(null); } });
+    try {
+      await expect(providerCommandFromArgs(args, input)).rejects.toMatchObject({ code: "invalid_input" });
+      expect(reads).toBe(0);
+      expect(input.listenerCount("data")).toBe(0);
+    } finally { input.destroy(); }
+  });
+
+  it.each([
+    { command: "auth-provider", action: "knowledge-access-list", input: { principalId: "p", limit: 20 } },
+    { command: "auth-provider", action: "knowledge-access-set", input: knowledge },
+    { command: "auth-provider", action: "knowledge-access-revoke", input: revoke(knowledge.scope) },
+    { command: "auth-provider", action: "runtime-access-list", input: { principalId: "p", limit: 20 } },
+    { command: "auth-provider", action: "runtime-access-set", input: runtime },
+    { command: "auth-provider", action: "runtime-access-revoke", input: revoke(runtime.scope) },
+    { command: "auth-provider", action: "role-grant", input: runtime },
+    { command: "auth-provider", action: "knowledge-access", input: knowledge },
+  ])("refuses the retired or alias body %j at the shared parser (CLI, admin socket and offline alike)", body => {
+    expect(() => parseProviderAdminCommand(body)).toThrowError(expect.objectContaining({ code: "invalid_input" }));
   });
 });
 

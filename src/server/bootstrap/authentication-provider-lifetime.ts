@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { FileProviderConfiguration, validateProviderEntry } from "../authentication-provider-configuration";
-import { IdentityService, HumanAccountService, RuntimeMembershipService } from "../modules/identity";
+import { IdentityService } from "../modules/identity";
 import {
   ProviderAdminApplication, ProviderAdminError, AuthenticationProviderError, loadAuthenticationProvider,
   type AuthenticationProviderRuntime, type AuthenticationProviderStorage, type AuthenticationService,
@@ -288,8 +288,6 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
   d.authentication.bindAccountMode({ prepare: () => track(d.store.admission.idle(prepareAccountMode)), assertReady: assertAccountReady });
 
   const application = new ProviderAdminApplication({
-    humans: new HumanAccountService(d.store.humanAccounts(), d.actor),
-    runtimeMemberships: new RuntimeMembershipService(d.store.runtimeMemberships(), d.actor),
     admission: d.store.admission, authentication: d.authentication, configuration, maintenance, actor: d.actor,
     identity: {
       principal: id => {

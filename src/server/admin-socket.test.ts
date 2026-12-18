@@ -6,6 +6,7 @@ import { request } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "./admin-socket";
+import { parseProviderAdminCommand } from "./modules/authentication";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -29,10 +30,33 @@ describe("admin socket", () => {
         response.on("end", () => resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) }));
       });
       call.on("error", reject);
-      call.end('{"command":"auth-provider","action":"runtime-access-list","input":{"principalId":"owner","principalId":"agent"}}');
+      call.end('{"command":"auth-provider","action":"status","principalId":"owner","principalId":"agent"}');
     });
     expect(reply).toMatchObject({ status: 400, body: { code: "invalid_input" } });
     expect(dispatched).toBe(false);
+  });
+  it("refuses the retired provider access bodies (D3-1b) as invalid input at the shared parser, before any effect", async () => {
+    const root = directory(), path = join(root, "state", "admin.sock");
+    const effects: unknown[] = [];
+    // The controller's provider handler parses with the same shared parser before admission or any write.
+    const admin = await listenAdminSocket(path, (body) => { const command = parseProviderAdminCommand(body); effects.push(command.action); return { ok: true }; });
+    cleanups.push(() => admin.close());
+    const knowledge = { kind: "knowledge-project", id: "k" }, runtime = { kind: "runtime-project", id: "r" };
+    for (const body of [
+      { action: "knowledge-access-list", input: { principalId: "p", limit: 20 } },
+      { action: "knowledge-access-set", input: { principalId: "p", scope: knowledge, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 } },
+      { action: "knowledge-access-revoke", input: { principalId: "p", scope: knowledge, expectedRevision: 1 } },
+      { action: "runtime-access-list", input: { principalId: "p", limit: 20 } },
+      { action: "runtime-access-set", input: { principalId: "p", scope: runtime, role: "reader", permissions: ["projects:read"], expectedRevision: 0 } },
+      { action: "runtime-access-revoke", input: { principalId: "p", scope: runtime, expectedRevision: 1 } },
+      { action: "role-grant", input: { principalId: "p", scope: runtime, role: "reader", permissions: ["projects:read"], expectedRevision: 0 } },
+    ]) {
+      await expect(requestAdminSocket(path, { command: "auth-provider", ...body })).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    expect(effects).toEqual([]);
+    // Positive control: the same listener and parser still dispatch a retained provider action.
+    expect(await requestAdminSocket(path, { command: "auth-provider", action: "status" })).toEqual({ ok: true });
+    expect(effects).toEqual(["status"]);
   });
   it("refuses the removed owner-only identity-admin command before any handler, whatever its credential or shape", async () => {
     const root = directory(), path = join(root, "state", "admin.sock");

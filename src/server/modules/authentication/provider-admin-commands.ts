@@ -1,6 +1,3 @@
-import { runtimeMembershipPageSchema, runtimeMembershipSetSchema, runtimeMembershipRevokeSchema } from "@/shared/contracts/runtime-memberships";
-import { humanMembershipPageSchema, humanKnowledgeSetSchema, humanKnowledgeRevokeSchema } from "@/shared/contracts/human-accounts";
-import { HumanAccountError } from "../identity";
 import { z } from "zod";
 import { databaseAdmissionFailure } from "../../database-admission";
 import { AuthenticationProviderError } from "./provider-runtime";
@@ -21,18 +18,15 @@ const command = z.literal("auth-provider");
 /**
  * The protected provider maintenance actions. Owner creation and the human
  * create, list and disable actions are retired (D3-1a): accounts are managed
- * only by the shared account operations, and a body naming a retired action
- * is invalid input like any other unknown action.
+ * only by the shared account operations. The Knowledge and runtime access
+ * list, set and revoke actions are retired (D3-1b, dispositions 11.29 to
+ * 11.34): project roles are administered only by role.list, role.grant and
+ * role.revoke. A body naming a retired action is invalid input like any other
+ * unknown action, with no alias to its replacement.
  */
 const commandSchema = z.discriminatedUnion("action", [
   z.object({ command, action: z.literal("status"), principalId: text.optional() }).strict(),
   z.object({ command, action: z.literal("configure"), input: providerConfigurationInputSchema }).strict(),
-  z.object({ command, action: z.literal("knowledge-access-list"), input: humanMembershipPageSchema }).strict(),
-  z.object({ command, action: z.literal("knowledge-access-set"), input: humanKnowledgeSetSchema }).strict(),
-  z.object({ command, action: z.literal("knowledge-access-revoke"), input: humanKnowledgeRevokeSchema }).strict(),
-  z.object({ command, action: z.literal("runtime-access-list"), input: runtimeMembershipPageSchema }).strict(),
-  z.object({ command, action: z.literal("runtime-access-set"), input: runtimeMembershipSetSchema }).strict(),
-  z.object({ command, action: z.literal("runtime-access-revoke"), input: runtimeMembershipRevokeSchema }).strict(),
   z.object({ command, action: z.literal("enroll"), principalId: text, input: providerEnrollmentInputSchema }).strict(),
   z.object({ command, action: z.literal("recover"), principalId: text, input: providerRecoveryInputSchema }).strict(),
 ]);
@@ -51,7 +45,6 @@ const messages = {
   provider_unavailable: "The authentication provider is unavailable.",
   provider_failed: "The authentication provider operation failed; inspect state before another explicit operation.",
   principal_unavailable: "The requested account principal is unavailable.",
-  membership_revision_conflict: "Human membership revision changed; inspect current state before another explicit operation.",
   subject_conflict: "The principal has provider enrollment history; enrollment is refused.",
   not_linked: "The principal has no active provider enrollment.",
   invalidation_failed: "The committed change could not notify provider consumers.",
@@ -82,7 +75,6 @@ export function parseProviderAdminCommand(value: unknown): ProviderAdminCommand 
 /** Only trusted core error types can assert a committed effect or uncertain cleanup. */
 export function providerAdminFailure(error: unknown): ProviderAdminError {
   if (error instanceof ProviderAdminError) return error;
-  if (error instanceof HumanAccountError) return new ProviderAdminError(error.code);
   if (error instanceof AuthenticationProviderError) {
     const code = error.code in messages ? error.code as ProviderAdminErrorCode : "provider_failed";
     return new ProviderAdminError(code, error.committed ? true : undefined,
