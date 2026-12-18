@@ -217,10 +217,23 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     providerTrigger.current = trigger;
     setProviderDialog({ opening: openings.current, action, accountId });
   };
-  /** As for a token dialog: closing after an attempt whose outcome was never learned re-reads the account, reads only. */
-  const closeProvider = (opening: number, unresolved: boolean) => {
+  /** This session's own recovery ended it: `confirmed` only for a validated receipt or an answer stating the commit. */
+  const selfRecoveryEnded = (confirmed: boolean) => {
+    // Otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
+    signInOwnsFocus.current = true;
+    onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
+  };
+  /**
+   * As for a token dialog: closing after an attempt whose outcome was never
+   * learned re-reads the account, reads only. After a recovery of one's own
+   * account, a lost session met by that re-read may be the recovery's own
+   * commit: the sign-in screen says the outcome is unknown, never that the
+   * password changed. Any other read reports a lost session as usual.
+   */
+  const closeProvider = (opening: number, unresolved: boolean, recoveringSelf: boolean) => {
     setProviderDialog(current => (current?.opening === opening ? null : current));
-    if (unresolved && !signInOwnsFocus.current) admin.revalidate();
+    if (!unresolved || signInOwnsFocus.current) return;
+    admin.revalidate(recoveringSelf ? { onUnauthenticated: () => selfRecoveryEnded(false) } : undefined);
   };
   // The notice names the account only: never the email, the name or the password.
   const providerDone = (action: ProviderAction, receipt: AccountProviderReceipt, factors: RecoveryFactors | null) => {
@@ -373,15 +386,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           accountId={providerDialog.accountId}
           isSelf={providerDialog.accountId === currentAccountId}
           admin={admin}
-          onClose={unresolved => closeProvider(providerDialog.opening, unresolved)}
+          onClose={unresolved => closeProvider(providerDialog.opening, unresolved,
+            providerDialog.action === "recover" && providerDialog.accountId === currentAccountId)}
           returnFocus={() => restoreFocus(providerTrigger.current, detailHeading.current)}
           onDone={providerDone}
-          onSelfRecovered={confirmed => {
-            // The recovery ended this session. Only a validated receipt or an answer stating the commit says the password changed;
-            // otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
-            signInOwnsFocus.current = true;
-            onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
-          }}
+          onSelfRecovered={selfRecoveryEnded}
           onSavedBeforeLoss={() => setLostAfterSave("saved")}
           onReauthenticate={onReauthenticate}
         />

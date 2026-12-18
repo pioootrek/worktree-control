@@ -2732,6 +2732,88 @@ for (const [answer, effect, expected, locale] of [
   });
 }
 
+/** Open the recovery of one human account, then send it with its answer lost: the change commits and the dialog cannot tell. */
+async function loseRecoveryAnswer(page: Page, ops: AccountOperationsFixture, accountId: string): Promise<Locator> {
+  await openHuman(page, accountId);
+  await recoverButton(page).click();
+  const dialog = providerDialog(page);
+  await fillRecovery(dialog, NEW_PASSWORD);
+  ops.dropAnswers.add("account.recover");
+  await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+  await expect(dialog.getByRole("alert").filter({ hasText: en("accountAdmin.provider.uncertain") })).toHaveCount(1);
+  await expect(dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true })).toBeVisible();
+  expect(ops.providerChanges).toEqual([{ operation: "account.recover", accountId, factors: "preserve", revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+  return dialog;
+}
+const accountReads = (ops: AccountOperationsFixture) => ops.calls.filter(call => call.operation === "account.list" || call.operation === "account.get").length;
+
+for (const branch of ["retry", "cancel"] as const) {
+  test(`recovering one's own password: after a lost first answer, a bare lost session on the ${branch === "retry" ? "exact retry" : "re-read Cancel starts"} still says the outcome is unknown`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    await expect(rows(page)).toHaveCount(20);
+    const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
+    // The commit ended this session at the provider; the browser learns it only from the next answer, a plain 401 without any effect.
+    fixture.session = null;
+    const reads = accountReads(ops);
+    if (branch === "retry") await dialog.getByRole("button", { name: en("accountAdmin.retrySame"), exact: true }).click();
+    else await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+    await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+    // Neither an ordinary expiry nor a success: the first attempt may be what ended the session.
+    await expectSignInNotice(page, en("accountAdmin.provider.selfRecoverUncertain"), "caution");
+    await expect(page.getByText(en("account.sessionLost"))).toHaveCount(0);
+    await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
+    const recovers = providerCalls(ops, "account.recover");
+    if (branch === "retry") {
+      // The explicit retry resent the exact request under its key, and nothing else was sent.
+      expect(recovers).toHaveLength(2);
+      expect(recovers[1]!.key).toBe(recovers[0]!.key);
+      expect(recovers[1]!.body).toEqual(recovers[0]!.body);
+    } else {
+      // Cancel only read: no recovery was sent again.
+      expect(recovers).toHaveLength(1);
+      expect(accountReads(ops)).toBeGreaterThan(reads);
+    }
+    expect(ops.providerChanges).toHaveLength(1);
+    expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+    expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+for (const control of ["another account", "a later read"] as const) {
+  test(`a lost recovery answer leaves an unrelated lost session neutral: ${control}`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    await expect(rows(page)).toHaveCount(20);
+    const cancel = (dialog: Locator) => dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+    if (control === "another account") {
+      // Another person's recovery cannot end this session: a lost session on the re-read after Cancel is an ordinary expiry.
+      const dialog = await loseRecoveryAnswer(page, ops, "user-01");
+      fixture.session = null;
+      await cancel(dialog);
+    } else {
+      // One's own recovery whose answer was lost, while the session survives: the re-read after Cancel succeeds and ends that check.
+      const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
+      const reads = detailReads(ops, SELF_ID);
+      await cancel(dialog);
+      await expect(dialog).toHaveCount(0);
+      await expect(recoverButton(page)).toBeFocused();
+      await expect.poll(() => detailReads(ops, SELF_ID)).toBeGreaterThan(reads);
+      // A later expiry, met by an explicit refresh, is not that recovery's.
+      fixture.session = null;
+      await page.locator("[data-account-administration]").getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+    }
+    await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+    await expect(page.getByText(en("accountAdmin.provider.selfRecoverUncertain"))).toHaveCount(0);
+    await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+    expect(providerCalls(ops, "account.recover")).toHaveLength(1);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
 test("sign-in setup: a lost answer is retried with the same key and exact request only on request; an edit is a new request; a forgotten outcome offers no retry", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
   const ops = fixture.accountOperations;

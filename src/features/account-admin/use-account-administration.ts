@@ -27,6 +27,9 @@ export interface AccountListView {
   stale: boolean;
 }
 
+/** Handles this credential's loss for one read only, in place of the surface's `onUnauthenticated`. */
+type LostHandler = (cause: AccountOperationError) => void;
+
 export interface AccountDetailView {
   accountId: AccountId;
   phase: "loading" | "ready" | "failed" | "missing";
@@ -111,8 +114,10 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
    * Apply a refusal from any request: clear the private rows, cancel pending
    * reads and start a new epoch so no late answer can repopulate them.
    * Returns false for an ordinary failure that the caller reports in place.
+   * `onLost`, given by the read that met the refusal, reports a lost
+   * credential in place of `onUnauthenticated`; still once per epoch.
    */
-  const refuse = useCallback((cause: unknown): boolean => {
+  const refuse = useCallback((cause: unknown, onLost?: LostHandler): boolean => {
     let next: AdminAccess | null = null;
     if (isUnauthenticated(cause)) next = "unauthenticated";
     else if (isAccountsDisabled(cause)) next = "disabled";
@@ -127,12 +132,12 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     setDetail(null);
     if (next === "unauthenticated" && !lostReported.current) {
       lostReported.current = true;
-      unauthenticated.current?.(cause as AccountOperationError);
+      (onLost ?? unauthenticated.current)?.(cause as AccountOperationError);
     }
     return true;
   }, [endEpoch]);
 
-  const loadPage = useCallback(async (index: number, options: { keepRows: boolean }) => {
+  const loadPage = useCallback(async (index: number, options: { keepRows: boolean; onLost?: LostHandler }) => {
     listAbort.current?.abort();
     const controller = new AbortController();
     listAbort.current = controller;
@@ -154,14 +159,14 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       setList({ phase: "ready", items: result.items, nextCursor: result.nextCursor, error: null, page: index, stale: false });
     } catch (cause) {
       if (isAbort(cause) || controller.signal.aborted || epoch.current !== started) return;
-      if (refuse(cause)) return;
+      if (refuse(cause, options.onLost)) return;
       setList(current => ({ ...current, phase: "failed", error: unexpected(cause), stale: current.items !== null }));
     } finally {
       if (listAbort.current === controller) listAbort.current = null;
     }
   }, [operations, refuse]);
 
-  const loadDetail = useCallback(async (accountId: AccountId, options: { keepAccount: boolean }) => {
+  const loadDetail = useCallback(async (accountId: AccountId, options: { keepAccount: boolean; onLost?: LostHandler }) => {
     detailAbort.current?.abort();
     const controller = new AbortController();
     detailAbort.current = controller;
@@ -179,7 +184,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       setDetail({ accountId, phase: "ready", account, error: null });
     } catch (cause) {
       if (isAbort(cause) || controller.signal.aborted || epoch.current !== started) return;
-      if (refuse(cause)) return;
+      if (refuse(cause, options.onLost)) return;
       if (isAccountNotFound(cause)) { setDetail({ accountId, phase: "missing", account: null, error: unexpected(cause) }); return; }
       setDetail(current => ({ accountId, phase: "failed", account: current?.accountId === accountId ? current.account : null, error: unexpected(cause) }));
     } finally {
@@ -202,19 +207,26 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     };
   }, [loadPage]);
 
-  /** Explicit refresh: the current page and the open detail, keeping the user's position. */
-  const refresh = useCallback(() => {
-    void loadPage(page.current, { keepRows: true });
-    if (detailTarget.current) void loadDetail(detailTarget.current, { keepAccount: true });
+  /** Re-read the current page and the open detail, keeping the user's position; `onLost` covers these two reads only. */
+  const reread = useCallback((onLost?: LostHandler) => {
+    void loadPage(page.current, { keepRows: true, onLost });
+    if (detailTarget.current) void loadDetail(detailTarget.current, { keepAccount: true, onLost });
   }, [loadDetail, loadPage]);
+  /** Explicit refresh: the current page and the open detail, keeping the user's position. */
+  const refresh = useCallback(() => { reread(); }, [reread]);
   /**
    * Re-read the current page and the open detail only while this epoch still
    * holds a released answer: after a refusal, a reset or unmount it sends
    * nothing, so a lost authority stays lost until an explicit reload. It only
    * reads; the surface calls it when a mutation it can no longer follow was
    * abandoned (a cancelled unresolved attempt, a page restored from history).
+   * `onUnauthenticated` reports a lost credential met by these reads only, in
+   * place of the surface's handler: what that loss means can depend on the
+   * abandoned mutation. A later or newer read reports to the surface again.
    */
-  const revalidate = useCallback(() => { if (allowedRef.current) refresh(); }, [refresh]);
+  const revalidate = useCallback((options?: { onUnauthenticated?: LostHandler }) => {
+    if (allowedRef.current) reread(options?.onUnauthenticated);
+  }, [reread]);
   /** Retry after a refusal: the access state is re-proven by a fresh first page. */
   const reload = useCallback(() => {
     endEpoch();

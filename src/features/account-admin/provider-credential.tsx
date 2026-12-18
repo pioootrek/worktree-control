@@ -126,6 +126,59 @@ function secretInputRef(target: RefObject<HTMLInputElement | null>, node: HTMLIn
   };
 }
 
+/**
+ * One labelled field of the sign-in dialog. Declared at module scope, so its type never changes between renders: React
+ * keeps the same input node on every edit, a secret field's stable callback ref is not detached by an ordinary render,
+ * and focus and the typed text stay where they are.
+ */
+function ProviderField({ idBase, id, label, value, onChange, inputRef, help, secret = false, problem, refusedBy, pending, reveal, recoveringSelf }: {
+  /** The dialog's `useId` value: every id of the field and its texts starts with it. */
+  idBase: string;
+  id: "email" | "name" | "password" | "repeat";
+  label: string;
+  /** The value of a controlled field, or a secret field's typed text, which is never rendered back into it. */
+  value: string;
+  onChange: (value: string) => void;
+  /** A secret field's is a stable callback ref that empties the node it detaches. */
+  inputRef: Ref<HTMLInputElement>;
+  help?: string;
+  secret?: boolean;
+  /** The field's own problem, shown under it once the user tried to submit. */
+  problem: string | null;
+  /** The id of the attempt's error when the server refused this field, else null. */
+  refusedBy: string | null;
+  pending: boolean;
+  reveal: boolean;
+  recoveringSelf: boolean;
+}) {
+  const inputId = `${idBase}-${id}`;
+  const describedBy = [help ? `${inputId}-help` : "", problem ? `${inputId}-problem` : "", refusedBy ?? ""].filter(Boolean).join(" ");
+  return (
+    <div className="grid gap-1.5">
+      <Label htmlFor={inputId}>{label}</Label>
+      {/*
+        A secret field has no `value` prop: React mirrors a controlled input's value into its `value` attribute, which would
+        put the password in the serialized page. Its live value and the dialog's state change together on input.
+      */}
+      <Input ref={inputRef} id={inputId} {...(secret ? {} : { value })} disabled={pending}
+        // An email stays a text field: the browser's email sanitizing would change the value before it is normalized here.
+        type={secret && !reveal ? "password" : "text"}
+        // Another person's credential is not this browser's to remember; one's own new password may go to a password manager.
+        autoComplete={secret && recoveringSelf ? "new-password" : "off"}
+        autoCapitalize="off" autoCorrect="off" spellCheck={false} inputMode={id === "email" ? "email" : undefined}
+        data-1p-ignore={secret && !recoveringSelf ? "" : undefined} data-lpignore={secret && !recoveringSelf ? "true" : undefined}
+        aria-invalid={problem || refusedBy ? true : undefined} aria-describedby={describedBy || undefined}
+        onChange={event => {
+          // A secret field cannot change while a request runs (it is disabled); should it, the live value follows the state again.
+          if (secret && pending) { event.target.value = value; return; }
+          onChange(event.target.value);
+        }} />
+      {help && <p id={`${inputId}-help`} className="text-xs text-muted-foreground">{help}</p>}
+      {problem && <p id={`${inputId}-problem`} className="text-xs text-destructive" data-provider-problem={id}>{problem}</p>}
+    </div>
+  );
+}
+
 /** A server refusal that concerns one field: that field is marked invalid together with the attempt's error. */
 const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" | "password">>> = {
   invalid_email: "email", email_in_use: "email", invalid_name: "name", invalid_password: "password",
@@ -161,7 +214,10 @@ const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" 
  * account ends this session: the dialog says so beforehand. A released
  * receipt, or a refusal stating the effect committed, ends the session here as
  * a confirmed recovery; a lost session whose effect is unknown ends it without
- * claiming that the password changed.
+ * claiming that the password changed. So does a bare lost session after an
+ * attempt of this dialog whose outcome is unknown, met by a later attempt or
+ * by the re-read that Cancel starts: the earlier attempt may have committed
+ * and ended the session itself.
  */
 export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onClose, returnFocus, onDone, onSelfRecovered, onSavedBeforeLoss, onReauthenticate }: {
   action: ProviderAction;
@@ -279,9 +335,11 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
         ? operations.enroll(sending.input, requestKey, signal)
         : operations.recover(sending.input, requestKey, signal)),
       // A recovery of one's own account ends this session when it commits. A lost session whose effect is unknown, or a
-      // refusal stating the effect committed, ends it here too; a refusal before any effect is an ordinary refusal.
+      // refusal stating the effect committed, ends it here too; a refusal before any effect is an ordinary refusal. Once an
+      // earlier attempt of this dialog may have committed, a bare lost session may be that commit ending the session: it
+      // ends it here as an unknown outcome, never as a success (only a receipt or a stated commit confirms one).
       cause => sending.action === "recover" && isSelf
-        && ((isUnauthenticated(cause) && mayHaveTakenEffect(cause)) || (isForbidden(cause) && tookEffect(cause))),
+        && ((isUnauthenticated(cause) && (mayHaveTakenEffect(cause) || unresolved.current)) || (isForbidden(cause) && tookEffect(cause))),
     );
     // The refusal cleared the detail and unmounted this dialog; the surface keeps the confirmation. Only this attempt's own
     // refusal stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
@@ -335,45 +393,9 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
     return null;
   };
   const errorId = `${ids}-attempt`;
-  const field = (props: {
-    id: "email" | "name" | "password" | "repeat";
-    label: TranslationKey;
-    /** The value of a controlled field, or a secret field's typed text, which is never rendered back into it. */
-    value: string;
-    onChange: (value: string) => void;
-    /** A secret field's is a stable callback ref that empties the node it detaches. */
-    inputRef: Ref<HTMLInputElement>;
-    help?: string;
-    secret?: boolean;
-  }) => {
-    const problem = problemOf(props.id);
-    const refused = refusedField === props.id;
-    const describedBy = [props.help ? `${ids}-${props.id}-help` : "", problem ? `${ids}-${props.id}-problem` : "", refused ? errorId : ""].filter(Boolean).join(" ");
-    return (
-      <div className="grid gap-1.5">
-        <Label htmlFor={`${ids}-${props.id}`}>{t(props.label)}</Label>
-        {/*
-          A secret field has no `value` prop: React mirrors a controlled input's value into its `value` attribute, which would
-          put the password in the serialized page. Its live value and this component's state change together on input.
-        */}
-        <Input ref={props.inputRef} id={`${ids}-${props.id}`} {...(props.secret ? {} : { value: props.value })} disabled={pending}
-          // An email stays a text field: the browser's email sanitizing would change the value before it is normalized here.
-          type={props.secret && !reveal ? "password" : "text"}
-          // Another person's credential is not this browser's to remember; one's own new password may go to a password manager.
-          autoComplete={props.secret && recoveringSelf ? "new-password" : "off"}
-          autoCapitalize="off" autoCorrect="off" spellCheck={false} inputMode={props.id === "email" ? "email" : undefined}
-          data-1p-ignore={props.secret && !recoveringSelf ? "" : undefined} data-lpignore={props.secret && !recoveringSelf ? "true" : undefined}
-          aria-invalid={problem || refused ? true : undefined} aria-describedby={describedBy || undefined}
-          onChange={event => {
-            // A secret field cannot change while a request runs (it is disabled); should it, the live value follows the state again.
-            if (props.secret && pending) { event.target.value = props.value; return; }
-            props.onChange(event.target.value);
-          }} />
-        {props.help && <p id={`${ids}-${props.id}-help`} className="text-xs text-muted-foreground">{props.help}</p>}
-        {problem && <p id={`${ids}-${props.id}-problem`} className="text-xs text-destructive" data-provider-problem={props.id}>{problem}</p>}
-      </div>
-    );
-  };
+  const refusedBy = (id: "email" | "name" | "password" | "repeat") => (refusedField === id ? errorId : null);
+  /** What every field shares; refs and callbacks reach a field as JSX props only, never through a call during render. */
+  const shared = { idBase: ids, pending, reveal, recoveringSelf };
   const submitLabel: TranslationKey = retrying ? "accountAdmin.retrySame"
     : enrolling ? "accountAdmin.provider.enrollSubmit" : factors === "reset" ? "accountAdmin.provider.resetSubmit" : "accountAdmin.provider.recoverSubmit";
 
@@ -396,21 +418,22 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
           {recoveringSelf && (
             <Alert variant="destructive" data-provider-self><AlertTriangle aria-hidden /><AlertDescription>{t("accountAdmin.provider.self")}</AlertDescription></Alert>
           )}
-          {enrolling && field({
-            id: "email", label: "accountAdmin.provider.email", value: email, inputRef: emailInput, help: t("accountAdmin.provider.emailHelp"),
-            onChange: value => edit(() => setEmail(value)),
-          })}
-          {enrolling && field({
-            id: "name", label: "accountAdmin.provider.name", value: name, inputRef: nameInput, help: t("accountAdmin.provider.nameHelp"),
-            onChange: value => edit(() => setName(value)),
-          })}
-          {field({
-            id: "password", label: enrolling ? "accountAdmin.provider.password" : "accountAdmin.provider.newPassword", value: password, inputRef: passwordNode,
-            help: t("accountAdmin.provider.passwordHelp", { min: PASSWORD_MIN, max: PASSWORD_MAX }), secret: true,
-            onChange: value => edit(() => setPassword(value)),
-          })}
+          {enrolling && (
+            <ProviderField {...shared} id="email" label={t("accountAdmin.provider.email")} value={email} inputRef={emailInput}
+              help={t("accountAdmin.provider.emailHelp")} problem={problemOf("email")} refusedBy={refusedBy("email")}
+              onChange={value => edit(() => setEmail(value))} />
+          )}
+          {enrolling && (
+            <ProviderField {...shared} id="name" label={t("accountAdmin.provider.name")} value={name} inputRef={nameInput}
+              help={t("accountAdmin.provider.nameHelp")} problem={problemOf("name")} refusedBy={refusedBy("name")}
+              onChange={value => edit(() => setName(value))} />
+          )}
+          <ProviderField {...shared} id="password" label={t(enrolling ? "accountAdmin.provider.password" : "accountAdmin.provider.newPassword")}
+            value={password} inputRef={passwordNode} secret help={t("accountAdmin.provider.passwordHelp", { min: PASSWORD_MIN, max: PASSWORD_MAX })}
+            problem={problemOf("password")} refusedBy={refusedBy("password")} onChange={value => edit(() => setPassword(value))} />
           {/* Repeating is checked here only; it is not part of the request, so it never changes the key. */}
-          {field({ id: "repeat", label: "accountAdmin.provider.repeat", value: repeat, inputRef: repeatNode, secret: true, onChange: setRepeat })}
+          <ProviderField {...shared} id="repeat" label={t("accountAdmin.provider.repeat")} value={repeat} inputRef={repeatNode} secret
+            problem={problemOf("repeat")} refusedBy={refusedBy("repeat")} onChange={setRepeat} />
           <Button type="button" variant="ghost" size="sm" className="w-fit" aria-pressed={reveal} disabled={pending}
             aria-controls={`${ids}-password ${ids}-repeat`} onClick={() => setReveal(current => !current)} data-provider-reveal>
             <Eye aria-hidden />{t("accountAdmin.provider.reveal")}
