@@ -176,6 +176,11 @@ in both installed baselines.
 - `seeding` identifies the issuer. The fresh installation uses the local
   operator in account mode. Only the historical package uses the former
   identity commands to prepare upgrade data.
+- `modeBoundary` checks the same active account token across restarts.
+  In token mode the dashboard, Knowledge, both MCP endpoints and the
+  operations API must refuse it without recording credential use. The
+  installation token must still work. In `better-auth`, the operations
+  API must identify the agent and Knowledge must deny the ungranted read.
 - `lifecycle` covers an administrator issuing a token, a discarded answer,
   recovery by the local operator and a final revocation. An authorized
   replay of either issue must return its original receipt without a token.
