@@ -142,6 +142,36 @@ export interface AdmittedCommitScope extends EffectScope { commit(): void }
 export interface IdleCommitScope extends IdleEffectScope { commit(): Promise<void> }
 
 /**
+ * Scope of a provider effect (D3-1d): an asynchronous handler, run outside
+ * admission, whose writes happen inside a provider operation that holds the
+ * connection borrow. Both methods are synchronous, are called by the
+ * provider's own hooks on the borrow's stack and decide through
+ * `OperationRuntime.providerDecision`, never through admission (which the
+ * borrow excludes). Neither may be called after the handler settled
+ * (`internal`/`effect_scope_closed`).
+ *
+ * - `commit()`: called once, outside any SQL transaction, immediately before
+ *   the provider opens its write. A fresh decision of the full runner
+ *   recheck (authority, grants, resolution unchanged, not aborted) and, for a
+ *   delivery, a fresh release policy (eligibility, connection, deadline,
+ *   cancellation), then the commit point: a keyed attempt records `started`.
+ *   A refusal is latched: it throws the typed refusal now and on every later
+ *   `commit()` or `recheck()`, and it is the attempt's answer whatever the
+ *   provider throws or returns afterwards. A provider that swallows it and
+ *   settles successfully gets that refusal's reason with an unknown outcome.
+ * - `recheck()`: called after `commit()`, at the entry of the provider's SQL
+ *   transaction and before its first write. A full fresh authorization against
+ *   the commit-point resolution (with declared transitions: the release rules
+ *   between steps), without the release policy: past the commit point the
+ *   caller's departure changes nothing. A refusal is latched and makes the
+ *   outcome unknown. A handler that settles successfully without a successful
+ *   `recheck()` after its commit is `outcome_unknown`/`provider_recheck_missing`.
+ *
+ * Everything the handler throws past the commit point is `outcome_unknown`.
+ */
+export interface ProviderCommitScope extends EffectScope { commit(): void; recheck(): void }
+
+/**
  * Exactly one bounded effect. `commitPoint` (decision N) is fixed by the
  * definition, never by what the handler happens to do:
  *
@@ -160,7 +190,17 @@ export type OperationEffect<Input, InternalResult> =
   | { mode: "admitted"; commitPoint: "declared"; run(input: Input, scope: AdmittedCommitScope): InternalResult }
   /** SQL-free effect started right after its final check; completion re-enters reserved admission. */
   | { mode: "idle"; commitPoint?: "entry"; run(input: Input, scope: IdleEffectScope): Promise<InternalResult> }
-  | { mode: "idle"; commitPoint: "declared"; run(input: Input, scope: IdleCommitScope): Promise<InternalResult> };
+  | { mode: "idle"; commitPoint: "declared"; run(input: Input, scope: IdleCommitScope): Promise<InternalResult> }
+  /**
+   * Provider write (D3-1d): started right after its final check, outside
+   * admission, completed under reserved admission like an idle effect; its
+   * commit point and transaction-entry check run on the provider's borrow
+   * (`ProviderCommitScope`). Always declares its commit point and never takes
+   * `acquire`. Accepted by `run` and `mutationRelease`; the runtime must supply
+   * `providerDecision`, otherwise `internal`/`provider_decision_unavailable`
+   * before any reservation.
+   */
+  | { mode: "provider"; commitPoint: "declared"; run(input: Input, scope: ProviderCommitScope): Promise<InternalResult> };
 
 /**
  * A mutation: resolve and check; optional SQL-free wait (`acquire`); recheck
@@ -312,8 +352,10 @@ function sealed<T extends AnyOperation>(operation: T): T {
     const effect: unknown = operation.effect;
     if (typeof effect !== "object" || effect === null) throw new TypeError("A mutation needs an effect.");
     const { mode, commitPoint, run } = effect as Record<string, unknown>;
-    if (mode !== "admitted" && mode !== "idle") throw new TypeError("Unknown effect mode.");
+    if (mode !== "admitted" && mode !== "idle" && mode !== "provider") throw new TypeError("Unknown effect mode.");
     if (commitPoint !== undefined && commitPoint !== "entry" && commitPoint !== "declared") throw new TypeError("Unknown commit point.");
+    if (mode === "provider" && commitPoint !== "declared") throw new TypeError("A provider effect declares its commit point.");
+    if (mode === "provider" && operation.acquire !== undefined) throw new TypeError("A provider effect takes no acquire.");
     if (typeof run !== "function") throw new TypeError("An effect needs run.");
     if (operation.retain !== undefined && operation.retain !== true) throw new TypeError("`retain` is either absent or true.");
     fields.effect = Object.freeze({ ...(effect as object) });

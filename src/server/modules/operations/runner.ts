@@ -7,8 +7,8 @@ import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, pub
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import {
   listenerAllowed, MAX_WAIT_TIMEOUT_MS,
-  type AnyOperation, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope, type QueryOperation,
-  type ReadOperation, type Receipt, type StreamOperation, type TransitionResult,
+  type AnyOperation, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
+  type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt, type StreamOperation, type TransitionResult,
 } from "./operation";
 import { decideForPrincipal } from "./principal";
 import { canonicalJson, createReleaseContext, releaseError, releaseValue, serializeRelease, type ReleaseContext } from "./release";
@@ -123,7 +123,28 @@ export interface OperationRuntime {
   fingerprintKey?: Uint8Array;
   /** Upper bound of a query's asynchronous work. Default 30 s. */
   queryDeadlineMs?: number;
+  /**
+   * The provider borrow's decision seam (D3-1d), required by a `provider`
+   * effect (absent or not a function: `internal`/`provider_decision_unavailable`
+   * before any reservation). `ProviderCommitScope.commit()` calls it with
+   * `"commit"`, `recheck()` with `"recheck"`. It must call `decide` exactly
+   * once, synchronously, before it returns, on the borrow's stack and with the
+   * borrow's authority over the controller's SQL (bootstrap:
+   * `storage.runControllerOperation`), and rethrow what `decide` throws. It
+   * refuses (throws without calling `decide`) unless the provider operation
+   * still holds its borrow (`storage.operationActive()`), and unless the
+   * borrow's transaction state fits the phase: `"commit"` outside a SQL
+   * transaction (the commit point writes the `started` record), `"recheck"`
+   * inside the provider's write transaction. `decide` never enters admission.
+   * A call that does not invoke `decide`, invokes it twice or late, throws
+   * after it, or returns a thenable, fails closed.
+   */
+  providerDecision?(phase: ProviderDecisionPhase, decide: () => void): void;
 }
+
+/** Which hook of a provider effect asks for a decision. */
+export type ProviderDecisionPhase = "commit" | "recheck";
+type ProviderDecision = (phase: ProviderDecisionPhase, decide: () => void) => void;
 
 export interface RunOptions { signal?: AbortSignal; idempotencyKey?: string }
 export type RunResult<T> = { ok: true; value: T; replayed: boolean } | { ok: false; error: PublicOperationError };
@@ -239,6 +260,8 @@ interface MutationPlan<I> {
   input: I;
   refs: Readonly<Record<string, ResourceRef>>;
   transitions: readonly string[] | null;
+  /** A provider effect's decision seam, captured once before the first admission; `null` for other effects. */
+  decision: ProviderDecision | null;
 }
 
 /** The captured release of one `mutationRelease` call and its one answer. */
@@ -476,14 +499,14 @@ function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<{ valu
 }
 
 type CommitPoint = "entry" | "declared";
-interface EffectPlan { mode: "admitted" | "idle"; commitPoint: CommitPoint; run: (input: unknown, scope: PhaseScope) => unknown }
+interface EffectPlan { mode: "admitted" | "idle" | "provider"; commitPoint: CommitPoint; run: (input: unknown, scope: PhaseScope) => unknown }
 
 /** Reads an operation's effect once and validates it. Fixed by the definition, never by the handler's behaviour. */
 function effectPlan(effect: unknown): EffectPlan {
   if (typeof effect !== "object" || effect === null) throw new OperationError("internal", "invalid_operation");
   const { mode, commitPoint, run } = effect as Record<string, unknown>;
-  if ((mode !== "admitted" && mode !== "idle") || (commitPoint !== undefined && commitPoint !== "entry" && commitPoint !== "declared")
-    || typeof run !== "function") throw new OperationError("internal", "invalid_operation");
+  if ((mode !== "admitted" && mode !== "idle" && mode !== "provider") || (commitPoint !== undefined && commitPoint !== "entry" && commitPoint !== "declared")
+    || (mode === "provider" && commitPoint !== "declared") || typeof run !== "function") throw new OperationError("internal", "invalid_operation");
   return { mode, commitPoint: commitPoint ?? "entry", run: (input, scope) => (run as (i: unknown, s: PhaseScope) => unknown).call(effect, input, scope) };
 }
 
@@ -1119,13 +1142,25 @@ export class OperationRunner {
    * Everything of a mutation before its first admitted phase: the effect, the
    * key, decision V's canonical input and its fingerprint, the secret hooks,
    * the parsed input, its references and the transition slots. Throws a typed
-   * refusal. `admittedOnly` (for `mutationRelease`) also refuses an `acquire`
-   * and an idle effect as `internal`/`invalid_operation`.
+   * refusal. A provider effect with `acquire` is `internal`/`invalid_operation`,
+   * and one without the runtime's `providerDecision`
+   * `internal`/`provider_decision_unavailable`. `admittedOnly` (for
+   * `mutationRelease`) also refuses an `acquire` and an idle effect as
+   * `internal`/`invalid_operation`; it accepts admitted and provider effects.
    */
   private mutationPlan<I, R, P extends object>(operation: MutationOperation<I, R, P>, raw: unknown, idempotencyKey: string | undefined,
     admittedOnly: boolean): MutationPlan<I> {
     const plan = effectPlan(operation.effect);
-    if (admittedOnly && (plan.mode !== "admitted" || operation.acquire !== undefined)) throw new OperationError("internal", "invalid_operation");
+    if (plan.mode === "provider" && operation.acquire !== undefined) throw new OperationError("internal", "invalid_operation");
+    if (admittedOnly && (plan.mode === "idle" || operation.acquire !== undefined)) throw new OperationError("internal", "invalid_operation");
+    let decision: ProviderDecision | null = null;
+    if (plan.mode === "provider") {
+      // Fail closed: without the borrow's decision seam a provider effect could never decide on the borrow.
+      const hook: unknown = this.runtime.providerDecision;
+      if (typeof hook !== "function") throw new OperationError("internal", "provider_decision_unavailable");
+      const runtime = this.runtime;
+      decision = (phase, decide) => Reflect.apply(hook, runtime, [phase, decide]) as void;
+    }
     const gate = gateOf(operation);
     const store = this.idempotency(operation.retain === true, idempotencyKey);
     // Decision V: an operation that declares retention accepts JSON-domain input only, with or
@@ -1141,7 +1176,37 @@ export class OperationRunner {
     const input = this.parse(operation.parse, source);
     const refs = this.references(operation, input);
     const transitions = transitionSlots(operation.transitions, refs);
-    return { plan, gate, store, print, secret, input, refs, transitions };
+    return { plan, gate, store, print, secret, input, refs, transitions, decision };
+  }
+
+  /**
+   * One decision of a provider effect on the borrow's stack (D3-1d). Calls the
+   * runtime's `providerDecision` once; `body` runs at most once, synchronously,
+   * inside it. What `body` throws is rethrown unchanged, whatever the callback
+   * made of it (it cannot mask a denial). The callback's own refusal, thrown
+   * before it invoked `decide`, is rethrown. A callback that never invokes
+   * `decide`, invokes it again or after it returned (refused: `body` never
+   * runs then), throws after a successful `decide`, or returns a thenable
+   * (absorbed) fails with `internal`. Never enters admission.
+   */
+  private providerDecide(hook: ProviderDecision, phase: ProviderDecisionPhase, body: () => void): void {
+    const call: { onStack: boolean; invocations: number; outcome: { ok: true } | { ok: false; error: unknown } | null } =
+      { onStack: true, invocations: 0, outcome: null };
+    const decide = (): void => {
+      call.invocations++;
+      if (!call.onStack || call.invocations > 1) throw new OperationError("internal", "provider_decision_reentered");
+      try { body(); } catch (error) { call.outcome = { ok: false, error }; throw error; }
+      call.outcome = { ok: true };
+    };
+    let returned: unknown, threw: { error: unknown } | null = null;
+    try { returned = hook(phase, decide); } catch (error) { threw = { error }; } finally { call.onStack = false; }
+    const thenable = isThenable(returned);
+    if (thenable) absorb(returned);
+    const outcome = call.outcome as { ok: true } | { ok: false; error: unknown } | null;
+    if (outcome && !outcome.ok) throw outcome.error;
+    if (call.invocations === 0 && threw) throw threw.error;
+    if (call.invocations === 0 && !thenable) throw new OperationError("internal", "provider_decision_not_invoked");
+    if (!outcome || call.invocations !== 1 || threw || thenable) throw new OperationError("internal", "provider_decision_failed");
   }
 
   /**
@@ -1230,7 +1295,7 @@ export class OperationRunner {
       release.outcome = this.refuseIn(release, guard, error, "not_started");
     };
     try {
-      const { plan, gate, store, print, secret, input, refs, transitions } = planned;
+      const { plan, gate, store, print, secret, input, refs, transitions, decision } = planned;
 
       type First = { kind: "replay"; value: P; record: IdempotencyRecord } | { kind: "fresh"; phase: Phase };
       /** Phase 1 after `prepare`: the reservation, or an answer from an existing record. Must run inside an admitted phase. */
@@ -1332,8 +1397,15 @@ export class OperationRunner {
 
       // 3. Recheck, then exactly one bounded effect with its commit point (decision N).
       state.resources = initial.resources;
-      const crossing: { crossed: boolean; closed: boolean; refusal: OperationError | null; pending: Promise<void> | null } =
-        { crossed: false, closed: false, refusal: null, pending: null };
+      const crossing: {
+        crossed: boolean; closed: boolean; refusal: OperationError | null; pending: Promise<void> | null;
+        /** Provider: the latched refusal came from a delivery's release policy (returned, never written). */
+        refusalByPolicy: boolean;
+        /** Provider: a latched failure past the commit point (a refused `recheck()`, a broken decision seam). */
+        broken: OperationError | null;
+        /** Provider: a `recheck()` past the commit point succeeded. */
+        rechecked: boolean;
+      } = { crossed: false, closed: false, refusal: null, pending: null, refusalByPolicy: false, broken: null, rechecked: false };
       /**
        * The only place the commit point is crossed. Callers run it inside an
        * admitted phase, directly after that phase's fresh decision: the
@@ -1353,8 +1425,18 @@ export class OperationRunner {
         crossing.closed = true;
         if (!crossing.crossed) {
           // A declared handler that settles without its commit point: the runner cannot know what it did.
+          // A provider that swallowed a refused commit may have written anyway: the latched refusal keeps
+          // its reason, the outcome is unknown.
           state.effect = "unknown";
-          state.outcome = { ok: false, error: new OperationError("internal", "commit_point_not_declared", { effect: "unknown" }) };
+          state.outcome = { ok: false, error: plan.mode === "provider" && crossing.refusal
+            ? crossing.refusal : new OperationError("internal", "commit_point_not_declared", { effect: "unknown" }) };
+          return;
+        }
+        if (plan.mode === "provider" && (crossing.broken || !crossing.rechecked)) {
+          // A latched failure stands even when the provider swallowed it; a write without its
+          // transaction-entry check is never reported as a success.
+          state.effect = "unknown";
+          state.outcome = { ok: false, error: crossing.broken ?? new OperationError("internal", "provider_recheck_missing", { effect: "unknown" }) };
           return;
         }
         state.outcome = { ok: true, value };
@@ -1369,6 +1451,12 @@ export class OperationRunner {
       const fail = (error: unknown): void => {
         crossing.closed = true;
         if (crossing.crossed) {
+          if (plan.mode === "provider") {
+            // Every failure past a provider's commit point is unknown; a latched one keeps its reason.
+            state.outcome = { ok: false, error: crossing.broken ?? error };
+            state.effect = "unknown";
+            return;
+          }
           if (typeof error === "object" && error !== null && refusals.has(error)) {
             state.outcome = { ok: false, error: classify(error, "committed") };
             state.effect = "committed";
@@ -1410,9 +1498,65 @@ export class OperationRunner {
         pending.catch(() => undefined);
         return pending;
       };
+      /**
+       * `ProviderCommitScope.commit`, on the provider's borrow: a fresh decision of the full recheck
+       * and, for a delivery, a fresh release policy, then the commit point. A refusal is latched
+       * (`crossing.refusal`) and rethrown by every later call; nothing retries it.
+       */
+      const providerCommit = (): void => {
+        if (crossing.closed) throw closed();
+        if (crossing.refusal) throw crossing.refusal;
+        if (crossing.broken) throw crossing.broken;
+        if (crossing.crossed) return;
+        try {
+          this.providerDecide(decision!, "commit", () => {
+            if (crossing.closed) throw closed();
+            const guard = delivery ? this.guard(delivery) : undefined;
+            const fresh = this.recheck(context, gate, refs, initial.resources, signal, guard?.check);
+            cross(fresh.resources);
+          });
+        } catch (error) {
+          const refusal = classifyBeforeCommit(error);
+          if (crossing.crossed) crossing.broken = refusal;
+          else {
+            crossing.refusal = refusal;
+            crossing.refusalByPolicy = !!delivery && typeof error === "object" && error !== null && delivery.policy.has(error);
+          }
+          throw refusal;
+        }
+      };
+      /**
+       * `ProviderCommitScope.recheck`, on the provider's borrow at its transaction entry: a full
+       * fresh authorization against the commit-point resolution, without the release policy or the
+       * caller's signal. Before the commit point it is a misuse, latched like a refused commit.
+       */
+      const providerRecheck = (): void => {
+        if (crossing.closed) throw closed();
+        if (crossing.refusal) throw crossing.refusal;
+        if (crossing.broken) throw crossing.broken;
+        if (!crossing.crossed) {
+          crossing.refusal = classifyBeforeCommit(new OperationError("internal", "recheck_before_commit"));
+          throw crossing.refusal;
+        }
+        const expected = state.resources ?? initial.resources;
+        try {
+          this.providerDecide(decision!, "recheck", () => {
+            if (crossing.closed) throw closed();
+            if (transitions) this.transitionRecheck(context, gate, refs, transitions, expected, state.reported, undefined);
+            else this.recheck(context, gate, refs, expected, undefined);
+          });
+        } catch (error) {
+          crossing.broken = classifyBeforeCommit(error);
+          throw crossing.broken;
+        }
+        crossing.rechecked = true;
+      };
       try {
         await admission.run(async () => {
-          const guard = delivery ? this.guard(delivery) : undefined;
+          /** The release policy of the admitted stretch now running; replaced after every re-admission. */
+          let guard = delivery ? this.guard(delivery) : undefined;
+          /** False while a provider handler runs outside admission, and for good once its re-admission failed. */
+          let admitted = true;
           try {
             const phase = this.recheck(context, gate, refs, initial.resources, signal, guard?.check);
             state.resources = phase.resources;
@@ -1436,6 +1580,38 @@ export class OperationRunner {
                 return;
               }
               settle(value as R);
+              return;
+            }
+            if (plan.mode === "provider") {
+              // Outside admission, like an idle effect: the provider borrows the connection itself, and its
+              // hooks decide on that borrow. `authorizePrincipal` is closed from the start.
+              const scope: ProviderCommitScope = Object.freeze({
+                ...this.scope(phase, signal, { open: false }), transition, commit: providerCommit, recheck: providerRecheck,
+              });
+              const held: { refusal: { error: unknown } | null } = { refusal: null };
+              admitted = false;
+              await idleWithCompletion(admission, async () => {
+                let value: R;
+                try { value = (await plan.run(input, scope)) as R; } catch (error) {
+                  // A refusal before the commit point is answered only after re-admission, below.
+                  try { fail(error); } catch (refusal) { held.refusal = { error: refusal }; }
+                  return;
+                }
+                settle(value);
+              }, { deadlineMs: this.deadline });
+              admitted = true;
+              guard = delivery ? this.guard(delivery) : undefined;
+              const refused = held.refusal;
+              if (refused) {
+                // Re-admitted: a fresh decision (a fresh policy for a delivery) before the handler's refusal is
+                // answered. A caller now stale, hidden, ineligible or gone gets that fresh answer instead.
+                let answer: unknown = refused.error;
+                try { this.recheck(context, gate, refs, initial.resources, signal, guard?.check); } catch (error) { answer = error; }
+                if (!delivery || !guard) throw answer;
+                // A latched policy refusal of the commit stays the policy's: returned, never written.
+                if (answer === refused.error && crossing.refusalByPolicy && typeof answer === "object" && answer !== null) delivery.policy.add(answer);
+                refuseBeforeEffect(delivery, guard, answer);
+              }
               return;
             }
             // Idle: `commit()` always re-enters admission and decides again before crossing.
@@ -1466,8 +1642,13 @@ export class OperationRunner {
             }, { deadlineMs: this.deadline });
           } catch (error) {
             if (!delivery || !guard) throw error;
-            // A delivery runs admitted effects only, so this is still the admitted phase that refused.
-            if (state.effect === "not_started") { refuseBeforeEffect(delivery, guard, error); return; }
+            // A delivery runs admitted and provider effects only. Outside a provider's handler this is still an
+            // admitted stretch with its own guard; a failed re-admission writes nothing and returns the refusal.
+            if (state.effect === "not_started") {
+              if (!admitted) throw error;
+              refuseBeforeEffect(delivery, guard, error);
+              return;
+            }
             // Past the commit point without a settled outcome: an unknown outcome, completed and released like any other.
             if (!state.outcome) { crossing.closed = true; state.effect = "unknown"; state.outcome = { ok: false, error }; }
           }
@@ -1614,8 +1795,14 @@ export class OperationRunner {
    * release policy's refusals, a refused admission whose callback never ran
    * and a failed `stage` are returned as `refused` without a write.
    *
-   * Only an admitted effect without `acquire` is accepted; anything else is
-   * `internal`/`invalid_operation` before any reservation. With `stage`, a
+   * Only an admitted or a provider effect without `acquire` is accepted;
+   * anything else is `internal`/`invalid_operation` before any reservation. A
+   * provider effect's handler runs outside admission: its `commit()` applies a
+   * fresh release policy on the borrow, and a refusal before its commit point
+   * is written only after re-admission, in a reserved phase that takes a fresh
+   * policy and decision first and gives the reservation back before the write;
+   * when that re-admission fails nothing is written and the refusal is
+   * returned. With `stage`, a
    * success (or replay) is projected, staged once outside admission and
    * written only inside a final reserved admission that repeats the release
    * decisions on the captured projection input, reads no record and compares
