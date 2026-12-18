@@ -27,7 +27,7 @@ import * as ownership from "../server/bootstrap/authentication-administration";
 import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-request-budget";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { listenAdminSocket } from "../server/admin-socket";
-import { AuthenticationService } from "../server/modules/authentication";
+import { AuthenticationService, providerAdminErrorBody } from "../server/modules/authentication";
 import { assertBackupHandoffCompleted } from "../server/modules/backups";
 import { recordHash } from "../server/modules/backups/records";
 import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/released-schema";
@@ -1934,6 +1934,7 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
   };
   const notStarted = (reason: string, category = "invalid_request", status = 400) => ({ category, status, reason, retry: "none", effect: "not_started" });
   const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+  const DISPOSAL_UNCONFIRMED = "Provider cleanup is unconfirmed; ownership is retained. Operator recovery is required.";
   /** The command's one public refusal, returned or reported; it never holds the supplied material. */
   const refusal = async (f: ReturnType<typeof fixture>, args: string[], input: Readable = stdin(enrollment), timeout = 2_000) => {
     const { output, errors } = io(f);
@@ -2119,14 +2120,9 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
   });
 
   it("offline: the provider administration of auth provider serves the runner, and the answer is written only after disposal, close and release", async () => {
-    const f = fixture("better-auth");
-    // This is the `auth provider` composition, whose offline AuthenticationService reads the policy as it is built,
-    // before any admitted phase; the production opening's compatible admission permits that on a connection never
-    // lent to a provider. `observe()` opens strict, which refuses it, so this test records the ordinary opening as is.
-    const opened: stores.SqliteStateStore[] = [], realOpen = RealStore.open.bind(RealStore);
-    vi.spyOn(RealStore, "open").mockImplementation((path, lock, connectionOptions) => {
-      const store = realOpen(path, lock, connectionOptions); opened.push(store); return store;
-    });
+    // Strict admission refuses every store read outside an admitted phase: the offline AuthenticationService of
+    // the `auth provider` composition reads the policy as it is built, so it must be built inside the admitted read.
+    const f = fixture("better-auth"), seen = observe();
     const fake = offlineProvider(f, options => { options.commit({ accountId: "acc-1", revision: REVISION }); return { status: "committed" }; });
     const loadProvider = vi.fn();
     await runAccountCommand(["enroll", "acc-1", "--input-stdin", ...dirs(f)], fake.output, 2_000, { input: stdin(enrollment), provider: { loadProvider } as never });
@@ -2136,10 +2132,10 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
     expect(fake.calls[0]).toMatchObject({ operation: "account.enroll", input: { accountId: "acc-1", ...enrollment } });
     expect(fake.calls[0]!.options.idempotencyKey).toBeUndefined();
     const [composition] = fake.create.mock.calls[0]! as unknown as [Record<string, unknown>];
-    expect(composition).toMatchObject({ store: opened[0], dataDirectory: f.paths.dataDirectory, actor: "local-cli", loadProvider });
+    expect(composition).toMatchObject({ store: seen.opened[0], dataDirectory: f.paths.dataDirectory, actor: "local-cli", loadProvider });
     expect(composition.authentication).toBeInstanceOf(AuthenticationService);
     expect(fake.administration.accountProviderPort).toHaveBeenCalledTimes(1); expect(fake.dispose).toHaveBeenCalledTimes(1);
-    expect(opened).toHaveLength(1); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+    expect(seen.opened).toHaveLength(1); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
 
   it("offline: the runner's refusal is reported once after cleanup, never on standard output; the key goes to the runner", async () => {
@@ -2174,6 +2170,9 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
         .then(() => null, (cause: unknown) => cause);
       const committed = outcome === "commit" || outcome === "refuse-committed";
       expect(error).toMatchObject({ code: "disposal_unconfirmed", cleanupConfirmed: false, committed: committed ? true : undefined });
+      // The public standard-error body: a definite outcome adds no effect.
+      expect(providerAdminErrorBody(error)).toEqual({ code: "disposal_unconfirmed", error: DISPOSAL_UNCONFIRMED, cleanupConfirmed: false,
+        ...(committed ? { committed: true } : {}) });
       expect(String(error)).not.toContain(SECRET);
       expect(f.lines).toEqual([]); expect(fake.errors).toEqual([]);
       expect(fake.events).toEqual(["built", "dispose-failed"]);
@@ -2184,6 +2183,34 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
       vi.restoreAllMocks();
       await closeOwnership.closeOfflineStore(retained.store, retained.lock as never);
     });
+
+  it.each([
+    ["refuse-unknown", "unknown"], ["returned-unknown", "unknown"], ["returned-cleanup-unconfirmed", "cleanup_unconfirmed"], ["threw", "unknown"],
+  ] as const)("offline %s: an uncertain effect followed by an unconfirmed disposal is reported with it, retained, never on standard output", async (outcome, effect) => {
+    const f = fixture("better-auth");
+    const uncertain = { ...unknown, reason: "provider_outcome_unknown", effect };
+    const fake = offlineProvider(f, options => {
+      if (outcome === "refuse-unknown") { options.refuse(uncertain); return { status: "committed" }; }
+      if (outcome === "threw") throw new Error(`private-${SECRET}`);
+      return { status: "refused", error: uncertain };
+    });
+    fake.dispose.mockImplementation(async () => { fake.events.push("dispose-failed"); throw new Error(`private-${SECRET}`); });
+    const retain = vi.spyOn(ownership, "retainAuthenticationOwnership").mockImplementation(() => {});
+    const error = await runAccountCommand(["recover", "acc-1", "--input-stdin", ...dirs(f)], fake.output, 2_000, { input: stdin(recovery) })
+      .then(() => null, (cause: unknown) => cause);
+    // The public standard-error body names the uncertain effect beside the unconfirmed cleanup, and nothing else.
+    const body = providerAdminErrorBody(error);
+    expect(body).toEqual({ code: "disposal_unconfirmed", error: DISPOSAL_UNCONFIRMED, cleanupConfirmed: false, effect });
+    expect(JSON.stringify(body)).not.toContain(SECRET); expect(String(error)).not.toContain(SECRET);
+    expect(f.lines).toEqual([]); expect(fake.errors).toEqual([]);
+    expect(fake.events).toEqual(["built", "dispose-failed"]); expect(fake.calls).toHaveLength(1);
+    expect(retain).toHaveBeenCalledTimes(1);
+    const [retained] = retain.mock.calls[0]! as unknown as [{ store: stores.SqliteStateStore; administration: unknown; lock: { release(): void } }];
+    expect(retained.administration).toBe(fake.administration); expect(retained.store).toBeInstanceOf(RealStore);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(true);
+    vi.restoreAllMocks();
+    await closeOwnership.closeOfflineStore(retained.store, retained.lock as never);
+  });
 
   it("offline: a standard output failing after a confirmed cleanup reports the committed effect once", async () => {
     const f = fixture("better-auth");

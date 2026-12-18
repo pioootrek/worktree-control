@@ -60,8 +60,15 @@ const messages = {
   admin_outcome_unknown: "The protected administration outcome is unknown. Inspect state; no operation was replayed.",
 } as const;
 export type ProviderAdminErrorCode = keyof typeof messages;
+/**
+ * The uncertain effects an unconfirmed cleanup may carry: the operation it
+ * followed may have changed state (a password) without a confirmed outcome.
+ * Set only by the offline account provider path; a definite outcome carries none.
+ */
+export type ProviderAdminUncertainEffect = "unknown" | "cleanup_unconfirmed";
 export class ProviderAdminError extends Error {
-  constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false) {
+  constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false,
+    readonly effect?: ProviderAdminUncertainEffect) {
     super(messages[code]); this.name = "ProviderAdminError";
   }
 }
@@ -85,5 +92,6 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
 export function providerAdminErrorBody(error: unknown) {
   const safe = providerAdminFailure(error);
   return { code: safe.code, error: safe.message, ...(safe.committed ? { committed: true as const } : {}),
-    ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}) };
+    ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}),
+    ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}) };
 }

@@ -542,8 +542,12 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
  *   retains the store, the administration and the lock, writes nothing to
  *   standard output and reports `disposal_unconfirmed` with
  *   `cleanupConfirmed: false`, and `committed: true` when the operation had
- *   committed. A standard output that fails after a confirmed cleanup reports
- *   `output_unavailable` with effect `committed`.
+ *   committed. When the operation's own effect is uncertain (the runner's
+ *   effect `unknown` or `cleanup_unconfirmed`, or a runner that threw once
+ *   entered), that effect is added as `effect`, so an uncertain changed
+ *   password is never reported as a cleanup failure alone; a definite
+ *   outcome adds nothing. A standard output that fails after a confirmed
+ *   cleanup reports `output_unavailable` with effect `committed`.
  */
 async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: AccountProviderSeams, paths: AppPaths,
   lock: ControllerLock, output: ThreadsCreateOutput): Promise<void> {
@@ -551,6 +555,8 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
   let store: SqliteStateStore | null = null;
   let administration: ReturnType<typeof createAuthenticationAdministration> | undefined;
   let answer: { value: unknown } | undefined, refusal: PublicOperationError | undefined, failure: { error: unknown } | undefined;
+  // Entered and not settled: the runner threw after it may have begun the provider effect.
+  let runner: "not_entered" | "entered" | "settled" = "not_entered";
   try {
     try { assertBackupHandoffCompleted(paths.databasePath); }
     catch (error) {
@@ -558,10 +564,11 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
       throw localFailure("restore_handoff_unreadable");
     }
     store = SqliteStateStore.open(paths.databasePath, lock);
-    const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
+    // The offline service reads the policy as it is built: it is built inside the admitted read, before any borrow.
+    const [activeMode, authentication] = await store.admission.run(() => [store!.getAuthenticationPolicy().mode,
+      new AuthenticationService(store!, undefined, undefined, undefined, undefined, "offline")] as const);
     administration = createAuthenticationAdministration({ store, dataDirectory: paths.dataDirectory,
-      authentication: new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline"),
-      actor: AUTH_CLI_ACTOR, ...seams });
+      authentication, actor: AUTH_CLI_ACTOR, ...seams });
     // No retention offline: the composition gets no idempotency store and no fingerprint key.
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
@@ -573,6 +580,7 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
     if (!runtime.supported) throw localFailure("unknown_mode");
     const registered = runtime.registry.get(operation);
     if (!registered) throw new SessionDescribeError(publicError(new OperationError("not_found", "operation_not_found")));
+    runner = "entered";
     const released = await runtime.runner.mutationRelease(registered, minted.context, input, {
       eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000,
       ...(key !== undefined ? { idempotencyKey: key } : {}),
@@ -580,6 +588,7 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
       commit(value) { answer = { value }; },
       refuse(error) { refusal = error; },
     });
+    runner = "settled";
     if (released.status !== "committed") throw new SessionDescribeError(released.error);
   } catch (error) {
     failure = { error: error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
@@ -591,9 +600,11 @@ async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: Ac
     await closeOfflineStore(store, lock);
   } catch {
     retainAuthenticationOwnership({ store, administration, lock });
+    // The cleanup failure never hides the operation's own outcome: a commit, or an effect (a changed password) that may have happened.
     const effect = answer !== undefined ? "committed" : refusal !== undefined ? refusal.effect
-      : failure?.error instanceof SessionDescribeError ? failure.error.error.effect : null;
-    throw new ProviderAdminError("disposal_unconfirmed", effect === "committed" ? true : undefined, false);
+      : runner === "entered" ? "unknown" : failure?.error instanceof SessionDescribeError ? failure.error.error.effect : null;
+    throw new ProviderAdminError("disposal_unconfirmed", effect === "committed" ? true : undefined, false,
+      effect === "unknown" || effect === "cleanup_unconfirmed" ? effect : undefined);
   }
   if (failure !== undefined) throw failure.error;
   if (refusal !== undefined) { output.reportError(JSON.stringify({ error: refusal })); return; }
