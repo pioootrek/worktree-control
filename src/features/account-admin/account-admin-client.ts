@@ -65,7 +65,8 @@ export type RecoveryFactors = NonNullable<AccountRecoverInput["factors"]>;
 
 const INSTALLATION_TOKEN = /^wsi_[A-Za-z0-9._~+/=-]{1,4096}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
-const REASON = /^[a-z0-9_]{1,80}$/;
+/** A released error reason, by the controller's own rule. */
+const ERROR_REASON = /^[a-z][a-z0-9_]{0,63}$/;
 /** A token ID as input and as released: a lowercase UUID, the middle part of the token itself. */
 const TOKEN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** An agent token: `wts_<token ID>_<64 lowercase hexadecimal digits>`. */
@@ -220,25 +221,59 @@ function unknownOutcome(reason: string): AccountOperationError {
   return new AccountOperationError({ category: "outcome_unknown", status: errorCategoryStatus.outcome_unknown, reason, retry: "inspect_first", effect: "unknown" });
 }
 
-function parsePublicError(value: unknown, httpStatus: number): PublicOperationError | null {
-  if (typeof value !== "object" || value === null) return null;
-  const error = (value as { error?: unknown }).error;
-  if (typeof error !== "object" || error === null) return null;
-  const { category, status, reason, retry, effect } = error as Record<string, unknown>;
-  if (!(errorCategories as readonly unknown[]).includes(category)) return null;
-  // The envelope's status is the answer's own status; a different one is not a released error.
-  if (typeof status !== "number" || !Number.isInteger(status) || status < 400 || status > 599 || status !== httpStatus) return null;
-  if (typeof reason !== "string" || !REASON.test(reason)) return null;
-  if (!(retryDispositions as readonly unknown[]).includes(retry)) return null;
-  if (effect !== null && !(effectStates as readonly unknown[]).includes(effect)) return null;
-  return { category: category as ErrorCategory, status, reason, retry: retry as RetryDisposition, effect: effect as EffectState | null };
+/** The released failure body is `{ error }` and its error has exactly these fields, as the controller releases them. */
+const ENVELOPE_KEYS: readonly string[] = ["error"];
+const ERROR_KEYS: readonly string[] = ["category", "status", "reason", "retry", "effect"];
+/** A JSON object (never an array) with exactly these keys. */
+const withKeys = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const own = Object.keys(value);
+  return own.length === keys.length && own.every(key => keys.includes(key));
+};
+
+/**
+ * The outcome rules every released error keeps (the controller's release
+ * check): an unknown effect is exactly the `outcome_unknown` category; once
+ * execution began nothing is `busy` and no retry is safe; an effect that may
+ * have happened, or whose cleanup is unconfirmed, is inspected before any
+ * retry. An error that breaks one is not one the controller can release.
+ */
+function keepsOutcomeRules({ category, retry, effect }: PublicOperationError): boolean {
+  if ((effect === "unknown") !== (category === "outcome_unknown")) return false;
+  const began = effect !== null && effect !== "not_started";
+  if (began && (category === "busy" || retry === "retry")) return false;
+  return !((effect === "unknown" || effect === "cleanup_unconfirmed") && retry !== "inspect_first");
 }
 
 /**
- * A non-2xx answer without the released envelope (a proxy page, a truncated
- * body). For a read it is a plain failure. For a mutation nothing in it proves
- * that no effect happened: the effect stays unknown and nothing claims a
- * retry is safe. A 401 or 403 keeps its category so the session or the
+ * The released error of a non-2xx answer, or null when the body is not one the
+ * controller can release: the exact envelope and fields, closed vocabularies,
+ * the category's own status (which is also the answer's status) and the
+ * outcome rules. Nothing in a body that fails any of these is believed.
+ */
+function parsePublicError(value: unknown, httpStatus: number): PublicOperationError | null {
+  if (!withKeys(value, ENVELOPE_KEYS)) return null;
+  const error = value.error;
+  if (!withKeys(error, ERROR_KEYS)) return null;
+  const { category, status, reason, retry, effect } = error;
+  if (typeof category !== "string" || !(errorCategories as readonly string[]).includes(category)) return null;
+  // The status is the category's own and the answer's own; any other pairing is not a released error.
+  if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
+  if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
+  if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
+  if (effect !== null && (typeof effect !== "string" || !(effectStates as readonly string[]).includes(effect))) return null;
+  const released: PublicOperationError = {
+    category: category as ErrorCategory, status, reason, retry: retry as RetryDisposition, effect: effect as EffectState | null,
+  };
+  return keepsOutcomeRules(released) ? released : null;
+}
+
+/**
+ * A non-2xx answer without a released error (a proxy page, a truncated body,
+ * an envelope the controller cannot release); only the answer's own status is
+ * used, never anything the body claims. For a read it is a plain failure.
+ * For a mutation nothing in it proves that no effect happened: the effect
+ * stays unknown and nothing claims a retry is safe. A 401 or 403 keeps its category so the session or the
  * authority is still treated as lost, but never as a refusal before effects.
  */
 function derivedError(operation: AccountOperationId, status: number): AccountOperationError {
