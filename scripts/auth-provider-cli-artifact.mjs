@@ -37,6 +37,27 @@ async function cli(directory, args, input, expectedCode = 0) {
   if (expectedCode === 0 && args[0] === "configure") assert.equal(result.stderr.trim(), '{"event":"authentication.provider_configuration_written"}');
   return JSON.parse(expectedCode === 0 ? result.stdout : result.stderr);
 }
+/**
+ * One emitted `auth mode` or `account` command of the same installation, offline under the controller lock. The
+ * account commands print their result on stdout and a refusal as `{"error":...}` on the last stderr line.
+ */
+async function control(directory, args, expectedCode = 0) {
+  const result = await finish(start(["dist/cli/index.js", ...args, "--data-dir", join(directory, "data"), "--state-dir", join(directory, "state")]));
+  assert.equal(result.code, expectedCode, `emitted CLI result: ${args.slice(0, 2).join(" ")}`);
+  assert(!`${result.stdout}${result.stderr}`.includes(sentinel));
+  if (expectedCode !== 0) return JSON.parse(result.stderr.trim().split("\n").at(-1));
+  return result.stdout.trim() ? JSON.parse(result.stdout) : null;
+}
+/**
+ * D3-1a: the provider no longer creates, lists or disables principals. The installation selects better-auth with zero
+ * accounts once the production provider is configured, and the local operator creates each account with
+ * `account create` (no implicit admin). `account.*` answers only in better-auth mode.
+ */
+async function createHuman(directory) {
+  const created = await control(directory, ["account", "create", "human"]);
+  assert.deepEqual(created, { account: { accountId: created.account.accountId, kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false } });
+  return created.account.accountId;
+}
 try {
   mkdirSync(emitted, { recursive: true, mode: 0o700 });
   symlinkSync(join(root, "packages/auth-provider-better-auth-proof/node_modules"), join(emitted, "node_modules"), "dir");
@@ -50,8 +71,15 @@ try {
   const configInput = { module: entry, origin: "https://controller.test", signingSecret: { kind: "generate" } };
   await cli(installation, ["configure", "--input-stdin"], configInput);
   const configuration = join(installation, "data/authentication-provider.json"), material = readFileSync(configuration);
-  const principalId = (await cli(installation, ["owner", "create"])).principal.id;
-  const enroll = { email: "owner@fixture.invalid", name: "Owner", password: sentinel };
+  // The retired provider principal administration is refused as an unknown action before any data is read.
+  for (const args of [["owner", "create"], ["human", "create"], ["human", "list", "--limit", "1"], ["human", "disable", "--principal-id", "missing"]]) {
+    assert.equal((await cli(installation, args, undefined, 1)).code, "invalid_input", `provider ${args.slice(0, 2).join(" ")} is retired`);
+  }
+  assert.equal((await control(installation, ["account", "list"], 1)).error.reason, "accounts_not_enabled");
+  await control(installation, ["auth", "mode", "set", "better-auth"]);
+  assert.deepEqual(await control(installation, ["account", "list"]), { items: [], nextCursor: null }, "better-auth is selected with zero accounts.");
+  const principalId = await createHuman(installation);
+  const enroll = { email: "first-human@fixture.invalid", name: "First human", password: sentinel };
   assert.deepEqual(await cli(installation, ["enroll", "--principal-id", principalId, "--input-stdin"], enroll), { principalId, enrolled: true });
   assert.deepEqual(await cli(installation, ["recover", "--principal-id", principalId, "--input-stdin"], { newPassword: sentinel }), { principalId, recovered: true });
   assert.deepEqual(readFileSync(configuration), material);
@@ -61,9 +89,9 @@ try {
   assert(!existsSync(join(installation, "state/admin.sock")));
   assert(!existsSync(join(installation, "state/controller.lock")));
   assert(!existsSync(join(installation, "data/state.sqlite3.owner.lock")));
-  // Real emitted ordinary-human grammar and atomic membership persistence, offline under both owners.
-  const human = (await cli(installation, ["human", "create"])).principal;
-  assert.equal(human.kind, "human"); assert.notEqual(human.id, principalId);
+  // Real emitted account commands and atomic membership persistence, offline under both owners (the controller and database locks).
+  const human = { id: await createHuman(installation) }; assert.notEqual(human.id, principalId);
+  assert.deepEqual((await control(installation, ["account", "get", human.id])).account.roles, { installation: [], projects: [] }, "No implicit admin.");
   const db = new Database(join(installation, "data/state.sqlite3"));
   try {
     db.prepare("INSERT INTO knowledge_projects VALUES('human-k','Human knowledge','active',1,?,?)").run(new Date().toISOString(), new Date().toISOString());
@@ -72,12 +100,17 @@ try {
   assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access)).revision, 1);
   assert.equal((await cli(installation, ["knowledge-access", "set", "--input-stdin"], access, 1)).code, "membership_revision_conflict");
   assert.equal((await cli(installation, ["knowledge-access", "list", "--principal-id", human.id])).items[0].revision, 1);
-  assert.equal((await cli(installation, ["human", "list", "--limit", "1"])).items[0].id, human.id);
+  assert.deepEqual((await control(installation, ["account", "list"])).items.map(item => item.accountId), [principalId, human.id].sort());
   await cli(installation, ["enroll", "--principal-id", human.id, "--input-stdin"], { ...enroll, email: "human@fixture.invalid" });
-  assert.equal((await cli(installation, ["recover", "--principal-id", human.id, "--input-stdin"], { newPassword: sentinel }, 1)).code, "principal_unavailable");
+  assert.equal((await control(installation, ["account", "get", human.id])).account.enrollment, "active");
+  // Every active enrolled human recovers locally; owner sessions and their special recovery are retired.
+  assert.deepEqual(await cli(installation, ["recover", "--principal-id", human.id, "--input-stdin"], { newPassword: sentinel }), { principalId: human.id, recovered: true });
   assert.equal((await cli(installation, ["knowledge-access", "revoke", "--input-stdin"], { principalId: human.id, scope: access.scope, expectedRevision: 1 })).revision, 2);
-  assert.equal((await cli(installation, ["human", "disable", "--principal-id", human.id])).changed, true);
-  assert.equal((await cli(installation, ["human", "disable", "--principal-id", human.id])).changed, false);
+  const disabled = await control(installation, ["account", "disable", human.id]);
+  assert.deepEqual({ account: disabled.account, changed: disabled.changed, revokedTokens: disabled.revokedTokens },
+    { account: { accountId: human.id, kind: "human", status: "disabled" }, changed: true, revokedTokens: 0 });
+  assert.equal((await control(installation, ["account", "disable", human.id])).changed, false);
+  assert.equal((await cli(installation, ["recover", "--principal-id", human.id, "--input-stdin"], { newPassword: sentinel }, 1)).code, "principal_unavailable", "A disabled human cannot recover.");
   const safeHumanStatus = await cli(installation, ["status", "--principal-id", human.id]);
   assert.equal(safeHumanStatus.principal.status, "revoked");
   assert.equal(safeHumanStatus.maintenance, "not_loaded");
@@ -106,8 +139,14 @@ export const authenticationProvider = { ...provider, async create(host, options)
   } });
 } };`, { mode: 0o600 });
   const fatal = join(temporary, "retained"); mkdirSync(fatal, { mode: 0o700 });
-  await cli(fatal, ["configure", "--input-stdin"], { ...configInput, module: failingModule });
-  const fatalId = (await cli(fatal, ["owner", "create"])).principal.id;
+  // The account is created with the healthy module; only then is the failing module configured, keeping the signing secret.
+  await cli(fatal, ["configure", "--input-stdin"], configInput);
+  await control(fatal, ["auth", "mode", "set", "better-auth"]);
+  const fatalId = await createHuman(fatal);
+  // Token mode needs an installation token; the fixture's is never printed or kept.
+  await control(fatal, ["auth", "token", "generate"]);
+  await control(fatal, ["auth", "mode", "set", "token"]);
+  await cli(fatal, ["configure", "--input-stdin"], { ...configInput, module: failingModule, signingSecret: { kind: "preserve" } });
   const retained = start(["dist/cli/index.js", "auth", "provider", "enroll", "--principal-id", fatalId, "--input-stdin",
     "--data-dir", join(fatal, "data"), "--state-dir", join(fatal, "state")], enroll);
   const deadline = Date.now() + 12000;
@@ -120,7 +159,8 @@ export const authenticationProvider = { ...provider, async create(host, options)
   assert.equal((await cli(fatal, ["status"], undefined, 1)).code, "admin_outcome_unknown");
   retained.child.kill("SIGKILL"); await retained.done; // Only our finite fixture process. Production never forces this exit.
   console.log(JSON.stringify({ result: "passed", emittedModuleSha256: createHash("sha256").update(readFileSync(entry)).digest("hex"),
-    verified: ["fresh-built-cli-local-js-import", "offline-configure-owner-enroll-recover", "ordinary-human-membership-CAS-disable", "strict-global-path-flags", "stable-material", "real-fatal-owner-process-retention"] }));
+    verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "offline-configure-better-auth-zero-accounts-operator-create-enroll-recover",
+      "account-membership-CAS-recover-disable", "strict-global-path-flags", "stable-material", "real-fatal-database-owner-process-retention"] }));
 } finally {
   for (const child of children) child.kill("SIGKILL");
   rmSync(emitted, { recursive: true, force: true }); rmSync(temporary, { recursive: true, force: true });

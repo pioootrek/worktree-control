@@ -467,7 +467,12 @@ async function main() {
     const operations = new Client({ name: "portable-operations", version: "1" });
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "knowledge_create_thread,project_list,project_status,project_worktrees,session_describe", "Installed operations descriptors differ.");
+      // The installation is a full-authority caller: it also lists the four account tools (D3-1a), which answer
+      // accounts_not_enabled outside better-auth mode.
+      check((await operations.listTools()).tools.map(tool => tool.name).join(",") === "account_create,account_disable,account_get,account_list,knowledge_create_thread,project_list,project_status,project_worktrees,session_describe", "Installed operations descriptors differ.");
+      const accounts = await operations.callTool({ name: "account_list", arguments: {} });
+      check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect: null } }),
+        "Installed account operations are not gated outside better-auth mode.");
       const result = await operations.callTool({ name: "session_describe", arguments: {} });
       check(!result.isError && result.structuredContent.actor.kind === "installation" && result.structuredContent.listener === "mcp" && result.structuredContent.mode === "token", "Installed MCP operations actor differs.");
       const projects = await operations.callTool({ name: "project_list", arguments: {} });
@@ -517,6 +522,11 @@ async function main() {
   await step("operations-installed-offline-token", async () => {
     const dto = JSON.parse((await run(cliCommand, ["session", "describe", ...common], { cwd: root, env: runtimeEnv })).stdout);
     check(dto.actor.kind === "operator" && dto.listener === "offline" && dto.mode === "token", "Installed offline CLI differs.");
+    // D3-1a: the offline operator's account commands answer accounts_not_enabled in token mode, on stderr with exit 1.
+    let refused;
+    try { await exec(cliCommand, ["account", "list", ...common], { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
+    catch (error) { check(error.code === 1 && error.stdout === "", "Installed offline account list returned the wrong exit code."); refused = JSON.parse(error.stderr.trim().split("\n").at(-1)); }
+    check(refused?.error?.reason === "accounts_not_enabled" && refused.error.status === 503, "Installed offline account commands are not gated outside better-auth mode.");
   });
   await step("backup-monitor-controller-absent", async () => {
     let stopped;
