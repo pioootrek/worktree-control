@@ -511,10 +511,13 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-The MCP installation sees `account_list`, `account_get`, `account_create`
-and `account_disable` in those modes and gets the same refusal. In
-`better-auth`, MCP accepts agents only. Agents cannot see or call the
-account tools. The worker listener has no account routes.
+On `/mcp/operations` in those modes, the installation sees 18 tools.
+All eight account tools return the same refusal. They are `account_list`,
+`account_get`, `account_create`, `account_disable`, `account_enroll`,
+`account_recover`, `account_token_issue` and `account_token_revoke`.
+In `better-auth`, MCP accepts agents only. Agents see five tools and
+cannot see or call the account tools. The worker listener has no account
+routes.
 
 ## Enroll or recover a human account (integration branch)
 
@@ -563,10 +566,10 @@ Keep passwords out of command arguments and shell history.
 Use a password of 12 to 256 UTF-16 code units. Recovery ends all sessions
 for that account. It keeps existing factors by default. Choose
 `"factors": "reset"` only when you intend to remove the account's TOTP and
-passkey bindings. To use those factors again, the person must enroll them
-again after signing in. If you recover
-your own account, your session can end before the dashboard receives the
-confirmation. Sign in again with the new password.
+passkey bindings. The person can enroll new factors after signing in.
+If you recover your own account, the change ends your session before
+the controller can send the receipt. An HTTP 401 with `effect: "committed"`
+means the change was saved. Sign in again with the new password.
 
 If the last administrator loses access, the operator can recover that
 account while it is active. A disabled account stays disabled. In that

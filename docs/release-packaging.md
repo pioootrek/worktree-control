@@ -165,12 +165,21 @@ tools on MCP. The eight account and five role tools return `accounts_not_enabled
 In account mode the agent sees five tools. Calling a hidden account or role tool
 must give the same answer as calling an unknown one.
 
-Check [enrollment and recovery](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
-in both baselines. Select `better-auth` before enrolling the first human.
-Recovery must end existing sessions, preserve factors by default and allow
-the operator to reset them explicitly. A successful keyed replay returns
-the original account ID and revision. Passwords must stay out of the report,
-controller output, audit and retained results.
+Check `evidence.provider` against the [enrollment and recovery contract](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
+in both baselines.
+
+- `operatorFirst` and `lastAdmin` cover the operator enrolling the first
+  person in `better-auth` and recovering the last administrator's account.
+- `admin` and `selfRecovery` check that recovery ends the target's sessions.
+  An administrator who recovers their own account gets HTTP 401 with
+  effect `committed`. After signing in again, a keyed replay must return
+  the original account ID and revision without another password change.
+- `factors` checks that preserving TOTP keeps the challenge and explicitly
+  resetting it allows sign-in with the new password alone.
+- `quarantine` checks refusal before protected resume and upgrade, followed
+  by operator recovery and successful sign-in with the new password.
+- `leaks` must report zero matches. The harness also checks the report
+  itself for fixture passwords, enrollment names and email addresses.
 
 Check `evidence.roles` for the first admin grant, protection of the last
 admin and two concurrent grants at the same revision. Exactly one grant
