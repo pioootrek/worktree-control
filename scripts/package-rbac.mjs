@@ -1745,6 +1745,90 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   return { controlKey, controlTitle, key, body, threads };
 }
 /**
+ * D2b-2 carryover (delivery plan, release blockers): an orderly owner shutdown between the content transaction of a
+ * retained knowledge.create_thread and its completion, on the installed package. The controller runs with the trusted
+ * fixture preload (fault "shutdown-after-content"): after the thread and its created history row commit, with no
+ * transaction open on the owning connection and the key's record still `started`, it emits SIGTERM in-process to the
+ * owner's own registered handler and writes nothing. The parent sends no signal; the controller must drain and exit 0
+ * by itself. The stored outcome is one thread with one created entry by the operator, and a record that is `completed`
+ * with the original result or is not, and then reads unknown after the restart. The same key and payload on an
+ * uninstrumented restart replay the original result with the stored thread's identity, or answer outcome_unknown
+ * without a second run; never a second thread, history entry or record. The S1-3 lost confirmation is a later window.
+ */
+async function shutdownBeforeCompletionAcceptance() {
+  const projectId = firstProjectId();
+  const key = `d2b-2-shutdown-${baseline}`, body = { projectId, title: `D2b-2 shutdown thread ${baseline}`, body: "Committed before an orderly owner shutdown." };
+  const evidence = join(root, "d2b-2-shutdown.jsonl"), fault = "shutdown-after-content";
+  const write = () => socketOperation("knowledge.create_thread", body, { "Idempotency-Key": key });
+  const threads = () => observe(db => db.prepare("SELECT id FROM knowledge_threads WHERE title=? ORDER BY id").all(body.title).map(row => row.id));
+  const counts = () => observe(db => ({ threads: db.prepare("SELECT count(*) n FROM knowledge_threads").get().n, records: db.prepare("SELECT count(*) n FROM operation_idempotency").get().n }));
+  const storedThread = id => observe(db => { const row = db.prepare("SELECT * FROM knowledge_threads WHERE id=?").get(id);
+    return { id: row.id, projectId: row.project_id, title: row.title, body: row.body, revision: row.revision, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at }; });
+  let answer, stored, settled, authored;
+  await step("d2b-2-orderly-shutdown-between-content-and-completion", async () => {
+    assert.deepEqual(threads(), []); assert.deepEqual(idempotencyRecords(key), []);
+    const authority = authorityState(), history = historyWatermark(), before = counts();
+    await start(currentCli, currentRoot, { fault, idempotencyKey: key, title: body.title, evidence });
+    const child = controller;
+    answer = await write().then(reply => ({ reply }), error => ({ transport: typeof error?.code === "string" ? error.code : "failed" }));
+    const lines = await faultEvidence(evidence);
+    assert.equal(lines.length, 2, "One observation after the content COMMIT and one emitted SIGTERM.");
+    const [{ sigterm, sigint, ...observed }, { sigterm: sigtermAfter, sigint: sigintAfter, ...emitted }] = lines;
+    assert.deepEqual(observed, { fault, committed: true, record: ["started"], threads: 1, created: 1 },
+      "The thread and its created entry had committed on the owning connection while the key's record was still started.");
+    assert.deepEqual(emitted, { fault, emitted: "SIGTERM" });
+    assert(Number.isInteger(sigterm) && sigterm >= 1 && Number.isInteger(sigint) && sigint >= 1, "The owner had registered its signal handlers.");
+    assert.deepEqual({ sigterm: sigtermAfter, sigint: sigintAfter }, { sigterm: sigterm - 1, sigint: sigint - 1 },
+      "The owner's once-registered handler ran and its shutdown removed both signal handlers before the effect phase returned.");
+    await wait(() => child.exitCode !== null || child.signalCode !== null, 30_000);
+    controller = undefined; children.delete(child);
+    assert.deepEqual({ code: child.exitCode, signal: child.signalCode }, { code: 0, signal: null }, "The owner's own shutdown drained and exited cleanly; the parent sent no signal.");
+    stored = threads(); assert.equal(stored.length, 1, "Exactly the committed thread.");
+    authored = [{ id: stored[0], created_by: OPERATOR, operation: "created", principal_id: OPERATOR, authentication_method: "local_socket" }];
+    assert.deepEqual(threadProvenance(body.title), authored, "The committed thread and its single created entry are the operator's, by local_socket.");
+    assert.equal(counts().threads, before.threads + 1, "One thread in all."); assert.equal(historyWatermark().rows, history.rows + 1, "One history entry in all.");
+    settled = idempotencyRecords(key); assert.equal(settled.length, 1, "One record for the key.");
+    const [{ state, retained }] = settled;
+    assert(["completed", "unknown", "started"].includes(state), "The record is final or left for the restart repair.");
+    assert.equal(retained, state === "completed" ? 1 : 0, "Only a completed record retains a result.");
+    if (answer.reply?.status === 200) {
+      assert.equal(state, "completed", "A delivered success implies its completed record.");
+      assert.deepEqual(answer.reply.body, { thread: storedThread(stored[0]) }, "The delivered result is the stored thread.");
+    } else if (answer.reply) {
+      assert(["committed", "cleanup_unconfirmed", "unknown"].includes(answer.reply.body?.error?.effect), "A refusal after the commit never says that nothing happened.");
+    }
+    assert.deepEqual(authorityState(), authority, "The fixture and the shutdown changed no settings row, principal, credential or grant.");
+    assert.equal((await witnessPayload()).state, "confirmed", "The orderly shutdown left the confirmed witness.");
+  });
+  await step("d2b-2-restart-replays-the-original-result-or-unknown-without-a-second-run", async () => {
+    await start();
+    let recovered, replay;
+    try {
+      recovered = idempotencyRecords(key);
+      if (settled[0].state === "completed") assert.deepEqual(recovered, settled, "The restart kept the completed record: attempt, times, expiry and result.");
+      else assert.deepEqual(recovered.map(({ state, retained }) => ({ state, retained })), [{ state: "unknown", retained: 0 }], "The restart left the unfinished record unknown.");
+      const history = historyWatermark(), before = counts();
+      replay = await write();
+      if (recovered[0].state === "completed") {
+        assert.deepEqual(replay, { status: 200, body: { thread: storedThread(stored[0]) } }, "The replay is the original result with the stored thread's identity.");
+        if (answer.reply?.status === 200) assert.deepEqual(replay, answer.reply, "The replay equals the answer delivered during the shutdown.");
+      } else {
+        assert.deepEqual(replay, { status: 409, body: mutationRefusal("previous_attempt_outcome_unknown", "outcome_unknown", 409, "inspect_first", "unknown") },
+          "An unfinished record answers outcome_unknown and never runs again.");
+      }
+      assert.deepEqual(await write(), replay, "The answer repeats unchanged.");
+      assert.deepEqual(threads(), stored, "No second thread."); assert.deepEqual(threadProvenance(body.title), authored, "No new history entry or author.");
+      assert.deepEqual(counts(), before, "No thread or record anywhere."); assert.deepEqual(historyWatermark(), history, "No history anywhere.");
+      assert.deepEqual(idempotencyRecords(key), recovered, "The replays rewrote no record.");
+    } finally { await stop(); }
+    const delivered = answer.reply ? { status: answer.reply.status, error: answer.reply.body?.error ?? null } : { transport: answer.transport };
+    fenceRecovery.shutdownBeforeCompletion = { window: "thread and history committed, record started, completion not run", signal: "SIGTERM to the owner's registered handler, in-process",
+      parentSignal: false, exit: 0, delivered, recordAtExit: settled[0].state, recordAfterRestart: recovered[0].state,
+      replay: { status: replay.status, error: replay.body.error ?? null, sameThread: replay.status === 200 }, threads: 1, createdEntries: 1, duplicates: 0,
+      author: { createdBy: OPERATOR, method: "local_socket" }, witness: "confirmed" };
+  });
+}
+/**
  * S1-3: a SIGKILL of the installed offline CLI, preloaded with the fault, while it runs the token command:
  * right after the rename that publishes its first announced witness, before that directory's fsync. Which
  * statement the command had reached is not inferred; the database proves that nothing committed. The witness
@@ -2465,6 +2549,7 @@ try {
     await stop();
   });
   const retained = await preparedRecoveryAcceptance({ agentToken: currentAgentCredential.token });
+  await shutdownBeforeCompletionAcceptance();
   await step("raw-database-rollback-fence-and-protected-recovery", async () => {
     const backup = join(root, "rollback.sqlite3"); const db = new native.Database(join(data, "state.sqlite3"), { readonly: true }); try { await db.backup(backup); } finally { db.close(); }
     // S2: both S1-3 threads (the control and the committed uncertain write) with their history, as the operator wrote them.
@@ -2679,6 +2764,7 @@ try {
   for (const key of ["offline", "firstAdmin", "lastAdmin", "agent", "concurrent", "removed", "reprovisioned"]) assert(roleEvidence[key], `role evidence: ${key}`);
   assert.equal(roleEvidence.firstAdmin.lane, fresh ? "fresh" : "upgraded");
   assert(roleEvidence.scopedReads.length >= 2, "The scoped reader read the real repositories over HTTP and MCP.");
+  assert(fenceRecovery.shutdownBeforeCompletion, "D2b-2: the orderly shutdown between the content transaction and completion ran.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",

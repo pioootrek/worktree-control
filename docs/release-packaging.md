@@ -193,7 +193,19 @@ event. A replay between the socket and CLI keeps that event. API and MCP
 installation requests keep `none` in open mode and `installation_token`
 in token mode. A project role named `operator` gives no local identity.
 
-On the integration branch, both baselines also exercise interrupted writes.
+Both baselines exercise an orderly shutdown during a keyed thread write.
+Check `fenceRecovery.shutdownBeforeCompletion`. A test preload observes
+the committed thread and its creation event while the request is still
+`started` and no transaction is open. It invokes the installed controller's
+`SIGTERM` handler in process at that point. This tests shutdown ordering.
+The operating system does not deliver a signal in this test.
+
+The controller must exit with code 0. Restart it without the preload and
+repeat the same request twice. A completed record must return the original
+thread. An unfinished one must yield `previous_attempt_outcome_unknown`.
+Neither retry may add a thread, a history entry or a request record.
+
+Both baselines also exercise a later interruption during witness publication.
 The `fenceRecovery` report records an ordinary keyed write as a control,
 then a lost confirmation and a restart. The fixture observes the chosen
 idempotency record reaching `completed` in the disposable controller

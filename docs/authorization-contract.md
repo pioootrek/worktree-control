@@ -2022,9 +2022,14 @@ these rows over the real store and its content tables:
   released once. The negative control is the same shutdown whose listener
   closers only close their Node servers: it closes the store and releases the
   lock under the unsettled handler, so only the owners' explicit join of
-  accepted handlers holds them. Neither case covers the window between the
-  content transaction and completion, which the cancellation cases test
-  without the owner shutdown.
+  accepted handlers holds them. The cancellation cases exercise the interval
+  between the content transaction and completion without stopping the owner.
+- The [installed package tests](release-packaging.md) exercise owner shutdown
+  in that interval. The test invokes the installed controller's signal handler
+  after the thread and its history entry commit, while the keyed request is
+  still `started`. The controller must drain and exit cleanly. After restart,
+  the same request must replay the original result or report an unknown
+  outcome. Neither answer may create a second thread or history entry.
 - The cookie POST cases in `http-boundary-conformance.test.ts`, the request
   adapter's cases in `mcp-request-adapter.test.ts` and the CLI cases in
   `src/cli/session-describe.test.ts`.
