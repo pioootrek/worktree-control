@@ -355,6 +355,16 @@ export function isReleasedTokenResult(operationId: string, value: unknown): bool
   try { return canonicalJson(validate(value)) === canonicalJson(value); } catch { return false; }
 }
 
+/**
+ * Whether `value` is a label that `account.token_issue` accepts: absent (the
+ * default) or text that its parse admits, by the same static check. No
+ * released DTO echoes the label, so a client of the private socket (the CLI)
+ * checks it here: a request the parse refuses cannot have been answered.
+ */
+export function isAccountTokenLabel(value: unknown): boolean {
+  try { inputLabel(value); return true; } catch { return false; }
+}
+
 /** The two frozen definitions over bootstrap's ports. */
 export function createAccountTokenOperations(ports: AccountTokenOperationPorts) {
   const store = ports?.store;

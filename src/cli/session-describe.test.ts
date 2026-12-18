@@ -1762,6 +1762,12 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
     expect(revoked).toEqual({ accountId: agent, tokenId: unkeyed.tokenId, changed: true });
     expect(await run(f, ["token-revoke", agent, unkeyed.tokenId, "--idempotency-key", "r-1"])).toEqual(revoked);
     expect(await refusal(f, ["token-issue", agent, "--idempotency-key", "not a key"])).toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+    // Requests that pass the framing check but that the controller refuses: its refusal is decoded as sent, nothing is retained.
+    expect(await refusal(f, ["token-issue", agent, "--label", "  "])).toEqual(invalid("invalid_token_label"));
+    for (const key of ["", "k#1"]) {
+      expect(await refusal(f, ["token-issue", agent, "--idempotency-key", key]), JSON.stringify(key)).toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+      expect(await refusal(f, ["token-revoke", agent, unkeyed.tokenId, "--idempotency-key", key]), JSON.stringify(key)).toMatchObject({ reason: "invalid_idempotency_key", effect: "not_started" });
+    }
     expect(f.lines).toEqual([]);
     expect(seen.opened).toHaveLength(0);
     expect(await records(store)).toEqual(["i-1 operator completed", "r-1 operator completed"]);
@@ -1789,6 +1795,7 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
     const revoked = (fields: Record<string, unknown> = {}) => ({ accountId: "acc-1", tokenId: id, changed: true, ...fields });
     const at = "2030-01-01T00:00:00.000Z";
     const issue = ["token-issue", "acc-1"], keyed = [...issue, "--idempotency-key", "k"], revoke = ["token-revoke", "acc-1", id];
+    const longKey = `Az09._:-${"k".repeat(120)}`;
     const cases: ReadonlyArray<[name: string, args: string[], status: number, body: unknown]> = [
       ["a token for another account", issue, 200, issued({ accountId: "acc-2" })],
       ["a token naming another token ID", issue, 200, issued({ token: token(other) })],
@@ -1814,6 +1821,17 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
       ["an error whose status is not its category's", revoke, 500, { error: { category: "conflict", status: 409, reason: "x", retry: "none", effect: "not_started" } }],
       // A request the operation would refuse: still submitted once, and no 200 reply can answer it.
       ["an answer to a revoke of an uppercase token ID", ["token-revoke", "acc-1", id.toUpperCase()], 200, revoked()],
+      // A label the operation's parse refuses (no answer echoes it): a forged success is never trusted, its token never printed.
+      ...["", "  ", "\u0007", "Build\nbot", "\u007f", "\ud800", "a\udc00b", "x".repeat(121)].flatMap((label): Array<[string, string[], number, unknown]> => [
+        [`a token for the invalid label ${JSON.stringify(label)}`, [...issue, "--label", label], 200, issued()],
+        [`a keyed receipt for the invalid label ${JSON.stringify(label)}`, [...keyed, "--label", label], 200, receipt()],
+      ]),
+      // A key that passes the header framing but not the runner's grammar: refused before any effect, so no 200 reply answers it.
+      ...["", "k#1", "k/1", "k!", "k".repeat(129)].flatMap((key): Array<[string, string[], number, unknown]> => [
+        [`a token for the invalid key ${JSON.stringify(key)}`, [...issue, "--idempotency-key", key], 200, issued()],
+        [`a receipt for the invalid key ${JSON.stringify(key)}`, [...issue, "--idempotency-key", key], 200, receipt()],
+        [`a revoke for the invalid key ${JSON.stringify(key)}`, [...revoke, "--idempotency-key", key], 200, revoked()],
+      ]),
     ];
     for (const [name, args, status, body] of cases) {
       socket.next = { status, body };
@@ -1827,19 +1845,35 @@ describe("account token-issue and token-revoke CLI mount (D3-1c)", () => {
     const controls: ReadonlyArray<[args: string[], body: unknown]> = [
       [issue, issued()], [[...issue, "--expires-at", at], issued({ expiresAt: at })], [keyed, issued()], [keyed, receipt()],
       [[...issue, "--label", "Build bot"], issued()], [revoke, revoked()], [revoke, revoked({ changed: false })],
+      // Labels at the edge of the operation's grammar: trimmed to 1 or 120 code units, a surrogate pair.
+      [[...issue, "--label", " b "], issued()], [[...issue, "--label", `  ${"x".repeat(120)}  `], issued()], [[...keyed, "--label", "Bot \ud83d\ude00"], receipt()],
+      // A key at the edge of the runner's grammar: every allowed symbol, 128 characters.
+      [[...issue, "--idempotency-key", longKey], issued()], [[...issue, "--idempotency-key", longKey], receipt()], [[...revoke, "--idempotency-key", longKey], revoked()],
     ];
     for (const [args, body] of controls) {
       socket.next = { status: 200, body };
       const before = socket.requests;
       expect(await run(f, args), args.join(" ")).toEqual(body);
       expect(socket.requests - before).toBe(1);
-      expect(socket.keys.at(-1)).toBe(args.includes("--idempotency-key") ? "k" : undefined);
+      expect(socket.keys.at(-1)).toBe(args.includes("--idempotency-key") ? args[args.indexOf("--idempotency-key") + 1] : undefined);
       expect(socket.paths.at(-1)).toBe(`/api/operations/account.${args[0] === "token-issue" ? "token_issue" : "token_revoke"}`);
     }
     // A controller's exact refusal is decoded as it was sent.
     const stale = { category: "login_stale", status: 403, reason: "fresh_login_required", retry: "reauthenticate", effect: "not_started" };
     socket.next = { status: 403, body: { error: stale } };
     expect(await refusal(f, issue)).toEqual(stale);
+    // The controller stays authoritative for invalid input: its refusal is decoded as sent, after one request and no local check.
+    const refusals: ReadonlyArray<[args: string[], error: unknown]> = [
+      [[...issue, "--label", "  "], invalid("invalid_token_label")], [[...keyed, "--label", "x".repeat(121)], invalid("invalid_token_label")],
+      [[...issue, "--idempotency-key", ""], invalid("invalid_idempotency_key")], [[...revoke, "--idempotency-key", "k#1"], invalid("invalid_idempotency_key")],
+    ];
+    for (const [args, error] of refusals) {
+      socket.next = { status: 400, body: { error } };
+      const before = socket.requests;
+      expect(await refusal(f, args), args.join(" ")).toEqual(error);
+      expect(socket.requests - before).toBe(1);
+    }
+    expect(f.lines).toEqual([]);
     expect(seen.opened).toHaveLength(0);
   });
 

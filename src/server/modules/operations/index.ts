@@ -55,7 +55,7 @@ export {
   type AccountAdministrationStore, type AccountOperationId, type AccountOperationPorts,
 } from "./accounts";
 export {
-  ACCOUNT_TOKEN_DEFAULT_LABEL, ACCOUNT_TOKEN_LABEL_LENGTH, createAccountTokenOperations, isReleasedTokenResult, TOKEN_OPERATION_IDS,
+  ACCOUNT_TOKEN_DEFAULT_LABEL, ACCOUNT_TOKEN_LABEL_LENGTH, createAccountTokenOperations, isAccountTokenLabel, isReleasedTokenResult, TOKEN_OPERATION_IDS,
   type AccountTokenOperationPorts, type AccountTokenStore, type TokenOperationId,
 } from "./account-tokens";
 export {

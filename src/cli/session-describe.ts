@@ -13,7 +13,7 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
+  isAccountTokenLabel, isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
@@ -585,6 +585,8 @@ export function isAccountMutation(args: readonly string[]): boolean {
 
 /** A token ID as the operations release it: a lowercase UUID. */
 const TOKEN_ID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** An idempotency key the operation runner accepts (its `IDEMPOTENCY_KEY`); any other key is refused before any effect. */
+const IDEMPOTENCY_KEY_TEXT = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
  * Whether a socket reply answers exactly this token request: a DTO the
@@ -593,27 +595,35 @@ const TOKEN_ID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  * request's answer, and printing that one's token as this one's would hand
  * out a secret nobody asked for.
  *
- * - Both: the requested account and a token ID in the released grammar.
+ * - Both: the requested account and a token ID in the released grammar; a
+ *   key, when one was sent, in the runner's grammar.
  * - `account.token_revoke`: the requested token ID, as sent.
- * - `account.token_issue`: the requested expiry, as sent (`null` when none
- *   was given), never compared with the clock: a retained receipt may name an
- *   instant that has passed since. With a token, the token is exactly
- *   `wts_<tokenId>_<64 lowercase hex>` of the answered token ID. Without one,
- *   the answer is a receipt, which only a keyed replay releases: unkeyed, it
- *   is never accepted, since the issued token is then lost.
+ * - `account.token_issue`: a label the operation accepts (absent, or one its
+ *   parse admits: `isAccountTokenLabel`; no answer echoes it); the requested
+ *   expiry, as sent (`null` when none was given), never compared with the
+ *   clock: a retained receipt may name an instant that has passed since. With
+ *   a token, the token is exactly `wts_<tokenId>_<64 lowercase hex>` of the
+ *   answered token ID. Without one, the answer is a receipt, which only a
+ *   keyed replay releases: unkeyed, it is never accepted, since the issued
+ *   token is then lost.
  *
- * A refusal is decoded separately and before this, so the mode and
- * invalid-input refusals keep their precedence.
+ * The request values are compared as sent, and the ones no answer echoes (the
+ * label, the key) are checked with the operation's and the runner's own
+ * rules: on any request they would refuse, no 200 reply can match. A refusal
+ * is decoded separately and before this, so the mode and invalid-input
+ * refusals keep their precedence and nothing is refused early.
  */
-function answersTokenRequest(operation: TokenMutationId, input: Record<string, unknown>, keyed: boolean, value: unknown): boolean {
+function answersTokenRequest(operation: TokenMutationId, input: Record<string, unknown>, key: string | undefined, value: unknown): boolean {
   if (!isReleasedTokenResult(operation, value)) return false;
+  if (key !== undefined && !IDEMPOTENCY_KEY_TEXT.test(key)) return false;
   const answer = value as Record<string, unknown>;
   const tokenId = answer.tokenId;
   if (answer.accountId !== input.accountId || typeof tokenId !== "string" || !TOKEN_ID_TEXT.test(tokenId)) return false;
   if (operation === "account.token_revoke") return tokenId === input.tokenId && typeof answer.changed === "boolean";
+  if (!isAccountTokenLabel(input.label)) return false;
   if (answer.expiresAt !== (input.expiresAt === undefined ? null : input.expiresAt)) return false;
   const token = Object.getOwnPropertyDescriptor(answer, "token");
-  if (!token) return keyed;
+  if (!token) return key !== undefined;
   // The token ID matched the UUID grammar above, so it holds no pattern syntax.
   return typeof token.value === "string" && new RegExp(`^wts_${tokenId}_[0-9a-f]{64}$`).test(token.value);
 }
@@ -641,9 +651,9 @@ export async function runAccountCommand(args: string[], output: ThreadsCreateOut
   const paths = resolveAppPaths(command.dataDir, command.stateDir);
   const { operation, input } = command;
   if (operation === "account.token_issue" || operation === "account.token_revoke") {
-    const keyed = command.idempotencyKey !== undefined;
-    const success: Validator = value => answersTokenRequest(operation, input, keyed, value);
-    await runLockFirstMutation({ operation, input, key: command.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    const key = command.idempotencyKey;
+    const success: Validator = value => answersTokenRequest(operation, input, key, value);
+    await runLockFirstMutation({ operation, input, key, success }, paths, output, socketTimeoutMs);
     return;
   }
   const success: Validator = value => isReleasedAccountResult(operation, value);
