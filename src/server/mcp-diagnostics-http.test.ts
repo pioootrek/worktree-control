@@ -31,20 +31,17 @@ async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin
   const authentication = new AuthenticationService(store);
   let identityNow = Date.now();
   const identity = new IdentityService(store, () => new Date(identityNow).toISOString(), undefined, undefined, authentication);
-  const ownerToken = identity.bootstrapOwnerSession().token;
-  const owner = identity.authenticateBearer(ownerToken);
-  const agent = identity.createAgent(owner);
-  const issuedAgent = identity.issueAgentToken({ principalId: agent.id, label: "test reader" }, owner);
-  // The worker issuance API belongs to a later workflow; populate a valid persisted worker credential.
-  const worker = { id: "test-worker", kind: "worker" as const, status: "active" as const };
-  store.savePrincipal(worker, owner.principalId);
-  const agentRecord = store.getCredentialForAuthentication(issuedAgent.credential.id)!;
-  const workerCredentialId = randomUUID();
-  const workerToken = `wts_${workerCredentialId}_${randomBytes(32).toString("hex")}`;
-  store.saveCredential({ ...agentRecord, id: workerCredentialId, principalId: worker.id, kind: "worker_token", tokenPrefix: `wts_${workerCredentialId}`,
-    verifierHash: createHash("sha256").update(workerToken).digest("hex"),
-  }, owner.principalId);
-  const agentToken = issuedAgent.token;
+  // No owner exists any more (D3-1a). The agent and worker are test setup written through the store,
+  // each with a valid persisted credential; their issuance APIs are not under test here.
+  const credential = (principalId: string, kind: "agent_token" | "worker_token", expiresAt: string | null = null) => {
+    const id = randomUUID(), token = `wts_${id}_${randomBytes(32).toString("hex")}`;
+    store.saveCredential({ id, principalId, kind, label: "test", tokenPrefix: `wts_${id}`, verifierHash: createHash("sha256").update(token).digest("hex"),
+      status: "active", expiresAt, createdAt: new Date(identityNow).toISOString(), revokedAt: null, lastUsedAt: null }, "test");
+    return { id, token };
+  };
+  store.savePrincipal({ id: "test-agent", kind: "agent", status: "active" }, "test");
+  store.savePrincipal({ id: "test-worker", kind: "worker", status: "active" }, "test");
+  const agentToken = credential("test-agent", "agent_token").token, workerToken = credential("test-worker", "worker_token").token;
   const waits = { waiters: 2, waiterTimers: 2, targets: 1, samplerTimers: 1 };
   const service = { remoteVerificationEnabled: () => false, statusWaitDiagnostics: (sessionKey?: string) => sessionKey ? { waiters: 1, waiterTimers: 1 } : waits } as unknown as ControlService;
   const mcp = createMcpControllerServer({ service, identity, authentication, accessToken: "mcp-pairing", port: 0 });
@@ -67,11 +64,15 @@ async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin
       requestInit: { headers: { Authorization: `Bearer ${installationToken}` } },
     }));
   };
-  return { get, read, readCount: () => reads, advanceTime: (ms: number) => { identityNow += ms; }, connect, authentication, identity, store, owner, ownerToken, agentToken, workerToken, installationToken, base };
+  const agentCredential = (expiresAt: string | null = null) => credential("test-agent", "agent_token", expiresAt);
+  return { get, read, readCount: () => reads, advanceTime: (ms: number) => { identityNow += ms; }, now: () => identityNow, connect, authentication, identity, store, agentCredential, agentToken, workerToken, installationToken, base };
 }
 
-describe("owner MCP diagnostics HTTP read", () => {
-  it("returns the same bounded read as the owner CLI for installation and owner-session authority", async () => {
+/** A well-formed bearer in the shape of a retired owner session; owner sessions no longer authenticate (D3-1a). */
+const RETIRED_OWNER_SESSION = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
+
+describe("MCP diagnostics HTTP read", () => {
+  it("returns the same bounded read as the operator CLI for installation authority", async () => {
     const f = await fixture();
     await f.connect();
     await expect.poll(async () => {
@@ -79,7 +80,7 @@ describe("owner MCP diagnostics HTTP read", () => {
       return { logicalSessions: snapshot.logicalSessions, sseResponses: snapshot.sseResponses };
     }).toEqual({ logicalSessions: 1, sseResponses: 1 });
     const cli = await mcpDiagnosticsAdminHandler(f.read)({ command: "mcp-diagnostics" }) as McpDiagnosticsResponse;
-    for (const headers of <Record<string, string>[]>[{ Authorization: `Bearer ${f.ownerToken}` }, { Authorization: `Bearer ${f.installationToken}` }, { "X-Worktree-Control-Token": f.installationToken }]) {
+    for (const headers of <Record<string, string>[]>[{ Authorization: `Bearer ${f.installationToken}` }, { "X-Worktree-Control-Token": f.installationToken }]) {
       const response = await f.get(headers);
       expect(response.status).toBe(200);
       expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -99,33 +100,35 @@ describe("owner MCP diagnostics HTTP read", () => {
   });
   it("rejects missing, invalid, expired, revoked and rotated credentials with 401", async () => {
     const f = await fixture();
-    for (const headers of <Record<string, string>[]>[{}, { Authorization: "Bearer invalid" }, { "X-Worktree-Control-Token": "pairing" }]) expect((await f.get(headers)).status).toBe(401);
-    const expiring = f.identity.renewOwnerSession({ sessionLifetimeSeconds: 300 }, f.owner);
+    for (const headers of <Record<string, string>[]>[{}, { Authorization: "Bearer invalid" }, { "X-Worktree-Control-Token": "pairing" }, { Authorization: `Bearer ${RETIRED_OWNER_SESSION}` }]) {
+      expect((await f.get(headers)).status).toBe(401);
+    }
+    const expiring = f.agentCredential(new Date(f.now() + 300_000).toISOString());
     f.advanceTime(300_000);
     expect((await f.get({ Authorization: `Bearer ${expiring.token}` })).status).toBe(401);
-    const revoked = f.identity.renewOwnerSession({}, f.owner);
-    f.identity.revokeCredential(revoked.credential.id, f.owner);
+    const revoked = f.agentCredential();
+    expect(f.store.revokeCredential(revoked.id, new Date(f.now()).toISOString(), "test")).toBe(true);
     expect((await f.get({ Authorization: `Bearer ${revoked.token}` })).status).toBe(401);
     f.authentication.rotateToken("test");
     expect((await f.get({ Authorization: `Bearer ${f.installationToken}` })).status).toBe(401);
     expect(f.readCount()).toBe(0);
   });
-  it("preserves legacy dashboard pairing and owner sessions", async () => {
+  it("preserves legacy dashboard pairing and refuses a retired owner session", async () => {
     const f = await fixture("legacy");
     expect((await f.get({ "X-Worktree-Control-Token": "pairing" })).status).toBe(200);
     expect((await f.get({ "X-Worktree-Switcher-Token": "pairing" })).status).toBe(200);
-    expect((await f.get({ Authorization: `Bearer ${f.ownerToken}` })).status).toBe(200);
+    expect((await f.get({ Authorization: `Bearer ${RETIRED_OWNER_SESSION}` })).status).toBe(401);
     expect((await f.get({ Authorization: `Bearer ${f.installationToken}` })).status).toBe(401);
   });
   it("preserves open mode anonymous installation authority, ignoring every bearer", async () => {
     const f = await fixture("open");
-    for (const headers of <Record<string, string>[]>[{}, { Authorization: "Bearer invalid" }, { Authorization: `Bearer ${f.agentToken}` }, { Authorization: `Bearer ${f.workerToken}` }]) {
+    for (const headers of <Record<string, string>[]>[{}, { Authorization: "Bearer invalid" }, { Authorization: `Bearer ${RETIRED_OWNER_SESSION}` }, { Authorization: `Bearer ${f.agentToken}` }, { Authorization: `Bearer ${f.workerToken}` }]) {
       expect((await f.get(headers)).status).toBe(200);
     }
   });
   it("checks same origin and GET-only method without reading request bodies", async () => {
     const f = await fixture("token", "https://controller.example.test");
-    const headers = { Authorization: `Bearer ${f.ownerToken}` };
+    const headers = { Authorization: `Bearer ${f.installationToken}` };
     expect((await f.get({ ...headers, Origin: "https://foreign.example.test" })).status).toBe(403);
     expect(f.readCount()).toBe(0);
     expect((await f.get({ ...headers, Origin: "https://controller.example.test" })).status).toBe(200);

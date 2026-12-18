@@ -1062,15 +1062,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.identity.getPrincipal(id);
   }
 
-  getOwnerPrincipal(): Principal | null {
-    return this.identity.getOwnerPrincipal();
-  }
-
-  ownerPrincipals(): Principal[] { return this.identity.ownerPrincipals(); }
-  createFirstOwnerPrincipal(principal: Principal, actor: string): boolean {
-    return this.identity.createFirstOwnerPrincipal(principal, actor);
-  }
-
   hasAuthenticationProviderData(): boolean {
     return Boolean(this.database.prepare(`SELECT 1 WHERE
       EXISTS(SELECT 1 FROM authentication_provider_subjects) OR
@@ -1092,10 +1083,6 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
 
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void {
     this.identity.saveCredential(credential, actor);
-  }
-
-  createFirstOwner(principal: Principal, credential: CredentialAuthenticationRecord, actor: string): boolean {
-    return this.identity.createFirstOwner(principal, credential, actor);
   }
 
   listPrincipalCredentials(principalId: string): PrincipalCredential[] {

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { fstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -102,11 +103,42 @@ export function sandboxEnvironment(environment: Readonly<Record<string, string |
   return result;
 }
 
+/** Refuses unless both sandbox directories exist and are empty: no database, lock or state yet. */
+function assertFreshSandboxDirectories(paths: AppPaths): void {
+  for (const directory of [paths.dataDirectory, paths.stateDirectory]) {
+    if (!existsSync(directory) || readdirSync(directory).length > 0) {
+      throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+    }
+  }
+  if (existsSync(paths.databasePath)) throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+}
+
+/**
+ * The one agent account of a fresh sandbox. No legacy command creates agents
+ * any more, and the shared `account.create` exists only in better-auth, so
+ * this private step writes the principal through the store's own writer. It
+ * runs only here, on a database this call has just created in empty sandbox
+ * directories, when the store holds nothing but the installation authority:
+ * it is not an account administration path and never runs on an existing
+ * installation.
+ */
+function createFreshSandboxAgent(store: SqliteStateStore): string {
+  const existing = store.listPrincipals();
+  if (existing.some(principal => principal.kind !== "installation")) {
+    throw new Error("The sandbox prepares only a fresh installation in its own empty directories.");
+  }
+  const id = randomUUID();
+  store.savePrincipal({ id, kind: "agent", status: "active" }, SANDBOX_ACTOR);
+  return id;
+}
+
 /**
  * Offline, under the controller lock of the fresh directories: the token-mode installation token,
- * one Knowledge project and one agent with a scoped grant. Nothing here can reach another installation.
+ * one Knowledge project and one agent with a scoped grant. Nothing here can reach another
+ * installation, and it refuses any directory that already holds a database or other files.
  */
 export function prepareSandboxInstallation(paths: AppPaths, options: Pick<SandboxOptions, "projectName" | "permissions">) {
+  assertFreshSandboxDirectories(paths);
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
@@ -115,14 +147,14 @@ export function prepareSandboxInstallation(paths: AppPaths, options: Pick<Sandbo
     const { result } = executeAuthenticationCommand(authentication, { command: "token generate" }, SANDBOX_ACTOR);
     const installationToken = (result as IssuedInstallationToken).token;
     const { identity, actor } = authenticateOfflineActor(store, installationToken);
+    const agentId = createFreshSandboxAgent(store);
     const project = identity.createKnowledgeProject({ name: options.projectName }, actor);
-    const agent = identity.createAgent(actor);
-    identity.setKnowledgeGrant({ principalId: agent.id, projectId: project.id, permissions: options.permissions }, actor);
-    const issued = identity.issueAgentToken({ principalId: agent.id, label: "sandbox" }, actor);
+    identity.setKnowledgeGrant({ principalId: agentId, projectId: project.id, permissions: options.permissions }, actor);
+    const issued = identity.issueAgentToken({ principalId: agentId, label: "sandbox" }, actor);
     return {
       installationToken,
       project: { id: project.id, name: project.name },
-      agent: { principalId: agent.id, token: issued.token, permissions: [...options.permissions] },
+      agent: { principalId: agentId, token: issued.token, permissions: [...options.permissions] },
     };
   } finally {
     store?.close();

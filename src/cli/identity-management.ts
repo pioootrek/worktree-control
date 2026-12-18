@@ -5,8 +5,8 @@ import {
 } from "../shared/contracts/runtime-access";
 import type { AppPaths } from "../server/paths";
 import { acquireControllerLock } from "../server/controller-lock";
-import { requestAdminSocket } from "../server/admin-socket";
-import { IdentityService, type KnowledgePermission } from "../server/modules/identity";
+import { AuthenticationService } from "../server/modules/authentication";
+import type { KnowledgePermission } from "../server/modules/identity";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { cliCredential, OWNER_CREDENTIAL_REQUIRED, OWNER_CREDENTIAL_VARIABLES } from "./credentials";
 import { authenticateOfflineActor } from "./offline-actor";
@@ -21,9 +21,14 @@ const KNOWLEDGE_PERMISSIONS = new Set<KnowledgePermission>([
   "knowledge:read", "knowledge:write", "knowledge:approve", "knowledge:export", "knowledge:import",
   "attachments:read", "attachments:write",
 ]);
+/**
+ * The legacy identity commands that remain until their families move to the
+ * shared operations. The owner commands (bootstrap, recovery, renewal) and the
+ * agent create, list, revoke and token-list commands were removed (D3-1a):
+ * accounts are administered with `account` commands in better-auth.
+ */
 const AVAILABLE_COMMANDS = [
-  "bootstrap-owner", "recover-owner", "renew-owner", "create-agent", "list-agents", "revoke-agent",
-  "issue-agent-token", "list-agent-tokens", "revoke-token", "create-knowledge-project",
+  "issue-agent-token", "revoke-token", "create-knowledge-project",
   "grant-knowledge", "list-knowledge-grants", "revoke-knowledge-grant",
   "set-knowledge-role", "list-knowledge-roles", "revoke-knowledge-role",
   "set-runtime-delegation", "revoke-runtime-delegation", "list-runtime-access",
@@ -96,20 +101,20 @@ function requiredOption(args: string[], name: string): string {
 }
 
 /**
- * An owner session, or in token mode the installation token, administers identity. Absence is
- * resolved by the active mode: open mode administers as the anonymous installation authority.
+ * In token mode the installation token administers identity. Absence is resolved by the active
+ * mode: open mode administers as the anonymous installation authority and ignores any credential.
  */
 function administratorToken(dependencies: IdentityCommandDependencies): string | undefined {
   return cliCredential(dependencies.environment ?? process.env, OWNER_CREDENTIAL_VARIABLES);
 }
 
-function sessionInput(args: string[]) {
-  const lifetimeValue = option(args, "--lifetime-seconds");
-  return {
-    label: option(args, "--label"),
-    sessionLifetimeSeconds: lifetimeValue === undefined ? undefined : Number(lifetimeValue),
-  };
-}
+/**
+ * Better-auth has no installation authority and no owner session, so these
+ * legacy commands have no actor there. They are refused before any endpoint,
+ * socket, lock or database is touched: never downgraded to another listener
+ * or to the local operator.
+ */
+export const LEGACY_IDENTITY_UNAVAILABLE = "Legacy identity commands are unavailable in better-auth mode. Use the account commands of the shared operations.";
 
 function permissions(args: string[]): KnowledgePermission[] {
   const values = requiredOption(args, "--permissions").split(",").map((value) => value.trim()).filter(Boolean);
@@ -142,13 +147,6 @@ function administrationPayload(args: string[]): Record<string, unknown> {
     case "revoke-knowledge-role":
     case "list-knowledge-roles":
       return { action, ...roleInput(args) };
-    case "renew-owner":
-      return { action, ...sessionInput(args) };
-    case "create-agent":
-    case "list-agents":
-      return { action };
-    case "revoke-agent":
-    case "list-agent-tokens":
     case "list-knowledge-grants":
       return { action, principalId: requiredOption(args, "--principal-id") };
     case "issue-agent-token":
@@ -190,7 +188,7 @@ function processExists(pid: number): boolean {
 }
 
 async function runThroughController(
-  args: string[],
+  payload: Record<string, unknown>,
   endpoint: string,
   dependencies: IdentityCommandDependencies,
   write: (line: string) => void,
@@ -199,31 +197,11 @@ async function runThroughController(
   const response = await fetch(`${endpoint.replace(/\/$/, "")}/api/identity/admin`, {
     method: "POST",
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json" },
-    body: JSON.stringify(administrationPayload(args)),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(15_000),
   });
   const body = await response.json() as { error?: string } & Record<string, unknown>;
   if (response.status === 401 && !token) throw new Error(OWNER_CREDENTIAL_REQUIRED);
-  if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
-  write(JSON.stringify(body, null, 2));
-}
-
-async function bootstrapThroughController(
-  args: string[],
-  endpoint: string,
-  accessUrl: string,
-  write: (line: string) => void,
-): Promise<void> {
-  const parsed = new URL(accessUrl);
-  const token = new URLSearchParams(parsed.hash.slice(1)).get("token");
-  if (!token) throw new Error("The running controller access record has no pairing token.");
-  const response = await fetch(`${endpoint.replace(/\/$/, "")}/api/identity/bootstrap`, {
-    method: "POST",
-    headers: { "X-Worktree-Control-Token": token, "Content-Type": "application/json" },
-    body: JSON.stringify(sessionInput(args)),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = await response.json() as { error?: string } & Record<string, unknown>;
   if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
   write(JSON.stringify(body, null, 2));
 }
@@ -240,36 +218,21 @@ export async function runIdentityCommand(
   const write = dependencies.write ?? console.log;
   // Reject malformed options before touching a service endpoint, lock or database.
   const runtime = Object.hasOwn(RUNTIME_OPTIONS, action) ? runtimeInput(args) : undefined;
+  const payload = administrationPayload(args);
   const access = readServiceAccess(paths.serviceAccessPath);
   if (access && processExists(access.pid)) {
-    if (action === "bootstrap-owner") {
-      await bootstrapThroughController(args, localDashboardEndpoint(access), access.accessUrl, write);
-      return;
-    }
-    if (action !== "recover-owner") {
-      if (access.authenticationMode === "better-auth") {
-        const token = administratorToken(dependencies);
-        if (!token) throw new Error(OWNER_CREDENTIAL_REQUIRED);
-        const result = await requestAdminSocket(paths.adminSocketPath, { command: "identity-admin", token, input: administrationPayload(args) });
-        write(JSON.stringify(result, null, 2)); return;
-      }
-      await runThroughController(args, localDashboardEndpoint(access), dependencies, write);
-      return;
-    }
+    if (access.authenticationMode === "better-auth") throw new Error(LEGACY_IDENTITY_UNAVAILABLE);
+    await runThroughController(payload, localDashboardEndpoint(access), dependencies, write);
+    return;
   }
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
     store = SqliteStateStore.open(paths.databasePath, lock);
-    const service = new IdentityService(store);
-    if (action === "bootstrap-owner" || action === "recover-owner") {
-      const result = action === "bootstrap-owner"
-        ? service.bootstrapOwnerSession(sessionInput(args))
-        : service.recoverOwnerSession(sessionInput(args));
-      write(JSON.stringify(result, null, 2));
-      return;
+    // The persisted mode decides offline too: holding the lock is no authority.
+    if (new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline").mode() === "better-auth") {
+      throw new Error(LEGACY_IDENTITY_UNAVAILABLE);
     }
-
     const { identity, actor } = authenticateOfflineActor(store, administratorToken(dependencies), OWNER_CREDENTIAL_REQUIRED);
     let result: unknown;
     switch (action) {
@@ -297,27 +260,12 @@ export async function runIdentityCommand(
       case "list-knowledge-roles":
         result = { roles: identity.listKnowledgeRoles(roleInput(args), actor) };
         break;
-      case "create-agent":
-        result = { principal: identity.createAgent(actor) };
-        break;
-      case "renew-owner":
-        result = identity.renewOwnerSession(sessionInput(args), actor);
-        break;
-      case "list-agents":
-        result = { principals: identity.listAgents(actor) };
-        break;
-      case "revoke-agent":
-        result = { principal: identity.revokeAgent(requiredOption(args, "--principal-id"), actor) };
-        break;
       case "issue-agent-token":
         result = identity.issueAgentToken({
           principalId: requiredOption(args, "--principal-id"),
           label: requiredOption(args, "--label"),
           expiresAt: option(args, "--expires-at"),
         }, actor);
-        break;
-      case "list-agent-tokens":
-        result = { credentials: identity.listAgentCredentials(requiredOption(args, "--principal-id"), actor) };
         break;
       case "revoke-token":
         identity.revokeCredential(requiredOption(args, "--credential-id"), actor);

@@ -183,15 +183,15 @@ describe("controller access boundary", () => {
     expect(dashboard).not.toHaveBeenCalled();
   });
 
-  it("executes owner-authorized identity revocation through the running controller", async () => {
+  it("dispatches a retained identity action with the authenticated actor through the running controller", async () => {
     const actor = {
-      principalId: "owner-1", principalKind: "owner" as const,
-      credentialId: "owner-session", authenticationMethod: "owner_session" as const,
+      principalId: "agent-1", principalKind: "agent" as const,
+      credentialId: "agent-credential", authenticationMethod: "agent_token" as const,
     };
     const revokeCredential = vi.fn();
     const identity = {
       authenticateBearer: vi.fn((token: string) => {
-        if (token !== "owner-token") throw new Error("invalid credential");
+        if (token !== "scoped-token") throw new Error("invalid credential");
         return actor;
       }),
       revokeCredential,
@@ -200,49 +200,66 @@ describe("controller access boundary", () => {
 
     const response = await fetch(`${base}/api/identity/admin`, {
       method: "POST",
-      headers: { Authorization: "Bearer owner-token", "Content-Type": "application/json" },
+      headers: { Authorization: "Bearer scoped-token", "Content-Type": "application/json" },
       body: JSON.stringify({ action: "revoke-token", credentialId: "agent-token" }),
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ revoked: true });
+    // The service, not the transport, decides whether this actor may revoke.
     expect(revokeCredential).toHaveBeenCalledWith("agent-token", actor);
   });
 
-  it("bootstraps the first owner through authenticated controller access", async () => {
-    const bootstrapOwnerSession = vi.fn(() => ({ principalId: "owner-1", token: "owner-token" }));
-    const { base } = await fixture({ identity: { bootstrapOwnerSession } as unknown as IdentityService });
+  it("has no owner bootstrap endpoint and no owner or old agent administration actions", async () => {
+    const actor = {
+      principalId: "agent-1", principalKind: "agent" as const,
+      credentialId: "agent-credential", authenticationMethod: "agent_token" as const,
+    };
+    const removed = {
+      bootstrapOwnerSession: vi.fn(), recoverOwnerSession: vi.fn(), renewOwnerSession: vi.fn(), createFirstOwnerPrincipal: vi.fn(),
+      createAgent: vi.fn(), listAgents: vi.fn(), revokeAgent: vi.fn(), listAgentCredentials: vi.fn(),
+    };
+    const identity = {
+      authenticateBearer: vi.fn((token: string) => {
+        if (token !== "scoped-token") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+        return actor;
+      }),
+      ...removed,
+    } as unknown as IdentityService;
+    const { base } = await fixture({ identity });
 
+    // Without runtime authentication: refused as before.
     expect((await fetch(`${base}/api/identity/bootstrap`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     })).status).toBe(401);
-    const response = await fetch(`${base}/api/identity/bootstrap`, {
+    // With the legacy pairing token, which once bootstrapped an owner: an unknown endpoint.
+    const bootstrap = await fetch(`${base}/api/identity/bootstrap`, {
       method: "POST",
       headers: { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" },
       body: JSON.stringify({ label: "First owner", sessionLifetimeSeconds: 300 }),
     });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ principalId: "owner-1", token: "owner-token" });
-    expect(bootstrapOwnerSession).toHaveBeenCalledWith({ label: "First owner", sessionLifetimeSeconds: 300 });
-  });
+    expect(bootstrap.status).toBe(404);
+    expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
 
-  it("reports a repeated owner bootstrap as a conflict", async () => {
-    const bootstrapOwnerSession = vi.fn(() => {
-      throw new IdentityError("owner_already_initialized", "Właściciel został już zainicjalizowany.");
-    });
-    const { base } = await fixture({ identity: { bootstrapOwnerSession } as unknown as IdentityService });
-
-    const response = await fetch(`${base}/api/identity/bootstrap`, {
+    for (const body of [
+      { action: "renew-owner" }, { action: "renew-owner", label: "Rotated", sessionLifetimeSeconds: 300 },
+      { action: "create-agent" }, { action: "list-agents" },
+      { action: "revoke-agent", principalId: "agent-2" }, { action: "list-agent-tokens", principalId: "agent-2" },
+    ]) {
+      const response = await fetch(`${base}/api/identity/admin`, {
+        method: "POST",
+        headers: { Authorization: "Bearer scoped-token", "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status, body.action).toBe(400);
+    }
+    // A credential the service refuses, such as a retired owner session, reaches no action.
+    const refused = await fetch(`${base}/api/identity/admin`, {
       method: "POST",
-      headers: { "Accept-Language": "en", "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" },
-      body: "{}",
+      headers: { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "revoke-token", credentialId: "agent-token" }),
     });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({
-      code: "owner_already_initialized",
-      error: "The owner has already been initialized.",
-    });
+    expect(refused.status).toBe(401);
+    for (const spy of Object.values(removed)) expect(spy).not.toHaveBeenCalled();
   });
 
   it("requires the event token in a header and rejects cross-origin event reads", async () => {

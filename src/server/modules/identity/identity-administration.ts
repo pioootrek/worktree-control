@@ -22,12 +22,20 @@ function optionalString(record: JsonRecord, key: string, max: number): string | 
   return value;
 }
 
+/**
+ * The legacy identity administration actions that remain until their
+ * families move to the shared operations: token issue and revoke (D3-1c),
+ * Knowledge projects, grants and roles (D3-1b), and the runtime delegation
+ * actions, which every caller is now refused. Owner renewal and the agent
+ * create, list, revoke and token-list actions were replaced by the account
+ * operations (D3-1a) and are unknown actions here.
+ */
 export function identityAdministration(
   service: IdentityService,
   actor: AuthenticatedPrincipal,
   value: unknown,
 ): unknown {
-  const record = strictRecord(value, ["action", "principalId", "credentialId", "projectId", "label", "expiresAt", "name", "permissions", "sessionLifetimeSeconds", "role", "expectedRevision", "actions", "projects"]);
+  const record = strictRecord(value, ["action", "principalId", "credentialId", "projectId", "label", "expiresAt", "name", "permissions", "role", "expectedRevision", "actions", "projects"]);
   const action = requiredString(record, "action", 80);
   // Runtime administration validates its own strict schemas and requires a current owner session.
   const runtimeInput = () => Object.fromEntries(Object.entries(record).filter(([key]) => key !== "action"));
@@ -49,28 +57,12 @@ export function identityAdministration(
       if (action === "list-knowledge-roles") return { roles: service.listKnowledgeRoles(input, actor) };
       return { binding: action === "set-knowledge-role" ? service.setKnowledgeRole(input, actor) : service.revokeKnowledgeRole(input, actor) };
     }
-    case "renew-owner": {
-      const lifetime = record.sessionLifetimeSeconds;
-      if (lifetime !== undefined && typeof lifetime !== "number") throw new Error("Nieprawidłowe pole sessionLifetimeSeconds.");
-      return service.renewOwnerSession({
-        label: optionalString(record, "label", 120),
-        sessionLifetimeSeconds: lifetime,
-      }, actor);
-    }
-    case "create-agent":
-      return { principal: service.createAgent(actor) };
-    case "list-agents":
-      return { principals: service.listAgents(actor) };
-    case "revoke-agent":
-      return { principal: service.revokeAgent(requiredString(record, "principalId", 160), actor) };
     case "issue-agent-token":
       return service.issueAgentToken({
         principalId: requiredString(record, "principalId", 160),
         label: requiredString(record, "label", 120),
         expiresAt: optionalString(record, "expiresAt", 40),
       }, actor);
-    case "list-agent-tokens":
-      return { credentials: service.listAgentCredentials(requiredString(record, "principalId", 160), actor) };
     case "revoke-token":
       service.revokeCredential(requiredString(record, "credentialId", 160), actor);
       return { revoked: true };

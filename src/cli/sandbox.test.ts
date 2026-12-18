@@ -238,9 +238,38 @@ describe("sandbox installation", () => {
       const grants = owner.identity.listKnowledgeGrants(installation.agent.principalId, owner.actor);
       expect(grants.map(grant => [grant.projectId, grant.permissions])).toEqual([[installation.project.id, ["knowledge:read"]]]);
       expect(authenticateOfflineActor(store, installation.agent.token).actor.principalId).toBe(installation.agent.principalId);
+      // Exactly the installation authority and the one sandbox agent; no other account or owner.
+      expect(store.listPrincipals().map(principal => principal.kind).sort()).toEqual(["agent", "installation"]);
+      expect(() => owner.identity.requireOwnerSession(authenticateOfflineActor(store, installation.agent.token).actor)).toThrow();
     } finally {
       store.close();
     }
+  });
+
+  it("refuses an existing database or a directory that already holds files, before taking the lock or writing", () => {
+    const root = temporary("worktree-control-sandbox-existing-");
+    mkdirSync(join(root, "data"), { mode: 0o700 });
+    mkdirSync(join(root, "state"), { mode: 0o700 });
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state"), { environment: {} });
+    prepareSandboxInstallation(paths, { projectName: "First", permissions: ["knowledge:read"] });
+    const before = readFileSync(paths.databasePath);
+    // A second preparation of the same, now existing, installation.
+    expect(() => prepareSandboxInstallation(paths, { projectName: "Again", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(readFileSync(paths.databasePath).equals(before)).toBe(true);
+    expect(existsSync(paths.controllerLockPath)).toBe(false);
+
+    // A user-selected directory that is not empty, and one that does not exist.
+    const other = temporary("worktree-control-sandbox-occupied-");
+    mkdirSync(join(other, "data"), { mode: 0o700 });
+    mkdirSync(join(other, "state"), { mode: 0o700 });
+    writeFileSync(join(other, "data", "unrelated"), "keep");
+    const occupied = resolveAppPaths(join(other, "data"), join(other, "state"), { environment: {} });
+    expect(() => prepareSandboxInstallation(occupied, { projectName: "Occupied", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(readdirSync(join(other, "data"))).toEqual(["unrelated"]);
+    expect(readdirSync(join(other, "state"))).toEqual([]);
+    const missing = resolveAppPaths(join(other, "absent-data"), join(other, "absent-state"), { environment: {} });
+    expect(() => prepareSandboxInstallation(missing, { projectName: "Missing", permissions: ["knowledge:read"] })).toThrow("fresh installation");
+    expect(existsSync(join(other, "absent-data"))).toBe(false);
   });
 });
 

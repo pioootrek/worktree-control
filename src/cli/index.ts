@@ -3,7 +3,6 @@ import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutati
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
-import { createProtectedIdentityAdministration } from "../server/bootstrap/identity-administration";
 import { projectAdminHandler } from "../server/bootstrap/project-administration";
 import { TEST_RUN_ADMIN_COMMAND, testRunAdminHandler } from "../server/bootstrap/test-run-administration";
 import { TestRunAdministration } from "../server/modules/verification";
@@ -549,7 +548,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       },
     });
     const backupHandler = backupAdminHandler(backups, restores, userSchedules);
-    const identityHandler = createProtectedIdentityAdministration(store, () => maintenance);
     const mcpDiagnosticsHandler = mcpDiagnosticsAdminHandler(readMcpDiagnostics);
     const projectHandler = projectAdminHandler({
       service,
@@ -568,7 +566,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       if (body && typeof body === "object" && "command" in body && body.command === "project") return projectHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === TEST_RUN_ADMIN_COMMAND) return testRunHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
-      if (body && typeof body === "object" && "command" in body && body.command === "identity-admin") return identityHandler(body);
       if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor" || body.command === "user-export-recovery")) return backupHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "mcp-diagnostics") {
         return mcpDiagnosticsHandler(body);

@@ -34,6 +34,24 @@ describe("admin socket", () => {
     expect(reply).toMatchObject({ status: 400, body: { code: "invalid_input" } });
     expect(dispatched).toBe(false);
   });
+  it("refuses the removed owner-only identity-admin command before any handler, whatever its credential or shape", async () => {
+    const root = directory(), path = join(root, "state", "admin.sock");
+    const seen: unknown[] = [];
+    const admin = await listenAdminSocket(path, (body) => { seen.push(body); return { ok: true }; });
+    cleanups.push(() => admin.close());
+    for (const body of [
+      { command: "identity-admin", token: `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`, input: { action: "create-agent" } },
+      { command: "identity-admin", token: "", input: { action: "renew-owner" } },
+      { command: "identity-admin" },
+    ]) {
+      await expect(requestAdminSocket(path, body)).rejects.toEqual(new AdminRequestError(undefined, "Unknown admin operation."));
+    }
+    expect(seen).toEqual([]);
+    // Positive control: the same listener still dispatches its other commands.
+    expect(await requestAdminSocket(path, { command: "status" })).toEqual({ ok: true });
+    expect(seen).toEqual([{ command: "status" }]);
+  });
+
   it("accepts larger bodies only for project commands", async () => {
     const root = directory(), path = join(root, "state", "admin.sock");
     const seen: unknown[] = [];

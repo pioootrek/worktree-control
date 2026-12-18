@@ -86,6 +86,10 @@ function publicCredential(record: CredentialAuthenticationRecord): PrincipalCred
  * ({@link assertNotReservedOperator}) or as the principal it binds
  * ({@link assertNotReservedOperatorId}), never by a credential's own ID. The
  * schema's guards refuse a direct write as well.
+ *
+ * Owner principals and owner sessions are historical (D3-1a): their rows stay
+ * readable, but no writer here creates or changes an owner principal, issues
+ * an owner session, or binds a credential to an owner principal.
  */
 export class IdentityQueries implements IdentityStore {
   constructor(private readonly database: Database.Database) {}
@@ -93,25 +97,6 @@ export class IdentityQueries implements IdentityStore {
   getPrincipal(id: string): Principal | null {
     return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE id = ? AND id <> ? AND kind <> ?")
       .get(id, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND) as Principal | undefined) ?? null;
-  }
-
-  getOwnerPrincipal(): Principal | null {
-    return (this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE kind = 'owner' LIMIT 1")
-      .get() as Principal | undefined) ?? null;
-  }
-
-  ownerPrincipals(): Principal[] {
-    return this.database.prepare("SELECT id, kind, status FROM remote_principals WHERE kind = 'owner' ORDER BY id LIMIT 2").all() as Principal[];
-  }
-
-  createFirstOwnerPrincipal(principal: Principal, actor: string): boolean {
-    assertNotReservedOperator(principal);
-    return this.database.transaction(() => {
-      if (this.database.prepare("SELECT 1 FROM remote_principals WHERE kind = 'owner' LIMIT 1").get()) return false;
-      this.database.prepare("INSERT INTO remote_principals(id, kind, status) VALUES (?, 'owner', 'active')").run(principal.id);
-      this.audit("identity.owner_principal_created", actor, { principalId: principal.id });
-      return true;
-    }).immediate();
   }
 
   listPrincipals(kind?: Principal["kind"]): Principal[] {
@@ -128,6 +113,7 @@ export class IdentityQueries implements IdentityStore {
       throw new Error("Nie można zmienić rodzaju istniejącej tożsamości zdalnej.");
     }
     if (principal.kind === "human") throw new Error("Use protected human account operations.");
+    if (principal.kind === "owner" || existing?.kind === "owner") throw new Error("Owner principals are historical and cannot be written.");
     this.database.transaction(() => {
       this.database.prepare(`
         INSERT INTO remote_principals(id, kind, status) VALUES (?, ?, ?)
@@ -145,7 +131,9 @@ export class IdentityQueries implements IdentityStore {
   saveCredential(credential: CredentialAuthenticationRecord, actor: string): void {
     // The credential's principal, not its own ID: a credential may be called anything.
     assertNotReservedOperatorId(credential.principalId);
-    if (this.getPrincipal(credential.principalId)?.kind === "human") throw new Error("Human credentials are unavailable.");
+    const principalKind = this.getPrincipal(credential.principalId)?.kind;
+    if (principalKind === "human") throw new Error("Human credentials are unavailable.");
+    if (credential.kind === "owner_session" || principalKind === "owner") throw new Error("Owner sessions are historical and cannot be issued.");
     this.database.transaction(() => {
       this.database.prepare(`
         INSERT INTO principal_credentials(
@@ -166,34 +154,6 @@ export class IdentityQueries implements IdentityStore {
         expiresAt: credential.expiresAt,
       });
     })();
-  }
-
-  createFirstOwner(principal: Principal, credential: CredentialAuthenticationRecord, actor: string): boolean {
-    assertNotReservedOperator(principal);
-    assertNotReservedOperatorId(credential.principalId);
-    return this.database.transaction(() => {
-      const existing = this.database.prepare("SELECT 1 FROM remote_principals WHERE kind = 'owner' LIMIT 1").get();
-      if (existing) return false;
-      this.database.prepare("INSERT INTO remote_principals(id, kind, status) VALUES (?, 'owner', 'active')")
-        .run(principal.id);
-      this.database.prepare(`
-        INSERT INTO principal_credentials(
-          id, principal_id, kind, label, token_prefix, verifier_hash, status,
-          expires_at, created_at, revoked_at, last_used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        credential.id, credential.principalId, credential.kind, credential.label,
-        credential.tokenPrefix, credential.verifierHash, credential.status,
-        credential.expiresAt, credential.createdAt, credential.revokedAt, credential.lastUsedAt,
-      );
-      this.audit("identity.owner_bootstrapped", actor, {
-        principalId: principal.id,
-        credentialId: credential.id,
-        tokenPrefix: credential.tokenPrefix,
-        expiresAt: credential.expiresAt,
-      });
-      return true;
-    }).immediate();
   }
 
   listPrincipalCredentials(principalId: string): PrincipalCredential[] {

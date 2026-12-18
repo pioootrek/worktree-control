@@ -7,6 +7,8 @@ import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } f
 import { createOperationsHttp, operationsFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 
 const BODY_LIMIT = 16 * 1024;
+/** The retired owner-session identity channel; refused without reaching `execute`. */
+const REMOVED_IDENTITY_ADMIN_COMMAND = "identity-admin";
 /** Project commands carry Godot Web configuration files of up to 64 KiB plus the command envelope. */
 const PROJECT_BODY_LIMIT = 96 * 1024;
 
@@ -71,15 +73,14 @@ export async function listenAdminSocket(
         catch { throw new ProviderAdminError("invalid_input"); }
         const projectCommand = typeof body === "object" && body !== null && "command" in body && body.command === "project";
         if (size > BODY_LIMIT && !projectCommand) throw new ProviderAdminError("invalid_input");
+        // The owner-only identity-admin command was removed with owner
+        // sessions (D3-1a). It is refused here, before any handler, so it
+        // can never fall through to another command's dispatch.
+        if (typeof body === "object" && body !== null && "command" in body && body.command === REMOVED_IDENTITY_ADMIN_COMMAND) {
+          return reply(404, { error: "Unknown admin operation." });
+        }
         provider = typeof body === "object" && body !== null && "command" in body && body.command === "auth-provider";
         if (provider) body = decodeProviderJson(Buffer.concat(chunks));
-        else if (typeof body === "object" && body !== null && "command" in body && body.command === "identity-admin") {
-          // Identity ceilings can contain 64 project scopes. Keep the socket's
-          // 16KiB body bound and strict duplicate-key parsing without imposing
-          // the provider configuration's smaller 8KiB/128-field envelope.
-          try { body = parseStrictProviderJson(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), { maxDepth: 8, maxFields: 1024 }); }
-          catch { throw new ProviderAdminError("invalid_input"); }
-        }
         const result = await execute(body);
         if (provider && Buffer.byteLength(JSON.stringify(result)) > BODY_LIMIT) throw new ProviderAdminError("provider_failed");
         reply(200, { result });

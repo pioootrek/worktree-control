@@ -30,7 +30,6 @@ import type {
 export type IdentityErrorCode =
   | "invalid_credential"
   | "owner_authentication_required"
-  | "owner_already_initialized"
   | "principal_forbidden"
   | "knowledge_forbidden"
   | "invalid_request"
@@ -76,17 +75,6 @@ export interface RuntimeAccessReport {
 /** Identical for missing and unauthorized projects so denials do not reveal registration. */
 export const RUNTIME_ACCESS_DENIED = "The project does not exist or this credential is not authorized for the requested action.";
 
-export interface BootstrapOwnerInput {
-  label?: string;
-  sessionLifetimeSeconds?: number;
-}
-
-export interface BootstrappedOwner {
-  principalId: string;
-  credential: PrincipalCredential;
-  token: string;
-}
-
 export interface CreateKnowledgeProjectInput {
   name: string;
 }
@@ -125,12 +113,16 @@ function publicCredential(record: CredentialAuthenticationRecord): PrincipalCred
   };
 }
 
+/**
+ * The only credential pairs that authenticate. A historical owner session
+ * never matches, whatever its stored status, expiry or principal: owner
+ * sessions were retired with the owner principal (D3-1a).
+ */
 function credentialMatchesPrincipal(
   credential: CredentialAuthenticationRecord,
   principalKind: AuthenticatedPrincipal["principalKind"],
 ): boolean {
-  return (credential.kind === "owner_session" && principalKind === "owner")
-    || (credential.kind === "agent_token" && principalKind === "agent")
+  return (credential.kind === "agent_token" && principalKind === "agent")
     || (credential.kind === "worker_token" && principalKind === "worker");
 }
 
@@ -145,53 +137,6 @@ export class IdentityService {
     private readonly providerSessions?: ProviderSessionAuthority,
     private readonly runtimeMemberships?: RuntimeMembershipStore,
   ) {}
-
-  bootstrapOwnerSession(input: BootstrapOwnerInput = {}): BootstrappedOwner {
-    const now = this.clock();
-    const principal = { id: this.id(), kind: "owner" as const, status: "active" as const };
-    const issued = this.createOwnerSessionToken(principal.id, input, now, "Local owner bootstrap");
-    if (!this.store.createFirstOwner(principal, issued.record, "local-bootstrap")) {
-      throw new IdentityError("owner_already_initialized", "Właściciel został już zainicjalizowany.");
-    }
-    return { principalId: principal.id, credential: publicCredential(issued.record), token: issued.token };
-  }
-
-  /** Protected operator operation. Deliberately issues no credential, role or grant. */
-  createFirstOwnerPrincipal(actor: "local-cli" | "local-admin"): Principal {
-    const principal: Principal = { id: this.id(), kind: "owner", status: "active" };
-    if (!this.store.createFirstOwnerPrincipal(principal, actor)) {
-      throw new IdentityError("owner_already_initialized", "An owner principal already exists.");
-    }
-    return principal;
-  }
-
-  ownerPrincipalStatus(): { state: "none" | "single" | "ambiguous"; principal?: Principal } {
-    const owners = this.store.ownerPrincipals();
-    return owners.length === 0 ? { state: "none" } : owners.length === 1
-      ? { state: "single", principal: owners[0] } : { state: "ambiguous" };
-  }
-
-  recoverOwnerSession(input: BootstrapOwnerInput = {}): BootstrappedOwner {
-    const principal = this.store.getOwnerPrincipal();
-    if (!principal || principal.status !== "active") {
-      throw new IdentityError("principal_forbidden", "Brak aktywnego właściciela do odzyskania sesji.");
-    }
-    const now = this.clock();
-    const issued = this.createOwnerSessionToken(principal.id, input, now, "Local owner recovery");
-    this.store.saveCredential(issued.record, "local-recovery");
-    return { principalId: principal.id, credential: publicCredential(issued.record), token: issued.token };
-  }
-
-  renewOwnerSession(input: BootstrapOwnerInput, actor: AuthenticatedPrincipal): BootstrappedOwner {
-    this.requireCurrentAuthentication(actor);
-    if (!isOwnerSession(actor)) {
-      throw new IdentityError("owner_authentication_required", "Ta operacja wymaga uwierzytelnionej sesji właściciela.");
-    }
-    const now = this.clock();
-    const issued = this.createOwnerSessionToken(actor.principalId, input, now, "Local owner renewal");
-    this.store.saveCredential(issued.record, actor.principalId);
-    return { principalId: actor.principalId, credential: publicCredential(issued.record), token: issued.token };
-  }
 
   authenticateBearer(token: string): CredentialAuthenticatedPrincipal {
     const parsed = parseToken(token);
@@ -212,7 +157,7 @@ export class IdentityService {
       || (record.expiresAt !== null && record.expiresAt <= now)
       || !principal
       || principal.status !== "active"
-      || principal.kind === "human"
+      || (principal.kind !== "agent" && principal.kind !== "worker")
       || !credentialMatchesPrincipal(record, principal.kind)
     ) {
       throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
@@ -293,38 +238,6 @@ export class IdentityService {
     return { credential: publicCredential(issued.record), token: issued.token };
   }
 
-  createAgent(actor: AuthenticatedPrincipal): Principal {
-    this.requireOwnerSession(actor);
-    const principal: Principal = { id: this.id(), kind: "agent", status: "active" };
-    this.store.savePrincipal(principal, actor.principalId);
-    return principal;
-  }
-
-  listAgents(actor: AuthenticatedPrincipal): Principal[] {
-    this.requireOwnerSession(actor);
-    return this.store.listPrincipals("agent");
-  }
-
-  revokeAgent(principalId: string, actor: AuthenticatedPrincipal): Principal {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(principalId);
-    if (!principal || principal.kind !== "agent" || principal.status !== "active") {
-      throw new IdentityError("invalid_request", "Nie znaleziono aktywnego agenta.");
-    }
-    const revoked: Principal = { ...principal, status: "revoked" };
-    this.store.savePrincipal(revoked, actor.principalId);
-    return revoked;
-  }
-
-  listAgentCredentials(principalId: string, actor: AuthenticatedPrincipal): PrincipalCredential[] {
-    this.requireOwnerSession(actor);
-    const principal = this.store.getPrincipal(principalId);
-    if (!principal || principal.kind !== "agent") {
-      throw new IdentityError("invalid_request", "Nie znaleziono agenta.");
-    }
-    return this.store.listPrincipalCredentials(principalId);
-  }
-
   createKnowledgeProject(input: CreateKnowledgeProjectInput, actor: AuthenticatedPrincipal): KnowledgeProject {
     this.requireOwnerSession(actor);
     const name = input.name.trim();
@@ -344,8 +257,8 @@ export class IdentityService {
     const principal = this.store.getPrincipal(input.principalId);
     const project = this.store.getKnowledgeProject(input.projectId);
     const permissions = [...new Set(input.permissions)].sort();
-    if (!principal || principal.status !== "active" || !["owner", "agent"].includes(principal.kind)) {
-      throw new IdentityError("invalid_request", "Grant można nadać wyłącznie aktywnemu właścicielowi lub agentowi.");
+    if (!principal || principal.status !== "active" || principal.kind !== "agent") {
+      throw new IdentityError("invalid_request", "Grant można nadać wyłącznie aktywnemu agentowi.");
     }
     if (!project || project.status !== "active") {
       throw new IdentityError("invalid_request", "Nie znaleziono aktywnego projektu wiedzy.");
@@ -353,8 +266,9 @@ export class IdentityService {
     if (permissions.length === 0 || permissions.some((permission) => !KNOWLEDGE_PERMISSIONS.has(permission))) {
       throw new IdentityError("invalid_request", "Grant musi zawierać co najmniej jedno prawidłowe uprawnienie.");
     }
-    if (permissions.includes("knowledge:approve") && principal.kind !== "owner") {
-      throw new IdentityError("invalid_request", "Uprawnienie zatwierdzania może otrzymać wyłącznie właściciel.");
+    // Approval was an owner-only grant; no account kind can receive it any more.
+    if (permissions.includes("knowledge:approve")) {
+      throw new IdentityError("invalid_request", "Uprawnienie zatwierdzania nie może zostać nadane agentowi.");
     }
     const grant: KnowledgeProjectGrant = {
       principalId: principal.id, projectId: project.id, permissions, revokedAt: null,
@@ -417,15 +331,16 @@ export class IdentityService {
     })) throw new IdentityError("knowledge_forbidden", "Brak dostępu do projektu wiedzy.");
   }
 
-  /** Linking, re-pointing and unlinking a runtime project: the owner or the current installation only. */
+  /** Linking, re-pointing and unlinking a runtime project: the current installation only. */
   authorizeKnowledgeRuntimeLink(actor: AuthenticatedPrincipal): void {
     this.requireCurrentAuthentication(actor);
     const installation = actor.principalKind === "installation" && this.installationAuthority?.isCurrentInstallationActor(actor) === true;
-    if (actor.principalKind !== "owner" && !installation) throw new IdentityError("knowledge_forbidden", "Brak dostępu do projektu wiedzy.");
+    if (!installation) throw new IdentityError("knowledge_forbidden", "Brak dostępu do projektu wiedzy.");
   }
 
+  /** No current actor carries the retired owner-session evidence, so `humanSession` is always false. */
   private subject(actor: AuthenticatedPrincipal): AuthorizationSubject {
-    return { id: actor.principalId, kind: subjectKind(actor.principalKind), humanSession: isOwnerSession(actor) };
+    return { id: actor.principalId, kind: subjectKind(actor.principalKind), humanSession: false };
   }
 
   /** Re-reads credential, agent, delegation, ceiling and sponsor; throws one safe denial for every failure. */
@@ -565,16 +480,16 @@ export class IdentityService {
   }
 
   /**
-   * Strictly a current owner session of the stored owner. Installation authority
-   * cannot sponsor agents, so the sponsor is always an authenticated human.
+   * Runtime delegation needed a current owner session as its sponsor. Owner
+   * sessions were retired (D3-1a) and installation authority cannot sponsor
+   * agents, so no actor can administer runtime delegations or scoped runtime
+   * credentials any more: every caller is refused after authentication, and
+   * nothing substitutes another sponsor. Disposition rows 11.18 to 11.22
+   * remove these operations.
    */
   private requireRuntimeAdministration(actor: AuthenticatedPrincipal): RuntimeAccessStore {
     this.requireCurrentAuthentication(actor);
-    if (!isOwnerSession(actor) || this.store.getOwnerPrincipal()?.id !== actor.principalId) {
-      throw new IdentityError("owner_authentication_required", "Runtime delegation requires an authenticated owner session; the installation token cannot sponsor agents.");
-    }
-    if (!this.runtimeAccess) throw new IdentityError("invalid_request", "Runtime access administration is unavailable.");
-    return this.runtimeAccess;
+    throw new IdentityError("owner_authentication_required", "Runtime delegation required an owner session, which no longer exists; the installation token cannot sponsor agents.");
   }
 
   /** Exact opaque session plus current explicit aggregate; no stored machine credential. */
@@ -602,7 +517,7 @@ export class IdentityService {
     reference: import("./contracts").RetainedProviderSession, projectId: string): void {
     const principal = this.store.getPrincipal(authority.principalId);
     const membership = this.runtimeMemberships?.getRuntimeMembership(authority.principalId, projectId);
-    if (!principal || principal.status !== "active" || (principal.kind !== "human" && principal.kind !== "owner")
+    if (!principal || principal.status !== "active" || principal.kind !== "human"
       || reference.principalId !== authority.principalId || reference.sessionKey !== authority.sessionKey
       || reference.evidenceKey !== authority.evidenceKey || reference.generation !== authority.generation || reference.deadline !== authority.deadline
       || !this.providerSessions?.validateRetainedRuntimeSession?.(reference, this.clock())
@@ -671,8 +586,9 @@ export class IdentityService {
     const principal = this.store.getPrincipal(input.principalId);
     const project = this.store.getKnowledgeProject(input.projectId);
     const grant = this.store.getKnowledgeProjectGrant(input.principalId, input.projectId);
-    if (!principal || principal.status !== "active" || !["owner", "agent"].includes(principal.kind)
-      || (input.role === "manager" && principal.kind !== "owner")
+    // `manager` was an owner-only role; no account kind can receive it any more.
+    if (!principal || principal.status !== "active" || principal.kind !== "agent"
+      || input.role === "manager"
       || project?.status !== "active" || !grant || grant.revokedAt !== null) {
       throw new IdentityError("invalid_request", "Rola wymaga aktywnego grantu; manager wymaga człowieka.");
     }
@@ -709,18 +625,23 @@ export class IdentityService {
     return binding;
   }
 
-  /** Owner-level authority: an owner session or the current installation authority. */
+  /**
+   * The legacy installation-level check: only the current installation
+   * authority passes. It once also admitted an owner session; owner sessions
+   * were retired (D3-1a) and nothing replaces them here. The name and error
+   * code stay until its remaining callers move to the shared operations.
+   */
   requireOwnerSession(actor: AuthenticatedPrincipal): void {
     this.requireCurrentAuthentication(actor);
-    if (!isOwnerSession(actor) && actor.principalKind !== "installation") {
-      throw new IdentityError("owner_authentication_required", "Ta operacja wymaga uwierzytelnionej sesji właściciela.");
+    if (actor.principalKind !== "installation") {
+      throw new IdentityError("owner_authentication_required", "Ta operacja wymaga uprawnień instalacji.");
     }
   }
 
   private requireCurrentAuthentication(actor: AuthenticatedPrincipal): void {
     if (actor.authenticationMethod === "provider_session") {
       const principal = this.store.getPrincipal(actor.principalId);
-      if (principal?.kind !== actor.principalKind || principal.status !== "active"
+      if (actor.principalKind !== "human" || principal?.kind !== "human" || principal.status !== "active"
         || !this.providerSessions?.isCurrentProviderSession(actor, this.clock())) {
         throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
       }
@@ -786,24 +707,6 @@ export class IdentityService {
       },
     };
   }
-
-  private createOwnerSessionToken(
-    principalId: string,
-    input: BootstrapOwnerInput,
-    now: string,
-    defaultLabel: string,
-  ): { record: CredentialAuthenticationRecord; token: string } {
-    const lifetime = input.sessionLifetimeSeconds;
-    if (lifetime !== undefined && (!Number.isInteger(lifetime) || lifetime < 60 || lifetime > 3600)) {
-      throw new IdentityError("invalid_request", "Sesja właściciela musi trwać od 60 do 3600 sekund.");
-    }
-    const label = (input.label ?? defaultLabel).trim();
-    if (!label || label.length > 120) {
-      throw new IdentityError("invalid_request", "Etykieta sesji musi mieć od 1 do 120 znaków.");
-    }
-    const expiresAt = lifetime === undefined ? null : new Date(Date.parse(now) + lifetime * 1000).toISOString();
-    return this.createTokenRecord(principalId, "owner_session", label, now, expiresAt);
-  }
 }
 
 function subjectKind(kind: PrincipalKind): SubjectKind {
@@ -849,8 +752,4 @@ function parseRuntimeInput<T>(schema: ZodType<T>, value: unknown, message: strin
     throw new IdentityError("invalid_request", `Unsupported runtime action. Supported actions: ${runtimeActions.join(", ")}.`);
   }
   throw new IdentityError("invalid_request", message);
-}
-
-function isOwnerSession(actor: AuthenticatedPrincipal): boolean {
-  return actor.principalKind === "owner" && actor.authenticationMethod === "owner_session";
 }
