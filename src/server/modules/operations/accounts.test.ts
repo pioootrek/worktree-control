@@ -606,6 +606,46 @@ describe("account operations: stored answers are validated", () => {
     }
   });
 
+  it("never counts a write that answers a thenable (or a create that answers anything) as done: an unknown outcome kept by the key", async () => {
+    const { f, c, mint, principals, audits, agentWithTokens } = await world();
+    const unix = await mint("unix");
+    const real = f.store.accountAdministration();
+    await agentWithTokens("bot", 1);
+    const stored = await principals(), audited = await audits();
+    const unknown = refusal("outcome_unknown", 409, "account_write_not_synchronous", "inspect_first", "unknown");
+    const settled: string[] = [];
+    // A late settlement (a resolution, or a rejection that would otherwise be unhandled) reaches nothing.
+    const late = (name: string, value: unknown, reject = false) => () => {
+      const pending = reject ? Promise.reject(new Error(`/secret ${name}`)) : Promise.resolve(value);
+      void pending.then(() => settled.push(name), () => settled.push(name));
+      return pending as never;
+    };
+    const cases: Array<[string, Partial<AccountAdministrationStore>, "create" | "disable"]> = [
+      ["create resolving", { create: late("create resolving", undefined) }, "create"],
+      ["create rejecting", { create: late("create rejecting", undefined, true) }, "create"],
+      ["create answering a value", { create: () => ({ changes: 1 }) as never }, "create"],
+      ["disable resolving to a valid outcome", { disable: late("disable resolving", { kind: "agent", changed: true, revokedTokens: 1, reclaimedSessions: 0, sessionsRemaining: false }) }, "disable"],
+      ["disable rejecting", { disable: late("disable rejecting", undefined, true) }, "disable"],
+    ];
+    for (const [index, [name, patch, kind]] of cases.entries()) {
+      const ops = createAccountOperations({ store: { ...real, ...patch }, id: () => `new-${index}` });
+      const result = kind === "create"
+        ? await c.runner.run(ops.create, unix, { kind: "agent" }, { idempotencyKey: `async-${index}` })
+        : await c.runner.run(ops.disable, unix, { accountId: "bot" }, { idempotencyKey: `async-${index}` });
+      expect(result, name).toEqual(unknown);
+      expect(JSON.stringify(result), name).not.toContain("secret");
+      // The retry under the same key never runs the effect again and never reports a success.
+      expect(reasonOf(await c.runner.run(kind === "create" ? ops.create : ops.disable, unix, kind === "create" ? { kind: "agent" } : { accountId: "bot" },
+        { idempotencyKey: `async-${index}` })), name).toMatchObject({ category: "outcome_unknown", reason: "previous_attempt_outcome_unknown" });
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(settled.sort()).toEqual(["create rejecting", "create resolving", "disable rejecting", "disable resolving"]);
+    // Nothing was written by the stubs: no account, no disable, no audit; every attempt is kept as unknown.
+    expect(await principals()).toEqual(stored);
+    expect(await audits()).toEqual(audited);
+    expect(await f.records()).toEqual(cases.map((_, index) => `async-${index} operator unknown`));
+  });
+
   it("validates retained results when they are released again", async () => {
     const { f } = await world();
     const ops = createAccountOperations({ store: f.store.accountAdministration(), id: randomUUID });

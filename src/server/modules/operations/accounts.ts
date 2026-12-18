@@ -42,7 +42,12 @@ import { absorb, isThenable } from "./synchronous";
  * reaches them, and `agents: false` would refuse one anyway.
  */
 
-/** The store port. Synchronous; every answer is validated by the operation. */
+/**
+ * The store port. Synchronous; every answer is validated by the operation. A
+ * read that throws or answers a thenable is `internal`; so is a write that
+ * answers a thenable (or, for `create`, anything at all), as an unknown outcome
+ * past the commit point.
+ */
 export interface AccountAdministrationStore {
   principal(id: string): unknown;
   page(after: string | null, limit: number, tokens: number): unknown;
@@ -98,6 +103,18 @@ function port<T>(call: () => T, reason: string): T {
   let value: T;
   try { value = call(); } catch { throw corrupt(reason); }
   if (isThenable(value)) { absorb(value); throw corrupt(reason); }
+  return value;
+}
+
+/**
+ * A write of the port past the commit point. A throw passes through unchanged
+ * (the runner reports it as an unknown outcome); a thenable is absorbed, so its
+ * settlement reaches nothing, and is `internal`/`account_write_not_synchronous`,
+ * never a success: the write's outcome is unknown. `create` answers nothing.
+ */
+function written<T>(value: T, nothing: boolean): T {
+  if (isThenable(value)) { absorb(value); throw corrupt("account_write_not_synchronous"); }
+  if (nothing && value !== undefined) throw corrupt("account_write_not_synchronous");
   return value;
 }
 
@@ -388,7 +405,7 @@ function createOperation(ports: AccountOperationPorts): MutationOperation<Create
         // 2. The durable `started` record, never inside the account transaction.
         scope.commit();
         // 3. The account and its audit row; no token, grant, enrollment or implicit admin.
-        ports.store.create(id, input.kind, at, author);
+        written(ports.store.create(id, input.kind, at, author), true);
         return {
           accountId: accountId(id), kind: input.kind, status: "active", enrollment: input.kind === "human" ? "absent" : null, tokens: [], tokensTruncated: false,
         };
@@ -433,7 +450,7 @@ function disableOperation(ports: AccountOperationPorts): MutationOperation<Accou
         // 2. The durable `started` record, never inside the disable transaction.
         scope.commit();
         // 3. One transaction re-reads the same preconditions, disables, revokes credentials, reclaims sessions and audits.
-        const outcome = ports.store.disable(input.accountId, { protectLastAdmin: !operator, at, sessionLimit: ACCOUNT_DISABLE_SESSION_LIMIT, author });
+        const outcome = written(ports.store.disable(input.accountId, { protectLastAdmin: !operator, at, sessionLimit: ACCOUNT_DISABLE_SESSION_LIMIT, author }), false);
         const count = (value: unknown, maximum: number) => {
           if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > maximum) throw corrupt("invalid_disable_outcome");
           return value as number;
