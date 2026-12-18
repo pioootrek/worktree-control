@@ -7,6 +7,7 @@ import {
   type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput, type RoleChangeResult, type RoleListItem,
   type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
+import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 
 /**
  * The one typed browser client of the account and role administration
@@ -68,10 +69,16 @@ export function toProjectId(value: string): ProjectId | null {
 export function roleRecipient(role: ProjectRole): "any" | AccountKind {
   return roleDefinitions[role].recipient;
 }
-const recipientAccepts = (role: Role, kind: AccountKind) => {
+/**
+ * Whether an account of this kind may be granted the role. It restricts
+ * granting only: a stored role of another kind is still released by
+ * `role.list` and `account.get` so it can be revoked, and it gives no
+ * authority.
+ */
+export function recipientAccepts(role: Role, kind: AccountKind): boolean {
   const recipient = roleDefinitions[role].recipient;
   return recipient === "any" || recipient === kind;
-};
+}
 /**
  * Project roles that let the holder widen access or read secrets: `maintainer`
  * grants roles on the project, `secrets` reads and writes its secrets. Granting
@@ -152,7 +159,11 @@ const instant = (value: unknown): string => {
 const nullableInstant = (value: unknown): string | null => (value === null ? null : instant(value));
 const bool = (value: unknown): boolean => (typeof value === "boolean" ? value : fail());
 const count = (value: unknown): number => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fail());
-const brandedAccountId = (value: unknown): AccountId => { try { return parseAccountId(value); } catch { return fail(); } };
+/** A released account ID: never the reserved operator author, which is not an account. */
+const brandedAccountId = (value: unknown): AccountId => {
+  if (value === OPERATOR_PRINCIPAL_ID) fail();
+  try { return parseAccountId(value); } catch { return fail(); }
+};
 const array = (value: unknown, max: number): unknown[] => (Array.isArray(value) && value.length <= max ? value : fail());
 const kindOf = (value: unknown): AccountKind => (value === "human" || value === "agent" ? value : fail());
 const statusOf = (value: unknown): AccountStatus => (value === "active" || value === "disabled" ? value : fail());
@@ -196,15 +207,16 @@ function parseRoles(value: unknown): AccountRoles {
     const item = object(entry);
     return { projectId: brandedProjectId(item.projectId), roles: orderedRoles(item.roles, projectRoles.length, isProjectRole) };
   });
+  // Sorted by project ID, each project once.
+  projects.forEach((entry, index) => { if (index > 0 && !(projects[index - 1]!.projectId < entry.projectId)) fail(); });
   return { installation, projects };
 }
 
 function parseRoleItem(value: unknown): RoleListItem {
   const item = object(value);
   const kind = kindOf(item.kind);
+  // A stored role the kind may not be granted is still released, for cleanup; it gives no authority.
   const held = orderedRoles(item.roles, projectRoles.length, isProjectRole);
-  // A role the account's kind cannot hold is not a released answer.
-  if (!held.every(role => recipientAccepts(role, kind))) fail();
   return { accountId: brandedAccountId(item.accountId), kind, status: statusOf(item.status), roles: held };
 }
 
@@ -222,15 +234,15 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
   switch (operation) {
     case "account.list": {
       const items = array(body.items, ACCOUNT_LIST_LIMIT).map(parseSummary);
-      const nextCursor = body.nextCursor === null ? null : text(body.nextCursor, 160);
+      // The cursor is the page's last account ID as released, so never the reserved operator author.
+      const nextCursor = body.nextCursor === null ? null : body.nextCursor === OPERATOR_PRINCIPAL_ID ? fail() : text(body.nextCursor, 160);
       return { items, nextCursor } satisfies AccountListResult;
     }
     case "account.get": {
       const account = object(body.account);
+      // Stored roles as they are, also one the kind may not be granted (an agent's `admin` or `maintainer`, a
+      // human's `executor`): released for cleanup, they give no authority.
       const detail: AccountDetail = { ...parseSummary(account), roles: parseRoles(account.roles), adminRevision: revisionOf(account.adminRevision) };
-      // Only a human holds the installation role.
-      if (detail.roles.installation.length && detail.kind !== "human") fail();
-      for (const entry of detail.roles.projects) if (!entry.roles.every(role => recipientAccepts(role, detail.kind))) fail();
       return { account: detail } satisfies AccountGetResult;
     }
     case "account.create": {
@@ -251,7 +263,7 @@ function parseResult(operation: AccountOperationId, value: unknown): unknown {
       const items = array(body.items, ROLE_LIST_LIMIT).map(parseRoleItem);
       // Sorted by account ID, each account once.
       items.forEach((item, index) => { if (index > 0 && !(items[index - 1]!.accountId < item.accountId)) fail(); });
-      // The cursor is an account ID: the next page starts after it.
+      // The cursor is a released account ID (never the reserved operator author): the next page starts after it.
       const nextCursor = body.nextCursor === null ? null : brandedAccountId(body.nextCursor);
       return { projectId: brandedProjectId(body.projectId), revision: revisionOf(body.revision), items, nextCursor } satisfies RoleListResult;
     }
