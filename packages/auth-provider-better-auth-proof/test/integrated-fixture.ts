@@ -5,9 +5,10 @@ import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import type { ProofFaultInjection } from "../src/index";
 import { Authenticator, Browser } from "./factor-fixture";
-import { BASE_URL, IP_HEADER, loadProof, OWNER_EMAIL, OWNER_PASSWORD, PROVIDER_ENTRY, SECRET } from "./fixture";
+import { BASE_URL, IP_HEADER, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, SECRET } from "./fixture";
 import { PasskeyAuthenticator, type AuthenticatorInput, type CeremonyOptions } from "./passkey-authenticator";
 import { strictProof } from "./strict-fixture";
+import { seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
 export { BASE_URL, IP_HEADER, loadAuthenticationProvider, PROVIDER_ENTRY, SECRET };
 export const STEP = 30_000;
@@ -25,12 +26,13 @@ export const advance = (milliseconds: number) => { vi.setSystemTime(Date.now() +
 
 export async function integrated(faults: ProofFaultInjection = {}, limits?: ProviderFactorLimits) {
   const f = await strictProof(faults, {}, undefined, factorOptions(limits));
-  const { subject } = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+  const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
   const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, f.runtime);
-  const project = await f.run(() => f.identity.createKnowledgeProject({ name: "Granted" }, f.ownerActor));
+  const project = await f.run(() => seedKnowledgeProject(f.store, "Granted"));
   const knowledge = new KnowledgeService(f.store, identity);
   const app = new ProviderKnowledgeApplication(f.store.admission, identity, knowledge);
-  const grant = () => f.run(() => f.identity.setKnowledgeGrant({ principalId: f.owner.principalId, projectId: project.id, permissions: ["knowledge:read"] }, f.ownerActor));
+  // The human's explicit reader membership: grant and role binding together.
+  const grant = () => f.run(() => seedHumanKnowledge(f.store, f.human.principalId, project.id, ["knowledge:read"]));
   const authenticate = (browser: Browser) => f.runtime.authenticate(new Headers({ cookie: browser.cookieHeader() }));
   const read = (actor: ProviderSessionActor) => app.execute({ operation: "tasks", input: { projectId: project.id } }, actor);
   return { ...f, storage: f.store.authenticationProviderStorage(), subject, project, knowledge, identity, app, grant, authenticate, read, browser: () => new Browser(f) };
@@ -75,7 +77,7 @@ const verify = (browser: Browser, code: string, signal?: AbortSignal) => browser
 /** Real password session, real native enable, real authenticator code at the current step. */
 export async function enrollTotp(f: Integrated, browser = f.browser()) {
   if (!browser.cookies.has("__Secure-wtc.session_token")) expect((await browser.signIn()).status).toBe(200);
-  const started = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+  const started = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
   expect(started.status).toBe(200);
   expect(Object.keys(started.json!).sort()).toEqual(["authorizing", "outcome", "totpURI"]);
   const authenticator = new Authenticator(started.json!.totpURI as string);
@@ -84,7 +86,7 @@ export async function enrollTotp(f: Integrated, browser = f.browser()) {
   expect(finished.json).toEqual({ outcome: "enrolled", authorizing: false });
   return { browser, authenticator };
 }
-export async function pendingLogin(f: Integrated, password = OWNER_PASSWORD) {
+export async function pendingLogin(f: Integrated, password = HUMAN_PASSWORD) {
   const browser = f.browser(), result = await browser.signIn(password);
   expect(result.status).toBe(200);
   expect(result.json).toEqual({ outcome: "challenge" });

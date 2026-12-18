@@ -19,6 +19,7 @@ import type { RemoteVerificationController } from "@/server/modules/remote-verif
 import type { ProofFaultInjection } from "../src/index";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, pauseThenExpire, strictProof } from "./strict-fixture";
+import { seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 
 afterEach(cleanupStrictRoots);
 async function listen(server: Server, path: string) {
@@ -93,22 +94,23 @@ async function retainsOwnersWhenProviderDrainIsUnconfirmed(beforeProvisioning?: 
 describe("owning CLI shutdown sequence with installed listeners", () => {
   it("closes installed listeners, refuses queued HTTP dispatch and drains the accepted admin write/response before releasing both locks", async () => {
     const f = await fixture();
-    const project = await f.run(() => {
-      const project = f.identity.createKnowledgeProject({ name: "CLI completion" }, f.ownerActor);
-      f.identity.setKnowledgeGrant({ principalId: f.owner.principalId, projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }, f.ownerActor);
-      return project;
+    // The legacy bearer caller: a seeded agent token with an explicit Knowledge grant.
+    const { project, machine } = await f.run(() => {
+      const project = seedKnowledgeProject(f.store, "CLI completion"), machine = seedAgentWithToken(f.store, "CLI completion");
+      seedAgentKnowledgeGrant(f.store, machine.agentId, project.id, ["knowledge:read", "knowledge:write"]);
+      return { project, machine };
     });
     const hold = pauseProvisioning(f, f.faults, "rollback");
     let closing: Promise<void> | undefined;
     try {
       await hold.paused;
-      const http = post(f.httpPath, f.owner.token, { operation: "create_task", input: { projectId: project.id, title: "Accepted", description: "once", idempotencyKey: "cli-once" } });
+      const http = post(f.httpPath, machine.token, { operation: "create_task", input: { projectId: project.id, title: "Accepted", description: "once", idempotencyKey: "cli-once" } });
       const admin = requestAdminSocket(f.adminPath, { command: "fixture" });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
       let settled = false; closing = f.shutdown().then(() => { settled = true; });
       await vi.waitFor(() => f.closers.forEach(close => expect(close).toHaveBeenCalledOnce()));
       expect([f.controller, f.mcp, f.remote, f.admin].map(owner => owner.server.listening)).toEqual([false, false, false, false]);
-      await expect(post(f.httpPath, f.owner.token, {})).rejects.toThrow();
+      await expect(post(f.httpPath, machine.token, {})).rejects.toThrow();
       await expect(f.service.reserve({ projectId: "unknown", worktreePath: f.root, owner: "local-user", kind: "human", reason: "new" })).rejects.toThrow("zamykany");
       expect(settled).toBe(false); expect(existsSync(f.lockPath)).toBe(true); expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       hold.resume(); await hold.pending;

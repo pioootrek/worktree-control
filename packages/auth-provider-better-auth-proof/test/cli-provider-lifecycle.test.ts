@@ -5,14 +5,14 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { Client, OWNER_EMAIL, OWNER_PASSWORD, count } from "./fixture";
+import { Client, HUMAN_EMAIL, HUMAN_PASSWORD, count } from "./fixture";
 import { onlineCliFixture } from "./cli-provider-fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 import type { OwnedSqliteDatabase } from "@/server/infrastructure/sqlite";
 
 afterEach(() => vi.restoreAllMocks());
-const enrollment = { email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD };
+const enrollment = { email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD };
 function shutdownFor(f: Awaited<ReturnType<typeof onlineCliFixture>>, closeDatabase = () => f.store.closeAfterDrain()) {
   return createControllerShutdown({ service: { closeAdmission: f.maintenance, shutdown: closeDatabase }, stopping() {},
     userSchedules: undefined, backups: { close() {} }, remoteVerification: null, mcp: null,

@@ -67,7 +67,6 @@ async function boot(root: string, paths: AppPaths) {
   try { store = new SqliteStateStore(paths.databasePath); authentication = new AuthenticationService(store); authentication.assertStartupPolicy(); }
   catch (error) { store?.close(); controllerLock.release(); throw error; }
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication, store);
-  const owner = store.getOwnerPrincipal() ? identity.recoverOwnerSession() : identity.bootstrapOwnerSession(), ownerActor = identity.authenticateBearer(owner.token);
   store.requireAdmission();
   const run = <T>(op: () => T | Promise<T>) => store.admission.run(op);
   const faults: ProofFaultInjection = {}, { runtime, evidence } = await loadProof(store, faults);
@@ -93,7 +92,7 @@ async function boot(root: string, paths: AppPaths) {
     removeServiceAccess: () => removeServiceAccess(paths.serviceAccessPath), controllerLock });
   const rpc = (token: string | undefined, method: string, params = {}, session?: string) => call(mcpPath, "/mcp", token, { jsonrpc: "2.0", id: 1, method, params }, session);
   const initialize = (token?: string) => rpc(token, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mode-proof", version: "1" } });
-  return { root, path: paths.databasePath, paths, store, authentication, identity, owner, ownerActor, runtime, evidence, run, faults, httpPath, mcpPath,
+  return { root, path: paths.databasePath, paths, store, authentication, identity, runtime, evidence, run, faults, httpPath, mcpPath,
     disconnect, closeSessions, publish, shutdown, rpc, initialize, maintenance: () => { maintenance = true; } };
 }
 

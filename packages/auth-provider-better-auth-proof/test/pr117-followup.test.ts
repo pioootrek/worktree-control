@@ -3,7 +3,7 @@ import type { BrowserOperation } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
 import { browserFixture, type BrowserFixture } from "./browser-authentication-fixture";
 import { betweenResultAndRelease, enrollPasskey, enrollTotp, live, options, passkeyLogin, post, strength } from "./browser-factor-helpers";
-import { Client, cleanupRoots, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD } from "./fixture";
+import { Client, cleanupRoots, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { advance, factorOptions, select, STEP } from "./integrated-fixture";
 import { cleanupStrictRoots, gate, sleep } from "./strict-fixture";
 
@@ -27,7 +27,7 @@ function saturate(f: BrowserFixture, operation: BrowserOperation, revoke = false
   betweenResultAndRelease(f, operation, async () => {
     const entered = gate();
     held = f.storage.borrow(async () => {
-      if (revoke) f.storage.runControllerOperation(() => f.store.savePrincipal({ id: f.owner.principalId, kind: "owner", status: "revoked" }, "fixture"));
+      if (revoke) f.storage.runControllerOperation(() => f.store.savePrincipal({ id: f.human.principalId, kind: "human", status: "revoked" }, "fixture"));
       entered.open(); await release.opened;
     });
     await entered.opened;
@@ -78,7 +78,7 @@ describe("PR117 accepted browser completion", () => {
       perform = () => post(client, "passkey/verify-authentication", { response }); method = "passkey_uv";
     } else if (operation === "password") {
       await client.authenticated();
-      perform = () => post(client, "change-password", { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD });
+      perform = () => post(client, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD });
     } else perform = () => client.login();
     const fence = saturate(f, operation);
     try {
@@ -113,7 +113,7 @@ describe("PR117 accepted browser completion", () => {
     const f = await create(), fence = saturate(f, "sign-in"), call = f.client().start("/api/auth/sign-in/email");
     const response = call.completed.catch(error => error);
     try {
-      call.send(JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD })); await fence.ready;
+      call.send(JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD })); await fence.ready;
       call.abort(); await response; await sleep(10); await fence.release();
       await vi.waitFor(async () => expect(await select(f, 'SELECT "id" FROM "authentication_ba_session"')).toEqual([]));
     } finally { await fence.release(); }
@@ -128,13 +128,13 @@ describe("PR117 old password challenges", () => {
     expect((await post(current, "two-factor/verify-totp", { code: authenticator.code() })).status).toBe(200);
     const pending = f.client(); expect((await pending.login()).status).toBe(200);
     const before = await select(f, "SELECT generation, policy_revision, totp_selected FROM authentication_account_policies");
-    if (operation === "recovery") await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
+    if (operation === "recovery") await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
     else if (operation === "change") {
-      expect((await post(current, "change-password", { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(200);
+      expect((await post(current, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(200);
       await strength(current, "password_totp");
     } else {
       const raw = new Client(f.runtime);
-      expect((await raw.call("/request-password-reset", { body: { email: OWNER_EMAIL } })).status).toBe(200);
+      expect((await raw.call("/request-password-reset", { body: { email: HUMAN_EMAIL } })).status).toBe(200);
       expect((await raw.call("/reset-password", { body: { token: f.evidence.resets[0]!.token, newPassword: NEW_PASSWORD } })).status).toBe(200);
     }
     expect(await select(f, "SELECT generation, policy_revision, totp_selected FROM authentication_account_policies")).toEqual(before);
@@ -153,11 +153,11 @@ describe("PR117 old password challenges", () => {
     const pending = f.client(); expect((await pending.login()).status).toBe(200);
     const before = await select(f, 'SELECT "password" FROM "authentication_ba_account"');
     faults.beforePasswordWrite = async () => { throw Error("fixture password rollback"); };
-    if (operation === "recovery") await expect(f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "fixture" })).rejects.toBeInstanceOf(Error);
-    else if (operation === "change") expect((await post(current, "change-password", { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD })).status).toBeGreaterThanOrEqual(400);
+    if (operation === "recovery") await expect(f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "fixture" })).rejects.toBeInstanceOf(Error);
+    else if (operation === "change") expect((await post(current, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD })).status).toBeGreaterThanOrEqual(400);
     else {
       const raw = new Client(f.runtime);
-      await raw.call("/request-password-reset", { body: { email: OWNER_EMAIL } });
+      await raw.call("/request-password-reset", { body: { email: HUMAN_EMAIL } });
       expect((await raw.call("/reset-password", { body: { token: f.evidence.resets[0]!.token, newPassword: NEW_PASSWORD } })).status).toBeGreaterThanOrEqual(400);
     }
     faults.beforePasswordWrite = undefined;
@@ -170,7 +170,7 @@ describe("PR117 old password challenges", () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = await enrollPasskey(client);
     const response = authenticator.assert(await options(client, "authenticate"));
     const before = await select(f, "SELECT generation, policy_revision, passkey_selected FROM authentication_account_policies");
-    await f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
+    await f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
     expect((await post(client, "passkey/verify-authentication", { response })).status).toBe(200);
     await strength(client, "passkey_uv");
     expect(await select(f, "SELECT generation, policy_revision, passkey_selected FROM authentication_account_policies")).toEqual(before);
@@ -185,7 +185,7 @@ describe("PR117 old password challenges", () => {
     let verification: Promise<unknown> | undefined, recovery: Promise<unknown> | undefined;
     try {
       verification = post(client, "two-factor/verify-totp", { code: authenticator.code() }); await entered.opened;
-      recovery = f.runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
+      recovery = f.runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "fixture" });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedProviders).toBe(1));
       release.open(); await verification; await recovery; faults.factorPause = undefined;
       expect(await select(f, 'SELECT "id" FROM "authentication_ba_session"')).toEqual([]);

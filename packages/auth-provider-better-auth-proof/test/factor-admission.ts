@@ -68,7 +68,7 @@ export class FixtureAdmission implements AdmissionPort {
     return this.#rows<{ generation: number }>(`SELECT generation FROM ${ADMISSION.subjects} WHERE subject = ?`, [subject])[0]!.generation;
   }
   #current(subject: string): boolean {
-    return this.#rows(`SELECT 1 FROM authentication_provider_subjects m JOIN remote_principals p ON p.id = m.principal_id WHERE m.subject = ? AND m.provider_id = 'better-auth' AND m.status = 'active' AND m.revoked_at IS NULL AND p.kind = 'owner' AND p.status = 'active'`, [subject]).length === 1;
+    return this.#rows(`SELECT 1 FROM authentication_provider_subjects m JOIN remote_principals p ON p.id = m.principal_id WHERE m.subject = ? AND m.provider_id = 'better-auth' AND m.status = 'active' AND m.revoked_at IS NULL AND p.kind = 'human' AND p.status = 'active'`, [subject]).length === 1;
   }
   factor(subject: string) {
     return this.#rows<{ id: string; secret: string; verified: number }>('SELECT id, secret, verified FROM authentication_ba_two_factor WHERE "userId" = ?', [subject])[0];

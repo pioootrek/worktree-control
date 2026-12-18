@@ -9,6 +9,7 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime, type ProviderFactorOptions } from "@/server/modules/authentication";
 import { resolveAppPaths } from "@/server/paths";
 import type { ProofFaultInjection } from "../src/index";
+import { disableSeededAccount, seedHuman } from "./account-seeds";
 import { ISSUANCE, ORIGIN, PROVIDER_ENTRY, readyIssuance, type SESSION_POLICY } from "./fixture";
 
 export function cliFixture() {
@@ -31,8 +32,16 @@ export function cliFixture() {
     writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(source)};`, { mode: 0o600 });
     return run(["configure", ...input({ module: entry, origin, signingSecret: { kind } })]);
   };
-  const create = async () => ((await run(["owner", "create"])).principal as { id: string }).id;
-  return { root, paths, input, run, configure, create, remove: () => rmSync(root, { recursive: true, force: true }) };
+  // The first human comes from the account.create writer under the controller lock, as the
+  // offline operator would create it; provider administration has no account writer (D3-1a).
+  const offline = async <T>(write: (store: SqliteStateStore) => T) => {
+    const lock = acquireControllerLock(paths.controllerLockPath), store = new SqliteStateStore(paths.databasePath);
+    try { return write(store); } finally { await store.closeAfterDrain(); lock.release(); }
+  };
+  const create = () => offline(store => seedHuman(store));
+  /** account.disable's writer, as the trusted operator runs it. */
+  const disable = (id: string) => offline(store => disableSeededAccount(store, id));
+  return { root, paths, input, run, configure, create, disable, remove: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 export async function onlineCliFixture(options: { faults?: ProofFaultInjection; mode?: "open" | "token"; onInvalidation?: () => void;
@@ -72,6 +81,7 @@ export async function onlineCliFixture(options: { faults?: ProofFaultInjection; 
   const close = async () => { maintenance = true; await admin.close(); await administration.dispose(); await store.closeAfterDrain(); lock.release(); f.remove(); };
   const remove = () => { for (const timer of lifetimes) clearInterval(timer); f.remove(); };
   return { ...f, remove, principalId, store, authentication, administration, admin, lock, token, runCore: run,
+    create: () => run(() => seedHuman(store)), disable: (id: string) => run(() => disableSeededAccount(store, id)),
     runtime: () => { if (!runtime) throw new Error("Provider has not loaded."); return runtime; },
     loads: () => loads, maintenance: () => { maintenance = true; }, close };
 }

@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { ADMISSION, capabilityId, FixtureAdmission } from "./factor-admission";
 import { Authenticator, Browser, cleanupFactorRoots, closeFactor, factorFixture, factorState, fixtureSql, loadFactorProvider, type FactorFixture } from "./factor-fixture";
 import { COOKIE, FACTOR_MODEL, FACTOR_SQL_TRACE_LIMIT } from "./factor-provider";
-import { OWNER_EMAIL, OWNER_PASSWORD, SECRET } from "./fixture";
+import { HUMAN_EMAIL, HUMAN_PASSWORD, SECRET } from "./fixture";
 
 const fixtures: FactorFixture[] = [];
 const create = async (additional: string[] = [], timeout = 30_000) => {
@@ -23,10 +23,10 @@ const policyCall = async <T>(f: FactorFixture, call: (policy: FixtureAdmission) 
 const receipt = (f: FactorFixture, id = f.control.admission.lastAttemptId!) => policyCall(f, p => p.readReceipt(id));
 const charged = async (f: FactorFixture, subject = f.subject) => (await rows<{ n: number }>(f, `SELECT coalesce(sum(charged), 0) n FROM ${ADMISSION.budgets} WHERE subject = ?`, [subject]))[0]!.n;
 const verify = (b: Browser, code: string, init: Parameters<Browser["post"]>[2] = {}) => b.post("/two-factor/verify-totp", { code }, init);
-const setup = async (f: FactorFixture, email = OWNER_EMAIL, confirm = true) => {
+const setup = async (f: FactorFixture, email = HUMAN_EMAIL, confirm = true) => {
   const browser = new Browser(f);
-  expect((await browser.post("/sign-in/email", { email, password: OWNER_PASSWORD })).status).toBe(200);
-  const result = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+  expect((await browser.post("/sign-in/email", { email, password: HUMAN_PASSWORD })).status).toBe(200);
+  const result = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
   expect(result.status).toBe(200);
   const authenticator = new Authenticator(result.json!.totpURI as string);
   const codes = result.json!.backupCodes as string[];
@@ -40,9 +40,9 @@ const setup = async (f: FactorFixture, email = OWNER_EMAIL, confirm = true) => {
   }
   return { browser, authenticator, codes };
 };
-const pending = async (f: FactorFixture, email = OWNER_EMAIL, ip?: string) => {
+const pending = async (f: FactorFixture, email = HUMAN_EMAIL, ip?: string) => {
   const b = new Browser(f);
-  expect((await b.post("/sign-in/email", { email, password: OWNER_PASSWORD }, { ip })).status).toBe(200);
+  expect((await b.post("/sign-in/email", { email, password: HUMAN_PASSWORD }, { ip })).status).toBe(200);
   expect(b.cookies.has(COOKIE.challenge)).toBe(true);
   expect(b.cookies.has(COOKIE.session)).toBe(false);
   return b;
@@ -133,7 +133,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
   });
 
   it.each(["before", "after"] as const)("3: enrollment rotation notifications are delivered only after known %s-COMMIT state", async when => {
-    const f = await create(); const { browser, authenticator } = await setup(f, OWNER_EMAIL, false);
+    const f = await create(); const { browser, authenticator } = await setup(f, HUMAN_EMAIL, false);
     const notifications = f.evidence.events.length; fault(f, ADMISSION.evidence, when);
     expect((await verify(browser, authenticator.code())).status).toBe(when === "after" ? 503 : 500);
     expect(f.evidence.events.length).toBe(notifications + (when === "after" ? 1 : 0));
@@ -141,7 +141,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
   });
 
   it("3: notification failure reports committed:true without refunding or deleting a success receipt", async () => {
-    const f = await create(); const { browser, authenticator } = await setup(f, OWNER_EMAIL, false);
+    const f = await create(); const { browser, authenticator } = await setup(f, HUMAN_EMAIL, false);
     f.evidence.failInvalidation = true;
     await expect(verify(browser, authenticator.code())).rejects.toMatchObject({ code: "invalidation_failed", committed: true });
     f.evidence.failInvalidation = false;
@@ -150,7 +150,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
   });
 
   it("3: failed COMMIT and ROLLBACK never publish an uncommitted receipt or notification", async () => {
-    const f = await create(); const { browser, authenticator } = await setup(f, OWNER_EMAIL, false);
+    const f = await create(); const { browser, authenticator } = await setup(f, HUMAN_EMAIL, false);
     const before = await factorState(f); const notifications = f.evidence.events.length;
     f.control.fault = { sql: /^(commit|rollback)$/i, afterSql: /insert into factor_admission_evidence/i, when: "before", remaining: 2 };
     const outcome = await verify(browser, authenticator.code()).then(
@@ -186,7 +186,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
   });
 
   it("3: a receipt read failure after actual COMMIT never claims rollback or re-evaluates", async () => {
-    const f = await create(); const { browser, authenticator } = await setup(f, OWNER_EMAIL, false);
+    const f = await create(); const { browser, authenticator } = await setup(f, HUMAN_EMAIL, false);
     const notifications = f.evidence.events.length;
     f.control.admission.pause = async stage => {
       if (stage === "after-native") f.control.fault = { sql: /^(commit|SELECT \* FROM factor_admission_receipts)/i, afterSql: /^commit$/i, when: "after", remaining: 2 };
@@ -397,7 +397,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
     const [original] = await rows<{ authenticatedAt: string; originalDeadline: string }>(f, `SELECT authenticatedAt, originalDeadline FROM ${ADMISSION.evidence}`);
     vi.setSystemTime(Date.now() + 3_601_000);
     if (resolveFirst) expect((await b.resolve()) !== null).toBe(true);
-    const enabled = await b.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const enabled = await b.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     expect(enabled.status).toBe(200);
     const authenticator = new Authenticator(enabled.json!.totpURI as string);
     expect((await verify(b, authenticator.code())).status).toBe(200);
@@ -420,7 +420,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
       expect((await b.resolve()) !== null).toBe(true);
     }
     const before = await factorState(f);
-    const result = await b.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const result = await b.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     expect(result.status >= 400).toBe(true); expect(result.json?.totpURI === undefined).toBe(true);
     expect(result.setCookie.length).toBe(0); expect(await factorState(f)).toEqual(before);
   });
@@ -484,7 +484,7 @@ describe("A3-I13 durable admission, real library, one owner (I17 step candidate)
     const sentinel = "I13-credential-sentinel-do-not-log";
     const result = await verify(b, sentinel);
     const serialized = JSON.stringify({ json: result.json, sql: f.control.trace, entries: f.control.admission.entries, events: f.evidence.events, logs: f.evidence.logs, receipts: await rows(f, `SELECT * FROM ${ADMISSION.receipts}`), evidence: await rows(f, `SELECT * FROM ${ADMISSION.evidence}`) });
-    for (const value of [sentinel, opaque, OWNER_PASSWORD, SECRET, ...codes, authenticator.code()]) expect(serialized.includes(value)).toBe(false);
+    for (const value of [sentinel, opaque, HUMAN_PASSWORD, SECRET, ...codes, authenticator.code()]) expect(serialized.includes(value)).toBe(false);
     expect(result.setCookie.length).toBe(0);
   });
 });

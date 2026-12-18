@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { createControllerServer } from "@/server/http-server";
@@ -16,20 +15,20 @@ import { EventStream } from "@/server/events";
 import { ControlService } from "@/server/control-service";
 import { ProcessManager } from "@/server/process-manager";
 import { Authenticator } from "./factor-fixture";
-import { PROVIDER_ENTRY } from "./fixture";
+import { count, PROVIDER_ENTRY } from "./fixture";
+import { seedHuman } from "./account-seeds";
 
 const closes: Array<() => Promise<void> | void> = [];
 afterEach(async () => { vi.useRealTimers(); for (const close of closes.splice(0).reverse()) await close(); });
 let peers = 1;
-const ownerId = "69849424-2aba-4fdd-b4fa-a394a77a193c";
+const humanId = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 const password = "production-finite-password-123";
-const email = "owner@fixture.invalid";
+const email = "human@fixture.invalid";
 async function fixture(enrolled = true) {
   const root = mkdtempSync(join(tmpdir(), "rbac-production-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   let store = new SqliteStateStore(join(root, "state.sqlite3"));
-  let first = true;
-  const oldIdentity = new IdentityService(store, undefined, () => { if (first) { first = false; return ownerId; } return crypto.randomUUID(); }, undefined, undefined, store);
-  const owner = oldIdentity.bootstrapOwnerSession();
+  // A synthetic human account from the account.create writer; schema 57 has no owner.
+  seedHuman(store, humanId);
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
   const installation = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
   const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
@@ -37,11 +36,11 @@ async function fixture(enrolled = true) {
   let composition = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
   const execute = (action: string, input?: unknown) => composition.execute({ command: "auth-provider", action, ...(input ? { input } : {}) });
   await execute("configure", { module: entry, origin: "https://controller.test", signingSecret: { kind: "generate" } });
-  if (enrolled) await composition.execute({ command: "auth-provider", action: "enroll", principalId: ownerId, input: { email, name: "Owner", password } });
+  if (enrolled) await composition.execute({ command: "auth-provider", action: "enroll", principalId: humanId, input: { email, name: "Human", password } });
   const select = authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} });
   if (!enrolled) {
     closes.push(async () => { await composition.dispose(); await store.closeAfterDrain(); });
-    return { select, authentication, store, composition, installation, owner };
+    return { select, authentication, store, composition, installation, root };
   }
   await select({ command: "mode set", value: "better-auth" });
   expect(authentication.status()).toMatchObject({ activeMode: "token", configuredMode: "better-auth", restartRequired: true });
@@ -81,7 +80,7 @@ async function fixture(enrolled = true) {
       incoming.end(body === undefined ? undefined : JSON.stringify(body));
     });
   };
-  return { select, authentication, store, composition, installation, owner, call, cookie };
+  return { select, authentication, store, composition, installation, root, call, cookie };
 }
 
 describe("actual controller production account composition", () => {
@@ -93,19 +92,23 @@ describe("actual controller production account composition", () => {
     await expect(f.authentication.prepareAccountMode()).rejects.toThrow("unavailable");
     expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: false });
   });
-  it("refuses missing owner enrollment without changing mode", async () => {
+  it("selects better-auth from provider readiness alone: no enrollment, owner or admin is needed and nothing is granted (D3-1a)", async () => {
     const f = await fixture(false);
-    await expect(f.select({ command: "mode set", value: "better-auth" })).rejects.toThrow();
-    expect(f.authentication.status()).toMatchObject({ activeMode: "token", configuredMode: "token" });
+    const path = join(f.root, "state.sqlite3"), tables = ["account_grants", "principal_credentials", "authentication_ba_user", "authentication_provider_subjects"];
+    const before = tables.map(table => count(path, table));
+    await expect(f.select({ command: "mode set", value: "better-auth" })).resolves.toMatchObject({ activeMode: "token", configuredMode: "better-auth", restartRequired: true });
+    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: true });
+    expect(tables.map(table => count(path, table))).toEqual(before);
   });
-  it("prepares before restart, publicly logs in the same owner and denies every unsupported legacy surface", async () => {
+  it("prepares before restart, publicly logs in the same human and denies every unsupported legacy surface", async () => {
     const f = await fixture(); if (!f.call) throw new Error("Missing public composition");
-    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: true, owner: { principal: { id: ownerId } } });
+    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).toMatchObject({ productionAccountModeAvailable: true });
+    expect(await f.composition.execute({ command: "auth-provider", action: "status" })).not.toHaveProperty("owner");
     expect((await f.call("/api/auth/status")).body).toEqual({ mode: "better-auth", loginAvailable: true });
     const login = await f.call("/api/auth/sign-in/email", { email, password });
     expect(login.status).toBe(200); expect(JSON.stringify(login.body)).not.toMatch(/token|password|hash/);
     expect(login.headers.get("cache-control")).toBe("no-store");
-    const session = await f.call("/api/auth/get-session"); expect(session.status).toBe(200); expect(JSON.stringify(session.body)).toContain(ownerId);
+    const session = await f.call("/api/auth/get-session"); expect(session.status).toBe(200); expect(JSON.stringify(session.body)).toContain(humanId);
     for (const path of ["/api/dashboard", "/api/events", "/api/backups", "/api/user-backups", "/api/metrics", "/api/directories", "/api/identity/bootstrap", "/api/identity/admin",
       "/api/projects/x/environment", "/api/projects/x/storage/cache", "/api/projects/x/godot-web", "/api/dev-vault", "/api/auth/sign-up/email", "/api/auth/revoke-sessions", "/api/auth/update-user"]) {
       expect((await f.call(path, {})).status, path).toBe(401);
@@ -115,7 +118,7 @@ describe("actual controller production account composition", () => {
     expect((await f.call("/api/auth/sign-out", {})).status).toBe(200);
     expect((await f.call("/api/auth/get-session", undefined, { cookie: `__Secure-wtc.session_token=${old}` })).body).toMatchObject({ authenticated: false });
     expect(f.authentication.authenticateInstallation(f.installation)).toBeNull();
-    expect(() => f.composition.identity.describeIdentity({ principalId: ownerId, principalKind: "owner", credentialId: f.owner.credential.id, authenticationMethod: "owner_session" })).toThrow();
+    expect(() => f.composition.identity.describeIdentity({ principalId: humanId, principalKind: "owner", credentialId: "retired-owner-session", authenticationMethod: "owner_session" } as never)).toThrow();
   });
   it("enforces integrated public TOTP enrollment/login replay and committed failed-guess budgets", async () => {
     const f = await fixture(); if (!f.call) throw new Error("Missing public composition");

@@ -8,7 +8,7 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { loadAuthenticationProvider, ProviderKnowledgeApplication } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
-import { Client, count, ISSUANCE, OWNER_EMAIL, OWNER_PASSWORD, readCommitted, readyIssuance } from "./fixture";
+import { Client, count, ISSUANCE, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted, readyIssuance } from "./fixture";
 import { cliFixture, onlineCliFixture } from "./cli-provider-fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
@@ -17,23 +17,26 @@ import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { BrowserClient } from "./browser-authentication-fixture";
+import { disableSeededAccount, seedAgent, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
 afterEach(() => vi.restoreAllMocks());
-const enrollment = { email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD };
+const enrollment = { email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD };
 const nextPassword = "fixture-new-cli-password-2";
 const rows = (path: string, table: string) => readCommitted(path, db => db.prepare(`SELECT * FROM "${table}" ORDER BY 1`).all());
 let peer = 1;
 const client = (f: Awaited<ReturnType<typeof onlineCliFixture>>) => new Client(f.runtime(), `198.19.0.${peer++}`);
 
 describe("protected CLI provider administration against actual SQLite/Better Auth", () => {
-  it("runs offline without listeners, creates only a stable principal, enrolls, recovers and reopens preserved material", async () => {
+  it("runs offline without listeners, enrolls a seeded human, recovers and reopens preserved material", async () => {
     const f = cliFixture();
     try {
       await f.configure(); const principalId = await f.create();
       const material = readFileSync(join(f.paths.dataDirectory, "authentication-provider.json"));
       for (const table of ["principal_credentials", "knowledge_project_grants", "knowledge_role_bindings", "authentication_ba_user"]) expect(count(f.paths.databasePath, table)).toBe(0);
       expect(await f.run(["status", "--principal-id", principalId])).toMatchObject({ maintenance: "not_loaded", principal: { id: principalId, enrollment: "absent" } });
-      await expect(f.create()).rejects.toMatchObject({ code: "owner_already_initialized" });
+      await expect(f.run(["owner", "create"])).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(f.run(["human", "create"])).rejects.toMatchObject({ code: "invalid_input" });
+      for (const table of ["principal_credentials", "knowledge_project_grants", "authentication_ba_user"]) expect(count(f.paths.databasePath, table)).toBe(0);
       await f.run(["enroll", "--principal-id", principalId, ...f.input(enrollment)]);
       const user = rows(f.paths.databasePath, "authentication_ba_user"), account = rows(f.paths.databasePath, "authentication_ba_account");
       await f.run(["recover", "--principal-id", principalId, ...f.input({ newPassword: nextPassword })]);
@@ -53,7 +56,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
     } finally { f.remove(); }
   });
 
-  it.each(["open", "token"] as const)("uses the online owner, shares lazy initialization and leaves active/pending %s authority unchanged", async mode => {
+  it.each(["open", "token"] as const)("uses the online human, shares lazy initialization and leaves active/pending %s authority unchanged", async mode => {
     const held = gate();
     const f = await onlineCliFixture({ mode, beforeLoad: () => held.opened });
     try {
@@ -63,12 +66,12 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect((await f.run(["status"])).maintenance).toBe("not_loaded"); expect(f.loads()).toBe(0);
       const enrollmentCall = f.run(["enroll", "--principal-id", f.principalId, ...f.input(enrollment)]);
       await vi.waitFor(() => expect(f.loads()).toBe(1));
-      const second = f.run(["recover", "--principal-id", "missing-owner", ...f.input({ newPassword: nextPassword })]).catch(error => error);
+      const second = f.run(["recover", "--principal-id", "missing-human", ...f.input({ newPassword: nextPassword })]).catch(error => error);
       held.open(); await enrollmentCall; expect(await second).toMatchObject({ code: "not_linked" });
       expect(f.loads()).toBe(1); expect(await f.runCore(() => f.authentication.status())).toEqual(pending);
       expect(initial.activeMode).toBe(mode);
       if (mode === "token") expect(await f.runCore(() => f.authentication.authenticateInstallation(f.token))).not.toBeNull();
-      expect((await f.run(["status", "--principal-id", f.principalId])).principal).toEqual({ id: f.principalId, kind: "owner", status: "active", enrollment: "active" });
+      expect((await f.run(["status", "--principal-id", f.principalId])).principal).toEqual({ id: f.principalId, kind: "human", status: "active", enrollment: "active" });
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
       await expect(f.runCore(() => f.authentication.setMode("better-auth", "fixture"))).rejects.toMatchObject({ code: "provider_unavailable" });
       await f.configure("https://next.test", "preserve");
@@ -109,9 +112,8 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(101);
       const identity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, f.runtime());
       const project = await f.runCore(() => {
-        const p = { id: "cli-grant", name: "CLI grant", status: "active" as const, revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        f.store.saveKnowledgeProject(p, "fixture");
-        f.store.saveKnowledgeProjectGrant({ principalId: f.principalId, projectId: p.id, permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "fixture");
+        const p = seedKnowledgeProject(f.store, "CLI grant");
+        seedHumanKnowledge(f.store, f.principalId, p.id, ["knowledge:read", "knowledge:write"]);
         return p;
       });
       const before = Object.fromEntries(["remote_principals", "knowledge_project_grants", "knowledge_role_bindings", "principal_credentials", "authentication_provider_subjects"].map(table => [table, rows(f.paths.databasePath, table)]));
@@ -129,10 +131,9 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       await expect(f.runCore(() => identity.issueAgentToken({ principalId: "agent", label: "denied" }, actor!))).rejects.toMatchObject({ code: "owner_authentication_required" });
       for (const [table, snapshot] of Object.entries(before)) expect(rows(f.paths.databasePath, table)).toEqual(snapshot);
       expect(rows(f.paths.databasePath, "authentication_ba_user")).toEqual(users);
-      await f.runCore(() => f.store.saveKnowledgeRoleBinding({ principalId: f.principalId, projectId: project.id, role: "reader", revision: 1,
-        updatedAt: new Date().toISOString(), revokedAt: new Date().toISOString() }, 0, "fixture"));
+      await f.runCore(() => seedHumanKnowledge(f.store, f.principalId, project.id, "revoke"));
       const tombstones = rows(f.paths.databasePath, "knowledge_role_bindings"), grants = rows(f.paths.databasePath, "knowledge_project_grants");
-      await f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: OWNER_PASSWORD })]);
+      await f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: HUMAN_PASSWORD })]);
       expect(rows(f.paths.databasePath, "knowledge_role_bindings")).toEqual(tombstones);
       expect(rows(f.paths.databasePath, "knowledge_project_grants")).toEqual(grants);
       const relogin = client(f); await relogin.signIn(); const denied = await f.runtime().authenticate(new Headers({ cookie: relogin.cookieHeader() }));
@@ -151,11 +152,14 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(await c.resolve()).not.toBeNull(); expect((await client(f).signIn()).status).toBe(200);
       expect(rows(f.paths.databasePath, "controller_audit_events")).toEqual(before);
       faults.beforeRecoveryCommit = undefined;
-      await f.runCore(() => f.store.savePrincipal({ id: f.principalId, kind: "owner", status: "revoked" }, "fixture"));
+      await f.runCore(() => disableSeededAccount(f.store, f.principalId));
       const accounts = rows(f.paths.databasePath, "authentication_ba_account"), sessions = rows(f.paths.databasePath, "authentication_ba_session");
       await expect(f.run(["recover", "--principal-id", f.principalId, ...f.input({ newPassword: nextPassword })])).rejects.toMatchObject({ code: "principal_unavailable" });
       expect(rows(f.paths.databasePath, "authentication_ba_account")).toEqual(accounts); expect(rows(f.paths.databasePath, "authentication_ba_session")).toEqual(sessions);
-      await expect(f.create()).rejects.toMatchObject({ code: "owner_already_initialized" });
+      await expect(f.run(["status", "--principal-id", f.principalId])).resolves.toMatchObject({ principal: { id: f.principalId, kind: "human", status: "revoked" } });
+      // A disabled human neither keeps a session nor gets one from the still-mapped password.
+      expect(await c.resolve()).toBeNull();
+      const late = client(f); await late.signIn(); expect(await late.resolve()).toBeNull();
     } finally { await f.close(); }
   });
 
@@ -187,21 +191,23 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
     } finally { f.remove(); }
   });
 
-  it("reports ambiguous historical owners honestly, refuses wrong principal kinds and never maps duplicate email", async () => {
+  it("refuses retired owner rows and wrong principal kinds, projects no owner and never maps duplicate email", async () => {
     const f = await onlineCliFixture();
     try {
-      await f.runCore(() => {
-        f.store.savePrincipal({ id: "historical-owner", kind: "owner", status: "active" }, "fixture");
-        f.store.savePrincipal({ id: "machine-agent", kind: "agent", status: "active" }, "fixture");
+      const second = await f.runCore(() => {
+        expect(() => f.store.savePrincipal({ id: "historical-owner", kind: "owner", status: "active" }, "fixture")).toThrow();
+        seedAgent(f.store, "machine-agent"); return seedHuman(f.store);
       });
-      expect(await f.run(["status"])).toMatchObject({ owner: { state: "ambiguous" } });
-      expect((await f.run(["status"])).owner).not.toHaveProperty("principal");
+      expect(await f.run(["status"])).not.toHaveProperty("owner");
+      await expect(f.run(["status", "--principal-id", "historical-owner"])).rejects.toMatchObject({ code: "principal_unavailable" });
       await expect(f.run(["enroll", "--principal-id", "machine-agent", ...f.input(enrollment)])).rejects.toMatchObject({ code: "principal_unavailable" });
       await f.run(["enroll", "--principal-id", f.principalId, ...f.input(enrollment)]);
-      await expect(f.run(["enroll", "--principal-id", "historical-owner", ...f.input(enrollment)])).rejects.toMatchObject({ code: "provider_failed" });
-      expect(await f.run(["status", "--principal-id", "historical-owner"])).toMatchObject({ principal: { enrollment: "absent" } });
+      await expect(f.run(["enroll", "--principal-id", second, ...f.input(enrollment)])).rejects.toMatchObject({ code: "provider_failed" });
+      expect(await f.run(["status", "--principal-id", second])).toMatchObject({ principal: { enrollment: "absent" } });
       expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(1); expect(count(f.paths.databasePath, "authentication_provider_subjects")).toBe(1);
-      await expect(f.create()).rejects.toMatchObject({ code: "owner_already_initialized" });
+      for (const retired of [["owner", "create"], ["human", "create"], ["human", "list"], ["human", "disable", "--principal-id", second]]) {
+        await expect(f.run(retired)).rejects.toMatchObject({ code: "invalid_input" });
+      }
     } finally { await f.close(); }
   });
 
@@ -212,8 +218,14 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       events: new EventStream(f.store.admission), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
       mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
     try {
-      for (const extra of ["actor", "subject", "role", "faultInjection", "mode", "credentialId"]) {
-        await expect(requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action: "owner-create", [extra]: "sentinel" }))
+      for (const action of ["status", "owner-create", "human-create", "human-list", "human-disable"]) {
+        for (const extra of ["actor", "subject", "role", "faultInjection", "mode", "credentialId"]) {
+          await expect(requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action, [extra]: "sentinel" }))
+            .rejects.toMatchObject({ code: "invalid_input" });
+        }
+      }
+      for (const action of ["owner-create", "human-create", "human-list", "human-disable"]) {
+        await expect(requestAdminSocket(f.paths.adminSocketPath, { command: "auth-provider", action, principalId: f.principalId }))
           .rejects.toMatchObject({ code: "invalid_input" });
       }
       expect(f.loads()).toBe(0);

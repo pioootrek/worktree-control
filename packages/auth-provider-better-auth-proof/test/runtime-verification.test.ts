@@ -13,12 +13,13 @@ import { KnowledgeService } from "@/server/modules/knowledge";
 import { acquireControllerLock } from "@/server/controller-lock";
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 import type { CompactEnvelope } from "@/server/modules/status";
-import { runtimeReaderFixture, EXISTING_OWNER } from "./runtime-reader-fixture";
+import { runtimeReaderFixture, EXISTING_HUMAN } from "./runtime-reader-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
 import { gate } from "./strict-fixture";
+import { seedHuman } from "./account-seeds";
 import type { ProcessManager } from "@/server/process-manager";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
-import { OWNER_PASSWORD, ORIGIN } from "./fixture";
+import { HUMAN_PASSWORD, ORIGIN } from "./fixture";
 
 const route = "/api/runtime/tests";
 type F = Awaited<ReturnType<typeof fixture>>;
@@ -30,10 +31,10 @@ async function fixture() {
   const f = await runtimeReaderFixture({verification:true,mutations:true});
   await f.core(() => f.store.releaseReservation(f.a.id,"local-user",true));
   await f.enroll(); const http = await f.listen();
-  expect((await http.human.login(OWNER_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
-  expect((await http.owner.login()).status).toBe(200);
+  expect((await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await http.existing.login()).status).toBe(200);
   const second = new BrowserClient(http.human.socketPath);
-  expect((await second.login(OWNER_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
+  expect((await second.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
   const enqueueInput = {operation:"enqueue",projectId:f.a.id,worktreePath:f.a.repositoryPath,presetId:"node:test",idempotencyKey:"enqueue"};
   const terminal = async (id:string) => { await vi.waitFor(async()=>expect((await f.core(()=>f.store.getTestRun(id)))?.telemetry?.finalizedAt).toBeTruthy());return f.core(()=>f.store.getTestRun(id)!); };
   const block = async () => {
@@ -68,7 +69,7 @@ describe("real provider human finite verification",()=>{
     try {
       await assign(f);expect(f.load).not.toHaveBeenCalled();
       const listed=await f.run(["runtime-access","list","--principal-id",f.human]);expect(JSON.stringify(listed)).toContain("tests:run");
-      await f.enroll();const http=await f.listen();await http.human.login(OWNER_PASSWORD,"runtime-human@fixture.invalid");const actor=await f.actor(http.human);
+      await f.enroll();const http=await f.listen();await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid");const actor=await f.actor(http.human);
       expect((await f.core(()=>f.composition.identity.describeIdentity(actor))).runtimeAccess).toEqual([{projectId:f.a.id,actions:["tests:run"],expiresAt:null}]);
       for(const action of ["projects:read","claims:manage","runtime:control","profiles:select","config:write"] as const) await expect(f.core(()=>f.composition.identity.authorizeRuntime(actor,f.a.id,action))).rejects.toMatchObject({code:"runtime_forbidden"});
       await expect(f.run(["runtime-access","set",...f.input({principalId:f.human,scope:{kind:"runtime-project",id:f.b.id},role:"operator",expectedRevision:0})])).rejects.toThrow();
@@ -94,23 +95,23 @@ describe("real provider human finite verification",()=>{
         expect((await f.call({operation:"presets",projectId:f.a.id})).status).toBe(403);
       }
       await assign(f,["tests:run"],2);const queued=await f.enqueue(),id=queued.status.runId;await f.terminal(id);
-      await assign(f,["tests:run"],0,EXISTING_OWNER);
-      for(const client of [f.second,f.http.owner]) for(const operation of ["status","cancel","wait"]) {
+      await assign(f,["tests:run"],0,EXISTING_HUMAN);
+      for(const client of [f.second,f.http.existing]) for(const operation of ["status","cancel","wait"]) {
         const body={operation,runId:id,...(operation==="wait"?{cursor:queued.cursor,timeoutMs:1}:{})};
         const denied=await f.call(body,client);expect(denied).toMatchObject({status:403,body:{code:"project_access_denied"}});
         expect((await f.call({...body,runId:randomUUID()},client)).body).toEqual(denied.body);
       }
       const actor=await f.actor(f.http.human);
-      for(const caller of [{...actor},f.agentActor,f.oldOwner])await expect(f.service.humanVerificationOperation(caller as ProviderSessionActor,{operation:"status",runId:id})).rejects.toThrow();
+      for(const caller of [{...actor},f.agentActor,f.legacyBearer])await expect(f.service.humanVerificationOperation(caller as ProviderSessionActor,{operation:"status",runId:id})).rejects.toThrow();
       await expect(foreign.service.humanVerificationOperation(actor,{operation:"presets",projectId:foreign.a.id})).rejects.toThrow();
       const missing=new IdentityService(f.store,undefined,undefined,undefined,undefined,f.store,undefined,f.store.runtimeMemberships());
       await expect(f.core(()=>missing.captureHumanVerificationAuthority(actor,f.a.id))).rejects.toThrow();
       expect((await f.call({...f.enqueueInput},f.second)).status).toBe(403); // same durable key cannot duplicate old session work
       expect(readFileSync(f.marker,"utf8").match(/spawn/g)).toHaveLength(1);
       expect((await f.call({...f.enqueueInput,presetId:"node:other"})).status).not.toBe(200);
-      const other=(await f.composition.execute({command:"auth-provider",action:"human-create"}) as {principal:{id:string}}).principal.id;
-      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:other,input:{email:"jobs-other@fixture.invalid",name:"Other",password:OWNER_PASSWORD}});await assign(f,["tests:run"],0,other);
-      const client=new BrowserClient(f.http.human.socketPath);await client.login(OWNER_PASSWORD,"jobs-other@fixture.invalid");expect((await f.call({operation:"status",runId:id},client)).status).toBe(403);
+      const other=await f.core(()=>seedHuman(f.store));
+      await f.composition.execute({command:"auth-provider",action:"enroll",principalId:other,input:{email:"jobs-other@fixture.invalid",name:"Other",password:HUMAN_PASSWORD}});await assign(f,["tests:run"],0,other);
+      const client=new BrowserClient(f.http.human.socketPath);await client.login(HUMAN_PASSWORD,"jobs-other@fixture.invalid");expect((await f.call({operation:"status",runId:id},client)).status).toBe(403);
     }finally{await foreign.close();await f.close();}
   });
   it("rejects raw authority/commands/duplicate fields, wrong host/origin/content type and legacy token bypass",async()=>{
@@ -261,12 +262,12 @@ describe("real provider human finite verification",()=>{
       expect(await f.core(()=>f.store.listTestRuns())).toEqual([]);expect(readFileSync(f.marker,"utf8").match(/spawn/g)).toHaveLength(1);
     }finally{await f.close();}
   });
-  it("owner password recovery invalidates the queued original provider session, and a new login cannot adopt its key",async()=>{
+  it("existing human password recovery invalidates the queued original provider session, and a new login cannot adopt its key",async()=>{
     const f=await fixture(),blocker=await f.block();try{
-      await assign(f,["tests:run"],0,EXISTING_OWNER);const r=await f.call(f.enqueueInput,f.http.owner);expect(r.status).toBe(200);const id=(r.body.status as ScopedTestRunStatus).runId;
-      await f.run(["recover","--principal-id",EXISTING_OWNER,...f.input({newPassword:"replacement-jobs-password-123"})]);
+      await assign(f,["tests:run"],0,EXISTING_HUMAN);const r=await f.call(f.enqueueInput,f.http.existing);expect(r.status).toBe(200);const id=(r.body.status as ScopedTestRunStatus).runId;
+      await f.run(["recover","--principal-id",EXISTING_HUMAN,...f.input({newPassword:"replacement-jobs-password-123"})]);
       blocker.release();expect((await f.terminal(id)).phase).toBe("failed");
-      expect((await f.http.owner.login("replacement-jobs-password-123")).status).toBe(200);expect((await f.call(f.enqueueInput,f.http.owner)).status).toBe(403);
+      expect((await f.http.existing.login("replacement-jobs-password-123")).status).toBe(200);expect((await f.call(f.enqueueInput,f.http.existing)).status).toBe(403);
       expect(existsSync(f.marker)).toBe(false);
     }finally{blocker.release();await f.close();}
   });

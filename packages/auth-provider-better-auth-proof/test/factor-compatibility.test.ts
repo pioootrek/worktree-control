@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { Authenticator, Browser, cleanupFactorRoots, closeFactor, factorFixture, factorState, fixtureSql, loadFactorProvider, withFault, type FactorFixture } from "./factor-fixture";
 import { COOKIE, FACTOR_MODEL } from "./factor-provider";
-import { OWNER_PASSWORD } from "./fixture";
+import { HUMAN_PASSWORD } from "./fixture";
 
 const fixtures: FactorFixture[] = [];
 const create = async (mode: "native" | "bounded" = "native") => {
@@ -13,7 +13,7 @@ const create = async (mode: "native" | "bounded" = "native") => {
 const setup = async (f: FactorFixture, confirm = true) => {
   const browser = new Browser(f);
   expect((await browser.signIn()).status).toBe(200);
-  const result = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+  const result = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
   expect(result.status).toBe(200);
   const authenticator = new Authenticator(result.json!.totpURI as string);
   const codes = result.json!.backupCodes as string[];
@@ -145,7 +145,7 @@ describe("A3-I12 native characterization (passing here does not accept MFA)", ()
     const f = await create(); const passwordOnly = new Browser(f);
     expect((await passwordOnly.signIn()).status).toBe(200);
     const { codes } = await setup(f);
-    const regenerated = await passwordOnly.post("/two-factor/generate-backup-codes", { password: OWNER_PASSWORD });
+    const regenerated = await passwordOnly.post("/two-factor/generate-backup-codes", { password: HUMAN_PASSWORD });
     expect(regenerated.status).toBe(200);
     expect((await (await pending(f)).post("/two-factor/verify-backup-code", { code: codes[0] })).status).toBe(401);
     const fresh = regenerated.json!.backupCodes as string[];
@@ -264,7 +264,7 @@ describe("SQL failure boundaries", () => {
     const f = await create("bounded"), browser = new Browser(f); await browser.signIn();
     const before = await state(f);
     f.control.fault = { sql: /^insert into "authentication_ba_two_factor"/i, when: "after", remaining: 1 };
-    const result = await browser.post("/two-factor/enable", { password: OWNER_PASSWORD });
+    const result = await browser.post("/two-factor/enable", { password: HUMAN_PASSWORD });
     expect(result.status).toBe(500); expect(result.json?.totpURI === undefined).toBe(true);
     expect(await state(f)).toEqual(before);
   });

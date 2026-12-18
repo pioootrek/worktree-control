@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { cleanupFactorRoots, Browser, fixtureSql, Authenticator, loadFactorProvider, principalRows, REVOKE_MAPPED_PRINCIPALS, withRevoked, type PrincipalRow } from "./factor-fixture";
 import { newFactorControl, COOKIE } from "./factor-provider";
-import { OWNER_PASSWORD, SECRET } from "./fixture";
+import { HUMAN_PASSWORD, SECRET } from "./fixture";
 import { gate } from "./strict-fixture";
 import { PasskeyAuthenticator, type CeremonyOptions, type AuthenticatorInput } from "./passkey-authenticator";
 import { closePasskey, loadPasskey, observePasskeySession, passkeyFixture, passkeyState, type PasskeyFixture } from "./passkey-fixture";
@@ -33,8 +33,8 @@ const complete = (browser:Browser,response:unknown,signal?:AbortSignal) => brows
 /** The principal change revoked exactly the mapped account under test; the reserved operator author and every other row are unchanged. */
 function revokedOnlyOwner(f:PasskeyFixture,before:PrincipalRow[],after:PrincipalRow[]) {
   expect(before).toContainEqual({id:"operator",kind:"operator",status:"active"});
-  expect(before).toContainEqual({id:f.owner.principalId,kind:"owner",status:"active"});
-  expect(after).toEqual(withRevoked(before,[f.owner.principalId]));
+  expect(before).toContainEqual({id:f.human.principalId,kind:"human",status:"active"});
+  expect(after).toEqual(withRevoked(before,[f.human.principalId]));
 }
 async function owned(fn:(f:PasskeyFixture)=>Promise<void>, additionalEmails:string[] = []) {
   const f = await passkeyFixture(undefined,additionalEmails);
@@ -103,7 +103,7 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
   }));
   test("registration is bound to exact current session and mapped opaque subject",async () => owned(async f => {
     const b = new Browser(f);success(await b.signIn());const o = await options(b,"register"), a = new PasskeyAuthenticator();
-    const other = new Browser(f);success(await other.post("/sign-in/email",{email:"second@fixture.invalid",password:OWNER_PASSWORD}));
+    const other = new Browser(f);success(await other.post("/sign-in/email",{email:"second@fixture.invalid",password:HUMAN_PASSWORD}));
     other.cookies.set(PASSKEY_COOKIE,b.cookies.get(PASSKEY_COOKIE)!);
     denial(await other.post("/passkey/verify-registration",{response:a.register(o)}));
     expect((await passkeyState(f)).credentials.length).toBe(0);expect(f.control.observations.length).toBe(0);
@@ -169,7 +169,7 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
     const b=new Browser(f);
     for(const path of ["/sign-up/email","/passkey/delete-passkey","/passkey/update-passkey","/two-factor/disable","/two-factor/verify-backup-code"]) expect((await b.post(path,{})).status).toBe(404);
     denial(await b.post("/passkey/generate-register-options",{},{method:"GET"}));
-    denial(await b.post("/sign-in/email",{email:"unknown@fixture.invalid",password:OWNER_PASSWORD}));
+    denial(await b.post("/sign-in/email",{email:"unknown@fixture.invalid",password:HUMAN_PASSWORD}));
     expect((await passkeyState(f)).sessions.length).toBe(0);
   }));
   test("optional methods leave unprotected password accounts usable; enrolled protection cannot be bypassed by password or trust cookie",async()=>owned(async f=>{
@@ -185,7 +185,7 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
     const factor=await loadFactorProvider(f,newFactorControl("bounded"));
     try {
       const b=new Browser(factor);success(await b.signIn());
-      const enabled=await b.post("/two-factor/enable",{password:OWNER_PASSWORD});success(enabled);
+      const enabled=await b.post("/two-factor/enable",{password:HUMAN_PASSWORD});success(enabled);
       const app=new Authenticator(String(enabled.json!.totpURI));
       success(await b.post("/two-factor/verify-totp",{code:app.code()}));
     } finally {await factor.runtime.dispose();}
@@ -307,7 +307,7 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
     const response={...a.response,response:{...a.response.response,signature:Buffer.from(sentinel).toString("base64url")}};
     const result=await complete(a.browser,response);
     const serialized=JSON.stringify({dto:result.json,state:await passkeyState(f),trace:f.control.trace,observations:f.control.observations,events:f.evidence.events,logs:f.evidence.logs});
-    for(const value of [sentinel,Buffer.from(sentinel).toString("base64url"),opaque,browser.cookies.get(COOKIE.session)!,OWNER_PASSWORD,SECRET]) expect(serialized.includes(value)).toBe(false);
+    for(const value of [sentinel,Buffer.from(sentinel).toString("base64url"),opaque,browser.cookies.get(COOKIE.session)!,HUMAN_PASSWORD,SECRET]) expect(serialized.includes(value)).toBe(false);
     expect(result.setCookie.length).toBe(0);expect(f.control.trace.length<=1024).toBe(true);
     const original=JSON.stringify({dto:result.json,trace:f.control.trace});
     // Even intentional assertion diagnostics include only this safe projection.
@@ -346,7 +346,7 @@ describe("A3-I14 pinned real passkey proof, nonauthorizing",() => {
     for(let i=0;i<7;i++){const a=await assertion(f,authenticator,{userHandle:"d3Jvbmc"});denial(await complete(a.browser,a.response));}
     await f.runtime.dispose();Object.assign(f,await loadPasskey(f,f.control));
     const before=f.control.entries.length,a=await assertion(f,authenticator);denial(await complete(a.browser,a.response));expect(f.control.entries.length).toBe(before);
-    const b=new Browser(f);success(await b.post("/sign-in/email",{email:"second@fixture.invalid",password:OWNER_PASSWORD}));
+    const b=new Browser(f);success(await b.post("/sign-in/email",{email:"second@fixture.invalid",password:HUMAN_PASSWORD}));
     const other=new PasskeyAuthenticator(),o=await options(b,"register");success(await b.post("/passkey/verify-registration",{response:other.register(o)}));
     expect((await passkeyState(f)).credentials.length).toBe(2);
   },["second@fixture.invalid"]));

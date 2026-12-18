@@ -6,7 +6,7 @@ import { loadAuthenticationProvider } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
 import { browserFixture, TRANSPORT_LIMITS, type BrowserClient, type BrowserFixture, type HttpResult } from "./browser-authentication-fixture";
 import { betweenResultAndRelease, enableTotp, enrollPasskey, enrollTotp, live, options, passkeyLogin, post, refused, S, signIn, stage, strength, totpLogin, unauthenticated } from "./browser-factor-helpers";
-import { BASE_URL, cleanupRoots, count, IP_HEADER, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, PROVIDER_ENTRY, readyIssuance, SECRET, SESSION_POLICY, storeFixture } from "./fixture";
+import { BASE_URL, cleanupRoots, count, IP_HEADER, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, readyIssuance, SECRET, SESSION_POLICY, storeFixture } from "./fixture";
 import { advance, factorOptions, protectionState, STEP } from "./integrated-fixture";
 import { PasskeyAuthenticator } from "./passkey-authenticator";
 import { cleanupStrictRoots, gate, sleep } from "./strict-fixture";
@@ -42,13 +42,13 @@ const losingResponses = (f: BrowserFixture) => {
     const before = handle.mock.results.length, call = f.client().start(LOGIN);
     call.completed.catch(() => undefined);
     current = call;
-    call.send(JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }));
+    call.send(JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }));
     await vi.waitFor(() => expect(handle.mock.results.length).toBe(before + 1));
     await handle.mock.results[before]!.value;
   };
 };
 const directLogin = (f: BrowserFixture) => f.runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST",
-  headers: new Headers({ origin: ORIGIN, "content-type": "application/json", [IP_HEADER]: "198.18.3.3" }), body: JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }) })).result;
+  headers: new Headers({ origin: ORIGIN, "content-type": "application/json", [IP_HEADER]: "198.18.3.3" }), body: JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }) })).result;
 /** Armed by the session write, so it never hits a separate charge COMMIT. */
 const lostAcknowledgment = (faults: ProofFaultInjection) => { faults.sqlFault = { sql: /^commit$/i, when: "after", remaining: 1, afterSql: /^insert into "authentication_ba_session"/i }; };
 const knownCommitted = (result: HttpResult) => {
@@ -227,7 +227,7 @@ describe("a known COMMIT whose acknowledgment was lost", () => {
   it("keeps a replaced password and its revocations, and removes the unreleased replacement session", async () => {
     const faults: ProofFaultInjection = {}, f = await create({ faults }), client = await f.client().authenticated(), other = await f.client().authenticated();
     lostAcknowledgment(faults);
-    const result = await client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD } });
+    const result = await client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD } });
     faults.sqlFault = undefined;
     knownCommitted(result);
     await settledSessions(f, []);
@@ -241,7 +241,7 @@ describe("a known COMMIT whose acknowledgment was lost", () => {
   it("keeps a failed notification's classification, and still removes the unreleased replacement", async () => {
     const f = await create(), client = await f.client().authenticated();
     f.evidence.failInvalidation = true;
-    const result = await client.call("/api/auth/change-password", { body: { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD } });
+    const result = await client.call("/api/auth/change-password", { body: { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD } });
     expect(result).toMatchObject({ status: 500, body: { code: "committed_notification_failed", committed: true } });
     expect(live(result)).toEqual([]);
     await settledSessions(f, []);

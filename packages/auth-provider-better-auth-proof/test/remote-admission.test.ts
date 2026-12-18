@@ -22,32 +22,36 @@ import { loadProof, readCommitted } from "./fixture";
 import { request } from "./server-request";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
+import { seedAgentWithToken, seedToken, seedWorker } from "./account-seeds";
+import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 
 afterEach(cleanupStrictRoots);
 async function remote(f: StrictProof, expiresAt?: string) {
   const data = await f.run(() => {
     const local = f.store.addProject({ name: "remote fixture", repositoryPath: f.root, port: 3897, executable: "", args: [], launchPreset: "none" });
-    const principal = f.identity.createWorker(f.ownerActor), issued = f.identity.issueWorkerToken({ principalId: principal.id, label: "remote fixture", expiresAt }, f.ownerActor);
+    const principal = { id: seedWorker(f.store) }, issued = seedToken(f.store, principal.id, "worker_token", "remote fixture", expiresAt ? new Date(expiresAt).toISOString() : null);
+    // The submitting caller: a seeded agent token with an explicit remote grant (no owner session exists).
+    const submitter = seedAgentWithToken(f.store, "remote submitter");
     const actor = f.identity.authenticateBearer(issued.token);
     f.store.saveRemoteProjectIdentity({ id: "project", name: "remote", sourceRemote: "origin", status: "active" }, "test");
     f.store.saveRemoteWorker({ id: "worker", principalId: principal.id, name: "remote", status: "active", lastContactAt: null }, "test");
     f.store.saveRemoteWorkerProjectGrant({ workerId: "worker", projectId: "project", localProjectId: local.id, presetIds: ["node:test"], revokedAt: null }, "test");
-    f.store.saveRemotePrincipalProjectGrant({ principalId: f.owner.principalId, projectId: "project", permissions: ["submit", "read"], revokedAt: null }, "test");
+    f.store.saveRemotePrincipalProjectGrant({ principalId: submitter.agentId, projectId: "project", permissions: ["submit", "read"], revokedAt: null }, "test");
     const controller = new RemoteVerificationController(f.store, f.store.remoteConnection, f.identity);
-    const submitted = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40), idempotencyKey: "remote-once" }, f.ownerActor);
-    return { local, issued, actor, controller, submitted };
+    const submitted = controller.submit({ projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "a".repeat(40), idempotencyKey: "remote-once" }, submitter.actor);
+    return { local, issued, actor, controller, submitted, submitter };
   });
   const http = createRemoteVerificationServer({ controller: data.controller, identity: f.identity, admission: f.store.admission, allowLoopbackHttpFixture: true });
   return { ...data, http };
 }
 
-async function remoteProtocol(f: StrictProof, controller: RemoteVerificationController) {
+async function remoteProtocol(f: StrictProof, controller: RemoteVerificationController, caller: AuthenticatedPrincipal) {
   const service = new ControlService(f.store, { list: async () => [] } as never, new ProcessManager(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, controller);
   const governor = new McpSessionGovernor(), runtime = new McpRuntime(service, undefined, f.identity, undefined, governor);
-  const admitted = governor.admit(`principal:${f.ownerActor.credentialId}`);
+  const admitted = governor.admit(`principal:${caller.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
   const session = (runtime as unknown as { createSession(auth: unknown, governed: GovernedMcpSession): { server: McpServer; transport: { close(): Promise<void> } } })
-    .createSession({ kind: "principal", actor: f.ownerActor }, admitted.session);
+    .createSession({ kind: "principal", actor: caller }, admitted.session);
   const [clientWire, serverWire] = InMemoryTransport.createLinkedPair(), client = new Client({ name: "strict-remote", version: "1" });
   await session.server.connect(serverWire); await client.connect(clientWire);
   return { client, close: async () => { await session.transport.close(); await client.close(); await session.server.close(); admitted.session.markClosed(); } };
@@ -55,7 +59,7 @@ async function remoteProtocol(f: StrictProof, controller: RemoteVerificationCont
 
 describe("strict remote protocol and worker persistence", () => {
   it("admits actual MCP submit/cancel handlers once and cancels pending work before delivery without an attempt", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f), mcp = await remoteProtocol(f, r.controller);
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f), mcp = await remoteProtocol(f, r.controller, r.submitter.actor);
     const input = { name: "submit_remote_verification", arguments: { projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "b".repeat(40), idempotencyKey: "mcp-submit-once" } };
     const submit = vi.spyOn(r.controller, "submit"), cancel = vi.spyOn(r.controller, "cancel");
     const hold = pauseProvisioning(f, faults, "rollback");
@@ -77,22 +81,22 @@ describe("strict remote protocol and worker persistence", () => {
       expect(assignment).toMatchObject({ commitSha: input.arguments.commitSha });
       expect(assignment.requestId).not.toBe(r.submitted.id);
       expect(poll.body.cancellations).toEqual([]);
-      expect(await f.run(() => r.controller.status(r.submitted.id, f.ownerActor))).toMatchObject({ request: { phase: "cancelled" }, cancellationRequested: true, attempt: null, result: null });
+      expect(await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor))).toMatchObject({ request: { phase: "cancelled" }, cancellationRequested: true, attempt: null, result: null });
       const report = { attemptId: assignment.attemptId, localRunId: "new-run", sequence: 1, phase: "preparing" };
       expect(await request(r.http.server, "/remote-verification/v1/report", r.issued.token, JSON.stringify({ version: 1, workerId: "worker", report })).completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
       const terminal = { ...report, sequence: 2, phase: "failed", failureKind: "setup", errorCode: "preparation_failed" };
       expect(await request(r.http.server, "/remote-verification/v1/report", r.issued.token, JSON.stringify({ version: 1, workerId: "worker", report: terminal })).completed).toMatchObject({ status: 200, body: { acceptedSequence: 2 } });
-      expect(await f.run(() => r.controller.status(assignment.requestId, f.ownerActor))).toMatchObject({ request: { phase: "completed" }, result: { phase: "failed", sequence: 2 } });
+      expect(await f.run(() => r.controller.status(assignment.requestId, r.submitter.actor))).toMatchObject({ request: { phase: "completed" }, result: { phase: "failed", sequence: 2 } });
       expect(readCommitted(f.path, db => (db.prepare("SELECT count(*) n FROM remote_verification_requests").get() as { n: number }).n)).toBe(2);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await r.http.close(); await closeStrictProof(f); }
   });
 
   it("rechecks submit/cancel authority in actual queued MCP handlers", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f), mcp = await remoteProtocol(f, r.controller);
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), r = await remote(f), mcp = await remoteProtocol(f, r.controller, r.submitter.actor);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const revoke = f.run(() => f.store.saveRemotePrincipalProjectGrant({ principalId: f.owner.principalId, projectId: "project", permissions: ["submit", "read"], revokedAt: new Date().toISOString() }, "test"));
+      const revoke = f.run(() => f.store.saveRemotePrincipalProjectGrant({ principalId: r.submitter.agentId, projectId: "project", permissions: ["submit", "read"], revokedAt: new Date().toISOString() }, "test"));
       const submit = mcp.client.callTool({ name: "submit_remote_verification", arguments: { projectId: "project", workerId: "worker", presetId: "node:test", commitSha: "c".repeat(40), idempotencyKey: "must-not-submit" } });
       const cancel = mcp.client.callTool({ name: "cancel_remote_verification", arguments: { requestId: r.submitted.id } });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(3));
@@ -116,7 +120,7 @@ describe("strict remote protocol and worker persistence", () => {
       now += 1001; hold.resume(); await hold.pending;
       expect(await poll.completed).toMatchObject({ status: 400, body: { error: "remote_protocol_rejected" } });
       expect(authenticated).toHaveBeenCalledTimes(2);
-      expect(await f.run(() => r.controller.status(r.submitted.id, f.ownerActor).attempt)).toBeNull();
+      expect(await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor).attempt)).toBeNull();
     } finally { hold.resume(); await hold.pending; await r.http.close(); await closeStrictProof(f); }
   });
 
@@ -134,7 +138,7 @@ describe("strict remote protocol and worker persistence", () => {
       const first = await request(r.http.server, "/remote-verification/v1/report", r.issued.token, JSON.stringify(report)).completed;
       expect(first).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
       expect(await request(r.http.server, "/remote-verification/v1/report", r.issued.token, JSON.stringify(report)).completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
-      expect(await f.run(() => r.controller.status(r.submitted.id, f.ownerActor).result?.sequence)).toBe(1);
+      expect(await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor).result?.sequence)).toBe(1);
     } finally { hold.resume(); await hold.pending; await r.http.close(); await closeStrictProof(f); }
   });
 
@@ -149,9 +153,9 @@ describe("strict remote protocol and worker persistence", () => {
       await sleep(20); expect(report.ended).toBe(false);
       hold.resume(); await hold.pending;
       expect(await report.completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
-      const version = await f.run(() => r.controller.status(r.submitted.id, f.ownerActor).attempt?.version);
+      const version = await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor).attempt?.version);
       expect(await request(r.http.server, "/remote-verification/v1/report", r.issued.token, input).completed).toMatchObject({ status: 200, body: { acceptedSequence: 1 } });
-      expect(await f.run(() => r.controller.status(r.submitted.id, f.ownerActor).attempt?.version)).toBe(version);
+      expect(await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor).attempt?.version)).toBe(version);
     } finally { hold.resume(); await hold.pending; await r.http.close(); await closeStrictProof(f); }
   });
 
@@ -164,7 +168,7 @@ describe("strict remote protocol and worker persistence", () => {
       const poll = request(r.http.server, "/remote-verification/v1/poll", r.issued.token, JSON.stringify({ version: 1, workerId: "worker" }));
       hold.resume(); await hold.pending; await revoked;
       expect(await poll.completed).toMatchObject({ status: 200, body: { assignments: [] } });
-      expect(await f.run(() => r.controller.status(r.submitted.id, f.ownerActor).attempt)).toBeNull();
+      expect(await f.run(() => r.controller.status(r.submitted.id, r.submitter.actor).attempt)).toBeNull();
     } finally { hold.resume(); await hold.pending; await r.http.close(); await closeStrictProof(f); }
   });
 
@@ -266,7 +270,7 @@ describe("strict remote protocol and worker persistence", () => {
       expect(reports).toEqual([]); expect(jobs.enqueue).not.toHaveBeenCalled();
       hold.resume(); await hold.pending; await ticking;
       expect(await reopened.run(() => store.remoteConnection.receipt(assignment.attemptId))).toMatchObject({ cancellationRequested: true, acknowledgedSequence: 1, reports: [{ phase: "uncertain", sequence: 1 }] });
-      expect(await reopened.run(() => controller.status(r.submitted.id, f.ownerActor))).toMatchObject({ attempt: { phase: "uncertain" }, result: { phase: "uncertain" } });
+      expect(await reopened.run(() => controller.status(r.submitted.id, r.submitter.actor))).toMatchObject({ attempt: { phase: "uncertain" }, result: { phase: "uncertain" } });
       await worker.tick(); expect(reports).toHaveLength(1);
       expect(resolve).not.toHaveBeenCalled(); expect(jobs.enqueue).not.toHaveBeenCalled(); expect(jobs.cancel).not.toHaveBeenCalled();
     } finally { hold.resume(); await hold.pending; await worker.close(); await closeStrictProof(reopened); }

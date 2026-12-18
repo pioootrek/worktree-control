@@ -4,7 +4,7 @@ import { loadAuthenticationProvider, SessionIssuance } from "@/server/modules/au
 import type { ProofFaultInjection } from "../src/index";
 import { browserFixture, TRANSPORT_LIMITS, type BrowserFixture } from "./browser-authentication-fixture";
 import { live, post, refused, S, signIn, strength, unauthenticated } from "./browser-factor-helpers";
-import { BASE_URL, Client, cleanupRoots, count, IP_HEADER, ISSUANCE, loadProof, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD, PROVIDER_ENTRY, SECRET, SESSION_POLICY, storeFixture } from "./fixture";
+import { BASE_URL, Client, cleanupRoots, count, IP_HEADER, ISSUANCE, loadProof, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, SECRET, SESSION_POLICY, storeFixture } from "./fixture";
 import { advance, factorOptions, select, sql } from "./integrated-fixture";
 import { cleanupStrictRoots, gate, sleep, strictProof } from "./strict-fixture";
 
@@ -23,7 +23,7 @@ const sessions = (f: BrowserFixture) => select<{ id: string }>(f, 'SELECT "id" A
 const insertUnmarked = (f: BrowserFixture, id: string, subject: string, expires = "2099-01-01T00:00:00.000Z") => sql(f,
   'INSERT INTO "authentication_ba_session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES(?,?,?,?,?,?)', [id, expires, `token-${id}`, "2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z", subject]);
 const directLogin = (f: BrowserFixture) => f.runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST",
-  headers: new Headers({ origin: ORIGIN, "content-type": "application/json", [IP_HEADER]: "198.18.3.3" }), body: JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }) })).result;
+  headers: new Headers({ origin: ORIGIN, "content-type": "application/json", [IP_HEADER]: "198.18.3.3" }), body: JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }) })).result;
 /** Runs the real statement, then loses its acknowledgment: what a caller sees after a real COMMIT. */
 const loseMarkAcknowledgment = () => {
   const original = AuthenticationSessionIssuanceQueries.prototype.markMayPublish;
@@ -173,7 +173,7 @@ describe("the global row bound", () => {
     const write = vi.fn(async () => undefined);
     faults.beforePasswordWrite = write;
     const before = await select(f, 'SELECT "password" FROM "authentication_ba_account"');
-    refused(await post(client, "change-password", { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD }), 503, "database_busy");
+    refused(await post(client, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD }), 503, "database_busy");
     expect(write).not.toHaveBeenCalled();
     expect(await select(f, 'SELECT "password" FROM "authentication_ba_account"')).toEqual(before);
     await strength(client, "password");
@@ -253,7 +253,7 @@ describe("expiry", () => {
   it("keeps a replacement's inherited deadline in its marker", async () => {
     const f = await create(), client = await f.client().authenticated(), [first] = await markers(f);
     advance(HOUR);
-    expect((await post(client, "change-password", { currentPassword: OWNER_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(200);
+    expect((await post(client, "change-password", { currentPassword: HUMAN_PASSWORD, newPassword: NEW_PASSWORD })).status).toBe(200);
     const [next] = await markers(f);
     expect(next).toMatchObject({ state: "may_publish", original_deadline: first!.original_deadline });
     expect(next!.session_id).not.toBe(first!.session_id);
@@ -290,7 +290,7 @@ describe("owner boot", () => {
   it("initializes a maintenance-only load, which can administer but never mint", async () => {
     const f = await strictProof();
     try {
-      const { subject } = await f.runtime.provisionLocal({ principalId: f.owner.principalId, email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD, actor: "test" });
+      const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
       expect(subject).toBeTruthy();
       await f.runtime.dispose();
       const runtime = await loadAuthenticationProvider({ entry: PROVIDER_ENTRY, providerId: "better-auth", storage: f.store.authenticationProviderStorage(),
@@ -299,7 +299,7 @@ describe("owner boot", () => {
       expect((await new Client(runtime).signIn()).status).toBe(503);
       await expect(runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { origin: ORIGIN, [IP_HEADER]: "198.18.3.4" }, body: "{}" })).result)
         .rejects.toMatchObject({ code: "invalid_input" });
-      await runtime.recoverLocal({ principalId: f.owner.principalId, newPassword: NEW_PASSWORD, actor: "test" });
+      await runtime.recoverLocal({ principalId: f.human.principalId, newPassword: NEW_PASSWORD, actor: "test" });
       expect(count(f.path, "authentication_ba_session")).toBe(0);
       await runtime.dispose();
     } finally { await f.store.closeAfterDrain(); }

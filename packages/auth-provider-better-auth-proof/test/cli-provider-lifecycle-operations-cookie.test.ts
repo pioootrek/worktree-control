@@ -8,7 +8,6 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
-import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -17,8 +16,9 @@ import { acquireControllerLock } from "@/server/controller-lock";
 import type { ProofFaultInjection } from "../src/index";
 import { EventStream } from "@/server/events";
 import { createBoundaryDriver, assertCookieOrigin, operationRoute } from "@/server/modules/operations/http-boundary-driver";
-import { PROVIDER_ENTRY, ORIGIN, OWNER_EMAIL, OWNER_PASSWORD } from "./fixture";
+import { PROVIDER_ENTRY, ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { aroundBrowser } from "./browser-authentication-fixture";
+import { seedHuman } from "./account-seeds";
 
 let peers = 20;
 const closes: (() => Promise<unknown> | void)[] = [];
@@ -32,14 +32,15 @@ const gate = () => { let open!: () => void; const promise = new Promise<void>(r 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "operations-provider-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   let store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const owner = new IdentityService(store).bootstrapOwnerSession();
+  // A synthetic human account from the account.create writer (schema 57 has no owner).
+  const human = { principalId: seedHuman(store) };
   const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
   const installation = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
   let authentication = new AuthenticationService(store);
   let administration = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
   const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
   await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
-  await administration.execute({ command: "auth-provider", action: "enroll", principalId: owner.principalId, input: { email: OWNER_EMAIL, name: "Owner", password: OWNER_PASSWORD } });
+  await administration.execute({ command: "auth-provider", action: "enroll", principalId: human.principalId, input: { email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD } });
   await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
   await administration.dispose(); await store.closeAfterDrain();
   store = new SqliteStateStore(join(root, "state.sqlite3"), undefined, { admission: "strict" });
@@ -52,7 +53,8 @@ async function fixture() {
   await store.admission.run(() => {
     const at = new Date().toISOString();
     store.saveKnowledgeProject({ id: "cookie-project", name: "Cookie project", status: "active", revision: 1, createdAt: at, updatedAt: at }, "fixture");
-    database.prepare("INSERT OR IGNORE INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,'reader','project','cookie-project',?)").run(owner.principalId, at);
+    // Test-only project role seed (no project grant writer exists yet); never an installation admin grant.
+    database.prepare("INSERT OR IGNORE INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,'reader','project','cookie-project',?)").run(human.principalId, at);
   });
   const clock = { offset: 0 };
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: () => Date.now() + clock.offset, logs: { controller() {} },
@@ -72,8 +74,8 @@ async function fixture() {
     return reply;
   };
   const ready = async () => { httpOptions.browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(store, administration.identity) }); };
-  const login = () => call("/api/auth/sign-in/email", JSON.stringify({ email: OWNER_EMAIL, password: OWNER_PASSWORD }));
-  return { root, store, database, faults, administration, operations, server, driver, ready, login, call, send, installation, owner, clock,
+  const login = () => call("/api/auth/sign-in/email", JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }));
+  return { root, store, database, faults, administration, operations, server, driver, ready, login, call, send, installation, human, clock,
     cookie: () => cookie, runtime: () => { if (!runtime) throw new Error("not ready"); return runtime; }, maintenance: () => { maintenance = true; } };
 }
 
@@ -82,7 +84,7 @@ describe("operations cookies through production bootstrap and real Better Auth",
     const f = await fixture();
     expectProviderUnavailable(await f.call());
     await f.ready(); expect((await f.login()).status).toBe(200);
-    expect((await f.call()).body).toMatchObject({ actor: { kind: "human", accountId: f.owner.principalId }, mode: "better-auth", listener: "api" });
+    expect((await f.call()).body).toMatchObject({ actor: { kind: "human", accountId: f.human.principalId }, mode: "better-auth", listener: "api" });
     expect((await f.call(undefined, undefined, { Authorization: `Bearer ${f.installation}` })).body.error.reason).toBe("mixed_credentials");
     const old = f.cookie(); expect((await f.call("/api/auth/sign-out")).status).toBe(200);
     const signedOut = await f.call(undefined, undefined, { Cookie: old });
@@ -142,8 +144,8 @@ describe("operations cookies through production bootstrap and real Better Auth",
       if (change === "maintenance") f.maintenance();
       if (change === "configuration") await f.administration.execute({ command: "auth-provider", action: "configure", input: { module: join(f.root, "provider.mjs"), origin: "https://changed.test", signingSecret: { kind: "preserve" } } });
       if (change === "sign-out") expect((await f.call("/api/auth/sign-out")).status).toBe(200);
-      if (change === "revoke") await f.administration.execute({ command: "auth-provider", action: "recover", principalId: f.owner.principalId, input: { newPassword: "replacement-provider-password-123" } });
-      if (change === "grants") await f.store.admission.run(() => f.database.prepare("DELETE FROM account_grants WHERE account_id=?").run(f.owner.principalId));
+      if (change === "revoke") await f.administration.execute({ command: "auth-provider", action: "recover", principalId: f.human.principalId, input: { newPassword: "replacement-provider-password-123" } });
+      if (change === "grants") await f.store.admission.run(() => f.database.prepare("DELETE FROM account_grants WHERE account_id=?").run(f.human.principalId));
       if (change === "deadline") f.clock.offset = 10001;
       if (change === "disconnect") { pending.call.destroy(); await new Promise<void>(r => setImmediate(r)); }
     } finally { release.open(); }

@@ -24,7 +24,7 @@ import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { OwnedSqliteDatabase, SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime, type ProviderFactorLimits } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
+import { seedHuman } from "../account-seeds";
 
 /** Everything the parent chooses, and nothing secret: secrets stay in the private file. */
 interface Boot {
@@ -197,8 +197,8 @@ async function owner(): Promise<void> {
     lock.release();
     return;
   }
-  const seeding = boot.mode === "seed", identity = new IdentityService(store, undefined, undefined, undefined, undefined, store);
-  const ownerSession = seeding ? identity.bootstrapOwnerSession() : null;
+  // The seeded account is a synthetic human from the account.create writer; schema 57 has no owner.
+  const seeding = boot.mode === "seed", seededHuman = seeding ? seedHuman(store) : null;
   store.requireAdmission();
   // Reading through the store proves it can be inspected whatever recovery decides.
   send({ type: "opened", snapshot: await store.admission.run(() => snapshot()), provenance: store.databaseProvenance });
@@ -219,7 +219,7 @@ async function owner(): Promise<void> {
     onInvalidation: () => { events.invalidations++; },
   });
   if (seeding) {
-    await runtime.provisionLocal({ principalId: ownerSession!.principalId, email: secrets.email, name: "Owner", password: secrets.password, actor: "fixture" });
+    await runtime.provisionLocal({ principalId: seededHuman!, email: secrets.email, name: "Human", password: secrets.password, actor: "fixture" });
     await store.admission.run(() => { new AuthenticationService(store).setMode("open", "local-cli"); });
   }
   const authentication = await store.admission.run(() => new AuthenticationService(store));
