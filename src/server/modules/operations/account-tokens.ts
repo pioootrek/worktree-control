@@ -43,7 +43,13 @@ import { absorb, isThenable } from "./synchronous";
  * receipt still replays) and `token_not_found` (a revoke naming no
  * `agent_token` of that agent account: unknown, another account's, an owner's
  * or a worker's). A revoke of a disabled account's or an already revoked token
- * is allowed; the latter changes nothing.
+ * is allowed; the latter changes nothing. Everything the write re-checks is
+ * checked first, so that a write refused past the commit point means a
+ * concurrent change, never a fact this phase could have read: the phase clock
+ * as a canonical instant (`internal`/`invalid_phase_clock` for one that
+ * `toISOString` cannot write in four-digit years) and, for an issue, a
+ * generated ID or verifier that no stored credential of any kind or principal
+ * holds (`internal`/`token_id_collision`).
  */
 
 /**
@@ -57,6 +63,12 @@ export interface AccountTokenStore {
   principal(id: string): unknown;
   /** `{ status }` of an `agent_token` of that agent account, or null for anything else. */
   agentToken(accountId: string, tokenId: string): unknown;
+  /**
+   * Whether any stored credential (any kind, any principal) holds this token
+   * ID or this verifier: `true` or `false`, the check `issueToken` repeats in
+   * its transaction. It is given a verifier, never the plaintext token.
+   */
+  tokenBound(tokenId: string, verifierHash: string): unknown;
   issueToken(input: {
     accountId: string; tokenId: string; label: string; verifierHash: string; expiresAt: string | null; at: string;
     author: { principalId: string; authenticationMethod: string };
@@ -169,6 +181,18 @@ function inputExpiry(value: unknown): string | null {
   return value;
 }
 
+/**
+ * The phase clock as the canonical instant a write records, checked before the
+ * commit point: a clock that is not finite, or outside the years 0000 to 9999
+ * that the store's instant check accepts, is `internal`/`invalid_phase_clock`.
+ */
+function phaseInstant(now: number): string {
+  let at: unknown;
+  try { at = typeof now === "number" && Number.isFinite(now) ? new Date(now).toISOString() : undefined; } catch { at = undefined; }
+  if (!isInstant(at)) throw corrupt("invalid_phase_clock");
+  return at;
+}
+
 function releasedAccountId(value: unknown, reason: string): AccountId {
   if (typeof value !== "string" || !ID.test(value) || value === OPERATOR_PRINCIPAL_ID) throw corrupt(reason);
   return accountId(value);
@@ -252,26 +276,31 @@ function issueOperation(ports: AccountTokenOperationPorts): MutationOperation<Is
       mode: "admitted",
       commitPoint: "declared",
       run(input: IssueInput, scope: AdmittedCommitScope): Issued {
-        // 1. Preconditions, all in this admitted phase: the author, an active agent account, a future expiry.
+        // 1. Preconditions, all in this admitted phase: the author, an active agent account, the clock, a future expiry.
         const author = verifiedAuthor(store, scope);
         const account = principalOf(store, input.accountId);
         // No principal, a worker, the installation principal, the reserved operator or a retired owner: no account.
         if (account === null || (account.kind !== "agent" && account.kind !== "human")) throw accountNotFound();
         if (account.kind === "human") throw invalid("invalid_token_recipient");
         if (account.status !== "active") throw new OperationError("conflict", "account_disabled");
-        if (input.expiresAt !== null && Date.parse(input.expiresAt) <= scope.now) throw invalid("invalid_token_expiry");
-        // A generated ID that names no token of the account, and a generated secret.
+        const at = phaseInstant(scope.now);
+        // Against the recorded instant, as the store checks it.
+        if (input.expiresAt !== null && Date.parse(input.expiresAt) <= Date.parse(at)) throw invalid("invalid_token_expiry");
+        // A generated ID and secret, and a verifier: the store sees the verifier, never the token.
         const tokenId = port(() => ports.id(), "token_id_failed");
         if (typeof tokenId !== "string" || !NEW_TOKEN_ID.test(tokenId)) throw corrupt("token_id_failed");
-        if (port(() => store.agentToken(input.accountId, tokenId), "token_read_failed") !== null) throw corrupt("token_id_collision");
         const secret = port(() => ports.secret(), "token_secret_failed");
         if (typeof secret !== "string" || !SECRET.test(secret)) throw corrupt("token_secret_failed");
         const token = tokenOf(tokenId, secret);
-        const at = new Date(scope.now).toISOString();
+        const verifierHash = verifierOf(token);
+        // Neither bound to any stored credential, the transaction's own check: exactly `false` proceeds.
+        const bound = port(() => store.tokenBound(tokenId, verifierHash), "token_read_failed");
+        if (bound === true) throw corrupt("token_id_collision");
+        if (bound !== false) throw corrupt("token_read_failed");
         // 2. The durable `started` record, never inside the issue transaction.
         scope.commit();
         // 3. One transaction re-reads the account, revokes every active token, stores the verifier only and audits.
-        written(store.issueToken({ accountId: input.accountId, tokenId, label: input.label, verifierHash: verifierOf(token), expiresAt: input.expiresAt, at, author }), true);
+        written(store.issueToken({ accountId: input.accountId, tokenId, label: input.label, verifierHash, expiresAt: input.expiresAt, at, author }), true);
         return { accountId: input.accountId, tokenId, expiresAt: input.expiresAt, token };
       },
     },
@@ -312,7 +341,7 @@ function revokeOperation(ports: AccountTokenOperationPorts): MutationOperation<R
         if (stored === null) throw tokenNotFound();
         const status = exactObject(stored, ["status"], "invalid_stored_token").status;
         if (status !== "active" && status !== "revoked") throw corrupt("invalid_stored_token");
-        const at = new Date(scope.now).toISOString();
+        const at = phaseInstant(scope.now);
         // 2. The durable `started` record, never inside the revoke transaction.
         scope.commit();
         // 3. One transaction re-reads the token, revokes it (an already revoked one is a no-op) and audits.
@@ -368,7 +397,7 @@ export function isAccountTokenLabel(value: unknown): boolean {
 export function createAccountTokenOperations(ports: AccountTokenOperationPorts) {
   const store = ports?.store;
   if (typeof ports?.id !== "function" || typeof ports?.secret !== "function" || !store
-    || ["principal", "agentToken", "issueToken", "revokeToken"].some(name => typeof (store as unknown as Record<string, unknown>)[name] !== "function")) {
+    || ["principal", "agentToken", "tokenBound", "issueToken", "revokeToken"].some(name => typeof (store as unknown as Record<string, unknown>)[name] !== "function")) {
     throw new TypeError("Invalid account token operation ports.");
   }
   return Object.freeze({

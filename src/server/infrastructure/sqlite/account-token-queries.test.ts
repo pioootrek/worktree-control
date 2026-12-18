@@ -148,6 +148,33 @@ describe("agent token storage: issue", () => {
     } finally { database.close(); }
   });
 
+  it("answers whether any credential holds an ID or verifier, the check the issue repeats, taking only a generated ID and a verifier", () => {
+    const { database, accounts, issue } = world();
+    try {
+      principal(database, "agent-1", "agent"); principal(database, "agent-2", "agent"); principal(database, "worker-1", "worker");
+      const mine = issue("agent-1"), theirs = issue("agent-2"), workerToken = randomUUID(), fresh = minted();
+      rawCredential(database, workerToken, "worker-1", "worker_token");
+      const workerVerifier = createHash("sha256").update(workerToken).digest("hex");
+      const before = snapshot(database);
+      // The account's own ID, another account's, a worker credential's, or a fresh ID with any stored verifier.
+      for (const [tokenId, verifierHash] of [
+        [mine.tokenId, fresh.verifierHash], [theirs.tokenId, fresh.verifierHash], [workerToken, fresh.verifierHash],
+        [fresh.tokenId, mine.verifierHash], [fresh.tokenId, theirs.verifierHash], [fresh.tokenId, workerVerifier],
+      ] as const) {
+        expect(accounts.tokenBound(tokenId, verifierHash), `${tokenId} ${verifierHash}`).toBe(true);
+        expect(() => issue("agent-1", { tokenId, verifierHash }), `${tokenId} ${verifierHash}`).toThrowError(conflict("token_exists"));
+      }
+      expect(accounts.tokenBound(fresh.tokenId, fresh.verifierHash)).toBe(false);
+      // Never a plaintext token, an uppercase or non-generated ID, or anything but text.
+      for (const [tokenId, verifierHash] of [
+        [fresh.tokenId.toUpperCase(), fresh.verifierHash], ["0".repeat(36), fresh.verifierHash], [fresh.tokenId, fresh.token],
+        [fresh.tokenId, fresh.verifierHash.toUpperCase()], [7, fresh.verifierHash], [fresh.tokenId, null],
+      ] as const) expect(() => accounts.tokenBound(tokenId as string, verifierHash as string), `${tokenId} ${verifierHash}`).toThrow(TypeError);
+      expect(snapshot(database)).toEqual(before);
+      expect(database.inTransaction).toBe(false);
+    } finally { database.close(); }
+  });
+
   it("refuses malformed input with a TypeError before the transaction", () => {
     const { database, issue } = world();
     try {
@@ -406,13 +433,16 @@ describe("agent token storage: the store port under strict admission", () => {
 
     // Outside an admitted phase the port refuses before reading or writing.
     expect(() => port.agentToken("agent-1", first.tokenId)).toThrow(ExclusiveConnectionError);
+    expect(() => port.tokenBound(first.tokenId, first.verifierHash)).toThrow(ExclusiveConnectionError);
     expect(() => issue(first, AT)).toThrow(ExclusiveConnectionError);
 
     await store.admission.run(() => {
       port.create("agent-1", "agent", AT, AUTHOR);
+      expect(port.tokenBound(first.tokenId, first.verifierHash)).toBe(false);
       let mark = epoch(database);
       issue(first, AT);
       expect(epoch(database)).not.toBe(mark);
+      expect(port.tokenBound(first.tokenId, second.verifierHash)).toBe(true);
       expect(machine.credential(first.tokenId)).toMatchObject({ principalId: "agent-1", kind: "agent_token", verifierHash: first.verifierHash, status: "active", revokedAt: null });
 
       mark = epoch(database);

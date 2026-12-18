@@ -989,7 +989,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
    * this owner's core connection: bounded account, token and grant reads,
    * the account's installation role revision, the disable preconditions, and
    * the create and disable transactions; and (D3-1c) one agent token's stored
-   * status and the token issue and revocation transactions, which re-check
+   * status, whether a token ID or verifier is already bound to any credential,
+   * and the token issue and revocation transactions, which re-check
    * their preconditions, write only a verifier and audit. Call
    * within an admitted core phase; validation and every refusal before a
    * commit point belong to the operation.
@@ -1006,6 +1007,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       create: (id: string, kind: "human" | "agent", at: string, author: AccountAuditAuthor) => queries.create(id, kind, at, author),
       disable: (id: string, change: AccountDisableChange) => queries.disable(id, change),
       agentToken: (accountId: string, tokenId: string) => queries.agentToken(accountId, tokenId),
+      tokenBound: (tokenId: string, verifierHash: string) => queries.tokenBound(tokenId, verifierHash),
       issueToken: (input: AccountTokenIssue) => queries.issueToken(input),
       revokeToken: (input: AccountTokenRevocation) => queries.revokeToken(input),
     };

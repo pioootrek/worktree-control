@@ -272,6 +272,21 @@ export class AccountAdministrationQueries {
   }
 
   /**
+   * Whether any stored credential, of any kind and any principal, already
+   * holds this token ID or this verifier: the same check {@link issueToken}
+   * repeats inside its transaction, so the operation can refuse a collision
+   * before its commit point. It takes only a generated ID and a verifier
+   * (never a plaintext token) and answers only `true` or `false`; malformed
+   * input throws a `TypeError`.
+   */
+  tokenBound(tokenId: string, verifierHash: string): boolean {
+    const id = text(tokenId), verifier = text(verifierHash);
+    if (!NEW_TOKEN_ID.test(id)) throw new TypeError("Expected a generated token ID.");
+    if (!VERIFIER.test(verifier)) throw new TypeError("Expected a token verifier.");
+    return this.database.prepare("SELECT 1 FROM principal_credentials WHERE id=? OR verifier_hash=? LIMIT 1").get(id, verifier) !== undefined;
+  }
+
+  /**
    * Issues the one active token of an agent account in one immediate
    * transaction: it re-reads the account (an active agent), refuses an ID
    * or verifier that is already stored (a credential ID is bound once and
@@ -296,9 +311,7 @@ export class AccountAdministrationQueries {
       if (account.kind === "human") throw new AccountAdministrationConflict("not_an_agent");
       if (account.kind !== "agent") throw new AccountAdministrationConflict("not_an_account");
       if (account.status !== "active") throw new AccountAdministrationConflict("account_inactive");
-      if (this.database.prepare("SELECT 1 FROM principal_credentials WHERE id=? OR verifier_hash=? LIMIT 1").get(tokenId, verifierHash)) {
-        throw new AccountAdministrationConflict("token_exists");
-      }
+      if (this.tokenBound(tokenId, verifierHash)) throw new AccountAdministrationConflict("token_exists");
       const revokedTokens = this.database.prepare("UPDATE principal_credentials SET status='revoked',revoked_at=? WHERE principal_id=? AND kind='agent_token' AND status='active'")
         .run(at, accountId).changes;
       this.database.prepare(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)

@@ -449,6 +449,75 @@ describe("account.token_issue", () => {
     expect(await usable(value.token!.replace(value.tokenId, randomUUID()))).toBe(false);
     expect(await active("other")).toEqual([]);
   });
+
+  it("refuses a generated ID or verifier that any credential holds, and every answer but exactly false, before the commit point", async () => {
+    const { c, f, mint, issue, sql, all, agent, active, audits, custom } = await world();
+    await agent("bot"); await agent("other");
+    const unix = await mint("unix");
+    const mine = await issue(unix, { accountId: "bot" });
+    const theirs = await issue(unix, { accountId: "other" });
+    await f.admitted(() => { f.store.saveRemotePrincipal({ id: "worker-1", kind: "worker", status: "active" }, "fixture"); });
+    const workerToken = randomUUID();
+    await sql(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+      VALUES(?,'worker-1','worker_token','worker',?,?,'active',NULL,?,NULL,NULL)`, workerToken, `wts_${workerToken}`, hash(bearer("wts", workerToken)), iso(NOW));
+    // A fresh ID whose token's verifier another account's credential already holds.
+    const fresh = randomUUID(), secret = bearer("wts").slice(41), stray = randomUUID();
+    await sql(`INSERT INTO principal_credentials(id,principal_id,kind,label,token_prefix,verifier_hash,status,expires_at,created_at,revoked_at,last_used_at)
+      VALUES(?,'other','agent_token','stray',?,?,'revoked',NULL,?,?,NULL)`, stray, `wts_${stray}`, hash(`wts_${fresh}_${secret}`), iso(NOW - 10), iso(NOW - 5));
+    const credentialsBefore = await all("SELECT * FROM principal_credentials ORDER BY id");
+    const auditsBefore = await audits();
+    const runWith = (operation: ReturnType<typeof custom>["issue"], key: string) => c.runner.run(operation, unix, { accountId: "bot" }, { idempotencyKey: key });
+    const collisions: Array<[string, Partial<Omit<AccountTokenOperationPorts, "store">>]> = [
+      ["own", { id: () => mine.tokenId }], ["other-account", { id: () => theirs.tokenId }], ["worker", { id: () => workerToken }],
+      ["verifier", { id: () => fresh, secret: () => secret }]];
+    for (const [key, ports] of collisions) {
+      expect(await runWith(custom({}, ports).issue, `collision-${key}`), key).toEqual(before("internal", 500, "token_id_collision"));
+    }
+    const answers: Array<[string, AccountTokenStore["tokenBound"]]> = [
+      ["one", () => 1], ["zero", () => 0], ["text", () => "false"], ["null", () => null], ["undefined", () => undefined], ["object", () => ({})],
+      ["async", () => Promise.resolve(false)], ["throws", () => { throw new Error("locked /secret"); }]];
+    for (const [key, tokenBound] of answers) {
+      expect(await runWith(custom({ tokenBound }).issue, `answer-${key}`), key).toEqual(before("internal", 500, "token_read_failed"));
+    }
+    // No retained record, no audit, no credential change: the account's current token stays the active one.
+    expect(await f.records()).toEqual([]);
+    expect(await audits()).toEqual(auditsBefore);
+    expect(await all("SELECT * FROM principal_credentials ORDER BY id")).toEqual(credentialsBefore);
+    expect(await active("bot")).toEqual([mine.tokenId]);
+    // The store is asked with the generated ID and the verifier only, never the token or its secret.
+    const asked: unknown[][] = [];
+    const real = f.store.accountAdministration();
+    const issued = await runWith(custom({ tokenBound: (...args: [string, string]) => { asked.push(args); return real.tokenBound(...args); } }).issue, "asked");
+    if (!issued.ok) throw new Error(JSON.stringify(issued.error));
+    const value = issued.value as Issued;
+    expect(asked).toEqual([[value.tokenId, hash(value.token!)]]);
+    expect(JSON.stringify(asked)).not.toContain(value.token!.slice(41));
+  });
+
+  it("refuses a phase clock that no canonical instant writes before the commit point of an issue and a revoke", async () => {
+    const { f, mint, run, issue, all, agent, audits } = await world();
+    await agent("bot");
+    const unix = await mint("unix");
+    const value = await issue(unix, { accountId: "bot" });
+    const credentialsBefore = await all("SELECT * FROM principal_credentials ORDER BY id");
+    const auditsBefore = await audits();
+    // Year 10000 (`+010000-…`), year -1 (`-000001-…`) and past the Date range: the store would refuse each past the commit point.
+    // Unkeyed, so that the idempotency clock check cannot answer first.
+    for (const now of [253_402_300_800_000, -62_167_219_200_001, 8.64e15 + 1]) {
+      f.clock.now = now;
+      expect(await run("account.token_issue", unix, { accountId: "bot" }), `issue ${now}`).toEqual(before("internal", 500, "invalid_phase_clock"));
+      expect(await run("account.token_revoke", unix, { accountId: "bot", tokenId: value.tokenId }), `revoke ${now}`)
+        .toEqual(before("internal", 500, "invalid_phase_clock"));
+    }
+    expect(await f.records()).toEqual([]);
+    expect(await audits()).toEqual(auditsBefore);
+    expect(await all("SELECT * FROM principal_credentials ORDER BY id")).toEqual(credentialsBefore);
+    // The last millisecond of year 9999 is canonical and is recorded as such.
+    f.clock.now = 253_402_300_799_999;
+    expect(await run("account.token_revoke", unix, { accountId: "bot", tokenId: value.tokenId }))
+      .toEqual({ ok: true, replayed: false, value: { accountId: "bot", tokenId: value.tokenId, changed: true } });
+    expect(await all("SELECT revoked_at FROM principal_credentials WHERE id=?", value.tokenId)).toEqual([{ revoked_at: "9999-12-31T23:59:59.999Z" }]);
+  });
 });
 
 describe("account.token_revoke", () => {
