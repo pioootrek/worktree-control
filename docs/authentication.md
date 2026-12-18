@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-11-22"
+last_reviewed: "2026-12-18"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -13,6 +13,12 @@ account mode and the protected recovery commands. For upgrading a `0.1.1`
 installation, read [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020)
 first. Implementation history and internal contracts are kept in the
 [authentication reference](https://github.com/pioootrek/worktree-control/blob/v0.2.0/docs/authentication-reference.md).
+
+Sections marked **integration branch** describe the unreleased authorization
+changes. On that branch, use [account administration](#manage-accounts-integration-branch)
+for people and agents. The [upgrade](#owner-accounts-at-upgrade) converts old
+owners to human accounts. Instructions for creating or using an owner session
+in the release candidate do not apply after conversion.
 
 ## Describe local authority (integration branch)
 
@@ -196,7 +202,9 @@ JSON
 ```
 
 Replies retain JSON-RPC `id`. Initialize returns `result.protocolVersion` and
-server capabilities; list returns only `session_describe` in `result.tools`.
+server capabilities. The list includes `session_describe`, the three project
+reads and `knowledge_create_thread`. The installation also sees four
+[account tools](#manage-accounts-integration-branch).
 Call returns the DTO in `result.structuredContent`, plus its JSON text in
 `result.content`, with `listener: "mcp"`. Missing credentials refuse
 `credential_required` before SDK dispatch (installed `describe-rpc-${mode}`).
@@ -304,8 +312,8 @@ unix socket is the local operator, with full authority, so it reads the same
 worktrees there but is no scoped reader. The installed admin and the zero-role
 agent do not replace that check.
 
-Over MCP, `tools/list` returns `project_list`, `project_status`,
-`project_worktrees` and `session_describe`. Call a project tool with the same
+Over MCP, `tools/list` includes `project_list`, `project_status` and
+`project_worktrees`. Call a project tool with the same
 arguments as the HTTP body:
 
 ```bash
@@ -412,6 +420,56 @@ before repeating the write. If standard output fails after the thread was
 written, the CLI exits 1 with an error whose `effect` is `committed`: the thread
 exists, so do not repeat the write. The legacy `knowledge create_thread` command, tool and
 route are unchanged.
+
+## Manage accounts (integration branch)
+
+Use the local CLI in `better-auth` mode. It takes no credential. With a
+running controller it uses the private socket. Otherwise it holds the
+controller lock for the entire command. Use the same `--data-dir` and
+`--state-dir` as the controller if you selected custom directories.
+
+```bash
+worktree-control account list --limit 20
+worktree-control account create human
+worktree-control account create agent
+```
+
+Save the returned `account.accountId`. Creating a human leaves enrollment
+to a separate step. Creating an agent issues no token. Both accounts start
+without roles. In this build a fresh installation has **no administrator**.
+The local operator can manage accounts. The first grant command is still
+pending, so creating the first person does not make them an administrator.
+
+Use `account list --cursor ID` with the previous page's `nextCursor`
+until it is `null`. Use `account get ID` to see the account's stored roles.
+For agents, both commands show metadata for up to eight tokens. Check
+`tokensTruncated` before assuming the list is complete.
+
+**Disabling an account** with `account disable ID` ends access and revokes
+active credentials. If `sessionsRemaining` is true, repeat the command
+with a new key or without a key to finish removing provider sessions.
+The account keeps its history, enrollment mappings and stored roles.
+An active mapping alone does not let a disabled person sign in.
+Only the local operator can disable the last active installation admin.
+Doing so can leave the installation without a human administrator.
+
+With a running controller, add `--idempotency-key KEY` to `create` or
+`disable` to let the same operator retrieve the original result by repeating
+the same request. Use a distinct key for each new action. Offline, the CLI
+refuses a key with `idempotency_unavailable` before writing. If the socket
+fails after submission, the CLI reports `admin_outcome_unknown` and never
+retries offline. Inspect the accounts before repeating an uncertain create.
+An unkeyed repeat can create a second account.
+
+The HTTP operations are `POST /api/operations/account.list`, `account.get`,
+`account.create` and `account.disable` under the same prefix. A signed-in
+human needs installation permission `accounts:manage` and a login less
+than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
+In `open` and `token`, valid account requests return `accounts_not_enabled`.
+The MCP installation sees `account_list`, `account_get`, `account_create`
+and `account_disable` in those modes and gets the same refusal. In
+`better-auth`, MCP accepts agents only. Agents cannot see or call the
+account tools. The worker listener has no account routes.
 
 ## What this release provides
 

@@ -808,11 +808,10 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-There is exactly one explicit descriptor, `session_describe`, mapped to
-`session.describe`. A test compares descriptors one to one with the registry's
-MCP operation IDs. The operation parses call arguments. SDK handlers do no
-asynchronous application work: an initial `readRelease` captures the current
-public DTO before SDK dispatch. The same DTO is an authorization witness for
+The adapter declares nine descriptors. A test compares them one to one with
+the registry's MCP operation IDs. Each operation parses its own arguments.
+For `session_describe`, an initial `readRelease` captures the current public
+DTO before SDK dispatch. The same DTO is an authorization witness for
 initialize, listing and notifications. Only an oversized-DTO refusal writes
 client bytes there.
 After SDK JSON construction, the adapter buffers the response, then invokes
@@ -2037,6 +2036,24 @@ Both mutations require a login less than ten minutes old. Reads have no
 freshness requirement. Agents cannot administer accounts. A local operator
 with a live socket or controller lock can act without a provider session.
 The worker listener exposes none of these operations.
+
+**HTTP and CLI.** The API and private unix socket accept a POST to the exact
+`/api/operations/<operation ID>` path. The CLI uses the socket when a
+controller holds the lock. Otherwise it runs under its own controller lock.
+The CLI validates the socket reply against the released fields before
+printing it. An invalid reply after submitting a mutation leaves its outcome
+unknown. The CLI never repeats the request offline. See the
+[account commands](authentication.md#manage-accounts-integration-branch).
+
+**MCP.** The adapter exposes `account_create`, `account_disable`,
+`account_get` and `account_list` only when the current `session.describe`
+witness reports `fullAuthority`. It applies this rule to both listing and
+direct calls. An agent's direct call returns the same
+`not_found` / `operation_not_found` as an unknown tool, without parsing
+account input or accessing a retained result. The installation can discover
+the tools in `open` and `token`, where account administration is disabled.
+MCP accepts only agent tokens in `better-auth`, so no current MCP caller can
+administer accounts.
 
 | Operation | Input | Result |
 |---|---|---|
