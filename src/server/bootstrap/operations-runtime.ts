@@ -4,12 +4,12 @@ import type { SqliteStateStore } from "../sqlite-store";
 import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
-  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountTokenOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads,
-  createRoleOperations, InstallationVerifier,
+  AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
+  createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, mintOfflineContext, publicError, resolveAcceptance,
-  type AuthenticationContext, type ListenerBoundary, type OperationRuntime, type PresentedCredentials, type RegistrationPlacementReader,
-  type WorktreeGit,
+  type AccountProviderPort, type AuthenticationContext, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
+  type ProviderDecisionPhase, type RegistrationPlacementReader, type WorktreeGit,
 } from "../modules/operations";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
@@ -52,6 +52,14 @@ export interface OperationsRuntimeOptions {
    * thread into an unknown record.
    */
   knowledge?: { changed(projectId: string): unknown };
+  /**
+   * The provider port of `account.enroll` and `account.recover` (D3-1d):
+   * `accountProviderPort()` of the provider administration on this store
+   * (the controller's lifetime online, the offline administration under the
+   * held lock). Absent or null: both operations stay registered and answer
+   * `unavailable`/`provider_unavailable` before anything else.
+   */
+  accountProvider?: AccountProviderPort | null;
 }
 
 function holds(call: () => unknown): boolean {
@@ -127,6 +135,24 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   }
   const mode = activeMode as AuthenticationMode;
   const controllerEligible = () => holds(eligibility.controllerEligible);
+  // Taken on the first provider decision, never at composition: a providerless boot touches no provider storage.
+  let borrowPorts: { storage: ReturnType<SqliteStateStore["authenticationProviderStorage"]>; transaction: ReturnType<SqliteStateStore["operationIdempotency"]> } | undefined;
+  /**
+   * The provider borrow's decision seam (D3-1d), synchronous and admission-free:
+   * only inside a provider operation that still holds its borrow, `commit`
+   * outside any SQL transaction (the commit point writes the `started`
+   * record) and `recheck` inside the provider's transaction. `decide` runs
+   * exactly once, in `runControllerOperation` of that borrow; its throw is
+   * rethrown unchanged.
+   */
+  const providerDecision = (phase: ProviderDecisionPhase, decide: () => void): void => {
+    if (phase !== "commit" && phase !== "recheck") throw new OperationError("internal", "provider_decision_phase");
+    borrowPorts ??= { storage: store.authenticationProviderStorage(), transaction: store.operationIdempotency() };
+    const { storage, transaction } = borrowPorts;
+    if (storage.operationActive() !== true) throw new OperationError("internal", "provider_borrow_inactive");
+    if (transaction.inTransaction() !== (phase === "recheck")) throw new OperationError("internal", "provider_transaction_state");
+    storage.runControllerOperation(decide);
+  };
   const runtime: OperationRuntime = Object.freeze({
     admission: store.admission,
     resolver: new SqliteResourceResolver(store.projectDirectoryReader()),
@@ -136,6 +162,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     observer: Object.freeze({ streamDisposalFailed(event: { operationId: string; kind: "rejected" | "timed_out" }) {
       logs.controller("operations.stream_disposal_failed", { operationId: event.operationId, kind: event.kind });
     } }),
+    providerDecision,
   });
   const registry = new OperationRegistry();
   registry.register(sessionDescribe);
@@ -179,6 +206,12 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   const tokens = createAccountTokenOperations({ store: store.accountAdministration(), id: randomUUID, secret: () => randomBytes(32).toString("hex") });
   registry.register(tokens.issue);
   registry.register(tokens.revoke);
+  // Human enrollment and recovery (D3-1d) over the provider administration's port. The handler runs
+  // outside admission; its hooks decide on the provider's borrow through `providerDecision` above.
+  const accountProvider = createAccountProviderOperations({ store: store.accountAdministration(), revision: () => randomBytes(16).toString("hex"),
+    provider: options.accountProvider ?? null });
+  registry.register(accountProvider.enroll);
+  registry.register(accountProvider.recover);
   // Role administration (D3-1b) over the store's own role port; authors are verified
   // through the account port. Better-auth only, like account administration.
   const roles = createRoleOperations({ store: store.roleAdministration(), principals: store.accountAdministration() });

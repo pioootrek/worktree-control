@@ -13,6 +13,9 @@ import { AuthenticationHttp } from "../transports/authentication-http";
 import type { ProviderSessionAuthority } from "../modules/identity";
 import type { SqliteStateStore } from "../sqlite-store";
 import { databaseAdmissionFailure } from "../database-admission";
+import { assertAccountProviderTarget, OperationError, type AccountProviderHooks, type AccountProviderPort } from "../modules/operations";
+import type { LocalAdministrationHooks } from "../modules/authentication";
+import type { AccountEnrollInput, AccountRecoverInput } from "../../shared/contracts/operations";
 
 /** Engineering capacity bounds for this controller composition, independent of proof fixtures.
  * They bound work/storage; they neither select account mode nor prescribe account protection.
@@ -64,6 +67,47 @@ export function createControllerOperationEligibility(input: {
     } catch { return false; }
   };
   return Object.freeze({ controllerEligible, providerSessionEligible, guard });
+}
+
+/**
+ * The safe public refusal of one account provider failure (D3-1d). An
+ * `OperationError` is returned unchanged: a hook's refusal, the preflight's
+ * target refusal or the runner's own decision. Provider and administration
+ * errors become fixed categories and reasons, without their text, cause or
+ * any provider state. Connection-gate failures stay as they are, so the
+ * runner classifies contention as such, except after the caller's signal
+ * aborted (`request_cancelled`). Anything else is `internal`/`provider_failed`.
+ * Past the declared commit point the runner reports every failure as an
+ * unknown outcome; the reason is kept.
+ */
+export function accountProviderFailure(error: unknown, signal?: AbortSignal): unknown {
+  if (error instanceof OperationError) return error;
+  const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+  const providerUnavailable = () => new OperationError("unavailable", "provider_unavailable");
+  if (error instanceof AuthenticationProviderError) {
+    if (error.committed) return new OperationError("internal", "provider_outcome_unconfirmed");
+    switch (error.code) {
+      case "subject_conflict": case "email_in_use": case "not_linked": return new OperationError("conflict", error.code);
+      // The preflight saw an active human. Now it is no active human: disabled in between.
+      case "principal_unavailable": return new OperationError("conflict", "account_disabled");
+      case "recovery_unavailable": return new OperationError("unavailable", "recovery_unavailable");
+      case "provider_unavailable": case "provider_disposed": case "maintenance": case "provider_configuration_restart_required": return providerUnavailable();
+      case "cancelled": return cancelled();
+      case "outcome_unconfirmed": case "outcome_committed": return new OperationError("internal", "provider_outcome_unconfirmed");
+      default: return new OperationError("internal", "provider_failed");
+    }
+  }
+  if (error instanceof ProviderAdminError) {
+    switch (error.code) {
+      case "maintenance": case "provider_configuration_restart_required": case "configuration_missing": case "configuration_invalid":
+      case "database_unavailable": case "provider_unavailable": return providerUnavailable();
+      default: return new OperationError("internal", "provider_failed");
+    }
+  }
+  let admission: ReturnType<typeof databaseAdmissionFailure> = null;
+  try { admission = databaseAdmissionFailure(error); } catch { /* not a gate error */ }
+  if (admission) return signal?.aborted ? cancelled() : error;
+  return new OperationError("internal", "provider_failed");
 }
 
 /** Deployment resource/guess bounds; enabling a ceremony does not select it for an account. */
@@ -287,6 +331,73 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
   };
   d.authentication.bindAccountMode({ prepare: () => track(d.store.admission.idle(prepareAccountMode)), assertReady: assertAccountReady });
 
+  /**
+   * Account enrollment and recovery (D3-1d) over the SAME provider lifetime
+   * that `providerRuntime.get` owns: one pinned configuration, one load, the
+   * guarded borrow and the drain of `dispose`. Each call, outside any
+   * inherited core operation:
+   *
+   * 1. one admitted preflight under the caller's signal: the guard
+   *    (maintenance, stopping), the protected configuration and its pin, then
+   *    the trusted author and the target (`assertAccountProviderTarget`,
+   *    identical to the operation's hooks). Nothing is loaded or hashed for a
+   *    refused request;
+   * 2. the provider through `providerRuntime.get` of that configuration;
+   * 3. the hooked runtime change: actor = the trusted author's principal ID,
+   *    the author's authentication method, the change's revision, the
+   *    caller's signal and the operation's synchronous `commit` and `recheck`,
+   *    which the runtime calls inside its borrow (no admission there). The
+   *    guarded borrow re-applies the guard, and the runtime's own
+   *    `assertAvailable` checks maintenance and configuration at each step.
+   *
+   * The work is tracked, so `dispose` waits for it. Failures leave through
+   * `accountProviderFailure`: never the provider's text or state.
+   */
+  // Taken on the first request's preflight, never at composition.
+  let accountStore: ReturnType<SqliteStateStore["accountAdministration"]> | undefined;
+  const administerAccount = (target: string, hooks: AccountProviderHooks,
+    change: (runtime: AuthenticationProviderRuntime, local: LocalAdministrationHooks, actor: string) => Promise<unknown>): Promise<void> => {
+    // Captured once: a later change of the hooks object changes nothing here.
+    const author = hooks?.author, signal = hooks?.signal;
+    const principalId = author?.principalId, authenticationMethod = author?.authenticationMethod, revision = hooks?.revision;
+    const commit = hooks?.commit, recheck = hooks?.recheck;
+    if (typeof principalId !== "string" || typeof authenticationMethod !== "string" || typeof revision !== "string"
+      || typeof commit !== "function" || typeof recheck !== "function" || (signal !== undefined && !(signal instanceof AbortSignal))) {
+      return Promise.reject(new OperationError("internal", "invalid_provider_hooks"));
+    }
+    const trusted = Object.freeze({ principalId, authenticationMethod });
+    if (maintenance()) return Promise.reject(accountProviderFailure(new ProviderAdminError("maintenance"), signal));
+    retainLifetime();
+    const pending = d.store.admission.outside(() => track(Promise.resolve().then(async () => {
+      if (signal?.aborted) throw new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+      const material = await d.store.admission.run(() => {
+        guard();
+        const current = configuration.read();
+        if (!current) throw new ProviderAdminError("configuration_missing");
+        if (changed(current)) throw new ProviderAdminError("provider_configuration_restart_required");
+        accountStore ??= d.store.accountAdministration();
+        assertAccountProviderTarget(accountStore, target, trusted);
+        return current;
+      }, signal ? { signal } : {});
+      const current = await providerRuntime.get(material);
+      if (signal?.aborted) throw new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+      const local: LocalAdministrationHooks = Object.freeze({
+        commit: (): void => { Reflect.apply(commit, hooks, []); },
+        recheck: (): void => { Reflect.apply(recheck, hooks, []); },
+        revision, authenticationMethod, ...(signal ? { signal } : {}),
+      });
+      await change(current, local, principalId);
+    })));
+    return pending.then(() => undefined, (error: unknown) => { throw accountProviderFailure(error, signal); });
+  };
+  const accountProvider: AccountProviderPort = Object.freeze({
+    enroll: (input: AccountEnrollInput, hooks: AccountProviderHooks) => administerAccount(input.accountId, hooks, (current, local, actor) =>
+      current.provisionLocal({ principalId: input.accountId, email: input.email, name: input.name, password: input.password, actor }, local)),
+    recover: (input: AccountRecoverInput, hooks: AccountProviderHooks) => administerAccount(input.accountId, hooks, (current, local, actor) =>
+      current.recoverLocal({ principalId: input.accountId, newPassword: input.newPassword, actor,
+        ...(input.factors ? { factors: input.factors } : {}) }, local)),
+  });
+
   const application = new ProviderAdminApplication({
     admission: d.store.admission, authentication: d.authentication, configuration, maintenance, actor: d.actor,
     identity: {
@@ -305,6 +416,8 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
     identity,
     /** The same facade before, during and after the one permitted provider load. */
     operationSessionAuthority: () => operationSessions,
+    /** The stable account provider port of `account.enroll` and `account.recover` (D3-1d), on this lifetime. */
+    accountProviderPort: (): AccountProviderPort => accountProvider,
     requestBudget,
     /** Fence new shared cookie work before listener drain. */
     stop: () => { stopping = true; requestBudget.stop(); },
