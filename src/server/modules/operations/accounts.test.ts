@@ -85,7 +85,7 @@ async function world(mode: Mode = "better-auth", setup: { retention?: boolean } 
   };
   const principals = () => all("SELECT id,kind,status FROM remote_principals WHERE kind IN ('human','agent') ORDER BY id");
   const audits = () => all("SELECT event_type,actor,details_json,created_at FROM controller_audit_events WHERE event_type LIKE 'account.%' ORDER BY id")
-    .then(rows => rows.map(row => ({ ...row, details: JSON.parse(String(row.details_json)) as Row, details_json: undefined })));
+    .then(rows => rows.map((row): Row & { details: Row } => ({ event_type: row.event_type, actor: row.actor, created_at: row.created_at, details: JSON.parse(String(row.details_json)) as Row })));
   const activeAdmins = () => all(`SELECT p.id FROM remote_principals p JOIN account_grants g ON g.account_id=p.id
     WHERE g.role='admin' AND g.scope_kind='installation' AND p.kind='human' AND p.status='active' ORDER BY p.id`).then(rows => rows.map(row => row.id));
   return { f, c, mint, offline, op, run, sql, all, admin, person, agentWithTokens, principals, audits, activeAdmins };
@@ -588,7 +588,8 @@ describe("account operations: stored answers are validated", () => {
     ];
     for (const [name, patch, kind, reason] of cases) {
       const ops = stub(real, patch);
-      const operation = kind === "list" ? ops.list : kind === "get" ? ops.get : ops.disable;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const operation: Operation<any, any, any> = kind === "list" ? ops.list : kind === "get" ? ops.get : ops.disable;
       const raw = kind === "list" ? {} : { accountId: "legacy" };
       const result = await c.runner.run(operation, unix, raw);
       expect(reasonOf(result), name).toMatchObject({ category: kind === "disable" && reason === "invalid_disable_outcome" ? "outcome_unknown" : "internal", reason });
