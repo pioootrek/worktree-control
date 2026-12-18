@@ -19,9 +19,9 @@ import { inspectSqliteUpgrade } from "./upgrade-maintenance";
 import { createFencedAt49, schemaAt49 } from "./fixtures/released-schema";
 
 /**
- * The fence base (49, a released fact) and the supported version (57, what this
+ * The fence base (49, a released fact) and the supported version (58, what this
  * release creates and runs) are separate constants. These tests run against the
- * real ones: every use that means "the fence's base" accepts 49 to 56, and every
+ * real ones: every use that means "the fence's base" accepts 49 to 57, and every
  * default is the supported version.
  */
 const roots: string[] = [];
@@ -36,16 +36,19 @@ const freshAt = (target?: number) => {
   return database;
 };
 
-describe("the schema target with the supported version at 57", () => {
-  it("keeps the fence base at 49, accepts the explicit targets 49 to 57, defaults to 57 and refuses outside them", () => {
+describe("the schema target with the supported version at 58", () => {
+  it("keeps the fence base at 49, accepts the explicit targets 49 to 58, defaults to 58 and refuses outside them", () => {
     expect(SECURITY_FENCE_SCHEMA_VERSION).toBe(49);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(57);
-    expect(schemaTarget()).toBe(57);
-    for (const target of [49, 50, 51, 52, 53, 54, 55, 56, 57]) expect(schemaTarget(target)).toBe(target);
-    for (const invalid of [47, 48, 58, 49.5, Number.NaN, Number.POSITIVE_INFINITY, null as unknown as number]) expect(message(() => schemaTarget(invalid)), String(invalid)).toBe(UNSUPPORTED);
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(58);
+    expect(schemaTarget()).toBe(58);
+    for (const target of [49, 50, 51, 52, 53, 54, 55, 56, 57, 58]) expect(schemaTarget(target)).toBe(target);
+    for (const invalid of [47, 48, 59, 49.5, Number.NaN, Number.POSITIVE_INFINITY, null as unknown as number]) expect(message(() => schemaTarget(invalid)), String(invalid)).toBe(UNSUPPORTED);
   });
 
-  it("plans the structural steps from the fence base 49 and from 50 to 56, not only from the supported version", () => {
+  it("plans the structural steps from the fence base 49 and from 50 to 57, not only from the supported version", () => {
+    expect(structuralSteps(49, 58).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58]);
+    expect(structuralSteps(57, 58).map(step => step.version)).toEqual([58]);
+    expect(structuralSteps(58, 58)).toEqual([]);
     expect(structuralSteps(49, 57).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57]);
     expect(structuralSteps(56, 57).map(step => step.version)).toEqual([57]);
     expect(structuralSteps(57, 57)).toEqual([]);
@@ -65,11 +68,11 @@ describe("the schema target with the supported version at 57", () => {
     expect(() => structuralSteps(48, 55)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
 
-  it("defaults the upgrade to 57, accepts the explicit targets 50 to 56, refuses 49 and 58, and keeps the step domains available", () => {
-    expect(upgradeTarget()).toBe(57);
-    for (const target of [50, 51, 52, 53, 54, 55, 56]) expect(upgradeTarget(target)).toBe(target);
+  it("defaults the upgrade to 58, accepts the explicit targets 50 to 57, refuses 49 and 59, and keeps the step domains available", () => {
+    expect(upgradeTarget()).toBe(58);
+    for (const target of [50, 51, 52, 53, 54, 55, 56, 57]) expect(upgradeTarget(target)).toBe(target);
     // Below the marker step the upgrade has nothing to do; above the supported version nothing is known.
-    for (const target of [49, 58]) expect(() => upgradeTarget(target)).toThrowError(expect.objectContaining({ code: "upgrade_unsupported" }));
+    for (const target of [49, 59]) expect(() => upgradeTarget(target)).toThrowError(expect.objectContaining({ code: "upgrade_unsupported" }));
     // Each step's availability check passes the step's own version through schemaTarget.
     expect(normaliseMappingDecisions({})).toEqual(expect.any(Object));
     expect(normaliseAuthorityDecisions({})).toEqual(expect.any(Object));
@@ -79,14 +82,14 @@ describe("the schema target with the supported version at 57", () => {
     try { expect(() => new ProjectDirectoryQueries(database)).not.toThrow(); } finally { database.close(); }
   });
 
-  it("creates and recognises a database at each explicit target 49 to 56, and at 57 by default", () => {
-    for (const target of [49, 50, 51, 52, 53, 54, 55, 56, 57, undefined]) {
+  it("creates and recognises a database at each explicit target 49 to 57, and at 58 by default", () => {
+    for (const target of [49, 50, 51, 52, 53, 54, 55, 56, 57, 58, undefined]) {
       const database = freshAt(target);
       try {
-        expect(inspectSchema(database, target ?? 57), String(target)).toEqual({ version: target ?? 57, fresh: false });
+        expect(inspectSchema(database, target ?? 58), String(target)).toEqual({ version: target ?? 58, fresh: false });
         // Every lower database is recognised at the default ceiling.
-        expect(inspectSchema(database)).toEqual({ version: target ?? 57, fresh: false });
-        if (target !== undefined && target < 57) expect(message(() => inspectSchema(database, target + 1))).toBe("accepted");
+        expect(inspectSchema(database)).toEqual({ version: target ?? 58, fresh: false });
+        if (target !== undefined && target < 58) expect(message(() => inspectSchema(database, target + 1))).toBe("accepted");
       } finally { database.close(); }
     }
   });
@@ -105,11 +108,11 @@ describe("the released schema-49 fixtures", () => {
     } finally { owner.close(); }
   });
 
-  it("upgrades a fenced schema-49 fixture at the default target 57 through every step from the fence base", () => {
+  it("upgrades a fenced schema-49 fixture at the default target 58 through every step from the fence base", () => {
     const paths = installationPaths();
     createFencedAt49(paths.databasePath);
     const status = inspectSqliteUpgrade(paths);
-    expect(status).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 57, marker: "absent" });
-    expect(status.plan!.steps.map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57]);
+    expect(status).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: 58, marker: "absent" });
+    expect(status.plan!.steps.map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58]);
   }, 30_000);
 });

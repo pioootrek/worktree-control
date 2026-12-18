@@ -8,6 +8,7 @@ import { fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration
 import { idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
 import { OPERATOR_PRINCIPAL_VERSION, OPERATOR_REBUILT_TABLES, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
 import { ownerContinuityChecksum, ownerContinuityMigration } from "./owner-continuity-migration";
+import { roleRevisionChecksum, roleRevisionMigration } from "./role-revision-migration";
 import { humanConfigurationMigration, humanConfigurationChecksum } from "./human-configuration-migration";
 import { humanTestRunMigration, humanTestRunChecksum } from "./human-test-run-migration";
 import { humanRuntimeMigration, humanRuntimeChecksum } from "./human-runtime-migration";
@@ -41,6 +42,7 @@ type ForeignKey = { table: string; from: string; to: string; on_delete: string; 
 // them only after their introducing migration, but validate any that are present.
 // A table introduced above the inspection ceiling is unknown at that ceiling.
 const tableVersions: Record<string, number> = {
+  role_revisions: 58,
   owner_continuity: 57, owner_continuity_members: 57,
   operation_idempotency: 53,
   account_grants: 52,
@@ -238,6 +240,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 58 ? x.name !== roleRevisionMigration.name || x.checksum !== roleRevisionChecksum
       : x.version === 57 ? x.name !== ownerContinuityMigration.name || x.checksum !== ownerContinuityChecksum
       : x.version === 56 ? x.name !== operatorPrincipalMigration.name || x.checksum !== operatorPrincipalChecksum
       : x.version === 55 ? x.name !== idempotencyFenceMigration.name || x.checksum !== idempotencyFenceChecksum

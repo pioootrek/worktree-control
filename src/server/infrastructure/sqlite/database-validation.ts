@@ -8,6 +8,7 @@ import { projectMappingViolation } from "./mapping-structure-migration";
 import { accountGrantsViolation } from "./account-grants-migration";
 import { operatorPrincipalViolation } from "./operator-principal-migration";
 import { ownerContinuityViolation } from "./owner-continuity-migration";
+import { roleRevisionViolation } from "./role-revision-migration";
 
 /** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
 const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
@@ -77,6 +78,13 @@ export function validateDatabase(database: Database.Database, version: number): 
     const marker = database.prepare("SELECT state FROM upgrade_marker WHERE singleton=1").pluck().get();
     const rule = ownerContinuityViolation(database, marker);
     if (rule === "owner continuity" || rule === "owner session") throw new OwnerContinuityInvariantError(rule);
+    if (rule) fail(rule);
+  }
+  // Step 58: every role-set revision has its shape, and every subject that holds a grant has
+  // one, so that the absent revision '0' always means an empty set (see role-revision-migration.ts).
+  // Nothing is written or repaired here.
+  if (version >= 58) {
+    const rule = roleRevisionViolation(database);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (
