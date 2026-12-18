@@ -2064,7 +2064,7 @@ administer accounts.
 | Operation | Input | Result |
 |---|---|---|
 | `account.list` | Optional `limit` from 1 to 20, default 20, and optional `cursor` | `items` in ascending ID order after the cursor, with `nextCursor` or `null` |
-| `account.get` | `accountId` | `account` with its summary and stored roles grouped by installation and project |
+| `account.get` | `accountId` | `account` with its summary, stored roles grouped by installation and project, and the account's `adminRevision` |
 | `account.create` | `kind` of `human` or `agent` | `account` with a generated ID and active status, without grants, enrollment or credentials |
 | `account.disable` | `accountId` | Disabled account ID, kind and status in `account`, plus `changed`, `revokedTokens`, `reclaimedSessions` and `sessionsRemaining` |
 
@@ -2108,6 +2108,46 @@ mappings. It preserves grants, mappings and history. `changed` reports the
 status transition alone. If `sessionsRemaining` is true, issue another
 disable with a new key to continue cleanup. Reusing the first key replays
 its original result. A repeat with nothing to clean up adds no audit entry.
+
+### Role administration (D3-1b)
+
+The five operations share the account mode and freshness rules above.
+In `better-auth`, a human needs `roles:manage` on the named project for
+the three project operations and installation `accounts:manage` for the
+two admin operations. The permission to grant `maintainer` on a project
+never permits granting installation `admin`. The API and private socket
+use `POST /api/operations/<operation ID>`. MCP uses `role_list`,
+`role_grant`, `role_revoke`, `admin_role_grant` and `admin_role_revoke`
+with the same full-authority discovery and direct-call checks as accounts.
+The worker listener exposes none. See the [local commands](authentication.md#manage-roles-integration-branch).
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `role.list` | `projectId`, optional `cursor` and `limit` (1 to 20, default 20) | `projectId`, `revision`, `items` and `nextCursor` |
+| `role.grant`, `role.revoke` | `projectId`, `accountId`, `role`, `expectedRevision` | `projectId`, `accountId`, `role`, `granted`, `changed` and `revision` |
+| `admin_role.grant`, `admin_role.revoke` | `accountId`, `expectedRevision` | Same fields, with `projectId: null` and `role: "admin"` |
+
+The list groups stored grants by account in ascending account ID order.
+Each item carries `accountId`, `kind`, `status` and `roles` in contract order.
+Disabled accounts retain stored grants without effective authority.
+The cursor is the last returned account ID or `null` at the end.
+An inherited permission from an installation grant creates no project row.
+
+Pass the revision of the project from `role.list`, or the account's
+`adminRevision` from `account.get` for an admin change. Revisions are opaque
+strings, either `"0"` or 32 lowercase hexadecimal digits. A mismatch returns
+`conflict` / `role_revision_conflict`. With a matching revision, a request
+for the current state returns `changed: false` and leaves the revision
+unchanged. The result describes the grant at the time of the operation.
+An authorized replay can return that earlier result after a later change.
+
+Granting requires an active recipient of the appropriate
+[kind](#permissions-and-roles) and, for a project role, an active project.
+Revocation can remove stored grants from a disabled account. Removing
+the last active human administrator has the same atomic `last_admin`
+protection and local operator exception as disabling that account.
+Losing the permission to manage roles can prevent release of the response
+after a successful self-revocation.
 
 ### Commit point
 
