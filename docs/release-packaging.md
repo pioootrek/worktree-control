@@ -147,7 +147,7 @@ separate temporary prefixes and drives only installed executables:
 | Baseline | Command | What it proves |
 | --- | --- | --- |
 | `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The pinned registry package (schema 28) seeds an owner, an agent, a grant, tokens and Knowledge history. Establishment and upgrade each take a backup. Schema 57 converts the sole active owner to a human admin. Old sessions, agent credentials and grants lose authority. The installation token, mode, principal IDs and history survive. The enrolled former owner manages accounts but cannot disable the last admin. |
-| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 58 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in but gets no account management rights. |
+| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 58 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in. Account management stays unavailable to that person until the operator explicitly grants the first admin role. |
 | historical installed | `node scripts/package-rbac.mjs <input.json>` | An explicitly fingerprinted installed old package, such as the earlier schema-43 trial |
 
 Both package scripts test the exact `dist/provider-release/` directory. Pass
@@ -165,14 +165,22 @@ tools on MCP. The four account and five role tools return `accounts_not_enabled`
 In account mode the agent sees five tools. Calling a hidden account or role tool
 must give the same answer as calling an unknown one.
 
-The harness exercises runtime diagnostics as the installation in token
+Check `evidence.roles` for the first admin grant, protection of the last
+admin and two concurrent grants at the same revision. Exactly one grant
+must succeed. The other must return `role_revision_conflict`.
+
+The harness creates an agent in account mode, switches to token mode for
+the installation to issue its credential, then returns to account mode.
+A signed-in administrator grants `operator` on one project. The same agent
+token must authorize `knowledge.create_thread` and its replay. After the
+local operator revokes the role, both a new write and the replay must
+fail. Verify that only one thread exists and that the replay record is
+unchanged. A direct grant-table insert would bypass the operation and
+cannot establish this result.
+
+The harness also exercises runtime diagnostics as the installation in token
 mode. It checks refusal of runtime sponsorship and disables a disposable
-agent while its MCP client is connected. For the project role test, use
-the installed commands to create an agent and issue its credential. Grant
-`operator` on one project and use the same agent token to call
-`knowledge.create_thread`. After revocation, verify that a new write and
-replay of the previous write both fail. A direct grant-table insert would
-bypass the operation and cannot establish this result.
+agent while its MCP client is connected.
 
 On the integration branch, `evidence.operatorProvenance` records the
 reserved author checks, upgrade decisions to create or retain the row,

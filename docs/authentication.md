@@ -18,8 +18,10 @@ Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
 for people and agents and [role administration](#manage-roles-integration-branch)
 for access. The [upgrade](#owner-accounts-at-upgrade) converts old
-owners to human accounts. Instructions for creating or using an owner session
-in the release candidate do not apply after conversion.
+owners to human accounts. The release candidate's instructions for owner
+sessions, Knowledge grants and roles, runtime delegations and provider
+membership commands no longer apply on the integration branch. See the
+[list of retired commands](#retire-owner-sessions-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -299,15 +301,17 @@ cookie. Callers without a role get, for both existing projects, the same
 refusal as for a missing project, and no answer contains a fixture path. In the
 fresh lane nothing gives a registration a parent: only an accepted upgrade link
 does. Both registrations therefore stay parentless. Only full authority lists
-them, as `projectId: null` items, and the owner cookie without a role reads
-nothing.
+them as `projectId: null` items. Before the first admin grant, the human
+account sees no projects.
 
 To give an account read access to a single project, [grant the project
 role](#manage-roles-integration-branch) `reader`. Check the result using that
 account's session or agent token. The private unix socket always acts as
-the local operator and can read all projects. The source test
-`project-reads-transports.test.ts` covers the scoped reader with real Git
-worktrees and a hidden neighbouring project over the API and MCP.
+the local operator and can read all projects. The installed package test
+grants an agent `reader` and checks over the API and MCP that it sees just
+that project. The upgraded installation shows the linked worktrees. On a
+fresh installation the project has no registrations. In both cases the
+neighbouring project gives the same response as a missing project.
 
 Over MCP, `tools/list` includes `project_list`, `project_status` and
 `project_worktrees`. Call a project tool with the same
@@ -612,7 +616,7 @@ ends the request without trying another variable. In `open`, legacy identity
 commands run as the anonymous installation even if a credential is present.
 The shared operations reject credentials in that mode.
 
-The following changes apply to scripts using the release candidate.
+Update scripts when moving from the release candidate to the integration branch.
 
 | Former entry point | Action on the integration branch |
 | --- | --- |
@@ -930,7 +934,7 @@ can sign in through the configured provider if the account is active.
 **After quarantine of an already converted database, no admin grant
 returns automatically.** Look for `conversion: "recorded"` and the reason
 `already_converted`. The statuses listed there describe the accounts at
-conversion. If the installation started at schema 58, the review instead
+conversion. If the installation started at schema 57 or later, the review instead
 shows `conversion: "fresh"` and `no_owner`. Neither case creates a grant.
 The [continuity record](architecture.md#owner-continuity-schema-step-57-integration-branch-only)
 lets the controller verify the database even after a former owner has
