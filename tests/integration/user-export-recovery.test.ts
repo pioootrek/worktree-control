@@ -9,6 +9,14 @@ function canonical(value: unknown): unknown {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
   return value;
 }
+/**
+ * Boot headroom of the export deadline set while the controller is stopped. In token mode the restarted controller
+ * authorizes the owner actor stored in the ledger only after the owner presented its token to that process (OPEN-19);
+ * an overdue start is denied (tests/integration/user-backups.test.ts). Restarts of this fixture took 1 to 2 s in the
+ * integration runs; 6 s leaves margin under load. The export budget, 10 s, is counted from the deadline.
+ */
+const BOOT_HEADROOM_MS = 6_000;
+const EXPORT_BUDGET_MS = 10_000;
 let fixture: ControllerFixture | undefined;
 afterEach(async () => { await fixture?.close(); fixture = undefined; });
 it("built CLI reclaims an expired publication through the active private admin channel and preserves replay after restart", async () => {
@@ -30,8 +38,22 @@ it("built CLI reclaims an expired publication through the active private admin c
     const envelope = JSON.parse(await readFile(path, "utf8")); mutate(envelope.payload);
     envelope.sha256 = createHash("sha256").update(JSON.stringify(canonical(envelope.payload))).digest("hex"); await writeFile(path, JSON.stringify(envelope), { mode: 0o600 });
   };
-  await f.stop(); await rewrite(payload => { payload.schedules[0]!.nextAt = Date.now() - 86400_000; }); await f.restart();
-  const exported = await waitFor(async () => { const data = await api<UserScheduleOverview>(); return data.artifacts[0]?.state === "succeeded" ? data.artifacts[0] : null; }, 10000, () => "Fixture export did not finish.");
+  await f.stop();
+  const dueAt = Date.now() + BOOT_HEADROOM_MS;
+  await rewrite(payload => { payload.schedules[0]!.nextAt = dueAt; }); await f.restart();
+  // The owner's first request to the restarted controller comes before the deadline, and its stored actor passes.
+  const before = await api<UserScheduleOverview>(), answeredAt = Date.now();
+  if (answeredAt >= dueAt) throw new Error(`The owner first authenticated ${answeredAt - dueAt} ms after the export deadline: the ${BOOT_HEADROOM_MS} ms boot headroom was exhausted.`);
+  expect(before.artifacts).toEqual([]);
+  expect(before.schedules[0]).toMatchObject({ id, nextAt: new Date(dueAt).toISOString(), reason: null });
+  let last = "no execution";
+  const exported = await waitFor(async () => {
+    const data = await api<UserScheduleOverview>(), latest = data.artifacts[0];
+    last = latest ? `${latest.state} (${latest.reason ?? "no reason"})` : "no execution";
+    if (!latest || latest.state === "queued" || latest.state === "running") return null;
+    if (latest.state === "succeeded") return latest;
+    throw new Error(`Fixture export ended ${last}; schedule reason ${data.schedules[0]?.reason ?? "none"}.`);
+  }, dueAt - Date.now() + EXPORT_BUDGET_MS, () => `Fixture export did not finish; last observed ${last}.`);
   await f.stop();
   // Model a historical publication without an inode stamp and downtime beyond its deadline.
   await rewrite(payload => { const execution = payload.executions[0]!; execution.state = "running"; execution.reason = null; execution.finishedAt = null; execution.deadline = Date.now() - 600_000; execution.hash = null; execution.bytes = 0; });

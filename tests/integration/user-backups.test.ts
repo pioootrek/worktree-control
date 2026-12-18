@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID, createHash } from "node:crypto";
 import { dirname, join } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { userScheduleMutationKey, type UserExportResult, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
 import type { BackupOperation, RestoreOperation } from "../../src/shared/contracts/backups";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
@@ -12,6 +12,43 @@ function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
   return value;
+}
+/**
+ * Boot headroom of an export deadline set while the controller is stopped. In token mode a restarted controller
+ * authorizes the owner actor stored in the ledger only after the owner presented its token to that process (OPEN-19),
+ * so a positive export after a restart needs the owner's first request between readiness and the deadline. Restarts
+ * of this fixture took 1 to 2 s in the integration runs; 6 s leaves margin under load. No fixture budget changes.
+ */
+const BOOT_HEADROOM_MS = 6_000;
+/** The export budget, counted from the deadline: the 10 s the overdue variant counted from startup. */
+const EXPORT_BUDGET_MS = 10_000;
+interface LedgerExecution { executionId: string; state: string; reason: string | null; finishedAt: string | null; destination: string; hash: string | null; bytes: number; configuration: { id: string; actor: { credentialId: string } } }
+interface LedgerPayload { schedules: Array<{ id: string; nextAt: number | null; reason: string | null }>; executions: LedgerExecution[] }
+async function readLedger(path: string): Promise<LedgerPayload> { return (JSON.parse(await readFile(path, "utf8")) as { payload: LedgerPayload }).payload; }
+/** Controlled offline ledger edit: only while the single controller is stopped, with the checksum the reader verifies. */
+async function rewriteLedger(path: string, mutate: (payload: LedgerPayload) => void): Promise<void> {
+  const ledger = JSON.parse(await readFile(path, "utf8")) as { payload: LedgerPayload; sha256: string }; mutate(ledger.payload);
+  ledger.sha256 = createHash("sha256").update(JSON.stringify(canonical(ledger.payload))).digest("hex"); await writeFile(path, JSON.stringify(ledger), { mode: 0o600 });
+}
+/**
+ * The owner's first request to the restarted controller, proven to precede the deadline, then the export it allows.
+ * A denied or failed result stops the wait at once with its reason instead of running out the budget.
+ */
+async function exportAfterReauthentication(overview: () => Promise<UserScheduleOverview>, dueAt: number): Promise<UserExportResult> {
+  const before = await overview();
+  const answeredAt = Date.now();
+  if (answeredAt >= dueAt) throw new Error(`The owner first authenticated ${answeredAt - dueAt} ms after the export deadline: the ${BOOT_HEADROOM_MS} ms boot headroom was exhausted.`);
+  // Not yet due, nothing denied at startup, and the stored owner actor passes the current check in this process.
+  expect(before.artifacts).toEqual([]);
+  expect(before.schedules[0]).toMatchObject({ nextAt: new Date(dueAt).toISOString(), reason: null });
+  let last = "no execution";
+  return waitFor(async () => {
+    const data = await overview(), latest = data.artifacts[0];
+    last = latest ? `${latest.state} (${latest.reason ?? "no reason"})` : "no execution";
+    if (!latest || latest.state === "queued" || latest.state === "running") return null;
+    if (latest.state === "succeeded") return latest;
+    throw new Error(`User export ended ${last}; schedule reason ${data.schedules[0]?.reason ?? "none"}.`);
+  }, dueAt - Date.now() + EXPORT_BUDGET_MS, () => `User export did not finish; last observed ${last}.`);
 }
 /** Exact unauthenticated S4u answer: 403 with the safe code only, never schedule data (handleUserBackupHttp null actor). */
 async function expectUserBackupsForbidden(f: ControllerFixture, token: string): Promise<void> {
@@ -60,14 +97,16 @@ describe("S4u in built controller", () => {
     expect((await api<UserSchedule>(input)).id).toBe(saved.id);
     // Consume the first key's version and compact its receipt before real restores.
     for (let version = 1; version <= 4; version++) await api<UserSchedule>({ ...input, version, idempotencyKey: userScheduleMutationKey(generation, id, version, randomUUID()) });
-    // Controlled fixture deadline setup while the single controller is stopped.
+    // Controlled fixture deadline setup while the single controller is stopped. The deadline lies just after the
+    // restart: the owner reauthenticates to the new process first, as token mode requires (an overdue start is denied,
+    // proven in its own test below).
     const databasePath = (await f.cli(["config", "path"])).trim();
     await f.stop();
     const path = `${databasePath}.backup-operations/user-schedules.json`;
-    const ledger = JSON.parse(await readFile(path, "utf8")); ledger.payload.schedules[0].nextAt = Date.now() - 86400_000;
-    ledger.sha256 = createHash("sha256").update(JSON.stringify(canonical(ledger.payload))).digest("hex"); await writeFile(path, JSON.stringify(ledger), { mode: 0o600 });
+    const dueAt = Date.now() + BOOT_HEADROOM_MS;
+    await rewriteLedger(path, payload => { payload.schedules[0]!.nextAt = dueAt; });
     await f.restart();
-    const run = await waitFor(async () => { const data = await api<UserScheduleOverview>(); return data.artifacts[0]?.state === "succeeded" ? data.artifacts[0] : null; }, 10000, () => "User export did not finish.");
+    const run = await exportAfterReauthentication(() => api<UserScheduleOverview>(), dueAt);
     expect((await api<UserScheduleOverview>()).artifacts).toHaveLength(1);
     expect(JSON.stringify(await api({ action: "artifact", executionId: run.executionId }))).toContain("S4u content");
     const restore = { action: "restore", backupId: copy.backupId, idempotencyKey: "rollback-before-schedule", confirmation: "replace-entire-installation" };
@@ -172,5 +211,41 @@ describe("S4u in built controller", () => {
     expect(expiredOffline.status).toBe(410); expect(expiredOffline.body).toMatchObject({ code: "expired" });
     expect(offlineOverview.artifacts[0].executionId).toBe(run.executionId);
     expect((await api<UserSchedule>({ ...input, version: 6, idempotencyKey: userScheduleMutationKey(generation, id, 6, randomUUID()) }, postOffline.token)).version).toBe(7);
+  });
+  it("denies an export overdue at a token-mode restart, before the owner presents its token again, and runs nothing in its place", async () => {
+    fixture = await startControllerFixture(0, [], { userBackups: true, agents: 1, agentTokenLabels: ["overdue owner"] });
+    const f = fixture, projectId = f.userBackupProjectId!, owner = f.agentTokens[0]!;
+    expect(owner.principalId).toBe(f.agentPrincipalIds[0]);
+    await f.stop();
+    await f.writeLegacyKnowledgeGrants([{ principalId: owner.principalId, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] }]);
+    await f.restart();
+    const api = <T>(input?: unknown) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${owner.token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
+    const id = randomUUID(), generation = (await api<UserScheduleOverview>()).mutationGeneration;
+    const saved = await api<UserSchedule>({ action: "save", id, version: 0, idempotencyKey: userScheduleMutationKey(generation, id, 0, randomUUID()), configuration: { projectId, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } });
+    // Positive control in the process the owner authenticated to: grant, policy and stored actor all pass.
+    expect(saved).toMatchObject({ id, ownerId: owner.principalId, version: 1, reason: null });
+    const databasePath = (await f.cli(["config", "path"])).trim(), path = `${databasePath}.backup-operations/user-schedules.json`;
+    await f.stop();
+    await rewriteLedger(path, payload => { payload.schedules[0]!.nextAt = Date.now() - 86400_000; });
+    await f.restart();
+    // Observed in the ledger only, never with the owner's token, so nothing reauthenticates the owner before the
+    // startup tick. A success here would be the retained actor authorizing by its ID alone.
+    const denied = await waitFor(async () => {
+      const execution = (await readLedger(path)).executions.find(value => value.configuration.id === id);
+      return execution && execution.state !== "queued" && execution.state !== "running" ? execution : null;
+    }, EXPORT_BUDGET_MS, () => "The overdue startup tick recorded no outcome.");
+    expect(denied).toMatchObject({ state: "denied", reason: "forbidden", hash: null, bytes: 0, configuration: { id, actor: { credentialId: owner.credentialId } } });
+    await expect(stat(denied.destination)).rejects.toMatchObject({ code: "ENOENT" });
+    // The denial moved the deadline a whole interval on: no retry can run on the stale actor within this test.
+    const schedule = (await readLedger(path)).schedules.find(value => value.id === id)!;
+    expect(schedule.reason).toBe("forbidden");
+    expect(schedule.nextAt! - Date.parse(denied.finishedAt!)).toBeGreaterThan(59_000);
+    // Presenting the token again shows the owner the same denial, and only it; no export took its place.
+    const after = await api<UserScheduleOverview>();
+    expect(after.artifacts).toEqual([expect.objectContaining({ executionId: denied.executionId, state: "denied", reason: "forbidden", artifactAvailable: false })]);
+    expect(after.schedules[0]).toMatchObject({ id, version: 1, reason: "forbidden", lastResult: { executionId: denied.executionId, state: "denied" } });
+    const artifact = await f.requestResult("/api/user-backups", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify({ action: "artifact", executionId: denied.executionId }) });
+    expect(artifact).toMatchObject({ status: 403, body: { code: "forbidden", error: "forbidden" } });
+    expect((await readLedger(path)).executions.map(value => value.executionId)).toEqual([denied.executionId]);
   });
 });
