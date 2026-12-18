@@ -120,6 +120,19 @@ export function setProjectRoles(f: AccountOperationsFixture, accountId: string, 
   f.accounts.set(accountId, { ...target, roles: { ...target.roles, projects: projects.sort((left, right) => (left.projectId < right.projectId ? -1 : 1)) } });
 }
 
+/**
+ * The roles an account holds on a project, narrowed to project roles. Stored
+ * state types them as any role; one that is not a project role (such as
+ * `admin`) is a broken fixture, so it fails loudly instead of being dropped.
+ */
+function heldProjectRoles(accountId: string, projectId: string, held: readonly string[]): ProjectRole[] {
+  return held.map(role => {
+    const known = projectRoles.find(candidate => candidate === role);
+    if (known === undefined) throw new Error(`Fixture account ${accountId} holds ${JSON.stringify(role)} on project ${projectId}, which is not a project role.`);
+    return known;
+  });
+}
+
 /** A new valid revision: 32 lowercase hex digits. */
 export function nextRevision(f: AccountOperationsFixture): string {
   f.revisions += 1;
@@ -240,7 +253,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       const after = typeof body.cursor === "string" ? body.cursor : null;
       const holders = sorted.flatMap(entry => {
         const held = entry.roles.projects.find(roles => roles.projectId === projectId);
-        return held ? [{ accountId: entry.accountId, kind: entry.kind, status: entry.status, roles: held.roles as ProjectRole[] }] : [];
+        return held ? [{ accountId: entry.accountId, kind: entry.kind, status: entry.status, roles: heldProjectRoles(entry.accountId, projectId, held.roles) }] : [];
       });
       const rest = after === null ? holders : holders.filter(entry => entry.accountId > after);
       const items = rest.slice(0, limit);
@@ -259,7 +272,7 @@ function run(f: AccountOperationsFixture, operation: string, body: Record<string
       if (!projectRoles.includes(role)) return publicError("invalid_request", 400, "invalid_role", "none", "not_started");
       const granted = operation === "role.grant";
       if (granted && !recipientAccepts(role, target.kind)) return publicError("invalid_request", 400, "invalid_role_recipient", "none", "not_started");
-      const held = target.roles.projects.find(entry => entry.projectId === projectId)?.roles ?? [];
+      const held = heldProjectRoles(target.accountId, projectId, target.roles.projects.find(entry => entry.projectId === projectId)?.roles ?? []);
       const changed = held.includes(role) !== granted;
       if (changed) {
         setProjectRoles(f, target.accountId, projectId, granted ? [...held, role] : held.filter(entry => entry !== role));

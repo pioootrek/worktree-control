@@ -63,14 +63,14 @@ function withInstallation<T>(directories: FixtureDirectories, installationToken:
   });
 }
 
-function withStore<T>(directories: FixtureDirectories, use: (store: SqliteStateStore) => T): T {
+function withStore<T>(directories: FixtureDirectories, operate: (store: SqliteStateStore) => T): T {
   assertFixtureDirectories(directories);
   const paths = resolveAppPaths(directories.data, directories.state, { environment: {} });
   const lock = acquireControllerLock(paths.controllerLockPath);
   let store: SqliteStateStore | null = null;
   try {
     store = SqliteStateStore.open(paths.databasePath, lock);
-    return use(store);
+    return operate(store);
   } finally {
     store?.close();
     lock.release();

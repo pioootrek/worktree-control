@@ -315,12 +315,12 @@ describe("role administration storage: writes", () => {
 
       // The fence refuses every covered write: the grant table's own fence trigger fails the transaction.
       // The same arity as the trigger call, so this replaces the observer rather than adding an overload.
-      database.function("worktree_security_epoch", (_observed: unknown) => { throw new Error("fence refused"); });
+      database.function("worktree_security_epoch", (observed: unknown) => { void observed; throw new Error("fence refused"); });
       expect(() => apply("h", "p", "operator")).toThrow("fence refused");
       expect(() => apply("h", "p", "reader", false)).toThrow("fence refused");
       expect(snapshot()).toEqual(before);
       expect(database.inTransaction).toBe(false);
-      database.function("worktree_security_epoch", (_observed: unknown) => randomBytes(32).toString("hex"));
+      database.function("worktree_security_epoch", (observed: unknown) => { void observed; return randomBytes(32).toString("hex"); });
 
       // A revision conflict inside the transaction writes nothing either, and the connection is reusable.
       const current = roles.facts("h", "p", "reader").revision;

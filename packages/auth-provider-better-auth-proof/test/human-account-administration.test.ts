@@ -8,7 +8,6 @@ import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
-import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { ProviderAdminError } from "@/server/modules/authentication";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";

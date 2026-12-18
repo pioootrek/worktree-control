@@ -32,7 +32,7 @@ afterEach(() => { for (const f of fixtures.splice(0)) f.cleanup(); });
 
 type Composition = Extract<ReturnType<typeof buildOperationsRuntime>, { supported: true }>;
 type Row = Record<string, unknown>;
-type Id = RoleOperationId | "account.get" | "account.disable" | "account.list" | "knowledge.create_thread";
+type Id = RoleOperationId | "account.create" | "account.get" | "account.disable" | "account.list" | "knowledge.create_thread";
 type Ok = { ok: true; replayed: boolean; value: Record<string, unknown> };
 
 async function world(mode: Mode = "better-auth", setup: { retention?: boolean } = {}) {
@@ -90,7 +90,6 @@ const before = (category: string, status: number, reason: string, retry = "none"
 const reasonOf = (result: unknown) => (result as { error?: { category: string; reason: string; effect: string | null } }).error;
 const notEnabled = (effect: string | null) => refusal("unavailable", 503, "accounts_not_enabled", "none", effect);
 const ZERO = "0";
-const STALE = "f".repeat(32);
 const inputs: Record<RoleOperationId, unknown> = {
   "role.list": { projectId: "project-a" },
   "role.grant": { projectId: "project-a", accountId: "someone", role: "reader", expectedRevision: ZERO },
