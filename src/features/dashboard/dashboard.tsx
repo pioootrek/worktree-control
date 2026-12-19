@@ -168,14 +168,14 @@ export function Dashboard() {
           </div>
           {section !== "knowledge" && data.projects.length > 0 && <p className="w-full truncate px-2 pb-0.5 text-xs font-medium text-muted-foreground sm:hidden">{sectionLabel}</p>}
         </header>
-        {systemDialog === "user-backups" && <UserSchedulesDialog key={`${sessionGeneration}:${knowledgeToken}`} token={knowledgeToken} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
-        {systemDialog === "accounts" && <InstallationAccountsDialog key={`${sessionGeneration}:${token}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
-        {systemDialog === "backups" && <BackupsDialog key={`${sessionGeneration}:${token}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
-        <CapacityDialog key={sessionGeneration} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
-        <TestQueueDialog key={sessionGeneration} status={data.testQueue} mutate={mutate} setError={setError} open={systemDialog === "queue"} onOpenChange={changeSystemDialog("queue")} returnFocus={returnToSystem} />
-        <McpStatusDialog key={sessionGeneration} status={data.mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
+        {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${knowledgeSessionVersion}`} token={knowledgeToken} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
+        {systemDialog === "accounts" && <InstallationAccountsDialog key={`accounts:${sessionGeneration}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
+        {systemDialog === "backups" && <BackupsDialog key={`backups:${sessionGeneration}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
+        <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
+        <TestQueueDialog key={`queue:${sessionGeneration}`} status={data.testQueue} mutate={mutate} setError={setError} open={systemDialog === "queue"} onOpenChange={changeSystemDialog("queue")} returnFocus={returnToSystem} />
+        <McpStatusDialog key={`mcp:${sessionGeneration}`} status={data.mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
         <AddProjectDialog
-          key={sessionGeneration}
+          key={`add-project:${sessionGeneration}`}
           open={addDialogOpen}
           onOpenChange={next => setAddDialog(current => current.session === sessionGeneration ? { ...current, open: next } : current)}
           mutate={mutate}
