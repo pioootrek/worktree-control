@@ -25,6 +25,8 @@ sessions, issuing agent credentials, Knowledge grants and roles, runtime delegat
 membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch) and
 [replacement MCP reads](#project-resources-on-mcp-integration-branch).
+For browser and CLI changes, see
+[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -388,8 +390,94 @@ Claims, test runs, capacity and the test queue still use the original
 For a registration without a parent, an authorized `list_test_presets` call
 can identify exact worktree paths. A stateless project read cannot renew
 or prove ownership of a claim. Use `renew_project_claim` on the session
-that acquired it. The legacy `project list` command and HTTP project reads
-remain until the browser and CLI migration.
+that acquired it.
+
+### Replace old browser and CLI reads (integration branch)
+
+Use `worktree-control projects list` in scripts. The singular `project list`
+command is gone. The new command prints JSON by default. Follow `nextCursor`
+with `--cursor` while the cursor is non-null. Look for each managed server
+in an item's `registrations` array. Use the registration ID for commands
+that still act on a server and the parent project ID for `projects status`
+and `projects worktrees`. A project can have no servers, and a server
+without a parent has no project details to open.
+
+| Retired request | Replacement POST under `/api/operations/` | Input |
+| --- | --- | --- |
+| `GET /api/identity` | `session.describe` | `{}` |
+| `/api/runtime/read` with `list-projects` | `project.list` | `{}` for the first page |
+| `/api/runtime/read` with `project-status` | `project.status` | `{"projectId":"example"}` |
+| `/api/runtime/read` with `list-worktrees` | `project.worktrees` | `{"projectId":"example"}` |
+
+A browser in account mode uses its session cookie. In token mode send only
+the installation bearer. In open mode send no credential. Use one credential
+per request. A refusal ends the request. The session description gives a
+bounded summary of access. Each project operation checks current permissions
+again, including after Git discovery.
+
+The installation dashboard accepts an installation token in token mode
+and starts without one in open mode. A legacy pairing link cannot open
+this dashboard. On an installation still in `legacy` mode, the local
+operator must select a supported mode and restart the controller before
+using the new reads. If the controller explicitly reports
+`credential_in_open_mode`, the dashboard discards the stored token and
+starts a new session without credentials.
+
+When the dashboard refreshes the project list and the server snapshots
+together, a 401 from either request ends the session and clears the stored
+installation token without waiting for the other request. A late reply
+cannot refresh the next session. If you started an action before losing
+access, check its outcome after signing in again. The controller may
+have completed it even if the dashboard showed no confirmation.
+
+After receiving a 401 on a session or project read, the browser allows
+one second to read the reason. If the reply breaks off or the reason
+does not arrive in time, you must sign in again. Only a complete, valid
+`credential_in_open_mode` refusal can switch the dashboard to open mode.
+
+The installation dashboard shows only registrations returned by
+`project.list`, up to 16 per project. If the list is incomplete, the
+dashboard names the affected projects. You cannot start or stop omitted
+registrations from this view. The dashboard hides the project cards when
+the controller refuses the list, including during temporary unavailability.
+If the connection fails before the dashboard receives an answer, it can
+keep the last successful view of the same session with a warning.
+Reload the page or return to the window to request a fresh list.
+
+Knowledge shares the installation session. Its view gets the actor and
+installation authority from `session.describe`. In account mode it keeps
+the current provider session through `/api/auth/get-session`. The Knowledge
+service still checks access to the content and decides each approval.
+
+In the installation dashboard, you can reload the same tab and recover
+a Knowledge draft during the same session if session storage is available.
+Save your work before signing out, following a new sign-in link or switching
+modes. A new session cannot resume the previous session's drafts, including
+drafts created before the dashboard began tracking their session. If the
+controller requires sign-in when you reload an open dashboard, the 401
+ends that draft session. A temporary connection failure preserves it.
+
+When the installation session ends, the dashboard closes its dialogs,
+discards unsent form edits and forgets the separate credentials for
+Knowledge and user backup schedules. Enter the schedule credential again
+to reconnect. A submitted backup or schedule request can outlive the
+session. The tab keeps its retry information so you can check the outcome
+and retry with the same request key after reconnecting with the same
+credential. Close the tab to discard its session storage.
+
+In the account dashboard, the **Projects** tab lists projects where your
+role grants `project:read`. A project can appear before anyone attaches
+a server. Open the project to see its registrations. Load worktrees when
+you need a fresh Git scan. A status refresh does not repeat the scan.
+The list can show up to 16 registrations per project and a worktree
+request can return up to 64 worktrees across those registrations.
+
+The account dashboard no longer shows the old claim, runtime, configuration
+and test controls. They depended on legacy memberships that a role grant
+never created. Those actions return with their respective
+[delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
+The installation dashboard still uses its existing snapshots for reservation
+details, test results and worktree metadata such as default-branch protection.
 
 ## Write a Knowledge thread through each listener (integration branch)
 
@@ -1969,7 +2057,7 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
 | Cookie `/api/knowledge` | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
-| Cookie `/api/runtime/read` | `ProviderRuntimeReadApplication` and shared runtime reads require explicit `projects:read` |
+| Cookie `/api/runtime/read` (release candidate only) | The integration branch uses [project operations](#replace-old-browser-and-cli-reads-integration-branch) with `project:read` |
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
 | Cookie `/api/runtime/tests` | `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |
 | Cookie `/api/runtime/configuration` | `HumanConfigurationService` requires explicit profile/timeout permission, original authority and atomic revision checks |
@@ -2189,6 +2277,11 @@ TOTP/passkey protection retain their existing rules.
 
 ### Human runtime access
 
+The commands and membership rules below apply to the release candidate.
+On the integration branch, [grant a project role](#manage-roles-integration-branch)
+to make the project visible. See the [project reads and action limits](#replace-old-browser-and-cli-reads-integration-branch)
+before changing access.
+
 Protected `runtime-access` commands give a person explicit permissions on one
 registered runtime project. There is no default project access, including for
 the owner. Knowledge memberships confer no runtime access, and runtime
@@ -2238,9 +2331,9 @@ and a failed probe shows a retry state rather than the token dashboard.
 
 - **Sign-in** with email and password, then a TOTP code or a passkey when the
   account selected one, or directly with a passkey.
-- **Projects:** the permissions above, shown and enforced per project. The
-  dashboard never infers rights from the owner label; denials come from the
-  server and are shown as such.
+- **Projects** shows the runtime permissions above on the release candidate.
+  The integration branch shows [projects and registrations](#replace-old-browser-and-cli-reads-integration-branch)
+  according to the current project roles. The server checks each read.
 - **Knowledge:** tasks, discussions and memory within the person's Knowledge
   membership.
 - **Security:** change password, enable TOTP, register a passkey (two steps:

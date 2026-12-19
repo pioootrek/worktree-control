@@ -51,7 +51,7 @@ import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { runBackupCommand } from "./backup-management";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
-import { openProjectGateway, runDoctorCommand, runProjectCommand } from "./project-management";
+import { assertProjectAction, openProjectGateway, runDoctorCommand, runProjectCommand } from "./project-management";
 import { controllerAccessToken, localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
 import { mcpDiagnosticsAdminHandler } from "../server/mcp-diagnostics-admin";
@@ -116,6 +116,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const locale = systemLocale(process.env);
   const command = process.argv[2] && !process.argv[2].startsWith("-") ? process.argv[2] : "start";
   if (command === "session" || command === "projects") sessionOutput = createSessionDescribeOutput();
+  // The legacy `project list` is removed (`projects list` replaces it), with no alias: an unknown
+  // project action is refused before any path, handoff check, lock, store or controller request.
+  if (command === "project") assertProjectAction(process.argv.slice(3), locale);
   if (command === "knowledge" && process.argv[3] === "threads" && process.argv[4] === "create") {
     // The operations thread write (D2b-2), routed before the legacy Knowledge parser and its pre-lock
     // handoff check: lock-first, with this finite command's output handling. Option values are opaque.
@@ -409,7 +412,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       if (!publicOrigin) throw new Error("Account authentication requires a canonical HTTPS --public-url.");
       await authentication.prepareAccountMode();
       browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin,
-        knowledge, runtimeReads: service, runtimeMutations: service, verification: service, configuration: service });
+        knowledge, runtimeMutations: service, verification: service, configuration: service });
     }
     await store.admission.run(() => authentication.assertStartupPolicy());
     // Once per opened store (a handoff reopen is a new owner lifetime), before any listener:

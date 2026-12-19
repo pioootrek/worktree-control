@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { translate } from "../i18n/messages";
 import { listenAdminSocket } from "../server/admin-socket";
 import { acquireControllerLock } from "../server/controller-lock";
 import { resolveAppPaths } from "../server/paths";
@@ -38,7 +39,7 @@ afterEach(() => {
 });
 
 describe("project management CLI", () => {
-  it("adds, lists, and removes a project through the offline control service", async () => {
+  it("adds and removes a project through the offline control service and refuses the removed list", async () => {
     const repository = createNodeRepository();
     const dataDirectory = temporaryDirectory("worktree-control-cli-data-");
     const stateDirectory = temporaryDirectory("worktree-control-cli-state-");
@@ -59,8 +60,15 @@ describe("project management CLI", () => {
         args: ["run", "dev"],
       });
 
-      await runProjectCommand(["list", "--json"], gateway, "en", { write: (line) => output.push(line) });
-      expect(JSON.parse(output.at(-1)!)).toMatchObject([{ port: 3001, runtimePhase: "stopped" }]);
+      expect(dashboard.projects[0].runtime.phase).toBe("stopped");
+      expect(output).toEqual([expect.stringContaining("on port 3001")]);
+
+      // The legacy list is removed (`projects list` replaces it): no alias, no output.
+      for (const args of [["list"], ["list", "--json"]]) {
+        await expect(runProjectCommand(args, gateway, "en", { write: (line) => output.push(line) }))
+          .rejects.toThrow(translate("en", "cli.project.commands"));
+      }
+      expect(output).toHaveLength(1);
 
       const projectId = dashboard.projects[0].project.id;
       await expect(runProjectCommand(["add", createNodeRepository(), "--port", "3001"], gateway, "en"))
@@ -140,10 +148,14 @@ describe("project management CLI", () => {
     const gateway = await openProjectGateway(paths, "en");
     try {
       expect(gateway.mode).toBe("controller");
-      await runProjectCommand(["list"], gateway, "en", { write: () => undefined });
+      // The removed list sends no request; add still reads the dashboard for its port check.
+      await expect(runProjectCommand(["list"], gateway, "en", { write: () => undefined })).rejects.toThrow(translate("en", "cli.project.commands"));
+      expect(requests).toEqual([]);
+      await runProjectCommand(["add", join(dataDirectory, "remote-app"), "--port", "3105"], gateway, "en", { write: () => undefined });
       await runProjectCommand(["remove", "project-1"], gateway, "en", { write: () => undefined });
       expect(requests).toEqual([
         { method: "GET", url: "/api/dashboard", token: "controller-token" },
+        { method: "POST", url: "/api/projects", token: "controller-token" },
         { method: "DELETE", url: "/api/projects/project-1", token: "controller-token" },
       ]);
     } finally {
@@ -254,6 +266,7 @@ describe("project management CLI", () => {
       requests.push(body);
       const action = (body as { action?: string }).action;
       if (action === "dashboard") return { projects: [] };
+      if (action === "add") return { project: { id: "project-1", name: "Fixture", port: 3105 } };
       if (action === "remove") return { project: { id: "project-1", name: "Fixture" } };
       throw new Error("Unexpected request.");
     });
@@ -272,10 +285,15 @@ describe("project management CLI", () => {
     const gateway = await openProjectGateway(paths, "en");
     try {
       expect(gateway.mode).toBe("controller");
-      await runProjectCommand(["list"], gateway, "en", { write: () => undefined });
+      // The removed list sends nothing over the socket; add still reads the dashboard for its port check.
+      await expect(runProjectCommand(["list", "--json"], gateway, "en", { write: () => undefined })).rejects.toThrow(translate("en", "cli.project.commands"));
+      expect(requests).toEqual([]);
+      const repositoryPath = join(dataDirectory, "fixture-repo");
+      await runProjectCommand(["add", repositoryPath, "--name", "Fixture", "--port", "3105"], gateway, "en", { write: () => undefined });
       await runProjectCommand(["remove", "project-1"], gateway, "en", { write: () => undefined });
       expect(requests).toEqual([
         { command: "project", action: "dashboard" },
+        { command: "project", action: "add", input: { name: "Fixture", repositoryPath, port: 3105, launchPreset: "auto" } },
         { command: "project", action: "remove", projectId: "project-1" },
       ]);
     } finally {
@@ -312,10 +330,11 @@ describe("project management CLI", () => {
     delete process.env.WORKTREE_CONTROL_TOKEN;
     const gateway = await openProjectGateway(paths, "en");
     try {
-      const output: string[] = [];
-      await runProjectCommand(["list", "--json"], gateway, "en", { write: (line) => output.push(line) });
-      expect(JSON.parse(output.join("\n"))[0].discoveryError)
+      // The overview that doctor and add read is localized by the gateway itself.
+      const [entry] = (await gateway.dashboard()).projects;
+      expect(entry!.discoveryError)
         .toBe("The status of at least one worktree could not be confirmed. It is conservatively treated as having changes.");
+      expect(entry!.runtime.error).toBeNull();
     } finally {
       await gateway.close();
       await socket.close();
@@ -439,7 +458,7 @@ describe("verification-only CLI registration", () => {
     } finally { await gateway.close(); }
   });
 
-  it.each(["none", "auto"])("registers Godot with --preset %s and lists no_server", async preset => {
+  it.each(["none", "auto"])("registers Godot with --preset %s as a registration without a managed server", async preset => {
     const repository = temporaryDirectory("wtc-cli-godot-");
     execFileSync("git", ["init", "--quiet", repository]);
     writeFileSync(join(repository, "project.godot"), "config_version=5\n");
@@ -447,8 +466,9 @@ describe("verification-only CLI registration", () => {
     const gateway = await openProjectGateway(paths, "en"); const output: string[] = [];
     try {
       await runProjectCommand(["add", repository, "--preset", preset, "--port", "3210"], gateway, "en", { write: line => output.push(line) });
-      await runProjectCommand(["list", "--json"], gateway, "en", { write: line => output.push(line) });
-      expect(JSON.parse(output.at(-1)!)).toMatchObject([{ launchPreset: "none", runtimePhase: "no_server", port: 3210 }]);
+      expect(output).toEqual([expect.stringContaining("on port 3210")]);
+      expect((await gateway.dashboard()).projects.map(({ project }) => ({ launchPreset: project.launchPreset, port: project.port })))
+        .toEqual([{ launchPreset: "none", port: 3210 }]);
     } finally { await gateway.close(); }
   });
 });

@@ -3,25 +3,32 @@ import { resolve, sep } from "node:path";
 
 import type { Page, Route } from "@playwright/test";
 
-import { humanConfigurationSchema } from "../../src/shared/contracts/human-configuration";
-import { humanVerificationSchema } from "../../src/shared/contracts/human-verification";
-import { runtimeMutateSchema } from "../../src/shared/contracts/runtime-mutate";
-import { runtimeReadSchema } from "../../src/shared/contracts/runtime-read";
+import type {
+  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusDetail, ProjectWorktreesResult, RegistrationId, RegistrationStatus,
+  RegistrationWorktrees, SessionDescription,
+} from "../../src/features/projects/project-reads-client";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
- * `/api/auth/*`, scoped `/api/runtime/*` and cookie `/api/knowledge` routes in
- * Node and serves the real built export; no listener or controller runs. The
- * session is simulated fixture-side, so the spec asserts what the GUI sends
- * (never a bearer, token or CSRF value) and how it renders each answer. Real
- * cookie semantics are covered by the HTTPS browser test with the controller.
+ * `/api/auth/*` routes, the cookie `/api/knowledge` route and
+ * `/api/operations/*` in Node and serves the real built export; no listener or
+ * controller runs. The session is simulated fixture-side, so the spec asserts
+ * what the GUI sends (never a bearer, token or CSRF value) and how it renders
+ * each answer. Real cookie semantics are covered by the HTTPS browser test with
+ * the controller.
  *
- * Scoped runtime bodies are validated against the real server zod schemas, so
- * a drift between the GUI and the backend contract fails the test instead of
- * passing against a stale mock. The default claim and configuration handlers
- * are stateful to exercise re-fetch flows; like the server, profile selection
- * and timeout overrides share one per-project configuration revision.
+ * The project reads (`session.describe`, `project.list`, `project.status`,
+ * `project.worktrees`) answer from `fixture.projects` as the controller
+ * releases them to a session holding `project:read`: exact inputs, ascending
+ * keys, pages and cursors, the registration and worktree bounds and the public
+ * error envelope; an unknown project is `not_found`/`resource_not_found`. The
+ * answers are typed against the contract through the browser client's
+ * re-exports, so a drift fails the typecheck, and the real client validates
+ * them, so a shape it refuses fails the test. A project read that carries a
+ * bearer or product token is refused and recorded in `errors`. No
+ * `/api/runtime/*` route is served: the retired read and the deferred
+ * mutation, test and configuration routes answer 404 and are recorded.
  */
 
 export interface AccountFixtureOptions {
@@ -47,16 +54,10 @@ export interface AccountFixtureOptions {
   getSessionAnswer?: FixtureRawAnswer;
   /** Fail this many sign-out requests with a 503 before confirming; the session stays alive meanwhile. */
   signOutFailures?: number;
-  /**
-   * Before the first configuration mutation, simulate a concurrent writer: it
-   * bumps the shared revision and overrides the preset timeout to 90000 ms, so
-   * that mutation answers a CAS `revision_conflict`.
-   */
-  configurationConflictOnce?: boolean;
-  runtimeRead?: (body: Record<string, unknown>) => { status?: number; json: unknown };
-  runtimeMutate?: (body: Record<string, unknown>) => { status?: number; json: unknown };
-  runtimeTests?: (body: Record<string, unknown>) => { status?: number; json: unknown };
-  runtimeConfiguration?: (body: Record<string, unknown>) => { status?: number; json: unknown };
+  /** The projects the signed-in account may read; one project ("Fixture Web") with one registration by default. */
+  projects?: FixtureProject[];
+  /** Install Playwright's clock before navigation, so a test can pause it and fire the bounded polls on demand. */
+  clock?: boolean;
   knowledge?: (body: Record<string, unknown>) => { status?: number; json: unknown };
   /** State of `/api/operations/account.*`; a fresh default store when omitted. */
   accountOperations?: AccountOperationsFixture;
@@ -85,6 +86,12 @@ export interface AccountFixture {
   holds: Set<string>;
   /** Account administration state and every call it received (headers included). */
   accountOperations: AccountOperationsFixture;
+  /** What the account may read now; a test revokes, remaps or adds projects by changing it. */
+  projects: FixtureProject[];
+  /** Every project read with the credential headers it carried, recorded as it arrives (a held one included). */
+  projectCalls: ProjectReadCall[];
+  /** Checked first for every project read; null falls through to the store's answer. */
+  projectReadOverride: ((call: ProjectReadCall) => { status: number; json: unknown } | null) | null;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -99,119 +106,153 @@ function fulfillRaw(route: Route, answer: FixtureRawAnswer) {
     : route.fulfill({ status: answer.status ?? 200, body: answer.body, contentType: answer.contentType });
 }
 
-/** Real contracts demand UUID identifiers for configuration and test routes. */
+/** A project identifier that the contract grammar accepts; the default project keeps its UUID. */
 export const FIXTURE_PROJECT_ID = "11111111-1111-4111-8111-111111111111";
-export const FIXTURE_RESERVATION_ID = "22222222-2222-4222-8222-222222222222";
-const projectId = FIXTURE_PROJECT_ID;
-const reservationId = FIXTURE_RESERVATION_ID;
-const worktreePath = "/fixture/web";
 
-interface FixtureClaim {
-  reservationId: string;
-  worktreePath: string;
-  expiresAt: string | null;
-  maximumExpiresAt: string | null;
+/** One registration as stored: its status detail and, optionally, what discovery finds for it. */
+export interface FixtureRegistration extends Omit<RegistrationStatus, "registrationId"> {
+  registrationId: string;
+  /** What discovery finds for it; `complete` with no worktrees when omitted. */
+  discovered?: Omit<RegistrationWorktrees, "registrationId">;
 }
 
-const defaultSummary = {
-  id: projectId, name: "Fixture Web", port: 3000, phase: "stopped" as const,
-  actions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"],
-  worktreePath: null, claim: "none" as const,
-};
-const defaultWorktrees = [{ path: worktreePath, branch: "main", head: "abcdef123456", shortHead: "abcdef1", detached: false, locked: false, prunable: false, dirty: false }];
-
-/** Mutable fixture-side controller state; the default handlers read and write it like the real server would. */
-interface FixtureState {
-  ownClaim: FixtureClaim | null;
-  /** The project's single configuration revision, as `scoped-configuration` reports it for both views. */
-  revision: number;
-  selectedProfile: string;
-  presets: Array<{ id: string; timeoutMs: number; overrideTimeoutMs: number | null }>;
-  conflictOnce: boolean;
+/** One project the signed-in account may read (`project:read`). */
+export interface FixtureProject {
+  projectId: string;
+  name: string;
+  status: "active" | "archived";
+  /** Registrations in any order; reads release them sorted by ID, at most 16. */
+  registrations: FixtureRegistration[];
 }
 
-function defaultRuntimeRead(state: FixtureState, body: Record<string, unknown>): { status?: number; json: unknown } {
-  if (body.operation === "list-projects") {
-    return { json: { operation: "list-projects", projects: [{ ...defaultSummary, claim: state.ownClaim ? "own" : "none" }] } };
-  }
-  if (body.operation === "project-status") {
-    return { json: { operation: "project-status", status: {
-      ...defaultSummary, claim: state.ownClaim ? "own" : "none",
-      selectedWorktreePath: worktreePath, startedAt: null, managedServer: true, ownClaim: state.ownClaim,
-    } } };
-  }
-  if (body.operation === "list-worktrees") return { json: { operation: "list-worktrees", worktrees: defaultWorktrees } };
-  return { status: 400, json: { code: "invalid_request", error: "Unknown fixture operation" } };
+/** One project read as the fixture received it. */
+export interface ProjectReadCall {
+  operation: string;
+  body: Record<string, unknown>;
+  authorization: string | null;
+  productToken: string | null;
 }
 
-function defaultRuntimeMutate(state: FixtureState, body: Record<string, unknown>): { status?: number; json: unknown } {
-  if (body.operation === "claim") {
-    state.ownClaim = {
-      reservationId,
-      worktreePath: String(body.worktreePath),
-      expiresAt: "2030-01-01T00:30:00.000Z",
-      maximumExpiresAt: null,
-    };
-    return { json: { operation: "claim", projectId, claim: state.ownClaim, startRequested: body.start === true, error: null, replayed: false } };
-  }
-  if (body.operation === "renew") {
-    if (!state.ownClaim || state.ownClaim.reservationId !== body.reservationId) {
-      return { status: 409, json: { code: "claim_conflict", error: "The claim changed" } };
-    }
-    state.ownClaim = { ...state.ownClaim, expiresAt: "2030-01-01T01:00:00.000Z" };
-    return { json: { operation: "renew", projectId, claim: state.ownClaim, replayed: false } };
-  }
-  if (body.operation === "release") {
-    if (!state.ownClaim || state.ownClaim.reservationId !== body.reservationId) {
-      return { status: 409, json: { code: "claim_conflict", error: "The claim changed" } };
-    }
-    state.ownClaim = null;
-    return { json: { operation: "release", projectId, reservationId: String(body.reservationId), released: true, replayed: false } };
-  }
-  return { status: 400, json: { code: "invalid_request", error: "Unconfigured fixture mutation" } };
-}
+/** A worktree of the default registration, as discovery releases it. */
+export const fixtureWorktree = (path: string, extra: Partial<DiscoveredWorktree> = {}): DiscoveredWorktree => ({
+  path, branch: "main", head: "abcdef1234567890abcdef1234567890abcdef12", shortHead: "abcdef1", detached: false, locked: false, prunable: false, dirty: false, ...extra,
+});
 
-function defaultRuntimeConfiguration(state: FixtureState, body: Record<string, unknown>): { status?: number; json: unknown } {
-  const receipt = (extra: Record<string, unknown>) => ({
-    schemaVersion: 1, operationId: "33333333-3333-4333-8333-333333333333", projectId,
-    outcome: "completed", replayed: false, observedAt: "2030-01-01T00:00:00.000Z", ...extra,
-  });
-  const concurrentWrite = () => {
-    if (!state.conflictOnce) return;
-    state.conflictOnce = false;
-    state.revision += 1;
-    for (const preset of state.presets) preset.overrideTimeoutMs = 90_000;
+/** A stopped registration with its own worktree, unclaimed. */
+export function fixtureRegistration(registrationId: string, extra: Partial<FixtureRegistration> = {}): FixtureRegistration {
+  const path = `/fixture/${registrationId}`;
+  return {
+    registrationId, name: registrationId, port: 3000, phase: "stopped", worktreePath: path, claim: "none",
+    selectedWorktreePath: path, startedAt: null, managedServer: true,
+    discovered: { discovery: "complete", worktrees: [fixtureWorktree(path)], worktreesTruncated: false },
+    ...extra,
   };
-  if (body.operation === "profiles") {
-    return { json: {
-      schemaVersion: 1, projectId, configurationRevision: state.revision,
-      selectedProfile: state.selectedProfile, profiles: [{ name: "dev" }, { name: "ci" }],
-    } };
-  }
-  if (body.operation === "select_environment_profile") {
-    concurrentWrite();
-    if (body.expectedRevision !== state.revision) {
-      return { status: 409, json: { code: "revision_conflict", error: "The configuration changed" } };
+}
+
+export function defaultProjects(): FixtureProject[] {
+  return [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] }];
+}
+
+/** The controller's bounds for these reads (contract: project reads). */
+const MAX_REGISTRATIONS = 16;
+const MAX_WORKTREES = 64;
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+
+const asProject = (value: string) => value as ProjectId;
+const asRegistration = (value: string) => value as RegistrationId;
+const exactKeys = (body: Record<string, unknown>, required: string[], optional: string[] = []) =>
+  required.every(key => key in body) && Object.keys(body).every(key => required.includes(key) || optional.includes(key));
+const invalid = () => publicError("invalid_request", 400, "invalid_input", "none", null);
+const notFound = () => publicError("not_found", 404, "resource_not_found", "none", null);
+
+/** Released registrations: sorted by ID and bounded. */
+function released(project: FixtureProject): { registrations: FixtureRegistration[]; truncated: boolean } {
+  const sorted = [...project.registrations].sort((left, right) => (left.registrationId < right.registrationId ? -1 : 1));
+  return { registrations: sorted.slice(0, MAX_REGISTRATIONS), truncated: sorted.length > MAX_REGISTRATIONS };
+}
+
+function detail(registration: FixtureRegistration): RegistrationStatus {
+  const { registrationId, name, port, phase, worktreePath, claim, selectedWorktreePath, startedAt, managedServer, launch, claimHolder } = registration;
+  return {
+    registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim, selectedWorktreePath, startedAt, managedServer,
+    ...(launch ? { launch } : {}), ...(claimHolder ? { claimHolder } : {}),
+  };
+}
+
+/**
+ * The controller's answer to one project read by a session, or null for an
+ * operation this store does not serve. Visible projects are sorted by key
+ * (`p:<projectId>`); a cursor is the last key of the page before it.
+ */
+export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>): { status: number; json: unknown } | null {
+  const visible = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
+  const find = (id: unknown) => (typeof id === "string" && ID.test(id) ? visible.find(project => project.projectId === id) : undefined);
+  switch (operation) {
+    case "session.describe": {
+      if (!exactKeys(body, [])) return invalid();
+      const json: SessionDescription = {
+        actor: { kind: "human", accountId: accountId as AccountId }, mode: "better-auth", listener: "api",
+        fullAuthority: false, installationPermissions: [],
+        projects: visible.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: ["project:read"] })),
+        projectsTruncated: visible.length > 500, freshLogin: { state: "stale", validUntil: null },
+      };
+      return { status: 200, json };
     }
-    state.selectedProfile = String(body.name);
-    state.revision += 1;
-    return { json: receipt({ operation: "select_environment_profile", configurationRevision: state.revision, selectedProfile: state.selectedProfile }) };
-  }
-  if (body.operation === "configuration") {
-    return { json: { schemaVersion: 1, projectId, configurationRevision: state.revision, presets: state.presets } };
-  }
-  if (body.operation === "set_test_preset_timeout") {
-    concurrentWrite();
-    if (body.expectedRevision !== state.revision) {
-      return { status: 409, json: { code: "revision_conflict", error: "The configuration changed" } };
+    case "project.list": {
+      const { limit, cursor } = body;
+      if (!exactKeys(body, ["limit"], ["cursor"]) || typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) return invalid();
+      if (cursor !== undefined && (typeof cursor !== "string" || cursor.length < 1 || cursor.length > 512)) return invalid();
+      const start = cursor === undefined ? 0 : visible.findIndex(project => `p:${project.projectId}` > cursor);
+      const rest = start < 0 ? [] : visible.slice(start);
+      const page = rest.slice(0, limit);
+      const items: ProjectListItem[] = page.map(project => {
+        const { registrations, truncated } = released(project);
+        return {
+          projectId: asProject(project.projectId), name: project.name, status: project.status,
+          registrations: registrations.map(({ registrationId, name, port, phase, worktreePath, claim }) => ({
+            registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim,
+          })),
+          registrationsTruncated: truncated,
+        };
+      });
+      const nextCursor = rest.length > limit ? `p:${page[page.length - 1]!.projectId}` : null;
+      return { status: 200, json: { items, nextCursor } };
     }
-    const preset = state.presets.find(entry => entry.id === body.presetId);
-    if (!preset) return { status: 400, json: { code: "invalid_request", error: "Unknown fixture preset" } };
-    preset.overrideTimeoutMs = body.timeoutMs === null ? null : Number(body.timeoutMs);
-    state.revision += 1;
-    return { json: receipt({ operation: "set_test_preset_timeout", configurationRevision: state.revision, presetId: preset.id, timeoutMs: preset.overrideTimeoutMs }) };
+    case "project.status": {
+      if (!exactKeys(body, ["projectId"], ["compact"]) || (body.compact !== undefined && typeof body.compact !== "boolean")) return invalid();
+      const project = find(body.projectId);
+      if (!project) return notFound();
+      const { registrations, truncated } = released(project);
+      const json: ProjectStatusDetail = {
+        projectId: asProject(project.projectId), name: project.name, status: project.status, revision: 1, writable: true, compact: false,
+        registrations: registrations.map(detail), registrationsTruncated: truncated,
+      };
+      return { status: 200, json };
+    }
+    case "project.worktrees": {
+      if (!exactKeys(body, ["projectId"])) return invalid();
+      const project = find(body.projectId);
+      if (!project) return notFound();
+      const { registrations, truncated } = released(project);
+      let budget = MAX_WORKTREES;
+      const json: ProjectWorktreesResult = {
+        projectId: asProject(project.projectId),
+        registrations: registrations.map(registration => {
+          const found = registration.discovered ?? { discovery: "complete", worktrees: [], worktreesTruncated: false };
+          const worktrees = [...found.worktrees].sort((left, right) => (left.path < right.path ? -1 : 1)).slice(0, budget);
+          budget -= worktrees.length;
+          return {
+            registrationId: asRegistration(registration.registrationId), discovery: found.discovery, worktrees,
+            worktreesTruncated: found.worktreesTruncated || worktrees.length < found.worktrees.length,
+          };
+        }),
+        registrationsTruncated: truncated,
+      };
+      return { status: 200, json };
+    }
+    default:
+      return null;
   }
-  return { status: 400, json: { code: "invalid_request", error: "Unknown fixture configuration operation" } };
 }
 
 function defaultKnowledge(body: Record<string, unknown>): { status?: number; json: unknown } {
@@ -221,6 +262,9 @@ function defaultKnowledge(body: Record<string, unknown>): { status?: number; jso
   return { json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
 }
 
+/** The operations the project store answers; everything else under `/api/operations/` is account administration. */
+const PROJECT_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
+
 /** Loads the real static export into Chromium against the closed account API fixture. */
 export async function mountAccount(page: Page, options: AccountFixtureOptions = {}): Promise<AccountFixture> {
   const origin = "http://localhost";
@@ -228,13 +272,6 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   if (!existsSync(resolve(webRoot, "index.html"))) throw new Error("Run pnpm build before pnpm test:ui.");
   const email = options.email ?? "user@example.com";
   const password = options.password ?? "fixture-password";
-  const state: FixtureState = {
-    ownClaim: null,
-    revision: 3,
-    selectedProfile: "dev",
-    presets: [{ id: "node:test", timeoutMs: 60_000, overrideTimeoutMs: null }],
-    conflictOnce: options.configurationConflictOnce ?? false,
-  };
   const held: Array<{ path: string; route: Route }> = [];
   const fixture: AccountFixture = {
     requests: [],
@@ -247,6 +284,9 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     signOutAnswer: null,
     holds: new Set(),
     accountOperations: options.accountOperations ?? accountOperationsFixture(),
+    projects: options.projects ?? defaultProjects(),
+    projectCalls: [],
+    projectReadOverride: null,
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -272,6 +312,13 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
       const request = route.request();
       const body = request.method() === "POST" ? request.postDataJSON() : null;
       fixture.requests.push({ path: url.pathname, method: request.method(), body, authorization: request.headers()["authorization"] ?? null });
+      const operation = url.pathname.startsWith("/api/operations/") ? url.pathname.slice("/api/operations/".length) : null;
+      const headers = request.headers();
+      // A project read counts when it is sent, so a test can wait for one it holds.
+      const projectCall: ProjectReadCall | null = operation !== null && PROJECT_READS.has(operation)
+        ? { operation, body: body ?? {}, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null }
+        : null;
+      if (projectCall) fixture.projectCalls.push(projectCall);
       const holdKey = url.pathname === "/api/knowledge" && fixture.holds.has(`${url.pathname}:${body?.operation}`)
         ? `${url.pathname}:${body?.operation}` : url.pathname;
       if (fixture.holds.has(holdKey)) { held.push({ path: holdKey, route }); return; }
@@ -280,19 +327,6 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         if (fixture.session) return false;
         void fail(401, "invalid_credential");
         return true;
-      };
-      /** Validate a scoped runtime body against the real server schema; a drift fails loudly. */
-      const dispatch = (
-        schema: { safeParse: (input: unknown) => { success: boolean; error?: { message: string } } },
-        handler: (body: Record<string, unknown>) => { status?: number; json: unknown },
-      ) => {
-        const parsed = schema.safeParse(body);
-        if (!parsed.success) {
-          fixture.errors.push(`Fixture schema rejection: ${parsed.error?.message ?? "unknown"}`);
-          return fail(400, "invalid_request");
-        }
-        const answer = handler(body ?? {});
-        return route.fulfill({ status: answer.status ?? 200, json: answer.json });
       };
       switch (url.pathname) {
         case "/api/auth/status":
@@ -361,31 +395,24 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           if (!options.passkey) return fail(401, "authentication_failed");
           fixture.session = null;
           return route.fulfill({ json: { outcome: "enrolled", authorizing: false } });
-        case "/api/runtime/read": {
-          if (requireSession()) return;
-          return dispatch(runtimeReadSchema, value => (options.runtimeRead ?? defaultRuntimeRead.bind(null, state))(value));
-        }
-        case "/api/runtime/mutate": {
-          if (requireSession()) return;
-          return dispatch(runtimeMutateSchema, value => (options.runtimeMutate ?? defaultRuntimeMutate.bind(null, state))(value));
-        }
-        case "/api/runtime/tests": {
-          if (requireSession()) return;
-          return dispatch(humanVerificationSchema, options.runtimeTests ?? (() => ({ status: 400, json: { code: "invalid_request", error: "Unconfigured fixture test operation" } })));
-        }
-        case "/api/runtime/configuration": {
-          if (requireSession()) return;
-          return dispatch(humanConfigurationSchema, options.runtimeConfiguration ?? defaultRuntimeConfiguration.bind(null, state));
-        }
         case "/api/knowledge": {
           if (requireSession()) return;
           const answer = (options.knowledge ?? defaultKnowledge)(body ?? {});
           return route.fulfill({ status: answer.status ?? 200, json: answer.json });
         }
         default: {
-          if (url.pathname.startsWith("/api/operations/")) {
-            const headers = request.headers();
-            const operation = url.pathname.slice("/api/operations/".length);
+          if (operation !== null) {
+            if (projectCall) {
+              const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+              // A session read carries the cookie only: any bearer or product token is a leak.
+              if (projectCall.authorization !== null || projectCall.productToken !== null) {
+                fixture.errors.push(`Project read ${operation} carried a credential header`);
+                return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
+              }
+              if (!fixture.session) return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
+              const answer = fixture.projectReadOverride?.(projectCall) ?? answerProjectRead(fixture.projects, fixture.session.principal.id, operation, projectCall.body);
+              return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
+            }
             if (!fixture.session) {
               fixture.accountOperations.calls.push({ operation, body: body ?? {}, key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null,
                 productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
@@ -410,6 +437,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     if (!file.startsWith(webRoot + sep) || !existsSync(file)) return route.fulfill({ status: 404, body: "Missing static asset" });
     return route.fulfill({ path: file });
   });
+  if (options.clock) await page.clock.install();
   await page.goto(`${origin}/${options.search ?? ""}`);
   return fixture;
 }

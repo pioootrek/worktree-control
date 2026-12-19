@@ -20,20 +20,30 @@ async function request<T>(token: string, input?: UserScheduleCommand): Promise<T
 }
 const configuration = (schedule: UserSchedule): UserScheduleInput => ({ projectId: schedule.projectId, scope: schedule.scope, targetId: schedule.targetId, enabled: schedule.enabled, intervalSeconds: schedule.intervalSeconds, retainCount: schedule.retainCount, retainDays: schedule.retainDays });
 
-type DialogProps = { token: string; onOpenChange: (open: boolean) => void; returnFocus: () => void };
-export function UserSchedulesDialog({ token: initialToken, onOpenChange, returnFocus }: DialogProps) {
+type PanelProps = { token: string; onOpenChange: (open: boolean) => void; returnFocus: () => void };
+/**
+ * `restore` is true only while an installation session is active. Until then (while the dashboard
+ * loads or shows the sign-in form) neither the scoped `initialToken` nor the stored schedule
+ * credential is offered or sent; only a credential typed into this dialog is. When the session
+ * becomes active with the dialog still open, the saved credential is restored unless one was
+ * connected meanwhile. Storage is left as it is either way.
+ */
+type DialogProps = PanelProps & { restore: boolean };
+export function UserSchedulesDialog({ token: initialToken, restore, onOpenChange, returnFocus }: DialogProps) {
   const { t } = useI18n();
-  const [token, setToken] = useState(initialToken.startsWith("wts_") ? initialToken : "");
+  const [token, setToken] = useState(restore && initialToken.startsWith("wts_") ? initialToken : "");
   const [draftToken, setDraftToken] = useState("");
   useEffect(() => {
-    if (initialToken.startsWith("wts_")) return;
+    if (!restore) return;
     const frame = requestAnimationFrame(() => {
-      try { const stored = readStoredValue(sessionStorage, tokenStorageName); if (stored?.startsWith("wts_")) setToken(stored); } catch { /* A credential can still be supplied without persistence. */ }
+      if (initialToken.startsWith("wts_")) { setToken(current => current || initialToken); return; }
+      try { const stored = readStoredValue(sessionStorage, tokenStorageName); if (stored?.startsWith("wts_")) setToken(current => current || stored); } catch { /* A credential can still be supplied without persistence. */ }
     });
     return () => cancelAnimationFrame(frame);
-  }, [initialToken]);
+  }, [initialToken, restore]);
   const disconnect = () => { try { removeStoredValue(sessionStorage, tokenStorageName); } catch {} setToken(""); setDraftToken(""); };
-  if (token) return <UserSchedulesPanel key={token} token={token} onOpenChange={onOpenChange} returnFocus={returnFocus} disconnect={disconnect} />;
+  // The panel unmounts on disconnect and a connected credential is never replaced, so it needs no credential key.
+  if (token) return <UserSchedulesPanel token={token} onOpenChange={onOpenChange} returnFocus={returnFocus} disconnect={disconnect} />;
   return <Dialog open onOpenChange={onOpenChange}><DialogContent closeLabel={t("common.close")} className="max-h-[90dvh] overflow-y-auto" onCloseAutoFocus={event => { event.preventDefault(); returnFocus(); }}>
     <DialogHeader><DialogTitle>{t("userBackups.title")}</DialogTitle><DialogDescription>{t("userBackups.credentialHelp")}</DialogDescription></DialogHeader>
     <form className="grid gap-3" onSubmit={event => { event.preventDefault(); const value = draftToken.trim(); if (!value) return; try { writeStoredValue(sessionStorage, tokenStorageName, value); } catch {} setToken(value); setDraftToken(""); }}>
@@ -42,7 +52,7 @@ export function UserSchedulesDialog({ token: initialToken, onOpenChange, returnF
     </form>
   </DialogContent></Dialog>;
 }
-function UserSchedulesPanel({ token, onOpenChange, returnFocus, disconnect }: DialogProps & { disconnect: () => void }) {
+function UserSchedulesPanel({ token, onOpenChange, returnFocus, disconnect }: PanelProps & { disconnect: () => void }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<UserScheduleOverview | null>(null);
   const [draft, setDraft] = useState<{ id: string; version: number; configuration: UserScheduleInput } | null>(null);

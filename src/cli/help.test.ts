@@ -8,11 +8,13 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
+import { translate } from "../i18n/messages";
 import type { AppPaths } from "../server/paths";
 import { projectRoles } from "../shared/contracts/operations";
 import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation } from "./help";
 import { runIdentityCommand } from "./identity-management";
+import { assertProjectAction } from "./project-management";
 import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { runRemoteVerificationCommand } from "./remote-verification";
 
@@ -166,6 +168,27 @@ describe("CLI help and version", () => {
     }
   });
 
+  it("offers the project actions the CLI parses and names the legacy project list only as removed (D3-1e)", () => {
+    const lines = CLI_HELP.split("\n");
+    const project = lines.find((text) => text.startsWith("  project "))!;
+    for (const action of ["add <path>", "remove <id>", "godot-web <id>", "rebuild-web <id>"]) {
+      expect(project).toContain(action);
+      expect(() => assertProjectAction([action.split(" ")[0]!], "en"), action).not.toThrow();
+    }
+    expect(project).not.toMatch(/\blist\b/);
+    expect(lines.find((text) => text.startsWith("  projects "))).toContain("list [--limit N --cursor C]");
+    expect(CLI_HELP).toContain("The legacy project list command is removed; use projects list.");
+    // No alias: list, its old flags and any other unknown action get the project usage, in both locales.
+    for (const args of [["list"], ["list", "--json"], ["projects"], [], ["--json"]]) {
+      for (const locale of ["en", "pl"] as const) {
+        expect(() => assertProjectAction(args, locale), args.join(" ")).toThrow(translate(locale, "cli.project.commands"));
+      }
+    }
+    // The usage the refusal prints no longer offers the removed action.
+    expect(translate("en", "cli.project.commands").split(": ")[1]!.split(", ")).not.toContain("list");
+    expect(translate("pl", "cli.project.commands").split(": ")[1]!.split(", ")).not.toContain("list");
+  });
+
   it("names exactly the remote-verification actions the CLI parses", async () => {
     const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
     const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
@@ -229,6 +252,34 @@ describe("CLI help and version", () => {
       expect(stdout).toBe(`${packageJson.version}\n`);
       expect(stderr).toBe("");
     }
+    expect(readdirSync(root)).toEqual(["home"]);
+    expect(readdirSync(home)).toEqual([]);
+  }, 60_000);
+
+  it("refuses the removed project list before any path, lock, store or controller request (D3-1e)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worktree-control-project-list-"));
+    directories.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const environment: NodeJS.ProcessEnv = {
+      NODE_ENV: "test", PATH: process.env.PATH ?? "", HOME: home,
+      XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config"),
+      WORKTREE_CONTROL_DATA_DIR: join(root, "control-data"), WORKTREE_CONTROL_STATE_DIR: join(root, "control-state"),
+      // A token that would select the controller's HTTP gateway changes nothing.
+      WORKTREE_CONTROL_TOKEN: "wsi_unused_token",
+    };
+    const run = (args: string[]) => exec(process.execPath, ["--import", "tsx", join(repositoryRoot, "src/cli/index.ts"), ...args], {
+      cwd: repositoryRoot, env: environment, encoding: "utf8", timeout: 30_000,
+    }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
+    const results = await Promise.all([
+      ["project", "list"], ["project", "list", "--json"],
+      ["project", "list", "--json", "--data-dir", join(root, "explicit-data"), "--state-dir", join(root, "explicit-state")],
+    ].map(run));
+    for (const result of results) {
+      expect(result).toMatchObject({ code: 1, stdout: "" });
+      expect(result?.stderr).toBe(`${translate("en", "cli.project.commands")}\n`);
+    }
+    // No data, state, lock, store or socket directory was created or read into existence.
     expect(readdirSync(root)).toEqual(["home"]);
     expect(readdirSync(home)).toEqual([]);
   }, 60_000);

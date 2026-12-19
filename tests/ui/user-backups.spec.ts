@@ -1,10 +1,22 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mountDashboard } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
+import { FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
+import { translate, type Locale } from "../../src/i18n/messages";
 import { parseUserScheduleMutationKey, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
 const token = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
+/**
+ * Opens the schedules dialog. The installation session never serves as a
+ * schedule credential, so the first opening connects the scoped one through
+ * the dialog; the dialog keeps it for the tab, also across a reload.
+ */
+async function openSchedules(page: Page, locale: Locale, connect = true) {
+  await openSystemDialog(page, "userBackups.title", locale);
+  if (!connect) return;
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel(translate(locale, "userBackups.credential"), { exact: true }).fill(token);
+  await dialog.getByRole("button", { name: translate(locale, "userBackups.connect"), exact: true }).click();
+}
 async function mount(page: Page) {
-  await page.addInitScript(token => sessionStorage.setItem("worktree-control-knowledge-token", token), token);
   const f = await mountDashboard(page);
   const schedules: UserSchedule[] = [], requests: Array<Record<string, unknown>> = [];
   let missing = false, disconnected = false, forbidden = false, limit = false, expire = false;
@@ -29,7 +41,7 @@ for (const locale of ["en", "pl"] as const) {
   const add = locale === "pl" ? "Dodaj harmonogram" : "Add schedule", save = locale === "pl" ? "Zapisz harmonogram" : "Save schedule";
   test(`create/edit/toggle, validation and keyboard in ${locale}`, async ({ page }) => {
     const f = await mount(page); if (locale === "pl") await selectLanguage(page);
-    await openSystemDialog(page, "userBackups.title", locale);
+    await openSchedules(page, locale);
     const dialog = page.getByRole("dialog"); await dialog.getByRole("button", { name: add }).click();
     const interval = dialog.getByRole("spinbutton", { name: locale === "pl" ? "Interwał (sekundy)" : "Interval (seconds)" });
     await interval.fill("59"); await dialog.getByRole("button", { name: save }).click(); expect(f.requests.filter(value => value.action === "save")).toHaveLength(0);
@@ -47,10 +59,10 @@ for (const locale of ["en", "pl"] as const) {
     await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0); await expect(page.getByRole("button", { name: "System", exact: true })).toBeFocused(); expect(f.errors).toEqual([]);
   });
   for (const failure of ["disconnect", "limit"] as const) test(`same-key retry after ${failure}, missing receipt and reload in ${locale}`, async ({ page }) => {
-    const f = await mount(page); if (locale === "pl") await selectLanguage(page); await openSystemDialog(page, "userBackups.title", locale);
+    const f = await mount(page); if (locale === "pl") await selectLanguage(page); await openSchedules(page, locale);
     await page.getByRole("button", { name: add }).click(); f[failure](); await page.getByRole("button", { name: save }).click();
     await expect(page.getByRole("alert")).toBeVisible(); const original = f.requests.find(value => value.action === "save")!;
-    await page.keyboard.press("Escape"); await page.reload(); await openSystemDialog(page, "userBackups.title", locale);
+    await page.keyboard.press("Escape"); await page.reload(); await openSchedules(page, locale, false);
     const dialog = page.getByRole("dialog"); await expect(dialog.getByRole("button", { name: add })).toBeEnabled(); await expect(dialog.getByRole("alert")).toBeVisible();
     const retry = dialog.getByRole("button", { name: locale === "pl" ? "Ponów to samo zlecenie" : "Retry the same request" }); await retry.click();
     await expect(dialog.getByText("Discussion project / local")).toBeVisible();
@@ -61,7 +73,7 @@ for (const locale of ["en", "pl"] as const) {
   });
   test(`expired key stays expired across refresh/retry and an explicit new request works in ${locale}`, async ({ page }) => {
     const f = await mount(page); if (locale === "pl") await selectLanguage(page);
-    await openSystemDialog(page, "userBackups.title", locale); const dialog = page.getByRole("dialog");
+    await openSchedules(page, locale); const dialog = page.getByRole("dialog");
     await dialog.getByRole("button", { name: add }).click(); f.expire(); await dialog.getByRole("button", { name: save }).click();
     const message = locale === "pl" ? "Potwierdzenie zlecenia wygasło" : "The request receipt has expired";
     await expect(dialog.getByRole("alert")).toContainText(message);
@@ -79,7 +91,7 @@ for (const locale of ["en", "pl"] as const) {
   for (const width of [1440, 1366, 390, 320]) test(`layout ${width}px in ${locale}`, async ({ page }, testInfo) => {
     await page.addInitScript(theme => localStorage.setItem("worktree-control-theme", theme), width === 320 || width === 1366 ? "light" : "dark");
     await page.setViewportSize({ width, height: 650 }); await mount(page); if (locale === "pl") await selectLanguage(page);
-    await openSystemDialog(page, "userBackups.title", locale); await page.getByRole("button", { name: add }).click();
+    await openSchedules(page, locale); await page.getByRole("button", { name: add }).click();
     const dialog = page.getByRole("dialog"); await expect(dialog.getByRole("button", { name: save })).toBeVisible();
     expect(await page.locator("html").evaluate(element => element.classList.contains("dark"))).toBe(width !== 320 && width !== 1366);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -106,4 +118,45 @@ test("installation session remains separate from a connected schedule credential
   await expect(page.getByLabel("Scoped credential", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape"); await page.getByRole("button", { name: "System", exact: true }).click();
   await expect(page.getByRole("menuitem").filter({ hasText: "Installation backups" })).toBeVisible(); expect(f.errors).toEqual([]);
+});
+test("sign-out forgets the schedule credential; the next session connects its own, which a reload keeps", async ({ page }) => {
+  // The scoped credentials stand for two different users of the schedules; neither is an installation token.
+  const next = `wts_00000000-0000-4000-8000-000000000004_${"c".repeat(64)}`;
+  const f = await mount(page);
+  const authorization: string[] = [];
+  await page.route("**/api/user-backups", route => { authorization.push(route.request().headers().authorization ?? ""); return route.fallback(); });
+  const storedCredential = () => page.evaluate(() => [sessionStorage.getItem("worktree-control-user-schedule-token"), sessionStorage.getItem("worktree-switcher-user-schedule-token")]);
+  const dialog = page.getByRole("dialog");
+  const change = dialog.getByRole("button", { name: "Change schedule credential", exact: true });
+  await openSchedules(page, "en");
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`]);
+  await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
+
+  await openPreferences(page);
+  await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
+  await expect.poll(storedCredential).toEqual([null, null]);
+  await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("Fixture Web").first()).toBeVisible();
+
+  // The next session asks for a credential and sends nothing with the previous one.
+  await openSchedules(page, "en", false);
+  await expect(dialog.getByLabel("Scoped credential", { exact: true })).toBeVisible();
+  await expect(change).toHaveCount(0);
+  await dialog.getByLabel("Scoped credential", { exact: true }).fill(next);
+  await dialog.getByRole("button", { name: "Connect schedules", exact: true }).click();
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`]);
+  await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
+
+  // A reload continues the session, and with it the new credential.
+  await page.reload();
+  await expect(page.getByText("Fixture Web").first()).toBeVisible();
+  await openSchedules(page, "en", false);
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`, `Bearer ${next}`]);
+  expect(await storedCredential()).toEqual([next, null]);
+  expect(f.errors).toEqual([]);
 });

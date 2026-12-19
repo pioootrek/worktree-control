@@ -334,10 +334,22 @@ describe("controller HTTPS through Caddy", () => {
     expect(await firstEvent({ port: publicPort, ca: caContents, token, origin: publicOrigin })).toContain("event: ready");
     expect(await firstEvent({ port: publicPort, ca: caContents, token, origin: publicOrigin })).toContain("event: ready");
 
+    // The local CLI behind the public HTTPS origin: the `projects list` read through the controller's private socket,
+    // and doctor's dashboard read through the recorded local endpoint with the installation token.
     const cli = await execFileAsync(process.execPath, [
-      join(repositoryRoot, "dist/cli/index.js"), "project", "list", "--json", "--data-dir", data, "--state-dir", state,
+      join(repositoryRoot, "dist/cli/index.js"), "projects", "list", "--data-dir", data, "--state-dir", state,
+    ], { env: controlledEnvironment });
+    expect(JSON.parse(cli.stdout)).toEqual({ items: [], nextCursor: null });
+    const doctor = await execFileAsync(process.execPath, [
+      join(repositoryRoot, "dist/cli/index.js"), "doctor", "--data-dir", data, "--state-dir", state,
     ], { env: { ...controlledEnvironment, WORKTREE_CONTROL_TOKEN: token } });
-    expect(JSON.parse(cli.stdout)).toEqual([]);
+    expect(doctor.stdout).toContain("OK  Application state (controller); registered projects: 0");
+    // The legacy `project list` is removed without an alias, even with a token that reaches the controller.
+    const removed = await execFileAsync(process.execPath, [
+      join(repositoryRoot, "dist/cli/index.js"), "project", "list", "--json", "--data-dir", data, "--state-dir", state,
+    ], { env: { ...controlledEnvironment, WORKTREE_CONTROL_TOKEN: token } }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
+    expect(removed).toMatchObject({ code: 1, stdout: "" });
+    expect(removed?.stderr?.trim()).toMatch(/^Available project commands: /);
 
     await expect(secureRequest({ port: publicPort, ca: caContents, servername: "wrong.localhost" })).rejects.toThrow();
     await expect(secureRequest({ port: publicPort })).rejects.toThrow();

@@ -56,6 +56,26 @@ async function expectUserBackupsForbidden(f: ControllerFixture, token: string): 
   expect(result.status).toBe(403);
   expect(result.body).toEqual({ code: "forbidden", error: "forbidden" });
 }
+/**
+ * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
+ * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
+ * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not, so
+ * a scoped token is checked on the Knowledge route, which tells a live credential (200) from an invalid one (401);
+ * it carries that token in both of the fixture's credential headers and nothing else.
+ */
+const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
+const knowledgeProjects = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "projects", input: {} }) });
+const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
+const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
+const scopedRefused = { status: 401, body: { code: "invalid_credential" } };
+/** Both removed routes are a 404 before authentication, whatever credential the exact headers carry: no old DTO, no fallback. */
+async function expectRetiredClientRoutes(f: ControllerFixture, headers: Record<string, string>, label: string): Promise<void> {
+  const probes = [["/api/identity", { method: "GET" }], ["/api/runtime/read", { method: "POST", body: JSON.stringify({ operation: "list-projects" }) }]] as const;
+  for (const [path, init] of probes) {
+    const result = await f.requestResult<Record<string, unknown>>(path, { ...init, headers });
+    expect(result, `${label}: ${path}`).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+  }
+}
 describe("S4u in built controller", () => {
   let fixture: ControllerFixture | undefined;
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
@@ -120,15 +140,21 @@ describe("S4u in built controller", () => {
     expect(fresh.credentialId).not.toBe(issued.credentialId);
     const handoff = JSON.parse(await readFile(join(f.paths.data, "state.sqlite3.backup-operations", "handoff.json"), "utf8")).payload as RestoreOperation;
     expect(handoff).toMatchObject({ operationId: accepted.operationId, state: "verified" });
-    // The fenced resume revoked every credential and grant: identity rejects the old token as a credential (401).
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(401);
+    // The fenced resume revoked every credential and grant: Knowledge rejects the old token as a credential (401).
+    expect(await knowledgeProjects(f, issued.token)).toMatchObject(scopedRefused);
+    // The token issued in the ceremony authenticates (it reads no project before the regrant below).
+    expect(await knowledgeProjects(f, fresh.token)).toMatchObject({ status: 200, body: { items: [] } });
     // The S4u route answers every request without an authenticated actor with one uniform safe 403.
     await expectUserBackupsForbidden(f, issued.token);
     // The restored installation verifier is quarantined too; only the token generated after the ceremony works.
     expect(f.installationToken).not.toBe(preRestoreInstallationToken);
-    // /api/identity reads only the bearer; the current installation token is the positive control.
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${preRestoreInstallationToken}` } })).status).toBe(401);
+    // The current installation token is the positive control.
+    expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
+    expect(await describeSession(f, preRestoreInstallationToken)).toMatchObject(installationRefused);
+    // The removed routes answer the same 404 to the current, the stale and the revoked credential alike.
+    await expectRetiredClientRoutes(f, { "x-worktree-control-token": f.installationToken }, "current installation token");
+    await expectRetiredClientRoutes(f, { "x-worktree-control-token": preRestoreInstallationToken }, "pre-restore installation token");
+    await expectRetiredClientRoutes(f, { Authorization: `Bearer ${issued.token}`, "x-worktree-control-token": issued.token }, "revoked scoped token");
     // Regrant and reissue are explicit protected acts after a resume. The retired HTTP grant and token actions stay
     // refused even for the current installation, as unknown actions; the restored agent is still active and got a
     // token in the ceremony, but reads nothing until the current installation grants it again.
@@ -182,14 +208,16 @@ describe("S4u in built controller", () => {
     if (!postOffline) throw new Error("The recovery issued no post-offline-restore token.");
     expect(postOffline.credentialId).not.toBe(fresh.credentialId);
     // Offline restore resurrected the old database credential, but the fenced resume revoked it again.
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(401);
-    // The post-service-restore token is absent from the rolled-back database; identity proves it, S4u stays uniform.
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${fresh.token}` } })).status).toBe(401);
+    expect(await knowledgeProjects(f, issued.token)).toMatchObject(scopedRefused);
+    // The post-service-restore token is absent from the rolled-back database; Knowledge proves it, S4u stays uniform.
+    expect(await knowledgeProjects(f, fresh.token)).toMatchObject(scopedRefused);
+    expect(await knowledgeProjects(f, postOffline.token)).toMatchObject({ status: 200, body: { items: [] } });
     await expectUserBackupsForbidden(f, issued.token);
     await expectUserBackupsForbidden(f, fresh.token);
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
+    expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     for (const stale of [preRestoreInstallationToken, postServiceInstallationToken]) {
-      expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${stale}` } })).status).toBe(401);
+      expect(await describeSession(f, stale)).toMatchObject(installationRefused);
+      await expectRetiredClientRoutes(f, { "x-worktree-control-token": stale }, "stale installation token after the offline restore");
     }
     // The token issued in this ceremony, before any regrant, reads nothing.
     expect(await readProject(postOffline.token)).toEqual(forbidden);

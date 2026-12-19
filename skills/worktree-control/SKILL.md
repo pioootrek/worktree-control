@@ -18,7 +18,7 @@ configuration.
 
 If the session has no Worktree Control MCP tools, report “The worktree-control
 MCP server is not connected in this session” in the user's language and stop
-the WTC operation. CLI commands such as `worktree-control project list` and
+the WTC operation. CLI commands such as `worktree-control doctor` and
 `worktree-control knowledge projects` are not substitutes for MCP, even for
 read-only operations. Never ask the user or a secret-entry tool for
 `WORKTREE_CONTROL_TOKEN`, `WORKTREE_CONTROL_KNOWLEDGE_TOKEN`, or any other

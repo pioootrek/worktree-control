@@ -170,9 +170,12 @@ export class RecoveryInstallation {
       this.agentToken = issued.token;
     }
     await this.cli(["project", "add", this.fixture.human, "--name", "Recovery fixture", "--preset", "none", "--port", String(this.httpPort)]);
-    const projects = JSON.parse((await this.cli(["project", "list", "--json"])).stdout);
-    if (projects.length !== 1 || projects[0].launchPreset !== "none") throw new Error("fixture_registration_mismatch");
-    this.projectId = projects[0].id;
+    // The `projects list` read (project.list): the fresh registration is the one parentless item. Its registration ID is the local project.
+    const listed = JSON.parse((await this.cli(["projects", "list"])).stdout) as { items: Array<{ projectId: string | null; registrations: Array<{ registrationId: string; name: string; port: number }> }> };
+    const [registration] = listed.items[0]?.registrations ?? [];
+    if (listed.items.length !== 1 || listed.items[0]!.projectId !== null || listed.items[0]!.registrations.length !== 1
+      || registration?.name !== "Recovery fixture" || registration.port !== this.httpPort) throw new Error("fixture_registration_mismatch");
+    this.projectId = registration.registrationId;
     const input = { project: { id: "recovery-project", name: "Recovery fixture", sourceRemote: "origin" },
       worker: { id: "recovery-worker", name: "Recovery worker", ...(workerPrincipalId ? { principalId: workerPrincipalId } : {}) }, localProjectId: this.projectId,
       presetIds: ["node:test"], callerPrincipalIds: workerPrincipalId ? [] : [this.agentPrincipalId],

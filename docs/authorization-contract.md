@@ -1862,6 +1862,25 @@ selection: the private socket while a controller owns the lock, otherwise one
 offline store under the lock. The CLI validates socket replies against strict
 schemas of these DTOs.
 
+**Retired callers (D3-1e, part 2).** The CLI rejects the singular
+`project list` before opening the store or contacting the controller.
+`/api/identity` and `/api/runtime/read` have no handlers or aliases.
+Existing credential and browser boundary refusals take precedence. A
+provider session reaching an unknown route gets 401 `invalid_credential`.
+Otherwise the API rejects either retired pathname with 404 `not_found`
+before legacy bearer authentication or database admission. The separate
+`/api/identity/admin` route still serves project creation until D3-3.
+
+The browser [project client](../src/features/projects/project-reads-client.ts)
+selects one credential per request. It sends cookies only for a provider
+session, omits cookies for bearer and open requests and refuses redirects.
+It checks the actor, mode, listener and full authority in `session.describe`
+against the credential. The description can contain only a prefix of visible
+projects. The client obtains the catalogue from `project.list`, follows
+its cursors and checks the order and uniqueness of projects and registrations.
+If a page exceeds the HTTP response limit, the client can request a smaller
+page at the same cursor. A targeted read must return the requested project ID.
+
 ### Knowledge thread write (D2b-2)
 
 `knowledge.create_thread` is the first retained mutation of the new surface
@@ -3022,9 +3041,9 @@ imports under `tests/`, and a `src/` importer of such a helper.
 `APPROVED_IMPORTERS` in the [guard test](../src/server/modules/operations/unmounted.test.ts)
 names each permitted importer of the module or shared contract and gives
 its reason. Missing files and stale entries fail. For the D3-1a through
-D3-1d entries in `NARROW_IMPORTERS`, the guard also checks the exact files
-that each direct import may reach. For example, the browser account client
-can import only the shared contract from this set. It cannot import Node
+D3-1e entries in `NARROW_IMPORTERS`, the guard also checks the exact files
+that each direct import may reach. For example, the browser account and
+project clients can import only the shared contract from this set. They cannot import Node
 builtins or server or CLI code. The provider lifetime can use the operations
 index and shared contract. The CLI credential input parser uses the index
 for the operation ID type.

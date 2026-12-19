@@ -1,6 +1,6 @@
 ---
 audience: "self-hosters exposing the dashboard through HTTPS"
-last_reviewed: "2026-11-08"
+last_reviewed: "2026-12-19"
 source_of_truth: "supported Caddy reverse-proxy transport for the local controller"
 status: "active"
 ---
@@ -174,7 +174,8 @@ or expose its plaintext port as an accidental fallback.
 
 After every initial setup, upgrade, or certificate replacement:
 
-1. `service status` and `project list` work locally even with Caddy stopped.
+1. `service status` and `projects list` work locally even with Caddy stopped.
+   On the released controller use `project list`.
 2. The sign-in page, API mutation, and live updates work through HTTPS.
 3. A foreign or `null` browser Origin is rejected.
 4. A wrong hostname, missing CA trust, or expired certificate fails visibly.
@@ -186,6 +187,12 @@ The repository runs the same boundary with a generated fixture CA, a built
 controller, Caddy 2.11.3, real TLS, two SSE connections, certificate
 replacement, an unavailable backend, an expired certificate, local CLI access,
 and Chromium through `pnpm test:https`.
+
+On the authorization integration branch, the account browser test also
+checks the `Origin` of project reads against the public HTTPS address, port
+included. It grants a reader role through the local CLI, loads the project's
+worktrees in Chromium, then revokes the role and verifies that the project
+and its paths disappear on refresh.
 
 [install]: https://caddyserver.com/docs/install
 [automatic-https]: https://caddyserver.com/docs/automatic-https

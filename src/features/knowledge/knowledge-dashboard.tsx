@@ -13,7 +13,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFilters } from "@/shared/contracts/knowledge";
-import { isKnowledgeAccessError, knowledgeIdentity } from "./knowledge-client";
+import { isKnowledgeAccessError, knowledgeIdentity, type KnowledgeAccess } from "./knowledge-client";
 import { KnowledgeEditor, fieldClass, type EditorMode } from "./knowledge-editor";
 import { MemoryPanel } from "./memory-panel";
 import { KnowledgeRelations } from "./knowledge-relations";
@@ -31,7 +31,7 @@ const subscribeLocation = (listener: () => void) => { window.addEventListener("p
 const locationSnapshot = () => window.location.search;
 const serverLocationSnapshot = () => "";
 
-export function KnowledgeDashboard({ token: transportToken, setToken, access, change, onSessionLost }: { token: string; setToken: (value: string) => void; access: "installation" | "open" | "scoped" | "account"; change: { version: number; projectIds: string[] }; onSessionLost?: () => void }) {
+export function KnowledgeDashboard({ token: transportToken, setToken, access, change, onSessionLost }: { token: string; setToken: (value: string) => void; access: KnowledgeAccess; change: { version: number; projectIds: string[] }; onSessionLost?: () => void }) {
   const { t, locale } = useI18n();
   const [credential, setCredential] = useState("");
   const [loginError, setLoginError] = useState<"auth" | "load" | null>(null);
@@ -65,7 +65,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
   const workspaceRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const token = useKnowledgeSession(transportToken, access === "account" ? onSessionLost : undefined);
-  const model = useKnowledge(token, change);
+  const model = useKnowledge(token, change, access);
   const { selection, identity, projects } = model;
   const locationSearch = useSyncExternalStore(subscribeLocation, locationSnapshot, serverLocationSnapshot);
   const returnSearchHref = identity && selection.tab !== "memory"
@@ -131,6 +131,8 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
   }, [selection.recordId, selection.replyId, selection.projectId, selection.tab, detail, model.rows.items, model.loading]);
   const project = model.project?.id === selection.projectId ? model.project : undefined;
   const writable = project?.writable && project.status === "active";
+  // Approval needs installation authority, which only a full-authority description reports; the controller decides each approval.
+  const approvable = identity?.installationAuthority === true && project?.status === "active";
   // Attachment routes stay token-only in account mode; the panel hides them instead of showing denials.
   const attachmentsEnabled = access !== "account";
   const close = () => setMode(null);
@@ -157,7 +159,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
 
   if (!token || model.sessionError) return <form className="max-w-xl space-y-4 rounded-xl border border-border p-5" onSubmit={event => {
     event.preventDefault(); setBusy(true); setLoginError(null);
-    void knowledgeIdentity(credential).then(() => { setToken(credential); setCredential(""); }).catch(error => setLoginError(isKnowledgeAccessError(error) ? "auth" : "load")).finally(() => setBusy(false));
+    void knowledgeIdentity(credential, "scoped").then(() => { setToken(credential); setCredential(""); }).catch(error => setLoginError(isKnowledgeAccessError(error) ? "auth" : "load")).finally(() => setBusy(false));
   }}>
     <h3 className="text-lg font-semibold">{t("knowledge.signIn")}</h3>
     <p className="text-sm text-muted-foreground">{t("knowledge.signInHelp")}</p>
@@ -183,7 +185,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
     {!projects.items.length && !selection.projectId && <p>{t("knowledge.noProjectsHelp")}</p>}
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-3"><Tabs value={selection.tab} onValueChange={value => navigate(value as KnowledgeTab)}><TabsList aria-label={t("knowledge.title")} className="h-auto min-h-10 flex-wrap"><TabsTrigger className="min-h-9" value="backlog">{t("knowledge.backlog")}</TabsTrigger><TabsTrigger className="min-h-9" value="discussions">{t("knowledge.discussions")}</TabsTrigger><TabsTrigger className="min-h-9" value="memory">{t("knowledge.memory")}</TabsTrigger></TabsList></Tabs>{selection.tab !== "memory" && <Button ref={actionRef} disabled={!writable} onClick={event => { editorTriggerRef.current = event.currentTarget; setMode(selection.tab === "discussions" ? "thread" : "task"); setNotice(false); }}><Plus aria-hidden className="size-4" />{t(selection.tab === "backlog" ? "knowledge.addTask" : "knowledge.addDiscussion")}</Button>}</div>
     {notice && <p role="status" className="text-sm">{t("knowledge.saved")}</p>}
-    {selection.tab === "memory" ? (selection.projectId ? <MemoryPanel key={`${identity.principal.id}:${selection.projectId}`} token={token} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId} writable={Boolean(writable)} approvable={(identity.installationAuthority === true || (identity.principal.kind === "owner" && identity.credential?.kind === "owner_session")) && project?.status === "active"} attachments={attachmentsEnabled} changeVersion={change.version + model.refreshVersion} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : <p>{t("knowledge.noProjectsHelp")}</p>) : selection.projectId && <>
+    {selection.tab === "memory" ? (selection.projectId ? <MemoryPanel key={`${identity.principal.id}:${selection.projectId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId} writable={Boolean(writable)} approvable={approvable} attachments={attachmentsEnabled} changeVersion={change.version + model.refreshVersion} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : <p>{t("knowledge.noProjectsHelp")}</p>) : selection.projectId && <>
       <div className={`shrink-0 space-y-3 ${selection.recordId ? "hidden lg:block" : ""}`}>
         {!writable && <p className="text-sm text-muted-foreground">{t("knowledge.readOnly")}</p>}
         {selection.tab === "backlog" && <nav className="flex flex-wrap gap-1" aria-label={t("knowledge.taskViews")}>
@@ -219,7 +221,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
           <DialogTitle className="sr-only">{t(mode === "edit" ? "knowledge.edit" : mode === "reply" ? "knowledge.reply" : mode === "thread" ? "knowledge.addDiscussion" : "knowledge.addTask")}</DialogTitle>
           {model.error && <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>}
           <Button variant="ghost" className="mr-8 w-fit" onClick={model.reload}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button>
-          <KnowledgeEditor key={`${identity.principal.id}:${selection.projectId}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} principalId={identity.principal.id} projectId={selection.projectId} mode={mode} record={mode === "thread" || mode === "task" ? undefined : detail ?? undefined} onCancel={close} onConflict={model.reload} onSaved={(recordId, tab) => { focusReaderAfterSaveRef.current = true; close(); setNotice(true); model.select({ ...selection, tab: tab ?? selection.tab, recordId: recordId ?? selection.recordId }); model.reload(); }} />
+          <KnowledgeEditor key={`${identity.principal.id}:${selection.projectId}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} mode={mode} record={mode === "thread" || mode === "task" ? undefined : detail ?? undefined} onCancel={close} onConflict={model.reload} onSaved={(recordId, tab) => { focusReaderAfterSaveRef.current = true; close(); setNotice(true); model.select({ ...selection, tab: tab ?? selection.tab, recordId: recordId ?? selection.recordId }); model.reload(); }} />
         </DialogContent>}
       </Dialog>
       <div className={`grid min-w-0 flex-1 grid-cols-1 rounded-xl border border-border bg-card/30 lg:min-h-0 lg:overflow-hidden ${selection.recordId && !readerExpanded ? "lg:grid-cols-[minmax(320px,360px)_minmax(0,1fr)]" : ""}`} data-knowledge-layout>

@@ -1772,8 +1772,9 @@ relation without coordination sessions, the bounds and the transport behaviour
 are in [the contract](authorization-contract.md#project-reads-d2a). D3-1e
 part 1 removes the legacy MCP tools in rows 1.1 to 1.4 and 11.1 and moves
 the three project resources in 1.R to `/mcp/operations`. The two remaining
-resource views move with test queue and capacity. Part 2 covers the old
-identity and project HTTP reads, CLI list and dashboard callers. The
+resource views move with test queue and capacity. Part 2 removes
+`/api/identity`, `/api/runtime/read` and the singular `project list`.
+Both dashboards use the shared reads. The
 aggregate fields needed by later families retain their own removal steps.
 Every mutation keeps its prerequisites below.
 

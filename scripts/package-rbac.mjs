@@ -301,6 +301,41 @@ const repositoryEvidence = [];
 /** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
 const resourceEvidence = [], legacyReadEvidence = [];
 /**
+ * D3-1e (#28): the removed client routes and the operations that replace them. Without a provider cookie each route is
+ * a terminal 404, answered before any authentication whatever the request carries; with a provider session it is the
+ * authentication boundary's 401 for an unknown route. Neither falls back to another route or returns its old DTO.
+ */
+const RETIRED_CLIENT_ROUTES = Object.freeze([
+  { path: "/api/identity", method: "GET", replacement: "session.describe" },
+  { path: "/api/runtime/read", method: "POST", body: { operation: "list-projects" }, replacement: "project.list" },
+]);
+/** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
+const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
+/** Every probe of a removed route: label, mode, credential class and status only, never a credential or a body. */
+const retiredRouteEvidence = [];
+/** A plain HTTP client of the removed routes with exactly one credential header, or none. */
+const plainRouteCall = secret => async (path, method, body) => {
+  const reply = await fetch(endpoint + path, { method, headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(secret ? { Authorization: `Bearer ${secret}` } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  return { status: reply.status, text: await reply.text() };
+};
+/** The same probes through a cookie jar: its provider session (and the jar's fixed Host and Origin) and nothing else. */
+const cookieRouteCall = jar => async (path, method, body) => {
+  const reply = await jar.call(path, method === "GET" ? undefined : body ?? {}, {}, method);
+  return { status: reply.status, text: JSON.stringify(reply.body) };
+};
+async function retiredClientRoutes(label, mode, credential, call) {
+  const expected = credential === "provider_session" ? 401 : 404;
+  for (const route of RETIRED_CLIENT_ROUTES) {
+    const reply = await call(route.path, route.method, route.body);
+    assert.equal(reply.status, expected, `${label}: ${route.method} ${route.path} is removed`);
+    let parsed;
+    try { parsed = JSON.parse(reply.text); } catch { assert.fail(`${label}: ${route.path} answers JSON`); }
+    assert.deepEqual(parsed, RETIRED_ROUTE_ANSWERS[expected], `${label}: ${route.path} answers only the refusal`);
+    retiredRouteEvidence.push({ label, mode, path: route.path, method: route.method, credential, status: reply.status });
+  }
+}
+/**
  * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
  * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
  * one test-only security-fence fault in that process only; see there.
@@ -724,6 +759,9 @@ async function operationApi(mode, secret) {
       reason: mode === "better-auth" ? "human_only (admin_role.*), resource_not_found (role.*)" : "accounts_not_enabled", written: false });
     accountEvidence.refusals.push({ surfaces: ["api-bearer"], mode, actor: mode === "better-auth" ? "agent" : "installation",
       reason: mode === "better-auth" ? "human_only" : "accounts_not_enabled", written: false });
+    // D3-1e (#28): the removed client routes, with this mode's accepted bearer (none in open mode) and with no credential.
+    await retiredClientRoutes(`api-bearer/${mode}`, mode, mode === "better-auth" ? "agent_token" : mode === "open" ? "none" : "installation_token", plainRouteCall(secret));
+    if (secret) await retiredClientRoutes(`api-no-credential/${mode}`, mode, "none", plainRouteCall(undefined));
     matrixCell("api-bearer", mode, mode === "better-auth" ? "agent" : "installation", "api", reason, `operations-api-${mode}`);
   });
 }
@@ -3372,7 +3410,10 @@ try {
     await projectReadsAsHuman(browser, humanId, currentAgentCredential.token);
     await accountsAsHuman(browser, humanId);
     const session = await browser.call("/api/auth/get-session"); assert.equal(session.body.principal.id, humanId);
-    assert.equal((await browser.call("/api/runtime/read", { operation: "list-projects" })).status, 200);
+    // D3-1e (#28): the session lists projects through project.list; the removed client routes refuse even this live session.
+    assert.equal((await browser.call("/api/operations/project.list", {})).status, 200);
+    await retiredClientRoutes("api-cookie/better-auth", "better-auth", "provider_session", cookieRouteCall(browser));
+    assert.equal((await browser.call("/api/auth/get-session")).body.principal.id, humanId, "The removed routes leave the session signed in.");
     for (const path of ["/api/dashboard", "/api/events", "/api/backups", "/api/identity/bootstrap", "/api/dev-vault", "/api/auth/sign-up/email", "/api/auth/revoke-sessions"]) assert.equal((await browser.call(path, {})).status, 401);
     assert.equal((await browser.call("/api/auth/get-session", undefined, { Authorization: `Bearer ${installation.token}`, "X-Worktree-Switcher-Token": installation.token })).status, 401);
   });
@@ -3768,7 +3809,9 @@ try {
       earlierPasswordsRefused: 2, newPasswordSignsIn: true };
     const login = await recovered.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password: replacement }); assert.equal(login.status, 200);
     assert.equal((await recovered.call("/api/auth/get-session")).body.principal.id, humanId);
-    const empty = await recovered.call("/api/runtime/read", { operation: "list-projects" }); assert.equal(empty.status, 200); assert.deepEqual(empty.body.projects, []);
+    // The recovered human holds no role: project.list releases nothing, and the removed client route is no other way in.
+    assert.deepEqual(await recovered.call("/api/operations/project.list", {}), { status: 200, body: { items: [], nextCursor: null } });
+    await retiredClientRoutes("api-cookie/better-auth/after-quarantine-recovery", "better-auth", "provider_session", cookieRouteCall(recovered));
     // The repeated upgrade grants no admin: the recovered human holds no role, and its account requests are denied.
     assert.equal(observe(db => db.prepare("SELECT count(*) n FROM account_grants").get().n), 0, "No account grant after the quarantine and the repeated upgrade.");
     assert.deepEqual(await recovered.call("/api/operations/account.list", {}), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") });
@@ -4066,6 +4109,17 @@ try {
     assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
   }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
+  // D3-1e (#28): both removed client routes were probed in every installed mode without a credential, with the mode's
+  // accepted bearer, and with a live provider session (signed in, and the no-role human after the quarantine recovery).
+  for (const { path } of RETIRED_CLIENT_ROUTES) {
+    const probed = (mode, credential, status, label) => retiredRouteEvidence.some(entry => entry.path === path && entry.mode === mode && entry.credential === credential
+      && entry.status === status && (label === undefined || entry.label === label));
+    for (const mode of ["open", "token", "better-auth"]) assert(probed(mode, "none", 404), `${path}: no credential in ${mode} mode`);
+    assert(probed("token", "installation_token", 404), `${path}: installation bearer in token mode`);
+    assert(probed("better-auth", "agent_token", 404), `${path}: agent bearer in better-auth mode`);
+    for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
+  }
+  assert(retiredRouteEvidence.every(entry => entry.status === (entry.credential === "provider_session" ? 401 : 404)), "No removed client route answered otherwise.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
@@ -4075,6 +4129,8 @@ try {
     projectResources: { endpoint: "/mcp/operations", lane: repositories.projectId ? "linked (parented projects)" : "parentless registrations", callers: resourceEvidence,
       archived: "archived projects participate and are counted per caller in archivedVisible; the fixture archives no project itself", refusal: "JSON-RPC -32000, data = public error" },
     legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
+    retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
+      withoutCookie: "404 before authentication", providerSession: "401, the unknown-route refusal", answers: RETIRED_ROUTE_ANSWERS, probes: retiredRouteEvidence },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },
     accounts: { ...accountEvidence, continuity: ownerContinuity().record.map(({ origin, owners }) => ({ origin, owners })),

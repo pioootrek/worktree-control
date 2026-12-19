@@ -204,7 +204,7 @@ describe("vault HTTP, MCP and CLI", () => {
     expect(cacheHeaders.length).toBeGreaterThan(0);
     expect(cacheHeaders.every(value => value === "no-store")).toBe(true);
   });
-  it("serves an agent's CLI requests over the same application boundary and never signs administration for a current credential", async () => {
+  it("serves an agent's CLI requests over the same application boundary and refuses owner signing before any request", async () => {
     const { f, base, installationToken } = await setup();
     const output: string[] = [], warnings: string[] = [], paths: string[] = [];
     const keyDirectory = mkdtempSync(join(f.root, "cli-key-")), keyPath = join(keyDirectory, "fake-signing-key");
@@ -217,14 +217,21 @@ describe("vault HTTP, MCP and CLI", () => {
     await runDevVaultCommand(["--endpoint", base], dependencies(f.first.token, { command: f.command({ operation: "requests" }) }));
     expect(JSON.parse(output[0]).result).toMatchObject({ requests: [expect.objectContaining({ id: pending.id })] });
     expect(warnings[0]).toContain("DEV credentials only");
+    expect(paths).toEqual(["/api/dev-vault"]);
+    const before = f.store.devVault.load(f.project.id);
     const list = f.command({ operation: "list" });
     for (const token of [f.first.token, installationToken]) {
       paths.length = 0;
-      await expect(runDevVaultCommand(["--endpoint", base], dependencies(token, { command: list }, true))).rejects.toThrow("DEV vault request failed");
-      // The controller reports a current credential, so the CLI stops before signing or calling the Vault.
-      expect(paths).toEqual(["/api/identity"]);
+      // Owner signing was retired (D3-1a): the CLI refuses it itself, with no identity lookup, key read or Vault call.
+      await expect(runDevVaultCommand(["--endpoint", base], dependencies(token, { command: list }, true))).rejects.toThrow("owner signing is retired");
+      // A proof made with the fixture's historical owner key is not forwarded either.
+      await expect(runDevVaultCommand(["--endpoint", base], dependencies(token, { command: list, proof: f.proof(list) }))).rejects.toThrow("owner signing is retired");
+      expect(paths).toEqual([]);
     }
+    // Unsigned, the controller still refuses an owner command from a current agent.
     await expect(runDevVaultCommand(["--endpoint", base], dependencies(f.first.token, { command: list }))).rejects.toThrow("DEV vault request failed");
+    expect(paths).toEqual(["/api/dev-vault"]);
+    expect(f.store.devVault.load(f.project.id)).toEqual(before);
     expect(output).toHaveLength(1);
   });
 });

@@ -12,6 +12,17 @@ function eventResponse(chunks: string[]): Response {
   }), { headers: { "Content-Type": "text/event-stream" } });
 }
 
+function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+/** Yields one macrotask, after every queued promise continuation has run. */
+function nextTurn(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 describe("dashboard event stream", () => {
   it("parses partial CRLF frames and multiline data", async () => {
     const events: Array<{ type: string; data: string }> = [];
@@ -27,7 +38,7 @@ describe("dashboard event stream", () => {
   });
 
   it("authenticates with a header, reconnects, and never puts the token in the URL", async () => {
-    let secondController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const activeCancel = vi.fn();
     const requests: Array<{ url: string; token: string | null }> = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push({
@@ -35,7 +46,7 @@ describe("dashboard event stream", () => {
         token: new Headers(init?.headers).get("X-Worktree-Control-Token"),
       });
       if (requests.length === 1) return eventResponse(["event: ready\ndata: {}\n\n"]);
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { secondController = controller; } }), {
+      return new Response(new ReadableStream<Uint8Array>({ cancel: activeCancel }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     });
@@ -53,9 +64,9 @@ describe("dashboard event stream", () => {
       { url: "/api/events", token: "synthetic-event-secret" },
     ]);
     expect(ready).toHaveBeenCalledOnce();
+    expect(activeCancel).not.toHaveBeenCalled();
     connection.close();
-    const controllerToClose = secondController as ReadableStreamDefaultController<Uint8Array> | null;
-    controllerToClose?.close();
+    expect(activeCancel).toHaveBeenCalledOnce();
   });
 
   it("aborts an active stream and does not reconnect after close", async () => {
@@ -82,12 +93,12 @@ describe("dashboard event stream", () => {
 
   it("cancels a rejected response body before reconnecting", async () => {
     const cancel = vi.fn();
-    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const activeCancel = vi.fn();
     const fetcher = vi.fn(async () => {
       if (fetcher.mock.calls.length === 1) {
         return new Response(new ReadableStream({ cancel }), { status: 401 });
       }
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { activeController = controller; } }), {
+      return new Response(new ReadableStream<Uint8Array>({ cancel: activeCancel }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     });
@@ -101,9 +112,10 @@ describe("dashboard event stream", () => {
 
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     expect(cancel).toHaveBeenCalledOnce();
+    expect(activeCancel).not.toHaveBeenCalled();
     connection.close();
-    const controllerToClose = activeController as ReadableStreamDefaultController<Uint8Array> | null;
-    controllerToClose?.close();
+    expect(activeCancel).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("backs off when streams flap immediately after the ready event", async () => {
@@ -142,5 +154,103 @@ describe("dashboard event stream", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
     events.close();
+  });
+
+  it("reports nothing for a 401 that resolves after close and releases its held body", async () => {
+    const response = deferred<Response>();
+    const cancelHeld = deferred<void>();
+    const cancel = vi.fn(() => cancelHeld.promise);
+    // The fetcher ignores the abort signal and answers after close().
+    const fetcher = vi.fn(() => response.promise);
+    const onEvent = vi.fn();
+    const onError = vi.fn();
+    const onUnauthorized = vi.fn();
+    const connection = connectDashboardEvents({ token: "synthetic-old-secret", fetcher, retryDelayMs: 0, onEvent, onError, onUnauthorized });
+    expect(fetcher).toHaveBeenCalledOnce();
+
+    connection.close();
+    response.resolve(new Response(new ReadableStream({ cancel }), { status: 401 }));
+    await nextTurn();
+    expect(cancel).toHaveBeenCalledOnce();
+    cancelHeld.resolve();
+    await nextTurn();
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("reports a 401 while open without waiting for its held body cancellation", async () => {
+    const cancelHeld = deferred<void>();
+    const cancel = vi.fn(() => cancelHeld.promise);
+    const fetcher = vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 401 }));
+    const onError = vi.fn();
+    const onUnauthorized = vi.fn();
+    const connection = connectDashboardEvents({ token: "rotated", fetcher, retryDelayMs: 0, onEvent: vi.fn(), onError, onUnauthorized });
+
+    await nextTurn();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+
+    connection.close();
+    cancelHeld.resolve();
+    await nextTurn();
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("delivers no frame that is read after close and cancels a body that ignores the abort", async () => {
+    const encoder = new TextEncoder();
+    const source: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const cancel = vi.fn();
+    // The body belongs to the fetcher, not to the aborted request, so the abort does not end it.
+    const fetcher = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { source.controller = controller; },
+      cancel,
+    }), { headers: { "Content-Type": "text/event-stream" } }));
+    const onEvent = vi.fn();
+    const onError = vi.fn();
+    const connection = connectDashboardEvents({ token: "synthetic-old-secret", fetcher, retryDelayMs: 0, onEvent, onError, onUnauthorized: vi.fn() });
+    source.controller?.enqueue(encoder.encode("event: ready\ndata: {}\n\n"));
+    await nextTurn();
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith("ready", "{}");
+
+    // The frame is already handed to the pending read when close() runs.
+    source.controller?.enqueue(encoder.encode("event: changed\ndata: late\n\n"));
+    connection.close();
+    await nextTurn();
+
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("delivers no later frame of the same chunk once a handler closes the stream", async () => {
+    const encoder = new TextEncoder();
+    const source: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const fetcher = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { source.controller = controller; },
+    }), { headers: { "Content-Type": "text/event-stream" } }));
+    const types: string[] = [];
+    const onError = vi.fn();
+    const connection = connectDashboardEvents({
+      token: "synthetic-old-secret",
+      fetcher,
+      retryDelayMs: 0,
+      onEvent: (type) => {
+        types.push(type);
+        connection.close();
+      },
+      onError,
+    });
+    source.controller?.enqueue(encoder.encode("event: ready\ndata: {}\n\nevent: changed\ndata: late\n\n"));
+    await nextTurn();
+
+    expect(types).toEqual(["ready"]);
+    expect(onError).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 });

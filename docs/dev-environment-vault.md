@@ -1,24 +1,28 @@
 ---
 audience: "owner, backend contributors, and coding agents"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-19"
 source_of_truth: "implemented DEV vault operations, dashboard owner workflow and security limits"
 status: "active"
 ---
 
 # DEV environment vault
 
-**Integration branch limitation (D3-1a).** The owner workflow below applies
+**Integration branch limitation (D3-1a and D3-1e).** The owner workflow below applies
 to the released controller. After [owner sessions are retired](authentication.md#retire-owner-sessions-integration-branch),
 the integration build refuses owner imports, updates, approvals, rejections,
 revocations, listing, audit, request inspection and signed owner reads.
 An installation token, a provider login or a signature alone cannot restore
 that access. Agent operations still require their existing authorization.
 
+On the integration branch the dashboard explains why owner access is
+unavailable. It asks for neither a token nor a key file. The CLI and
+dashboard no longer call `/api/identity`.
+
 The [authorization contract](authorization-contract.md) assigns future
 Vault access to the `secrets` role. D3-9 will replace the request and
 approval flow and signed owner proof.
 
-The vault stores encrypted DEV environment profiles and supports explicit
+The released controller stores encrypted DEV environment profiles and supports explicit
 owner approval of agent requests from the CLI or the dashboard **DEV vault**
 section. It has no remote secret delivery. Execution use is unavailable. A saved use grant does not prove a test received
 an environment, and no endpoint returns resolved values as a use operation.
@@ -186,6 +190,16 @@ It reports a category, never the offending name/value.
 
 ## CLI
 
+**Integration branch.** For an authorized agent request, set
+`WORKTREE_CONTROL_DEV_VAULT_TOKEN` to the agent token, leave
+`WORKTREE_CONTROL_DEV_VAULT_OWNER_PRIVATE_KEY_FILE` unset and omit `proof` from
+the JSON request. The CLI refuses a configured owner key before reading
+stdin. It also refuses a pre-signed request after parsing stdin. Both
+refusals happen locally, before opening a key file or contacting the controller.
+
+**Released controller.** The following instructions cover both agent and
+owner sessions on releases that still support owner signing.
+
 `worktree-control vault --endpoint http://127.0.0.1:3410` reads a bounded JSON
 request from stdin and calls the online HTTP operation. It never opens the DB or
 infers owner status locally. Use `WORKTREE_CONTROL_DEV_VAULT_TOKEN` for the current
@@ -207,6 +221,8 @@ arguments and client transcripts may retain submitted values; do not submit real
 credentials through an LLM conversation.
 
 ## Dashboard owner workflow
+
+These steps apply only to releases that still support owner sessions.
 
 The **DEV vault** section manages the selected runtime project. It shows the
 DEV-only disclaimer, the agent request contract and the controller's notice.

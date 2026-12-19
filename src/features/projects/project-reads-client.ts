@@ -1,0 +1,561 @@
+import {
+  errorCategories, errorCategoryStatus, installationPermissions as contractInstallationPermissions, projectId as parseProjectId,
+  projectPermissions as contractProjectPermissions, registrationId as parseRegistrationId, accountId as parseAccountId, retryDispositions,
+  type AccountId, type ActorKind, type AuthenticationMode, type ClaimHolder, type ClaimRelation, type DiscoveredWorktree, type ErrorCategory,
+  type FreshLoginState, type InstallationPermission, type ProjectId, type ProjectListItem, type ProjectPermission, type ProjectStatusResult,
+  type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase, type RegistrationStatus, type RegistrationSummary,
+  type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
+} from "@/shared/contracts/operations";
+
+/**
+ * The typed browser client of the shared project reads: `session.describe`,
+ * `project.list`, `project.status` and `project.worktrees`, each one
+ * same-origin `POST /api/operations/{id}`. Both the account-mode dashboard and
+ * the installation dashboard use it. It imports the operations contract only,
+ * never a controller module.
+ *
+ * The credential is explicit and exclusive, and is never stored here:
+ * - `session`: the same-origin HttpOnly provider cookie, never a header;
+ * - `installation`: the installation bearer (`wsi_…`) and no cookie;
+ * - `open`: no credential at all and no cookie;
+ * - `agent`: the agent bearer (`wts_…`) and no cookie.
+ * A bearer that does not have its kind's exact grammar is never sent. There is
+ * no fallback to another credential, no retry of a refused request and no
+ * redirect; nothing is cached.
+ *
+ * Every answer is validated against the contract and field-copied, and must
+ * agree with the request and the credential: the project asked for, the mode,
+ * listener and actor the credential produces, and the fields its authority
+ * releases. Anything else is a `ProjectReadError`, which carries only a status
+ * and a fixed reason, never a body, a token or a cause. Cancellation rejects
+ * with the signal's reason. A 401 refuses by its status: its body, which only
+ * names the reason, is awaited for at most one second from the headers.
+ */
+
+export type {
+  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusResult, ProjectWorktreesResult, RegistrationId,
+  RegistrationStatus, RegistrationSummary, RegistrationWorktrees, SessionDescription,
+};
+
+export type ProjectReadCredential =
+  | { kind: "session" }
+  | { kind: "installation"; token: string }
+  | { kind: "open" }
+  | { kind: "agent"; token: string };
+
+export type ProjectReadOperationId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
+
+/** `project.status` as this client requests it: never compact, so every registration is a detail entry. */
+export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: RegistrationStatus[] };
+
+/**
+ * A failed read. `status` is the released status of a controller error, the
+ * HTTP status of a refusal without a released error, or 0 when there was no
+ * usable answer (a transport failure, a redirect, a malformed or mismatched
+ * success, an input this client will not send). `reason` is the released
+ * reason or one of this client's fixed reasons. `category` and `retry` are
+ * null when the client has no answer to take them from.
+ */
+export class ProjectReadError extends Error {
+  readonly status: number;
+  readonly reason: string;
+  readonly category: ErrorCategory | null;
+  readonly retry: RetryDisposition | null;
+  constructor(status: number, reason: string, category: ErrorCategory | null = null, retry: RetryDisposition | null = null) {
+    super(`Project read failed (${reason}).`);
+    this.name = "ProjectReadError";
+    this.status = status;
+    this.reason = reason;
+    this.category = category;
+    this.retry = retry;
+  }
+}
+
+// Bounds of the controller (contract: project reads, session.describe, HTTP transport).
+/** The HTTP transport's response ceiling, in UTF-8 bytes. */
+const MAX_RESPONSE_BYTES = 256 * 1024;
+/**
+ * How long a 401's body may take to arrive, counted once from its headers. The status already ends the
+ * session; the body only says why (such as `credential_in_open_mode`), so it is not waited for longer.
+ */
+const REFUSAL_BODY_BUDGET_MS = 1000;
+/** Most projects one description lists. */
+const MAX_DESCRIBED_PROJECTS = 500;
+/** Most items in one `project.list` page; also the page size this client asks for first. */
+const MAX_PAGE_SIZE = 100;
+/** Registrations released per project. */
+const MAX_PROJECT_REGISTRATIONS = 16;
+/** Worktrees released by one `project.worktrees` call. */
+const MAX_PROJECT_WORKTREES = 64;
+/** Longest cursor the controller accepts back. */
+const MAX_CURSOR_LENGTH = 512;
+/** The catalogue refuses more projects or registrations than these, never truncating. */
+const MAX_CATALOG_PROJECTS = 1000;
+const MAX_CATALOG_REGISTRATIONS = 5000;
+/** Every list item is a project or a parentless registration, so no complete listing has more. */
+const MAX_LIST_ITEMS = MAX_CATALOG_PROJECTS + MAX_CATALOG_REGISTRATIONS;
+/** Every page but the last is full and non-empty; halving a page size from 100 to 1 takes 7 steps. */
+const MAX_LIST_REQUESTS = MAX_LIST_ITEMS + 8;
+
+/** The controller's bearer grammar (`classifyBearer`): exactly 105 characters. */
+const INSTALLATION_TOKEN = /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/;
+const AGENT_TOKEN = /^wts_[0-9a-f-]{36}_[0-9a-f]{64}$/;
+const ERROR_REASON = /^[a-z][a-z0-9_]{0,63}$/;
+const JSON_TYPE = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
+const CANONICAL_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+const PHASES: readonly RegistrationPhase[] = ["stopped", "starting", "running", "stopping", "failed"];
+const CLAIMS: readonly ClaimRelation[] = ["none", "own", "other"];
+
+/** What a credential must produce on the API listener (the acceptance table). */
+interface Expected { mode: AuthenticationMode; actor: ActorKind; fullAuthority: boolean }
+interface Prepared { kind: ProjectReadCredential["kind"]; headers: Record<string, string>; credentials: RequestCredentials; expected: Expected }
+
+const localError = (reason: string) => new ProjectReadError(0, reason);
+const malformed = () => localError("malformed_response");
+const mismatched = () => localError("mismatched_response");
+const fail = (error: ProjectReadError = malformed()): never => { throw error; };
+
+/** Reads the credential once; anything that is not exactly one of the four kinds is never sent. */
+function prepare(credential: ProjectReadCredential): Prepared {
+  const kind = (typeof credential === "object" && credential !== null ? (credential as { kind?: unknown }).kind : undefined) as
+    ProjectReadCredential["kind"] | undefined;
+  const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
+  switch (kind) {
+    case "session":
+      return { kind, headers, credentials: "same-origin", expected: { mode: "better-auth", actor: "human", fullAuthority: false } };
+    case "open":
+      return { kind, headers, credentials: "omit", expected: { mode: "open", actor: "installation", fullAuthority: true } };
+    case "installation": case "agent": {
+      const token: unknown = (credential as { token?: unknown }).token;
+      const grammar = kind === "installation" ? INSTALLATION_TOKEN : AGENT_TOKEN;
+      if (typeof token !== "string" || token.length !== 105 || !grammar.test(token)) throw localError("invalid_credential");
+      headers.Authorization = `Bearer ${token}`;
+      return kind === "installation"
+        ? { kind, headers, credentials: "omit", expected: { mode: "token", actor: "installation", fullAuthority: true } }
+        : { kind, headers, credentials: "omit", expected: { mode: "better-auth", actor: "agent", fullAuthority: false } };
+    }
+    default:
+      throw localError("invalid_credential");
+  }
+}
+
+function abortReason(signal: AbortSignal | undefined): unknown {
+  return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+function checkAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+const STOPPED = Symbol("stopped");
+type Stop = Promise<typeof STOPPED>;
+
+/**
+ * Settles with `STOPPED` once the 401 budget, started now, is spent or the caller cancels, whichever comes
+ * first. It never rejects. `release` clears the timer and the abort listener; call it once the body is read.
+ */
+function refusalDeadline(signal: AbortSignal | undefined): { stopped: Stop; release: () => void } {
+  let release: () => void = () => undefined;
+  const stopped = new Promise<typeof STOPPED>(resolve => {
+    const stop = () => resolve(STOPPED);
+    const timer = setTimeout(stop, REFUSAL_BODY_BUDGET_MS);
+    signal?.addEventListener("abort", stop, { once: true });
+    release = () => { clearTimeout(timer); signal?.removeEventListener("abort", stop); };
+    if (signal?.aborted) stop();
+  });
+  return { stopped, release };
+}
+
+/**
+ * The body as text, or null when it is larger than the transport ceiling, not UTF-8, or `stopped` settled
+ * first. A body read no further is cancelled without waiting for its source to settle the cancellation,
+ * which it may never do; a read still pending then ends with the cancellation and is no longer looked at.
+ */
+async function boundedText(response: Response, stopped?: Stop): Promise<string | null> {
+  const body = response.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const abandon = () => { void reader.cancel().catch(() => undefined); return null; };
+  for (;;) {
+    // Racing attaches a handler to the read, so a read that fails after the race is lost never goes unhandled.
+    const next = stopped ? await Promise.race([reader.read(), stopped]) : await reader.read();
+    if (next === STOPPED) return abandon();
+    const { done, value } = next;
+    if (done) break;
+    if (!ArrayBuffer.isView(value)) return abandon();
+    size += value.byteLength;
+    if (size > MAX_RESPONSE_BYTES) return abandon();
+    chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try {
+    // A byte-order mark is kept, so JSON.parse refuses it like any other stray character.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch { return null; }
+}
+
+/**
+ * The body as parsed JSON, or `undefined` when it is not JSON of an acceptable
+ * size and type. A body that breaks off is a transport failure, except under a
+ * 401: the status alone is the controller's refusal, so its body is treated as
+ * malformed and nothing of what arrived is read. The same holds for a 401 body
+ * that is not complete when its budget runs out. Cancellation, also while a
+ * 401 body is awaited, rejects with the signal's reason.
+ */
+async function jsonBody(response: Response, signal: AbortSignal | undefined): Promise<unknown> {
+  // Only a 401 is bounded in time: every other answer keeps the transport's own behaviour.
+  const deadline = response.status === 401 ? refusalDeadline(signal) : null;
+  let raw: string | null;
+  try { raw = await boundedText(response, deadline?.stopped); } catch {
+    checkAborted(signal);
+    if (response.status === 401) return undefined;
+    throw localError("transport_failed");
+  } finally { deadline?.release(); }
+  checkAborted(signal);
+  if (raw === null || !JSON_TYPE.test(response.headers.get("Content-Type") ?? "")) return undefined;
+  try { return JSON.parse(raw) as unknown; } catch { return undefined; }
+}
+
+/** A JSON object (never an array) with exactly these keys. */
+function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw malformed();
+  const keys = Object.keys(value);
+  if (!required.every(key => keys.includes(key)) || keys.some(key => !required.includes(key) && !optional.includes(key))) throw malformed();
+  return value as Record<string, unknown>;
+}
+const has = (value: Record<string, unknown>, key: string) => Object.prototype.hasOwnProperty.call(value, key);
+
+/**
+ * The released error of a refusal, or null when the body is not one the
+ * controller can release for a read: the exact envelope and fields, closed
+ * vocabularies, the category's own status equal to the answer's, and no
+ * effect (reads report `null`).
+ */
+function releasedError(body: unknown, httpStatus: number): ProjectReadError | null {
+  try {
+    const error = exact(exact(body, ["error"]).error, ["category", "status", "reason", "retry", "effect"]);
+    const { category, status, reason, retry, effect } = error;
+    if (typeof category !== "string" || !(errorCategories as readonly string[]).includes(category)) return null;
+    if (category === "outcome_unknown" || effect !== null) return null;
+    if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
+    if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
+    if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
+    return new ProjectReadError(status, reason, category as ErrorCategory, retry as RetryDisposition);
+  } catch { return null; }
+}
+
+/** A refusal without a released error: only the answer's own status is used, never what its body claims. */
+function derivedError(status: number): ProjectReadError {
+  const category: ErrorCategory | null = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : status === 404 ? "not_found"
+    : status === 413 ? "payload_too_large" : status === 429 ? "rate_limited" : status >= 500 && status <= 599 ? "unavailable" : null;
+  const retry: RetryDisposition | null = category === "unauthenticated" ? "reauthenticate"
+    : category === "unavailable" || category === "rate_limited" ? "retry" : category === null ? null : "none";
+  return new ProjectReadError(Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : 0, "malformed_error", category, retry);
+}
+
+/** One POST of one read. Resolves with the parsed JSON of a 200 answer; never follows a redirect. */
+async function post(prepared: Prepared, operation: ProjectReadOperationId, input: object, signal: AbortSignal | undefined): Promise<unknown> {
+  checkAborted(signal);
+  let response: Response;
+  try {
+    response = await fetch(`/api/operations/${operation}`, {
+      method: "POST",
+      mode: "same-origin",
+      cache: "no-store",
+      // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
+      credentials: prepared.credentials,
+      redirect: "error",
+      // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
+      // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
+      // any Referer to the origin alone, never a path or query.
+      referrerPolicy: "strict-origin",
+      headers: { ...prepared.headers },
+      body: JSON.stringify(input),
+      signal,
+    });
+  } catch {
+    checkAborted(signal);
+    throw localError("transport_failed");
+  }
+  checkAborted(signal);
+  const redirect = response.redirected || response.type === "opaqueredirect" || (response.status >= 300 && response.status <= 399);
+  if (redirect || response.type === "opaque" || response.type === "error" || (response.ok && response.status !== 200)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw localError(redirect ? "redirected" : "malformed_response");
+  }
+  const body = await jsonBody(response, signal);
+  if (response.status !== 200) throw releasedError(body, response.status) ?? derivedError(response.status);
+  return body === undefined ? fail() : body;
+}
+
+// Field validators. Each returns a fresh value or throws `malformed_response`.
+const text = (value: unknown): string => (typeof value === "string" ? value : fail());
+const nonEmpty = (value: unknown): string => { const result = text(value); if (!result) throw malformed(); return result; };
+const nullableText = (value: unknown): string | null => (value === null ? null : text(value));
+const bool = (value: unknown): boolean => { if (typeof value !== "boolean") throw malformed(); return value; };
+const array = (value: unknown, max: number): unknown[] => { if (!Array.isArray(value) || value.length > max) throw malformed(); return value; };
+const branded = <T>(parse: (value: unknown) => T, value: unknown): T => { try { return parse(value); } catch { throw malformed(); } };
+const projectIdOf = (value: unknown) => branded(parseProjectId, value);
+const registrationIdOf = (value: unknown) => branded(parseRegistrationId, value);
+const accountIdOf = (value: unknown) => branded(parseAccountId, value);
+const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): T => {
+  if (typeof value !== "string" || !(allowed as readonly string[]).includes(value)) throw malformed();
+  return value as T;
+};
+const canonicalInstant = (value: unknown): string => {
+  const raw = text(value);
+  const time = Date.parse(raw);
+  if (!CANONICAL_INSTANT.test(raw) || !Number.isFinite(time) || new Date(time).toISOString() !== raw) throw malformed();
+  return raw;
+};
+const instant = (value: unknown): string => { const raw = nonEmpty(value); if (!Number.isFinite(Date.parse(raw))) throw malformed(); return raw; };
+const port = (value: unknown): number => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 65_535) throw malformed();
+  return value;
+};
+
+/** Distinct members of a closed list, in the list's order (as the controller filters it). */
+function ordered<T extends string>(value: unknown, allowed: readonly T[]): T[] {
+  const items = array(value, allowed.length).map(item => oneOf(item, allowed));
+  items.forEach((item, index) => { if (index > 0 && allowed.indexOf(items[index - 1]!) >= allowed.indexOf(item)) throw malformed(); });
+  return items;
+}
+/** Strictly ascending by code unit, as the controller sorts IDs: no duplicate, no reordering. */
+function ascending(keys: readonly string[]): void {
+  keys.forEach((key, index) => { if (index > 0 && !(keys[index - 1]! < key)) throw malformed(); });
+}
+/** The registration bound: a truncated list is always a full one. */
+function registrationBound(registrations: readonly unknown[], truncated: boolean): void {
+  if (truncated && registrations.length !== MAX_PROJECT_REGISTRATIONS) throw malformed();
+}
+
+// session.describe ---------------------------------------------------------
+
+const DESCRIPTION_KEYS = ["actor", "mode", "listener", "fullAuthority", "installationPermissions", "projects", "projectsTruncated", "freshLogin"];
+
+function parseDescription(value: unknown, expected: Expected): SessionDescription {
+  const body = exact(value, DESCRIPTION_KEYS);
+  const actor = exact(body.actor, ["kind", "accountId"]);
+  // The browser reaches the API listener only; the credential decides mode, actor and authority.
+  if (body.listener !== "api" || body.mode !== expected.mode || actor.kind !== expected.actor || body.fullAuthority !== expected.fullAuthority) throw mismatched();
+  const accountId = expected.actor === "installation" ? (actor.accountId === null ? null : fail(mismatched())) : accountIdOf(actor.accountId);
+  const installation = ordered<InstallationPermission>(body.installationPermissions, contractInstallationPermissions);
+  // Full authority holds every installation permission; an agent can never hold the installation role.
+  if (expected.fullAuthority && installation.length !== contractInstallationPermissions.length) throw mismatched();
+  if (expected.actor === "agent" && installation.length) throw mismatched();
+  const projects = array(body.projects, MAX_DESCRIBED_PROJECTS).map(entry => {
+    const project = exact(entry, ["projectId", "permissions"]);
+    const permissions = ordered<ProjectPermission>(project.permissions, contractProjectPermissions);
+    if (expected.fullAuthority && permissions.length !== contractProjectPermissions.length) throw mismatched();
+    return { projectId: projectIdOf(project.projectId), permissions };
+  });
+  ascending(projects.map(project => project.projectId));
+  const fresh = exact(body.freshLogin, ["state", "validUntil"]);
+  const state = oneOf<FreshLoginState>(fresh.state, ["exempt", "satisfied", "stale", "unavailable"]);
+  const allowed: readonly FreshLoginState[] = expected.fullAuthority ? ["exempt"] : expected.actor === "agent" ? ["unavailable"] : ["satisfied", "stale"];
+  if (!allowed.includes(state)) throw mismatched();
+  const validUntil = state === "satisfied" ? canonicalInstant(fresh.validUntil) : fresh.validUntil === null ? null : fail();
+  return {
+    actor: { kind: expected.actor, accountId }, mode: expected.mode, listener: "api", fullAuthority: expected.fullAuthority,
+    installationPermissions: installation, projects, projectsTruncated: bool(body.projectsTruncated), freshLogin: { state, validUntil },
+  };
+}
+
+/** The caller's current authority on the API listener: a hint for the dashboard, never an authorization decision. */
+export async function describeSession(credential: ProjectReadCredential, signal?: AbortSignal): Promise<SessionDescription> {
+  const prepared = prepare(credential);
+  return parseDescription(await post(prepared, "session.describe", {}, signal), prepared.expected);
+}
+
+// Registrations ------------------------------------------------------------
+
+const SUMMARY_KEYS = ["registrationId", "name", "port", "phase", "worktreePath", "claim"];
+
+function parseSummary(value: unknown, extra: readonly string[] = [], optional: readonly string[] = []): { summary: RegistrationSummary; raw: Record<string, unknown> } {
+  const raw = exact(value, [...SUMMARY_KEYS, ...extra], optional);
+  return {
+    raw,
+    summary: {
+      registrationId: registrationIdOf(raw.registrationId), name: text(raw.name), port: port(raw.port),
+      phase: oneOf(raw.phase, PHASES), worktreePath: nullableText(raw.worktreePath), claim: oneOf(raw.claim, CLAIMS),
+    },
+  };
+}
+
+function parseStatusRegistration(value: unknown, fullAuthority: boolean): RegistrationStatus {
+  const { summary, raw } = parseSummary(value, ["selectedWorktreePath", "startedAt", "managedServer"], ["launch", "claimHolder"]);
+  const detail: RegistrationStatus = {
+    ...summary, selectedWorktreePath: nullableText(raw.selectedWorktreePath),
+    startedAt: raw.startedAt === null ? null : instant(raw.startedAt), managedServer: bool(raw.managedServer),
+  };
+  // Full authority holds config:read and claims:manage everywhere, so its gated fields are always released.
+  if (has(raw, "launch")) {
+    const launch = exact(raw.launch, ["executable", "args"]);
+    detail.launch = { executable: text(launch.executable), args: array(launch.args, Number.MAX_SAFE_INTEGER).map(text) };
+  } else if (fullAuthority) throw mismatched();
+  // A holder is released only for an active claim.
+  if (has(raw, "claimHolder")) {
+    if (summary.claim === "none") throw malformed();
+    const holder = exact(raw.claimHolder, ["kind", "accountId"]);
+    detail.claimHolder = {
+      kind: oneOf<ClaimHolder["kind"]>(holder.kind, ["human", "agent"]), accountId: holder.accountId === null ? null : accountIdOf(holder.accountId),
+    };
+  } else if (fullAuthority && summary.claim !== "none") throw mismatched();
+  return detail;
+}
+
+// project.list ---------------------------------------------------------------
+
+const LIST_ITEM_KEYS = ["projectId", "name", "status", "registrations", "registrationsTruncated"];
+
+/** One validated page. `key` is the controller's stable item key (`p:<project>` or `r:<registration>`), by which pages are ordered. */
+function parseListPage(value: unknown, limit: number, fullAuthority: boolean): { items: { key: string; item: ProjectListItem }[]; nextCursor: string | null } {
+  const body = exact(value, ["items", "nextCursor"]);
+  const items = array(body.items, limit).map(entry => {
+    const raw = exact(entry, LIST_ITEM_KEYS);
+    const registrations = array(raw.registrations, MAX_PROJECT_REGISTRATIONS).map(registration => parseSummary(registration).summary);
+    ascending(registrations.map(registration => registration.registrationId));
+    const truncated = bool(raw.registrationsTruncated);
+    registrationBound(registrations, truncated);
+    const name = text(raw.name);
+    if (raw.projectId === null) {
+      // A parentless registration is released to full authority only, as its own item named after it.
+      if (!fullAuthority) throw mismatched();
+      if (raw.status !== null || registrations.length !== 1 || truncated || registrations[0]!.name !== name) throw malformed();
+      return { key: `r:${registrations[0]!.registrationId}`, item: { projectId: null, name, status: null, registrations, registrationsTruncated: false } };
+    }
+    const id = projectIdOf(raw.projectId);
+    return { key: `p:${id}`, item: { projectId: id, name, status: oneOf(raw.status, ["active", "archived"] as const), registrations, registrationsTruncated: truncated } };
+  });
+  const cursor = body.nextCursor;
+  if (cursor === null) return { items, nextCursor: null };
+  // A cursor follows only a full page; the controller accepts nothing longer back.
+  if (typeof cursor !== "string" || cursor.length < 1 || cursor.length > MAX_CURSOR_LENGTH || items.length !== limit) throw malformed();
+  return { items, nextCursor: cursor };
+}
+
+/**
+ * Every project the credential may read, and for full authority every
+ * parentless registration, across all pages. Pages must arrive in the
+ * controller's key order without a repeated item, registration or cursor, and
+ * within the catalogue's bounds; a page the transport refuses as too large is
+ * asked for again, at the same cursor, with half the page size.
+ */
+export async function listAllProjects(credential: ProjectReadCredential, signal?: AbortSignal): Promise<ProjectListItem[]> {
+  const prepared = prepare(credential);
+  const result: ProjectListItem[] = [];
+  const cursors = new Set<string>();
+  const registrations = new Set<string>();
+  let previous: string | null = null, projects = 0, cursor: string | null = null, limit = MAX_PAGE_SIZE;
+  for (let requests = 0; ; requests++) {
+    if (requests >= MAX_LIST_REQUESTS) throw localError("too_many_pages");
+    let answer: unknown;
+    try {
+      answer = await post(prepared, "project.list", cursor === null ? { limit } : { limit, cursor }, signal);
+    } catch (error) {
+      if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
+        limit = Math.max(1, Math.floor(limit / 2));
+        continue;
+      }
+      throw error;
+    }
+    const page = parseListPage(answer, limit, prepared.expected.fullAuthority);
+    for (const { key, item } of page.items) {
+      if (previous !== null && !(previous < key)) throw malformed();
+      previous = key;
+      if (item.projectId !== null && ++projects > MAX_CATALOG_PROJECTS) throw localError("too_many_projects");
+      for (const registration of item.registrations) {
+        if (registrations.has(registration.registrationId)) throw malformed();
+        registrations.add(registration.registrationId);
+      }
+      if (registrations.size > MAX_CATALOG_REGISTRATIONS || result.length >= MAX_LIST_ITEMS) throw localError("too_many_projects");
+      result.push(item);
+    }
+    if (page.nextCursor === null) return result;
+    if (cursors.has(page.nextCursor)) throw malformed();
+    cursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+}
+
+// project.status -------------------------------------------------------------
+
+const STATUS_KEYS = ["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated"];
+
+function requestedProject(value: string): ProjectId {
+  try { return parseProjectId(value); } catch { throw localError("invalid_project_id"); }
+}
+
+function parseStatus(value: unknown, requested: ProjectId, fullAuthority: boolean): ProjectStatusDetail {
+  const body = exact(value, STATUS_KEYS);
+  if (projectIdOf(body.projectId) !== requested) throw mismatched();
+  if (body.compact !== false) throw mismatched();
+  const revision = body.revision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) throw malformed();
+  const writable = bool(body.writable);
+  // Full authority holds knowledge:write everywhere.
+  if (fullAuthority && !writable) throw mismatched();
+  const registrations = array(body.registrations, MAX_PROJECT_REGISTRATIONS).map(entry => parseStatusRegistration(entry, fullAuthority));
+  ascending(registrations.map(registration => registration.registrationId));
+  const truncated = bool(body.registrationsTruncated);
+  registrationBound(registrations, truncated);
+  return {
+    projectId: requested, name: text(body.name), status: oneOf(body.status, ["active", "archived"] as const), revision, writable,
+    compact: false, registrations, registrationsTruncated: truncated,
+  };
+}
+
+/** The detailed status of one project; never compact. */
+export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal): Promise<ProjectStatusDetail> {
+  const prepared = prepare(credential);
+  const requested = requestedProject(projectId);
+  return parseStatus(await post(prepared, "project.status", { projectId: requested, compact: false }, signal), requested, prepared.expected.fullAuthority);
+}
+
+// project.worktrees ----------------------------------------------------------
+
+const WORKTREE_KEYS = ["path", "branch", "head", "shortHead", "detached", "locked", "prunable", "dirty"];
+
+function parseWorktree(value: unknown): DiscoveredWorktree {
+  const raw = exact(value, WORKTREE_KEYS);
+  const head = nonEmpty(raw.head), shortHead = nonEmpty(raw.shortHead);
+  if (!head.startsWith(shortHead)) throw malformed();
+  return {
+    path: nonEmpty(raw.path), branch: nullableText(raw.branch), head, shortHead, detached: bool(raw.detached), locked: bool(raw.locked),
+    prunable: bool(raw.prunable), dirty: raw.dirty === null ? null : bool(raw.dirty),
+  };
+}
+
+function parseWorktrees(value: unknown, requested: ProjectId): ProjectWorktreesResult {
+  const body = exact(value, ["projectId", "registrations", "registrationsTruncated"]);
+  if (projectIdOf(body.projectId) !== requested) throw mismatched();
+  let released = 0;
+  const registrations = array(body.registrations, MAX_PROJECT_REGISTRATIONS).map((entry): RegistrationWorktrees => {
+    const raw = exact(entry, ["registrationId", "discovery", "worktrees", "worktreesTruncated"]);
+    const discovery = oneOf(raw.discovery, ["complete", "partial", "unavailable"] as const);
+    const worktrees = array(raw.worktrees, MAX_PROJECT_WORKTREES).map(parseWorktree);
+    const truncated = bool(raw.worktreesTruncated);
+    // Nothing about a failed listing is released; a complete one has every status.
+    if (discovery === "unavailable" && (worktrees.length || truncated)) throw malformed();
+    if (discovery === "complete" && worktrees.some(tree => tree.dirty === null)) throw malformed();
+    ascending([...worktrees.map(tree => tree.path)].sort());
+    released += worktrees.length;
+    if (released > MAX_PROJECT_WORKTREES) throw malformed();
+    return { registrationId: registrationIdOf(raw.registrationId), discovery, worktrees, worktreesTruncated: truncated };
+  });
+  ascending(registrations.map(registration => registration.registrationId));
+  const truncated = bool(body.registrationsTruncated);
+  registrationBound(registrations, truncated);
+  return { projectId: requested, registrations, registrationsTruncated: truncated };
+}
+
+/** The discovered worktrees of one project's registrations; every call discovers. */
+export async function projectWorktrees(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal): Promise<ProjectWorktreesResult> {
+  const prepared = prepare(credential);
+  const requested = requestedProject(projectId);
+  return parseWorktrees(await post(prepared, "project.worktrees", { projectId: requested }, signal), requested);
+}

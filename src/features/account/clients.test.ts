@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AccountApiError, authStatus, getSession, isSessionLoss, parseBrowserSession, signIn, signOut } from "./account-client";
-import { isRuntimeSessionLoss, RuntimeApiError, runtimeMutate, runtimeRead } from "./runtime-client";
+import * as runtimeClient from "./runtime-client";
+
+const { isRuntimeSessionLoss, RuntimeApiError, runtimeMutate, testPresets } = runtimeClient;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -102,14 +104,18 @@ describe("account client", () => {
 });
 
 describe("runtime client", () => {
-  it("posts the read operation to the cookie route", async () => {
-    const stub = stubFetch(jsonResponse(200, { operation: "list-projects", projects: [] }));
-    await expect(runtimeRead({ operation: "list-projects" })).resolves.toEqual({ operation: "list-projects", projects: [] });
+  it("no longer offers the retired runtime read; project reads use the operations client", () => {
+    expect("runtimeRead" in runtimeClient).toBe(false);
+  });
+
+  it("posts a mutation to its cookie route", async () => {
+    const stub = stubFetch(jsonResponse(200, { operation: "stop", receipt: { outcome: "completed" } }));
+    await runtimeMutate({ operation: "stop", projectId: "p", reservationId: "r", idempotencyKey: "k" });
     const [path, init] = stub.mock.calls[0] as [string, RequestInit];
-    expect(path).toBe("/api/runtime/read");
+    expect(path).toBe("/api/runtime/mutate");
     expect(init.credentials).toBe("same-origin");
     expect(init.headers).toEqual({ "Content-Type": "application/json" });
-    expect(JSON.parse(String(init.body))).toEqual({ operation: "list-projects" });
+    expect(JSON.parse(String(init.body))).toEqual({ operation: "stop", projectId: "p", reservationId: "r", idempotencyKey: "k" });
   });
 
   it("maps denial codes without reinterpreting them", async () => {
@@ -122,8 +128,9 @@ describe("runtime client", () => {
   });
 
   it("treats a 401 as session loss", async () => {
-    stubFetch(jsonResponse(401, { code: "invalid_credential", error: "denied" }));
-    const cause = await runtimeRead({ operation: "list-projects" }).catch(error => error);
+    const stub = stubFetch(jsonResponse(401, { code: "invalid_credential", error: "denied" }));
+    const cause = await testPresets("p").catch(error => error);
+    expect((stub.mock.calls[0] as [string])[0]).toBe("/api/runtime/tests");
     expect(isRuntimeSessionLoss(cause)).toBe(true);
   });
 });

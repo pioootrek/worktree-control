@@ -6,6 +6,27 @@ import type { BackupOverview, BackupOperation, RestoreOperation, RestorePreview 
 import type { TestRun, ControllerDashboardResponse } from "../../src/shared/contracts";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
+/**
+ * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
+ * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
+ * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not, so
+ * a scoped token is checked on the Knowledge route, which tells a live credential (200) from an invalid one (401);
+ * it carries that token in both of the fixture's credential headers and nothing else.
+ */
+const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
+const knowledgeProjects = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "projects", input: {} }) });
+const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
+const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
+const scopedRefused = { status: 401, body: { code: "invalid_credential" } };
+/** Both removed routes are a 404 before authentication, whatever credential the exact headers carry: no old DTO, no fallback. */
+async function expectRetiredClientRoutes(f: ControllerFixture, headers: Record<string, string>, label: string): Promise<void> {
+  const probes = [["/api/identity", { method: "GET" }], ["/api/runtime/read", { method: "POST", body: JSON.stringify({ operation: "list-projects" }) }]] as const;
+  for (const [path, init] of probes) {
+    const result = await f.requestResult<Record<string, unknown>>(path, { ...init, headers });
+    expect(result, `${label}: ${path}`).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
+  }
+}
+
 describe("operational backups in the packaged controller", () => {
   let fixture: ControllerFixture | undefined;
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
@@ -47,7 +68,9 @@ describe("operational backups in the packaged controller", () => {
     fixture = await startControllerFixture(1, [], { backups: true, agents: 1, agentTokenLabels: ["restore fixture"] });
     const f = fixture, project = f.projects[0]!, [principalId] = f.agentPrincipalIds, scopedCredential = f.agentTokens[0]!;
     expect(scopedCredential.principalId).toBe(principalId);
-    expect((await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${scopedCredential.token}`, "x-worktree-control-token": scopedCredential.token } })).status).toBe(200);
+    // Positive controls before the copy: the live scoped token and the installation token that will be restored.
+    expect(await knowledgeProjects(f, scopedCredential.token)).toMatchObject({ status: 200, body: { items: [] } });
+    expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     const key = "live-copy";
     const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: key }) });
     const complete = await waitFor(async () => {
@@ -74,14 +97,20 @@ describe("operational backups in the packaged controller", () => {
     await f.recoverRestore();
     const restored=JSON.parse(await readFile(join(f.paths.data,"state.sqlite3.backup-operations","handoff.json"),"utf8")).payload as RestoreOperation;
     expect(restored).toMatchObject({operationId:accepted.operationId,state:"verified"});
-    expect((await f.requestResult("/api/identity",{headers:{Authorization:`Bearer ${previousToken}`,"x-worktree-control-token":previousToken}})).status).toBe(401);
+    expect(f.installationToken).not.toBe(previousToken);
+    expect(await describeSession(f, previousToken)).toMatchObject(installationRefused);
+    expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
     expect((await f.testEvents(project)).some(event => event.event === "cancel")).toBe(true);
     expect(run.id).toBeTruthy();
     const dashboard = await f.request<ControllerDashboardResponse>("/api/dashboard");
     expect(dashboard.capacity.enabled).toBe(false);
     expect(dashboard.projects[0]?.runtime.phase).toBe("stopped");
-    const scoped = await f.requestResult("/api/identity", { headers: { Authorization: `Bearer ${scopedCredential.token}`, "x-worktree-control-token": scopedCredential.token } }); expect(scoped.status).toBe(401);
+    expect(await knowledgeProjects(f, scopedCredential.token)).toMatchObject(scopedRefused);
+    // The removed routes answer the same 404 to the fresh, the stale and the revoked scoped credential alike.
+    await expectRetiredClientRoutes(f, { "x-worktree-control-token": f.installationToken }, "fresh installation token");
+    await expectRetiredClientRoutes(f, { "x-worktree-control-token": previousToken }, "pre-restore installation token");
+    await expectRetiredClientRoutes(f, { Authorization: `Bearer ${scopedCredential.token}`, "x-worktree-control-token": scopedCredential.token }, "revoked scoped token");
     const policy = await f.request<BackupOverview>("/api/backups"); expect(policy.policy.uiActions).toEqual(["create", "restore"]); expect(policy.policy.intervalSeconds).toBeNull();
     await f.request("/api/settings/capacity", { method: "POST", body: JSON.stringify({ enabled: true, limit: 2 }) });
     const repeated=await f.requestResult("/api/backups",{method:"POST",headers:{Authorization:`Bearer ${previousToken}`,"x-worktree-control-token":previousToken},body:JSON.stringify(input)});expect(repeated.status).toBe(403);expect(repeated.body).toMatchObject({code:"backup_forbidden"});
@@ -90,13 +119,16 @@ describe("operational backups in the packaged controller", () => {
   });
   it("fences an offline CLI restore before listeners and resumes only through protected CLI with a fresh token",async()=>{
     fixture=await startControllerFixture(0,[],{backups:true});const f=fixture,old=f.installationToken;
+    expect(await describeSession(f,old)).toMatchObject(installationDescribed);
     const copy=JSON.parse(await f.cli(["backup","now","--idempotency-key","offline-copy"])) as BackupOperation;
     await waitFor(async()=>{const result=JSON.parse(await f.cli(["backup","status","--idempotency-key","offline-copy"])) as BackupOperation;return result.state==="succeeded"?true:null;},10000,()=>"Offline fixture backup did not finish.");
     await f.stop();
     await f.cli(["backup","restore",join(f.paths.base,"backups",copy.backupId),"--idempotency-key","offline-restore"]);
     await expect(f.restart()).rejects.toThrow(/security_fence_recovery_required/);
     await f.recoverRestore();
-    expect((await f.requestResult("/api/identity",{headers:{Authorization:`Bearer ${old}`,"x-worktree-control-token":old}})).status).toBe(401);
+    expect(f.installationToken).not.toBe(old);
+    expect(await describeSession(f,old)).toMatchObject(installationRefused);
+    expect(await describeSession(f,f.installationToken)).toMatchObject(installationDescribed);
     expect((await f.requestResult("/api/dashboard")).status).toBe(200);
   });
   it("defaults to disabled operations and refuses project authority and service-policy mutation", async () => {

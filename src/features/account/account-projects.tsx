@@ -1,0 +1,496 @@
+"use client";
+
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, LoaderCircle, RefreshCw } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { useI18n } from "@/i18n/provider";
+import type { TranslationKey } from "@/i18n/messages";
+import {
+  listAllProjects, ProjectReadError, projectStatus, projectWorktrees,
+  type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
+  type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
+} from "@/features/projects/project-reads-client";
+
+/**
+ * The account-mode Projects tab: a read-only view of the shared project reads
+ * (`project.list`, `project.status`, `project.worktrees`) on the session
+ * cookie. Nothing here grants, infers or offers an action: the reads carry no
+ * actions, and claims, runtime control, tests and configuration are not
+ * available to accounts on this surface yet.
+ *
+ * Polling is bounded: the list every 30 s and the selected project's status
+ * every 10 s, only while the page is visible, and never a second read of the
+ * same kind while one is in flight (a request made meanwhile runs once after
+ * it). Worktrees are discovered only when asked, one discovery at a time.
+ *
+ * A 401 on any read ends the session. A 403 or 404 on the selected project
+ * clears what was shown for it and refreshes the list once; the next status
+ * poll is the only retry, so a lasting refusal never loops. A read asked
+ * before that loss shows nothing when it answers, whatever it says; only its
+ * 401 still ends the session. Every read belongs to the mounted view: leaving
+ * a project, the tab or the session aborts it, so no answer can land in a
+ * later view or session. Nothing is stored.
+ *
+ * Discovered worktrees belong to the registrations the status showed when
+ * they were found. A status that shows other registrations drops them for
+ * good, even if a later status shows the first ones again, and so does a
+ * discovery that was running while it arrived: only a new request shows
+ * worktrees again.
+ */
+
+const SESSION = { kind: "session" } as const;
+const LIST_POLL_MS = 30_000;
+const STATUS_POLL_MS = 10_000;
+
+/** What a failed read means to this view. */
+type Failure = "session" | "access" | "changed" | "busy" | "rateLimited" | "unavailable" | "failed";
+type Outcome<T> = { ok: true; value: T } | { ok: false; failure: Failure };
+type VisibleProject = ProjectListItem & { projectId: ProjectId };
+
+function failureOf(error: unknown): Failure {
+  if (!(error instanceof ProjectReadError)) return "failed";
+  if (error.status === 401) return "session";
+  if (error.status === 403 || error.status === 404) return "access";
+  if (error.reason === "resource_changed") return "changed";
+  if (error.category === "busy") return "busy";
+  if (error.category === "rate_limited") return "rateLimited";
+  if (error.category === "unavailable" || error.status >= 500) return "unavailable";
+  return "failed";
+}
+
+/** The reason a failure adds to what failed; a plain failure adds none. */
+const FAILURE_REASONS: Record<Exclude<Failure, "failed">, TranslationKey> = {
+  session: "account.sessionLost",
+  access: "account.denied",
+  changed: "accountProjects.changed",
+  busy: "accountProjects.busy",
+  rateLimited: "account.rateLimited",
+  unavailable: "account.unavailable",
+};
+
+/** What failed, then why when that is known. */
+function describeFailure(t: (key: TranslationKey) => string, what: TranslationKey, failure: Failure): string {
+  return failure === "failed" ? t(what) : `${t(what)} ${t(FAILURE_REASONS[failure])}`;
+}
+
+/**
+ * Reads owned by one mounted view. Unmounting aborts every read in flight and
+ * resolves it as null, as is an answer that arrives after the abort.
+ */
+function useOwnedReads() {
+  const owned = useRef<Set<AbortController> | null>(null);
+  useEffect(() => {
+    const live = new Set<AbortController>();
+    owned.current = live;
+    return () => {
+      owned.current = null;
+      for (const controller of live) controller.abort();
+    };
+  }, []);
+  return useCallback(async <T,>(read: (signal: AbortSignal) => Promise<T>): Promise<Outcome<T> | null> => {
+    const live = owned.current;
+    if (!live) return null;
+    const controller = new AbortController();
+    live.add(controller);
+    try {
+      const value = await read(controller.signal);
+      return controller.signal.aborted ? null : { ok: true, value };
+    } catch (error) {
+      return controller.signal.aborted ? null : { ok: false, failure: failureOf(error) };
+    } finally {
+      live.delete(controller);
+    }
+  }, []);
+}
+
+/**
+ * One read of a kind at a time. A request made while one runs is kept as a
+ * single follow-up, so a refresh after a change is never lost and never
+ * doubles a read already in flight.
+ */
+function useCoalesced(run: () => Promise<void>) {
+  const state = useRef({ running: false, again: false });
+  return useCallback(async () => {
+    const current = state.current;
+    if (current.running) { current.again = true; return; }
+    current.running = true;
+    try {
+      do {
+        current.again = false;
+        await run();
+      } while (current.again);
+    } finally {
+      current.running = false;
+    }
+  }, [run]);
+}
+
+interface ListView {
+  projects: VisibleProject[] | null;
+  selection: ProjectId | null;
+  /** Name of a selected project a refresh no longer listed. */
+  removed: string | null;
+}
+
+export function AccountProjects({ onSessionLost }: { onSessionLost: () => void }) {
+  const { t } = useI18n();
+  const read = useOwnedReads();
+  const [view, setView] = useState<ListView>({ projects: null, selection: null, removed: null });
+  const [listFailure, setListFailure] = useState<Failure | null>(null);
+  const [refreshes, setRefreshes] = useState(0);
+
+  const readList = useCallback(async () => {
+    const outcome = await read(signal => listAllProjects(SESSION, signal));
+    if (!outcome) return;
+    if (!outcome.ok) {
+      if (outcome.failure === "session") onSessionLost();
+      else setListFailure(outcome.failure);
+      return;
+    }
+    // A session never receives a parentless registration; the client refuses one.
+    const projects = outcome.value.filter((item): item is VisibleProject => item.projectId !== null);
+    setListFailure(null);
+    setView(current => {
+      const selected = current.projects?.find(project => project.projectId === current.selection) ?? null;
+      const kept = selected !== null && projects.some(project => project.projectId === selected.projectId);
+      return {
+        projects,
+        selection: kept ? selected.projectId : projects[0]?.projectId ?? null,
+        removed: selected !== null && !kept ? selected.name : current.removed,
+      };
+    });
+  }, [onSessionLost, read]);
+  const loadList = useCoalesced(readList);
+  const refreshVisibility = useCallback(() => { void loadList(); }, [loadList]);
+
+  useEffect(() => {
+    void loadList();
+    const timer = window.setInterval(() => { if (!document.hidden) void loadList(); }, LIST_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [loadList]);
+
+  const refresh = () => {
+    void loadList();
+    setRefreshes(count => count + 1);
+  };
+  const select = (projectId: string) => {
+    setView(current => {
+      const next = current.projects?.find(project => project.projectId === projectId);
+      return next ? { ...current, selection: next.projectId, removed: null } : current;
+    });
+  };
+
+  const { projects, removed } = view;
+  if (projects === null) {
+    if (listFailure) {
+      return (
+        <div className="grid gap-3">
+          <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{describeFailure(t, "accountProjects.listFailed", listFailure)}</AlertDescription></Alert>
+          <Button variant="outline" className="w-fit" onClick={refresh}><RefreshCw aria-hidden className="size-4" />{t("account.retry")}</Button>
+        </div>
+      );
+    }
+    return (
+      <p role="status" className="py-16 text-muted-foreground">
+        <LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("accountProjects.loading")}
+      </p>
+    );
+  }
+
+  const selected = projects.find(project => project.projectId === view.selection) ?? projects[0] ?? null;
+  return (
+    <div className="grid min-w-0 gap-5" data-account-projects>
+      <div className="flex flex-wrap items-end gap-3">
+        {selected && (
+          <div className="w-full min-w-0 space-y-1.5 sm:w-80">
+            <Label htmlFor="account-project">{t("account.projects")}</Label>
+            <select id="account-project" className="h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 text-sm"
+              value={selected.projectId} onChange={event => select(event.target.value)}>
+              {projects.map(project => (
+                <option key={project.projectId} value={project.projectId}>
+                  {project.status === "archived" ? t("accountProjects.archivedOption", { name: project.name }) : project.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        <Button variant="outline" className="h-9" onClick={refresh}><RefreshCw aria-hidden className="size-4" />{t("accountProjects.refresh")}</Button>
+      </div>
+      {removed && <p role="status" className="text-sm" data-project-removed>{t("accountProjects.removed", { name: removed })}</p>}
+      {listFailure && (
+        <Alert variant="destructive">
+          <AlertTriangle aria-hidden />
+          <AlertDescription>{describeFailure(t, "accountProjects.listFailed", listFailure)} {t("accountProjects.stale")}</AlertDescription>
+        </Alert>
+      )}
+      <p className="text-sm text-muted-foreground">{t("accountProjects.readOnly")}</p>
+      {selected
+        ? <ProjectDetail key={selected.projectId} project={selected} refreshes={refreshes} onAccessLost={refreshVisibility} onSessionLost={onSessionLost} />
+        : <p className="py-10 text-muted-foreground">{t("account.noProjects")}</p>}
+    </div>
+  );
+}
+
+interface Discovery {
+  result: ProjectWorktreesResult | null;
+  failure: Failure | null;
+  loading: boolean;
+}
+const NO_DISCOVERY: Discovery = { result: null, failure: null, loading: false };
+
+/** The registrations an answer describes, in order, as one comparable value. */
+function registrationsOf(answer: ProjectStatusDetail | ProjectWorktreesResult): string {
+  return JSON.stringify(answer.registrations.map(entry => entry.registrationId));
+}
+
+function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
+  project: VisibleProject;
+  /** Incremented by the panel's manual refresh. */
+  refreshes: number;
+  /** The project became unreadable: the panel refreshes its list once. */
+  onAccessLost: () => void;
+  onSessionLost: () => void;
+}) {
+  const { t } = useI18n();
+  const read = useOwnedReads();
+  const headingId = useId();
+  const projectId = project.projectId;
+  const [status, setStatus] = useState<ProjectStatusDetail | null>(null);
+  const [statusFailure, setStatusFailure] = useState<Failure | null>(null);
+  const [accessLost, setAccessLost] = useState(false);
+  const [discovery, setDiscovery] = useState<Discovery>(NO_DISCOVERY);
+  const discovering = useRef(false);
+  /** Advanced by every access loss: a read that started before one never shows its answer. */
+  const accessEpoch = useRef(0);
+  /** The registrations of the last status shown, kept across an access loss. */
+  const shownRegistrations = useRef<string | null>(null);
+  /** Advanced whenever a status shows other registrations than the one before it (a remap or move). */
+  const registrationEpoch = useRef(0);
+
+  /** Clears everything shown for the project and lets the panel re-read what the account may see. */
+  const loseAccess = useCallback(() => {
+    accessEpoch.current += 1;
+    setStatus(null);
+    setStatusFailure(null);
+    // Hide the result immediately. A scan already in flight still owns the
+    // single discovery slot if access returns before that scan settles.
+    setDiscovery({ ...NO_DISCOVERY, loading: discovering.current });
+    setAccessLost(true);
+    onAccessLost();
+  }, [onAccessLost]);
+
+  const readStatus = useCallback(async () => {
+    const epoch = accessEpoch.current;
+    const outcome = await read(signal => projectStatus(SESSION, projectId, signal));
+    if (!outcome) return;
+    if (epoch !== accessEpoch.current) {
+      // Asked before access was lost: its answer, success or failure, predates the loss and shows nothing.
+      // Only a session loss still matters; a poll asked after the loss shows the project again.
+      if (!outcome.ok && outcome.failure === "session") onSessionLost();
+      return;
+    }
+    if (!outcome.ok) {
+      if (outcome.failure === "session") onSessionLost();
+      else if (outcome.failure === "access") loseAccess();
+      else setStatusFailure(outcome.failure);
+      return;
+    }
+    const registrations = registrationsOf(outcome.value);
+    if (shownRegistrations.current !== null && registrations !== shownRegistrations.current) {
+      registrationEpoch.current += 1;
+      // The worktrees shown were found for registrations that no longer stand: they never show again.
+      setDiscovery(current => (current.result ? { ...current, result: null, failure: "changed" } : current));
+    }
+    shownRegistrations.current = registrations;
+    setStatus(outcome.value);
+    setStatusFailure(null);
+    setAccessLost(false);
+  }, [loseAccess, onSessionLost, projectId, read]);
+  const loadStatus = useCoalesced(readStatus);
+
+  useEffect(() => {
+    void loadStatus();
+    const timer = window.setInterval(() => { if (!document.hidden) void loadStatus(); }, STATUS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [loadStatus]);
+  // A manual refresh made after this view mounted; the mount's own read covers earlier ones.
+  const handledRefreshes = useRef(refreshes);
+  useEffect(() => {
+    if (refreshes === handledRefreshes.current) return;
+    handledRefreshes.current = refreshes;
+    void loadStatus();
+  }, [loadStatus, refreshes]);
+
+  const loadWorktrees = async () => {
+    if (discovering.current) return;
+    discovering.current = true;
+    const epoch = accessEpoch.current;
+    const registrations = registrationEpoch.current;
+    setDiscovery(current => ({ ...current, failure: null, loading: true }));
+    const outcome = await read(signal => projectWorktrees(SESSION, projectId, signal));
+    discovering.current = false;
+    if (!outcome) return;
+    if (epoch !== accessEpoch.current) {
+      // Free the slot without displaying the pre-loss answer.
+      setDiscovery(NO_DISCOVERY);
+      if (!outcome.ok && outcome.failure === "session") onSessionLost();
+      return;
+    }
+    if (!outcome.ok) {
+      if (outcome.failure === "session") { onSessionLost(); return; }
+      if (outcome.failure === "access") { loseAccess(); return; }
+      setDiscovery({ result: null, failure: outcome.failure, loading: false });
+      // The registrations moved during discovery: show their current state.
+      if (outcome.failure === "changed") void loadStatus();
+      return;
+    }
+    // A remap was shown while discovery ran, or the answer describes other registrations than the status shows:
+    // its worktrees may belong to registrations that no longer stand, so it is never shown.
+    const mismatched = registrationsOf(outcome.value) !== shownRegistrations.current;
+    if (mismatched || registrations !== registrationEpoch.current) {
+      setDiscovery({ result: null, failure: "changed", loading: false });
+      // The discovery saw registrations the status does not show yet: read their current state, as after a conflict.
+      if (mismatched) void loadStatus();
+      return;
+    }
+    setDiscovery({ result: outcome.value, failure: null, loading: false });
+  };
+
+  const name = status?.name ?? project.name;
+  const archived = (status?.status ?? project.status) === "archived";
+  const worktrees = discovery.result;
+  const worktreesFailure = discovery.failure;
+
+  return (
+    <section aria-labelledby={headingId} className="grid min-w-0 gap-4 rounded-xl border border-border bg-card/30 p-4 sm:p-5" data-project-detail={projectId}>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 id={headingId} className="min-w-0 break-words text-lg font-semibold">{name}</h2>
+        {archived && <Badge variant="outline" data-project-archived>{t("accountProjects.archived")}</Badge>}
+      </div>
+      {accessLost && (
+        <Alert variant="destructive" data-project-access-lost>
+          <AlertTriangle aria-hidden /><AlertDescription>{t("accountProjects.accessLost")}</AlertDescription>
+        </Alert>
+      )}
+      {statusFailure && (
+        <Alert variant="destructive">
+          <AlertTriangle aria-hidden />
+          <AlertDescription>{describeFailure(t, "accountProjects.statusFailed", statusFailure)}{status ? ` ${t("accountProjects.stale")}` : ""}</AlertDescription>
+        </Alert>
+      )}
+      {!status && !accessLost && !statusFailure && (
+        <p role="status" className="text-sm text-muted-foreground">
+          <LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("accountProjects.statusLoading")}
+        </p>
+      )}
+      {status && (
+        <>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <Button variant="outline" onClick={() => void loadWorktrees()} disabled={discovery.loading} aria-busy={discovery.loading}>
+              {discovery.loading ? <LoaderCircle aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : <RefreshCw aria-hidden className="size-4" />}
+              {t("accountProjects.loadWorktrees")}
+            </Button>
+            <p className="min-w-0 text-xs text-muted-foreground">{t("accountProjects.worktreesHint")}</p>
+          </div>
+          {discovery.loading && <p role="status" className="text-sm text-muted-foreground">{t("accountProjects.worktreesLoading")}</p>}
+          {worktreesFailure && (
+            <Alert variant={worktreesFailure === "changed" || worktreesFailure === "busy" ? "warning" : "destructive"} data-worktrees-failure={worktreesFailure}>
+              <AlertTriangle aria-hidden />
+              <AlertDescription>{worktreesFailure === "changed" ? t("accountProjects.worktreesChanged") : describeFailure(t, "accountProjects.worktreesFailed", worktreesFailure)}</AlertDescription>
+            </Alert>
+          )}
+          {status.registrations.length === 0
+            ? <p className="text-sm text-muted-foreground" data-project-no-registrations>{t("accountProjects.noRegistrations")}</p>
+            : (
+              <ul className="grid min-w-0 gap-3" aria-label={t("accountProjects.registrations")}>
+                {status.registrations.map(registration => (
+                  <RegistrationItem key={registration.registrationId} registration={registration}
+                    worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null} />
+                ))}
+              </ul>
+            )}
+          {status.registrationsTruncated && (
+            <p className="text-sm text-muted-foreground" data-registrations-truncated>
+              {t("accountProjects.registrationsTruncated", { count: status.registrations.length })}
+            </p>
+          )}
+          {worktrees?.registrationsTruncated && (
+            <p className="text-sm text-muted-foreground" data-worktree-registrations-truncated>
+              {t("accountProjects.worktreeRegistrationsTruncated", { count: worktrees.registrations.length })}
+            </p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function RegistrationItem({ registration, worktrees }: { registration: RegistrationStatus | RegistrationSummary; worktrees: RegistrationWorktrees | null }) {
+  const { t, locale } = useI18n();
+  // The client asks for detail entries; a summary entry would simply show fewer fields.
+  const detail = "selectedWorktreePath" in registration ? registration : null;
+  const holder = detail?.claimHolder;
+  const claim = t(`accountProjects.claim.${registration.claim}`)
+    + (holder ? ` · ${t(`accountProjects.holder.${holder.kind}`)}${holder.accountId ? ` ${holder.accountId}` : ""}` : "");
+  const selectedPath = detail?.selectedWorktreePath ?? null;
+  const field = (label: string, value: string, mono = false) => (
+    <div className="min-w-0">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className={`min-w-0 break-all text-sm ${mono ? "font-mono" : ""}`}>{value}</dd>
+    </div>
+  );
+  return (
+    <li className="grid min-w-0 gap-3 rounded-lg border border-border p-3" data-project-registration={registration.registrationId}>
+      <h3 className="min-w-0 break-all font-medium">{registration.name}</h3>
+      <dl className="grid min-w-0 gap-x-4 gap-y-2 sm:grid-cols-2">
+        {field(t("accountProjects.phase"), t(`phase.${registration.phase}`))}
+        {field(t("accountProjects.port"), String(registration.port))}
+        {field(t("accountProjects.worktree"), registration.worktreePath ?? t("accountProjects.noWorktree"), registration.worktreePath !== null)}
+        {selectedPath !== null && selectedPath !== registration.worktreePath && field(t("accountProjects.selectedWorktree"), selectedPath, true)}
+        {field(t("accountProjects.claim"), claim)}
+        {detail?.startedAt && field(t("accountProjects.startedAt"), new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(detail.startedAt)))}
+      </dl>
+      {worktrees && <WorktreeList name={registration.name} entry={worktrees} />}
+    </li>
+  );
+}
+
+function WorktreeList({ name, entry }: { name: string; entry: RegistrationWorktrees }) {
+  const { t } = useI18n();
+  if (entry.discovery === "unavailable") {
+    return <p className="text-sm text-destructive" data-discovery="unavailable">{t("accountProjects.discoveryUnavailable")}</p>;
+  }
+  return (
+    <div className="grid min-w-0 gap-2" data-discovery={entry.discovery}>
+      {entry.discovery === "partial" && <p className="text-sm text-muted-foreground">{t("accountProjects.discoveryPartial")}</p>}
+      {entry.worktrees.length === 0
+        ? <p className="text-sm text-muted-foreground">{t("accountProjects.noWorktrees")}</p>
+        : (
+          <ul className="grid min-w-0 gap-2" aria-label={t("accountProjects.worktreesOf", { name })}>
+            {entry.worktrees.map(tree => <WorktreeItem key={tree.path} tree={tree} />)}
+          </ul>
+        )}
+      {entry.worktreesTruncated && <p className="text-sm text-muted-foreground" data-worktrees-truncated>{t("accountProjects.worktreesTruncated")}</p>}
+    </div>
+  );
+}
+
+function WorktreeItem({ tree }: { tree: DiscoveredWorktree }) {
+  const { t } = useI18n();
+  const dirty = tree.dirty === null ? "unknown" : tree.dirty ? "dirty" : "clean";
+  return (
+    <li className="grid min-w-0 gap-1 rounded-md bg-muted/40 px-3 py-2 text-sm" data-project-worktree={tree.path}>
+      <span className="min-w-0 break-all font-mono">{tree.path}</span>
+      <span className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <span className="break-all">{tree.branch ?? t("accountProjects.detached", { head: tree.shortHead })}</span>
+        <span className="font-mono">{tree.shortHead}</span>
+        <span data-worktree-dirty={dirty}>{t(`accountProjects.dirty.${dirty}`)}</span>
+        {tree.locked && <span>{t("accountProjects.locked")}</span>}
+        {tree.prunable && <span>{t("accountProjects.prunable")}</span>}
+      </span>
+    </li>
+  );
+}

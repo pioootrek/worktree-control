@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
 const importedBody = '{"documents":["implementation-plan.md"],"internalId":"manifest-only"}';
@@ -12,11 +12,10 @@ const memories = [
   { id: "empty-import", projectId: project.id, title: "Empty imported note", body: '{"source":"archive"}', category: "note", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "importer", createdAt: "2026-09-01", updatedAt: "2026-09-28", reading: { kind: "imported-note", bodyFormat: "metadata", summary: null } },
 ];
 
+// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
 async function mountReading(page: Page) {
-  await page.addInitScript(() => sessionStorage.setItem("worktree-control-knowledge-token", "reading-fixture"));
   const data = dashboardFixture(); data.projects = [];
-  const fixture = await mountDashboard(page, data);
-  await page.route("**/api/identity", route => route.fulfill({ json: { principal: { id: "owner", kind: "owner" }, credential: { kind: "owner_session" } } }));
+  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
   await page.route("**/api/knowledge", route => {
     const { operation, input } = route.request().postDataJSON();
     const empty = { items: [], nextOffset: null };

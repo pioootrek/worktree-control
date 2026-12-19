@@ -10,7 +10,7 @@ import { createControllerAuthentication } from "@/server/bootstrap/authenticatio
 import { listenAdminSocket } from "@/server/admin-socket";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
-import { AuthenticationService, loadAuthenticationProvider, ProviderRuntimeReadApplication, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
+import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
@@ -100,14 +100,15 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const service = new ControlService(store, git, processes, undefined, options.mutations ? commands as never : undefined, undefined, undefined,
     (options.verification || options.configuration) ? testCommands as unknown as ProjectTestCommandResolver : undefined, manager, undefined, undefined, undefined, composition.identity);
 
-  const app = new ProviderRuntimeReadApplication(store.admission, composition.identity, service);
   const admin = await listenAdminSocket(files.paths.adminSocketPath, body => composition.execute(body));
   const entry = join(files.root, "runtime-provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
   await composition.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
   const peer = `198.19.1.${peers++}`;
   // One binding: the composition returns its one adapter only for these same references, so `prepare` before and
-  // after `listen` reaches the same adapter, runtime and pinned configuration.
-  const binding = Object.freeze({ origin: ORIGIN, knowledge, runtimeReads: service, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+  // after `listen` reaches the same adapter, runtime and pinned configuration. No cookie runtime read route is bound:
+  // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts); the
+  // ControlService scoped reads stay reachable directly, inside admission, for the deferred membership APIs.
+  const binding = Object.freeze({ origin: ORIGIN, knowledge, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
   const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {
@@ -200,6 +201,6 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     await manager?.shutdown(); await admin.close(); await composition.dispose(); await store.closeAfterDrain(); lock.release();
   };
   const close = async () => { await detach(); files.remove(); };
-  return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, legacyBearer, agentActor,
+  return { ...files, store, composition, knowledge, service, load, a, b, human: principal.id, legacyBearer, agentActor,
     installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, provision, recover, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

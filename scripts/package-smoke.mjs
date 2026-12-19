@@ -361,11 +361,27 @@ async function main() {
   await run("git", ["-c", "user.name=Portable Smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", "add", "."], { cwd: fixture });
   await run("git", ["-c", "user.name=Portable Smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], { cwd: fixture });
   const common = ["--data-dir", data, "--state-dir", state];
+  // The registered projects come from the `projects list` read (project.list, D3-1e): lock-first, the private socket
+  // while a controller runs, otherwise the offline store. Its registrations carry no repository path; the fixture
+  // repository is discovered live through list_test_presets below.
+  const projectsList = async () => JSON.parse((await run(cliCommand, ["projects", "list", ...common], { cwd: root, env: runtimeEnv })).stdout);
+  // The legacy `project list` is removed without an alias: refused with the project usage on stderr, exit 1, no output.
+  const refuseRemovedProjectList = async (env) => {
+    let refused;
+    try { await exec(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
+    catch (error) { refused = error; }
+    check(refused?.code === 1 && refused.stdout === "" && refused.stderr.trim().startsWith("Available project commands:"), "The removed project list command was not refused.");
+  };
   await step("doctor", () => run(cliCommand, ["doctor", ...common], { cwd: root, env: runtimeEnv }));
   await step("offline-cli", async () => {
     await run(cliCommand, ["project", "add", fixture, "--name", "Portable fixture", "--port", String(fixturePort), "--preset", "node", ...common], { cwd: root, env: runtimeEnv });
-    const listed = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(listed.length === 1 && listed[0].repositoryPath === fixture && listed[0].port === fixturePort, "Offline CLI registration mismatch.");
+    // A fresh registration has no parent project: one project.list item with projectId null.
+    const listed = await projectsList();
+    const [item] = listed.items;
+    check(listed.items.length === 1 && listed.nextCursor === null && item.projectId === null && item.registrations.length === 1 && !item.registrationsTruncated
+      && item.registrations[0].name === "Portable fixture" && item.registrations[0].port === fixturePort && item.registrations[0].phase === "stopped",
+    "Offline CLI registration mismatch.");
+    await refuseRemovedProjectList(runtimeEnv);
   });
   // A fresh installation is created at schema 58 with a complete upgrade marker and no plan hash: nothing to upgrade.
   await step("fresh-schema-58-marker-complete", async () => {
@@ -373,7 +389,8 @@ async function main() {
     check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 58 && inspection.marker === "complete"
       && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 58 with a complete marker and no plan hash.");
   });
-  const project = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: runtimeEnv })).stdout)[0];
+  // The fixture is addressed by its registration ID on every later surface.
+  const project = { id: (await projectsList()).items[0].registrations[0].registrationId };
   // New installations run in token mode; the installation token authorizes every transport.
   const token = await step("installation-token", async () => {
     const generated = JSON.parse((await run(cliCommand, ["auth", "token", "generate", ...common], { cwd: root, env: runtimeEnv })).stdout);
@@ -456,8 +473,19 @@ async function main() {
   });
 
   await step("live-cli-forwarding", async () => {
-    const listed = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } })).stdout);
-    check(listed[0].id === project.id, "Live CLI did not forward to the singleton controller.");
+    // The controller holds the lock, so the read goes to its private socket; it needs no token.
+    const listed = await projectsList();
+    const registration = listed.items.flatMap(item => item.registrations).find(entry => entry.registrationId === project.id);
+    check(listed.items.length === 1 && registration?.name === "Portable fixture" && registration.port === fixturePort, "Live CLI did not forward to the singleton controller.");
+    // With a token that would reach the HTTP API, the removed command is still refused before any gateway.
+    await refuseRemovedProjectList({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token });
+    // The token-aware HTTP gateway stays exercised through doctor: in token mode a supplied token selects the
+    // controller's recorded local endpoint (/api/dashboard), not the private socket, and it sees the one registration.
+    const doctor = await run(cliCommand, ["doctor", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } });
+    const doctorLines = doctor.stdout.split("\n").map(line => line.trimEnd());
+    check(doctorLines.includes("OK  Application state (controller); registered projects: 1") && doctorLines.includes("Worktree Control is ready."),
+      `Installed doctor did not read one registered project from the running controller over HTTP: ${redact(doctor.stdout)}`);
+    check(!`${doctor.stdout}${doctor.stderr}`.includes(token) && !/wsi_/.test(`${doctor.stdout}${doctor.stderr}`), "Installed doctor output exposed the installation token.");
   });
 
   await step("installation-backup-verifier", async () => {
@@ -674,8 +702,8 @@ async function main() {
   check(!forcedCleanup, "Forced cleanup was required.");
   await step("project-removal", async () => {
     await run(cliCommand, ["project", "remove", project.id, ...common], { cwd: root, env: runtimeEnv });
-    const listed = JSON.parse((await run(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(listed.length === 0, "Installed CLI did not remove the fixture project.");
+    const listed = await projectsList();
+    check(listed.items.length === 0 && listed.nextCursor === null, "Installed CLI did not remove the fixture project.");
   });
 
   const oldArtifact = argument("--verification-old-artifact"), oldProvenance = argument("--verification-old-provenance");

@@ -8,8 +8,9 @@ import ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
 
 /**
- * Decision U: only the exact approved bootstrap importers may import the
- * module or its shared contract. Only session.describe is mounted.
+ * Decision U: only the exact approved importers below may import the module
+ * or its shared contract. The transports, CLI commands and compositions that
+ * mount operations are among them; nothing else reaches the module.
  *
  * Inventory: every source file under `src`, `packages`, `scripts` and `tests`,
  * without build or dependency trees, plus the root entry and configuration
@@ -57,7 +58,7 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
  * imports the module. Each entry covers both the module and the contract, so
- * the narrower D3-1a to D3-1d entries are also held to {@link NARROW_IMPORTERS}.
+ * the narrower D3-1a to D3-1e entries are also held to {@link NARROW_IMPORTERS}.
  */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
@@ -89,15 +90,20 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": "D3-1d production composition proof types the account provider port it reads from the offline composition; not a production importer",
   "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": "D3-1d protected recovery proof reads account CLI refusals by the shared contract's PublicOperationError type; not a production importer",
   "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": "D3-1d human account administration proof reads account enroll and recover refusals by the shared contract's PublicOperationError type; not a production importer",
+  "src/features/projects/project-reads-client.ts": "D3-1e browser project reads client validates session.describe and project list, status and worktrees requests and replies against the shared contract only; never the module or a server path",
+  "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": "D3-1e provider proof drives the project reads on the mounted operations surface through the test-only boundary driver and its cookie assertions; not a production importer",
+  "tests/ui/dashboard-fixture.ts": "test-only full installation session description fixture",
 });
 /**
- * The D3-1a to D3-1d entries of {@link APPROVED_IMPORTERS}, and the cookie
+ * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
  * proof since D3-1d, each limited to exactly the files listed here: the shared
  * contract, for the provider proofs the test-only boundary driver, and for the
  * token-mode transport test, the provider lifetime, the CLI provider input and
  * the account provider proofs the module's public index. None may reach the
- * module's implementation (runner, operations, adapters), and the browser
- * client may reach no server or CLI path at all.
+ * module's implementation (runner, operations, adapters). The browser clients,
+ * for accounts and roles (D3-1a) and for project reads (D3-1e), reach only the
+ * shared contract and no server or CLI path at all; every browser importer
+ * must be listed here.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -117,6 +123,9 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": ["src/server/modules/operations/index.ts"],
   "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": ["src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/project-reads-client.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": ["src/server/modules/operations/http-boundary-driver.ts"],
+  "tests/ui/dashboard-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
@@ -357,8 +366,10 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.invalidImporters(APPROVED_IMPORTERS)).toEqual([]);
   }, 30_000);
 
-  it("keeps the narrow D3-1a to D3-1d importers to their listed targets and the browser account client off server paths", () => {
+  it("keeps the narrow D3-1a to D3-1e importers to their listed targets and the browser clients off server paths", () => {
     for (const name of Object.keys(NARROW_IMPORTERS)) expect(Object.prototype.hasOwnProperty.call(APPROVED_IMPORTERS, name), name).toBe(true);
+    // A browser importer cannot escape the narrow check by being approved only.
+    for (const name of Object.keys(APPROVED_IMPORTERS)) if (BROWSER.test(name)) expect(Object.prototype.hasOwnProperty.call(NARROW_IMPORTERS, name), name).toBe(true);
     expect(narrowViolations(repository, NARROW_IMPORTERS)).toEqual([]);
   }, 30_000);
 

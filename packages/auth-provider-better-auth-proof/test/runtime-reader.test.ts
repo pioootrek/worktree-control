@@ -1,14 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
-import { ProviderRuntimeReadApplication } from "@/server/modules/authentication";
 import { cliFixture } from "./cli-provider-fixture";
 import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
 import { HUMAN_PASSWORD, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
 
-const list = { operation: "list-projects" };
-const route = "/api/runtime/read";
+/*
+ * The deferred human runtime memberships and the scoped runtime reads of ControlService, with real provider
+ * sessions. Since D3-1e no cookie route reads projects through them: a browser reads projects with the shared
+ * project.list, project.status and project.worktrees operations, proved in provider-project-reads.test.ts, and the
+ * retired `/api/runtime/read` is a closed denial here. What stays is the domain authorization those deferred APIs
+ * (runtime mutations, verification, configuration) still rely on, called directly inside the store owner's admission:
+ * membership filtering, safe fields, spoofed owners and actors, and the recheck after Git discovery.
+ */
 type Fixture = Awaited<ReturnType<typeof runtimeReaderFixture>>;
 async function login(f: Fixture) {
   await f.enroll(); const http = await f.listen();
@@ -16,6 +21,9 @@ async function login(f: Fixture) {
   expect((await http.human.login(HUMAN_PASSWORD, "runtime-human@fixture.invalid")).status).toBe(200);
   return http;
 }
+/** The fields of a value as JSON carries them. */
+const fields = (value: unknown) => Object.keys(JSON.parse(JSON.stringify(value)) as object).sort();
+const REFUSED = /invalid_credential|runtime_forbidden|project_access_denied/;
 describe("real shared provider human runtime reader", () => {
   it("keeps explicit legacy membership offline and on the controller without loading any provider, and refuses the retired access actions", async () => {
     const f = cliFixture();
@@ -58,30 +66,32 @@ describe("real shared provider human runtime reader", () => {
     } finally { await online.close(); }
   });
 
-  it("filters two real cookies, preserves the existing human/history, and exposes only safe read fields with no own lease", async () => {
+  it("filters two real provider actors through the scoped reads, preserves the existing human/history, and exposes only safe fields with no own lease", async () => {
     const f = await runtimeReaderFixture();
     try {
       const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
       const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
-      for (const client of [http.existing, http.human]) expect(await client.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
+      const projects = (actor: ProviderSessionActor) => f.core(() => f.service.scopedProjects(actor, null));
+      for (const actor of [existing, human]) expect(await projects(actor)).toEqual([]);
+      // A Knowledge membership is no runtime membership.
       await f.legacy.knowledge.set({ principalId: f.human, scope: { kind: "knowledge-project", id: f.a.id }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
-      expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [] } });
+      expect(await projects(human)).toEqual([]);
       await f.set(EXISTING_HUMAN); await f.set(f.human, f.b.id);
-      expect(await f.app.execute(list, existing)).toMatchObject({ projects: [{ id: f.a.id, actions: ["projects:read"] }] });
-      expect(await http.existing.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.a.id }] } });
-      expect(await http.human.call(route, { body: list })).toMatchObject({ status: 200, body: { projects: [{ id: f.b.id }] } });
-      expect((await f.app.execute(list, human) as { projects: unknown[] }).projects).toHaveLength(1);
-      const hidden = await http.human.call(route, { body: { operation: "project-status", projectId: f.a.id } });
-      const missing = await http.human.call(route, { body: { operation: "project-status", projectId: "unknown" } });
-      expect(hidden.status).toBe(403); expect(missing.body).toEqual(hidden.body);
+      expect(await projects(existing)).toMatchObject([{ id: f.a.id, actions: ["projects:read"] }]);
+      expect(await projects(human)).toMatchObject([{ id: f.b.id }]);
+      expect(await projects(human)).toHaveLength(1);
+      // A project without a membership and a missing one are the same refusal.
+      const refusal = (projectId: string) => f.core(() => f.service.scopedProjectStatus(human, null, projectId)).then(() => null, (error: Error & { code?: string }) => ({ name: error.name, code: error.code, message: error.message }));
+      const hidden = await refusal(f.a.id);
+      expect(hidden).toMatchObject({ code: "project_access_denied" }); expect(await refusal("unknown")).toEqual(hidden);
       await f.set(f.human);
-      const status = await http.human.call(route, { body: { operation: "project-status", projectId: f.a.id } });
-      expect(status).toMatchObject({ status: 200, body: { status: { claim: "other", ownClaim: null, actions: ["projects:read"] } }, headers: { "cache-control": "no-store" } });
-      expect(Object.keys(status.body.status as object).sort()).toEqual(["id", "name", "port", "actions", "phase", "worktreePath", "claim", "selectedWorktreePath", "startedAt", "managedServer", "ownClaim"].sort());
-      const trees = await http.human.call(route, { body: { operation: "list-worktrees", projectId: f.a.id } });
-      expect(trees).toMatchObject({ status: 200, body: { worktrees: [{ path: "/code/a", branch: "main" }] } });
-      expect(JSON.stringify([status.body, trees.body, await f.core(() => f.composition.identity.describeIdentity(human))])).not.toContain(SECRET);
+      const status = await f.core(() => f.service.scopedProjectStatus(human, null, f.a.id));
+      expect(status).toMatchObject({ claim: "other", ownClaim: null, actions: ["projects:read"] });
+      expect(fields(status)).toEqual(["id", "name", "port", "actions", "phase", "worktreePath", "claim", "selectedWorktreePath", "startedAt", "managedServer", "ownClaim"].sort());
+      const trees = await f.core(() => f.service.scopedWorktrees(human, f.a.id));
+      expect(trees).toMatchObject([{ path: "/code/a", branch: "main" }]);
+      expect(JSON.stringify([status, trees, await f.core(() => f.composition.identity.describeIdentity(human))])).not.toContain(SECRET);
       // Even a caller supplying an agent's real owner string cannot make a provider actor own it.
       expect(await f.core(() => f.service.scopedProjectStatus(human, { owner: `agent:mcp:${SECRET}` }, f.a.id))).toMatchObject({ claim: "other", ownClaim: null });
       expect(await f.core(() => f.composition.identity.describeIdentity(existing))).toMatchObject({ credential: null, runtimeAccess: [{ projectId: f.a.id, actions: ["projects:read"] }] });
@@ -95,7 +105,7 @@ describe("real shared provider human runtime reader", () => {
     } finally { await f.close(); }
   });
 
-  it("never lets a reader mutate or use copied, foreign, missing-authority or bearer-owner actors", async () => {
+  it("never lets a reader mutate or use copied, foreign, missing-authority or bearer-owner actors; the retired cookie read route is closed", async () => {
     const f = await runtimeReaderFixture(), other = await runtimeReaderFixture();
     try {
       const http = await login(f); await f.set(EXISTING_HUMAN); await f.set(f.human);
@@ -108,34 +118,44 @@ describe("real shared provider human runtime reader", () => {
       expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
       await expect(f.core(() => f.composition.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
       await expect(f.core(() => f.service.claimScopedProject(actor, { owner: `agent:mcp:${SECRET}` }, { projectId: f.a.id, worktreePath: "/code/a", reason: "spoof", idempotencyKey: "spoof" }))).rejects.toMatchObject({ code: "project_access_denied" });
-      await expect(f.app.execute(list, { ...actor } as ProviderSessionActor)).rejects.toMatchObject({ code: "invalid_credential" });
-      await expect(other.app.execute(list, actor)).rejects.toMatchObject({ code: "invalid_credential" });
+      // Positive control: the live actor itself is current and reads its project.
+      expect(await f.core(() => f.service.scopedProjects(actor, null))).toMatchObject([{ id: f.a.id }]);
+      // A copy, another lifetime's identity and an identity without the provider authority each refuse the actor as not current,
+      // the check every scoped read makes first.
+      const copied = { ...actor } as ProviderSessionActor;
+      await expect(f.core(() => f.composition.identity.describeIdentity(copied))).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(f.core(() => f.service.scopedProjects(copied, null))).rejects.toMatchObject({ code: "project_access_denied" });
+      await expect(other.core(() => other.composition.identity.describeIdentity(actor))).rejects.toMatchObject({ code: "invalid_credential" });
       await login(other); await other.set(EXISTING_HUMAN);
       // Both loaded runtimes contain this same stable owner ID. Object ownership still differs.
-      await expect(other.app.execute(list, await f.actor(http.existing))).rejects.toMatchObject({ code: "invalid_credential" });
+      const existing = await f.actor(http.existing);
+      await expect(other.core(() => other.composition.identity.describeIdentity(existing))).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(other.core(() => other.service.scopedProjects(existing, null))).rejects.toMatchObject({ code: "project_access_denied" });
       const identityWithoutAuthority = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, undefined, f.store.runtimeMemberships());
-      await expect(new ProviderRuntimeReadApplication(f.store.admission, identityWithoutAuthority, f.service).execute(list, actor)).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(f.core(() => identityWithoutAuthority.describeIdentity(actor))).rejects.toMatchObject({ code: "invalid_credential" });
       await expect(f.core(() => f.composition.identity.authorizeRuntime(f.legacyBearer, f.a.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read/unknown"]) {
-        expect((await http.human.call(path, { body: {}, headers: { authorization: `Bearer ${f.installationToken}` } })).status).toBe(401);
+      for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read", "/api/runtime/read/unknown"]) {
+        expect((await http.human.call(path, { body: {}, headers: { authorization: `Bearer ${f.installationToken}` } })).status, path).toBe(401);
       }
-      for (const body of [{ ...list, role: "manager" }, { ...list, actor: { role: "owner" } }, { operation: "claim-project", projectId: f.a.id },
-        { operation: "list-worktrees", projectId: f.a.id, scope: { kind: "knowledge-project", id: f.a.id } }]) expect((await http.human.call(route, { body })).status).toBe(400);
-      expect((await http.human.call(route, { method: "GET" })).status).toBe(405);
-      expect((await http.human.call(`${route}?role=manager`, { body: list })).status).toBe(400);
-      expect((await http.human.call(route, { body: list, cookie: "", headers: { authorization: `Bearer ${f.installationToken}` } })).status).toBe(401);
+      // The retired cookie read route: the same closed denial with a valid session alone, for every former operation.
+      for (const body of [{ operation: "list-projects" }, { operation: "project-status", projectId: f.a.id }, { operation: "list-worktrees", projectId: f.a.id }]) {
+        expect(await http.human.call("/api/runtime/read", { body }), body.operation).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+      }
     } finally { await f.close(); await other.close(); }
   });
 
-  it.each(["revoke", "disable", "logout", "recovery", "factor-reset", "expiry", "role", "permissions", "membership-delete", "subject-revoke", "existing-disable", "permissions-malformed"] as const)("suppresses the HTTP and direct retained result after %s during Git discovery", async reason => {
+  it.each(["revoke", "disable", "logout", "recovery", "factor-reset", "expiry", "role", "permissions", "membership-delete", "subject-revoke", "existing-disable", "permissions-malformed"] as const)("refuses the scoped worktree read's retained result after %s during Git discovery", async reason => {
     const f = await runtimeReaderFixture(), entered = gate(), resume = gate();
     let pending: Promise<unknown> | undefined;
     try {
       const http = await login(f), ownerRead = reason === "recovery" || reason === "existing-disable";
       const principalId = ownerRead ? EXISTING_HUMAN : f.human, client = ownerRead ? http.existing : http.human;
       await f.set(principalId); const actor = await f.actor(client);
+      // Positive control before the hold.
+      expect(await f.core(() => f.service.scopedWorktrees(actor, f.a.id))).toMatchObject([{ path: "/code/a" }]);
       f.hooks.git = async () => { entered.open(); await resume.opened; };
-      pending = client.call(route, { body: { operation: "list-worktrees", projectId: f.a.id } });
+      pending = f.core(() => f.service.scopedWorktrees(actor, f.a.id));
+      const outcome = pending.then(value => ({ value }), (error: unknown) => error);
       await entered.opened;
       expect(f.store.admissionSnapshot().coreActive).toBe(0);
       if (reason === "revoke") await f.revoke(f.human);
@@ -153,35 +173,20 @@ describe("real shared provider human runtime reader", () => {
         try { await f.sql(reason === "role" ? "UPDATE runtime_human_memberships SET role='manager'" : reason === "permissions-malformed" ? "UPDATE runtime_human_memberships SET permissions_json='null'" : `UPDATE runtime_human_memberships SET permissions_json='["tests:run"]'`); }
         finally { await f.sql("PRAGMA ignore_check_constraints=OFF"); }
       }
-      resume.open(); const result = await pending as { status: number; body: unknown };
-      expect([401, 403]).toContain(result.status); expect(JSON.stringify(result.body)).not.toContain("/code/a");
+      resume.open();
+      expect(await outcome).toMatchObject({ code: expect.stringMatching(REFUSED) });
       f.hooks.git = undefined;
-      await expect(f.app.execute({ operation: "list-worktrees", projectId: f.a.id }, actor)).rejects.toMatchObject({ code: expect.stringMatching(/invalid_credential|runtime_forbidden|project_access_denied/) });
-    } finally { resume.open(); await pending?.catch(() => {}); await f.close(); }
-  });
-
-  it("checks the current session after provider authentication waits for fresh application admission", async () => {
-    const f = await runtimeReaderFixture(), entered = gate(), resume = gate(); let pending: Promise<unknown> | undefined;
-    try {
-      const http = await login(f); await f.set(f.human);
-      const authenticate = f.runtime().authenticateRequest.bind(f.runtime());
-      vi.spyOn(f.runtime(), "authenticateRequest").mockImplementationOnce((...args) => {
-        const call = authenticate(...args);
-        return { settled: call.settled, result: call.result.then(async actor => { entered.open(); await resume.opened; return actor; }) };
-      });
-      pending = http.human.call(route, { body: { operation: "project-status", projectId: f.a.id } });
-      await entered.opened; await f.revoke(f.human); resume.open();
-      expect(await pending).toMatchObject({ status: 403, body: { code: "project_access_denied" } });
+      await expect(f.core(() => f.service.scopedWorktrees(actor, f.a.id))).rejects.toMatchObject({ code: expect.stringMatching(REFUSED) });
     } finally { resume.open(); await pending?.catch(() => {}); await f.close(); }
   });
 
   it("rechecks after a real provider borrow and a queued revoke ahead of Git readmission", async () => {
     const f = await runtimeReaderFixture(), entered = gate(), resume = gate(), borrowed = gate(), release = gate();
-    let pending: ReturnType<typeof f.app.execute> | undefined, borrow: Promise<unknown> | undefined, revoke: Promise<unknown> | undefined;
+    let pending: Promise<unknown> | undefined, borrow: Promise<unknown> | undefined, revoke: Promise<unknown> | undefined;
     try {
       const http = await login(f); await f.set(f.human); const actor = await f.actor(http.human);
       f.hooks.git = async () => { entered.open(); await resume.opened; };
-      pending = f.app.execute({ operation: "list-worktrees", projectId: f.a.id }, actor);
+      pending = f.core(() => f.service.scopedWorktrees(actor, f.a.id));
       const outcome = pending.catch(error => error); await entered.opened;
       borrow = f.store.authenticationProviderStorage().borrow(async () => { borrowed.open(); await release.opened; });
       await borrowed.opened;
@@ -192,52 +197,5 @@ describe("real shared provider human runtime reader", () => {
       release.open(); await borrow; await revoke;
       expect(await outcome).toMatchObject({ code: "project_access_denied" });
     } finally { resume.open(); release.open(); await Promise.allSettled([pending, borrow, revoke]); await f.close(); }
-  });
-
-  it("holds the shared HTTP slot until cancelled discovery actually settles and emits no result", async () => {
-    const f = await runtimeReaderFixture(), entered = gate(), resume = gate();
-    const slow: Array<{ abort(): void; completed: Promise<unknown> }> = [];
-    try {
-      const http = await login(f); await f.set(f.human);
-      f.hooks.git = async () => { entered.open(); await resume.opened; };
-      const request = http.human.start(route);
-      const cancelled = request.completed.catch(error => error);
-      request.send(JSON.stringify({ operation: "list-worktrees", projectId: f.a.id }));
-      await entered.opened;
-      // Occupy the other 15 real controller slots with bounded, incomplete bodies.
-      for (let i = 0; i < 15; i++) {
-        const call = http.human.start(route);
-        slow.push({ abort: call.abort, completed: call.completed.catch(error => error) });
-        call.write('{"operation":');
-      }
-      await vi.waitFor(async () => expect((await http.human.call(route, { body: list })).status).toBe(503));
-      request.abort(); await cancelled;
-      expect((await http.human.call(route, { body: list })).status).toBe(503);
-      expect(await f.core(() => f.store.getPrincipal(f.human))).toMatchObject({ status: "active" });
-      for (const call of slow) call.abort();
-      await Promise.all(slow.map(call => call.completed));
-      resume.open();
-      await vi.waitFor(async () => expect((await http.human.call(route, { body: list })).status).toBe(200));
-    } finally {
-      for (const call of slow) call.abort();
-      resume.open(); await Promise.allSettled(slow.map(call => call.completed)); await f.close();
-    }
-  });
-
-  it("applies runtime-specific origin, peer, cookie, strict JSON and body bounds through the same closed adapter", async () => {
-    const f = await runtimeReaderFixture();
-    try {
-      const http = await login(f); await f.set(f.human);
-      for (const [headers, status] of [[{ origin: "https://foreign.invalid" }, 403], [{ host: "foreign.invalid" }, 421],
-        [{ "sec-fetch-site": "cross-site" }, 403], [{ "content-encoding": "gzip" }, 400]] as const) {
-        expect((await http.human.call(route, { body: list, headers })).status).toBe(status);
-      }
-      expect((await http.human.call(route, { body: list, omitOrigin: true })).status).toBe(403);
-      expect((await http.human.call(route, { raw: '{"operation":"list-projects","operation":"list-projects"}' })).status).toBe(400);
-      expect((await http.human.call(route, { raw: JSON.stringify({ operation: "list-projects", excess: "x".repeat(5000) }) })).status).toBe(413);
-      expect((await http.human.call(route, { body: list, cookie: `${http.human.cookie}; ${http.human.cookie}` })).status).toBe(400);
-      const response = await http.human.call(route, { body: list });
-      expect(response.headers["set-cookie"]).toBeUndefined(); expect(response.headers["cache-control"]).toBe("no-store");
-    } finally { await f.close(); }
   });
 });

@@ -312,6 +312,19 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
   };
 }
 
+/**
+ * Retired with no alias or fallback (D3-1e): `GET /api/identity` (row 11.1, replaced by
+ * `session.describe`) and the cookie route `POST /api/runtime/read` (rows 1.1, 1.2 and 1.4,
+ * replaced by the project family). The pathname is derived exactly as the legacy router derives
+ * it, so every spelling that once reached a handler is refused.
+ */
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read"]);
+
+function retiredApiPath(request: IncomingMessage): boolean {
+  try { return RETIRED_API_PATHS.has(new URL(request.url ?? "/", "http://retired.invalid").pathname); }
+  catch { return false; }
+}
+
 export interface ControllerServer {
   server: Server;
   close(): Promise<void>;
@@ -407,7 +420,7 @@ export function createControllerServer(options: {
     });
     return result?.kind === "legacy" || result?.kind === "installation" ? result : null;
   };
-  /** Knowledge and identity API: a scoped credential or the installation token as a bearer. */
+  /** Knowledge and identity administration API: a scoped credential or the installation token as a bearer. */
   const authenticateActor = (request: IncomingMessage): AuthenticatedPrincipal | null => {
     const result = resolveControllerAuthentication(dependencies, {
       bearer: bearerToken(request),
@@ -437,6 +450,9 @@ export function createControllerServer(options: {
       if ((api && hasProviderCookie(request)) || (request.url ?? "").startsWith("/api/auth")) {
         authenticationJson(response, 401, { code: "invalid_credential" }); return;
       }
+      // After the fixed cookie, credential and boundary refusals above, and before legacy
+      // authentication, admission and any handler: the same answer for every method and credential.
+      if (retiredApiPath(request)) { authenticationJson(response, 404, { code: "not_found" }); return; }
       await admission.run(() => handleRequest(request, response));
     })().catch((error: unknown) => {
       // Admission refused before the handler ran, or a fault after it already answered.
@@ -540,27 +556,6 @@ export function createControllerServer(options: {
               return;
             }
             throw error;
-          }
-          return;
-        }
-        if (url.pathname === "/api/identity") {
-          if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-            return;
-          }
-          try {
-            const actor = authenticateActor(request);
-            if (!actor || !options.identity) throw new Error("invalid credential");
-            if (request.method !== "GET") {
-              response.setHeader("Allow", "GET");
-              json(response, 405, { error: "Method not allowed." });
-              return;
-            }
-            json(response, 200, options.identity.describeIdentity(actor));
-          } catch (error) {
-            // Contention is reported as such, never as an invalid credential.
-            if (databaseAdmissionFailure(error)) throw error;
-            json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
           }
           return;
         }

@@ -1,7 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 import type { BackupOverview } from "../../src/shared/contracts/backups";
+import { translate } from "../../src/i18n/messages";
 const token = `wsi_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
 const id = "backup-00000000-0000-4000-8000-000000000002";
 function overview(): BackupOverview { return {
@@ -120,10 +121,54 @@ test("operator backup list fits mobile", async ({ page }) => {
   const overflow = await page.getByRole("dialog").evaluate(element => element.scrollWidth > element.clientWidth); expect(overflow).toBe(false);
   await page.keyboard.press("Escape");
 });
-for (const openMode of [false, true]) test(`${openMode ? "open" : "legacy"} session has no installation-backup menu`, async ({ page }) => {
-  await mountDashboard(page, undefined, { openMode });
-  await page.getByRole("button", { name: "System", exact: true }).click();
-  await expect(page.getByRole("menuitem", { name: "Installation backups" })).toHaveCount(0);
+const backupsItem = (page: Page) => page.getByRole("menuitem", { name: translate("en", "backups.title"), exact: true });
+async function openSystemMenu(page: Page) {
+  await page.getByRole("button", { name: translate("en", "layout.system"), exact: true }).click();
+  // The menu is open: its other entries are there, so a missing backups entry is an absence, not a closed menu.
+  await expect(page.getByRole("menu")).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: translate("en", "accountAdmin.title"), exact: true })).toBeVisible();
+}
+test("an installation token session offers the installation-backup menu", async ({ page }) => {
+  await mountDashboard(page);
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  await openSystemMenu(page);
+  await expect(backupsItem(page)).toHaveCount(1);
+});
+test("open session has no installation-backup menu, even after a linked installation token was discarded", async ({ page }) => {
+  const data = dashboardFixture();
+  data.authentication = { mode: "open", listen: "127.0.0.1:47831" };
+  await mountDashboard(page, data, { openMode: true });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  await openSystemMenu(page);
+  await expect(backupsItem(page)).toHaveCount(0);
+});
+test("a legacy pairing credential is refused before it is sent: sign-in, and no installation-backup menu, dialog or request", async ({ page }) => {
+  const legacy = "ui-fixture-token";
+  const sent: string[] = [];
+  const carried: string[] = [];
+  page.on("request", request => {
+    const { pathname, search } = new URL(request.url());
+    if (pathname.startsWith("/api/") && pathname !== "/api/auth/status") sent.push(pathname);
+    const transmitted = [pathname, search, request.postData() ?? "", ...Object.values(request.headers())];
+    if (transmitted.some(part => part.includes(legacy))) carried.push(pathname);
+  });
+  // The fixture would refuse it anyway; the page must not even try.
+  const { operations, errors } = await mountDashboard(page, undefined, { accessToken: legacy, acceptedTokens: [FIXTURE_INSTALLATION_TOKEN] });
+  await expect(page.getByRole("heading", { name: translate("en", "access.title"), exact: true })).toBeVisible();
+  await expect(page.getByText(translate("en", "access.invalid"), { exact: true })).toBeVisible();
+  await expect(page.getByLabel(translate("en", "access.token"), { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: translate("en", "access.submit"), exact: true })).toBeVisible();
+  await openSystemMenu(page);
+  await expect(backupsItem(page)).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
+  expect(await page.evaluate(() => (window as unknown as { fixtureEvents: { opened: number } }).fixtureEvents.opened)).toBe(0);
+  expect(operations).toEqual([]);
+  expect(sent).toEqual([]);
+  expect(carried).toEqual([]);
+  expect(errors).toEqual([]);
 });
 test("backup dialogs remain usable across widths, short screens and both themes", async ({ page }) => {
   await mount(page);
