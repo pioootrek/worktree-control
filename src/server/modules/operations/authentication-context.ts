@@ -5,26 +5,16 @@ import {
   beginCoordination, claimCoordinationIssuer, coordinationOption, parseCoordinationPresentation,
   type CoordinationKind, type CoordinationPresentation, type CoordinationStore,
 } from "./coordination-authority";
+import type { Actor, CredentialIdentity, CurrentAuthority, ProviderEvidence } from "./authority-types";
 import { OperationError } from "./errors";
 import { absorb, holds, isThenable } from "./synchronous";
 
-/** The four actor kinds. A worker is an installation (open/token) or an agent holding `executor`. */
-export type Actor =
-  | { readonly kind: "installation" }
-  | { readonly kind: "operator"; readonly via: "unix" | "offline" }
-  | { readonly kind: "human"; readonly accountId: AccountId }
-  | { readonly kind: "agent"; readonly accountId: AccountId };
-
-/**
- * Current provider evidence for a human session, re-read on every revalidation.
- * Milliseconds since the epoch of the session's original authentication.
- */
-export interface ProviderEvidence { readonly authenticatedAt: number }
+// Shared type definitions live in `authority-types.ts`, so this module and
+// `coordination-authority.ts` do not import each other; re-exported here under
+// their existing names.
+export type { Actor, CredentialIdentity, CurrentAuthority, ProviderEvidence } from "./authority-types";
 
 export type { CoordinationBinding, CoordinationSessionRef, CredentialBindingPath } from "./coordination-binding";
-
-/** Identity and generation of the credential a context was minted from. */
-export interface CredentialIdentity { readonly path: AcceptedPath; readonly credentialId: string; readonly generation: number }
 
 export interface VerifiedCredential {
   identity: CredentialIdentity;
@@ -44,15 +34,6 @@ export interface CredentialVerifier {
   verify(path: AcceptedPath, secret: string | null): VerifiedCredential | null;
   /** Current state of a previously verified credential. `null` when revoked, rotated, expired or unknown. */
   current(identity: CredentialIdentity): VerifiedCredential | null;
-}
-
-/** What one admitted phase may rely on. Obtained only through revalidation; always a fresh, deeply frozen copy. */
-export interface CurrentAuthority {
-  readonly actor: Actor;
-  readonly mode: AuthenticationMode;
-  readonly listener: ListenerKind;
-  readonly evidence: ProviderEvidence | null;
-  readonly coordinationSession: CoordinationSessionRef | null;
 }
 
 /** Type-level brand only. There is no runtime symbol: membership is checked against a module-private registry. */

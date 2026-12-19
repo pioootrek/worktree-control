@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { AuthenticationMode, ListenerKind } from "@/shared/contracts/operations";
-import type { Actor, CredentialIdentity, CurrentAuthority } from "./authentication-context";
+import type { Actor, CredentialIdentity, CurrentAuthority } from "./authority-types";
 import { copyBinding, type CoordinationBinding, type CoordinationSessionRef } from "./coordination-binding";
 import { OperationError } from "./errors";
 import { absorb, isThenable } from "./synchronous";

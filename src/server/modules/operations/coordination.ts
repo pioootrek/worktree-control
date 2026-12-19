@@ -159,7 +159,10 @@ function elapsed(row: Readonly<CoordinationRow>, now: number): boolean {
  * Removes an authenticated row, matched under this phase's authority, that
  * `now` observes at or past its deadline. Only a synchronous `undefined` is a
  * cleanup; a throw, a thenable or any answer is
- * `internal`/`coordination_expire_failed`. Callers refuse in every case.
+ * `internal`/`coordination_expire_failed`. Callers refuse in every case: the
+ * renew and close effects pass that failure through, while the final confirmations
+ * (open, renew, close) wrap it, like every other confirmation failure, as
+ * `conflict`/`coordination_release_unconfirmed`.
  */
 function expire(store: CoordinationStore, row: Readonly<CoordinationRow>, now: number): void {
   if (port(() => store.expire({ ...row }, now), "coordination_expire_failed") !== undefined) throw corrupt("coordination_expire_failed");
