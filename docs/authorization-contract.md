@@ -422,6 +422,15 @@ terminal result. Fresh authorization and the delivery policy apply again
 after any staging, even for a repeat close. A concurrent revocation can
 prevent delivery after the close has committed.
 
+After checking the live listener and current authority, the controller
+deletes the exact matching row if it has observed the session or its close
+receipt at or past its deadline. This cleanup can accompany a refusal.
+For example, a renewal refused before its commit point reports
+`effect: not_started` even when cleanup removed the expired session.
+Once the deletion commits, moving the clock back cannot revive that row.
+If cleanup fails, the request still fails. A failed final confirmation
+withholds the result with `coordination_release_unconfirmed`.
+
 ### Credential revalidation
 
 At mint, the boundary copies and deep-freezes the credential identity, actor,
