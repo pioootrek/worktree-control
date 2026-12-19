@@ -130,9 +130,20 @@ describe("request-scoped MCP adapter", () => {
     expect(result.structuredContent).toMatchObject({ mode, listener: "mcp", actor: { kind: mode === "better-auth" ? "agent" : "installation", accountId: mode === "better-auth" ? "agent" : null } });
     expect(f.minted).toHaveBeenCalledTimes(4);
     expect(f.minted.mock.calls.every(args => args[0] === "mcp")).toBe(true);
+    // D1c-2: initialize mints an open presentation; the notification, the listing and the call present the delivered handle.
+    const presentations = f.minted.mock.calls.map(args => args[4]);
+    expect(presentations.map(presentation => presentation?.kind ?? null)).toEqual(["open", "active", "active", "active"]);
+    const handles = presentations.slice(1).map(presentation => presentation && "secret" in presentation ? presentation.secret : null);
+    expect(new Set(handles).size).toBe(1); expect(handles[0]).toMatch(/^wcs_/);
     expect(f.legacy).not.toHaveBeenCalled(); expect(f.used).not.toHaveBeenCalled();
     expect(await f.admission.run(() => f.db.prepare("SELECT last_used_at FROM principal_credentials").all())).toEqual(Array(3).fill({ last_used_at: null }));
-    expect(OPERATIONS_MCP_TOOLS.map(t => t.operation)).toEqual(f.built.registry.idsOn("mcp"));
+    // The catalogue is the MCP registry minus exactly the three protocol operations, which the registry does carry and no tool names.
+    const protocol = ["coordination.close", "coordination.open", "coordination.renew"];
+    const registered = f.built.registry.idsOn("mcp");
+    for (const id of protocol) expect(registered).toContain(id);
+    expect(OPERATIONS_MCP_TOOLS.map(t => t.operation)).toEqual(registered.filter(id => !protocol.includes(id)));
+    expect(registered).toHaveLength(OPERATIONS_MCP_TOOLS.length + protocol.length);
+    expect(OPERATIONS_MCP_TOOLS.filter(t => t.operation.startsWith("coordination.") || t.name.startsWith("coordination"))).toEqual([]);
     expect(new Set(OPERATIONS_MCP_TOOLS.map(t => t.name)).size).toBe(OPERATIONS_MCP_TOOLS.length);
   });
 
@@ -147,17 +158,57 @@ describe("request-scoped MCP adapter", () => {
         const reason = !accepted.accepted ? accepted.reason : invalid ? "invalid_credential" : null;
         if (reason) expect(operationError(reply)).toMatchObject({ category: "unauthenticated", reason });
         else expect(reply.status).toBe(message === notification ? 202 : 200);
+        // D1c-2: the handle is the answer of a successful initialize alone; an unbound request never receives one.
+        const handle = reply.headers["mcp-session-id"];
+        if (message === initialize && !reason) expect(handle).toMatch(/^wcs_/);
+        else expect(handle).toBeUndefined();
       }
     }
     expect(acceptanceTable.filter(row => row.mode === mode && row.listener === "mcp")).toHaveLength(1);
   });
 
-  it("separates concurrent principals with identical RPC IDs and ignores session/resumption headers", async () => {
+  it("separates concurrent principals with identical RPC IDs and ignores resumption and look-alike headers", async () => {
     const f = await fixture("better-auth");
-    const replies = await Promise.all([f.agent, f.other].map(secret => f.send(call, secret, { "Mcp-Session-Id": "forged", "Last-Event-ID": "forged", "X-Mcp-Session-Id": "forged" }).reply));
+    const replies = await Promise.all([f.agent, f.other].map(secret => f.send(call, secret, { "Last-Event-ID": "forged", "X-Mcp-Session-Id": "forged" }).reply));
     expect(replies.map(r => r.body.result.structuredContent.actor.accountId)).toEqual(["agent", "other"]);
     expect(replies.map(r => r.body.id)).toEqual([7, 7]);
     expect(replies.every(r => r.headers["mcp-session-id"] === undefined)).toBe(true);
+  });
+
+  it("D1c-2: refuses a forged, repeated or malformed handle and the other listeners' coordination headers before the SDK", async () => {
+    const f = await fixture("better-auth");
+    const connect = vi.spyOn(Server.prototype, "connect");
+    const presentation = { category: "unauthenticated", status: 401, reason: "invalid_coordination_presentation", retry: "reauthenticate", effect: null };
+    // A grammar-valid forged handle reaches mint and is a coordination refusal: JSON-RPC -32000 over HTTP 200, never an unbound success.
+    const forged = await Promise.all([f.agent, f.other].map(secret => f.send(call, secret, { "Mcp-Session-Id": "forged" }).reply));
+    for (const reply of forged) {
+      expect(reply.status).toBe(200);
+      expect(reply.body).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: "invalid_coordination_presentation", data: presentation } });
+      expect(reply.headers["mcp-session-id"]).toBeUndefined();
+    }
+    expect(f.minted).toHaveBeenCalledTimes(2);
+    expect(f.minted.mock.calls.map(args => args[4])).toEqual([{ kind: "active", secret: "forged" }, { kind: "active", secret: "forged" }]);
+    // Without a JSON-RPC ID the same refusal keeps the HTTP envelope.
+    const silent = await f.send(notification, f.agent, { "Mcp-Session-Id": "forged" }).reply;
+    expect(silent.status).toBe(401); expect(silent.body).toEqual({ error: presentation });
+    // Repeated, malformed, or the API and unix headers: refused before mint, before the body.
+    const before = f.minted.mock.calls.length, body = JSON.stringify(call);
+    const raw = (...headers: string[]) => f.send(call, undefined, {}, { headers: ["Host", "localhost", "Content-Length", String(Buffer.byteLength(body)), "Content-Type", "application/json",
+      "Accept", "application/json, text/event-stream", "Authorization", `Bearer ${f.agent}`, ...headers] }).reply;
+    for (const headers of [["Mcp-Session-Id", "forged", "Mcp-Session-Id", "forged"], ["Mcp-Session-Id", "forged", "mcp-session-id", "other"], ["Mcp-Session-Id", "has space"],
+      ["Mcp-Session-Id", "x".repeat(257)], ["Coordination-Session", "forged"], ["Coordination-Operator", "forged"], ["Mcp-Session-Id", "forged", "Coordination-Session", "forged"]]) {
+      const reply = await raw(...headers);
+      expect(reply.status, headers.join(" ")).toBe(401);
+      expect(reply.body, headers.join(" ")).toEqual({ error: presentation });
+    }
+    expect(f.minted).toHaveBeenCalledTimes(before);
+    // An initialize never resumes or ignores a supplied handle.
+    const init = await f.send(initialize, f.agent, { "Mcp-Session-Id": "forged" }).reply;
+    expect(init.status).toBe(401); expect(init.body).toEqual({ error: presentation });
+    expect(init.headers["mcp-session-id"]).toBeUndefined();
+    expect(f.minted).toHaveBeenCalledTimes(before);
+    expect(connect).not.toHaveBeenCalled();
+    expect(await f.admission.run(() => f.db.prepare("SELECT count(*) AS n FROM coordination_sessions").get())).toEqual({ n: 0 });
   });
 
   it("cookie preflight precedes body, capacity, admission, method and alias checks", async () => {
@@ -171,9 +222,17 @@ describe("request-scoped MCP adapter", () => {
   it("rejects batches, methods, aliases, bad Origin and strict-body/header violations", async () => {
     const f = await fixture();
     expect(operationError(await f.send([call]).reply).reason).toBe("invalid_request");
-    for (const method of ["GET", "DELETE", "PUT"]) {
+    // D1c-2: GET and every other method answer 405 with Allow: POST, DELETE.
+    for (const method of ["GET", "PUT", "PATCH"]) {
       const reply = await f.send(call, undefined, {}, { method }).reply;
-      expect(reply.status).toBe(405); expect(reply.headers.allow).toBe("POST");
+      expect(reply.status).toBe(405); expect(reply.headers.allow).toBe("POST, DELETE");
+      expect(operationError(reply)).toMatchObject({ category: "invalid_request", reason: "method_not_allowed" });
+    }
+    // DELETE closes a presented session only: without a handle, with a body or empty, it is refused before mint.
+    for (const body of [JSON.stringify(call), ""]) {
+      const reply = await f.send(call, undefined, {}, { method: "DELETE", body }).reply;
+      expect(reply.status).toBe(401); expect(reply.headers.allow).toBeUndefined();
+      expect(operationError(reply)).toMatchObject({ category: "unauthenticated", reason: "invalid_coordination_presentation" });
     }
     for (const path of ["/mcp/operations/", "/mcp/operations?x=1", "/mcp%2foperations", "/x/../mcp/operations", "//mcp/operations", "/mcp/operations.json"]) {
       const reply = await f.send(call, undefined, {}, { path }).reply;
