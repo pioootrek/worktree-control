@@ -29,7 +29,9 @@
  * the binding stale or the login lost (no answer, its deadline, a retryable
  * refusal, an unknown outcome) keeps the adopted binding with its lock and
  * entry, so a later independent read renews it again instead of opening
- * another session. Nothing is retried automatically.
+ * another session; so does a renew that succeeded when the account
+ * confirmation that follows it fails the same way. A newly opened session is
+ * never kept before it was confirmed. Nothing is retried automatically.
  *
  * A capacity refusal leaves a read unbound only outside `account` scope and
  * only before the instance first held or adopted a binding; this holds for the
@@ -57,8 +59,10 @@ export interface CoordinationCredential {
 export interface CoordinationSecret { readonly sessionId: string; readonly secret: string }
 /**
  * What `establish` gets: an adopted binding to renew (or `null` to open), and the lifecycle request's own signal.
- * `retain`, called before `establish` rejects after a transient renew failure, keeps the candidate for a later
- * read's renew; it has no effect without a candidate or once the request was stopped by an end or an interruption.
+ * `retain`, called before `establish` rejects after a transient failure of the candidate's renew or of the account
+ * confirmation of the renewed candidate, keeps the candidate for a later read's renew with the same credential. It
+ * has no effect without a candidate or once the request was stopped by an end or an interruption, and it is never
+ * called for a newly opened session.
  */
 export interface CoordinationTask { readonly candidate: CoordinationSecret | null; readonly signal: AbortSignal; retain(): void }
 /** What `establish` resolves with. `capacity`: the open was refused for lack of session capacity; nothing was presented. */
@@ -341,7 +345,8 @@ class Instance {
 
   private start(credential: CoordinationCredential, key: string, establish: CoordinationEstablish): Task {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The deadline stops only the lifecycle request; `establish` then rejects and the task fails through it.
+    const timer = setTimeout(() => controller.abort(new DOMException("The coordination request timed out.", "TimeoutError")), LIFECYCLE_DEADLINE_MS);
     let reject: (reason: unknown) => void = () => undefined, resolve: (value: CoordinationOutcome) => void = () => undefined;
     const promise = new Promise<CoordinationOutcome>((ok, fail) => { resolve = ok; reject = fail; });
     // Waiters that gave up leave the shared rejection without a handler.
@@ -362,7 +367,6 @@ class Instance {
       },
     };
     const succeed = (outcome: CoordinationOutcome) => { settle(); resolve(outcome); };
-    timer = setTimeout(() => controller.abort(new DOMException("The coordination request timed out.", "TimeoutError")), LIFECYCLE_DEADLINE_MS);
     this.task = task;
     const adoption = this.adoption;
     this.adoption = null;
@@ -415,8 +419,9 @@ class Instance {
   }
 
   /**
-   * Keeps an adopted binding, its lock and its entry after a transient renew failure, so that the next read
-   * renews it again with the same credential instead of opening another session. Nothing is retried here.
+   * Keeps an adopted binding, its lock and its entry after a transient failure of its renew or of the account
+   * confirmation that followed a successful renew, so that the next read renews it again with the same credential
+   * instead of opening another session. Nothing is retried here.
    */
   private retainAdopted(candidate: Held, credential: CoordinationCredential, key: string): void {
     if (this.adopted !== candidate || !candidate.keeper?.lock.isGranted()) { this.forgetAdopted(candidate); return; }

@@ -324,7 +324,8 @@ describe("tab coordination: recovery", () => {
       const { server, tabs, reads } = await setup({ mode: "token" });
       server.overrides.push(call => call.op === "project.status" ? stale(reason) : undefined);
       const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tabs.beginTabCoordination("token")));
-      expect([error.status, error.reason]).toEqual([0, "coordination_lost"]);
+      // Retryable by a later read, as the dashboards classify it: unavailable, not a lost login and not an untrusted answer.
+      expect([error.status, error.reason, error.category, error.retry]).toEqual([0, "coordination_lost", "unavailable", "retry"]);
       expect(server.presented()).toEqual([
         ["coordination.open", null], ["project.status", secretOf(1)], ["coordination.open", null], ["project.status", secretOf(2)],
       ]);
@@ -342,19 +343,27 @@ describe("tab coordination: recovery", () => {
     expect(server.presented().slice(2)).toEqual([["project.status", secretOf(1)], ["coordination.open", null]]);
   });
 
-  it("other coordination refusals are not a lost login and keep the binding", async () => {
-    const { server, tabs, reads } = await setup({ mode: "token" });
-    let refuse = true;
-    server.overrides.push(call => {
-      if (call.op !== "project.status" || !refuse) return undefined;
-      refuse = false;
-      return refusal("unauthenticated", 401, "coordination_unavailable", "reauthenticate");
-    });
-    const tab = tabs.beginTabCoordination("token");
-    const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab));
-    expect([error.status, error.reason]).toEqual([0, "coordination_unavailable"]);
-    await reads.projectStatus(installation, "alpha", undefined, tab);
-    expect(server.presented()).toEqual([["coordination.open", null], ["project.status", secretOf(1)], ["project.status", secretOf(1)]]);
+  it("other coordination refusals are not a lost login and keep the binding; only the controller's unavailability is retryable", async () => {
+    const cases: Array<[string, string | null, string | null]> = [
+      ["coordination_unavailable", "unavailable", "retry"],
+      ["coordination_purpose_mismatch", null, null],
+      ["invalid_coordination_presentation", null, null],
+      ["coordination_listener_excluded", null, null],
+    ];
+    for (const [reason, category, retry] of cases) {
+      const { server, tabs, reads } = await setup({ mode: "token" });
+      let refuse = true;
+      server.overrides.push(call => {
+        if (call.op !== "project.status" || !refuse) return undefined;
+        refuse = false;
+        return refusal("unauthenticated", 401, reason, "reauthenticate");
+      });
+      const tab = tabs.beginTabCoordination("token");
+      const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab));
+      expect([error.status, error.reason, error.category, error.retry]).toEqual([0, "coordination_unavailable", category, retry]);
+      await reads.projectStatus(installation, "alpha", undefined, tab);
+      expect(server.presented()).toEqual([["coordination.open", null], ["project.status", secretOf(1)], ["project.status", secretOf(1)]]);
+    }
   });
 
   it("a torn or unreleased 401 under a presented binding stays a lost login and triggers no reopen", async () => {
@@ -721,6 +730,155 @@ describe("tab coordination: tab storage and Web Locks", () => {
     expect(server.presented()).toEqual([["coordination.close", secretOf(7)]]);
     expect(server.calls[0]!.init.credentials).toBe("same-origin");
     expect(server.calls[0]!.headers.get("authorization")).toBeNull();
+  });
+
+  // The account confirmation that follows a renew or an open: only a renewed binding survives its transient failure.
+  const ADOPTED_LOCK = `${LOCK_PREFIX}${"0".repeat(32)}`;
+  const boundDescribe = (call: Call) => call.op === "session.describe" && call.headers.get("coordination-session") !== null;
+  /** Answers the first bound describe with `answer`; every later one reaches the server double. */
+  const onFirstConfirm = (server: Server, answer: (call: Call) => Response | Promise<Response>) => {
+    let first = true;
+    server.overrides.push(call => {
+      if (!boundDescribe(call) || !first) return undefined;
+      first = false;
+      return answer(call);
+    });
+  };
+  const waitForConfirm = async (server: Server) => {
+    for (let i = 0; i < 50 && !server.calls.some(boundDescribe); i++) await flush();
+    expect(server.calls.some(boundDescribe)).toBe(true);
+  };
+
+  it("a renewed binding whose account confirmation fails transiently is kept, and a later independent read renews it again", async () => {
+    const transient: Array<[(call: Call) => Response | Promise<Response>, number, string]> = [
+      [() => Promise.reject(new TypeError("Failed to fetch")), 0, "transport_failed"],
+      [() => refusal("unavailable", 503, "store_unavailable", "retry"), 503, "store_unavailable"],
+      [() => json(503, {}), 503, "malformed_error"],
+    ];
+    for (const [answer, status, reason] of transient) {
+      const { server, storage, locks, tabs, reads } = await reloadSetup();
+      onFirstConfirm(server, answer);
+      const tab = tabs.beginTabCoordination("account", "ada");
+      const error = await failure(reads, reads.projectStatus(session, "alpha", undefined, tab));
+      expect([error.status, error.reason]).toEqual([status, reason]);
+      await flush();
+      // The binding, its entry and its lock are kept; nothing was retried or opened meanwhile.
+      expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ scope: "account", accountId: "ada", sessionId: sessionId(7) });
+      expect(locks!.held.has(ADOPTED_LOCK)).toBe(true);
+      expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)]]);
+
+      // The next read is independent: one renew with the same cookie, a confirmation, then the read itself.
+      await reads.projectStatus(session, "alpha", undefined, tab);
+      expect(server.presented().slice(2)).toEqual([["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)], ["project.status", secretOf(7)]]);
+      expect(server.calls[2]!.init.credentials).toBe("same-origin");
+      expect(server.calls[2]!.headers.get("authorization")).toBeNull();
+      expect(server.ops()).not.toContain("coordination.open");
+      expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ sessionId: sessionId(7) });
+    }
+  });
+
+  it("a renewed binding whose account confirmation runs out its deadline is kept for a later renew", async () => {
+    // Only the timers are faked: response bodies are still read as usual.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { server, storage, locks, tabs, reads } = await reloadSetup();
+    onFirstConfirm(server, call => held(call.init));
+    const tab = tabs.beginTabCoordination("account", "ada");
+    const outcome = failure(reads, reads.projectStatus(session, "alpha", undefined, tab));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await outcome).reason).toBe("transport_failed");
+    expect(server.calls[1]!.init.signal?.aborted).toBe(true);
+    await flush();
+    expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ sessionId: sessionId(7) });
+    expect(locks!.held.has(ADOPTED_LOCK)).toBe(true);
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([
+      ["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)],
+      ["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)], ["project.status", secretOf(7)],
+    ]);
+  });
+
+  it("a renewed binding whose confirmation shows the identity lost, the binding stale or an untrusted answer is not kept", async () => {
+    const lost: Array<[string, (call: Call) => Response | Promise<Response>, number, string]> = [
+      ["another account", () => json(200, humanDescription("bob")), 401, "account_changed"],
+      ["a lost login", () => refusal("unauthenticated", 401, "invalid_credential", "reauthenticate"), 401, "invalid_credential"],
+      ["a torn refusal", () => json(401, { error: { category: "unauthenticated" } }), 401, "malformed_error"],
+      ["an untrusted answer", () => json(200, {}), 0, "malformed_response"],
+    ];
+    for (const [, answer, status, reason] of lost) {
+      const { server, storage, locks, tabs, reads } = await reloadSetup();
+      onFirstConfirm(server, answer);
+      const tab = tabs.beginTabCoordination("account", "ada");
+      const error = await failure(reads, reads.projectStatus(session, "alpha", undefined, tab));
+      expect([error.status, error.reason]).toEqual([status, reason]);
+      await flush();
+      expect(storage!.map.has(KEY)).toBe(false);
+      expect(locks!.held.has(ADOPTED_LOCK)).toBe(false);
+      expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)]]);
+      // Nothing of the adopted binding is presented again: the next read opens its own.
+      await reads.projectStatus(session, "alpha", undefined, tab);
+      expect(server.presented().slice(2)).toEqual([["coordination.open", null], ["session.describe", secretOf(8)], ["project.status", secretOf(8)]]);
+    }
+
+    // A stale refusal of the confirmation discards the binding and the read starts once more with a fresh one.
+    const refused = await reloadSetup();
+    onFirstConfirm(refused.server, () => stale("coordination_session_not_live"));
+    await refused.reads.projectStatus(session, "alpha", undefined, refused.tabs.beginTabCoordination("account", "ada"));
+    await flush();
+    expect(refused.server.presented()).toEqual([
+      ["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)],
+      ["coordination.open", null], ["session.describe", secretOf(8)], ["project.status", secretOf(8)],
+    ]);
+    expect(refused.locks!.held.has(ADOPTED_LOCK)).toBe(false);
+    expect(JSON.parse(refused.storage!.map.get(KEY)!)).toMatchObject({ sessionId: sessionId(8) });
+  });
+
+  it("a newly opened session whose confirmation fails transiently is neither kept nor presented, also after a stale renew", async () => {
+    // A tab without a stored binding.
+    const fresh = await setup({ mode: "account" });
+    onFirstConfirm(fresh.server, () => Promise.reject(new TypeError("Failed to fetch")));
+    const tab = fresh.tabs.beginTabCoordination("account", "ada");
+    expect((await failure(fresh.reads, fresh.reads.projectStatus(session, "alpha", undefined, tab))).reason).toBe("transport_failed");
+    await flush();
+    expect(fresh.storage!.map.has(KEY)).toBe(false);
+    expect(fresh.locks!.held.size).toBe(0);
+    await fresh.reads.projectStatus(session, "alpha", undefined, tab);
+    expect(fresh.server.presented()).toEqual([
+      ["coordination.open", null], ["session.describe", secretOf(1)],
+      ["coordination.open", null], ["session.describe", secretOf(2)], ["project.status", secretOf(2)],
+    ]);
+
+    // A reloaded tab whose adopted binding was stale: neither it nor its replacement survives the failed confirmation.
+    const { server, storage, locks, tabs, reads } = await reloadSetup();
+    server.invalidate();
+    onFirstConfirm(server, () => Promise.reject(new TypeError("Failed to fetch")));
+    const reloaded = tabs.beginTabCoordination("account", "ada");
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, reloaded))).reason).toBe("transport_failed");
+    await flush();
+    expect(storage!.map.has(KEY)).toBe(false);
+    expect(locks!.held.size).toBe(0);
+    await reads.projectStatus(session, "alpha", undefined, reloaded);
+    expect(server.presented()).toEqual([
+      ["coordination.renew", secretOf(7)], ["coordination.open", null], ["session.describe", secretOf(8)],
+      ["coordination.open", null], ["session.describe", secretOf(9)], ["project.status", secretOf(9)],
+    ]);
+  });
+
+  it("a sign-out during the confirmation of a renewed binding keeps nothing: one close, then a new sign-in opens its own", async () => {
+    const { server, storage, locks, tabs, reads } = await reloadSetup();
+    onFirstConfirm(server, call => held(call.init));
+    const tab = tabs.beginTabCoordination("account", "ada");
+    const read = failure(reads, reads.projectStatus(session, "alpha", undefined, tab));
+    await waitForConfirm(server);
+    tabs.endTabCoordination({ close: true });
+    expect((await read).reason).toBe("coordination_ended");
+    await flush();
+    expect(storage!.map.has(KEY)).toBe(false);
+    expect(locks!.held.size).toBe(0);
+    expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)], ["coordination.close", secretOf(7)]]);
+    expect(server.calls[2]!.headers.get("authorization")).toBeNull();
+
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    expect(server.presented().slice(3)).toEqual([["coordination.open", null], ["session.describe", secretOf(8)], ["project.status", secretOf(8)]]);
   });
 });
 

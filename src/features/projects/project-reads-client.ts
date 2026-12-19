@@ -55,10 +55,14 @@ import {
  * (`invalid_coordination_session`, `coordination_session_not_live`,
  * `coordination_session_changed`) discards it; the read then starts once more
  * from scratch (all pages) with a fresh session, and a second such refusal is
- * `coordination_lost` (status 0), never an unbound retry and never a sign-out.
- * Another coordination refusal is `coordination_unavailable` (status 0). Any
- * other 401, including a torn or late refusal body, is a lost login: it stops
- * a pending lifecycle request at once.
+ * `coordination_lost` (status 0, category `unavailable`, retry `retry`), never
+ * an unbound retry and never a sign-out. The controller's own
+ * `coordination_unavailable` refusal, and a lifecycle request this tab could
+ * not share, are `coordination_unavailable` with the same category and retry;
+ * another coordination refusal (purpose, presentation, listener) is
+ * `coordination_unavailable` without them. Any other 401, including a torn or
+ * late refusal body, is a lost login: it stops a pending lifecycle request at
+ * once.
  *
  * Capacity. Only an `open` or `token` tab that has never held or adopted a
  * binding reads unbound when its open is refused for capacity (and during the
@@ -70,8 +74,12 @@ import {
  * category `unavailable`, retry `retry`), never a lost login, and a later
  * read tries again once the cool-down has passed. A renew of an adopted
  * binding that fails without an answer, with a retryable refusal or an
- * unknown outcome keeps the binding for the next read's renew; the failed
- * read itself is not repeated. A read through an ended handle is
+ * unknown outcome keeps the binding for the next read's renew; so does a renew
+ * that succeeded when its bound account confirmation then fails without an
+ * answer, by its deadline or with a retryable 503. A 401 there (a stale
+ * binding, a lost login, `account_changed`) keeps nothing, and a newly opened
+ * session is never kept or presented to a read before it was confirmed. The
+ * failed read itself is not repeated. A read through an ended handle is
  * `coordination_ended`.
  */
 
@@ -99,7 +107,9 @@ export type ProjectStatusDetail = ProjectStatusResult & { compact: false; regist
  * success, an input this client will not send). `reason` is the released
  * reason or one of this client's fixed reasons. `category` and `retry` are
  * null when the client has no answer to take them from, except for its own
- * retryable `coordination_capacity` (category `unavailable`, retry `retry`).
+ * retryable coordination failures (category `unavailable`, retry `retry`):
+ * `coordination_capacity`, `coordination_lost` and the retryable
+ * `coordination_unavailable` (see the module comment).
  */
 export class ProjectReadError extends Error {
   readonly status: number;
@@ -451,15 +461,32 @@ const capacityRefusal = (error: unknown) =>
 const accountChanged = () => new ProjectReadError(401, "account_changed", "unauthenticated", "reauthenticate");
 /** No session could be established and the read may not run unbound: retryable, never a lost login. */
 const capacityExhausted = () => new ProjectReadError(0, "coordination_capacity", "unavailable", "retry");
+/** The tab's binding was refused as stale twice, or no new one could replace a refused one: a later read may recover. */
+const coordinationLost = () => new ProjectReadError(0, "coordination_lost", "unavailable", "retry");
+/** The controller could not decide on the binding, or the tab's lifecycle request was busy: a later read may succeed. */
+const coordinationUnavailable = () => new ProjectReadError(0, "coordination_unavailable", "unavailable", "retry");
+/** A presentation the controller refuses for this request (purpose, grammar, listener): repeating it does not help. */
+const coordinationRefused = () => localError("coordination_unavailable");
 /** A renew failure that shows neither a stale binding nor a lost login: the adopted binding may be renewed again later. */
 const transientRenewFailure = (error: unknown) => error instanceof ProjectReadError && error.status !== 401
   && (error.reason === "transport_failed" || error.retry === "retry" || error.category === "outcome_unknown");
+/**
+ * An account confirmation failure that shows neither a stale binding, a lost login nor another account: no answer
+ * (its deadline is seen by the signal) or a retryable 503. A malformed or mismatched description keeps nothing.
+ */
+const transientConfirmFailure = (error: unknown) => error instanceof ProjectReadError
+  && (error.reason === "transport_failed" || (error.status === 503 && error.retry === "retry"));
 
 /** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
 function coordinationFailure(error: unknown): unknown {
-  if (staleBinding(error)) return localError("coordination_lost");
-  if (coordinationRefusal(error)) return localError("coordination_unavailable");
+  if (staleBinding(error)) return coordinationLost();
+  if (coordinationRefusal(error)) return refusalFailure(error);
   return error;
+}
+
+/** A coordination refusal that does not show the binding stale: only the controller's own unavailability is retryable. */
+function refusalFailure(error: unknown): ProjectReadError {
+  return error instanceof ProjectReadError && error.reason === "coordination_unavailable" ? coordinationUnavailable() : coordinationRefused();
 }
 
 /** `coordination.open`: exactly `{}` and no presentation; the answer must carry the secret of the session it names. */
@@ -486,7 +513,9 @@ async function confirmAccount(prepared: Prepared, accountId: string | null, pres
 /**
  * The tab's one lifecycle request: renew an adopted binding (a stale one is
  * replaced by an open), or open. Nothing is repeated, also after a lost
- * answer; a renew that failed transiently keeps its binding for a later read.
+ * answer; a renew that failed transiently keeps its binding for a later read,
+ * and so does a renewed binding whose account confirmation failed transiently.
+ * A newly opened session whose confirmation failed is neither kept nor used.
  * Only an open without any presentation may end in `capacity`: after a refused
  * renew it is `coordination_lost` for every waiter, so none of them reads
  * unbound. A stopped request (its deadline, an end or an interruption)
@@ -508,13 +537,20 @@ function establisher(prepared: Prepared, port: CoordinationPort): CoordinationEs
       if (!binding) {
         try { binding = await openCoordination(prepared, signal); } catch (error) {
           if (capacityRefusal(error)) {
-            if (candidate) throw localError("coordination_lost");
+            if (candidate) throw coordinationLost();
             return { kind: "capacity" };
           }
           throw error;
         }
       }
-      if (port.scope === "account") await confirmAccount(prepared, port.accountId, binding.secret, signal);
+      if (port.scope === "account") {
+        try { await confirmAccount(prepared, port.accountId, binding.secret, signal); } catch (error) {
+          // Only the renewed candidate is kept, for a later independent renew with this credential; never on a 401.
+          const refused = error instanceof ProjectReadError && error.status === 401;
+          if (binding === candidate && !refused && (signal.aborted || transientConfirmFailure(error))) retain();
+          throw error;
+        }
+      }
       return { kind: "bound", binding };
     } catch (error) {
       if (signal.aborted) throw localError("transport_failed");
@@ -553,13 +589,13 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
     try { outcome = await port.acquire(credential, establish, signal); } catch (error) {
       if (signal?.aborted) throw error;
       if (error instanceof TabCoordinationEnded) throw localError("coordination_ended");
-      if (!(error instanceof ProjectReadError)) throw localError("coordination_unavailable");
+      if (!(error instanceof ProjectReadError)) throw coordinationUnavailable();
       // The bound describe of a new session presented it.
       if (staleBinding(error) && attempt === 0) { presented = true; continue; }
       throw coordinationFailure(error);
     }
     if (outcome.kind === "capacity") {
-      if (presented) throw localError("coordination_lost");
+      if (presented) throw coordinationLost();
       // An account tab, or a tab that has held or adopted a binding, never reads unbound.
       if (port.scope === "account" || !outcome.unbound) throw capacityExhausted();
       try {
@@ -577,9 +613,9 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
         port.discard(binding);
         presented = true;
         if (attempt === 0 && port.live) continue;
-        throw localError(port.live ? "coordination_lost" : "coordination_ended");
+        throw port.live ? coordinationLost() : localError("coordination_ended");
       }
-      if (coordinationRefusal(error)) throw localError("coordination_unavailable");
+      if (coordinationRefusal(error)) throw refusalFailure(error);
       // A held lifecycle request never delays a sibling's lost login.
       if (lostLogin(error)) port.interrupt(error);
       throw error;

@@ -262,9 +262,10 @@ for (const [label, invalidate, reason] of [
   });
 }
 
-test("a second stale refusal ends that refresh without an unbound read, keeps the login, and the next refresh recovers", async ({ page }) => {
+test("a second stale refusal hides the projects as unavailable without an unbound read, keeps the login, and the next refresh recovers", async ({ page }) => {
   const { coordination, errors } = await mountDashboard(page);
   await expect(card(page)).toBeVisible();
+  const first = coordination.sessions[0]!;
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   // Every handle a list presents has just expired.
   coordination.beforeRead = read => {
@@ -273,29 +274,40 @@ test("a second stale refusal ends that refresh without an unbound read, keeps th
   };
 
   await emitChange(page, ["topology"], 1);
-  // The read failed as a lost binding, not a lost login: the last projects stay, marked as possibly out of date.
-  await expect(page.locator("[data-refresh-failure]")).toHaveAttribute("data-refresh-failure", "stale");
-  await expect(card(page)).toBeVisible();
+  // The read failed as a lost binding, not a lost login: a registry refusal hides the projects as retryably unavailable.
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "unavailable");
+  await expect(failure).toContainText(en("dashboard.refresh.unavailable"));
+  await expect(card(page)).toHaveCount(0);
   const failed = lists(coordination.reads.slice(mark.reads));
   expect(failed.map(read => read.outcome)).toEqual(["coordination_session_not_live", "coordination_session_not_live"]);
-  expect(failed.every(read => read.session !== null)).toBe(true);
-  const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
-  expect(reopened).toHaveLength(1);
-  expect(coordination.calls.slice(mark.calls).some(call => call.operation === "coordination.renew")).toBe(false);
-  expect(failed[1]!.session).toBe(opened(coordination, reopened[0]!).secret);
+  // The tab's handle, then one fresh handle from scratch, and never a list without one.
+  const reopened = coordination.calls.slice(mark.calls);
+  expect(reopened.map(call => call.operation)).toEqual(["coordination.open"]);
+  expectFreshOpen(reopened[0]!, BEARER);
+  expect(failed.map(read => [read.body, read.session])).toEqual([
+    [{ limit: 100 }, first.secret], [{ limit: 100 }, opened(coordination, reopened[0]!).secret],
+  ]);
   await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
   expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
+  // Neither refused handle stays in the tab.
+  expect(Object.keys((await tabState(page)).session)).not.toContain(COORDINATION_STORAGE_KEY);
 
   coordination.beforeRead = null;
   const retry = { reads: coordination.reads.length, calls: coordination.calls.length };
   await emitChange(page, ["topology"], 2);
-  await expect.poll(() => lists(coordination.reads.slice(retry.reads)).length).toBe(1);
   await expect(card(page)).toBeVisible();
-  await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
-  const recovered = coordination.calls.slice(retry.calls).filter(call => call.operation === "coordination.open");
-  expect(recovered).toHaveLength(1);
-  expect(lists(coordination.reads.slice(retry.reads)).map(presentation)).toEqual([[opened(coordination, recovered[0]!).secret, "bound"]]);
+  await expect(failure).toHaveCount(0);
+  // Exactly one new handle, presented by exactly one list.
+  const recovered = coordination.calls.slice(retry.calls);
+  expect(recovered.map(call => call.operation)).toEqual(["coordination.open"]);
+  expectFreshOpen(recovered[0]!, BEARER);
+  const next = opened(coordination, recovered[0]!);
+  expect(lists(coordination.reads.slice(retry.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
   expect(lists(coordination.reads).some(read => read.session === null)).toBe(false);
+  expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
+  expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
   expect(errors).toEqual([]);
 });
 
@@ -500,7 +512,8 @@ test("a second account refusal shows the list failure, keeps the login and never
   };
 
   await refreshProjects(page);
-  await expect(page.getByText(en("accountProjects.listFailed"))).toBeVisible();
+  // A lost binding is a retryable failure; the last projects stay beside it.
+  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")} ${en("accountProjects.stale")}`)).toBeVisible();
   const failed = lists(coordination.reads.slice(mark.reads));
   expect(failed.map(read => read.outcome)).toEqual(["coordination_session_not_live", "coordination_session_not_live"]);
   expect(failed.every(read => read.session !== null && JSON.stringify(read.body) === JSON.stringify({ limit: 100 }))).toBe(true);
@@ -547,7 +560,7 @@ test("an account tab whose binding expires while capacity is exhausted keeps the
   coordination.capacity = 0;
 
   await refreshProjects(page);
-  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("accountProjects.stale")}`)).toBeVisible();
+  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")} ${en("accountProjects.stale")}`)).toBeVisible();
   // The refused handle was replaced by one refused open; nothing was then read without a binding.
   const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
   expect(reopened.length).toBeGreaterThanOrEqual(1);
