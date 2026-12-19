@@ -1,4 +1,3 @@
-import type { RuntimeReadRequest, RuntimeReadResult } from "@/shared/contracts/runtime-read";
 import type { RuntimeMutateRequest, RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
 import type { HumanVerificationRequest } from "@/shared/contracts/human-verification";
 import type { HumanConfigurationRequest } from "@/shared/contracts/human-configuration";
@@ -10,9 +9,14 @@ import type {
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 
 /**
- * Cookie-authenticated scoped runtime routes. Authority is entirely
- * server-owned: the GUI sends resource/intent DTOs only and presents the
- * backend's denial codes honestly instead of inferring rights.
+ * Cookie-authenticated scoped runtime routes: mutations, tests and
+ * configuration. Project reads moved to the shared operations client
+ * (`@/features/projects/project-reads-client`); `/api/runtime/read` is retired.
+ * No dashboard view mounts these routes today: the account Projects tab is
+ * read-only, and the routes stay covered by their HTTPS and provider tests.
+ * Authority is entirely server-owned: the caller sends resource/intent DTOs
+ * only and presents the backend's denial codes honestly instead of inferring
+ * rights.
  */
 export class RuntimeApiError extends Error {
   constructor(readonly status: number, readonly code: string) {
@@ -47,9 +51,6 @@ async function call<T>(path: string, body: unknown, signal?: AbortSignal): Promi
   return value as T;
 }
 
-export function runtimeRead<R extends RuntimeReadRequest>(request: R, signal?: AbortSignal): Promise<Extract<RuntimeReadResult, { operation: R["operation"] }>> {
-  return call("/api/runtime/read", request, signal);
-}
 export function runtimeMutate(request: RuntimeMutateRequest, signal?: AbortSignal): Promise<RuntimeMutateResult> {
   return call("/api/runtime/mutate", request, signal);
 }

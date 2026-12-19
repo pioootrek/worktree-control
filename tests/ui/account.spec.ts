@@ -2,7 +2,11 @@ import { expect, test, type Locator, type Page, type Route } from "@playwright/t
 
 import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src/features/account/use-account-session";
 import { knowledgeSourceHref } from "../../src/shared/contracts/knowledge-links";
-import { FIXTURE_PROJECT_ID, FIXTURE_RESERVATION_ID, mockWebAuthn, mountAccount, type AccountFixture, type FixtureRawAnswer } from "./account-fixture";
+import type { AccountId } from "../../src/features/projects/project-reads-client";
+import {
+  answerProjectRead, FIXTURE_PROJECT_ID, fixtureRegistration, fixtureWorktree, mockWebAuthn, mountAccount, type AccountFixture, type FixtureProject,
+  type FixtureRawAnswer,
+} from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
@@ -151,29 +155,29 @@ test("resumes a live session after a reload and drops to sign-in when it is gone
   expect(fixture.errors).toEqual([]);
 });
 
+const LIST_READ = "/api/operations/project.list";
+const STATUS_READ = "/api/operations/project.status";
+const WORKTREES_READ = "/api/operations/project.worktrees";
+const unauthenticatedRead = { status: 401, json: { error: { category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect: null } } };
+
 /** Keep background reads from ending the session before the user can refresh. */
 async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Promise<void> {
-  const runtimeRead = "/api/runtime/read";
-  const projectReads = () => fixture.requests.filter(request => request.path === runtimeRead
-    && (request.body as { operation?: string } | null)?.operation === "list-projects").length;
-  const before = projectReads();
-  // The trace's losing request was a background configuration read. Hold all
-  // scoped read paths while the session is live, including the manual refresh.
-  for (const path of [runtimeRead, "/api/runtime/configuration", "/api/runtime/tests"]) fixture.holds.add(path);
+  const lists = () => fixture.requests.filter(request => request.path === LIST_READ).length;
+  const before = lists();
+  // Hold every project read while the session is live, the manual refresh's included.
+  for (const path of [LIST_READ, STATUS_READ, WORKTREES_READ]) fixture.holds.add(path);
   try {
     await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
-    await expect.poll(projectReads).toBeGreaterThan(before);
+    await expect.poll(lists).toBeGreaterThan(before);
     await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
 
-    // Match requireSession's expired-session contract, but deliver it only
-    // after the click and its list-projects request have both happened.
+    // The session ends server-side; the refresh's list read is the one answered 401.
     fixture.session = null;
     const [expired] = await Promise.all([
-      page.waitForResponse(response => response.url().endsWith(runtimeRead) && response.status() === 401
-        && response.request().postDataJSON()?.operation === "list-projects", { timeout: 10_000 }),
-      fixture.releaseHeld(runtimeRead, { status: 401, json: { code: "invalid_credential", error: "Fixture invalid_credential" } }),
+      page.waitForResponse(response => new URL(response.url()).pathname === LIST_READ && response.status() === 401, { timeout: 10_000 }),
+      fixture.releaseHeld(LIST_READ, unauthenticatedRead),
     ]);
-    expect(await expired.json()).toEqual({ code: "invalid_credential", error: "Fixture invalid_credential" });
+    expect(await expired.json()).toEqual(unauthenticatedRead.json);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
   } finally {
@@ -239,7 +243,7 @@ for (const knowledgeOnly of [false, true]) {
   test(`account Knowledge deep link survives an actual reload${knowledgeOnly ? " with Knowledge-only access" : ""}`, async ({ page }) => {
     const fixture = await mountAccount(page, {
       preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge,
-      ...(knowledgeOnly ? { runtimeRead: () => ({ status: 403, json: { code: "forbidden", error: "No runtime access" } }) } : {}),
+      ...(knowledgeOnly ? { projects: [] } : {}),
     });
     await expectLinkedTask(page);
     expect(new URL(page.url()).search).toBe(linkedSearch);
@@ -248,8 +252,8 @@ for (const knowledgeOnly of [false, true]) {
     await expectLinkedTask(page);
     expect(new URL(page.url()).search).toBe(linkedSearch);
     expect(fixture.requests.filter(request => request.path === "/api/auth/get-session").length).toBeGreaterThan(probes);
-    // Opening and reloading a Knowledge link must never mount the runtime panel.
-    expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/"))).toEqual([]);
+    // Opening and reloading a Knowledge link must never mount the Projects panel.
+    expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path.startsWith("/api/operations/project."))).toEqual([]);
     expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
     expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
     expect(fixture.errors).toEqual([]);
@@ -264,7 +268,7 @@ test("sign-in preserves the account Knowledge deep-link destination", async ({ p
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expectLinkedTask(page);
   expect(new URL(page.url()).search).toBe(linkedSearch);
-  expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/"))).toEqual([]);
+  expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path.startsWith("/api/operations/project."))).toEqual([]);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -520,37 +524,6 @@ for (const operation of ["task_context", "export_context"] as const) {
   });
 }
 
-test("claims a worktree with one idempotent mutation", async ({ page }) => {
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true,
-    runtimeMutate: () => ({
-      json: {
-        operation: "claim", projectId: "web",
-        claim: { reservationId: "res-1", worktreePath: "/fixture/web", expiresAt: "2030-01-01T00:30:00.000Z", maximumExpiresAt: null },
-        startRequested: false, error: null, replayed: false,
-      },
-    }),
-  });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  await page.getByLabel("Claim reason").fill("GUI proof");
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
-
-  const mutation = fixture.requests.find(request => request.path === "/api/runtime/mutate");
-  expect(mutation?.body).toMatchObject({ operation: "claim", projectId: FIXTURE_PROJECT_ID, worktreePath: "/fixture/web", reason: "GUI proof", ttlSeconds: 1800 });
-  expect(String((mutation?.body as { idempotencyKey?: string })?.idempotencyKey)).toMatch(/^[0-9a-f-]{36}$/);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("shows a current-authority denial instead of reinterpreting it", async ({ page }) => {
-  await mountAccount(page, {
-    preAuthenticated: true,
-    runtimeRead: () => ({ status: 403, json: { code: "project_access_denied", error: "Denied" } }),
-  });
-  await expect(page.getByText("This operation is not allowed for the account.")).toBeVisible();
-  // A 403 is a denial, not session loss: the sign-in screen must not appear.
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-});
-
 test("enrolling TOTP ends the session and returns to sign-in with a notice", async ({ page }) => {
   await mountAccount(page, { preAuthenticated: true, totpCode: "123456" });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
@@ -738,135 +711,6 @@ test("losing the session mid-work returns to sign-in with a session-lost notice"
   await expectSignInNotice(page, "The session expired or was revoked. Sign in again.", "neutral");
 });
 
-test("selects an environment profile and saves a preset timeout with CAS and a re-fetch", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.getByLabel("Environment profile").selectOption("ci");
-  await page.getByRole("button", { name: "Select profile" }).click();
-  await expect(page.getByText("Profile selected.")).toBeVisible();
-  const select = fixture.requests.find(request => request.path === "/api/runtime/configuration"
-    && (request.body as { operation?: string } | null)?.operation === "select_environment_profile");
-  expect(select?.body).toMatchObject({ operation: "select_environment_profile", projectId: FIXTURE_PROJECT_ID, name: "ci", expectedRevision: 3 });
-
-  await page.getByLabel("Timeout (ms)").fill("120000");
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.getByText("Timeout saved.")).toBeVisible();
-  const timeout = fixture.requests.find(request => request.path === "/api/runtime/configuration"
-    && (request.body as { operation?: string } | null)?.operation === "set_test_preset_timeout");
-  // Profile selection and timeouts share the project revision: the save after a select carries the re-read one.
-  expect(timeout?.body).toMatchObject({
-    operation: "set_test_preset_timeout", projectId: FIXTURE_PROJECT_ID,
-    worktreePath: "/fixture/web", presetId: "node:test", timeoutMs: 120000, expectedRevision: 4,
-  });
-
-  // Both saves re-fetched the fresh state instead of trusting their own write.
-  const reads = fixture.requests.filter(request => request.path === "/api/runtime/configuration"
-    && (request.body as { operation?: string } | null)?.operation === "profiles");
-  expect(reads.length).toBeGreaterThanOrEqual(2);
-  const configurations = fixture.requests.filter(request => request.path === "/api/runtime/configuration"
-    && (request.body as { operation?: string } | null)?.operation === "configuration");
-  expect(configurations.length).toBeGreaterThanOrEqual(2);
-  expect(fixture.errors).toEqual([]);
-});
-
-const conflictMessage = "The configuration changed meanwhile. The current values were reloaded; review them and try again.";
-const configurationBodies = (fixture: { requests: Array<{ path: string; body: unknown }> }, operation: string) =>
-  fixture.requests
-    .filter(request => request.path === "/api/runtime/configuration" && (request.body as { operation?: string } | null)?.operation === operation)
-    .map(request => request.body as { expectedRevision?: number; idempotencyKey?: string });
-
-test("a profile revision conflict is shown once, reloads the current values and lets a retry succeed", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, configurationConflictOnce: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.getByLabel("Environment profile").selectOption("ci");
-  await page.getByRole("button", { name: "Select profile" }).click();
-  // Exactly one alert: the panel owns the message, the project section does not repeat it.
-  await expect(page.getByText(conflictMessage)).toHaveCount(1);
-  await expect(page.getByText("Profile selected.")).toHaveCount(0);
-  // The concurrent writer's values replaced the stale draft.
-  await expect(page.getByLabel("Timeout (ms)")).toHaveValue("90000");
-  await expect(page.getByLabel("Environment profile")).toHaveValue("dev");
-
-  await page.getByLabel("Environment profile").selectOption("ci");
-  await page.getByRole("button", { name: "Select profile" }).click();
-  await expect(page.getByText("Profile selected.")).toBeVisible();
-  await expect(page.getByText(conflictMessage)).toHaveCount(0);
-  const selects = configurationBodies(fixture, "select_environment_profile");
-  expect(selects.map(body => body.expectedRevision)).toEqual([3, 4]);
-  // A retry after a reported conflict is a new intent with a new idempotency key.
-  expect(new Set(selects.map(body => body.idempotencyKey)).size).toBe(2);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("a timeout revision conflict reloads the current override and a retry carries the fresh revision", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, configurationConflictOnce: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.getByLabel("Timeout (ms)").fill("120000");
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.getByText(conflictMessage)).toHaveCount(1);
-  await expect(page.getByText("Timeout saved.")).toHaveCount(0);
-  await expect(page.getByLabel("Timeout (ms)")).toHaveValue("90000");
-
-  await page.getByLabel("Timeout (ms)").fill("120000");
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.getByText("Timeout saved.")).toBeVisible();
-  await expect(page.getByLabel("Timeout (ms)")).toHaveValue("120000");
-  expect(configurationBodies(fixture, "set_test_preset_timeout").map(body => body.expectedRevision)).toEqual([3, 4]);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("renews an own claim from the claim controls", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.getByLabel("Claim reason").fill("GUI proof");
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Renew" })).toBeVisible();
-
-  await page.getByRole("button", { name: "Renew" }).click();
-  const renew = fixture.requests.find(request => request.path === "/api/runtime/mutate"
-    && (request.body as { operation?: string } | null)?.operation === "renew");
-  expect(renew?.body).toMatchObject({ operation: "renew", projectId: FIXTURE_PROJECT_ID, reservationId: FIXTURE_RESERVATION_ID, ttlSeconds: 1800 });
-  expect(fixture.errors).toEqual([]);
-});
-
-test("cancels a queued test run", async ({ page }) => {
-  const runId = "44444444-4444-4444-8444-444444444444";
-  const state = { phase: "queued" };
-  const envelope = (phase: string) => ({
-    schemaVersion: 1, epoch: "epoch-1", cursor: "cursor-1", observedAt: "2030-01-01T00:00:00.000Z", retryAfterMs: null,
-    status: {
-      runId, projectId: FIXTURE_PROJECT_ID, presetId: "node:test", worktreePath: "/fixture/web", phase,
-      queuedAt: "2030-01-01T00:00:00.000Z", startedAt: null, finishedAt: null, exitCode: null, errorCode: null,
-      source: { queuedHead: null, preflightHead: null, finishHead: null, attribution: "pending", processOutcome: null },
-    },
-  });
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true,
-    runtimeTests: body => {
-      if (body.operation === "presets") return { json: [{ worktreePath: "/fixture/web", presets: [{ id: "node:test", timeoutMs: 60_000 }] }] };
-      if (body.operation === "enqueue") return { json: envelope(state.phase) };
-      if (body.operation === "status") return { json: envelope(state.phase) };
-      if (body.operation === "cancel") { state.phase = "cancelled"; return { json: envelope(state.phase) }; }
-      return { status: 400, json: { code: "invalid_request", error: "Unknown fixture test operation" } };
-    },
-  });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.getByRole("button", { name: "Run", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
-  await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByText("Cancelled")).toBeVisible();
-
-  const cancel = fixture.requests.find(request => request.path === "/api/runtime/tests"
-    && (request.body as { operation?: string } | null)?.operation === "cancel");
-  expect(cancel?.body).toMatchObject({ operation: "cancel", runId, projectId: FIXTURE_PROJECT_ID });
-  expect(fixture.errors).toEqual([]);
-});
-
 const signOutRequests = (fixture: AccountFixture) => fixture.requests.filter(request => request.path === "/api/auth/sign-out").length;
 const marker = (page: Page) => page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY);
 
@@ -986,28 +830,28 @@ test("a malformed get-session answer keeps a pending sign-out unconfirmed and it
 test("a late 401 from the previous session's view cannot end the next session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-    const reads = () => fixture.requests.filter(request => request.path === "/api/runtime/read").length;
+    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    const reads = () => fixture.requests.filter(request => request.path === LIST_READ).length;
     const before = reads();
 
-    // A manual refresh has no abort signal; hold its answer across a whole session change.
-    fixture.holds.add("/api/runtime/read");
-    await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+    // Hold a manual refresh's list read across a whole session change.
+    fixture.holds.add(LIST_READ);
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect.poll(reads).toBeGreaterThan(before);
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    fixture.holds.delete("/api/runtime/read");
+    fixture.holds.delete(LIST_READ);
 
     await page.getByLabel("Email address").fill("user@example.com");
     await page.getByLabel("Password", { exact: true }).fill("fixture-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
 
-    const late = page.waitForResponse(response => response.url().endsWith("/api/runtime/read") && response.status() === 401, { timeout: 10_000 });
-    await fixture.releaseHeld("/api/runtime/read", { status: 401, json: { code: "invalid_credential", error: "Fixture invalid_credential" } });
-    await late;
-    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    // The previous view aborted its read when it unmounted; whether or not the
+    // browser still takes the late 401, it reaches nothing of the new session.
+    await fixture.releaseHeld(LIST_READ, unauthenticatedRead);
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
     await expect(page.getByText("The session expired or was revoked. Sign in again.")).toHaveCount(0);
     expect(fixture.session).not.toBeNull();
@@ -1686,18 +1530,33 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   }
 });
 
-/** The installation dashboard with `/api/operations/account.*` answered by the fixture store. */
-async function mountInstallationAccounts(page: Page, options: Parameters<typeof mountDashboard>[2] = {}) {
+/** An installation bearer in the controller's exact grammar, which every operations client requires. */
+const INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
+/** The shared project reads; the dashboard fixture answers them, so this interceptor only records them. */
+const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
+
+/**
+ * The installation dashboard with `/api/operations/account.*` answered by the
+ * fixture store. Shared project reads fall back to the dashboard fixture's own
+ * handler; `reads` records the credential each one carried.
+ */
+async function mountInstallationAccounts(page: Page, options: Parameters<typeof mountDashboard>[2] = {}, { awaitShell = true } = {}) {
   const ops: AccountOperationsFixture = accountOperationsFixture();
   // Open and token modes: account administration is disabled by mode.
   ops.mode = "disabled";
   const held: Route[] = [];
+  const reads: Array<{ operation: string; authorization: string | null; productToken: string | null; cookie: string | null }> = [];
   const shell = await mountDashboard(page, dashboardFixture(), options);
   await page.route("**/api/operations/**", route => {
     const request = route.request();
     const headers = request.headers();
+    const operation = new URL(request.url()).pathname.slice("/api/operations/".length);
+    if (SHARED_READS.has(operation)) {
+      reads.push({ operation, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
+      return route.fallback();
+    }
     const answer = answerAccountOperation(ops, {
-      operation: new URL(request.url()).pathname.slice("/api/operations/".length), body: request.postDataJSON() ?? {},
+      operation, body: request.postDataJSON() ?? {},
       key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
       cookie: headers.cookie ?? null,
     });
@@ -1705,13 +1564,15 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
     if (answer === "abort") return route.abort("connectionreset");
     return route.fulfill({ status: answer.status, json: answer.json });
   });
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeVisible();
-  await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
-  return { ops, shell, held };
+  if (awaitShell) {
+    await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeVisible();
+    await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
+  }
+  return { ops, shell, held, reads };
 }
 
 test("installation dashboard: the System menu explains disabled account administration with the installation bearer only", async ({ page }) => {
-  const { ops, shell } = await mountInstallationAccounts(page, { accessToken: "wsi_fixture-installation" });
+  const { ops, shell, reads } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   await openSystemDialog(page, "accountAdmin.title");
   const dialog = page.getByRole("dialog");
   await expect(dialog.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
@@ -1723,8 +1584,10 @@ test("installation dashboard: the System menu explains disabled account administ
   await expect.poll(() => ops.calls.length).toBe(2);
   await expect(dialog.locator('[data-account-refusal="disabled"]')).toBeVisible();
   for (const call of ops.calls) {
-    expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: "Bearer wsi_fixture-installation", productToken: null, cookie: null });
+    expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   }
+  // The shared reads the dashboard made went to its own fixture, with the installation bearer only.
+  for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
@@ -1742,20 +1605,32 @@ test("installation dashboard: open mode sends no credential, not even the open-m
   expect(open.ops.calls).toHaveLength(1);
   expect(open.ops.calls[0]).toMatchObject({ operation: "account.list", authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
+  for (const read of open.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
+  expect(JSON.stringify(open.reads)).not.toContain("open-mode");
   expect(open.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a credential other than the installation token is never sent", async ({ page }) => {
-  const legacy = await mountInstallationAccounts(page, { accessToken: "ui-fixture-token" });
-  await openSystemDialog(page, "accountAdmin.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
+test("installation dashboard: a legacy token never reaches an operation, even when the shell refuses it at sign-in", async ({ page }) => {
+  const LEGACY_TOKEN = "ui-fixture-token";
+  const legacy = await mountInstallationAccounts(page, { accessToken: LEGACY_TOKEN }, { awaitShell: false });
+  const system = page.getByRole("button", { name: en("layout.system"), exact: true });
+  const signIn = page.getByRole("heading", { name: en("access.title"), exact: true });
+  await expect(system.or(signIn).first()).toBeVisible();
+  await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
+  if (await system.isVisible()) {
+    // A shell that still opens with it explains the refusal and sends nothing.
+    await openSystemDialog(page, "accountAdmin.title");
+    await expect(page.getByRole("dialog").locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
+  }
+  // No account operation was called, and no operation of any kind carried the legacy token or any other credential.
   expect(legacy.ops.calls).toEqual([]);
+  for (const read of legacy.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
+  expect(JSON.stringify(legacy.reads)).not.toContain(LEGACY_TOKEN);
   expect(legacy.shell.errors).toEqual([]);
 });
 
 test("installation dashboard: a released list is read-only, keyboard detail returns focus, and closing discards a pending read", async ({ page }) => {
-  const { ops, shell, held } = await mountInstallationAccounts(page, { accessToken: "wsi_fixture-installation" });
+  const { ops, shell, held } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   ops.mode = "allowed";
   await openSystemDialog(page, "accountAdmin.title");
   const dialog = page.getByRole("dialog");
@@ -1796,8 +1671,394 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   ops.override = null;
   await openSystemDialog(page, "accountAdmin.title");
   await expect(page.getByRole("dialog").locator("[data-account-row]")).toHaveCount(20);
-  for (const call of ops.calls) expect(call).toMatchObject({ authorization: "Bearer wsi_fixture-installation", productToken: null, key: null });
+  for (const call of ops.calls) expect(call).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, key: null });
   expect(shell.errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Projects (D3-1e): the account-mode Projects tab is a read-only view of the
+// shared project reads on the session cookie. Worktrees are discovered only on
+// request; polls are bounded; access loss and session loss clear what was shown.
+// ---------------------------------------------------------------------------
+
+const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
+const projectHeading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true, level: 2 });
+const registrationItem = (page: Page, id: string) => page.locator(`[data-project-registration="${id}"]`);
+const worktreeList = (page: Page, registration: string) => page.getByRole("list", { name: en("accountProjects.worktreesOf", { name: registration }), exact: true });
+const loadWorktreesButton = (page: Page) => page.getByRole("button", { name: en("accountProjects.loadWorktrees"), exact: true });
+const projectCalls = (fixture: AccountFixture, operation: string) => fixture.projectCalls.filter(call => call.operation === operation);
+const readCount = (fixture: AccountFixture, operation: string) => projectCalls(fixture, operation).length;
+const publicRefusal = (status: number, category: string, reason: string, retry = "none") => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
+/** Real time for in-flight answers to land; the page's clock may be paused. */
+const settle = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
+/** Stop the page's clock just ahead of now, so only an explicit fast-forward fires a poll. */
+const pauseClock = (page: Page) => page.clock.pauseAt(Date.now() + 1_000);
+
+const twoProjects = (): FixtureProject[] => [
+  { projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] },
+  { projectId: OTHER_PROJECT_ID, name: "Fixture API", status: "active", registrations: [fixtureRegistration("api", { port: 3100 })] },
+];
+
+test("Projects: read-only session reads with real DTOs, no bearer and no runtime route; worktrees only on request, one discovery at a time", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const web = registrationItem(page, "web");
+  await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
+  for (const text of [en("phase.stopped"), "3000", "/fixture/web", en("accountProjects.claim.none")]) await expect(web).toContainText(text);
+  await expect(page.getByText(en("accountProjects.readOnly"))).toBeVisible();
+  // No action is offered, whatever the account's roles: nothing to claim, control, test or configure.
+  for (const name of ["Claim", "Renew", "Release", "Start", "Restart", "Stop", "Run", "Select profile", "Save"]) {
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
+  }
+  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }]);
+  await expect.poll(() => readCount(fixture, "project.status")).toBeGreaterThanOrEqual(1);
+  expect(projectCalls(fixture, "project.status")[0]!.body).toEqual({ projectId: FIXTURE_PROJECT_ID, compact: false });
+  // Discovery runs Git: never automatically.
+  expect(readCount(fixture, "project.worktrees")).toBe(0);
+  await expect(worktreeList(page, "web")).toHaveCount(0);
+
+  fixture.holds.add(WORKTREES_READ);
+  try {
+    await loadWorktreesButton(page).click();
+    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
+    await expect(loadWorktreesButton(page)).toBeDisabled();
+    await expect(page.getByText(en("accountProjects.worktreesLoading"))).toBeVisible();
+    // A second press while the first discovery runs starts nothing.
+    await loadWorktreesButton(page).click({ force: true });
+    await settle();
+    expect(readCount(fixture, "project.worktrees")).toBe(1);
+    fixture.holds.delete(WORKTREES_READ);
+    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+  const trees = worktreeList(page, "web");
+  await expect(trees.getByRole("listitem")).toHaveCount(1);
+  for (const text of ["/fixture/web", "main", "abcdef1", en("accountProjects.dirty.clean")]) await expect(trees).toContainText(text);
+  await expect(loadWorktreesButton(page)).toBeEnabled();
+  // Every further discovery is another explicit request.
+  await loadWorktreesButton(page).click();
+  await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(2);
+  await settle();
+  expect(readCount(fixture, "project.worktrees")).toBe(2);
+  expect(projectCalls(fixture, "project.worktrees").map(call => call.body)).toEqual([{ projectId: FIXTURE_PROJECT_ID }, { projectId: FIXTURE_PROJECT_ID }]);
+
+  // The session cookie is the only credential: no bearer, no product token, and no retired or deferred runtime route.
+  for (const call of fixture.projectCalls) expect(call).toMatchObject({ authorization: null, productToken: null });
+  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
+  expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/"))).toEqual([]);
+  expect(fixture.requests.filter(request => request.path === "/api/identity")).toEqual([]);
+  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: every page of a long list, archived projects, none and many registrations, held claims and truncation notices", async ({ page }) => {
+  const id = (index: number) => `p-${String(index).padStart(3, "0")}`;
+  const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: [] }));
+  projects[0] = {
+    ...projects[0]!, name: "Alpha multi",
+    registrations: [
+      fixtureRegistration("alpha-web", { port: 3002, worktreePath: null, selectedWorktreePath: null }),
+      fixtureRegistration("alpha-api", {
+        port: 3001, phase: "running", worktreePath: "/fixture/alpha-api-feature", startedAt: "2030-01-01T00:00:00.000Z", claim: "other",
+        claimHolder: { kind: "agent", accountId: "agent-ci" as AccountId },
+      }),
+    ],
+  };
+  projects[1] = { ...projects[1]!, name: "Archived one", status: "archived" };
+  projects[2] = { ...projects[2]!, name: "Wide project", registrations: Array.from({ length: 17 }, (_, index) => fixtureRegistration(`wide-${String(index).padStart(2, "0")}`, { port: 4000 + index })) };
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects });
+
+  await expect(projectHeading(page, "Alpha multi")).toBeVisible();
+  // Both pages were read, the second at the first one's cursor.
+  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }, { limit: 100, cursor: `p:${id(99)}` }]);
+  const select = page.getByLabel(en("account.projects"), { exact: true });
+  await expect(select.locator("option")).toHaveCount(101);
+  await expect(select.locator(`option[value="${id(100)}"]`)).toHaveText(`Project ${id(100)}`);
+  await expect(select.locator(`option[value="${id(1)}"]`)).toHaveText(en("accountProjects.archivedOption", { name: "Archived one" }));
+
+  // Many registrations, each its own entry, in registration order.
+  await expect(page.getByRole("list", { name: en("accountProjects.registrations"), exact: true }).getByRole("heading", { level: 3 })).toHaveText(["alpha-api", "alpha-web"]);
+  const api = registrationItem(page, "alpha-api");
+  for (const text of [en("phase.running"), "3001", "/fixture/alpha-api-feature", "/fixture/alpha-api", `${en("accountProjects.claim.other")} · ${en("accountProjects.holder.agent")} agent-ci`, en("accountProjects.startedAt")]) {
+    await expect(api).toContainText(text);
+  }
+  await expect(registrationItem(page, "alpha-web")).toContainText(en("accountProjects.noWorktree"));
+
+  // An archived project with no registration says both.
+  await select.selectOption(id(1));
+  await expect(projectHeading(page, "Archived one")).toBeVisible();
+  await expect(page.locator("[data-project-archived]")).toHaveText(en("accountProjects.archived"));
+  await expect(page.getByText(en("accountProjects.noRegistrations"))).toBeVisible();
+  await expect(projectHeading(page, "Alpha multi")).toHaveCount(0);
+
+  // More registrations than one read releases: the first 16 and a notice, in status and in discovery.
+  await select.selectOption(id(2));
+  await expect(projectHeading(page, "Wide project")).toBeVisible();
+  await expect(page.locator("[data-project-registration]")).toHaveCount(16);
+  await expect(page.getByText(en("accountProjects.registrationsTruncated", { count: 16 }))).toBeVisible();
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "wide-15")).toBeVisible();
+  await expect(page.getByText(en("accountProjects.worktreeRegistrationsTruncated", { count: 16 }))).toBeVisible();
+  expect(projectCalls(fixture, "project.status").map(call => call.body)).toEqual(expect.arrayContaining([id(0), id(1), id(2)].map(projectId => ({ projectId, compact: false }))));
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: partial, unavailable, truncated and empty discoveries, detached heads and unknown status are explicit", async ({ page }) => {
+  const head = "1234567890abcdef1234567890abcdef12345678";
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true,
+    projects: [{
+      projectId: FIXTURE_PROJECT_ID, name: "Discovery", status: "active", registrations: [
+        fixtureRegistration("disc-a", { discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [
+          fixtureWorktree("/w/a-main"),
+          fixtureWorktree("/w/a-feature", { branch: null, detached: true, head, shortHead: "1234567", dirty: true, locked: true, prunable: true }),
+        ] } }),
+        fixtureRegistration("disc-b", { discovered: { discovery: "partial", worktreesTruncated: true, worktrees: [fixtureWorktree("/w/b", { dirty: null })] } }),
+        fixtureRegistration("disc-c", { discovered: { discovery: "unavailable", worktreesTruncated: false, worktrees: [] } }),
+        fixtureRegistration("disc-d", { discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [] } }),
+      ],
+    }],
+  });
+  await expect(projectHeading(page, "Discovery")).toBeVisible();
+  await loadWorktreesButton(page).click();
+
+  const a = worktreeList(page, "disc-a");
+  await expect(a.getByRole("listitem")).toHaveCount(2);
+  const feature = a.locator('[data-project-worktree="/w/a-feature"]');
+  for (const text of [en("accountProjects.detached", { head: "1234567" }), en("accountProjects.dirty.dirty"), en("accountProjects.locked"), en("accountProjects.prunable")]) {
+    await expect(feature).toContainText(text);
+  }
+  await expect(a.locator('[data-project-worktree="/w/a-main"]')).toContainText(en("accountProjects.dirty.clean"));
+
+  const b = registrationItem(page, "disc-b");
+  await expect(b).toContainText(en("accountProjects.discoveryPartial"));
+  await expect(b.locator('[data-project-worktree="/w/b"]')).toContainText(en("accountProjects.dirty.unknown"));
+  await expect(b.locator("[data-worktrees-truncated]")).toHaveText(en("accountProjects.worktreesTruncated"));
+
+  const c = registrationItem(page, "disc-c");
+  await expect(c).toContainText(en("accountProjects.discoveryUnavailable"));
+  await expect(worktreeList(page, "disc-c")).toHaveCount(0);
+  await expect(registrationItem(page, "disc-d")).toContainText(en("accountProjects.noWorktrees"));
+  expect(readCount(fixture, "project.worktrees")).toBe(1);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: an account with no readable project sees an honest empty state and can refresh it", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: [] });
+  await expect(page.getByText(en("account.noProjects"))).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2 })).toHaveCount(0);
+  await expect(loadWorktreesButton(page)).toHaveCount(0);
+  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+  await expect.poll(() => readCount(fixture, "project.list")).toBe(2);
+  // A project granted meanwhile appears on the next read.
+  fixture.projects.push({ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] });
+  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+for (const [status, category, reason] of [[403, "forbidden", "permission_denied"], [404, "not_found", "resource_not_found"]] as const) {
+  test(`Projects: a ${status} on the selected project clears its data and refreshes visibility once, without a loop`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+    await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+    await loadWorktreesButton(page).click();
+    await expect(worktreeList(page, "web")).toBeVisible();
+    await pauseClock(page);
+    await settle();
+
+    // Still listed, no longer readable: the next status poll is refused.
+    fixture.projectReadOverride = call => (call.operation === "project.status" ? publicRefusal(status, category, reason) : null);
+    const lists = readCount(fixture, "project.list"), statuses = readCount(fixture, "project.status"), discoveries = readCount(fixture, "project.worktrees");
+    await page.clock.fastForward(10_000);
+    await expect(page.locator("[data-project-access-lost]")).toHaveText(en("accountProjects.accessLost"));
+    await expect(registrationItem(page, "web")).toHaveCount(0);
+    await expect(worktreeList(page, "web")).toHaveCount(0);
+    await expect(page.getByText("/fixture/web")).toHaveCount(0);
+    await expect(loadWorktreesButton(page)).toHaveCount(0);
+    await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
+    // One refusal, one list read; nothing more until the next poll.
+    await settle();
+    expect([readCount(fixture, "project.status"), readCount(fixture, "project.list"), readCount(fixture, "project.worktrees")]).toEqual([statuses + 1, lists + 1, discoveries]);
+    await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+
+    // Access restored: the next poll shows the status again, and worktrees wait for a request.
+    fixture.projectReadOverride = null;
+    await page.clock.fastForward(10_000);
+    await expect(registrationItem(page, "web")).toBeVisible();
+    await expect(page.locator("[data-project-access-lost]")).toHaveCount(0);
+    await expect(worktreeList(page, "web")).toHaveCount(0);
+    expect(readCount(fixture, "project.worktrees")).toBe(discoveries);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("Projects: a project the list no longer releases is dropped with a notice, and the next one is shown", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, projects: twoProjects() });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web")).toBeVisible();
+  await pauseClock(page);
+  await settle();
+
+  fixture.projects.splice(0, 1);
+  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+  await expect(projectHeading(page, "Fixture API")).toBeVisible();
+  await expect(page.locator("[data-project-removed]")).toHaveText(en("accountProjects.removed", { name: "Fixture Web" }));
+  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
+  await expect(registrationItem(page, "web")).toHaveCount(0);
+  await expect(worktreeList(page, "web")).toHaveCount(0);
+  await expect(page.getByLabel(en("account.projects"), { exact: true }).locator("option")).toHaveText(["Fixture API"]);
+  // Bounded: whatever the removed project's last status answer did, the reads stop.
+  await settle();
+  const counts = [readCount(fixture, "project.list"), readCount(fixture, "project.status")];
+  await settle();
+  expect([readCount(fixture, "project.list"), readCount(fixture, "project.status")]).toEqual(counts);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: a remap makes loaded worktrees stale, and a discovery conflict or busy refusal says so without stale data", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, projects: twoProjects() });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web")).toBeVisible();
+  await pauseClock(page);
+  await settle();
+
+  // The registration moves to the other project and a new one takes its place.
+  const [web, api] = fixture.projects;
+  api!.registrations.push(web!.registrations[0]!);
+  web!.registrations = [fixtureRegistration("web-next", { port: 3200 })];
+  const discoveries = readCount(fixture, "project.worktrees");
+  await page.clock.fastForward(10_000);
+  await expect(registrationItem(page, "web-next")).toBeVisible();
+  await expect(registrationItem(page, "web")).toHaveCount(0);
+  await expect(worktreeList(page, "web")).toHaveCount(0);
+  await expect(page.locator('[data-worktrees-failure="changed"]')).toHaveText(en("accountProjects.worktreesChanged"));
+  expect(readCount(fixture, "project.worktrees")).toBe(discoveries);
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web-next")).toBeVisible();
+  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
+
+  // The registrations change during discovery: nothing is shown, and the status is read once more.
+  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(409, "conflict", "resource_changed") : null);
+  const statuses = readCount(fixture, "project.status");
+  await loadWorktreesButton(page).click();
+  await expect(page.locator('[data-worktrees-failure="changed"]')).toHaveText(en("accountProjects.worktreesChanged"));
+  await expect(worktreeList(page, "web-next")).toHaveCount(0);
+  await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
+  await settle();
+  expect(readCount(fixture, "project.status")).toBe(statuses + 1);
+
+  // Discovery capacity is full: a retriable refusal, not a failed discovery.
+  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(503, "busy", "discovery_capacity", "retry") : null);
+  await loadWorktreesButton(page).click();
+  await expect(page.locator('[data-worktrees-failure="busy"]')).toHaveText(`${en("accountProjects.worktreesFailed")} ${en("accountProjects.busy")}`);
+  await expect(registrationItem(page, "web-next")).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: a 401 on the status poll ends the session and hides the project", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await pauseClock(page);
+  await settle();
+  fixture.session = null;
+  await page.clock.fastForward(10_000);
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: a 401 on a worktree discovery ends the session", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? unauthenticatedRead : null);
+  await loadWorktreesButton(page).click();
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+  await expect(page.getByText("/fixture/web")).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Projects: changing the project abandons the previous project's pending reads; their late answers never render", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: twoProjects() });
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const select = page.getByLabel(en("account.projects"), { exact: true });
+  try {
+    // A held status read of Fixture Web, then a switch to Fixture API.
+    fixture.holds.add(STATUS_READ);
+    const statuses = readCount(fixture, "project.status");
+    await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+    await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
+    fixture.holds.delete(STATUS_READ);
+    await select.selectOption(OTHER_PROJECT_ID);
+    await expect(registrationItem(page, "api")).toBeVisible();
+    await fixture.releaseHeld(STATUS_READ, answerProjectRead(fixture.projects, "acct-1", "project.status", { projectId: FIXTURE_PROJECT_ID, compact: false })!);
+    await settle();
+    await expect(projectHeading(page, "Fixture API")).toBeVisible();
+    await expect(registrationItem(page, "web")).toHaveCount(0);
+
+    // A held discovery of Fixture API, then a switch back to Fixture Web.
+    fixture.holds.add(WORKTREES_READ);
+    await loadWorktreesButton(page).click();
+    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
+    fixture.holds.delete(WORKTREES_READ);
+    await select.selectOption(FIXTURE_PROJECT_ID);
+    await expect(registrationItem(page, "web")).toBeVisible();
+    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: OTHER_PROJECT_ID })!);
+    await settle();
+    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+    await expect(loadWorktreesButton(page)).toBeEnabled();
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+test("Projects: long names and paths fit 320 and 390 px in English and Polish with Refresh and Load worktrees reachable", async ({ page }) => {
+  const deep = "/home/developer/development/.worktrees/an-unusually-long-repository-name-for-layout/feature/with-a-very-long-branch-directory-name";
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true,
+    projects: [{
+      projectId: FIXTURE_PROJECT_ID, name: "A project with a remarkably long name that has to wrap on a phone", status: "archived",
+      registrations: [fixtureRegistration("registration-with-a-long-identifier-for-layout", {
+        worktreePath: deep, selectedWorktreePath: `${deep}-selected`,
+        discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [fixtureWorktree(deep, { branch: "feature/an-extremely-long-branch-name-without-any-natural-break-points" })] },
+      })],
+    }],
+  });
+  const name = "A project with a remarkably long name that has to wrap on a phone";
+  await expect(projectHeading(page, name)).toBeVisible();
+  await loadWorktreesButton(page).click();
+  await expect(page.locator(`[data-project-worktree="${deep}"]`)).toBeVisible();
+  for (const locale of ["en", "pl"] as const) {
+    if (locale === "pl") await page.getByRole("button", { name: translate("en", "language.label"), exact: true }).click();
+    for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {
+      await page.setViewportSize(viewport);
+      await expect(projectHeading(page, name)).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      for (const control of [
+        page.getByRole("button", { name: translate(locale, "accountProjects.refresh"), exact: true }),
+        page.getByRole("button", { name: translate(locale, "accountProjects.loadWorktrees"), exact: true }),
+        page.getByLabel(translate(locale, "account.projects"), { exact: true }),
+      ]) {
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeInViewport();
+        const box = (await control.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+      }
+      await expect(page.getByRole("list", { name: translate(locale, "accountProjects.worktreesOf", { name: "registration-with-a-long-identifier-for-layout" }), exact: true })).toBeVisible();
+    }
+  }
+  await expect(page.getByText(translate("pl", "accountProjects.archived"), { exact: true })).toBeVisible();
+  expect(readCount(fixture, "project.worktrees")).toBe(1);
+  expect(fixture.errors).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
