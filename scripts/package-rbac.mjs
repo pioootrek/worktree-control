@@ -3854,8 +3854,8 @@ try {
   for (const key of ["retired", "operatorFirst", "admin", "selfRecovery", "lastAdmin", "factors", "quarantine"]) assert(providerEvidence[key], `provider evidence: ${key}`);
   assert.equal(providerEvidence.operatorFirst.lane, fresh ? "fresh" : "upgraded");
   assert.equal(providerEvidence.selfRecovery.refusal.effect, "committed", "The self-recovery refusal states that the change committed.");
-  assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
   await assertNoProviderSecretLeak("end of the lane");
+  assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
