@@ -1,4 +1,4 @@
-import type { SqliteStateStore } from "../infrastructure/sqlite/sqlite-state-store";
+import type { SqliteStateStore } from "../infrastructure/sqlite";
 import { McpInitializeLimiter } from "../modules/mcp-sessions";
 
 /**
