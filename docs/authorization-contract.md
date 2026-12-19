@@ -3137,19 +3137,20 @@ imports under `tests/`, and a `src/` importer of such a helper.
 
 `APPROVED_IMPORTERS` in the [guard test](../src/server/modules/operations/unmounted.test.ts)
 names each permitted importer of the module or shared contract and gives
-its reason. Missing files and stale entries fail. For the D3-1a through
-D3-1e entries in `NARROW_IMPORTERS`, the guard also checks the exact files
+its reason. Missing files and stale entries fail. For the entries in
+`NARROW_IMPORTERS`, the guard also checks the exact files
 that each direct import may reach. For example, the browser account and
 project clients can import only the shared contract from this set. They cannot import Node
 builtins or server or CLI code. The provider lifetime can use the operations
 index and shared contract. The CLI credential input parser uses the index
 for the operation ID type.
 
-For D1c-2 the CLI session file uses the mode values from the shared contract.
-The online session command and the bootstrap revocation checks use the
-operations public index and the shared contract. Only the bootstrap test
-needs the credential verifier fixture. The tab lifecycle keeps its own
-browser state. The project reads client supplies the wire requests.
+For D1c-2 the CLI session file and the admin socket use the mode values
+from the shared contract. The online session command and the bootstrap
+revocation checks use the operations public index and the shared contract.
+The CLI command test uses the index. The bootstrap test also needs the
+shared contract and the credential verifier fixture. The tab lifecycle
+module has no imports. The project reads client supplies the wire requests.
 
 Separate guards limit where the application can mount the runtime.
 
