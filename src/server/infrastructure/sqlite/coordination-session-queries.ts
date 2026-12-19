@@ -30,13 +30,23 @@ import { schemaTarget } from "./migration-registry";
  * close receipt for {@link COORDINATION_RECEIPT_MS}. A write whose `now` is
  * earlier than a time the row already records is refused (clock reversal).
  *
- * Capacity is counted over live rows, atomically with the insert: the MCP
- * listener has its own budget (global, per stable owner, per credential),
- * the API and unix listeners share another (global, per owner). The stable
- * owner is the account when there is one, otherwise the installation or the
- * local operator (`actorKind`). Every row, close receipts included, counts
- * against the physical bound; expired rows and elapsed receipts are sweepable
- * and do not. The shared legacy MCP budget is not part of this store.
+ * Capacity is counted atomically with the insert. Live rows count against
+ * the live budgets: the MCP listener has its own (global, per stable owner,
+ * per credential), the API and unix listeners share another (global, per
+ * owner). The stable owner is the account when there is one, otherwise the
+ * installation or the local operator (`actorKind`). Every row that is not yet
+ * sweepable (live rows and retained close receipts) counts against the
+ * physical bound and against its owner's retained bound in its pool, so one
+ * owner's open-and-close churn cannot hold the physical bound; expired rows
+ * and elapsed receipts are sweepable and count against nothing. No unexpired
+ * receipt is evicted to make room, and close is never refused for capacity.
+ * The shared legacy MCP budget is not part of this store.
+ *
+ * Deletion is the end of a row: {@link CoordinationSessionPort.expire}
+ * deletes one exact expired row or elapsed receipt as soon as an operation
+ * has verified its expiry, `sweep` deletes them in bounded batches and
+ * `activate` deletes them all at controller start, so a clock set back after
+ * a refusal at expiry revives nothing.
  */
 export { COORDINATION_SESSION_VERSION };
 /** Deadline of a session that has never been used, from its creation. */
@@ -58,6 +68,10 @@ export const COORDINATION_LIMITS = Object.freeze({
   otherGlobal: 64,
   /** Live API and unix sessions of one owner (account, operator or installation). */
   otherOwner: 16,
+  /** MCP rows of one stable owner, across its credentials, that are not yet sweepable: live sessions and retained receipts. */
+  mcpOwnerRetained: 64,
+  /** API and unix rows of one owner that are not yet sweepable: live sessions and retained receipts. */
+  otherOwnerRetained: 32,
   /** Stored rows of every state that are not yet sweepable. */
   physical: 512,
 });
@@ -97,7 +111,8 @@ export interface CoordinationSessionPort {
   renew(row: CoordinationRow, now: number): CoordinationRow;
   use(row: CoordinationRow, now: number): CoordinationRow;
   close(row: CoordinationRow, now: number): CoordinationRow;
-  activate(mode: string): void;
+  expire(row: CoordinationRow, now: number): void;
+  activate(mode: string, now: number): void;
   sweep(now: number): number;
   counts(now: number): CoordinationCounts;
 }
@@ -116,7 +131,9 @@ export type CoordinationSessionRefusal =
   /** A new row's ID is already stored. */
   | "duplicate"
   /** The close receipt's retention has elapsed. */
-  | "receipt_expired";
+  | "receipt_expired"
+  /** Deletion of a row that is still live at `now`, or of a close receipt still retained. */
+  | "not_expired";
 
 /** Thrown by a write whose preconditions no longer hold inside its transaction; nothing was written. */
 export class CoordinationSessionConflict extends Error {
@@ -260,9 +277,10 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
   }
 
   /**
-   * Whether `row`, created at `now`, fits every live bound and the physical
-   * bound (sweepable rows excluded, as `create` removes them first). Read-only;
-   * `create` checks again atomically.
+   * Whether `row`, created at `now`, fits every live bound, its owner's
+   * retained bound in its pool and the physical bound (sweepable rows
+   * excluded, as `create` removes them first). Read-only; `create` checks
+   * again atomically.
    */
   capacity(row: CoordinationRow, now: number): boolean {
     return this.#room(shape(row), time(now));
@@ -272,7 +290,8 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
    * Stores a new row created at `now` in one immediate transaction: the row
    * must be fresh (created at `now`, unused, open, first-use deadline), bound
    * to the current installation and policy generation, with an unused ID and
-   * room under every bound. Sweepable rows are deleted first (bounded).
+   * room under every bound. Sweepable rows are then deleted (bounded) before
+   * the insert, in the same transaction; a refusal deletes nothing.
    */
   create(row: CoordinationRow, now: number): void {
     this.#outside();
@@ -336,21 +355,51 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
   }
 
   /**
-   * Durably deletes every row the activated `mode` cannot use: another mode,
-   * another installation or another policy generation (all of them for
-   * `legacy`). The controller's activated mode, never a pending selection.
-   * Deleted rows never return, so a change A→B→A revives nothing.
+   * Deletes the exact `row` once an operation has verified at `now` that it
+   * can no longer be used: an open row whose deadline has passed
+   * (`now >= expiresAt`) or a close receipt whose retention has elapsed
+   * (`now >= retainUntil`). One immediate transaction re-checks that the
+   * stored row equals the presented one in every field and is bound to the
+   * current installation and policy generation, and the conditional delete
+   * matches every stored field, so it removes that row or nothing. A live
+   * row, a retained receipt, a missing, changed or newer row, another
+   * installation or policy generation, a clock reversal and malformed input
+   * are refused without a write. The caller's refusal stands either way; a
+   * `stale_row` here may mean a sweep or another expiry deleted it first.
    */
-  activate(mode: string): void {
+  expire(row: CoordinationRow, now: number): void {
     this.#outside();
-    const activated = member(ACTIVATED_MODES, mode, "activated mode");
+    const presented = shape(row), at = time(now);
+    this.database.transaction(() => {
+      const current = this.#current(presented, at);
+      if (current.closedAt === null ? live(current, at) : at < current.retainUntil!) throw new CoordinationSessionConflict("not_expired");
+      const exact = FIELDS.map(field => `${column(field)} IS ?`).join(" AND ");
+      const deleted = this.database.prepare(`DELETE FROM coordination_sessions WHERE ${exact}`).run(...FIELDS.map(field => current[field])).changes;
+      if (deleted !== 1) throw new Error("Coordination session expiry changed an unexpected number of rows.");
+    }).immediate();
+  }
+
+  /**
+   * Startup activation at `now`, in one immediate transaction: durably
+   * deletes every row the activated `mode` cannot use (another mode, another
+   * installation or another policy generation; all of them for `legacy`),
+   * then every expired row and elapsed close receipt. The controller's
+   * activated mode, never a pending selection. Deleted rows never return, so
+   * a change A→B→A, or a clock set back after the start, revives nothing.
+   * Live rows and retained receipts of the activated binding stay.
+   */
+  activate(mode: string, now: number): void {
+    this.#outside();
+    const activated = member(ACTIVATED_MODES, mode, "activated mode"), at = time(now);
     this.database.transaction(() => {
       const { installationId, policyGeneration } = this.policy();
       const incompatible = "mode<>? OR installation_id<>? OR policy_generation<>?";
       this.database.prepare(`DELETE FROM coordination_sessions WHERE ${incompatible}`).run(activated, installationId, policyGeneration);
-      const { n } = this.database.prepare(`SELECT count(*) AS n FROM coordination_sessions WHERE ${incompatible}`)
-        .get(activated, installationId, policyGeneration) as { n: number };
-      if (n !== 0) throw new Error("Incompatible coordination sessions remain after activation.");
+      // Every sweepable row in one statement; validation from step 59 bounds the table to the physical limit.
+      this.database.prepare(`DELETE FROM coordination_sessions WHERE ${SWEEPABLE}`).run(at, at);
+      const { n } = this.database.prepare(`SELECT count(*) AS n FROM coordination_sessions WHERE (${incompatible}) OR ${SWEEPABLE}`)
+        .get(activated, installationId, policyGeneration, at, at) as { n: number };
+      if (n !== 0) throw new Error("Incompatible or sweepable coordination sessions remain after activation.");
     }).immediate();
   }
 
@@ -439,12 +488,16 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
     if (count(`NOT ${SWEEPABLE}`, at, at) >= COORDINATION_LIMITS.physical) return false;
     const owner = "installation_id=? AND actor_kind=? AND account_id IS ?";
     const ownerValues = [row.installationId, row.actorKind, row.accountId] as const;
+    // The owner's retained bound in its pool: live sessions and unexpired receipts together.
+    const retained = (pool: string) => count(`NOT ${SWEEPABLE} AND ${pool} AND ${owner}`, at, at, ...ownerValues);
     if (row.listener === "mcp") {
       if (count(`${LIVE} AND listener='mcp'`, at) >= COORDINATION_LIMITS.mcpGlobal) return false;
       if (count(`${LIVE} AND listener='mcp' AND ${owner}`, at, ...ownerValues) >= COORDINATION_LIMITS.mcpOwner) return false;
+      if (retained("listener='mcp'") >= COORDINATION_LIMITS.mcpOwnerRetained) return false;
       return count(`${LIVE} AND listener='mcp' AND path=? AND credential_id IS ?`, at, row.path, row.credentialId) < COORDINATION_LIMITS.mcpCredential;
     }
     if (count(`${LIVE} AND listener<>'mcp'`, at) >= COORDINATION_LIMITS.otherGlobal) return false;
-    return count(`${LIVE} AND listener<>'mcp' AND ${owner}`, at, ...ownerValues) < COORDINATION_LIMITS.otherOwner;
+    if (count(`${LIVE} AND listener<>'mcp' AND ${owner}`, at, ...ownerValues) >= COORDINATION_LIMITS.otherOwner) return false;
+    return retained("listener<>'mcp'") < COORDINATION_LIMITS.otherOwnerRetained;
   }
 }

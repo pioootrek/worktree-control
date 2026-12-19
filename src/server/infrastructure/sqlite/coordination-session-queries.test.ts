@@ -100,11 +100,14 @@ describe("coordination session storage: schema and policy", () => {
     try {
       const { installation } = database.prepare("SELECT installation FROM security_checkpoint").get() as { installation: string };
       expect(policy).toEqual({ installationId: installation, policyGeneration: new AuthenticationQueries(database).getAuthenticationPolicy().generation });
+      // An expired row the refused activation must not sweep: its transaction rolls back whole.
+      const expired = randomUUID();
+      rawInsert(database).run(expired, hex(), policy.installationId, policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
       database.prepare("UPDATE controller_settings SET value_json='{}' WHERE key='authentication'").run();
       expect(() => sessions.policy()).toThrow();
-      expect(() => sessions.create(base(policy), T0)).toThrow();
-      expect(() => sessions.activate("token")).toThrow();
-      expect(rows(database)).toEqual([]);
+      expect(() => sessions.create(base(policy, T0 + COORDINATION_LIFETIME_MS), T0 + COORDINATION_LIFETIME_MS)).toThrow();
+      expect(() => sessions.activate("token", T0 + COORDINATION_LIFETIME_MS)).toThrow();
+      expect(rows(database)).toEqual([expired]);
     } finally { database.close(); }
   });
 
@@ -197,7 +200,8 @@ describe("coordination session storage: creation", () => {
       expect(() => inside(() => sessions.use(created, T0))).toThrow("outside a transaction");
       expect(() => inside(() => sessions.renew(created, T0))).toThrow("outside a transaction");
       expect(() => inside(() => sessions.close(created, T0))).toThrow("outside a transaction");
-      expect(() => inside(() => sessions.activate("better-auth"))).toThrow("outside a transaction");
+      expect(() => inside(() => sessions.expire(created, created.expiresAt))).toThrow("outside a transaction");
+      expect(() => inside(() => sessions.activate("better-auth", T0 + COORDINATION_LIFETIME_MS))).toThrow("outside a transaction");
       expect(() => inside(() => sessions.sweep(T0 + COORDINATION_LIFETIME_MS))).toThrow("outside a transaction");
       expect(rows(database)).toEqual([created.id]);
       expect(sessions.read(created.id)).toEqual(created);
@@ -350,26 +354,34 @@ describe("coordination session storage: capacity", () => {
   it("counts every unswept row, receipts included, against the physical bound; churn reclaims only sweepable rows", () => {
     const { database, sessions, policy, open } = world();
     try {
-      for (let index = 0; index < COORDINATION_LIMITS.physical; index += 1) sessions.close(open(humanRow(policy, `human-${index % 4}`)), T0);
+      // Enough distinct owners that none reaches its retained bound before the physical one is full.
+      const owners = COORDINATION_LIMITS.physical / COORDINATION_LIMITS.otherOwnerRetained;
+      expect(Number.isInteger(owners)).toBe(true);
+      for (let index = 0; index < COORDINATION_LIMITS.physical; index += 1) sessions.close(open(humanRow(policy, `human-${index % owners}`)), T0);
       expect(sessions.counts(T0)).toEqual({ mcp: 0, other: 0 });
       expect(sessions.capacity(humanRow(policy, "human-x"), T0)).toBe(false);
       expect(() => sessions.create(humanRow(policy, "human-x"), T0)).toThrow(conflict("capacity"));
+      // No reserve: a new MCP owner and the unix operator are refused at the physical bound too.
+      expect(sessions.capacity(agentRow(policy, "agent-x", 1), T0)).toBe(false);
+      expect(() => sessions.create(operatorRow(policy), T0)).toThrow(conflict("capacity"));
       const later = T0 + COORDINATION_RECEIPT_MS - 1;
       expect(sessions.capacity(humanRow(policy, "human-x", later), later)).toBe(false);
       // At the receipts' end every row is sweepable: creation removes them and stores the new row.
       const end = T0 + COORDINATION_RECEIPT_MS;
       const successor = open(humanRow(policy, "human-x", end));
       expect(rows(database)).toEqual([successor.id]);
-      // Churn: repeated open and close never exceeds the bound and keeps unexpired receipts.
+      // Churn below the owner's retained bound: repeated open and close never exceeds the physical bound and keeps unexpired receipts.
+      const step = 4000;
+      expect(COORDINATION_RECEIPT_MS / step).toBeLessThan(COORDINATION_LIMITS.otherOwnerRetained);
       let at = end;
       for (let round = 0; round < 3 * COORDINATION_LIMITS.physical; round += 1) {
-        at += 1000;
+        at += step;
         sessions.close(open(humanRow(policy, "human-y", at)), at);
         const stored = database.prepare("SELECT count(*) AS n FROM coordination_sessions").get() as { n: number };
         expect(stored.n).toBeLessThanOrEqual(COORDINATION_LIMITS.physical);
       }
       const receipts = database.prepare("SELECT count(*) AS n FROM coordination_sessions WHERE closed_at IS NOT NULL AND retain_until > ?").get(at) as { n: number };
-      expect(receipts.n).toBe(COORDINATION_RECEIPT_MS / 1000);
+      expect(receipts.n).toBe(COORDINATION_RECEIPT_MS / step);
       // The successor was never used and expired long ago; every churned session is closed.
       expect(sessions.counts(at)).toEqual({ mcp: 0, other: 0 });
     } finally { database.close(); }
@@ -426,20 +438,20 @@ describe("coordination session storage: invalidation", () => {
     try {
       const token = open(base(policy)), operator = open(operatorRow(policy));
       const better = open(humanRow(policy, "human-1"));
-      sessions.activate("token");
+      sessions.activate("token", T0);
       expect(rows(database)).toEqual([token.id, operator.id].sort());
       expect(sessions.read(better.id)).toBeNull();
-      sessions.activate("token");
+      sessions.activate("token", T0);
       expect(sessions.read(token.id)).toEqual(token);
-      sessions.activate("better-auth");
+      sessions.activate("better-auth", T0);
       expect(rows(database)).toEqual([]);
-      sessions.activate("token");
+      sessions.activate("token", T0);
       expect(sessions.read(token.id)).toBeNull();
       expect(sessions.read(operator.id)).toBeNull();
       open(operatorRow(policy, T0 + 1));
-      sessions.activate("legacy");
+      sessions.activate("legacy", T0 + 1);
       expect(rows(database)).toEqual([]);
-      expect(() => sessions.activate("pending")).toThrow(TypeError);
+      expect(() => sessions.activate("pending", T0)).toThrow(TypeError);
     } finally { database.close(); }
   });
 
@@ -450,7 +462,7 @@ describe("coordination session storage: invalidation", () => {
       const insert = rawInsert(database);
       insert.run(randomUUID(), hex(), hex(), policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
       insert.run(randomUUID(), hex(), policy.installationId, policy.policyGeneration + 7, T0, T0 + COORDINATION_FIRST_USE_MS);
-      sessions.activate("token");
+      sessions.activate("token", T0);
       expect(rows(database)).toEqual([kept.id]);
     } finally { database.close(); }
   });
@@ -479,7 +491,7 @@ describe("coordination session storage: invalidation", () => {
       for (const write of [sessions.use, sessions.renew, sessions.close]) expect(() => write.call(sessions, current, T0 + 2)).toThrow(conflict("policy_mismatch"));
       expect(() => sessions.create(base(next, T0 + 2), T0 + 2)).toThrow(conflict("policy_mismatch"));
       expect(sessions.read(current.id)).toEqual(current);
-      sessions.activate("token");
+      sessions.activate("token", T0 + 2);
       expect(rows(database)).toEqual([]);
     } finally { database.close(); }
   });
@@ -494,10 +506,261 @@ describe("coordination session storage: invalidation", () => {
       const used = sessions.use(open(base(policy)), T0 + 1);
       sessions.renew(used, T0 + 2);
       sessions.close(sessions.read(used.id)!, T0 + 3);
-      open(operatorRow(policy, T0 + 4));
+      const expiring = open(operatorRow(policy, T0 + 4));
+      sessions.expire(expiring, expiring.expiresAt);
+      open(operatorRow(policy, T0 + 5));
       sessions.sweep(T0 + COORDINATION_LIFETIME_MS);
-      sessions.activate("legacy");
+      open(operatorRow(policy, T0 + COORDINATION_LIFETIME_MS));
+      sessions.activate("token", T0 + 2 * COORDINATION_LIFETIME_MS);
+      sessions.activate("legacy", T0 + 2 * COORDINATION_LIFETIME_MS);
       expect(snapshot()).toEqual(before);
+    } finally { database.close(); }
+  });
+});
+
+describe("coordination session storage: expiry deletion", () => {
+  it("deletes an expired open row at its deadline and never before, so a clock set back after the refusal revives nothing", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const unused = open(base(policy));
+      const deadline = unused.expiresAt;
+      expect(() => sessions.expire(unused, deadline - 1)).toThrow(conflict("not_expired"));
+      expect(sessions.read(unused.id)).toEqual(unused);
+      // The verified refusal at the deadline, then its deletion.
+      expect(() => sessions.use(unused, deadline)).toThrow(conflict("not_live"));
+      sessions.expire(unused, deadline);
+      expect(sessions.read(unused.id)).toBeNull();
+      // Without the deletion the row would be live again one instant earlier; now every write refuses it.
+      const writes: ReadonlyArray<(row: CoordinationRow, now: number) => unknown> = [sessions.use, sessions.renew, sessions.close, sessions.expire];
+      for (const write of writes) expect(() => write.call(sessions, unused, deadline - 1)).toThrow(conflict("stale_row"));
+      // A used row expires at its idle deadline the same way.
+      const used = sessions.use(open(base(policy)), T0 + 5);
+      expect(() => sessions.expire(used, used.expiresAt - 1)).toThrow(conflict("not_expired"));
+      sessions.expire(used, used.expiresAt);
+      expect(() => sessions.renew(used, used.expiresAt - 1)).toThrow(conflict("stale_row"));
+      expect(rows(database)).toEqual([]);
+    } finally { database.close(); }
+  });
+
+  it("deletes an elapsed close receipt and never a retained one", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const live = open(base(policy));
+      const receipt = sessions.close(live, T0 + 1);
+      expect(() => sessions.expire(receipt, receipt.retainUntil! - 1)).toThrow(conflict("not_expired"));
+      // The pre-close row is not the stored row, even after the receipt elapses.
+      expect(() => sessions.expire(live, receipt.retainUntil!)).toThrow(conflict("stale_row"));
+      expect(sessions.read(receipt.id)).toEqual(receipt);
+      expect(() => sessions.close(receipt, receipt.retainUntil!)).toThrow(conflict("receipt_expired"));
+      sessions.expire(receipt, receipt.retainUntil!);
+      expect(sessions.read(receipt.id)).toBeNull();
+      expect(() => sessions.close(receipt, receipt.retainUntil! - 1)).toThrow(conflict("stale_row"));
+      expect(rows(database)).toEqual([]);
+    } finally { database.close(); }
+  });
+
+  it("deletes only the exact row: a changed, newer, other or missing row, a clock reversal and malformed input write nothing", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const first = open(base(policy)), neighbour = open(base(policy));
+      const used = sessions.use(first, T0 + 10);
+      const renewed = sessions.renew(used, T0 + 20);
+      const past = renewed.expiresAt;
+      for (const presented of [first, used, { ...renewed, verifier: hex() }, { ...renewed, generation: 2 }, { ...renewed, id: randomUUID() },
+        { ...renewed, credentialGeneration: 1 }, { ...renewed, expiresAt: renewed.expiresAt - 1 }]) {
+        expect(() => sessions.expire(presented, past), JSON.stringify(presented)).toThrow(conflict("stale_row"));
+      }
+      expect(() => sessions.expire(renewed, T0 + 9)).toThrow(conflict("clock_reversal"));
+      const bad: unknown[][] = [[null, past], [{ ...renewed, id: "x" }, past], [{ ...renewed, closedAt: T0 }, past], [renewed, -1], [renewed, 1.5],
+        [renewed, Number.NaN], [renewed, Number.MAX_SAFE_INTEGER], [renewed, String(past)]];
+      for (const [row, now] of bad) expect(() => sessions.expire(row as CoordinationRow, now as number), String(now)).toThrow(TypeError);
+      expect(sessions.read(renewed.id)).toEqual(renewed);
+      // The neighbour expired long before and stays until it is itself presented.
+      expect(sessions.read(neighbour.id)).toEqual(neighbour);
+      sessions.expire(renewed, past);
+      expect(rows(database)).toEqual([neighbour.id]);
+      sessions.expire(neighbour, past);
+      expect(rows(database)).toEqual([]);
+    } finally { database.close(); }
+  });
+
+  it("refuses another installation or policy generation, which activation removes instead", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const insert = rawInsert(database);
+      const foreign = randomUUID();
+      insert.run(foreign, hex(), hex(), policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
+      const foreignRow = sessions.read(foreign)!;
+      expect(() => sessions.expire(foreignRow, foreignRow.expiresAt)).toThrow(conflict("policy_mismatch"));
+      const expiring = open(base(policy));
+      const receipt = sessions.close(open(base(policy)), T0 + 1);
+      // A generation change written past the policy save (as the quarantine's): the rows stay and every expiry refuses them.
+      const { value_json } = database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").get() as { value_json: string };
+      database.prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'")
+        .run(JSON.stringify({ ...JSON.parse(value_json) as object, generation: policy.policyGeneration + 1 }));
+      expect(() => sessions.expire(expiring, expiring.expiresAt)).toThrow(conflict("policy_mismatch"));
+      expect(() => sessions.expire(receipt, receipt.retainUntil!)).toThrow(conflict("policy_mismatch"));
+      expect(rows(database)).toEqual([foreign, expiring.id, receipt.id].sort());
+      sessions.activate("token", T0 + 2);
+      expect(rows(database)).toEqual([]);
+    } finally { database.close(); }
+  });
+
+  it("finds nothing to expire after a policy rotation deleted an owner's live session and receipt, and the owner's budget is whole again", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const authentication = new AuthenticationQueries(database);
+      const stored = authentication.getAuthenticationPolicy();
+      let at = T0;
+      const receipts: CoordinationRow[] = [];
+      for (let index = 0; index < COORDINATION_LIMITS.otherOwnerRetained - 1; index += 1) { receipts.push(sessions.close(open(humanRow(policy, "human-1", at)), at)); at += 1; }
+      const live = open(humanRow(policy, "human-1", at));
+      expect(sessions.capacity(humanRow(policy, "human-1", at), at)).toBe(false);
+      authentication.saveAuthenticationPolicy({ ...stored, generation: stored.generation + 1 }, "authentication.token_rotated", "operator");
+      expect(rows(database)).toEqual([]);
+      expect(() => sessions.expire(live, live.expiresAt)).toThrow(conflict("stale_row"));
+      expect(() => sessions.expire(receipts[0]!, receipts[0]!.retainUntil!)).toThrow(conflict("stale_row"));
+      const next = sessions.policy();
+      for (let index = 0; index < COORDINATION_LIMITS.otherOwnerRetained; index += 1) sessions.close(open(humanRow(next, "human-1", at)), at);
+      expect(sessions.capacity(humanRow(next, "human-1", at), at)).toBe(false);
+    } finally { database.close(); }
+  });
+
+  it("keeps the deletion after a restart with the clock set back", () => {
+    const path = temporaryPath();
+    const first = world(path);
+    const row = first.open(base(first.policy));
+    const kept = first.open(operatorRow(first.policy));
+    expect(() => first.sessions.renew(row, row.expiresAt)).toThrow(conflict("not_live"));
+    first.sessions.expire(row, row.expiresAt);
+    first.database.close();
+    const database = unmanagedFixtureDatabase(path);
+    try {
+      const sessions = new CoordinationSessionQueries(database);
+      expect(sessions.read(row.id)).toBeNull();
+      expect(() => sessions.use(row, T0 + 1)).toThrow(conflict("stale_row"));
+      expect(sessions.counts(T0 + 1)).toEqual({ mcp: 0, other: 1 });
+      expect(sessions.read(kept.id)).toEqual(kept);
+    } finally { database.close(); }
+  });
+});
+
+describe("coordination session storage: retained bound per owner", () => {
+  it("bounds one API owner's live sessions and receipts together; others, the unix operator and the owner's MCP pool still open", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const ceiling = COORDINATION_LIMITS.otherOwnerRetained, liveCount = 8;
+      expect(liveCount).toBeLessThan(COORDINATION_LIMITS.otherOwner);
+      const live = Array.from({ length: liveCount }, () => open(agentRow(policy, "agent-1", 1, T0, { listener: "api" })));
+      const receipts: CoordinationRow[] = [];
+      for (let k = 1; k <= ceiling - liveCount; k += 1) receipts.push(sessions.close(open(agentRow(policy, "agent-1", 1, T0 + k, { listener: "api" })), T0 + k));
+      let at = T0 + ceiling;
+      // At the ceiling with live sessions well under the live bound: refused, and nothing is swept.
+      expect(sessions.counts(at)).toEqual({ mcp: 0, other: liveCount });
+      // A sweepable row of another owner, which the refused creation must not sweep.
+      const sweepable = randomUUID();
+      rawInsert(database).run(sweepable, hex(), policy.installationId, policy.policyGeneration, at - COORDINATION_FIRST_USE_MS, at);
+      expect(sessions.capacity(agentRow(policy, "agent-1", 2, at, { listener: "api" }), at)).toBe(false);
+      expect(() => sessions.create(agentRow(policy, "agent-1", 2, at, { listener: "api" }), at)).toThrow(conflict("capacity"));
+      expect(rows(database)).toContain(sweepable);
+      // Another account, the installation, the unix operator and the same account's MCP pool still open.
+      open(agentRow(policy, "agent-2", 3, at, { listener: "api" }));
+      open(base(policy, at, { listener: "api" }));
+      open(operatorRow(policy, at));
+      open(agentRow(policy, "agent-1", 1, at));
+      // Close is never refused at the ceiling; its receipt stays within the owner's budget.
+      const closed = sessions.close(live[0]!, at);
+      expect(closed.retainUntil).toBe(at + COORDINATION_RECEIPT_MS);
+      expect(sessions.capacity(agentRow(policy, "agent-1", 2, at, { listener: "api" }), at)).toBe(false);
+      // The other live sessions expire at their first-use deadline and free their slots; every receipt is still retained.
+      at = T0 + COORDINATION_FIRST_USE_MS;
+      expect(sessions.capacity(agentRow(policy, "agent-1", 2, at - 1, { listener: "api" }), at - 1)).toBe(false);
+      for (let index = 1; index < liveCount; index += 1) open(agentRow(policy, "agent-1", 2, at, { listener: "api" }));
+      expect(() => sessions.create(agentRow(policy, "agent-1", 2, at, { listener: "api" }), at)).toThrow(conflict("capacity"));
+      for (const receipt of [...receipts, closed]) expect(sessions.read(receipt.id)).toEqual(receipt);
+      // An elapsed receipt frees its slot.
+      at = receipts[0]!.retainUntil!;
+      expect(sessions.capacity(agentRow(policy, "agent-1", 2, at, { listener: "api" }), at)).toBe(true);
+      expect(sessions.read(receipts[1]!.id)).toEqual(receipts[1]);
+    } finally { database.close(); }
+  });
+
+  it("bounds one MCP owner's live sessions and receipts across its credentials; others, the unix operator and its API pool still open", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const ceiling = COORDINATION_LIMITS.mcpOwnerRetained;
+      for (let k = 0; k < ceiling; k += 1) sessions.close(open(agentRow(policy, "agent-m", 1 + (k % 2), T0 + k)), T0 + k);
+      const at = T0 + ceiling;
+      expect(sessions.counts(at)).toEqual({ mcp: 0, other: 0 });
+      for (const credential of [1, 2, 3]) {
+        expect(sessions.capacity(agentRow(policy, "agent-m", credential, at), at)).toBe(false);
+        expect(() => sessions.create(agentRow(policy, "agent-m", credential, at), at)).toThrow(conflict("capacity"));
+      }
+      open(agentRow(policy, "agent-n", 4, at));
+      open(base(policy, at));
+      open(anonymousRow(policy, at));
+      open(operatorRow(policy, at));
+      open(agentRow(policy, "agent-m", 1, at, { listener: "api" }));
+      expect(rows(database)).toHaveLength(ceiling + 5);
+      // The first receipt elapses: exactly one slot.
+      const later = T0 + COORDINATION_RECEIPT_MS;
+      open(agentRow(policy, "agent-m", 3, later));
+      expect(sessions.capacity(agentRow(policy, "agent-m", 3, later), later)).toBe(false);
+    } finally { database.close(); }
+  });
+
+  it("counts an owner's receipts in its own pool only, and an operator's apart from the installation's", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      for (let k = 0; k < COORDINATION_LIMITS.otherOwnerRetained; k += 1) sessions.close(open(operatorRow(policy, T0 + k)), T0 + k);
+      const at = T0 + COORDINATION_LIMITS.otherOwnerRetained;
+      expect(() => sessions.create(operatorRow(policy, at), at)).toThrow(conflict("capacity"));
+      // The installation is another owner on the same listeners, and owns a separate MCP pool.
+      for (let k = 0; k < COORDINATION_LIMITS.otherOwnerRetained; k += 1) sessions.close(open(base(policy, at, { listener: "api" })), at);
+      expect(() => sessions.create(base(policy, at, { listener: "api" }), at)).toThrow(conflict("capacity"));
+      expect(sessions.capacity(base(policy, at), at)).toBe(true);
+    } finally { database.close(); }
+  });
+});
+
+describe("coordination session storage: activation sweep", () => {
+  it("deletes every expired row and elapsed receipt of the activated binding at now, past one sweep's limit, and keeps the rest", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const at = T0 + COORDINATION_LIFETIME_MS;
+      const live = sessions.use(open(base(policy, at + 1)), at + 2);
+      const retained = sessions.close(open(base(policy, at)), at + 1);
+      const elapsed = sessions.close(open(operatorRow(policy, at)), at);
+      const insert = rawInsert(database);
+      for (let index = 0; index < COORDINATION_SWEEP_LIMIT + 88; index += 1) {
+        insert.run(randomUUID(), hex(), policy.installationId, policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
+      }
+      const now = elapsed.retainUntil!;
+      expect(now).toBeLessThan(live.expiresAt);
+      expect(now).toBeLessThan(retained.retainUntil!);
+      sessions.activate("token", now);
+      expect(rows(database)).toEqual([live.id, retained.id].sort());
+      expect(sessions.read(live.id)).toEqual(live);
+      expect(sessions.read(retained.id)).toEqual(retained);
+      // A clock set back revives nothing; a later activation deletes what has since expired.
+      sessions.activate("token", T0);
+      expect(rows(database)).toEqual([live.id, retained.id].sort());
+      sessions.activate("token", retained.retainUntil!);
+      expect(rows(database)).toEqual([live.id]);
+      sessions.activate("token", live.expiresAt);
+      expect(rows(database)).toEqual([]);
+    } finally { database.close(); }
+  });
+
+  it("refuses a now that is no time before any deletion", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const row = open(base(policy));
+      const other = open(humanRow(policy, "human-1"));
+      for (const now of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER, undefined, String(row.expiresAt)]) {
+        expect(() => sessions.activate("token", now as number), String(now)).toThrow(TypeError);
+      }
+      expect(rows(database)).toEqual([row.id, other.id].sort());
     } finally { database.close(); }
   });
 });
@@ -507,7 +770,7 @@ describe("coordination session storage: the store port", () => {
     const store = new SqliteStateStore(temporaryPath());
     try {
       const port = store.coordinationSessions();
-      expect(Object.keys(port).sort()).toEqual(["activate", "capacity", "close", "counts", "create", "policy", "read", "renew", "sweep", "use"]);
+      expect(Object.keys(port).sort()).toEqual(["activate", "capacity", "close", "counts", "create", "expire", "policy", "read", "renew", "sweep", "use"]);
       const policy = port.policy();
       const row = base(policy);
       expect(port.capacity(row, T0)).toBe(true);
@@ -516,6 +779,17 @@ describe("coordination session storage: the store port", () => {
       expect(port.counts(T0)).toEqual({ mcp: 1, other: 0 });
       expect(port.close(row, T0 + 1)).toMatchObject({ closedAt: T0 + 1 });
       expect(port.sweep(T0 + 1 + COORDINATION_RECEIPT_MS)).toBe(1);
+      const expiring = base(policy, T0 + 2);
+      port.create(expiring, T0 + 2);
+      expect(() => port.expire(expiring, expiring.expiresAt - 1)).toThrow(conflict("not_expired"));
+      port.expire(expiring, expiring.expiresAt);
+      expect(port.read(expiring.id)).toBeNull();
+      const kept = base(policy, expiring.expiresAt);
+      port.create(kept, kept.createdAt);
+      port.activate("token", kept.createdAt);
+      expect(port.read(kept.id)).toEqual(kept);
+      port.activate("token", kept.expiresAt);
+      expect(port.read(kept.id)).toBeNull();
     } finally { store.close(); }
   });
 });
