@@ -1,0 +1,602 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  ProjectReadError, describeSession, listAllProjects, projectStatus, projectWorktrees,
+  type ProjectReadCredential,
+} from "./project-reads-client";
+
+const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
+const AGENT_TOKEN = `wts_${"4567cdef-".repeat(4)}_${"b".repeat(64)}`;
+const installation: ProjectReadCredential = { kind: "installation", token: INSTALLATION_TOKEN };
+const agent: ProjectReadCredential = { kind: "agent", token: AGENT_TOKEN };
+const session: ProjectReadCredential = { kind: "session" };
+const open: ProjectReadCredential = { kind: "open" };
+
+// The contract's closed permission lists, in contract order (pinned here, not imported).
+const PROJECT_PERMISSIONS = [
+  "project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write", "profiles:select",
+  "claims:manage", "runtime:control", "runtime:administer", "tests:run", "tests:read", "knowledge:read", "knowledge:write", "knowledge:approve",
+  "knowledge:export", "knowledge:import", "attachments:read", "attachments:write", "secrets:read", "secrets:write", "roles:manage", "worker:execute",
+];
+const INSTALLATION_PERMISSIONS = [
+  "accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write", "backups:manage", "workers:manage",
+  "diagnostics:read", "vault:recover",
+];
+
+const json = (status: number, body: unknown, type = "application/json; charset=utf-8") =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": type } });
+const refusal = (category: string, status: number, reason: string, retry = "none") =>
+  json(status, { error: { category, status, reason, retry, effect: null } });
+
+type Handler = (body: Record<string, unknown>, init: RequestInit, index: number) => Response | Promise<Response>;
+function stub(handler: Handler | Response) {
+  let index = 0;
+  const fetch = vi.fn((_path: string, init: RequestInit) => {
+    const answer = typeof handler === "function" ? handler(JSON.parse(String(init.body)) as Record<string, unknown>, init, index++) : handler.clone();
+    return Promise.resolve(answer);
+  });
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+const sent = (fetch: ReturnType<typeof stub>, index = 0) => {
+  const [path, init] = fetch.mock.calls[index]!;
+  return { path, init, headers: new Headers(init.headers), body: JSON.parse(String(init.body)) as unknown };
+};
+afterEach(() => vi.unstubAllGlobals());
+
+async function failure(promise: Promise<unknown>): Promise<ProjectReadError> {
+  try { await promise; } catch (error) {
+    expect(error).toBeInstanceOf(ProjectReadError);
+    return error as ProjectReadError;
+  }
+  throw new Error("Expected the read to fail.");
+}
+async function refused(promise: Promise<unknown>, status: number, reason: string) {
+  const error = await failure(promise);
+  expect({ status: error.status, reason: error.reason }).toEqual({ status, reason });
+  return error;
+}
+
+// Fixtures -------------------------------------------------------------------
+
+const fullDescription = (mode: string) => ({
+  actor: { kind: "installation", accountId: null }, mode, listener: "api", fullAuthority: true,
+  installationPermissions: [...INSTALLATION_PERMISSIONS],
+  projects: [{ projectId: "alpha", permissions: [...PROJECT_PERMISSIONS] }, { projectId: "beta", permissions: [...PROJECT_PERMISSIONS] }],
+  projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
+});
+const humanDescription = () => ({
+  actor: { kind: "human", accountId: "ada" }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [],
+  projects: [{ projectId: "alpha", permissions: ["project:read", "logs:read", "knowledge:read"] }],
+  projectsTruncated: true, freshLogin: { state: "satisfied", validUntil: "2030-01-01T00:10:00.000Z" },
+});
+const agentDescription = () => ({
+  actor: { kind: "agent", accountId: "bot" }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [],
+  projects: [{ projectId: "alpha", permissions: ["worker:execute"] }], projectsTruncated: false, freshLogin: { state: "unavailable", validUntil: null },
+});
+
+const summary = (registrationId: string, extra: Record<string, unknown> = {}) => ({
+  registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", ...extra,
+});
+const item = (projectId: string, registrations: unknown[] = [], extra: Record<string, unknown> = {}) => ({
+  projectId, name: `${projectId} project`, status: "active", registrations, registrationsTruncated: false, ...extra,
+});
+const parentless = (registrationId: string) => ({ projectId: null, name: `${registrationId} app`, status: null, registrations: [summary(registrationId)], registrationsTruncated: false });
+const page = (items: unknown[], nextCursor: string | null = null) => json(200, { items, nextCursor });
+const ids = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(4, "0")}`);
+
+const detail = (registrationId: string, extra: Record<string, unknown> = {}) => ({
+  ...summary(registrationId), selectedWorktreePath: "/work/main", startedAt: "2030-01-01T00:00:00.000Z", managedServer: true,
+  launch: { executable: "pnpm", args: ["dev"] }, ...extra,
+});
+const status = (extra: Record<string, unknown> = {}) => ({
+  projectId: "alpha", name: "Alpha", status: "active", revision: 3, writable: true, compact: false,
+  registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "agent", accountId: "bot" } }), detail("reg-b")],
+  registrationsTruncated: false, ...extra,
+});
+const tree = (path: string, extra: Record<string, unknown> = {}) => ({
+  path, branch: "main", head: "0123456789abcdef0123456789abcdef01234567", shortHead: "01234567", detached: false, locked: false, prunable: false, dirty: false, ...extra,
+});
+const worktrees = (registrations: unknown[], extra: Record<string, unknown> = {}) => ({ projectId: "alpha", registrations, registrationsTruncated: false, ...extra });
+const discovered = (registrationId: string, trees: unknown[], extra: Record<string, unknown> = {}) => ({
+  registrationId, discovery: "complete", worktrees: trees, worktreesTruncated: false, ...extra,
+});
+
+// Credentials ----------------------------------------------------------------
+
+describe("project reads client: credentials", () => {
+  it("a session sends the same-origin cookie and no credential header", async () => {
+    const fetch = stub(json(200, humanDescription()));
+    await describeSession(session);
+    const { path, init, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/session.describe");
+    expect(init).toMatchObject({ method: "POST", mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error" });
+    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(headers.get("idempotency-key")).toBeNull();
+    expect(body).toEqual({});
+  });
+
+  it("bearer credentials send exactly their own bearer and never an ambient cookie", async () => {
+    for (const [credential, token, description] of [[installation, INSTALLATION_TOKEN, fullDescription("token")], [agent, AGENT_TOKEN, agentDescription()]] as const) {
+      const fetch = stub(json(200, description));
+      await describeSession(credential);
+      const { init, headers } = sent(fetch);
+      expect(init.credentials).toBe("omit");
+      expect(init.redirect).toBe("error");
+      expect(headers.get("authorization")).toBe(`Bearer ${token}`);
+      expect([...headers.keys()].sort()).toEqual(["accept", "authorization", "content-type"]);
+    }
+  });
+
+  it("open mode sends no credential and no cookie", async () => {
+    const fetch = stub(json(200, fullDescription("open")));
+    await describeSession(open);
+    const { init, headers } = sent(fetch);
+    expect(init.credentials).toBe("omit");
+    expect(headers.get("authorization")).toBeNull();
+  });
+
+  it("each call uses only its own credential: a session call after a bearer call carries no bearer", async () => {
+    const fetch = stub((_body, init) => json(200, new Headers(init.headers).has("authorization") ? fullDescription("token") : humanDescription()));
+    await describeSession(installation);
+    await describeSession(session);
+    expect(sent(fetch, 0).headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+    expect(sent(fetch, 1).headers.get("authorization")).toBeNull();
+    expect(sent(fetch, 1).init.credentials).toBe("same-origin");
+  });
+
+  it("never sends a bearer outside its kind's exact grammar, nor an unknown credential kind", async () => {
+    const fetch = stub(json(200, fullDescription("token")));
+    const bad: unknown[] = [
+      { kind: "installation", token: AGENT_TOKEN }, { kind: "agent", token: INSTALLATION_TOKEN },
+      { kind: "installation", token: "wsi_fixture" }, { kind: "installation", token: `${INSTALLATION_TOKEN}\n` },
+      { kind: "installation", token: INSTALLATION_TOKEN.toUpperCase().replace("WSI_", "wsi_") },
+      { kind: "installation", token: `${INSTALLATION_TOKEN.slice(0, -1)}\r` }, { kind: "agent", token: "" }, { kind: "agent" },
+      { kind: "owner", token: INSTALLATION_TOKEN }, { kind: "knowledge" }, null, undefined, "session",
+    ];
+    for (const credential of bad) {
+      const error = await refused(describeSession(credential as ProjectReadCredential), 0, "invalid_credential");
+      expect(error.message).not.toContain("wsi_");
+      expect(error.message).not.toContain("wts_");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("a refusal carries no body, token or cause", async () => {
+    stub(json(401, { error: { category: "unauthenticated" }, echoed: INSTALLATION_TOKEN }));
+    const error = await refused(describeSession(installation), 401, "malformed_error");
+    expect(error.category).toBe("unauthenticated");
+    expect(error.retry).toBe("reauthenticate");
+    expect(error.cause).toBeUndefined();
+    expect(JSON.stringify({ ...error, message: error.message })).not.toContain(INSTALLATION_TOKEN);
+  });
+});
+
+// session.describe -----------------------------------------------------------
+
+describe("project reads client: session.describe", () => {
+  it("returns a field-copied description for every credential", async () => {
+    for (const [credential, description] of [
+      [installation, fullDescription("token")], [open, fullDescription("open")], [session, humanDescription()], [agent, agentDescription()],
+    ] as const) {
+      stub(json(200, description));
+      const result = await describeSession(credential);
+      expect(result).toEqual(description);
+    }
+  });
+
+  it("accepts a stale human login and an admin human with every installation permission", async () => {
+    stub(json(200, { ...humanDescription(), installationPermissions: [...INSTALLATION_PERMISSIONS], freshLogin: { state: "stale", validUntil: null } }));
+    expect((await describeSession(session)).freshLogin).toEqual({ state: "stale", validUntil: null });
+  });
+
+  it("refuses an authority the credential cannot produce", async () => {
+    const cases: [ProjectReadCredential, unknown][] = [
+      [installation, fullDescription("open")],
+      [installation, fullDescription("better-auth")],
+      [open, fullDescription("token")],
+      [installation, { ...fullDescription("token"), listener: "mcp" }],
+      [installation, { ...fullDescription("token"), listener: "unix", actor: { kind: "operator", accountId: null } }],
+      [installation, { ...humanDescription(), mode: "token" }],
+      [installation, { ...fullDescription("token"), actor: { kind: "installation", accountId: "ada" } }],
+      [installation, { ...fullDescription("token"), fullAuthority: false }],
+      [installation, { ...fullDescription("token"), installationPermissions: INSTALLATION_PERMISSIONS.slice(1) }],
+      [installation, { ...fullDescription("token"), projects: [{ projectId: "alpha", permissions: ["project:read"] }] }],
+      [installation, { ...fullDescription("token"), freshLogin: { state: "satisfied", validUntil: "2030-01-01T00:10:00.000Z" } }],
+      [session, { ...humanDescription(), fullAuthority: true }],
+      [session, fullDescription("better-auth")],
+      [session, agentDescription()],
+      [session, { ...humanDescription(), freshLogin: { state: "exempt", validUntil: null } }],
+      [agent, humanDescription()],
+      [agent, { ...agentDescription(), installationPermissions: ["accounts:manage"] }],
+      [agent, { ...agentDescription(), freshLogin: { state: "stale", validUntil: null } }],
+    ];
+    for (const [credential, description] of cases) {
+      stub(json(200, description));
+      await refused(describeSession(credential), 0, "mismatched_response");
+    }
+  });
+
+  it("refuses unknown fields, unordered or duplicate entries, and bounds", async () => {
+    const human = humanDescription();
+    const cases: unknown[] = [
+      { ...human, extra: true },
+      { ...human, actor: { ...human.actor, email: "ada@example.test" } },
+      { ...human, projects: [{ projectId: "alpha", permissions: ["project:read"], roles: ["reader"] }] },
+      { ...human, projects: [{ projectId: "beta", permissions: [] }, { projectId: "alpha", permissions: [] }] },
+      { ...human, projects: [{ projectId: "alpha", permissions: [] }, { projectId: "alpha", permissions: [] }] },
+      { ...human, projects: ids(501, "p").map(projectId => ({ projectId, permissions: [] })) },
+      { ...human, projects: [{ projectId: "alpha", permissions: ["logs:read", "project:read"] }] },
+      { ...human, projects: [{ projectId: "alpha", permissions: ["project:read", "project:read"] }] },
+      { ...human, projects: [{ projectId: "alpha", permissions: ["project:*"] }] },
+      { ...human, projects: [{ projectId: "-bad", permissions: [] }] },
+      { ...human, installationPermissions: ["projects:create", "accounts:manage"] },
+      { ...human, freshLogin: { state: "satisfied", validUntil: "2030-01-01T00:10:00Z" } },
+      { ...human, freshLogin: { state: "satisfied", validUntil: null } },
+      { ...human, freshLogin: { state: "stale", validUntil: "2030-01-01T00:10:00.000Z" } },
+      { ...human, projectsTruncated: "no" },
+      { ...human, actor: { kind: "human", accountId: null } },
+      [human],
+    ];
+    for (const description of cases) {
+      stub(json(200, description));
+      const error = await failure(describeSession(session));
+      expect(error.status).toBe(0);
+      expect(["malformed_response", "mismatched_response"]).toContain(error.reason);
+    }
+  });
+
+  it("lists exactly 500 described projects", async () => {
+    stub(json(200, { ...humanDescription(), projects: ids(500, "p").map(projectId => ({ projectId, permissions: ["project:read"] })) }));
+    expect((await describeSession(session)).projects).toHaveLength(500);
+  });
+});
+
+// project.list ---------------------------------------------------------------
+
+describe("project reads client: project.list", () => {
+  it("follows every page with the cursor it was given", async () => {
+    const fetch = stub((_body, _init, index) => {
+      if (index === 0) return page(ids(100, "a").map(projectId => item(projectId, [summary(`${projectId}-r`)])), "cursor-1");
+      return page([item("b0000"), parentless("loose")]);
+    });
+    const result = await listAllProjects(installation);
+    expect(result).toHaveLength(102);
+    expect(result.at(-1)).toEqual(parentless("loose"));
+    expect(sent(fetch, 0).body).toEqual({ limit: 100 });
+    expect(sent(fetch, 1).body).toEqual({ limit: 100, cursor: "cursor-1" });
+    expect(sent(fetch, 1).path).toBe("/api/operations/project.list");
+  });
+
+  it("releases parentless registrations to full authority only", async () => {
+    for (const credential of [installation, open]) {
+      stub(page([item("alpha"), parentless("loose")]));
+      expect(await listAllProjects(credential)).toHaveLength(2);
+    }
+    for (const credential of [session, agent]) {
+      stub(page([item("alpha"), parentless("loose")]));
+      await refused(listAllProjects(credential), 0, "mismatched_response");
+    }
+  });
+
+  it("refuses malformed items and registrations", async () => {
+    const cases: unknown[][] = [
+      [{ ...parentless("loose"), status: "active" }],
+      [{ ...parentless("loose"), registrations: [summary("loose"), summary("loose-2")] }],
+      [{ ...parentless("loose"), name: "another name" }],
+      [{ ...parentless("loose"), registrationsTruncated: true }],
+      [item("alpha", [], { status: null })],
+      [item("alpha", [], { status: "deleted" })],
+      [item("alpha", [], { owner: "ada" })],
+      [item("alpha", [summary("reg-b"), summary("reg-a")])],
+      [item("alpha", [summary("reg-a"), summary("reg-a")])],
+      [item("alpha", [summary("reg-a")], { registrationsTruncated: true })],
+      [item("alpha", ids(17, "r").map(id => summary(id)))],
+      [item("alpha", [summary("reg-a", { phase: "paused" })])],
+      [item("alpha", [summary("reg-a", { claim: "mine" })])],
+      [item("alpha", [summary("reg-a", { port: 70_000 })])],
+      [item("alpha", [summary("reg-a", { port: 3000.5 })])],
+      [item("alpha", [summary("reg-a", { claimHolder: { kind: "agent", accountId: "bot" } })])],
+      [item("alpha", [summary("reg-a", { launch: { executable: "pnpm", args: [] } })])],
+      [item("alpha", [summary("reg-a")]), item("beta", [summary("reg-a")])],
+      [item("beta"), item("alpha")],
+      [item("alpha"), item("alpha")],
+      [parentless("loose"), item("alpha")],
+    ];
+    for (const items of cases) {
+      stub(page(items));
+      const error = await failure(listAllProjects(installation));
+      expect(error.status).toBe(0);
+      expect(error.reason).toBe("malformed_response");
+    }
+  });
+
+  it("accepts a full truncated registration list", async () => {
+    stub(page([item("alpha", ids(16, "r").map(id => summary(id)), { registrationsTruncated: true })]));
+    expect((await listAllProjects(session))[0]!.registrationsTruncated).toBe(true);
+  });
+
+  it("refuses repeated cursors, repeated or reordered items across pages, and a cursor after a short page", async () => {
+    const full = (prefix: string) => ids(100, prefix).map(projectId => item(projectId));
+    const scenarios: Handler[] = [
+      (_body, _init, index) => page(full(`c${index}`), "same-cursor"),
+      (_body, _init, index) => (index === 0 ? page(full("a"), "c1") : page(full("a"), "c2")),
+      (_body, _init, index) => (index === 0 ? page(full("b"), "c1") : page([item("a0000")])),
+      () => page([item("alpha")], "c1"),
+      () => page([], "c1"),
+      () => page([item("alpha")], ""),
+      () => page([item("alpha")], "c".repeat(513)),
+      () => json(200, { items: [], nextCursor: null, total: 0 }),
+      () => page(Array.from({ length: 101 }, (_, index) => item(`p${String(index).padStart(4, "0")}`))),
+    ];
+    for (const handler of scenarios) {
+      stub(handler);
+      await refused(listAllProjects(installation), 0, "malformed_response");
+    }
+  });
+
+  it("stops at the catalogue's project bound instead of paging forever", async () => {
+    const fetch = stub((_body, _init, index) => page(ids(100, `p${String(index).padStart(3, "0")}-`).map(projectId => item(projectId)), `cursor-${index}`));
+    await refused(listAllProjects(installation), 0, "too_many_projects");
+    expect(fetch).toHaveBeenCalledTimes(11);
+  });
+
+  it("halves a page the transport refuses as too large, at the same cursor", async () => {
+    const fetch = stub((body, _init, index) => {
+      if (index === 0) return page(ids(100, "a").map(projectId => item(projectId)), "c1");
+      if (body.limit === 100 || body.limit === 50) return refusal("payload_too_large", 413, "response_too_large");
+      return page([item("b0000")]);
+    });
+    expect(await listAllProjects(installation)).toHaveLength(101);
+    expect(fetch.mock.calls.map((_call, index) => sent(fetch, index).body)).toEqual([
+      { limit: 100 }, { limit: 100, cursor: "c1" }, { limit: 50, cursor: "c1" }, { limit: 25, cursor: "c1" },
+    ]);
+  });
+
+  it("gives up when even a single item is too large", async () => {
+    const fetch = stub(() => refusal("payload_too_large", 413, "response_too_large"));
+    await refused(listAllProjects(installation), 413, "response_too_large");
+    expect(fetch.mock.calls.map((_call, index) => (sent(fetch, index).body as { limit: number }).limit)).toEqual([100, 50, 25, 12, 6, 3, 1]);
+  });
+
+  it("does not halve for any other refusal", async () => {
+    const fetch = stub(refusal("payload_too_large", 413, "request_too_large"));
+    await refused(listAllProjects(installation), 413, "request_too_large");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops paging when cancelled while a page is answered", async () => {
+    const controller = new AbortController();
+    const reason = new Error("left the page");
+    const fetch = stub((_body, _init, index) => {
+      if (index === 0) controller.abort(reason);
+      return page(ids(100, "a").map(projectId => item(projectId)), `c${index}`);
+    });
+    await expect(listAllProjects(installation, controller.signal)).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+// project.status -------------------------------------------------------------
+
+describe("project reads client: project.status", () => {
+  it("asks for the detailed status of the requested project", async () => {
+    const fetch = stub(json(200, status()));
+    expect(await projectStatus(installation, "alpha")).toEqual(status());
+    expect(sent(fetch).path).toBe("/api/operations/project.status");
+    expect(sent(fetch).body).toEqual({ projectId: "alpha", compact: false });
+  });
+
+  it("lets a reader receive the status without gated fields", async () => {
+    const reader = status({ writable: false, registrations: [detail("reg-a", { claim: "other", launch: undefined }), detail("reg-b", { launch: undefined })] });
+    stub(json(200, reader));
+    const result = await projectStatus(session, "alpha");
+    expect(result.registrations.map(registration => "launch" in registration || "claimHolder" in registration)).toEqual([false, false]);
+    expect(result.writable).toBe(false);
+  });
+
+  it("refuses an answer about another project, a compact answer or a closed field full authority must receive", async () => {
+    const cases: [ProjectReadCredential, unknown][] = [
+      [installation, status({ projectId: "beta" })],
+      [session, status({ projectId: "beta" })],
+      [installation, status({ compact: true })],
+      [installation, status({ writable: false })],
+      [installation, status({ registrations: [detail("reg-a", { launch: undefined })] })],
+      [open, status({ registrations: [detail("reg-a", { claim: "other" })] })],
+    ];
+    for (const [credential, body] of cases) {
+      stub(json(200, body));
+      await refused(projectStatus(credential, "alpha"), 0, "mismatched_response");
+    }
+  });
+
+  it("refuses malformed details", async () => {
+    const cases: unknown[] = [
+      status({ registrations: [summary("reg-a")] }),
+      status({ registrations: [detail("reg-a", { claimHolder: { kind: "agent", accountId: "bot" } })] }),
+      status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "agent", accountId: "bot", reason: "deploy" } })] }),
+      status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "operator", accountId: null } })] }),
+      status({ registrations: [detail("reg-a", { launch: { executable: "pnpm", args: ["dev"], env: { SECRET: "x" } } })] }),
+      status({ registrations: [detail("reg-a", { launch: { executable: "pnpm", args: [1] } })] }),
+      status({ registrations: [detail("reg-a", { launch: null })] }),
+      status({ registrations: [detail("reg-a", { startedAt: "yesterday" })] }),
+      status({ registrations: [detail("reg-b"), detail("reg-a")] }),
+      status({ registrations: [detail("reg-a")], registrationsTruncated: true }),
+      status({ revision: 0 }),
+      status({ revision: "3" }),
+      status({ logs: [] }),
+      status({ status: "deleted" }),
+      { ...status(), registrations: undefined },
+    ];
+    for (const body of cases) {
+      stub(json(200, body));
+      await refused(projectStatus(installation, "alpha"), 0, "malformed_response");
+    }
+  });
+
+  it("refuses an input project ID outside the contract grammar without a request", async () => {
+    const fetch = stub(json(200, status()));
+    for (const projectId of ["", " alpha", "alpha/../beta", "-alpha", "a".repeat(161)]) {
+      await refused(projectStatus(installation, projectId), 0, "invalid_project_id");
+      await refused(projectWorktrees(installation, projectId), 0, "invalid_project_id");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("passes on a released refusal of a hidden project", async () => {
+    stub(refusal("not_found", 404, "resource_not_found"));
+    const error = await refused(projectStatus(session, "alpha"), 404, "resource_not_found");
+    expect(error.category).toBe("not_found");
+  });
+});
+
+// project.worktrees ----------------------------------------------------------
+
+describe("project reads client: project.worktrees", () => {
+  it("returns the discovered trees of the requested project", async () => {
+    const body = worktrees([
+      discovered("reg-a", [tree("/work/a"), tree("/work/b", { branch: null, detached: true })]),
+      discovered("reg-b", [tree("/work/c", { dirty: null })], { discovery: "partial", worktreesTruncated: true }),
+      discovered("reg-c", [], { discovery: "unavailable" }),
+    ]);
+    const fetch = stub(json(200, body));
+    expect(await projectWorktrees(agent, "alpha")).toEqual(body);
+    expect(sent(fetch).path).toBe("/api/operations/project.worktrees");
+    expect(sent(fetch).body).toEqual({ projectId: "alpha" });
+  });
+
+  it("refuses an answer about another project", async () => {
+    stub(json(200, worktrees([], { projectId: "beta" })));
+    await refused(projectWorktrees(installation, "alpha"), 0, "mismatched_response");
+  });
+
+  it("refuses malformed discoveries and the call's worktree bound", async () => {
+    const forty = (prefix: string) => Array.from({ length: 40 }, (_, index) => tree(`/work/${prefix}${index}`));
+    const cases: unknown[] = [
+      worktrees([discovered("reg-a", [tree("/work/a")], { discovery: "unavailable" })]),
+      worktrees([discovered("reg-a", [], { discovery: "unavailable", worktreesTruncated: true })]),
+      worktrees([discovered("reg-a", [tree("/work/a", { dirty: null })])]),
+      worktrees([discovered("reg-a", [tree("/work/a"), tree("/work/a")])]),
+      worktrees([discovered("reg-a", [tree("/work/a", { shortHead: "fedcba98" })])]),
+      worktrees([discovered("reg-a", [tree("")])]),
+      worktrees([discovered("reg-a", [tree("/work/a", { statusError: "permission denied" })])]),
+      worktrees([discovered("reg-a", [tree("/work/a")], { discovery: "failed" })]),
+      worktrees([discovered("reg-a", forty("a")), discovered("reg-b", forty("b"))]),
+      worktrees([discovered("reg-b", []), discovered("reg-a", [])]),
+      worktrees([discovered("reg-a", [])], { registrationsTruncated: true }),
+      worktrees([], { errors: [] }),
+    ];
+    for (const body of cases) {
+      stub(json(200, body));
+      await refused(projectWorktrees(installation, "alpha"), 0, "malformed_response");
+    }
+  });
+
+  it("accepts exactly the call's 64 worktrees", async () => {
+    const trees = Array.from({ length: 64 }, (_, index) => tree(`/work/${index}`));
+    stub(json(200, worktrees([discovered("reg-a", trees.slice(0, 32)), discovered("reg-b", trees.slice(32), { worktreesTruncated: true })])));
+    const result = await projectWorktrees(installation, "alpha");
+    expect(result.registrations.flatMap(registration => registration.worktrees)).toHaveLength(64);
+  });
+});
+
+// Transport ------------------------------------------------------------------
+
+describe("project reads client: transport and failures", () => {
+  it("keeps a released error and its retry disposition", async () => {
+    stub(refusal("busy", 503, "discovery_capacity", "retry"));
+    const error = await refused(projectWorktrees(installation, "alpha"), 503, "discovery_capacity");
+    expect({ category: error.category, retry: error.retry }).toEqual({ category: "busy", retry: "retry" });
+  });
+
+  it("does not believe an error the controller cannot release for a read", async () => {
+    const cases: [Response, number, string | null][] = [
+      [json(403, { error: { category: "forbidden", status: 404, reason: "missing", retry: "none", effect: null } }), 403, "forbidden"],
+      [json(403, { error: { category: "forbidden", status: 403, reason: "Missing", retry: "none", effect: null } }), 403, "forbidden"],
+      [json(409, { error: { category: "conflict", status: 409, reason: "resource_changed", retry: "none", effect: "committed" } }), 409, null],
+      [json(503, { error: { category: "busy", status: 503, reason: "busy", retry: "none", effect: null, detail: "x" } }), 503, "unavailable"],
+      [json(403, { error: { category: "forbidden", status: 403, reason: "denied", retry: "none", effect: null } }, "text/html"), 403, "forbidden"],
+      [new Response("<html>Bad gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } }), 502, "unavailable"],
+      [new Response(null, { status: 401 }), 401, "unauthenticated"],
+    ];
+    for (const [response, httpStatus, category] of cases) {
+      stub(response);
+      const error = await refused(describeSession(session), httpStatus, "malformed_error");
+      expect(error.category).toBe(category);
+      expect(error.message).not.toMatch(/html|missing|denied/i);
+    }
+  });
+
+  it("refuses malformed successful answers with status 0", async () => {
+    const cases: Response[] = [
+      new Response("not json", { status: 200, headers: { "Content-Type": "application/json" } }),
+      new Response(JSON.stringify(humanDescription()), { status: 200, headers: { "Content-Type": "text/html" } }),
+      new Response(JSON.stringify(humanDescription()), { status: 200 }),
+      new Response(`\ufeff${JSON.stringify(humanDescription())}`, { status: 200, headers: { "Content-Type": "application/json" } }),
+      new Response(new Uint8Array([0x7b, 0xff, 0x7d]), { status: 200, headers: { "Content-Type": "application/json" } }),
+      new Response(null, { status: 204 }),
+      json(201, humanDescription()),
+      json(200, null),
+    ];
+    for (const response of cases) {
+      stub(response);
+      await refused(describeSession(session), 0, "malformed_response");
+    }
+  });
+
+  it("refuses an answer above the transport's response ceiling", async () => {
+    stub(page([item("alpha", [], { name: "x".repeat(270_000) })]));
+    await refused(listAllProjects(session), 0, "malformed_response");
+    stub(page([item("alpha", [], { name: "x".repeat(200_000) })]));
+    expect(await listAllProjects(session)).toHaveLength(1);
+  });
+
+  it("never follows a redirect", async () => {
+    const redirected = json(200, humanDescription());
+    Object.defineProperty(redirected, "redirected", { value: true });
+    for (const response of [redirected, new Response(null, { status: 302, headers: { Location: "https://elsewhere.test/" } })]) {
+      vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(response)));
+      await refused(describeSession(session), 0, "redirected");
+    }
+  });
+
+  it("reports a transport failure as status 0", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError(`fetch failed for ${INSTALLATION_TOKEN}`))));
+    const error = await refused(listAllProjects(installation), 0, "transport_failed");
+    expect(error.cause).toBeUndefined();
+    expect(error.message).not.toContain(INSTALLATION_TOKEN);
+  });
+
+  it("does not start a request on an aborted signal", async () => {
+    const fetch = stub(json(200, humanDescription()));
+    const controller = new AbortController();
+    const reason = new Error("gone");
+    controller.abort(reason);
+    await expect(describeSession(session, controller.signal)).rejects.toBe(reason);
+    await expect(projectStatus(session, "alpha", controller.signal)).rejects.toBe(reason);
+    await expect(projectWorktrees(session, "alpha", controller.signal)).rejects.toBe(reason);
+    await expect(listAllProjects(session, controller.signal)).rejects.toBe(reason);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("passes the signal to the request and rejects with its reason when cancelled in flight", async () => {
+    const controller = new AbortController();
+    const reason = new Error("navigated away");
+    const fetch = vi.fn((_path: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const pending = projectWorktrees(installation, "alpha", controller.signal);
+    expect(fetch.mock.calls[0]?.[1].signal).toBe(controller.signal);
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  });
+
+  it("rejects with the signal's reason when cancelled after the answer arrived", async () => {
+    const controller = new AbortController();
+    const reason = new Error("late");
+    vi.stubGlobal("fetch", vi.fn(() => { controller.abort(reason); return Promise.resolve(json(200, status())); }));
+    await expect(projectStatus(installation, "alpha", controller.signal)).rejects.toBe(reason);
+  });
+});
