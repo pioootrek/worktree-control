@@ -298,6 +298,8 @@ let controllerPasswordLeak = false;
 let repositories = null;
 /** Every caller and surface that read the real repositories, and whether it was permitted. */
 const repositoryEvidence = [];
+/** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
+const resourceEvidence = [], legacyReadEvidence = [];
 /**
  * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
  * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
@@ -540,7 +542,12 @@ async function operationMcp(mode, secret) {
     ]) {
       const response = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(message) });
       assert.equal(response.status, 200); const reply = await response.json(); assert.equal(reply.id, message.id); assert.equal(reply.error, undefined);
-      if (message.method === "initialize") assert.equal(reply.result.protocolVersion, "2025-03-26");
+      if (message.method === "initialize") {
+        assert.equal(reply.result.protocolVersion, "2025-03-26");
+        // D3-1e: the stateless listener advertises resources, without subscriptions.
+        assert.equal(typeof reply.result.capabilities.resources, "object", `mcp/${mode}: resources are advertised`);
+        assert.notEqual(reply.result.capabilities.resources.subscribe, true, `mcp/${mode}: no resource subscriptions`);
+      }
       if (message.method === "tools/list") assert.deepEqual(reply.result.tools.map(tool => tool.name), mcpToolsFor(mode), `mcp/${mode}: the tool catalogue`);
       if (message.method === "tools/call") { assert.equal(reply.result.structuredContent.listener, "mcp"); assert.equal(reply.result.structuredContent.mode, mode); assert.equal(reply.result.structuredContent.actor.kind, mode === "better-auth" ? "agent" : "installation"); }
     }
@@ -564,7 +571,16 @@ async function operationMcp(mode, secret) {
       const worktrees = await client.callTool({ name: "project_worktrees", arguments: { projectId: "missing-project" } });
       assert.equal(worktrees.isError, true); assert.deepEqual(worktrees.structuredContent, operationRefusal("resource_not_found", "not_found", 404, "none"));
       await repositoryReads(`mcp/${mode}`, toolRead(client), mode !== "better-auth");
+      // D3-1e: the same reads as resource views on the same SDK client, then the catalogue, exact text and hidden IDs.
+      await repositoryReads(`mcp-resource/${mode}`, resourceRead(client), mode !== "better-auth");
+      await projectResources(`mcp/${mode}`, client);
     } finally { await client.close(); }
+    // The wire form of a refused resource read: HTTP 200, JSON-RPC -32000 with the request ID, the reason as message and
+    // the public error as data, and no contents.
+    const rawRead = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+      ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "resources/read", params: { uri: resourceUri("missing-project", "status") } }) });
+    assert.equal(rawRead.status, 200);
+    assert.deepEqual(await rawRead.json(), { jsonrpc: "2.0", id: 22, error: { code: -32000, message: "resource_not_found", data: MISSING_RESOURCE.error } }, `mcp/${mode}: the raw resource refusal`);
     const threadCall = { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "knowledge_create_thread",
       arguments: { projectId: firstProjectId(), title: `Installed MCP ${mode} thread`, body: "Written over MCP.", idempotencyKey: `installed-mcp-${mode}` } } };
     const callThread = async () => (await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
@@ -992,6 +1008,128 @@ const cliRead = async (operation, input) => {
   if (result.code === 0) return { status: 200, body: JSON.parse(result.stdout) };
   const body = JSON.parse(result.stderr.trim().split("\n").at(-1)); return { status: body.error.status, body };
 };
+/**
+ * D3-1e (row 1.R). The three project resources live on /mcp/operations as views of project.list, project.status and
+ * project.worktrees; a refusal is JSON-RPC -32000 whose message is the reason and whose data is the public error. Every
+ * URI outside the exact grammar is answered like a missing project: no normalization, no query alias, no capacity or
+ * queue resource (those stay on the legacy endpoint with their own families).
+ */
+const RESOURCE_ROOT = "worktree-switcher://projects";
+const resourceUri = (projectId, kind) => `${RESOURCE_ROOT}/${projectId}/${kind}`;
+const RESOURCE_TEMPLATES = [`${RESOURCE_ROOT}/{projectId}/status`, `${RESOURCE_ROOT}/{projectId}/worktrees`];
+const MISSING_RESOURCE = operationRefusal("resource_not_found", "not_found", 404, "none");
+const nonCanonicalUris = projectId => [`${RESOURCE_ROOT}?limit=1`, `${RESOURCE_ROOT}/`, `${RESOURCE_ROOT}/${projectId}`, `${RESOURCE_ROOT}/${projectId}/status/`,
+  `${RESOURCE_ROOT}/${projectId}/status?compact=true`, `${RESOURCE_ROOT}/${projectId}/worktrees#top`, `${RESOURCE_ROOT}/${projectId}/storage`,
+  `WORKTREE-SWITCHER://projects/${projectId}/status`, "worktree-switcher://capacity", "worktree-switcher://tests/queue"];
+/** One resource read: `{ status, body, text }` from its one JSON text item, or `{ status, body }` from its -32000 refusal. */
+async function resourceOutcome(client, uri) {
+  const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
+  if ("value" in outcome) {
+    const { contents } = outcome.value;
+    assert.equal(contents.length, 1, `${uri}: exactly one content item`);
+    assert.deepEqual([contents[0].uri, contents[0].mimeType, typeof contents[0].text, contents[0].blob], [uri, "application/json", "string", undefined],
+      `${uri}: one application/json text item carrying the request URI`);
+    return { status: 200, body: JSON.parse(contents[0].text), text: contents[0].text };
+  }
+  const { error } = outcome;
+  assert(error instanceof operationsSdk.McpError, `${uri}: a refused read rejects with an MCP error`);
+  assert.equal(error.code, -32000, `${uri}: a refused read is JSON-RPC -32000`);
+  assert.deepEqual(Object.keys(error.data ?? {}).sort(), ["category", "effect", "reason", "retry", "status"], `${uri}: the data is the public error`);
+  assert.equal(error.message, `MCP error -32000: ${error.data.reason}`, `${uri}: the message is the reason`);
+  return { status: error.data.status, body: { error: error.data } };
+}
+/** Project reads as resource views on one SDK client, in the shape {@link repositoryReads} takes; the root is the default first page. */
+const resourceRead = client => async (operation, input) => {
+  if (operation === "project.list") assert.deepEqual(input, { limit: 50 }, "The root resource is the default page of 50.");
+  const { text, ...reply } = await resourceOutcome(client, operation === "project.list" ? RESOURCE_ROOT : resourceUri(input.projectId, operation.split(".")[1]));
+  return reply;
+};
+/**
+ * The resource catalogue of one caller against its own tools: resources/list is the root and, per visible non-null
+ * projectId of the first project.list page, its status and worktrees URIs; the two static templates name no project;
+ * every read returns exactly the text of the matching tool. Every project the caller cannot see, every registration ID
+ * (never a project ID), and every non-canonical URI answers exactly like a missing project, so nothing enumerates a
+ * hidden ID. Parentless (projectId null) items appear only for full authority and contribute no URI.
+ */
+async function projectResources(label, client) {
+  const fullAuthority = (await client.callTool({ name: "session_describe", arguments: {} })).structuredContent.fullAuthority === true;
+  const page = await client.callTool({ name: "project_list", arguments: {} });
+  assert.notEqual(page.isError, true, `${label}: project_list`);
+  const { items, nextCursor } = page.structuredContent, visible = items.filter(item => item.projectId !== null).map(item => item.projectId);
+  const all = observe(db => db.prepare("SELECT id, status FROM knowledge_projects ORDER BY id").all());
+  const registrations = observe(db => db.prepare("SELECT id, parent_project_id AS parent FROM projects ORDER BY id").all());
+  assert(all.length + registrations.length < 50, `${label}: the fixture fits one page`); assert.equal(nextCursor, null);
+  const parentless = items.filter(item => item.projectId === null).length;
+  if (fullAuthority) {
+    assert.deepEqual(visible, all.map(row => row.id), `${label}: full authority sees every project, archived included`);
+    assert.equal(parentless, registrations.filter(row => row.parent === null).length, `${label}: full authority sees every parentless registration as its own item`);
+  } else assert.equal(parentless, 0, `${label}: only full authority sees a parentless registration`);
+  const listed = await client.listResources();
+  assert.deepEqual(listed.resources.map(resource => resource.uri), [RESOURCE_ROOT, ...visible.flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])],
+    `${label}: resources/list is the root and two URIs per visible project`);
+  assert.equal(listed.nextCursor, undefined, `${label}: the last page carries no cursor`);
+  const templates = (await client.listResourceTemplates()).resourceTemplates;
+  assert.deepEqual(templates.map(template => template.uriTemplate).sort(), RESOURCE_TEMPLATES, `${label}: the two static templates`);
+  const templateText = JSON.stringify(templates);
+  for (const id of [...all.map(row => row.id), ...registrations.map(row => row.id)]) assert(!templateText.includes(id), `${label}: the templates name no project or registration`);
+  const root = await resourceOutcome(client, RESOURCE_ROOT);
+  assert.equal(root.text, page.content[0].text, `${label}: the root is the exact text of the default project_list page`);
+  for (const id of visible) for (const [kind, tool] of [["status", "project_status"], ["worktrees", "project_worktrees"]]) {
+    const read = await resourceOutcome(client, resourceUri(id, kind)), called = await client.callTool({ name: tool, arguments: { projectId: id } });
+    assert.notEqual(called.isError, true, `${label}: ${tool} ${id}`);
+    assert.equal(read.text, called.content[0].text, `${label}: the ${kind} resource of ${id} is the exact text of ${tool}`);
+  }
+  const missing = await resourceOutcome(client, resourceUri("missing-project", "status"));
+  assert.deepEqual(missing, { status: 404, body: MISSING_RESOURCE }, `${label}: a missing project`);
+  assert.deepEqual(await resourceOutcome(client, resourceUri("missing-project", "worktrees")), missing, `${label}: a missing project's worktrees`);
+  const hidden = all.map(row => row.id).filter(id => !visible.includes(id)), probes = [...hidden, ...registrations.map(row => row.id).filter(id => !all.some(row => row.id === id))];
+  for (const id of probes) for (const kind of ["status", "worktrees"]) {
+    assert.deepEqual(await resourceOutcome(client, resourceUri(id, kind)), missing, `${label}: ${kind} of a hidden project or a registration ID answers like a missing project`);
+  }
+  for (const uri of nonCanonicalUris(visible[0] ?? all[0]?.id ?? "missing-project")) assert.deepEqual(await resourceOutcome(client, uri), missing, `${label}: ${uri} is not a resource`);
+  resourceEvidence.push({ label, fullAuthority, visible: visible.length, archivedVisible: all.filter(row => row.status === "archived" && visible.includes(row.id)).length,
+    parentlessItems: parentless, uris: listed.resources.length, templates: templates.length, exactText: 1 + visible.length * 2,
+    hiddenProbed: hidden.length, registrationIdsProbed: probes.length - hidden.length, nonCanonical: nonCanonicalUris("x").length, answer: "resource_not_found" });
+  return { visible, uris: listed.resources.map(resource => resource.uri) };
+}
+/**
+ * D3-1e on the legacy /mcp session of one caller: get_identity and the four project read tools are unknown tools, and the
+ * three project resource forms are unknown resources. An installation session (open or token mode) keeps exactly the
+ * capacity and queue resources; an agent session either serves no resources at all or none of the project forms.
+ */
+const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"];
+async function legacyProjectReadsRemoved(label, client, { installation }) {
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
+  for (const name of REMOVED_LEGACY_TOOLS) {
+    assert(!names.includes(name), `${label}: ${name} is no longer listed`);
+    const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: registrationId } });
+    assert.deepEqual([result.isError, result.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]], `${label}: ${name} is an unknown tool`);
+  }
+  const rejection = async request => { const outcome = await request().then(value => ({ value }), error => ({ error })); assert(!("value" in outcome), `${label}: a removed resource request resolved`);
+    assert(outcome.error instanceof operationsSdk.McpError, `${label}: a removed resource request rejects with an MCP error`); return outcome.error; };
+  const forms = [RESOURCE_ROOT, resourceUri(registrationId, "status"), resourceUri(registrationId, "worktrees")];
+  const served = client.getServerCapabilities()?.resources !== undefined;
+  if (installation) assert(served, `${label}: the installation keeps its capacity and queue resources on the legacy session`);
+  if (served) {
+    const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
+    if (installation) assert.deepEqual(uris, ["worktree-switcher://capacity", "worktree-switcher://tests/queue"], `${label}: only capacity and the test queue remain`);
+    else assert(!uris.some(uri => uri.startsWith(RESOURCE_ROOT)), `${label}: no project resource remains`);
+    assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, [], `${label}: no project resource template remains`);
+    for (const uri of forms) {
+      const error = await rejection(() => client.readResource({ uri }));
+      assert.deepEqual([error.code, error.message], [-32602, `MCP error -32602: Resource ${uri} not found`], `${label}: ${uri} is an unknown resource`);
+    }
+  } else {
+    for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: RESOURCE_ROOT })]) {
+      const error = await rejection(request);
+      assert.deepEqual([error.code, error.message], [-32601, "MCP error -32601: Method not found"], `${label}: the session serves no resources`);
+    }
+  }
+  legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: "unknown tool (-32602 in an isError result)",
+    resources: served ? (installation ? ["worktree-switcher://capacity", "worktree-switcher://tests/queue"] : "no project resource") : "not served",
+    projectForms: served ? "unknown resource (-32602)" : "method not found (-32601)" });
+}
 const cookieJar = () => {
   const cookies = new Map();
   return { cookies, async call(path, body, headers = {}, method = body === undefined ? "GET" : "POST") {
@@ -1680,6 +1818,20 @@ async function rolesAgent(admin, humanId) {
     assert.deepEqual(await api("knowledge.create_thread", { projectId: neighbourId, title, body: "Never written." }, `${key}-neighbour`), { status: 404, body: notFound }, `${label}: no write to the neighbour`);
     assertNoThread(`${label} neighbour`, title); assert.deepEqual(idempotencyRecords(`${key}-neighbour`), []);
   };
+  /**
+   * D3-1e: the agent's project resources on /mcp/operations follow its current role. Without one only the root is listed,
+   * the root releases no item, and the project's (and the neighbour's) URIs, saved or not, answer like a missing project.
+   */
+  const resourcesHidden = async (label, saved = []) => {
+    const viewer = await operationsClient(`installed-role-agent-resources-${resourceEvidence.length}`, agent.token);
+    try {
+      assert.deepEqual((await viewer.listResources()).resources.map(resource => resource.uri), [RESOURCE_ROOT], `${label}: only the root is listed`);
+      assert.deepEqual((await resourceOutcome(viewer, RESOURCE_ROOT)).body, { items: [], nextCursor: null }, `${label}: the root releases no project`);
+      const uris = [...new Set([...saved, ...[projectId, neighbourId].flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])])];
+      for (const uri of uris) assert.deepEqual(await resourceOutcome(viewer, uri), { status: 404, body: MISSING_RESOURCE }, `${label}: ${uri} answers like a missing project`);
+      resourceEvidence.push({ label: `mcp/better-auth role agent ${label}`, visible: 0, uris: 1, savedUrisRefused: saved.length, refused: uris.length, answer: "resource_not_found" });
+    } finally { await closeClient(viewer); }
+  };
   // 1. Zero roles: the normally issued token authenticates, sees no project and writes nothing; the refusal reserves no key.
   const zero = await describe();
   assert.deepEqual([zero.actor, zero.fullAuthority, zero.projects], [{ kind: "agent", accountId: agent.id }, false, []]);
@@ -1688,6 +1840,7 @@ async function rolesAgent(admin, humanId) {
   assert.deepEqual(await api("role.grant", { projectId, accountId: agent.id, role: "operator", expectedRevision: roleFixture.offlineRevision }, `${key}-self`), { status: 404, body: notFound },
     "The agent cannot find a project to grant itself a role on.");
   await neighbourHidden("zero roles");
+  await resourcesHidden("zero roles");
   // 2. The human admin grants `operator` at the revision the offline revoke left: the set is empty, its revision is not 0.
   const empty = await call("role.list", { projectId });
   assert.deepEqual(empty, { status: 200, body: { projectId, revision: roleFixture.offlineRevision, items: [], nextCursor: null } }, "role.list releases the revision the offline change left.");
@@ -1747,6 +1900,7 @@ async function rolesAgent(admin, humanId) {
   assert.deepEqual(idempotencyRecords(key), record, "The denials left the retained record as it was."); assert.equal(threadsBy(agent.id), 1);
   // 6. `reader`: exactly its project, the real worktrees in the linked lane, the neighbour hidden, no write; then revoked.
   const readerGrant = await call("role.grant", { projectId, accountId: agent.id, role: "reader", expectedRevision: r2 }), r3 = readerGrant.body.revision;
+  let readerUris = [];
   assert.equal(readerGrant.status, 200); assert.deepEqual(readerGrant.body, roleChange(projectId, agent.id, "reader", true, true, r3));
   assert.deepEqual(await projects(), [[projectId, READER_PERMISSIONS]], "The agent sees exactly its project with the reader permissions.");
   const readerStatus = await scopedRepositoryReads("api-bearer/better-auth reader", api, projectId, neighbourId);
@@ -1756,6 +1910,11 @@ async function rolesAgent(admin, humanId) {
     await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
     assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account or role tool.");
     await scopedRepositoryReads("mcp/better-auth reader", toolRead(tools), projectId, neighbourId);
+    // D3-1e: the reader's resource views: the same scoped reads, then exactly its project's two URIs with the tools' text.
+    await scopedRepositoryReads("mcp-resource/better-auth reader", resourceRead(tools), projectId, neighbourId);
+    const readable = await projectResources("mcp/better-auth reader", tools);
+    assert.deepEqual(readable.visible, [projectId], "The reader's resources name exactly its project.");
+    readerUris = readable.uris.filter(uri => uri !== RESOURCE_ROOT);
   } finally { await tools.close(); clients.splice(clients.indexOf(tools), 1); }
   assert.deepEqual(await api("knowledge.create_thread", { ...input, title: `${input.title} as reader` }, `${key}-reader`), { status: 403, body: mutationRefusal("permission_denied", "forbidden", 403) },
     "reader holds no knowledge:write.");
@@ -1763,6 +1922,9 @@ async function rolesAgent(admin, humanId) {
   await neighbourHidden("reader role");
   const readerRevoke = await call("role.revoke", { projectId, accountId: agent.id, role: "reader", expectedRevision: r3 }), r4 = readerRevoke.body.revision;
   assert.equal(readerRevoke.status, 200); assert.deepEqual(readerRevoke.body, roleChange(projectId, agent.id, "reader", false, true, r4));
+  // The URIs the reader saved stop working at once: each read rechecks the current role.
+  assert.deepEqual(readerUris, [resourceUri(projectId, "status"), resourceUri(projectId, "worktrees")]);
+  await resourcesHidden("reader revoked", readerUris);
   // ABA: the set is empty again, as at every earlier empty revision, but each of them is stale.
   unchanged = roleState();
   for (const stale of ["0", roleFixture.offlineRevision, r2]) {
@@ -2516,8 +2678,10 @@ try {
   const sdk = join(currentRoot, "node_modules/@modelcontextprotocol/sdk/dist/esm");
   const { Client } = await import(pathToFileURL(join(sdk, "client/index.js")));
   const { StreamableHTTPClientTransport } = await import(pathToFileURL(join(sdk, "client/streamableHttp.js")));
-  operationsSdk = { Client, StreamableHTTPClientTransport };
-  const connect = async token => { const client = new Client({ name: "installed-rbac", version: "1" }); clients.push(client); await client.connect(new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: { Authorization: `Bearer ${token}` } } })); return client; };
+  const { McpError } = await import(pathToFileURL(join(sdk, "types.js")));
+  operationsSdk = { Client, StreamableHTTPClientTransport, McpError };
+  /** A legacy /mcp session; without a token (open mode) it sends no Authorization header. */
+  const connect = async token => { const client = new Client({ name: "installed-rbac", version: "1" }); clients.push(client); await client.connect(new StreamableHTTPClientTransport(new URL(mcpURL), { requestInit: { headers: token ? { Authorization: `Bearer ${token}` } : {} } })); return client; };
   const artifact = await providerArtifact(argument("--provider-dir"));
   assert.equal(digest(await readFile(artifact.path)), artifact.sha256);
   if (argument("--community") && argument("--provider-dir")) {
@@ -2886,7 +3050,9 @@ try {
     assert.equal(authorized.status, 200, "Installation token must keep working without a provider.");
     const anonymous = await fetch(endpoint + "/api/dashboard"); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 401);
     const installationClient = await connect(installation.token);
-    assert(!(await installationClient.callTool({ name: "list_projects", arguments: {} })).isError, "Installation token must keep working over MCP.");
+    // D3-1e: the cheap supported capacity read proves the session; the identity and project reads left this endpoint.
+    assert(!(await installationClient.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Installation token must keep working over MCP.");
+    await legacyProjectReadsRemoved("mcp-legacy/token installation", installationClient, { installation: true });
     // Rejected over HTTP and MCP: a credential revoked before the upgrade, and after an upgrade every pre-upgrade one.
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
     for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
@@ -2940,6 +3106,11 @@ try {
   await step("community-open-mode-without-provider", async () => {
     await json(currentCli, ["auth", "mode", "set", "open"]); await operationOffline("open"); await start();
     await operationApi("open"); await operationSocket("open");
+    // D3-1e: the anonymous legacy session of open mode is the installation's, without identity or project reads.
+    const anonymousLegacy = await connect(null);
+    assert(!(await anonymousLegacy.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Open mode keeps the legacy runtime session.");
+    await legacyProjectReadsRemoved("mcp-legacy/open installation", anonymousLegacy, { installation: true });
+    await closeClient(anonymousLegacy);
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_in_open_mode"));
     matrixCell("api-cookie", "open", null, "api", "credential_in_open_mode", "community-open-mode-without-provider");
@@ -3094,8 +3265,12 @@ try {
     const client = await connect(installation.token);
     try {
       const call = async (name, args = {}) => { const result = await client.callTool({ name, arguments: args }); assert(!result.isError, `MCP ${name} denied`); return JSON.parse(result.content[0].text); };
-      assert((await call("list_projects")).some(entry => entry.id === project.id));
-      await call("get_project_status_compact", { projectId: project.id }); await call("list_worktrees", { projectId: project.id });
+      // D3-1e: the registration is found with project.list on the operations surface (a parentless item; its registration
+      // ID stays the project ID of the legacy runtime tools); the legacy session serves no identity or project read.
+      const listed = await bearerRead(installation.token)("project.list", { limit: 50 });
+      assert.equal(listed.status, 200);
+      assert(listed.body.items.some(item => item.projectId === null && item.registrations.some(entry => entry.registrationId === project.id)), "The finite registration is a parentless project.list item.");
+      await legacyProjectReadsRemoved("mcp-legacy/token installation diagnostics", client, { installation: true });
       await call("get_runtime_logs", { projectId: project.id }); await call("get_project_storage", { projectId: project.id });
       await call("get_server_capacity"); await call("get_test_queue");
       const presets = await call("list_test_presets", { projectId: project.id }); assert(presets[0].presets.some(preset => preset.id === "node:test"));
@@ -3229,7 +3404,10 @@ try {
   // The knowledge-only agent credential in use (the seeded one in the fresh lane, the new one after an upgrade).
   await step("knowledge-credential-ceiling-does-not-gain-new-delegation", async () => {
     const old = await connect(currentAgentCredential.token);
-    const projects = await old.callTool({ name: "list_projects", arguments: {} }); assert(!projects.isError); assert.deepEqual(JSON.parse(projects.content[0].text), []);
+    // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
+    // on the operations surface releases nothing (no role), and its resources only the root.
+    await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
+    assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
     const names = (await old.listTools()).tools.map(tool => tool.name);
     for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) assert(!names.includes(name));
     await old.close(); clients.splice(clients.indexOf(old), 1);
@@ -3252,7 +3430,10 @@ try {
         npm_config_cache: join(root, "proxy-npm-cache"), npm_config_userconfig: join(root, "empty-npmrc"), npm_config_globalconfig: join(root, "empty-global-npmrc") }, stderr: "pipe" });
       await proxy.connect(transport);
       const result = await proxy.callTool({ name: "get_test_queue", arguments: {} }); assert(!result.isError);
-      const projects = await proxy.callTool({ name: "list_projects", arguments: {} }); assert(!projects.isError);
+      // D3-1e: the frozen launcher reaches the legacy session; its cheap supported read is capacity, list_projects is gone.
+      const capacity = await proxy.callTool({ name: "get_server_capacity", arguments: {} }); assert(!capacity.isError);
+      const removed = await proxy.callTool({ name: "list_projects", arguments: {} });
+      assert.deepEqual([removed.isError, removed.content], [true, [{ type: "text", text: "MCP error -32602: Tool list_projects not found" }]]);
       const config = { claude: { mcpServers: { "worktree-switcher": { command: fixtureLauncher } } },
         opencode: { mcp: { "worktree-switcher": { type: "local", command: [fixtureLauncher] } } },
         codex: `[mcp_servers.worktree-switcher]\ncommand = ${JSON.stringify(fixtureLauncher)}\n` };
@@ -3874,6 +4055,15 @@ try {
   assert.equal(providerEvidence.operatorFirst.lane, fresh ? "fresh" : "upgraded");
   assert.equal(providerEvidence.selfRecovery.refusal.effect, "committed", "The self-recovery refusal states that the change committed.");
   await assertNoProviderSecretLeak("end of the lane");
+  // D3-1e: the project resources ran on the real SDK client in every mode, for a reader and after its revoke, and every
+  // legacy session probed left without identity and project reads.
+  for (const label of ["mcp/open", "mcp/token", "mcp/better-auth", "mcp/better-auth reader", "mcp/better-auth role agent zero roles", "mcp/better-auth role agent reader revoked"]) {
+    assert(resourceEvidence.some(entry => entry.label === label), `project resources: ${label}`);
+  }
+  assert.deepEqual(resourceEvidence.filter(entry => entry.fullAuthority === true).map(entry => entry.label), ["mcp/token", "mcp/open"], "Only the installation had full authority.");
+  for (const label of ["mcp-legacy/token installation", "mcp-legacy/open installation", "mcp-legacy/token installation diagnostics", "mcp-legacy/better-auth agent"]) {
+    assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
+  }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
@@ -3881,6 +4071,9 @@ try {
       worktrees: { linked: 2, neighbour: 1 }, reads: repositoryEvidence,
       scopedReader: { by: "role.grant reader to an ordinary agent token, then role.revoke", surfaces: ["api-bearer", "mcp"], reads: roleEvidence.scopedReads,
         holderRestrictions: "not exercised: the fixture holds no claim, so holder gating stays covered by unit tests" } },
+    projectResources: { endpoint: "/mcp/operations", lane: repositories.projectId ? "linked (parented projects)" : "parentless registrations", callers: resourceEvidence,
+      archived: "archived projects participate and are counted per caller in archivedVisible; the fixture archives no project itself", refusal: "JSON-RPC -32000, data = public error" },
+    legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
     fenceRecovery: { baselinePreFence: !fresh, ...fenceRecovery },
     operatorProvenance: { author: OPERATOR, methods: { socket: "local_socket", offline: "local_lock" }, ...operatorProvenance },
     accounts: { ...accountEvidence, continuity: ownerContinuity().record.map(({ origin, owners }) => ({ origin, owners })),
