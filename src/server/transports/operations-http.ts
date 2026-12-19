@@ -14,11 +14,44 @@ import type { PublicOperationError } from "@/shared/contracts/operations";
 import { BodyReadAbortedError, BoundaryError, parseStrictJson, readBoundedBody, requestCookies, SESSION_COOKIE } from "./authentication-http-boundary";
 import { parseOperationsPath } from "./operations-path";
 
-type Mint = (listener: "api" | "mcp" | "unix" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null, options: DatabaseAdmissionOptions) => Promise<
-  { readonly ok: true; readonly context: AuthenticationContext } | { readonly ok: false; readonly error: PublicOperationError }>;
+/**
+ * A coordination presentation the listener supplies beside the credential
+ * (D1c-2). The secret comes from the singleton `Coordination-Session` header
+ * alone, never from a body, a cookie or a credential header.
+ */
+export type OperationsCoordinationPresentation = { readonly kind: "open" } | { readonly kind: "active" | "close"; readonly secret: string };
+/**
+ * The request's coordination lease, returned by a successful mint exactly when
+ * a presentation was supplied. `activity` records qualifying use under
+ * admission; `release` is synchronous and idempotent and gives the request's
+ * hold back. Carries no secret.
+ */
+export interface OperationsCoordinationLease {
+  readonly sessionId: string | null;
+  readonly generation: number | null;
+  /** Server-resolved `<installationId>.<mode>.<policyGeneration>` of the unix operator binding; `null` elsewhere. */
+  readonly operatorBinding: string | null;
+  activity(signal?: AbortSignal): Promise<void>;
+  release(): void;
+}
+export type OperationsMintResult =
+  | { readonly ok: true; readonly context: AuthenticationContext; readonly coordination?: OperationsCoordinationLease }
+  /** `retryAfterSeconds`: optional bounded retry guidance of a capacity or rate refusal. */
+  | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number };
+type Mint = (listener: "api" | "mcp" | "unix" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null, options: DatabaseAdmissionOptions,
+  presentation?: OperationsCoordinationPresentation, operatorBinding?: string) => Promise<OperationsMintResult>;
+/**
+ * The shared legacy/new logical-session budget's hold for one legacy MCP
+ * session of a credential. `onRevoked` is called when that credential is
+ * invalidated; a refusal names its scope with bounded retry guidance.
+ */
+export type OperationsLegacyCoordination = (accountId: string | null, credentialId: string, onRevoked: () => void) =>
+  | { allowed: true; release?: () => void }
+  | { allowed: false; scope: "global" | "credential" | "rate"; retryAfterSeconds: number };
 /** Value supplied by the one bootstrap composition. No boundary is constructed here. */
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
+  legacyCoordination?: OperationsLegacyCoordination;
   requestBudget: AuthenticationRequestBudget;
   resolveSession: AuthenticationProviderRuntime["resolveRequest"];
   providerSessionEligibility(): ProviderSessionEligibility;
@@ -38,6 +71,84 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
 
 /** The request header that carries an idempotency key; a singleton like the other transport fields. */
 export const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
+/** The singleton header that presents a coordination secret on API and unix. */
+export const COORDINATION_SESSION_HEADER = "coordination-session";
+/**
+ * Unix only: the client's stored `<installationId>.<mode>.<policyGeneration>`,
+ * required beside `Coordination-Session`, and the response header of a fresh
+ * successful open. The server checks it against its own facts; it confers nothing.
+ */
+export const COORDINATION_OPERATOR_HEADER = "coordination-operator";
+/** The MCP handle never presents a session on these listeners. */
+const MCP_SESSION_HEADER = "mcp-session-id";
+const OPERATOR_BINDING = /^[0-9a-f]{64}\.(?:open|token|better-auth)\.(?:0|[1-9][0-9]{0,15})$/;
+/** The presentation each coordination operation needs; every other operation takes an optional `active` one. */
+const COORDINATION_PURPOSES: Readonly<Record<string, OperationsCoordinationPresentation["kind"]>> = Object.freeze({
+  "coordination.open": "open", "coordination.renew": "active", "coordination.close": "close",
+});
+/** Bound requests of these operations record no qualifying activity. */
+const UNQUALIFIED = new Set(["session.describe", ...Object.keys(COORDINATION_PURPOSES)]);
+/** Upper bound of a mint refusal's Retry-After. */
+const MAX_RETRY_AFTER_SECONDS = 3600;
+
+const invalidPresentation = () => new OperationError("unauthenticated", "invalid_coordination_presentation");
+
+/**
+ * The coordination presentation of one request to `operation` on `listener`,
+ * from raw headers so Node cannot join duplicates. Throws
+ * `unauthenticated`/`invalid_coordination_presentation` for a duplicate, an
+ * `Mcp-Session-Id`, any presentation on the worker listener, a
+ * `Coordination-Operator` off unix or without the session on unix (and the
+ * reverse), a session on open, and a missing session on renew or close. An
+ * ordinary operation without either header stays unbound.
+ */
+export function operationsCoordination(request: IncomingMessage, listener: "api" | "unix" | "worker", operation: string):
+  { presentation?: OperationsCoordinationPresentation; operatorBinding?: string } {
+  const sessions: string[] = [], operators: string[] = [];
+  for (let i = 0; i < request.rawHeaders.length; i += 2) {
+    const name = request.rawHeaders[i].toLowerCase(), value = request.rawHeaders[i + 1];
+    if (name === MCP_SESSION_HEADER) throw invalidPresentation();
+    if (name === COORDINATION_SESSION_HEADER) sessions.push(value);
+    if (name === COORDINATION_OPERATOR_HEADER) operators.push(value);
+  }
+  if (sessions.length > 1 || operators.length > 1) throw invalidPresentation();
+  if (listener === "worker" && (sessions.length > 0 || operators.length > 0)) throw invalidPresentation();
+  if (listener !== "unix" && operators.length > 0) throw invalidPresentation();
+  if (listener === "unix" && sessions.length !== operators.length) throw invalidPresentation();
+  const [secret] = sessions, [operator] = operators;
+  if (operator !== undefined && !OPERATOR_BINDING.test(operator)) throw invalidPresentation();
+  const purpose = Object.prototype.hasOwnProperty.call(COORDINATION_PURPOSES, operation) ? COORDINATION_PURPOSES[operation] : undefined;
+  if (purpose === "open") {
+    if (secret !== undefined) throw invalidPresentation();
+    return { presentation: Object.freeze({ kind: "open" }) };
+  }
+  if (secret === undefined) {
+    if (purpose !== undefined) throw invalidPresentation();
+    return {};
+  }
+  if (secret.length === 0) throw invalidPresentation();
+  const presentation = Object.freeze({ kind: purpose ?? "active", secret });
+  return operator === undefined ? { presentation } : { presentation, operatorBinding: operator };
+}
+
+/** A minted lease as this adapter holds it: captured members, a guarded idempotent release. */
+type HeldLease = { readonly release: () => void; readonly activity: (signal?: AbortSignal) => Promise<void>; readonly operatorBinding: string | null };
+
+/**
+ * The `Coordination-Operator` of a fresh successful unix open: the lease's
+ * server-resolved binding, only for a released value that carries the secret.
+ * A keyed replay (the receipt alone) and every other answer carry none.
+ */
+function freshOperator(listener: string, operation: string, lease: HeldLease | undefined, value: object): string | undefined {
+  if (listener !== "unix" || operation !== "coordination.open" || !lease || lease.operatorBinding === null) return undefined;
+  const secret = Object.getOwnPropertyDescriptor(value, "secret");
+  return secret && "value" in secret && typeof secret.value === "string" ? lease.operatorBinding : undefined;
+}
+
+/** A mint refusal's retry guidance, only as a safe integer within bounds. */
+function retryAfterOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RETRY_AFTER_SECONDS ? value : undefined;
+}
 
 /** The body ceiling of one validated operation path on an HTTP listener. */
 export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">, listener: string, operation: string): number {
@@ -80,21 +191,26 @@ export function presentedCredentials(request: IncomingMessage, legacyHeaders: "t
  * Inside an admitted phase use `operationsFailure`, whose throw is the
  * release's failed delivery.
  */
-export function fallbackFailure(response: ServerResponse, error: PublicOperationError): void {
-  try { operationsFailure(response, error); } catch { terminateOperationsResponse(response); }
+export function fallbackFailure(response: ServerResponse, error: PublicOperationError, retryAfterSeconds?: number): void {
+  try { operationsFailure(response, error, retryAfterSeconds); } catch { terminateOperationsResponse(response); }
 }
 
-export function operationsFailure(response: ServerResponse, error: PublicOperationError): void {
+/** `retryAfterSeconds`: a mint refusal's bounded guidance; anything else keeps the default of a retryable error. */
+export function operationsFailure(response: ServerResponse, error: PublicOperationError, retryAfterSeconds?: number): void {
   if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) { response.destroy(); return; }
-  if (error.retry === "retry") response.setHeader("Retry-After", "1");
+  const retryAfter = retryAfterOf(retryAfterSeconds);
+  if (retryAfter !== undefined) response.setHeader("Retry-After", String(retryAfter));
+  else if (error.retry === "retry") response.setHeader("Retry-After", "1");
   // Refused bodies are not drained. Close this connection after the finite response.
   response.setHeader("Connection", "close");
   writeOperationsResponse(response, error.status, JSON.stringify({ error }));
 }
-export function writeOperationsResponse(response: ServerResponse, status: number, body: string): void {
+/** `operator`: the trusted `Coordination-Operator` of a fresh unix open, nothing else. */
+export function writeOperationsResponse(response: ServerResponse, status: number, body: string, operator?: string): void {
   response.writeHead(status, { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8",
-    "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'" });
+    "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    ...(operator !== undefined ? { "Coordination-Operator": operator } : {}) });
   response.end(body);
 }
 const failure = (category: ConstructorParameters<typeof OperationError>[0], reason: string) => publicError(new OperationError(category, reason));
@@ -159,10 +275,84 @@ export function createOperationsHttp(options: {
     // Once set, nothing more is written, also from the outer catch: a failed write is terminated, never replaced.
     let written = false;
     /** The one write outside admission. A throw (before headers or after partial output) terminates. */
-    const writeRefusal = (error: PublicOperationError) => {
+    const writeRefusal = (error: PublicOperationError, retryAfterSeconds?: number) => {
       if (written) { terminateOperationsResponse(response); return; }
       written = true;
-      fallbackFailure(response, error);
+      fallbackFailure(response, error, retryAfterSeconds);
+    };
+    // Each lease a mint returned gives its hold back once, after all started work and the response settled.
+    const leases: (() => void)[] = [];
+    /**
+     * Captures a minted lease's members once. Its release is registered even
+     * when the lease is unusable; it is synchronous, idempotent and never throws.
+     */
+    const holdLease = (value: unknown): HeldLease | null | undefined => {
+      if (value === undefined) return undefined;
+      let activity: unknown, release: unknown, operatorBinding: unknown;
+      try {
+        if (typeof value === "object" && value !== null) ({ activity, release, operatorBinding } = value as Record<string, unknown>);
+      } catch { /* A throwing member offers no lease. */ }
+      let released = false;
+      const give = () => {
+        if (released || typeof release !== "function") return;
+        released = true;
+        try {
+          const returned: unknown = Reflect.apply(release, value, []);
+          if ((typeof returned === "object" || typeof returned === "function") && returned !== null && typeof (returned as { then?: unknown }).then === "function") {
+            Promise.resolve(returned).catch(() => undefined);
+          }
+        } catch { /* Releasing never changes the answer. */ }
+      };
+      leases.push(give);
+      if (typeof activity !== "function" || typeof release !== "function") return null;
+      return Object.freeze({
+        release: give,
+        activity: (signal?: AbortSignal) => new Promise<unknown>(resolve => { resolve(Reflect.apply(activity as () => unknown, value, signal === undefined ? [] : [signal])); }).then(() => undefined),
+        operatorBinding: typeof operatorBinding === "string" && OPERATOR_BINDING.test(operatorBinding) ? operatorBinding : null,
+      });
+    };
+    /**
+     * Every mint of this request. Without a presentation the call is the
+     * unbound one, and a lease returned anyway is given back at once. With
+     * one, a success without a usable lease is refused, never run unbound.
+     */
+    const mint = async (presented: PresentedCredentials, session: VerifiedProviderSession | null,
+      coordination: { presentation?: OperationsCoordinationPresentation; operatorBinding?: string } = {}): Promise<
+      { readonly ok: true; readonly context: AuthenticationContext; readonly lease: HeldLease | undefined }
+      | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number }> => {
+      const { presentation, operatorBinding } = coordination;
+      const minted = presentation === undefined
+        ? await runtime.mint(listener, presented, session, { signal: abort.signal })
+        : await runtime.mint(listener, presented, session, { signal: abort.signal }, presentation, operatorBinding);
+      if (!minted.ok) return minted;
+      const lease = holdLease(minted.coordination);
+      if (presentation === undefined) {
+        lease?.release();
+        return { ok: true, context: minted.context, lease: undefined };
+      }
+      if (!lease) return { ok: false, error: failure("internal", "coordination_lease_missing") };
+      // A fresh unix open must be able to hand the client the facts its file records.
+      if (presentation.kind === "open" && listener === "unix" && lease.operatorBinding === null) {
+        return { ok: false, error: failure("internal", "coordination_operator_unavailable") };
+      }
+      return { ok: true, context: minted.context, lease };
+    };
+    /** Qualifying use before any work: a failure refuses the request; cancellation and the deadline keep their own answers. */
+    const startActivity = async (lease: HeldLease) => {
+      const stopped = () => timedOut ? new OperationError("unavailable", "request_timed_out", { retry: "retry" })
+        : new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+      if (abort.signal.aborted) throw stopped();
+      try { await lease.activity(abort.signal); } catch (error) {
+        if (abort.signal.aborted) throw stopped();
+        throw error;
+      }
+    };
+    /**
+     * Qualifying use at settlement, once and best effort. A failure leaves the
+     * earlier recorded activity, which is never later than the actual one.
+     */
+    const settledActivity = async (lease: HeldLease) => {
+      try { await lease.activity(); } catch { /* Conservative: the start's record stands. */ }
     };
     /**
      * The one write of a read or query, inside the runner's admitted phase. It
@@ -185,7 +375,7 @@ export function createOperationsHttp(options: {
         writeRefusal(failure("invalid_request", "method_not_allowed")); return;
       }
       if (!runtime.supported) {
-        await runtime.mint(listener, presentedCredentials(request), null, { signal: abort.signal });
+        await mint(presentedCredentials(request), null);
         writeRefusal(failure("unauthenticated", "unknown_mode"));
         return;
       }
@@ -197,7 +387,7 @@ export function createOperationsHttp(options: {
         // Without a configured browser origin this mode cannot accept a session.
         // Let the existing acceptance table choose its exact public refusal.
         if (!options.cookieBoundary) {
-          const minted = await runtime.mint(listener, presented, null, { signal: abort.signal });
+          const minted = await mint(presented, null);
           if (!minted.ok && minted.error.reason !== "provider_session_unavailable") writeRefusal(minted.error);
           else writeRefusal(failure("unauthenticated", "invalid_credential"));
           return;
@@ -216,7 +406,7 @@ export function createOperationsHttp(options: {
         const eligibility = runtime.providerSessionEligibility();
         if (eligibility === "busy") throw new OperationError("busy", "admission_refused");
         if (eligibility === "ineligible") {
-          const minted = await runtime.mint(listener, presented, null, { signal: abort.signal });
+          const minted = await mint(presented, null);
           // No session was resolved. Readiness may change during mint, but it
           // cannot turn this pre-body refusal into a credential verdict or success.
           if (!minted.ok && minted.error.reason !== "invalid_credential") writeRefusal(minted.error);
@@ -227,6 +417,8 @@ export function createOperationsHttp(options: {
       if (!cookie && options.originAllowed && !options.originAllowed(request)) { writeRefusal(failure("forbidden", "origin_forbidden")); return; }
       // Do not let Node collapse singleton transport fields into an accepted value.
       validateOperationsSingletonHeaders(request, [IDEMPOTENCY_KEY_HEADER]);
+      // Before the body: a presentation fault never reaches mint, the store or the provider.
+      const coordination = operationsCoordination(request, listener, parsed.operation);
       if (cookie) authenticationJsonContentType(request);
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers["content-type"] ?? "")) throw new BoundaryError(400, "invalid_request");
       const deadline = runtime.runtime.now() + limits.deadlineMs;
@@ -241,55 +433,63 @@ export function createOperationsHttp(options: {
         started.push(resolution.settled);
         session = (await resolution.result)?.session ?? null;
       }
-      const minted = await runtime.mint(listener, presented, session, { signal: abort.signal });
-      if (!minted.ok) { writeRefusal(minted.error); return; }
+      const minted = await mint(presented, session, coordination);
+      if (!minted.ok) { writeRefusal(minted.error, minted.retryAfterSeconds); return; }
       const operation = runtime.registry.get(parsed.operation);
       if (!operation) { writeRefusal(failure("not_found", "operation_not_found")); return; }
-      // Passed for every kind: the runner refuses a key on anything that does not retain.
-      const header = request.headers[IDEMPOTENCY_KEY_HEADER];
-      const idempotencyKey = typeof header === "string" ? header : undefined;
-      if (operation.kind === "mutation") {
-        const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
+      const { lease } = minted;
+      // A bound project or application request records qualifying use when its accepted work starts and settles.
+      const qualifying = lease !== undefined && !UNQUALIFIED.has(operation.id);
+      if (qualifying) await startActivity(lease);
+      try {
+        // Passed for every kind: the runner refuses a key on anything that does not retain.
+        const header = request.headers[IDEMPOTENCY_KEY_HEADER];
+        const idempotencyKey = typeof header === "string" ? header : undefined;
+        if (operation.kind === "mutation") {
+          const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
+            eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
+            commit(value: object) {
+              written = true;
+              const serialized = JSON.stringify(value);
+              // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
+              // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
+              if (Buffer.byteLength(serialized) > limits.responseBytes) throw new OperationError("payload_too_large", "response_too_large");
+              writeOperationsResponse(response, 200, serialized, freshOperator(listener, operation.id, lease, value));
+            },
+            // Inside the admitted phase that established the refusal.
+            refuse(error: PublicOperationError) { written = true; operationsFailure(response, error); },
+          });
+          if (released.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
+          // Only the runner's returned refusals (policy, refused admission, invalid options) are written here, as returned.
+          else if (released.status === "refused") writeRefusal(released.error);
+          return;
+        }
+        const releaseOptions = {
           eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
           commit(value: object) {
-            written = true;
             const serialized = JSON.stringify(value);
-            // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
-            // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
-            if (Buffer.byteLength(serialized) > limits.responseBytes) throw new OperationError("payload_too_large", "response_too_large");
-            writeOperationsResponse(response, 200, serialized);
+            admitted(() => {
+              // This refusal is itself committed inside admission. Returning normally
+              // reports `committed` to the runner, preventing a second, outside-phase write.
+              if (Buffer.byteLength(serialized) > limits.responseBytes) operationsFailure(response, failure("payload_too_large", "response_too_large"));
+              else writeOperationsResponse(response, 200, serialized);
+            });
           },
-          // Inside the admitted phase that established the refusal.
-          refuse(error: PublicOperationError) { written = true; operationsFailure(response, error); },
-        });
-        if (released.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
-        // Only the runner's returned refusals (policy, refused admission, invalid options) are written here, as returned.
-        else if (released.status === "refused") writeRefusal(released.error);
-        return;
+          // The operation's own refusal (authorization, input, a query's step), written once
+          // inside the admitted phase that established it.
+          refuse(error: PublicOperationError) { admitted(() => { operationsFailure(response, error); }); },
+        };
+        // Reads and queries release their values and their own refusals inside an admitted phase.
+        const result = operation.kind === "query"
+          ? await runtime.runner.queryRelease(operation, minted.context, body, releaseOptions)
+          : await runtime.runner.readRelease(operation, minted.context, body, releaseOptions);
+        // `commit_failed`: the one attempt may have written part of a response; nothing replaces it.
+        if (result.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
+        // Only the runner's undelivered refusals (the release policy, a refused admission) are written here.
+        else if (result.status === "refused") writeRefusal(result.error);
+      } finally {
+        if (qualifying) await settledActivity(lease);
       }
-      const releaseOptions = {
-        eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
-        commit(value: object) {
-          const serialized = JSON.stringify(value);
-          admitted(() => {
-            // This refusal is itself committed inside admission. Returning normally
-            // reports `committed` to the runner, preventing a second, outside-phase write.
-            if (Buffer.byteLength(serialized) > limits.responseBytes) operationsFailure(response, failure("payload_too_large", "response_too_large"));
-            else writeOperationsResponse(response, 200, serialized);
-          });
-        },
-        // The operation's own refusal (authorization, input, a query's step), written once
-        // inside the admitted phase that established it.
-        refuse(error: PublicOperationError) { admitted(() => { operationsFailure(response, error); }); },
-      };
-      // Reads and queries release their values and their own refusals inside an admitted phase.
-      const result = operation.kind === "query"
-        ? await runtime.runner.queryRelease(operation, minted.context, body, releaseOptions)
-        : await runtime.runner.readRelease(operation, minted.context, body, releaseOptions);
-      // `commit_failed`: the one attempt may have written part of a response; nothing replaces it.
-      if (result.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
-      // Only the runner's undelivered refusals (the release policy, a refused admission) are written here.
-      else if (result.status === "refused") writeRefusal(result.error);
     } catch (error) {
       // After a write began or a delivery failed, `writeRefusal` terminates instead of writing.
       writeRefusal(operationsRequestFailure(error, abort.signal, timedOut));
@@ -300,6 +500,8 @@ export function createOperationsHttp(options: {
       try { if (slot) await slot.settle(Promise.all(started)); else await Promise.all(started); }
       finally {
         await completed;
+        // After the actual work and the response's finish or close, whatever the outcome.
+        for (const release of leases.splice(0)) release();
         clearTimeout(timer);
         cancellations.delete(cancel);
         request.off("aborted", cancel); request.off("error", cancel);
