@@ -62,22 +62,28 @@ function authenticate(
 
 /**
  * A legacy session has no machine credential of its own: the pre-mode shared
- * secret. Its owner is the installation (`null`), which the shared budget
- * never looks up, so this fixed name only satisfies the budget's contract.
+ * secret. It has no machine principal, so the shared budget never looks it
+ * up; this fixed name only satisfies the budget's contract.
  */
 const LEGACY_SECRET_CREDENTIAL = "legacy-installation-secret";
 
 /**
- * The owner of a legacy session in the shared budget. Only better-auth has
- * accounts: there the stable authenticated principal is the owner. Every
- * other mode, including scoped legacy and token-mode agent tokens, is the
- * one shared installation (`null`). The credential is the raw verified
- * credential ID, never the bearer or the runtime's composite session key.
+ * A legacy session's place in the shared budget. The owner (`accountId`)
+ * decides the allowance: only better-auth has accounts, and there the stable
+ * authenticated principal is the owner; every other mode, including scoped
+ * legacy and token-mode agent tokens, is the one shared installation
+ * (`null`). The machine principal is carried separately for revocation: the
+ * verified principal of a scoped credential (`kind: "principal"`) in every
+ * mode, and `null` for the pre-mode secret, an installation token and the
+ * open mode's anonymous identity, which hold no machine credential and must
+ * never be looked up as one. The credential is the raw verified credential
+ * ID, never the bearer or the runtime's composite session key.
  */
-function sharedOwner(mode: string, authentication: ControllerAuthentication): { accountId: string | null; credentialId: string } {
-  if (authentication.kind === "legacy") return { accountId: null, credentialId: LEGACY_SECRET_CREDENTIAL };
+function sharedOwner(mode: string, authentication: ControllerAuthentication): { accountId: string | null; credentialId: string; principalId: string | null } {
+  if (authentication.kind === "legacy") return { accountId: null, credentialId: LEGACY_SECRET_CREDENTIAL, principalId: null };
   const { principalId, credentialId } = authentication.actor;
-  return { accountId: mode === "better-auth" && authentication.kind === "principal" ? principalId : null, credentialId };
+  if (authentication.kind !== "principal") return { accountId: null, credentialId, principalId: null };
+  return { accountId: mode === "better-auth" ? principalId : null, credentialId, principalId };
 }
 
 function validOrigin(request: IncomingMessage, port: number): boolean {
@@ -152,8 +158,8 @@ export function createMcpControllerServer(options: {
     const current = operationsRuntime;
     const coordinate = current?.supported ? current.legacyCoordination : undefined;
     if (!coordinate) return undefined;
-    const { accountId, credentialId } = sharedOwner(options.authentication?.mode() ?? "legacy", authentication);
-    return coordinate(accountId, credentialId, onRevoked);
+    const { accountId, credentialId, principalId } = sharedOwner(options.authentication?.mode() ?? "legacy", authentication);
+    return coordinate(accountId, credentialId, onRevoked, principalId);
   };
   let runtimePromise: Promise<McpRuntimeLike> | null = null;
   const runtime = () => {

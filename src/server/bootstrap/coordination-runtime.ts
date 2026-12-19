@@ -142,6 +142,12 @@ export function initializeRefusal(decision: unknown): { readonly error: Operatio
 
 /** The machine credential reader's answer, read structurally (`StoredMachineCredential`). */
 interface MachineCredentialReader { credential(id: string): unknown }
+/**
+ * The reader's own credential ID grammar. It answers `null` for any other
+ * string without a lookup, so that `null` proves nothing about such an ID:
+ * it is never looked up and never revoked.
+ */
+const MACHINE_CREDENTIAL_ID = /^[0-9a-f-]{36}$/;
 /** The provider storage's committed-session read (`currentSession`). */
 interface ProviderSessionReader { currentSession(providerId: string, sessionId: string): unknown }
 
@@ -165,11 +171,15 @@ export interface CoordinationRevocation {
   /** Whether a stored row's credential is proven permanently invalid. */
   revoked(row: CoordinationRow): boolean;
   /**
-   * Whether a legacy MCP session's machine credential of `accountId` is
-   * proven permanently invalid. `null` (the installation's token or open
-   * identity, no machine credential) is never read and never revoked here.
+   * Whether a legacy MCP session's machine credential, verified for the
+   * machine principal `principalId`, is proven permanently invalid. The
+   * principal is the verified one, not the budget owner: a scoped credential
+   * in token mode is checked here although it counts against the
+   * installation. `null` (the pre-mode secret, an installation token or the
+   * open mode's anonymous identity, none a machine credential) is never read
+   * and never revoked here.
    */
-  legacyRevoked(accountId: string | null, credentialId: string): boolean;
+  legacyRevoked(principalId: string | null, credentialId: string): boolean;
 }
 
 /**
@@ -192,9 +202,9 @@ export interface CoordinationRevocation {
  *
  * Everything else is `false`: installation, anonymous and unix operator
  * rows (policy saves already delete those), close receipts, a throw, a
- * thenable, a malformed row or answer, an unreadable clock and an ineligible
- * provider. A transient failure therefore never frees a slot; the row keeps
- * it until its own deadline.
+ * thenable, a malformed row, credential ID or answer, an unreadable clock
+ * and an ineligible provider. A transient failure therefore never frees a
+ * slot; the row keeps it until its own deadline.
  */
 export function createCoordinationRevocation(options: CoordinationRevocationOptions): CoordinationRevocation {
   const { credentials, agent, provider, providerEligible, now } = options;
@@ -205,7 +215,8 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
     return read.ok && typeof read.value === "number" && Number.isFinite(read.value) ? read.value : null;
   };
 
-  const machineRevoked = (accountId: string, credentialId: string, agentGeneration: number | null): boolean => {
+  const machineRevoked = (principalId: string, credentialId: string, agentGeneration: number | null): boolean => {
+    if (!MACHINE_CREDENTIAL_ID.test(credentialId)) return false;
     const at = clock();
     if (at === null) return false;
     if (!reader) {
@@ -221,16 +232,16 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
     if (read.value === null) return true;
     const record = read.value;
     if (typeof record !== "object") return false;
-    const id = field(record, "id"), principalId = field(record, "principalId"), kind = field(record, "kind");
+    const id = field(record, "id"), ownerId = field(record, "principalId"), kind = field(record, "kind");
     const status = field(record, "status"), revokedAt = field(record, "revokedAt"), expiresAt = field(record, "expiresAt");
     const principal = field(record, "principal");
     const principalRowId = field(principal, "id"), principalStatus = field(principal, "status");
-    if (id !== credentialId || typeof principalId !== "string" || principalRowId !== principalId) return false;
+    if (id !== credentialId || typeof ownerId !== "string" || principalRowId !== ownerId) return false;
     if ((status !== "active" && status !== "revoked") || (principalStatus !== "active" && principalStatus !== "revoked")) return false;
     if (revokedAt !== null && typeof revokedAt !== "string") return false;
     if (expiresAt !== null && (typeof expiresAt !== "string" || !Number.isFinite(Date.parse(expiresAt)))) return false;
     if (agentGeneration !== null && kind !== "agent_token") return false;
-    if (principalId !== accountId) return true;
+    if (ownerId !== principalId) return true;
     if (status === "revoked" || revokedAt !== null || principalStatus === "revoked") return true;
     if (expiresAt !== null && Date.parse(expiresAt) <= at) return true;
     if (agentGeneration !== null && agent) {
@@ -277,12 +288,12 @@ export function createCoordinationRevocation(options: CoordinationRevocationOpti
         return false;
       }
     },
-    legacyRevoked(accountId: string | null, credentialId: string): boolean {
+    legacyRevoked(principalId: string | null, credentialId: string): boolean {
       try {
-        // The installation's legacy identity holds no machine credential; policy saves end it.
-        if (accountId === null) return false;
-        if (typeof accountId !== "string" || accountId.length === 0 || typeof credentialId !== "string" || credentialId.length === 0) return false;
-        return machineRevoked(accountId, credentialId, null);
+        // The installation's and the anonymous legacy identities hold no machine credential; policy saves end them.
+        if (principalId === null) return false;
+        if (typeof principalId !== "string" || principalId.length === 0 || typeof credentialId !== "string" || credentialId.length === 0) return false;
+        return machineRevoked(principalId, credentialId, null);
       } catch {
         return false;
       }

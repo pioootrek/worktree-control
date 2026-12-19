@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
-import { CoordinationBudget } from "@/server/bootstrap/coordination-budget";
+import { CoordinationBudget, type CoordinationLegacyDecision } from "@/server/bootstrap/coordination-budget";
 import {
   COORDINATION_RETRY_AFTER_LIMIT, createCoordinationRevocation, initializeRefusal, operatorBindingOf, presentationKind, retryAfterSeconds,
 } from "@/server/bootstrap/coordination-runtime";
@@ -278,8 +278,11 @@ describe("revocation callbacks", () => {
     expect(world(() => record({ kind: "worker_token" })).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(false);
     expect(world(() => null).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(true);
     const quiet = world(() => null);
-    expect([quiet.revocation.legacyRevoked(null, "installation-token-id"), quiet.revocation.legacyRevoked("", CREDENTIAL),
-      quiet.revocation.legacyRevoked(ACCOUNT, "")]).toEqual([false, false, false]);
+    expect([quiet.revocation.legacyRevoked(null, "installation-token-id"), quiet.revocation.legacyRevoked(null, CREDENTIAL),
+      quiet.revocation.legacyRevoked("", CREDENTIAL), quiet.revocation.legacyRevoked(ACCOUNT, "")]).toEqual([false, false, false, false]);
+    // The reader answers null for an ID outside its grammar without a lookup; that null proves nothing.
+    expect([quiet.revocation.legacyRevoked(ACCOUNT, "legacy-installation-secret"), quiet.revocation.legacyRevoked(ACCOUNT, CREDENTIAL.toUpperCase()),
+      quiet.revocation.revoked(agentRow({ credentialId: "installation-credential" }))]).toEqual([false, false, false]);
     expect(quiet.credential).not.toHaveBeenCalled();
     expect(world(() => { throw new Error("busy"); }).revocation.legacyRevoked(ACCOUNT, CREDENTIAL)).toBe(false);
   });
@@ -591,6 +594,102 @@ describe("revocation in the shared budget", () => {
     expect((await f.open(replacement.presented)).refusal).toMatchObject({ category: "busy", reason: "coordination_capacity" });
     failing.on = false;
     expect((await f.open(replacement.presented)).opened).not.toBeNull();
+  });
+});
+
+const noop = () => undefined;
+
+describe("legacy MCP sessions in the shared budget under real admission", () => {
+  const capacity = { allowed: false, scope: "credential", retryAfterSeconds: 60 };
+  type Decision = CoordinationLegacyDecision;
+  /** The store's machine reader as the revocation callbacks take it on first use, recording every ID and failing on demand. */
+  function observeReads(store: SqliteStateStore) {
+    const readable = store.machineCredentialReader();
+    const reads: string[] = [];
+    const failing = { on: false };
+    vi.spyOn(store, "machineCredentialReader").mockReturnValue({ credential: (id: string) => {
+      reads.push(id);
+      if (failing.on) throw new Error("SQLITE_BUSY");
+      return readable.credential(id);
+    } } as ReturnType<SqliteStateStore["machineCredentialReader"]>);
+    return { reads, failing };
+  }
+  /** One legacy admission inside core admission, ten seconds after the previous one so the initialize limiter never refuses. */
+  function legacyOf(f: Awaited<ReturnType<typeof fixture>>) {
+    return (accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null): Promise<Decision> => {
+      f.clock.now += 10_000;
+      return f.store.admission.run(() => f.built.legacyCoordination(accountId, credentialId, onRevoked, principalId));
+    };
+  }
+  const releaseOf = (decision: Decision): (() => void) => {
+    if (!decision.allowed) throw new Error(`legacy lease refused: ${decision.scope}`);
+    return decision.release;
+  };
+
+  it("drains a revoked token-scoped credential that counts against the installation, holds its slot until release, and never looks up installation or open identities", async () => {
+    const f = await fixture();
+    const observed = observeReads(f.store);
+    const scoped = await f.agent("agent-scoped");
+    // A real machine credential whose ID an installation lease carries: it must still never be looked up.
+    const lost = await f.agent("agent-lost");
+    const legacy = legacyOf(f);
+    const signals = new Map<string, number>();
+    const signal = (name: string) => () => { signals.set(name, (signals.get(name) ?? 0) + 1); };
+    // Token mode, scoped credential: the installation's allowance, its own verified machine principal.
+    const scopedRelease = releaseOf(await legacy(null, scoped.credentialId, signal("scoped"), "agent-scoped"));
+    // An installation token, the open mode's anonymous identity and the pre-mode secret: no machine principal.
+    const quiet = [lost.credentialId, "installation-credential", "anonymous-credential", "legacy-installation-secret"];
+    for (const credentialId of quiet) releaseOf(await legacy(null, credentialId, signal(credentialId), null));
+    for (let index = 0; index < 32 - 1 - quiet.length; index += 1) releaseOf(await legacy(null, "installation-credential", signal("filler")));
+    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
+    await f.store.admission.run(() => {
+      f.store.revokeCredential(scoped.credentialId, iso(f.clock.now), "fixture");
+      f.store.revokeCredential(lost.credentialId, iso(f.clock.now), "fixture");
+    });
+    // A transient read failure frees nothing and signals nothing.
+    observed.failing.on = true;
+    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
+    expect(signals.size).toBe(0);
+    observed.failing.on = false;
+    // Proven revocation: signalled once, its slot held until its own release.
+    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
+    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
+    expect([...signals]).toEqual([["scoped", 1]]);
+    expect(new Set(observed.reads)).toEqual(new Set([scoped.credentialId]));
+    scopedRelease();
+    releaseOf(await legacy(null, "installation-credential", signal("successor")));
+    expect(await legacy(null, "installation-credential", signal("probe"))).toEqual(capacity);
+    expect([...signals]).toEqual([["scoped", 1]]);
+  });
+
+  it("drains a better-auth account's revoked credential and disabled principal, gives the replacement a slot only after release, and leaves a control account alone", async () => {
+    const f = await fixture();
+    const observed = observeReads(f.store);
+    const a = await f.agent("agent-a"), c = await f.agent("agent-c"), d = await f.agent("agent-d");
+    const legacy = legacyOf(f);
+    let signalsA = 0, signalsC = 0, signalsD = 0;
+    const old: Array<() => void> = [];
+    for (let index = 0; index < 32; index += 1) old.push(releaseOf(await legacy("agent-a", a.credentialId, () => { signalsA += 1; })));
+    const control = releaseOf(await legacy("agent-c", c.credentialId, () => { signalsC += 1; }));
+    const disabled = releaseOf(await legacy("agent-d", d.credentialId, () => { signalsD += 1; }, "agent-d"));
+    await f.store.admission.run(() => {
+      f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture");
+      f.store.savePrincipal({ id: "agent-d", kind: "agent", status: "revoked" }, "fixture");
+    });
+    const replacement = await f.agent("agent-a");
+    // Every old lease is signalled once and still counted while it drains.
+    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
+    expect([signalsA, signalsD, signalsC]).toEqual([32, 1, 0]);
+    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
+    old.pop()!();
+    const successor = releaseOf(await legacy("agent-a", replacement.credentialId, noop));
+    expect(await legacy("agent-a", replacement.credentialId, noop)).toEqual(capacity);
+    expect([signalsA, signalsD, signalsC]).toEqual([32, 1, 0]);
+    // The control account keeps its lease and its room; its credential was read and found current.
+    expect(observed.reads).toContain(c.credentialId);
+    releaseOf(await legacy("agent-c", c.credentialId, noop));
+    expect(signalsC).toBe(0);
+    for (const release of [...old, successor, control, disabled]) release();
   });
 });
 

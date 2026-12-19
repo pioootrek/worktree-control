@@ -8,12 +8,13 @@ import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHtt
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Reservation } from "@/shared/contracts";
+import { CoordinationBudget, type CoordinationBudgetPort } from "../../bootstrap/coordination-budget";
 import type { ControlService } from "../../control-service";
 import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
 import type { CredentialAuthenticatedPrincipal } from "../../modules/identity";
-import type { McpSessionLimits } from "../../modules/mcp-sessions";
+import { McpInitializeLimiter, type McpSessionLimits } from "../../modules/mcp-sessions";
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
-import type { OperationsHttpRuntime } from "../operations-http";
+import type { OperationsHttpRuntime, OperationsLegacyCoordination } from "../operations-http";
 
 // Wrap the native ESM exports so a test can observe or fail SDK construction.
 vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOriginal => ({
@@ -22,9 +23,11 @@ vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOrigin
 
 // Owned fixtures only: an in-process loopback listener on an ephemeral port,
 // SDK clients created by this file, a mocked application service and a test
-// double of the shared coordination budget's legacy hold. The real budget and
-// its inventory are covered by bootstrap tests; no controller, data directory,
-// session or claim outside this process is touched.
+// double of the shared coordination budget's legacy hold, or the real budget
+// over an empty in-memory inventory with a controllable revocation answer.
+// The budget's inventory and real credential reads are covered by bootstrap
+// tests; no controller, data directory, session or claim outside this process
+// is touched.
 
 const poll = <T>(read: () => T | Promise<T>) => expect.poll(read, { timeout: 10_000, interval: 20 });
 const token = "shared-budget-fixture-secret";
@@ -58,16 +61,16 @@ function fixtureService(overrides: FixtureService = {}): FixtureService {
   };
 }
 
-interface Lease { accountId: string | null; credentialId: string; onRevoked: () => void; released: number }
+interface Lease { accountId: string | null; credentialId: string; principalId: string | null | undefined; onRevoked: () => void; released: number }
 
 /** A test double of the budget's `legacy` hold: records each admission and its release count. */
 function budgetDouble() {
   const leases: Lease[] = [];
   let refusal: { scope: "global" | "credential" | "rate"; retryAfterSeconds: number } | null = null;
   let during: ((lease: Lease) => void) | null = null;
-  const legacyCoordination = vi.fn((accountId: string | null, credentialId: string, onRevoked: () => void) => {
+  const legacyCoordination = vi.fn((accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) => {
     if (refusal) return { allowed: false as const, ...refusal };
-    const lease: Lease = { accountId, credentialId, onRevoked, released: 0 };
+    const lease: Lease = { accountId, credentialId, principalId, onRevoked, released: 0 };
     leases.push(lease);
     during?.(lease);
     return { allowed: true as const, release: () => { lease.released += 1; } };
@@ -81,7 +84,35 @@ function budgetDouble() {
   };
 }
 
-function operationsRuntime(legacyCoordination?: ReturnType<typeof budgetDouble>["legacyCoordination"]): OperationsHttpRuntime {
+/**
+ * The real shared budget behind the transport: no durable rows, a limiter that
+ * never refuses, and a revocation answer for the named credential IDs that
+ * records every question as [machine principal, credential].
+ */
+function realBudget() {
+  const asked: Array<[string, string]> = [];
+  const revoked = new Set<string>();
+  const sessions = {
+    inventory: () => [],
+    invalidate: () => { throw new Error("no durable rows in this fixture"); },
+  } as unknown as CoordinationBudgetPort;
+  const limiter = new McpInitializeLimiter({ owner: { burst: 100_000, refillMs: 1 }, global: { burst: 100_000, refillMs: 1 }, maxOwners: 256 });
+  const budget = new CoordinationBudget(sessions, () => Date.now(), () => false, (principalId, credentialId) => {
+    asked.push([principalId, credentialId]);
+    return revoked.has(credentialId);
+  }, limiter);
+  const leases: Array<{ accountId: string | null; credentialId: string; principalId: string | null | undefined; released: number }> = [];
+  const legacyCoordination: OperationsLegacyCoordination = (accountId, credentialId, onRevoked, principalId) => {
+    const decision = budget.legacy(accountId, credentialId, onRevoked, principalId);
+    if (!decision.allowed) return decision;
+    const lease = { accountId, credentialId, principalId, released: 0 };
+    leases.push(lease);
+    return { allowed: true, release: () => { lease.released += 1; decision.release(); } };
+  };
+  return { asked, revoked, leases, legacyCoordination };
+}
+
+function operationsRuntime(legacyCoordination?: OperationsLegacyCoordination): OperationsHttpRuntime {
   return {
     supported: true, mint: vi.fn(), eligible: () => true, legacyCoordination,
     requestBudget: {}, resolveSession: vi.fn(), providerSessionEligibility: () => "eligible",
@@ -202,12 +233,17 @@ describe("shared budget wiring", () => {
     expect(budget.legacyCoordination).not.toHaveBeenCalled();
   });
 
-  it("admits through the shared budget by stable account in better-auth and as the installation in every other mode, with raw credential IDs", async () => {
+  it("admits through the shared budget by stable account in better-auth and as the installation in every other mode, with raw credential IDs and the verified machine principal", async () => {
     const budget = budgetDouble();
     const operations = operationsRuntime(budget.legacyCoordination);
 
     const legacy = await listen(fixtureService(), { operations });
     await connect(legacy.endpoint);
+    // A scoped credential in legacy mode: the installation's allowance, its own principal.
+    const scopedLegacy = await listen(fixtureService(), {
+      operations, identity: { authenticateBearer: () => agent({ principalId: "legacy-scoped-principal", credentialId: "legacy-scoped-credential" }), describeIdentity: vi.fn() } as never,
+    });
+    await connect(scopedLegacy.endpoint, agentToken);
 
     const installation = agent({ principalId: "installation", principalKind: "installation", credentialId: "installation-credential", authenticationMethod: "installation_token" });
     const tokenMode = await listen(fixtureService(), {
@@ -224,14 +260,23 @@ describe("shared budget wiring", () => {
     });
     await connect(accounts.endpoint, agentToken);
 
-    expect(budget.leases.map(({ accountId, credentialId }) => ({ accountId, credentialId }))).toEqual([
-      { accountId: null, credentialId: "legacy-installation-secret" },
-      { accountId: null, credentialId: "installation-credential" },
-      { accountId: null, credentialId: "agent-credential-1" },
-      { accountId: "agent-principal-1", credentialId: "agent-credential-1" },
+    const anonymous = agent({ principalId: "installation", principalKind: "installation", credentialId: "open-credential", authenticationMethod: "none" });
+    const openMode = await listen(fixtureService(), {
+      operations, authentication: { mode: () => "open", authenticateInstallation: () => null, anonymousInstallation: () => anonymous },
+      identity: { authenticateBearer: () => agent({ principalId: "never-used" }), describeIdentity: vi.fn() } as never,
+    });
+    await connect(openMode.endpoint, agentToken);
+
+    expect(budget.leases.map(({ accountId, credentialId, principalId }) => ({ accountId, credentialId, principalId }))).toEqual([
+      { accountId: null, credentialId: "legacy-installation-secret", principalId: null },
+      { accountId: null, credentialId: "legacy-scoped-credential", principalId: "legacy-scoped-principal" },
+      { accountId: null, credentialId: "installation-credential", principalId: null },
+      { accountId: null, credentialId: "agent-credential-1", principalId: "scoped-principal" },
+      { accountId: "agent-principal-1", credentialId: "agent-credential-1", principalId: "agent-principal-1" },
+      { accountId: null, credentialId: "open-credential", principalId: null },
     ]);
     for (const call of budget.legacyCoordination.mock.calls) {
-      for (const value of call.slice(0, 2)) expect([token, agentToken, "wsi_owned-installation"]).not.toContain(value);
+      for (const value of [call[0], call[1], call[3]]) expect([token, agentToken, "wsi_owned-installation"]).not.toContain(value);
       // Never the runtime's composite `<kind>:<credential>` session key.
       expect(String(call[1])).not.toMatch(/^(installation|principal):/);
     }
@@ -470,6 +515,66 @@ describe("shared budget revocation", () => {
     expect(handled).not.toHaveBeenCalled();
     await poll(() => budget.leases[0].released).toBe(1);
     expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 } });
+  });
+});
+
+describe("shared budget revocation through the real budget", () => {
+  it("drains revoked token-scoped and better-auth sessions and never asks about the pre-mode secret, installation or open identities", async () => {
+    const real = realBudget();
+    const operations = operationsRuntime(real.legacyCoordination);
+    const installation = agent({ principalId: "installation", principalKind: "installation", credentialId: "installation-credential", authenticationMethod: "installation_token" });
+    const scoped = { credentialId: "scoped-credential" };
+    const tokenMode = await listen(fixtureService(), {
+      operations,
+      authentication: { mode: () => "token", authenticateInstallation: (bearer: string) => bearer === "wsi_owned-installation" ? installation : null, anonymousInstallation: () => null },
+      identity: { authenticateBearer: () => agent({ principalId: "scoped-principal", credentialId: scoped.credentialId }), describeIdentity: vi.fn() } as never,
+    });
+    const accounts = await listen(fixtureService(), {
+      operations, authentication: betterAuth, identity: { authenticateBearer: () => agent(), describeIdentity: vi.fn() } as never,
+    });
+    const anonymous = agent({ principalId: "installation", principalKind: "installation", credentialId: "open-credential", authenticationMethod: "none" });
+    const openMode = await listen(fixtureService(), {
+      operations, authentication: { mode: () => "open", authenticateInstallation: () => null, anonymousInstallation: () => anonymous },
+    });
+    const legacy = await listen(fixtureService(), { operations });
+
+    await connect(tokenMode.endpoint, agentToken);
+    await connect(tokenMode.endpoint, "wsi_owned-installation");
+    await connect(accounts.endpoint, agentToken);
+    await connect(openMode.endpoint);
+    await connect(legacy.endpoint);
+    expect(real.leases.map(({ accountId, credentialId, principalId }) => ({ accountId, credentialId, principalId }))).toEqual([
+      { accountId: null, credentialId: "scoped-credential", principalId: "scoped-principal" },
+      { accountId: null, credentialId: "installation-credential", principalId: null },
+      { accountId: "agent-principal-1", credentialId: "agent-credential-1", principalId: "agent-principal-1" },
+      { accountId: null, credentialId: "open-credential", principalId: null },
+      { accountId: null, credentialId: "legacy-installation-secret", principalId: null },
+    ]);
+    // Nothing is revoked yet: the machine credentials were asked about and found current.
+    expect(real.leases.map(lease => lease.released)).toEqual([0, 0, 0, 0, 0]);
+    for (const id of ["scoped-credential", "agent-credential-1", "installation-credential", "open-credential", "legacy-installation-secret"]) real.revoked.add(id);
+
+    // The next admission anywhere proves both machine revocations and signals those sessions only.
+    await connect(legacy.endpoint);
+    await poll(async () => (await tokenMode.snapshot()).closeReasons["authentication-policy"]).toBe(1);
+    await poll(async () => (await accounts.snapshot()).closeReasons["authentication-policy"]).toBe(1);
+    await poll(() => real.leases.map(lease => lease.released)).toEqual([1, 0, 1, 0, 0, 0]);
+    expect(await tokenMode.snapshot()).toMatchObject({ logicalSessions: 1, admission: { admittedSessions: 1 } });
+    expect(await accounts.snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 } });
+    expect(await openMode.snapshot()).toMatchObject({ logicalSessions: 1, admission: { admittedSessions: 1 } });
+    expect(await legacy.snapshot()).toMatchObject({ logicalSessions: 2, admission: { admittedSessions: 2 } });
+    expect(new Set(real.asked.map(([principalId, credentialId]) => `${principalId}/${credentialId}`)))
+      .toEqual(new Set(["scoped-principal/scoped-credential", "agent-principal-1/agent-credential-1"]));
+
+    // A replacement credential of the same principal is admitted; the drained leases are not asked about again.
+    scoped.credentialId = "replacement-credential";
+    const asked = real.asked.length;
+    await connect(tokenMode.endpoint, agentToken);
+    expect(real.asked.slice(asked)).toEqual([]);
+    expect(real.leases.at(-1)).toMatchObject({ accountId: null, credentialId: "replacement-credential", principalId: "scoped-principal", released: 0 });
+    await connect(legacy.endpoint);
+    expect(real.asked.slice(asked)).toEqual([["scoped-principal", "replacement-credential"]]);
+    expect(real.leases.at(-2)!.released).toBe(0);
   });
 });
 

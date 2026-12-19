@@ -98,15 +98,18 @@ function harness(options: { fake?: FakeSessions; limiter?: McpInitializeLimiter 
   const clock = { time: T0 };
   const revokedCredentials = new Set<string>();
   const revokedLegacy = new Set<string>();
+  /** Every `legacyRevoked` question, as [machine principal, credential]. */
+  const asked: Array<[unknown, unknown]> = [];
   const hooks = {
     revoked: (row: Row): boolean => row.credentialId !== null && revokedCredentials.has(row.credentialId),
-    legacyRevoked: (_accountId: string | null, credentialId: string): boolean => revokedLegacy.has(credentialId),
+    legacyRevoked: (_principalId: string, credentialId: string): boolean => revokedLegacy.has(credentialId),
   };
   const budget = new CoordinationBudget(
-    fake.port, () => clock.time, row => hooks.revoked(row), (accountId, credentialId) => hooks.legacyRevoked(accountId, credentialId),
+    fake.port, () => clock.time, row => hooks.revoked(row),
+    (principalId, credentialId) => { asked.push([principalId, credentialId]); return hooks.legacyRevoked(principalId, credentialId); },
     options.limiter ?? permissive(),
   );
-  return { fake, clock, budget, hooks, revokedCredentials, revokedLegacy };
+  return { fake, clock, budget, hooks, revokedCredentials, revokedLegacy, asked };
 }
 type Harness = ReturnType<typeof harness>;
 
@@ -404,10 +407,11 @@ describe("coordination budget", () => {
     expect(h.fake.invalidated).toEqual([]);
   });
 
-  it("signals a revoked legacy lease once and keeps its slot until its own release", () => {
+  it("signals a revoked token-scoped machine credential once and keeps its installation slot until its own release", () => {
     const h = harness();
     let signals = 0;
-    const revoked = h.budget.legacy(null, "old-credential", () => { signals += 1; });
+    // A scoped credential in token mode: the installation's allowance, its own verified principal.
+    const revoked = h.budget.legacy(null, "old-credential", () => { signals += 1; }, "scoped-principal");
     if (!revoked.allowed) throw new Error("refused");
     leases(h, null, 31);
     h.revokedLegacy.add("old-credential");
@@ -415,6 +419,8 @@ describe("coordination budget", () => {
     expect(signals).toBe(1);
     expect(available(h, null).free).toBe(0);
     expect(signals).toBe(1);
+    // Asked about the scoped lease only, with its verified principal, never again once signalled.
+    expect(h.asked).toEqual([["scoped-principal", "old-credential"]]);
     revoked.release();
     expect(available(h, null).free).toBe(1);
     expect(signals).toBe(1);
@@ -423,13 +429,55 @@ describe("coordination budget", () => {
   it("admits into a slot that a drain released synchronously at settlement", () => {
     const h = harness();
     const holder: { release?: () => void } = {};
-    const drained = h.budget.legacy(null, "old-credential", () => holder.release!());
+    const drained = h.budget.legacy(null, "old-credential", () => holder.release!(), "scoped-principal");
     if (!drained.allowed) throw new Error("refused");
     holder.release = drained.release;
     leases(h, null, 31);
     h.revokedLegacy.add("old-credential");
     expect(openMcp(h, null).decision).toEqual({ allowed: true });
     expect(available(h, null).free).toBe(0);
+  });
+
+  it("never asks about a lease without a machine principal, and asks an account lease with its account by default", () => {
+    const h = harness();
+    let signals = 0;
+    const signal = () => { signals += 1; };
+    // The pre-mode secret, an installation token and the open mode's anonymous identity: no machine credential.
+    for (const credentialId of ["legacy-installation-secret", "installation-credential", "anonymous-credential"]) {
+      expect(h.budget.legacy(null, credentialId, signal).allowed).toBe(true);
+      expect(h.budget.legacy(null, credentialId, signal, null).allowed).toBe(true);
+      h.revokedLegacy.add(credentialId);
+    }
+    // better-auth: the account is the owner and the verified principal.
+    const account = h.budget.legacy("account-a", "account-credential", signal);
+    expect(account.allowed).toBe(true);
+    expect(h.budget.legacy("account-a", "account-credential", signal, "account-a").allowed).toBe(true);
+    expect(available(h, null).free).toBe(32 - 6);
+    expect(signals).toBe(0);
+    expect(h.asked.length).toBeGreaterThan(0);
+    expect(h.asked.every(([principalId, credentialId]) => principalId === "account-a" && credentialId === "account-credential")).toBe(true);
+    h.revokedLegacy.add("account-credential");
+    expect(available(h, "account-a")).toEqual({ free: 30, refusal: full("credential") });
+    // Both account leases are signalled once; they and the installation leases keep their slots.
+    expect(signals).toBe(2);
+    expect(available(h, null).free).toBe(32 - 6);
+    expect(available(h, "account-a").free).toBe(30);
+    expect(signals).toBe(2);
+  });
+
+  it("refuses a malformed machine principal before admission work, holding nothing", () => {
+    const h = harness();
+    const inventoryCalls = h.fake.inventoryCalls;
+    const malformed: Array<[string | null, unknown]> = [
+      [null, ""], [null, 7], [null, "p".repeat(257)], ["account-a", "account-b"], ["account-a", null], ["account-a", ""],
+    ];
+    for (const [accountId, principalId] of malformed) {
+      expect(() => h.budget.legacy(accountId, "credential", noop, principalId as string | null)).toThrow(TypeError);
+    }
+    expect(h.fake.inventoryCalls).toBe(inventoryCalls);
+    expect(h.asked).toEqual([]);
+    expect(available(h, null).free).toBe(32);
+    expect(available(h, "account-a").free).toBe(32);
   });
 
   it("fails closed when a legacy revocation check throws, without signalling", () => {

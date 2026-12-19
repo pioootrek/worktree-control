@@ -336,7 +336,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     });
     budget = new CoordinationBudget(store.coordinationSessions(), now,
       (row: CoordinationRow) => revocation.revoked(row),
-      (accountId: string | null, credentialId: string) => revocation.legacyRevoked(accountId, credentialId));
+      (principalId: string, credentialId: string) => revocation.legacyRevoked(principalId, credentialId));
     return budget;
   };
   /**
@@ -585,11 +585,14 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     /**
      * The legacy MCP transport's account in the shared coordination budget
      * (D1c-2): a synchronous forwarder to the budget's `legacy`, called inside
-     * core admission. `onRevoked` runs when the budget finds that legacy
+     * core admission. `accountId` is the owner whose allowance the session
+     * uses; `principalId` is the verified machine principal whose credential
+     * is checked for revocation (the account when omitted, `null` without a
+     * machine credential). `onRevoked` runs when the budget finds that legacy
      * session's credential permanently revoked.
      */
-    legacyCoordination(accountId: string | null, credentialId: string, onRevoked: () => void) {
-      return coordinationBudget().legacy(accountId, credentialId, onRevoked);
+    legacyCoordination(accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) {
+      return coordinationBudget().legacy(accountId, credentialId, onRevoked, principalId);
     },
   });
 }

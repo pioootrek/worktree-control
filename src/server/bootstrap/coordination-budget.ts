@@ -31,10 +31,21 @@ import { McpInitializeLimiter } from "../modules/mcp-sessions";
  * At each of those admissions, after the rate limit, the budget asks the
  * `revoked` callback about every live row and deletes exactly the rows it
  * names (`invalidate`); then it asks `legacyRevoked` about every lease not yet
- * signalled and calls that lease's `onRevoked` once, so the legacy runtime
- * drains it. A signalled lease keeps its slot until its own release. A
- * callback that throws or answers anything but a boolean fails the admission
- * closed: nothing is invalidated and nothing is admitted.
+ * signalled that carries a verified machine principal and calls that lease's
+ * `onRevoked` once, so the legacy runtime drains it. A signalled lease keeps
+ * its slot until its own release. A callback that throws or answers anything
+ * but a boolean fails the admission closed: nothing is invalidated and
+ * nothing is admitted.
+ *
+ * A legacy lease separates its owner from the identity checked for
+ * revocation. The owner (`accountId`) decides which allowance it uses: a
+ * scoped credential in token or legacy mode belongs to the installation
+ * (`null`). The machine principal (`principalId`) and credential are the
+ * verified facts `legacyRevoked` checks, so a revoked scoped credential is
+ * drained even though it counts against the installation. A lease without a
+ * machine principal (the pre-mode secret, an installation token, the open
+ * mode's anonymous identity) is never asked about: those identities have no
+ * machine credential to look up, and policy saves end them.
  *
  * MCP admission (both paths) is rate-limited first by one
  * {@link McpInitializeLimiter}: an admitted attempt is charged without refund,
@@ -108,7 +119,8 @@ interface Pin { readonly pool: Pool; readonly owner: Owner; refs: number }
 
 interface Lease {
   readonly owner: Owner;
-  readonly accountId: string | null;
+  /** The verified machine principal, or null when the session has no machine credential. */
+  readonly principalId: string | null;
   readonly credentialId: string;
   readonly onRevoked: () => void;
   signaled: boolean;
@@ -127,6 +139,21 @@ function accountOwner(accountId: string | null): Owner {
     throw new TypeError("Coordination budget requires a non-empty bounded account ID or null.");
   }
   return `account:${accountId}`;
+}
+/**
+ * A legacy lease's verified machine principal: null, or a non-empty bounded
+ * string that equals the account when the owner is one. An account's legacy
+ * session is always its own principal's, so an account lease can never be
+ * exempted from revocation by omitting it.
+ */
+function machinePrincipal(accountId: string | null, principalId: unknown): string | null {
+  if (principalId === null) {
+    if (accountId === null) return null;
+  } else if (typeof principalId === "string" && principalId.length > 0 && principalId.length <= MAX_ACCOUNT_ID_LENGTH
+    && (accountId === null || principalId === accountId)) {
+    return principalId;
+  }
+  throw new TypeError("Coordination budget requires null or the verified bounded machine principal of the legacy owner.");
 }
 function ownerOf(row: Row): Owner {
   if (row.actorKind === "operator") return "operator";
@@ -151,7 +178,8 @@ export class CoordinationBudget {
     private readonly sessions: Port,
     private readonly now: () => number,
     private readonly revoked: (row: Row) => boolean,
-    private readonly legacyRevoked: (accountId: string | null, credentialId: string) => boolean,
+    /** Asked only for a lease with a verified machine principal; never for the installation or an anonymous identity. */
+    private readonly legacyRevoked: (principalId: string, credentialId: string) => boolean,
     private readonly limiter: McpInitializeLimiter = new McpInitializeLimiter(),
   ) {}
 
@@ -184,12 +212,16 @@ export class CoordinationBudget {
 
   /**
    * Admission of one legacy `/mcp` session for its owner: rate limit, then
-   * the shared MCP pool. `onRevoked` is called at most once, at a later
-   * admission that finds the credential revoked; the lease keeps its slot
-   * until the returned `release`, which is idempotent.
+   * the shared MCP pool. `principalId` is the verified machine principal
+   * whose `credentialId` is checked for revocation; it defaults to the
+   * account and is `null` for a session without a machine credential.
+   * `onRevoked` is called at most once, at a later admission that finds the
+   * credential revoked; the lease keeps its slot until the returned
+   * `release`, which is idempotent.
    */
-  legacy(accountId: string | null, credentialId: string, onRevoked: () => void): CoordinationLegacyDecision {
+  legacy(accountId: string | null, credentialId: string, onRevoked: () => void, principalId: string | null = accountId): CoordinationLegacyDecision {
     const owner = accountOwner(accountId);
+    const machine = machinePrincipal(accountId, principalId);
     if (typeof credentialId !== "string" || credentialId.length === 0) throw new TypeError("Coordination budget requires a credential ID.");
     if (typeof onRevoked !== "function") throw new TypeError("Coordination budget requires a revocation signal.");
     const now = this.time();
@@ -197,7 +229,7 @@ export class CoordinationBudget {
     if (!rate.allowed) return refused("rate", rate.retryAfterSeconds);
     const decision = this.decide("mcp", owner, this.admit(now), null);
     if (!decision.allowed) return decision;
-    const lease: Lease = { owner, accountId, credentialId, onRevoked, signaled: false };
+    const lease: Lease = { owner, principalId: machine, credentialId, onRevoked, signaled: false };
     this.leases.add(lease);
     let released = false;
     return {
@@ -296,9 +328,9 @@ export class CoordinationBudget {
     }
     const drained: Lease[] = [];
     for (const lease of this.leases) {
-      if (lease.signaled) continue;
+      if (lease.signaled || lease.principalId === null) continue;
       let verdict: unknown;
-      try { verdict = this.legacyRevoked(lease.accountId, lease.credentialId); } catch { throw unverifiable(); }
+      try { verdict = this.legacyRevoked(lease.principalId, lease.credentialId); } catch { throw unverifiable(); }
       if (verdict === true) drained.push(lease);
       else if (verdict !== false) throw unverifiable();
     }
