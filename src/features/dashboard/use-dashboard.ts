@@ -34,6 +34,8 @@ const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new 
 const emptyData = (): ControllerDashboardResponse => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
 const KNOWLEDGE_TOKEN_KEY = "knowledge-token";
+/** The User backups dialog's scoped credential; the dialog writes and reads it, the session decides when it ends. */
+const USER_SCHEDULE_TOKEN_KEY = "user-schedule-token";
 
 export { OPEN_ACCESS };
 
@@ -123,6 +125,27 @@ export function useDashboard(sessionsActive = false) {
     setKnowledgeToken(value);
     setKnowledgeSessionVersion(current => current + 1);
   }, []);
+  /**
+   * Ends the installation session for everything this tab keeps beside the
+   * installation credential: its Knowledge drafts and the scoped credentials
+   * (Knowledge and User backups) that were entered during it, in storage and in
+   * memory, so none of them is offered to the next session, for example as the
+   * User backups dialog's initial credential. Called on sign-out, on a refused
+   * credential (including a switch to open mode), on an explicit sign-in (typed
+   * or from a link) and when the reload probe finds that the installation now
+   * asks for a credential. A transient failure, an obsolete probe, a locale
+   * change or a reload that continues the session does not call it. The
+   * credential-bound retry records (`backup-request`, `user-schedule-request`)
+   * are kept: they are replayed only when their credential is presented again.
+   */
+  const endInstallationSession = useCallback(() => {
+    endInstallationDraftSession();
+    setKnowledgeToken("");
+    setKnowledgeSessionVersion(current => current + 1);
+    for (const name of [KNOWLEDGE_TOKEN_KEY, USER_SCHEDULE_TOKEN_KEY]) {
+      try { removeStoredValue(window.sessionStorage, name); } catch { /* Storage refused; nothing in memory keeps the credential. */ }
+    }
+  }, []);
   const [loading, setLoading] = useState(true);
   const [observedAt, setObservedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -163,8 +186,8 @@ export function useDashboard(sessionsActive = false) {
     const activeGeneration = generation.current;
     // Ends this session: nothing read with the refused credential stays on screen.
     const refuseCredential = () => {
-      // The refused installation's Knowledge drafts are not offered to whoever signs in next.
-      endInstallationDraftSession();
+      // The refused installation's Knowledge drafts and scoped credentials are not offered to whoever signs in next.
+      endInstallationSession();
       generation.current += 1;
       setSessionGeneration(generation.current);
       projectsLoaded.current = false;
@@ -337,7 +360,7 @@ export function useDashboard(sessionsActive = false) {
     });
     inFlight.current = operation;
     return operation;
-  }, [locale, t]);
+  }, [endInstallationSession, locale, t]);
 
   const resetRequests = useCallback(() => {
     generation.current += 1;
@@ -383,22 +406,22 @@ export function useDashboard(sessionsActive = false) {
 
   /**
    * Signs in with a typed installation token. The open-mode marker is not a
-   * token. An explicit sign-in ends the previous installation's Knowledge draft
-   * session; restoring the stored token on reload does not.
+   * token. An explicit sign-in ends the previous installation session (its
+   * Knowledge drafts and scoped credentials); restoring the stored token on
+   * reload does not.
    */
   const signIn = useCallback((value: string) => {
     const accessToken = value.trim();
     if (!accessToken) return;
-    endInstallationDraftSession();
+    endInstallationSession();
     start(accessToken === OPEN_ACCESS ? "" : accessToken, true);
-  }, [start]);
+  }, [endInstallationSession, start]);
 
   const signOut = useCallback(() => {
-    endInstallationDraftSession();
+    endInstallationSession();
     resetRequests();
     setSessionGeneration(generation.current);
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
-    removeStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY);
     setToken("");
     setData(emptyData());
     setProjectsUnavailable(false);
@@ -407,10 +430,8 @@ export function useDashboard(sessionsActive = false) {
     setError(null);
     setNotice(null);
     setLoading(false);
-    setKnowledgeToken("");
-    setKnowledgeSessionVersion(current => current + 1);
     setAccessRequired("missing");
-  }, [resetRequests]);
+  }, [endInstallationSession, resetRequests]);
 
   useEffect(() => {
     const probe = new AbortController();
@@ -419,21 +440,39 @@ export function useDashboard(sessionsActive = false) {
       const linkedToken = fragment.get("token");
       const accessToken = linkedToken ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-      setKnowledgeToken(readStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY) ?? "");
+      // Only a session that continues gets its scoped Knowledge credential back; the User backups dialog reads its own.
+      const continueScopedCredentials = () => setKnowledgeToken(readStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY) ?? "");
+      // A token in the link is an explicit sign-in, like a typed one, even when it is empty or not a token:
+      // the previous session ends before anything of it is restored, its stored installation token included.
+      if (linkedToken !== null) {
+        endInstallationSession();
+        removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
+      }
       if (accessToken) {
-        // A token in the link is an explicit sign-in, like a typed one; a stored token restored on reload continues its session.
-        if (linkedToken !== null) endInstallationDraftSession();
         // A linked or stored value is external input like a typed one: the open-mode marker is not a token,
         // so it is refused locally, never persisted and never sent.
         const external = accessToken.trim();
-        start(external === OPEN_ACCESS ? "" : external, true);
+        const credential = external === OPEN_ACCESS ? "" : external;
+        if (linkedToken === null) {
+          // A stored token restored on reload continues its session; a stored value the dashboard may not use ends it.
+          if (installationCredential(credential)) continueScopedCredentials();
+          else endInstallationSession();
+        }
+        start(credential, true);
         return;
       }
       // Open mode accepts a request without any credential; any other mode asks for a token.
       void describeSession({ kind: "open" }, probe.signal).then((session) => {
-        if (!probe.signal.aborted) start(OPEN_ACCESS, false, session);
-      }).catch(() => {
         if (probe.signal.aborted) return;
+        // The open-mode session of this tab continues.
+        continueScopedCredentials();
+        start(OPEN_ACCESS, false, session);
+      }).catch((cause: unknown) => {
+        // An obsolete probe (a locale change or an unmount replaced it) decides nothing.
+        if (probe.signal.aborted) return;
+        // A current 401: the installation asks for a credential, so the session this tab kept has ended.
+        // Any other failure keeps drafts and stored credentials; the sign-in form does not offer them.
+        if (cause instanceof ProjectReadError && cause.status === 401) endInstallationSession();
         setLoading(false);
         setAccessRequired("missing");
       });
@@ -443,7 +482,7 @@ export function useDashboard(sessionsActive = false) {
       probe.abort();
       resetRequests();
     };
-  }, [resetRequests, start]);
+  }, [endInstallationSession, resetRequests, start]);
 
   // The focus and stream callbacks belong to the session of the render that set them up:
   // one that fires after the session was replaced, before React removes it, does nothing.
