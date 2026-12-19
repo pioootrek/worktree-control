@@ -1041,6 +1041,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
    * unusable at `now`, `activate` deletes at `now` every row the activated
    * mode cannot use and then every expired row and elapsed receipt, `sweep`
    * deletes expired rows and elapsed receipts, `counts` reads live rows.
+   * `inventory` lists the live rows of the current binding and `invalidate`
+   * deletes exactly the open rows bootstrap found to hold invalid credentials,
+   * all or nothing (D1c-2 revocation).
    * Reads within an admitted core phase; every write starts outside a
    * transaction and owns its own. Validation, authentication and every
    * refusal before a commit point belong to the operation.
@@ -1059,6 +1062,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       activate: (mode: string, now: number) => queries.activate(mode, now),
       sweep: (now: number) => queries.sweep(now),
       counts: (now: number) => queries.counts(now),
+      inventory: (now: number) => queries.inventory(now),
+      invalidate: (rows: readonly CoordinationRow[]) => queries.invalidate(rows),
     };
   }
 
