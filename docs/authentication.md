@@ -496,8 +496,13 @@ token and open modes. After losing a binding, the tab needs a new one
 to continue. Account dashboards always require a binding because another
 tab can change the login cookie during a read.
 
-If capacity is full, wait for a place to become available and refresh
-the project list. Closing a tab can leave a session in use until its
+If the replacement binding also fails, the installation dashboard hides
+the projects and reports that they are unavailable. The account dashboard
+marks any previously loaded list as stale. Both keep you signed in.
+After a capacity refusal the tab waits 30 seconds before trying to open
+another session. Refresh the project list once a place is available.
+
+Closing a tab can leave a session in use until its
 deadline. An unused session expires after two minutes. Once used, it
 expires after an hour of inactivity or eight hours from opening,
 whichever comes first.
