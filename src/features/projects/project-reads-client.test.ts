@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ProjectReadError, describeSession, listAllProjects, projectStatus, projectWorktrees,
@@ -89,6 +89,40 @@ function tornBody(text: string) {
       controller.enqueue(new TextEncoder().encode(text));
     },
   }, { highWaterMark: 0 });
+}
+
+/**
+ * A response body that serves each `[delay, text]` step once a read asks for it, `delay` ms of timer time
+ * after the read, and then ends when `end` is set or otherwise never answers again. Its source never settles
+ * a cancellation. A step due after the client cancelled is offered anyway and counted in `late`, since the
+ * cancelled stream refuses it.
+ */
+function scheduledBody(steps: readonly (readonly [number, string])[], { end = false } = {}) {
+  const seen = { cancelled: 0, late: 0, controller: null as ReadableStreamDefaultController<Uint8Array> | null };
+  let index = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { seen.controller = controller; },
+    pull(controller) {
+      const step = steps[index++];
+      if (!step) {
+        if (end) { controller.close(); return; }
+        return new Promise<void>(() => undefined);
+      }
+      return new Promise<void>(resolve => setTimeout(() => {
+        try { controller.enqueue(new TextEncoder().encode(step[1])); } catch { seen.late++; }
+        resolve();
+      }, step[0]));
+    },
+    cancel() { seen.cancelled++; return new Promise<void>(() => undefined); },
+  }, { highWaterMark: 0 });
+  return Object.assign(seen, { stream });
+}
+
+/** Observes whether a read has settled without leaving its rejection unhandled. */
+function settles(promise: Promise<unknown>) {
+  const state = { settled: false };
+  promise.then(() => { state.settled = true; }, () => { state.settled = true; });
+  return state;
 }
 
 async function failure(promise: Promise<unknown>): Promise<ProjectReadError> {
@@ -706,5 +740,108 @@ describe("project reads client: transport and failures", () => {
     const reason = new Error("late");
     vi.stubGlobal("fetch", vi.fn(() => { controller.abort(reason); return Promise.resolve(json(200, status())); }));
     await expect(projectStatus(installation, "alpha", controller.signal)).rejects.toBe(reason);
+  });
+});
+
+// The 401 body budget ----------------------------------------------------------
+
+describe("project reads client: a 401 body is awaited for one second at most", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const openModeRefusal = JSON.stringify({ error: { category: "unauthenticated", status: 401, reason: "credential_in_open_mode", retry: "reauthenticate", effect: null } });
+  // The installation dashboard's bearer and the account dashboard's cookie both meet a 401 this way.
+  const calls: [string, ProjectReadCredential, (credential: ProjectReadCredential, signal?: AbortSignal) => Promise<unknown>][] = [
+    ["installation", installation, (credential, signal) => listAllProjects(credential, signal)],
+    ["cookie", session, (credential, signal) => describeSession(credential, signal)],
+  ];
+  const unauthorized = (stream: ReadableStream<Uint8Array>) =>
+    new Response(stream, { status: 401, headers: { "Content-Type": "application/json; charset=utf-8" } });
+
+  it.each(calls)("refuses a %s session whose 401 body never settles, one second after the headers", async (_name, credential, call) => {
+    const body = scheduledBody([]);
+    const fetch = stub(unauthorized(body.stream));
+    const pending = call(credential);
+    const state = settles(pending);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(state.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await refused(pending, 401, "malformed_error");
+    expect({ category: error.category, retry: error.retry }).toEqual({ category: "unauthenticated", retry: "reauthenticate" });
+    // The source never settles the cancellation, and nothing waits for it, retries or reads on.
+    expect(body.cancelled).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(calls)("counts one budget across a %s 401 body's chunks and ignores what arrives after it", async (_name, credential, call) => {
+    // Chunks at 400 ms and 800 ms would keep a per-chunk timer alive forever; the third is due after the budget.
+    const body = scheduledBody([[400, '{"error":'], [400, " "], [400, openModeRefusal.slice(9)]], { end: true });
+    stub(unauthorized(body.stream));
+    const pending = call(credential);
+    const state = settles(pending);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(state.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.settled).toBe(true);
+    await vi.advanceTimersByTimeAsync(200);
+    // The rest of a valid open-mode refusal came too late: it is never read, so it cannot discard the credential.
+    expect(body.late).toBe(1);
+    await refused(pending, 401, "malformed_error");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(calls)("ignores a whole open-mode refusal that completes just after the %s budget", async (_name, credential, call) => {
+    const body = scheduledBody([[1001, openModeRefusal]], { end: true });
+    stub(unauthorized(body.stream));
+    const pending = call(credential);
+    settles(pending);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(body.late).toBe(1);
+    await refused(pending, 401, "malformed_error");
+    expect(body.cancelled).toBe(1);
+  });
+
+  it.each(calls)("reads a timely, validated open-mode refusal to a %s session", async (_name, credential, call) => {
+    const body = scheduledBody([[900, openModeRefusal]], { end: true });
+    const fetch = stub(unauthorized(body.stream));
+    const pending = call(credential);
+    settles(pending);
+    await vi.advanceTimersByTimeAsync(900);
+    const error = await refused(pending, 401, "credential_in_open_mode");
+    expect({ category: error.category, retry: error.retry }).toEqual({ category: "unauthenticated", retry: "reauthenticate" });
+    // The budget's timer is released once the body has ended.
+    expect({ cancelled: body.cancelled, late: body.late, timers: vi.getTimerCount() }).toEqual({ cancelled: 0, late: 0, timers: 0 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(calls)("rejects with the signal's reason when cancelled while a %s 401 body is awaited", async (_name, credential, call) => {
+    const controller = new AbortController();
+    const reason = new Error("left the page");
+    const body = scheduledBody([]);
+    stub(unauthorized(body.stream));
+    const pending = call(credential, controller.signal);
+    const state = settles(pending);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(state.settled).toBe(false);
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(body.cancelled).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("puts no time limit on any other answer's body", async () => {
+    for (const httpStatus of [200, 403]) {
+      const body = scheduledBody([]);
+      stub(new Response(body.stream, { status: httpStatus, headers: { "Content-Type": "application/json; charset=utf-8" } }));
+      const pending = describeSession(session);
+      const state = settles(pending);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(state.settled).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      body.controller!.error(new TypeError("terminated"));
+      await refused(pending, 0, "transport_failed");
+    }
   });
 });

@@ -28,7 +28,8 @@ import {
  * listener and actor the credential produces, and the fields its authority
  * releases. Anything else is a `ProjectReadError`, which carries only a status
  * and a fixed reason, never a body, a token or a cause. Cancellation rejects
- * with the signal's reason.
+ * with the signal's reason. A 401 refuses by its status: its body, which only
+ * names the reason, is awaited for at most one second from the headers.
  */
 
 export type {
@@ -73,6 +74,11 @@ export class ProjectReadError extends Error {
 // Bounds of the controller (contract: project reads, session.describe, HTTP transport).
 /** The HTTP transport's response ceiling, in UTF-8 bytes. */
 const MAX_RESPONSE_BYTES = 256 * 1024;
+/**
+ * How long a 401's body may take to arrive, counted once from its headers. The status already ends the
+ * session; the body only says why (such as `credential_in_open_mode`), so it is not waited for longer.
+ */
+const REFUSAL_BODY_BUDGET_MS = 1000;
 /** Most projects one description lists. */
 const MAX_DESCRIBED_PROJECTS = 500;
 /** Most items in one `project.list` page; also the page size this client asks for first. */
@@ -141,11 +147,31 @@ function checkAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortReason(signal);
 }
 
+const STOPPED = Symbol("stopped");
+type Stop = Promise<typeof STOPPED>;
+
 /**
- * The body as text, or null when it is larger than the transport ceiling or not UTF-8. A body read no
- * further is cancelled without waiting for its source to settle the cancellation, which it may never do.
+ * Settles with `STOPPED` once the 401 budget, started now, is spent or the caller cancels, whichever comes
+ * first. It never rejects. `release` clears the timer and the abort listener; call it once the body is read.
  */
-async function boundedText(response: Response): Promise<string | null> {
+function refusalDeadline(signal: AbortSignal | undefined): { stopped: Stop; release: () => void } {
+  let release: () => void = () => undefined;
+  const stopped = new Promise<typeof STOPPED>(resolve => {
+    const stop = () => resolve(STOPPED);
+    const timer = setTimeout(stop, REFUSAL_BODY_BUDGET_MS);
+    signal?.addEventListener("abort", stop, { once: true });
+    release = () => { clearTimeout(timer); signal?.removeEventListener("abort", stop); };
+    if (signal?.aborted) stop();
+  });
+  return { stopped, release };
+}
+
+/**
+ * The body as text, or null when it is larger than the transport ceiling, not UTF-8, or `stopped` settled
+ * first. A body read no further is cancelled without waiting for its source to settle the cancellation,
+ * which it may never do; a read still pending then ends with the cancellation and is no longer looked at.
+ */
+async function boundedText(response: Response, stopped?: Stop): Promise<string | null> {
   const body = response.body;
   if (!body) return "";
   const reader = body.getReader();
@@ -153,7 +179,10 @@ async function boundedText(response: Response): Promise<string | null> {
   let size = 0;
   const abandon = () => { void reader.cancel().catch(() => undefined); return null; };
   for (;;) {
-    const { done, value } = await reader.read();
+    // Racing attaches a handler to the read, so a read that fails after the race is lost never goes unhandled.
+    const next = stopped ? await Promise.race([reader.read(), stopped]) : await reader.read();
+    if (next === STOPPED) return abandon();
+    const { done, value } = next;
     if (done) break;
     if (!ArrayBuffer.isView(value)) return abandon();
     size += value.byteLength;
@@ -173,15 +202,19 @@ async function boundedText(response: Response): Promise<string | null> {
  * The body as parsed JSON, or `undefined` when it is not JSON of an acceptable
  * size and type. A body that breaks off is a transport failure, except under a
  * 401: the status alone is the controller's refusal, so its body is treated as
- * malformed and nothing of what arrived is read.
+ * malformed and nothing of what arrived is read. The same holds for a 401 body
+ * that is not complete when its budget runs out. Cancellation, also while a
+ * 401 body is awaited, rejects with the signal's reason.
  */
 async function jsonBody(response: Response, signal: AbortSignal | undefined): Promise<unknown> {
+  // Only a 401 is bounded in time: every other answer keeps the transport's own behaviour.
+  const deadline = response.status === 401 ? refusalDeadline(signal) : null;
   let raw: string | null;
-  try { raw = await boundedText(response); } catch {
+  try { raw = await boundedText(response, deadline?.stopped); } catch {
     checkAborted(signal);
     if (response.status === 401) return undefined;
     throw localError("transport_failed");
-  }
+  } finally { deadline?.release(); }
   checkAborted(signal);
   if (raw === null || !JSON_TYPE.test(response.headers.get("Content-Type") ?? "")) return undefined;
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
