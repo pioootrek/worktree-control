@@ -415,6 +415,20 @@ per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
 
+In the account dashboard, the **Projects** tab lists projects where your
+role grants `project:read`. A project can appear before anyone attaches
+a server. Open the project to see its registrations. Load worktrees when
+you need a fresh Git scan. A status refresh does not repeat the scan.
+The list can show up to 16 registrations per project and a worktree
+request can return up to 64 worktrees across those registrations.
+
+The account dashboard no longer shows the old claim, runtime, configuration
+and test controls. They depended on legacy memberships that a role grant
+never created. Those actions return with their respective
+[delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
+The installation dashboard still uses its existing snapshots for reservation
+details, test results and worktree metadata such as default-branch protection.
+
 ## Write a Knowledge thread through each listener (integration branch)
 
 `knowledge.create_thread` (D2b-2) is the first write on the new surface. It is
