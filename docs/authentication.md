@@ -430,6 +430,11 @@ cannot refresh the next session. If you started an action before losing
 access, check its outcome after signing in again. The controller may
 have completed it even if the dashboard showed no confirmation.
 
+After receiving a 401 on a session or project read, the browser allows
+one second to read the reason. If the reply breaks off or the reason
+does not arrive in time, you must sign in again. Only a complete, valid
+`credential_in_open_mode` refusal can switch the dashboard to open mode.
+
 The installation dashboard shows only registrations returned by
 `project.list`, up to 16 per project. If the list is incomplete, the
 dashboard names the affected projects. You cannot start or stop omitted
@@ -443,6 +448,14 @@ Knowledge shares the installation session. Its view gets the actor and
 installation authority from `session.describe`. In account mode it keeps
 the current provider session through `/api/auth/get-session`. The Knowledge
 service still checks access to the content and decides each approval.
+
+In the installation dashboard, you can reload the same tab and recover
+a Knowledge draft during the same session if session storage is available.
+Save your work before signing out, following a new sign-in link or switching
+modes. A new session cannot resume the previous session's drafts, including
+drafts created before the dashboard began tracking their session. The
+dashboard also discards unfinished repository and system settings forms
+when the session ends.
 
 In the account dashboard, the **Projects** tab lists projects where your
 role grants `project:read`. A project can appear before anyone attaches
