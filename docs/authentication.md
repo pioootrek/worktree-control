@@ -355,6 +355,15 @@ status tools become `project_status`, with `compact: true` for the shorter
 view. Use `project_worktrees` for worktree discovery. The three project
 resource addresses also moved to the operations endpoint.
 
+**Scoped agents in token mode lose project discovery.** In this mode
+`/mcp/operations` accepts only the installation token. It rejects a scoped
+`wts_` token with `credential_not_accepted_here`. Keep the installation token
+private. On `/mcp`, an agent that already knows a registration ID can still
+call `wait_for_status_change` with `projects:read` and `list_test_presets`
+with `tests:run`. Claims require their own grant. For agent discovery in
+account mode, use a [Better Auth agent token](#manage-agent-tokens-integration-branch)
+and [grant a project role](#manage-roles-integration-branch) with `project:read`.
+
 | Resource URI | JSON in the text of the single content item |
 | --- | --- |
 | `worktree-switcher://projects` | First page of `project.list` |
@@ -1052,8 +1061,10 @@ their grants.
 4. Restart explicitly with `worktree-control service restart`. The new boot
    applies token mode and stops accepting pairing and `mcp-token`. Sign in to
    the dashboard with the token in each browser.
-5. Replace the bearer token in every MCP client with the installation token.
-   Agents that use scoped `wts_` tokens need no change.
+5. Replace the bearer token in installation MCP clients with the installation
+   token. In the 0.2.0 release candidate, agents keep their scoped `wts_`
+   tokens. For the integration branch, see the
+   [limits on agent discovery](#project-resources-on-mcp-integration-branch).
 6. Export `WORKTREE_CONTROL_TOKEN` where you run online CLI commands.
 
 If a client still fails, run `auth status` to confirm the mode and the token
@@ -1434,6 +1445,11 @@ The [security fence](#external-security-fence-and-protected-resume-p3b) refuses
 that snapshot until a protected resume quarantines it.
 
 ### Scoped runtime agents (A2)
+
+This section describes the 0.2.0 release candidate. On the integration
+branch, the old project and identity tools have been removed. See
+[project resources on MCP](#project-resources-on-mcp-integration-branch)
+for the available reads and credential requirements.
 
 A scoped agent can discover registered runtime projects, reserve one discovered
 worktree, control its claimed managed server, select an existing literal profile

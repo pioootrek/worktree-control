@@ -58,6 +58,11 @@ verify the target, stop and report what is missing. Never switch credentials
 or endpoints to retry an access refusal. A project role does not establish
 permission to use a legacy runtime tool.
 
+In token mode on these controllers a scoped `wts_` agent has no project
+catalogue. With a known registration ID and the respective grants it can
+still use `wait_for_status_change` and `list_test_presets` on `/mcp`.
+Do not request an installation token for an agent.
+
 On older controllers, use `list_projects` to find the registered project. Use `list_worktrees` to
 match the current checkout to an exact controller-discovered path, then prefer
 `get_project_status_compact`. Fall back to `get_project_status` when the compact
