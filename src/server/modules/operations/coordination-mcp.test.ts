@@ -1,4 +1,4 @@
-// test-tier: heavy (network listeners, durable SQLite stores, real MCP SDK client)
+// test-tier: heavy (network listeners, SQLite stores, MCP SDK client)
 import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
