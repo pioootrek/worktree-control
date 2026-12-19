@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
-import { translate } from "../../src/i18n/messages";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
 
 test("system settings and project creation return focus to their visible menu triggers", async ({ page }) => {
@@ -88,6 +88,169 @@ for (const width of [320, 390]) {
     await expect(page.getByText(/Open mode — no authentication/)).toBeVisible();
     expect((await header.boundingBox())!.height).toBeLessThan(100);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(errors).toEqual([]);
+  });
+}
+
+// The Add project dialog belongs to one session. A refused credential closes it at once, and a held directory
+// listing or add action of that session settles into nothing of the next one.
+const NEXT_INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
+const STALE_ADD_FAILURE = "fixture-stale-add-refusal-sentinel";
+const en = (key: TranslationKey) => translate("en", key);
+const directoryListing = (current: string, names: string[]) => ({
+  root: "/fixture", current, parent: "/fixture", files: [],
+  directories: names.map(name => ({ name, path: `${current}/${name}` })),
+});
+const emitTopologyChange = (page: Page, revision: number) => page.evaluate(revision => {
+  (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
+    "changed", { epoch: "fixture", revision, kinds: ["topology"], projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
+  );
+}, revision);
+
+/** Refuses the next session description as an invalid credential; later descriptions reach the fixture. */
+async function refuseNextDescription(page: Page) {
+  let refused = false;
+  await page.route("**/api/operations/session.describe", route => {
+    if (refused) return route.fallback();
+    refused = true;
+    return route.fulfill({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect: null } } });
+  });
+}
+
+async function openAddProject(page: Page) {
+  await page.getByRole("combobox", { name: "Choose project" }).click();
+  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: en("add.title") })).toBeVisible();
+  return dialog;
+}
+
+/** A topology change whose refresh is refused ends the session while the dialog is open; then a sign-in starts the next one. */
+async function refuseAndSignIn(page: Page, dialog: Locator, token: string) {
+  await refuseNextDescription(page);
+  await emitTopologyChange(page, 1);
+  const tokenField = page.getByLabel(en("access.token"), { exact: true });
+  await expect(tokenField).toBeVisible();
+  // The old session's dialog closes with it, and focus stays in the sign-in field that replaced it.
+  await expect(dialog).toHaveCount(0);
+  await expect(tokenField).toBeFocused();
+  await page.keyboard.type(token);
+  await expect(tokenField).toHaveValue(token);
+  await page.getByRole("button", { name: en("access.submit"), exact: true }).click();
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+}
+
+function recordRequests(page: Page, pathname: string, answer: (route: Route, index: number) => Promise<void> | void) {
+  const sent: Array<{ path: string | null; token: string | undefined; body: unknown }> = [];
+  const routed = page.route(url => url.pathname === pathname, route => {
+    const request = route.request();
+    sent.push({ path: new URL(request.url()).searchParams.get("path"), token: request.headers()["x-worktree-control-token"], body: request.postDataJSON() });
+    return answer(route, sent.length - 1);
+  });
+  return { sent, routed };
+}
+
+test("a directory listing held across a refused credential and a new sign-in never reaches the next session's dialog", async ({ page }) => {
+  const { errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, NEXT_INSTALLATION_TOKEN] });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  const held: Route[] = [];
+  const listings = recordRequests(page, "/api/directories", (route, index) => {
+    if (index === 0) { held.push(route); return; }
+    return route.fulfill({ json: directoryListing("/fixture/next", ["next-app"]) });
+  });
+  await listings.routed;
+  const added = recordRequests(page, "/api/projects", route => route.fulfill({ json: {} }));
+  await added.routed;
+
+  const dialog = await openAddProject(page);
+  await dialog.getByLabel(en("add.name"), { exact: true }).fill("Old draft");
+  await dialog.getByLabel(en("add.repositoryPath"), { exact: true }).fill("/fixture/old-draft");
+  await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
+  await expect.poll(() => held.length).toBe(1);
+  await expect(dialog.getByText(en("picker.readingDirectories"))).toBeVisible();
+  expect(listings.sent).toEqual([{ path: "/fixture/old-draft", token: FIXTURE_INSTALLATION_TOKEN, body: null }]);
+
+  await refuseAndSignIn(page, dialog, NEXT_INSTALLATION_TOKEN);
+
+  // A new dialog starts empty: no draft, path, listing or error of the old session.
+  await openAddProject(page);
+  await expect(dialog.getByLabel(en("add.name"), { exact: true })).toHaveValue("");
+  await expect(dialog.getByLabel(en("add.repositoryPath"), { exact: true })).toHaveValue("");
+  await expect(dialog.getByText(en("picker.readingDirectories"))).toHaveCount(0);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+
+  // The old session's listing answers only now, with directories the next session never asked for.
+  const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/directories");
+  await held[0].fulfill({ json: directoryListing("/fixture/stale", ["stale-app"]) });
+  await settled;
+  // The new dialog browses with its own credential, after the stale answer arrived; that answer shows nowhere.
+  await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "next-app", exact: true })).toBeVisible();
+  expect(listings.sent.slice(1)).toEqual([{ path: null, token: NEXT_INSTALLATION_TOKEN, body: null }]);
+  await expect(page.getByText("/fixture/stale")).toHaveCount(0);
+  await expect(page.getByText("stale-app")).toHaveCount(0);
+
+  // The new dialog registers with the new credential and returns focus as usual.
+  await dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true }).click();
+  await expect(dialog.getByLabel(en("add.repositoryPath"), { exact: true })).toHaveValue("/fixture/next");
+  await dialog.getByLabel(en("add.name"), { exact: true }).fill("Next project");
+  await dialog.getByRole("button", { name: en("add.submit"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("status")).toContainText(en("add.success"));
+  await expect(page.getByRole("combobox", { name: "Choose project" })).toBeFocused();
+  expect(added.sent).toEqual([{ path: null, token: NEXT_INSTALLATION_TOKEN, body: { name: "Next project", repositoryPath: "/fixture/next", port: 3000, launchPreset: "auto" } }]);
+  expect(errors).toEqual([]);
+});
+
+for (const outcome of ["success", "refusal"] as const) {
+  test(`a held add action's late ${outcome} after a refused credential and signing in again with the same token leaves the new dialog alone`, async ({ page }) => {
+    const { errors } = await mountDashboard(page);
+    await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+    const held: Route[] = [];
+    const added = recordRequests(page, "/api/projects", (route, index) => {
+      if (index === 0) { held.push(route); return; }
+      return route.fulfill({ json: {} });
+    });
+    await added.routed;
+    const listings = recordRequests(page, "/api/directories", route => route.fulfill({ json: directoryListing("/fixture/next", ["next-app"]) }));
+    await listings.routed;
+
+    const dialog = await openAddProject(page);
+    await dialog.getByLabel(en("add.name"), { exact: true }).fill("Old draft");
+    await dialog.getByLabel(en("add.repositoryPath"), { exact: true }).fill("/fixture/old-draft");
+    await dialog.getByRole("button", { name: en("add.submit"), exact: true }).click();
+    await expect.poll(() => held.length).toBe(1);
+    await expect(dialog.getByRole("button", { name: en("add.submit"), exact: true })).toBeDisabled();
+
+    await refuseAndSignIn(page, dialog, FIXTURE_INSTALLATION_TOKEN);
+
+    // The next session's dialog is open with its own draft when the old action settles.
+    await openAddProject(page);
+    await expect(dialog.getByLabel(en("add.repositoryPath"), { exact: true })).toHaveValue("");
+    await expect(dialog.getByRole("button", { name: en("add.submit"), exact: true })).toBeEnabled();
+    await dialog.getByLabel(en("add.name"), { exact: true }).fill("Next draft");
+    const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/projects");
+    if (outcome === "success") await held[0].fulfill({ json: {} });
+    else await held[0].fulfill({ status: 409, json: { error: STALE_ADD_FAILURE } });
+    await settled;
+
+    // A listing of the new dialog read after the late answer arrived: the dialog is still open, with its own draft only.
+    await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "next-app", exact: true })).toBeVisible();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByLabel(en("add.name"), { exact: true })).toHaveValue("Next draft");
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByText(STALE_ADD_FAILURE)).toHaveCount(0);
+    await expect(page.getByText(en("add.success"))).toHaveCount(0);
+
+    await dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true }).click();
+    await dialog.getByRole("button", { name: en("add.submit"), exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("status")).toContainText(en("add.success"));
+    expect(added.sent.map(({ token, body }) => ({ token, body }))).toEqual([
+      { token: FIXTURE_INSTALLATION_TOKEN, body: { name: "Old draft", repositoryPath: "/fixture/old-draft", port: 3000, launchPreset: "auto" } },
+      { token: FIXTURE_INSTALLATION_TOKEN, body: { name: "Next draft", repositoryPath: "/fixture/next", port: 3000, launchPreset: "auto" } },
+    ]);
     expect(errors).toEqual([]);
   });
 }
