@@ -1670,7 +1670,7 @@ async function rolesAgent(admin, humanId) {
   const { projectId, neighbourId, agent, otherAgentId } = roleFixture;
   const call = (id, input, key) => admin.call(`/api/operations/${id}`, input, key ? { "Idempotency-Key": key } : {});
   const api = bearerCall(agent.token), cookie = { actor: humanId, method: "provider_session" }, socket = { actor: OPERATOR, method: "local_socket" };
-  const notFound = mutationRefusal("resource_not_found", "not_found", 404), watermark = historyWatermark(), auditMark = roleAudit(agent.id).length;
+  const notFound = mutationRefusal("resource_not_found", "not_found", 404), watermark = historyWatermark(), auditMark = roleAudit(agent.id).length, otherAuditMark = roleAudit(otherAgentId).length;
   const input = { projectId, title: `Installed role agent thread ${baseline}`, body: "Written with a project role granted through role.grant." }, key = `installed-role-agent-${baseline}`;
   const describe = async () => { const reply = await api("session.describe", {}); assert.equal(reply.status, 200); return reply.body; };
   const projects = async () => (await describe()).projects.map(entry => [entry.projectId, [...entry.permissions].sort()]);
@@ -1779,14 +1779,27 @@ async function rolesAgent(admin, humanId) {
   assert.deepEqual(rerevoke, roleChange(projectId, agent.id, "operator", false, true, r6));
   assert.deepEqual(await api("knowledge.create_thread", input, key), { status: 404, body: notFound });
   // 8. Two concurrent grants decided on one revision: exactly one changes the set, the other is a revision conflict.
-  const contenders = [agent.id, otherAgentId];
-  const race = await Promise.all(contenders.map(accountId => call("role.grant", { projectId, accountId, role: "reader", expectedRevision: r6 })));
+  // The race runs as the operator on the private socket, so the cookie transport's provider-session admission, which
+  // may answer busy / admission_refused while another request holds the connection (authorization contract), is no
+  // party to it. The human authority's stale refusal is proved on its own once the race has settled.
+  const contenders = [agent.id, otherAgentId], beforeRace = roleState();
+  const outcome = reply => `${reply.status}/${typeof reply.body?.error?.reason === "string" && /^[a-z_]{1,64}$/.test(reply.body.error.reason) ? reply.body.error.reason : "unrecognised"}`;
+  const race = await Promise.all(contenders.map(accountId => socketOperation("role.grant", { projectId, accountId, role: "reader", expectedRevision: r6 })));
   const winners = race.flatMap((reply, index) => reply.status === 200 ? [index] : []);
-  assert.equal(winners.length, 1, "Exactly one of two concurrent grants on one revision changes the set.");
-  const winner = contenders[winners[0]], loser = race[1 - winners[0]], won = race[winners[0]].body;
-  assert.deepEqual(loser, { status: 409, body: revisionConflict }, "The other is refused before its write.");
+  assert.equal(winners.length, 1, `Exactly one of two concurrent grants on one revision changes the set (${race.map(outcome).join(", ")}).`);
+  const winner = contenders[winners[0]], loserId = contenders[1 - winners[0]], loser = race[1 - winners[0]], won = race[winners[0]].body;
+  assert.deepEqual(loser, { status: 409, body: revisionConflict }, `The other is refused before its write (${outcome(loser)}).`);
   assert.deepEqual(won, roleChange(projectId, winner, "reader", true, true, won.revision));
-  assert.deepEqual(accountGrantRows(contenders.find(id => id !== winner)), [], "The refused grant wrote nothing.");
+  assert.match(won.revision, REVISION_HEX); assert.notEqual(won.revision, r6);
+  assert.deepEqual(accountGrantRows(winner), [{ role: "reader", scope_kind: "project", project_id: projectId }], "The winning grant wrote its one role.");
+  assert.deepEqual(accountGrantRows(loserId), [], "The refused grant wrote nothing.");
+  const afterRace = roleState();
+  assert.deepEqual([afterRace.audit, afterRace.records], [beforeRace.audit + 1, beforeRace.records], "Only the winning grant was audited; neither unkeyed grant retained a record.");
+  // The human admin's provider session, deciding on the same superseded revision, is refused with no effect.
+  assert.deepEqual(await call("role.grant", { projectId, accountId: loserId, role: "reader", expectedRevision: r6 }), { status: 409, body: revisionConflict },
+    "The admin's cookie grant on the revision the race superseded is a revision conflict.");
+  assert.deepEqual(roleState(), afterRace, "The stale cookie grant wrote, audited and retained nothing.");
+  assert.deepEqual(accountGrantRows(loserId), []);
   assert.deepEqual(await json(currentCli, ["role", "revoke", projectId, winner, "reader", "--expected-revision", won.revision]).then(value => [value.granted, value.changed]), [false, true]);
   // 9. Nothing else: no role left, one thread and one created history entry, the neighbour untouched, no credential use recorded.
   for (const id of contenders) assert.deepEqual(accountGrantRows(id), []);
@@ -1799,8 +1812,11 @@ async function rolesAgent(admin, humanId) {
   const expected = [roleEvent("role.granted", cookie, "agent", "operator", projectId), roleEvent("role.revoked", socket, "agent", "operator", projectId),
     roleEvent("role.granted", cookie, "agent", "reader", projectId), roleEvent("role.revoked", cookie, "agent", "reader", projectId),
     roleEvent("role.granted", socket, "agent", "operator", projectId), roleEvent("role.revoked", socket, "agent", "operator", projectId)];
-  if (winner === agent.id) expected.push(roleEvent("role.granted", cookie, "agent", "reader", projectId), roleEvent("role.revoked", socket, "agent", "reader", projectId));
+  const raced = [roleEvent("role.granted", socket, "agent", "reader", projectId), roleEvent("role.revoked", socket, "agent", "reader", projectId)];
+  if (winner === agent.id) expected.push(...raced);
   assert.deepEqual(changes, expected, "One audit row per change, each naming its author and method; no refusal or redundant write is audited.");
+  assert.deepEqual(roleAudit(otherAgentId).slice(otherAuditMark), winner === otherAgentId ? raced : [],
+    "The other contender's audit holds the operator's race grant and revoke only when it won; its refusals are not audited.");
   // The token lifecycle (D3-1c) replays this write with a replaced and with a new token of the same account.
   roleFixture.write = { input, key, written, record };
   roleEvidence.agent = { created: "account.create (operator/local_lock)", token: "account.token_issue by the operator (local_lock) in better-auth mode, while stopped",
@@ -1813,7 +1829,10 @@ async function rolesAgent(admin, humanId) {
     reader: { permissions: READER_PERMISSIONS.length, write: "permission_denied", writable: false }, aba: 3, distinctRevisions: 6,
     positiveControl: "re-granted operator: the retained record answers the original thread; revoked again",
     neighbour: { reads: "like a missing project", writes: 0 }, historyEntries: 1, credentialUseRecorded: false, holder: "no claim exists in the fixture: holder identity gating stays covered by project-reads-transports.test.ts" };
-  roleEvidence.concurrent = { grants: 2, revision: "one", changed: 1, refused: "role_revision_conflict", winner: winner === agent.id ? "role agent" : "other agent", cleanedUp: true };
+  roleEvidence.concurrent = { grants: 2, revision: "one", changed: 1, refused: "role_revision_conflict", winner: winner === agent.id ? "role agent" : "other agent", cleanedUp: true,
+    surfaces: { race: "unix (operator/local_socket, unkeyed, concurrent)", staleHumanGrant: "api-cookie (human admin/provider_session)", revoke: "cli-socket (operator/local_socket)" },
+    staleHumanGrant: { revision: "the one the race superseded", target: "the losing contender", refused: "role_revision_conflict", written: false },
+    audited: { winner: "granted and revoked by operator/local_socket", loser: "nothing", refusals: "none" } };
 }
 /** One operation on the worker listener (TLS) with an optional bearer secret and headers. */
 const workerOperation = (secret, operation, body = {}, headers = {}) => new Promise((accept, reject) => {
