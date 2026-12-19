@@ -974,9 +974,12 @@ Public refusals preserve the operations category, reason, retry and effect.
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
 
 An initialize refusal from the shared budget sets `Retry-After` in whole
-seconds. Other retryable public failures set `Retry-After: 1`. Maintenance at final
-revalidation keeps `listener_closed` (the runner checks authority first);
-maintenance before work uses `release_not_eligible`. Adapter stop aborts admission
+seconds. Other retryable public failures set `Retry-After: 1`. A read or
+query that detects listener closure at final revalidation keeps
+`listener_closed`. If maintenance starts after the SDK buffers a successful
+initialize but before `coordination.open` runs, the mutation release policy
+returns `release_not_eligible` with effect `not_started`. The controller
+creates no session and sends no handle. Adapter stop aborts admission
 with `request_cancelled`. Stopping during an unfinished body read returns the
 pre-dispatch HTTP envelope `unavailable` / `request_cancelled` (503, retry `retry`,
 `Retry-After: 1`); examined input refusals keep their reasons. Credential revocation
