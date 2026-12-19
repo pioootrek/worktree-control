@@ -1,37 +1,35 @@
 import { expect, test, type Page } from "@playwright/test";
-import { FAKE_DOTENV, vaultFixture } from "../../src/server/modules/dev-vault/test-fixture";
-import { translate } from "../../src/i18n/messages";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { translate, type Locale } from "../../src/i18n/messages";
+import { storageKey } from "../../src/lib/browser-storage";
+import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
 /**
- * Fake fixture values only. Owner sessions were retired (D3-1a) and the browser refuses the old
- * owner flow locally (D3-1e): no route here admits an owner, so the historical signed flows are
- * covered by `src/features/dev-vault/vault-flow.test.ts` and the controller's own tests instead.
+ * Owner sessions were retired (D3-1a) and no account can sign in to the vault yet, so the mounted
+ * Vault section only explains that dashboard access is unavailable (D3-1e). It offers no credential
+ * or key form. The historical signed flows and the refusals of present-day and retired tokens are
+ * covered by `src/features/dev-vault/vault-flow.test.ts` and the controller's own tests.
  */
-const FAKE_VALUE = FAKE_DOTENV.split("=")[1];
-const ORIGIN = "http://127.0.0.1:3410";
-let fixture: ReturnType<typeof vaultFixture> | null = null;
-test.afterEach(() => { fixture?.close(); fixture = null; });
+const SECURE_ORIGIN = "http://127.0.0.1:3410";
+const INSECURE_ORIGIN = "http://switcher.test";
 
-interface VaultProbe { keyReads: number; importKey: number; sign: number }
+interface VaultProbe { fileReads: number; importKey: number; sign: number; pickers: number }
 
 /**
- * Mounts the dashboard with a probe that counts reads of chosen files and Web Crypto key imports
- * and signatures, and records every request the page sends. Vault and identity routes are refused:
- * the tests assert the Vault section sends none.
+ * Mounts the dashboard with a probe that counts file reads, file pickers and Web Crypto key
+ * imports and signatures, and records every request the page sends. Vault and identity routes
+ * are refused: the tests assert the Vault section sends none.
  */
-async function mount(page: Page, origin = ORIGIN) {
-  const f = fixture = vaultFixture();
+async function mount(page: Page, origin: string) {
   await page.addInitScript(() => {
-    const probe = { keyReads: 0, importKey: 0, sign: 0 };
+    const probe = { fileReads: 0, importKey: 0, sign: 0, pickers: 0 };
     Object.assign(window, { vaultProbe: probe });
     const blob = Blob.prototype as unknown as Record<string, unknown>;
     for (const name of ["text", "arrayBuffer", "bytes", "stream"]) {
       const original = blob[name];
       if (typeof original !== "function") continue;
       blob[name] = function (this: Blob, ...args: unknown[]) {
-        if (this instanceof File) probe.keyReads += 1;
+        if (this instanceof File) probe.fileReads += 1;
         return original.apply(this, args);
       };
     }
@@ -40,8 +38,17 @@ async function mount(page: Page, origin = ORIGIN) {
       const original = reader[name];
       if (typeof original !== "function") continue;
       reader[name] = function (this: FileReader, ...args: unknown[]) {
-        if (args[0] instanceof File) probe.keyReads += 1;
+        if (args[0] instanceof File) probe.fileReads += 1;
         return original.apply(this, args);
+      };
+    }
+    const scope = window as unknown as Record<string, unknown>;
+    for (const name of ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"]) {
+      const original = scope[name];
+      if (typeof original !== "function") continue;
+      scope[name] = function (...args: unknown[]) {
+        probe.pickers += 1;
+        return (original as (...values: unknown[]) => unknown).apply(window, args);
       };
     }
     if (typeof SubtleCrypto !== "undefined") {
@@ -57,107 +64,101 @@ async function mount(page: Page, origin = ORIGIN) {
     }
   });
   const data = dashboardFixture();
-  data.projects[0].project.id = f.project.id;
   const shell = await mountDashboard(page, data, { origin });
   const vaultCalls: string[] = [];
   await page.route(/\/api\/(dev-vault|identity)(\/.*)?$/, route => {
     vaultCalls.push(new URL(route.request().url()).pathname);
     return route.fulfill({ status: 404, json: { error: "not a fixture route" } });
   });
-  const sent: Array<{ path: string; headers: string; body: string }> = [];
-  page.on("request", request => sent.push({ path: new URL(request.url()).pathname, headers: JSON.stringify(request.headers()), body: request.postData() ?? "" }));
-  const pem = f.pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  const sent: string[] = [];
+  page.on("request", request => sent.push(new URL(request.url()).pathname));
+  const project = data.projects[0].project;
+  // The session has started and stored its bearer before any baseline is taken.
+  await expect(page.locator(`[data-project-id="${project.id}"]`).getByText(project.name, { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
   const probe = () => page.evaluate(() => (window as unknown as { vaultProbe: VaultProbe }).vaultProbe);
-  return { f, vaultCalls, sent, pem, probe, errors: shell.errors };
+  return { project, vaultCalls, sent, probe, errors: shell.errors };
 }
 
-async function openVault(page: Page, locale: "en" | "pl" = "en") {
-  await page.getByRole("button", { name: translate(locale, "dashboard.navVault"), exact: true }).click();
-  await expect(page.getByRole("heading", { name: translate(locale, "vault.title") })).toBeVisible();
+async function openSection(page: Page, label: "dashboard.navVault" | "dashboard.navWorktrees", locale: Locale) {
+  await page.getByRole("button", { name: translate(locale, label), exact: true }).click();
 }
 
 async function persistedBrowserState(page: Page) {
   return page.evaluate(async () => {
-    const storage = (store: Storage) => Array.from({ length: store.length }, (_, index) => `${store.key(index)}=${store.getItem(store.key(index)!)}`).join("\n");
+    const entries = (store: Storage) => Array.from({ length: store.length }, (_, index) => `${store.key(index)}=${store.getItem(store.key(index)!)}`).sort();
     return {
-      local: storage(localStorage), session: storage(sessionStorage),
+      local: entries(localStorage), session: entries(sessionStorage),
       databases: (await indexedDB.databases()).map(database => database.name),
       caches: await caches.keys(),
     };
   });
 }
 
-test("insecure origins show signing as unavailable instead of an unprotected form", async ({ page }) => {
-  const { vaultCalls } = await mount(page, "http://switcher.test");
-  await openVault(page);
-  await expect(page.getByText(translate("en", "vault.signingUnavailableTitle"))).toBeVisible();
-  await expect(page.getByLabel(translate("en", "vault.ownerKey"))).toHaveCount(0);
-  await expect(page.getByText(translate("en", "vault.disclaimerTitle"), { exact: true })).toBeVisible();
-  expect(vaultCalls).toEqual([]);
-});
-
-test("Polish labels for the vault and its DEV-only disclaimer", async ({ page }) => {
-  await mount(page);
-  await selectLanguage(page);
-  await openVault(page, "pl");
-  await expect(page.getByText(translate("pl", "vault.disclaimerTitle"), { exact: true })).toBeVisible();
-  await expect(page.getByLabel(translate("pl", "vault.ownerToken"))).toBeVisible();
-  // The help says owner signing stays unavailable and names no removed owner command.
-  await expect(page.getByText(translate("pl", "vault.ownerTokenHelp"))).toBeVisible();
-  await expect(page.locator("[data-dev-vault]")).not.toContainText(/bootstrap-owner|renew-owner/);
-  await expect(page.getByRole("button", { name: translate("pl", "vault.connect"), exact: true })).toBeVisible();
-});
-
-test("present-day credentials and the retired owner session are refused locally: no identity call, Vault command, key read, signature or storage", async ({ page }) => {
-  const { f, vaultCalls, sent, pem, probe, errors } = await mount(page);
-  await openVault(page);
-  await expect(page.getByText(translate("en", "vault.ownerTokenHelp"))).toBeVisible();
-  await expect(page.locator("[data-dev-vault]")).not.toContainText(/bootstrap-owner|renew-owner/);
-  expect(() => f.identity.authenticateBearer("wts_historical-owner-session-test-sentinel")).toThrow();
-  const tokenInput = page.getByLabel(translate("en", "vault.ownerToken"));
-  const keyInput = page.getByLabel(translate("en", "vault.ownerKey"));
-  const alert = page.locator("[data-dev-vault]").getByRole("alert");
-  const before = sent.length, baseline = await probe();
-  const attempts = [
-    // Strings shaped like the retired owner session: no credential at all.
-    "wts_historical-owner-session-test-sentinel", "wts_retired-owner-session-never-issued",
-    // Real present-day credentials: an agent token, the Vault fixture's installation token and the dashboard's own bearer.
-    f.first.token, f.installationToken, FIXTURE_INSTALLATION_TOKEN,
-  ];
-  for (const token of attempts) {
-    await tokenInput.fill(token);
-    await keyInput.setInputFiles({ name: "owner-fixture.pem", mimeType: "application/x-pem-file", buffer: Buffer.from(pem) });
-    await expect(keyInput).not.toHaveValue("");
-    await page.getByRole("button", { name: translate("en", "vault.connect"), exact: true }).click();
-    // This attempt was refused: the handler cleared the chosen file, then returned focus to the token field.
-    await expect(keyInput).toHaveValue("");
-    await expect(tokenInput).toBeFocused();
-    await expect(alert).toContainText(translate("en", "vault.error.session_invalid"));
-    await expect(page.getByRole("button", { name: translate("en", "vault.lock") })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: translate("en", "vault.connect"), exact: true })).toBeEnabled();
+/** The Vault section explains that access is unavailable and offers no form, field or action. */
+async function expectRetiredNotice(page: Page, locale: Locale, projectName: string) {
+  const section = page.locator("[data-dev-vault]");
+  await expect(page.getByRole("heading", { name: translate(locale, "vault.title") })).toBeVisible();
+  await expect(section.getByText(translate(locale, "vault.projectScope", { project: projectName }), { exact: true })).toBeVisible();
+  const notice = section.getByRole("note", { name: translate(locale, "vault.dashboardUnavailableTitle") });
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText(translate(locale, "vault.dashboardUnavailable"));
+  await expect(section.getByRole("note", { name: translate(locale, "vault.disclaimerTitle") })).toContainText(translate(locale, "vault.disclaimer"));
+  await expect(section.getByText(translate(locale, "vault.agentContractTitle"), { exact: true })).toBeVisible();
+  // No credential, key or file field, no form and no Vault action.
+  await expect(section.locator("form, input, textarea, select, button, [contenteditable]")).toHaveCount(0);
+  for (const key of ["vault.ownerToken", "vault.ownerKey"] as const) await expect(page.getByLabel(translate(locale, key))).toHaveCount(0);
+  for (const key of ["vault.connect", "vault.lock"] as const) {
+    await expect(page.getByRole("button", { name: translate(locale, key), exact: true })).toHaveCount(0);
   }
-  // Nothing was read, imported, signed or sent for the owner flow.
-  expect(await probe()).toEqual(baseline);
-  expect(baseline.keyReads).toBe(0);
-  expect(vaultCalls).toEqual([]);
-  const pemBody = pem.split("\n").slice(1, -2).join("");
-  for (const request of sent.slice(before)) {
-    for (const value of [...attempts.filter(token => token !== FIXTURE_INSTALLATION_TOKEN), "PRIVATE KEY", pemBody]) {
-      expect(request.headers).not.toContain(value);
-      expect(request.body).not.toContain(value);
-    }
+  for (const key of ["vault.connectTitle", "vault.signingUnavailableTitle", "vault.selectProject", "vault.useUnavailable"] as const) {
+    await expect(section).not.toContainText(translate(locale, key));
   }
-  const state = await persistedBrowserState(page);
-  for (const value of [state.local, state.session]) {
-    for (const secret of [...attempts.filter(token => token !== FIXTURE_INSTALLATION_TOKEN), "PRIVATE KEY", pemBody]) expect(value).not.toContain(secret);
-  }
-  expect(state.databases).toEqual([]);
-  expect(state.caches).toEqual([]);
+  await expect(section).not.toContainText(/bootstrap-owner|renew-owner/);
   await expect(page.locator("[data-vault-profile]")).toHaveCount(0);
-  await expect(page.locator("body")).not.toContainText(FAKE_VALUE);
-  // Positive control: the controller's composition still serves an agent's own request and refuses it owner listing.
-  const own = f.productVault.execute({ command: f.command({ operation: "request", ...f.imported, permission: "read" }) }, f.first.actor).result as { agentId: string };
-  expect(own.agentId).toBe(f.first.principalId);
-  expect(() => f.productVault.execute({ command: f.command({ operation: "list" }) }, f.first.actor)).toThrow("vault_denied");
+  await expect(section.getByRole("alert")).toHaveCount(0);
+}
+
+for (const [name, origin] of [["secure", SECURE_ORIGIN], ["insecure", INSECURE_ORIGIN]] as const) {
+  test(`the Vault section asks for no token or key on a ${name} origin`, async ({ page }) => {
+    const { project, vaultCalls, errors } = await mount(page, origin);
+    await openSection(page, "dashboard.navVault", "en");
+    await expectRetiredNotice(page, "en", project.name);
+    expect(vaultCalls).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("no storage, network, file or key access before and after navigation and a language change", async ({ page }) => {
+  const { project, vaultCalls, sent, probe, errors } = await mount(page, SECURE_ORIGIN);
+  const before = await persistedBrowserState(page);
+  const baseline = await probe();
+  expect(baseline).toEqual({ fileReads: 0, importKey: 0, sign: 0, pickers: 0 });
+
+  await openSection(page, "dashboard.navVault", "en");
+  await expectRetiredNotice(page, "en", project.name);
+  expect(await persistedBrowserState(page)).toEqual(before);
+
+  // The language change re-renders the mounted section in Polish without a form.
+  await selectLanguage(page);
+  await expectRetiredNotice(page, "pl", project.name);
+  // Away and back: the section mounts again and still offers nothing.
+  await openSection(page, "dashboard.navWorktrees", "pl");
+  await expect(page.locator("[data-dev-vault]")).toHaveCount(0);
+  await openSection(page, "dashboard.navVault", "pl");
+  await expectRetiredNotice(page, "pl", project.name);
+
+  // Nothing was read, picked, imported, signed or sent for the Vault.
+  expect(await probe()).toEqual(baseline);
+  expect(vaultCalls).toEqual([]);
+  expect(sent.filter(path => /^\/api\/(dev-vault|identity)(\/|$)/.test(path))).toEqual([]);
+  // The only stored change is the chosen language.
+  const locale = `${storageKey("locale")}=`;
+  const after = await persistedBrowserState(page);
+  expect(after.local.filter(entry => !entry.startsWith(locale))).toEqual(before.local.filter(entry => !entry.startsWith(locale)));
+  expect(after.local).toContain(`${locale}pl`);
+  expect(after.session).toEqual(before.session);
+  expect(after.databases).toEqual([]);
+  expect(after.caches).toEqual([]);
   expect(errors).toEqual([]);
 });
