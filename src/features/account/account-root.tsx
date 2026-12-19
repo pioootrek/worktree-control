@@ -126,6 +126,7 @@ function AccountApp() {
     <AccountDashboard
       key={state.generation}
       session={state.session}
+      coordination={state.coordination}
       onSignOut={signOut}
       onSessionLost={sessionLost}
     />

@@ -12,6 +12,7 @@ import { ProjectRolesView } from "@/features/account-admin/project-roles";
 import { Languages, LogOut, Moon, Sun } from "lucide-react";
 import { AccountProjects } from "./account-projects";
 import { AccountSecurity } from "./account-security";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { AccountSession } from "./use-account-session";
 
 type AccountTab = "projects" | "knowledge" | "accounts" | "roles" | "security";
@@ -40,8 +41,10 @@ export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" |
  * reads; no runtime action is offered there. There is no SSE in account mode;
  * panels poll with bounded intervals and mutations refresh their own target.
  */
-export function AccountDashboard({ session, onSignOut, onSessionLost }: {
+export function AccountDashboard({ session, coordination, onSignOut, onSessionLost }: {
   session: AccountSession;
+  /** The tab's coordination session of this signed-in generation; the project reads present it. */
+  coordination: TabCoordination;
   onSignOut: () => void;
   /** Session is gone; the optional key is a notice shown on the sign-in screen (e.g. a finished enrollment). */
   onSessionLost: (noticeKey?: SessionLostNotice) => void;
@@ -96,7 +99,7 @@ export function AccountDashboard({ session, onSignOut, onSessionLost }: {
         </div>
       </header>
       <main className="mx-auto max-w-5xl px-3 py-5 sm:px-5">
-        {tab === "projects" && <AccountProjects onSessionLost={onSessionLost} />}
+        {tab === "projects" && <AccountProjects coordination={coordination} onSessionLost={onSessionLost} />}
         {tab === "knowledge" && (
           <KnowledgeDashboard
             key={`${session.principal.id}:${session.expiresAt}`}
