@@ -88,6 +88,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle.test.ts": "D3-1d CLI provider lifecycle proof calls the account port with provider hooks and checks its OperationError, the contract's accountId and public failures; not a production importer",
   "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": "D3-1d production composition proof types the account provider port it reads from the offline composition; not a production importer",
   "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": "D3-1d protected recovery proof reads account CLI refusals by the shared contract's PublicOperationError type; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": "D3-1d human account administration proof reads account enroll and recover refusals by the shared contract's PublicOperationError type; not a production importer",
 });
 /**
  * The D3-1a to D3-1d entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -115,6 +116,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": ["src/server/modules/operations/index.ts"],
   "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
