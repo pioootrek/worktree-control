@@ -111,6 +111,8 @@ describe("project reads client: credentials", () => {
     const { path, init, headers, body } = sent(fetch);
     expect(path).toBe("/api/operations/session.describe");
     expect(init).toMatchObject({ method: "POST", mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error" });
+    // "no-referrer" may turn a same-origin POST's Origin into `null`, which the cookie boundary refuses.
+    expect(init.referrerPolicy).toBe("strict-origin");
     expect(headers.get("authorization")).toBeNull();
     expect(headers.get("content-type")).toBe("application/json");
     expect(headers.get("idempotency-key")).toBeNull();
@@ -124,6 +126,7 @@ describe("project reads client: credentials", () => {
       const { init, headers } = sent(fetch);
       expect(init.credentials).toBe("omit");
       expect(init.redirect).toBe("error");
+      expect(init.referrerPolicy).toBe("strict-origin");
       expect(headers.get("authorization")).toBe(`Bearer ${token}`);
       expect([...headers.keys()].sort()).toEqual(["accept", "authorization", "content-type"]);
     }
@@ -134,6 +137,7 @@ describe("project reads client: credentials", () => {
     await describeSession(open);
     const { init, headers } = sent(fetch);
     expect(init.credentials).toBe("omit");
+    expect(init.referrerPolicy).toBe("strict-origin");
     expect(headers.get("authorization")).toBeNull();
   });
 

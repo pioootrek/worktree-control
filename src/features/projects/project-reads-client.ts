@@ -229,7 +229,10 @@ async function post(prepared: Prepared, operation: ProjectReadOperationId, input
       // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
       credentials: prepared.credentials,
       redirect: "error",
-      referrerPolicy: "no-referrer",
+      // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
+      // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
+      // any Referer to the origin alone, never a path or query.
+      referrerPolicy: "strict-origin",
       headers: { ...prepared.headers },
       body: JSON.stringify(input),
       signal,
