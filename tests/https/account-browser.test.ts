@@ -1,12 +1,12 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createHash, createHmac, X509Certificate } from "node:crypto";
+import { createHash, createHmac, randomUUID, X509Certificate } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { chromium, expect as pwExpect, type Browser, type Page } from "@playwright/test";
+import { chromium, expect as pwExpect, type Browser, type Page, type Request } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
@@ -31,6 +31,13 @@ const operatorEmail = "operator@fixture.invalid";
 
 const fixturePasswords = [maintainerPassword, readerPassword, operatorPassword, recoveredPassword];
 const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
+const ROLE_REVISION = /^[0-9a-f]{32}$/;
+/** The project the fixture registration belongs to; the dashboard heads it with exactly this name. */
+const runtimeProjectName = "Account runtime project";
+/** The contract's reader role on one project, sorted. */
+const READER_PERMISSIONS = ["attachments:read", "config:read", "knowledge:read", "logs:read", "project:read", "storage:read", "tests:read"];
+const NOT_FOUND = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none" } };
+const TERMINAL_PHASES = new Set(["passed", "failed", "cancelled", "timed_out", "interrupted"]);
 
 /**
  * One `account enroll|recover ACCOUNT_ID` of the built CLI (D3-1d), with the JSON object from protected input only
@@ -182,6 +189,61 @@ async function signOut(page: Page): Promise<void> {
   await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 }
 
+/** The account work area is open on the Projects tab; it says nothing about which projects the account sees. */
+async function onProjects(page: Page, timeout?: number): Promise<void> {
+  await pwExpect(page.getByRole("tab", { name: "Projects" })).toHaveAttribute("aria-selected", "true", { timeout });
+  await pwExpect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+}
+
+interface PageAnswer { status: number; body: unknown }
+/**
+ * One same-origin POST that the page itself sends, credentialed only by the HttpOnly provider cookie the
+ * browser holds: no header names a credential, nothing is read from storage and no redirect is followed.
+ */
+async function pagePost(page: Page, path: string, input: unknown): Promise<PageAnswer> {
+  return page.evaluate(async ({ target, payload }) => {
+    const response = await fetch(target, {
+      method: "POST", mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(payload),
+    });
+    const text = await response.text();
+    let body: unknown = null;
+    try { body = JSON.parse(text); } catch { body = null; }
+    return { status: response.status, body };
+  }, { target: path, payload: input });
+}
+type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
+/** One shared operation (`POST /api/operations/{id}`) from the page. */
+const operation = (page: Page, id: ReadId, input: object = {}) =>
+  pagePost(page, `/api/operations/${id}`, input);
+interface GuiRead { status: number; body: unknown; origin: string | null; referer: string | null }
+/**
+ * The first request the dashboard itself sends for each operation after the action starts, with its answer and the
+ * request's own Origin and Referer as the browser sent them. No other header is read, so no credential is captured.
+ */
+async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promise<unknown>): Promise<GuiRead[]> {
+  const waits = ids.map(id => page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === `/api/operations/${id}`, { timeout: 20_000 }));
+  const requests = (await Promise.all([action(), ...waits])).slice(1) as Request[];
+  return Promise.all(requests.map(async (request, index) => {
+    const response = await request.response();
+    if (!response) throw new Error(`The dashboard's ${ids[index]} request had no response.`);
+    return { status: response.status(), body: await response.json(), origin: await request.headerValue("origin"), referer: await request.headerValue("referer") };
+  }));
+}
+const guiRead = async (page: Page, id: ReadId, action: () => Promise<unknown>) => (await guiReads(page, [id], action))[0]!;
+/** Paths of every request the page sends to the deferred runtime routes or the retired identity read. */
+function recordRuntimeRequests(page: Page): string[] {
+  const seen: string[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/runtime/") || path === "/api/identity") seen.push(path);
+  });
+  return seen;
+}
+
+interface ClaimAnswer { operation: string; projectId: string; claim: { reservationId: string; worktreePath: string }; startRequested: boolean; error: unknown; replayed: boolean }
+interface TestEnvelope { cursor: string; status: { runId: string; projectId: string; presetId: string; worktreePath: string; phase: string; exitCode: number | null } }
+
 describe("account GUI against the real controller over HTTPS", () => {
   let directory = "";
   let emitted = "";
@@ -189,7 +251,10 @@ describe("account GUI against the real controller over HTTPS", () => {
   let caddy: RunningProcess | null = null;
   let browser: Browser | null = null;
   let publicOrigin = "";
-  let projectId = "";
+  /** The fixture registration: the runtime project of the deferred `/api/runtime/*` routes and their legacy memberships. */
+  let registrationId = "";
+  /** The registration's parent project, on which project roles are granted. */
+  let runtimeProjectId = "";
   let maintainerId = "";
   let readerId = "";
   let operatorId = "";
@@ -215,7 +280,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     // Account mode requires --public-url, which the restarts below add; token mode
     // would reject local fixture requests once a public origin is configured.
     fixture = await startControllerFixture(1);
-    projectId = fixture.projects[0]!.id;
+    registrationId = fixture.projects[0]!.id;
     const cli = (args: string[], input?: unknown) => fixture.cliResult(args, input).then(result => {
       expect(result.code, result.stderr).toBe(0);
       return result.stdout.trim() ? JSON.parse(result.stdout) as Record<string, unknown> : {};
@@ -223,6 +288,7 @@ describe("account GUI against the real controller over HTTPS", () => {
 
     await cli(["auth", "provider", "configure", "--input-stdin"], { module: providerModule, origin: publicOrigin, signingSecret: { kind: "generate" } });
     knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", "Account knowledge"])).project as { id: string }).id;
+    runtimeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", runtimeProjectName])).project as { id: string }).id;
     // Provider readiness alone selects better-auth; a new boot activates it with no account yet.
     expect(await cli(["auth", "mode", "set", "better-auth"])).toMatchObject({ configuredMode: "better-auth", restartRequired: true });
     await fixture.restart(["--public-url", publicOrigin]);
@@ -264,16 +330,18 @@ describe("account GUI against the real controller over HTTPS", () => {
     }
     // Each enrollment is its own change.
     expect(revisions.size).toBe(3);
-    const runtimeScope = { kind: "runtime-project", id: projectId }, knowledgeScope = { kind: "knowledge-project", id: knowledgeProjectId };
+    const runtimeScope = { kind: "runtime-project", id: registrationId }, knowledgeScope = { kind: "knowledge-project", id: knowledgeProjectId };
     await retired(["runtime-access", "list", "--principal-id", maintainerId]);
     await retired(["runtime-access", "set", "--input-stdin"], { principalId: maintainerId, scope: runtimeScope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 });
     await retired(["runtime-access", "revoke", "--input-stdin"], { principalId: maintainerId, scope: runtimeScope, expectedRevision: 1 });
     await retired(["knowledge-access", "list", "--principal-id", operatorId]);
     await retired(["knowledge-access", "set", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
     await retired(["knowledge-access", "revoke", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, expectedRevision: 1 });
-    // No account has default project access; each membership is explicit and differs in scope and rights. The runtime
-    // and Knowledge consumers under test still read the legacy memberships (deferred families), so the stopped, locked
-    // fixture installation receives them through the store's own writers, never a raw insert and never a project role.
+    // No account has default project access; each membership is explicit and differs in scope and rights. The deferred
+    // runtime and Knowledge consumers under test still read the legacy memberships (D3-2, D3-4, D3-7), so the stopped,
+    // locked fixture installation receives them through the store's own writers, never a raw insert and never a project
+    // role. The registration's parent project has no production writer before D3-3: the same stopped pass maps the
+    // registration to the runtime project, and project roles are granted later only by role grant.
     await fixture.stop();
     const operatorAll = { scope: runtimeScope, role: "operator",
       permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 };
@@ -285,7 +353,9 @@ describe("account GUI against the real controller over HTTPS", () => {
       ],
       // Only the operator holds a knowledge membership.
       knowledge: [{ principalId: operatorId, scope: knowledgeScope, role: "operator", permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0 }],
+      registrationParents: [{ registrationId, projectId: runtimeProjectId }],
     });
+    expect(seeded.registrationParents).toEqual([{ registrationId, projectId: runtimeProjectId, mappingVersion: expect.any(Number) }]);
     // Each compare-and-set from revision 0 also proves the refused retired writers left no membership behind.
     expect(seeded.runtime.map(({ principalId, role, revision, revokedAt }) => ({ principalId, role, revision, revokedAt }))).toEqual([
       { principalId: maintainerId, role: "operator", revision: 1, revokedAt: null },
@@ -295,10 +365,18 @@ describe("account GUI against the real controller over HTTPS", () => {
     expect(seeded.knowledge).toMatchObject([{ principalId: operatorId, role: "operator", revision: 1, revokedAt: null }]);
     // The browser proofs start from a fresh boot of the provisioned installation.
     await fixture.restart(["--public-url", publicOrigin]);
-    // A legacy membership implies no project or installation role.
+    // A legacy membership or a registration's parent implies no project or installation role.
     for (const id of [maintainerId, readerId, operatorId]) {
       expect((await cli(["account", "get", id])).account).toMatchObject({ roles: { installation: [], projects: [] }, adminRevision: "0" });
     }
+    for (const id of [runtimeProjectId, knowledgeProjectId]) {
+      expect(await cli(["role", "list", id])).toEqual({ projectId: id, revision: "0", items: [], nextCursor: null });
+    }
+    // The full-authority local read shows the mapping: the registration is the runtime project's only one, not a parentless item.
+    const projects = await cli(["projects", "list"]) as { items: Array<{ projectId: string | null; name: string; registrations: Array<{ registrationId: string; name: string }> }>; nextCursor: string | null };
+    expect(projects.nextCursor).toBeNull();
+    expect(projects.items.filter(item => item.projectId === null)).toEqual([]);
+    expect(projects.items.find(item => item.projectId === runtimeProjectId)).toMatchObject({ name: runtimeProjectName, registrations: [{ registrationId, name: "project-a" }] });
 
     const ca = await createCertificateAuthority(directory);
     const server = await createServerCertificate(directory, ca);
@@ -331,8 +409,35 @@ describe("account GUI against the real controller over HTTPS", () => {
     if (emitted) await rm(emitted, { recursive: true, force: true });
   });
 
+  /** The dashboard's own request came from the page: the real Origin, never `null`, and at most the origin as Referer. */
+  const fromPage = ({ status, origin, referer }: GuiRead, expected = 200) => {
+    expect(status).toBe(expected);
+    expect(origin).toBe(publicOrigin);
+    expect([null, `${publicOrigin}/`]).toContain(referer);
+  };
+  /** Legacy runtime and Knowledge memberships confer no project role: the account sees no project through the shared reads. */
+  const seesNoProject = async (page: Page, accountId: string) => {
+    expect(await operation(page, "session.describe")).toMatchObject({ status: 200, body: {
+      actor: { kind: "human", accountId }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [], projects: [], projectsTruncated: false,
+    } });
+    expect(await operation(page, "project.list", { limit: 100 })).toEqual({ status: 200, body: { items: [], nextCursor: null } });
+    for (const id of ["project.status", "project.worktrees"] as const) {
+      expect(await operation(page, id, id === "project.status" ? { projectId: runtimeProjectId, compact: false } : { projectId: runtimeProjectId }), id)
+        .toMatchObject({ status: 404, body: NOT_FOUND });
+    }
+  };
+  /** Signed out, the cookie no longer reaches any read. */
+  const signedOut = async (page: Page) => {
+    expect(await operation(page, "project.list", { limit: 100 })).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", status: 401 } } });
+  };
+
   it("runs the password session lifecycle with real cookies and no stored secret", async () => {
     const page = await browser!.newPage();
+    const seen = recordRuntimeRequests(page);
+    // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
+    let direct = 0;
+    const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
+    const main = fixture.projects[0]!.main;
     try {
       await page.goto(publicOrigin);
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -340,27 +445,54 @@ describe("account GUI against the real controller over HTTPS", () => {
       await signIn(page, maintainerEmail, "wrong-password");
       await pwExpect(page.getByText("Sign-in failed. Check the credentials and try again.")).toBeVisible();
 
-      await signIn(page, maintainerEmail, maintainerPassword);
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
+      const listed = await guiRead(page, "project.list", () => signIn(page, maintainerEmail, maintainerPassword));
+      fromPage(listed);
+      expect(listed.body).toEqual({ items: [], nextCursor: null });
+      await onProjects(page);
+      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
       // The HttpOnly cookie is the sole authority: nothing is stored or put in the URL.
       expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
       expect(page.url()).not.toMatch(/token|password/i);
+      await seesNoProject(page, maintainerId);
+      expect(seen).toEqual([]);
 
-      // Claim, control and test rights come from the backend actions, not an account label.
-      await page.getByLabel("Claim reason").fill("GUI HTTPS proof");
-      await page.getByRole("button", { name: "Claim", exact: true }).click();
-      await pwExpect(page.getByRole("button", { name: "Renew" })).toBeVisible();
-      await pwExpect(page.getByRole("button", { name: "Release" })).toBeVisible();
+      // Claim, test and release rights still come from the deferred routes' own authority (D3-4, D3-7): the legacy
+      // operator membership, through the same cookie, on the actual worktree and preset the controller discovers.
+      const presets = await runtime("tests", { operation: "presets", projectId: registrationId });
+      expect(presets.status).toBe(200);
+      const tree = (presets.body as Array<{ worktreePath: string; presets: Array<{ id: string; timeoutMs: number }> }>).find(entry => entry.worktreePath === main);
+      const presetId = tree?.presets.find(preset => /(?:^|:)test$/.test(preset.id))?.id;
+      expect(presetId, "the fixture's passing test preset on its main worktree").toBeTruthy();
 
-      await pwExpect(page.getByRole("heading", { name: "Tests" })).toBeVisible();
-      await page.getByRole("button", { name: "Run", exact: true }).first().click();
-      await pwExpect(page.getByText("Passed").first()).toBeVisible({ timeout: 45_000 });
+      const claimed = await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false });
+      expect(claimed).toMatchObject({ status: 200, body: { operation: "claim", projectId: registrationId, claim: { worktreePath: main }, startRequested: false, error: null, replayed: false } });
+      const { reservationId } = (claimed.body as ClaimAnswer).claim;
+      expect(reservationId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(await runtime("mutate", { operation: "renew", projectId: registrationId, idempotencyKey: randomUUID(), reservationId, ttlSeconds: 1800 }))
+        .toMatchObject({ status: 200, body: { operation: "renew", projectId: registrationId, claim: { reservationId, worktreePath: main }, replayed: false } });
 
-      await page.getByRole("tab", { name: "Projects" }).click();
-      await page.getByRole("button", { name: "Release" }).click();
-      await pwExpect(page.getByRole("button", { name: "Claim", exact: true })).toBeVisible();
+      const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID(), reservationId });
+      expect(enqueued).toMatchObject({ status: 200, body: { schemaVersion: 1, status: { projectId: registrationId, presetId, worktreePath: main } } });
+      let envelope = enqueued.body as TestEnvelope;
+      const runId = envelope.status.runId;
+      // Each wait is a bounded long poll on the run's own cursor; no fixed sleep.
+      for (const deadline = Date.now() + 45_000; !TERMINAL_PHASES.has(envelope.status.phase);) {
+        expect(Date.now(), "the test run reached a terminal phase").toBeLessThan(deadline);
+        const next = await runtime("tests", { operation: "wait", runId, projectId: registrationId, cursor: envelope.cursor, timeoutMs: 10_000 });
+        expect(next.status).toBe(200);
+        envelope = next.body as TestEnvelope;
+      }
+      expect(envelope.status).toMatchObject({ runId, projectId: registrationId, presetId, worktreePath: main, phase: "passed", exitCode: 0 });
+
+      expect(await runtime("mutate", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId }))
+        .toMatchObject({ status: 200, body: { operation: "release", projectId: registrationId, reservationId, released: true, replayed: false } });
+      // None of it was a dashboard request, and none of it conferred a project role.
+      expect(seen.length).toBe(direct);
+      expect(seen.every(path => path === "/api/runtime/mutate" || path === "/api/runtime/tests")).toBe(true);
+      await seesNoProject(page, maintainerId);
 
       await signOut(page);
+      await signedOut(page);
       await page.reload();
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     } finally {
@@ -368,22 +500,98 @@ describe("account GUI against the real controller over HTTPS", () => {
     }
   }, 120_000);
 
-  it("shows a reader only reads and never lets the GUI infer rights", async () => {
+  it("shows a granted reader the real project, then nothing once the grant is revoked", async () => {
     const page = await browser!.newPage();
+    const seen = recordRuntimeRequests(page);
+    const { main, alternate, port } = fixture.projects[0]!;
+    const heading = () => page.getByRole("heading", { name: runtimeProjectName, exact: true });
+    const status = () => operation(page, "project.status", { projectId: runtimeProjectId, compact: false });
+    const worktrees = () => operation(page, "project.worktrees", { projectId: runtimeProjectId });
     try {
       await page.goto(publicOrigin);
-      await signIn(page, readerEmail, readerPassword);
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
-      await pwExpect(page.getByText("This account has read-only access to the project.")).toBeVisible();
-      await pwExpect(page.getByRole("button", { name: "Claim", exact: true })).toHaveCount(0);
-      await pwExpect(page.getByRole("button", { name: "Start", exact: true })).toHaveCount(0);
+      // Before any grant the legacy reader membership shows nothing.
+      const before = await guiRead(page, "project.list", () => signIn(page, readerEmail, readerPassword));
+      fromPage(before);
+      expect(before.body).toEqual({ items: [], nextCursor: null });
+      await onProjects(page);
+      await pwExpect(heading()).toHaveCount(0);
+      await seesNoProject(page, readerId);
+
+      // An ordinary reader grant by the live operator; the same session sees it on its next read.
+      const grant = await fixture.cliResult(["role", "grant", runtimeProjectId, readerId, "reader", "--expected-revision", "0"]);
+      expect(grant.code, grant.stderr).toBe(0);
+      const granted = JSON.parse(grant.stdout) as { revision: string };
+      expect(granted).toEqual({ projectId: runtimeProjectId, accountId: readerId, role: "reader", granted: true, changed: true, revision: expect.stringMatching(ROLE_REVISION) });
+
+      // The reloaded dashboard lists the project and reads its status through the same cookie.
+      const [listed, shown] = await guiReads(page, ["project.list", "project.status"], () => page.reload());
+      fromPage(listed!); fromPage(shown!);
+      const registration = { registrationId, name: "project-a", port, phase: "stopped", claim: "none" };
+      expect(listed!.body).toMatchObject({ nextCursor: null, items: [{ projectId: runtimeProjectId, name: runtimeProjectName, status: "active", registrationsTruncated: false, registrations: [registration] }] });
+      expect((listed!.body as { items: unknown[] }).items).toHaveLength(1);
+      const statusBody = { projectId: runtimeProjectId, name: runtimeProjectName, status: "active", writable: false, compact: false, registrationsTruncated: false,
+        registrations: [{ ...registration, managedServer: expect.any(Boolean) }] };
+      expect(shown!.body).toMatchObject(statusBody);
+      await pwExpect(heading()).toBeVisible();
+      await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toBeVisible();
+
+      // The real identity and the reader's exact rights, with no installation permission and no wider project right.
+      const described = await operation(page, "session.describe");
+      expect(described).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: readerId }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [], projectsTruncated: false } });
+      const visible = (described.body as { projects: Array<{ projectId: string; permissions: string[] }> }).projects;
+      expect(visible.map(({ projectId, permissions }) => ({ projectId, permissions: [...permissions].sort() }))).toEqual([{ projectId: runtimeProjectId, permissions: READER_PERMISSIONS }]);
+      // Status releases no claim holder without claims:manage and no Knowledge write without knowledge:write.
+      const read = await status();
+      expect(read).toMatchObject({ status: 200, body: statusBody });
+      for (const answer of [read.body, shown!.body] as Array<{ registrations: object[] }>) {
+        expect(answer.registrations).toHaveLength(1);
+        expect(answer.registrations[0]).not.toHaveProperty("claimHolder");
+      }
+
+      // The dashboard discovers the actual worktrees of the registration on request.
+      const discovered = await guiRead(page, "project.worktrees", () => page.getByRole("button", { name: "Load worktrees" }).click());
+      fromPage(discovered);
+      expect(discovered.body).toMatchObject({ projectId: runtimeProjectId, registrationsTruncated: false, registrations: [{ registrationId, discovery: "complete", worktreesTruncated: false }] });
+      const paths = (discovered.body as { registrations: Array<{ worktrees: Array<{ path: string }> }> }).registrations[0]!.worktrees.map(tree => tree.path);
+      expect([...paths].sort()).toEqual([main, alternate].sort());
+      await pwExpect(page.getByText(alternate).first()).toBeVisible();
+
+      // Reading confers nothing else, and the dashboard infers no claim, control or test right.
+      for (const name of ["Claim", "Renew", "Release", "Start", "Stop", "Restart", "Run"]) {
+        await pwExpect(page.getByRole("button", { name, exact: true }), name).toHaveCount(0);
+      }
       await pwExpect(page.getByRole("heading", { name: "Tests" })).toHaveCount(0);
       await pwExpect(page.getByRole("heading", { name: "Configuration" })).toHaveCount(0);
+
+      // Revocation by the live operator invalidates the visible project on the dashboard's next read.
+      const revoke = await fixture.cliResult(["role", "revoke", runtimeProjectId, readerId, "reader", "--expected-revision", granted.revision]);
+      expect(revoke.code, revoke.stderr).toBe(0);
+      expect(JSON.parse(revoke.stdout)).toEqual({ projectId: runtimeProjectId, accountId: readerId, role: "reader", granted: false, changed: true,
+        revision: expect.stringMatching(ROLE_REVISION) });
+      // The view on screen is now stale. Whichever read sees the revocation first (the detail's own status poll or this
+      // refresh), the dashboard's next list is empty and it drops the project and the worktrees it showed.
+      const refreshed = await guiRead(page, "project.list", () => page.getByRole("button", { name: "Refresh", exact: true }).click());
+      fromPage(refreshed);
+      expect(refreshed.body).toEqual({ items: [], nextCursor: null });
+      await pwExpect(heading()).toHaveCount(0);
+      await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toHaveCount(0);
+      await pwExpect(page.getByRole("button", { name: "Load worktrees" })).toHaveCount(0);
+      await pwExpect(page.getByText(alternate)).toHaveCount(0);
+      // No stale read survives: the same cookie is refused exactly as for a project that does not exist.
+      expect(await status()).toMatchObject({ status: 404, body: NOT_FOUND });
+      expect(await worktrees()).toMatchObject({ status: 404, body: NOT_FOUND });
+      await seesNoProject(page, readerId);
+      expect(await fixture.cliResult(["role", "list", runtimeProjectId]).then(result => JSON.parse(result.stdout)))
+        .toMatchObject({ projectId: runtimeProjectId, items: [], nextCursor: null });
+
+      // The dashboard never asked the deferred runtime routes or the retired identity read.
+      expect(seen).toEqual([]);
       await signOut(page);
+      await signedOut(page);
     } finally {
       await page.close();
     }
-  }, 60_000);
+  }, 90_000);
 
   it("enrolls TOTP and a passkey, survives recovery and denies the revoked session", async () => {
     const page = await browser!.newPage();
@@ -391,7 +599,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await page.goto(publicOrigin);
       // Real TOTP self-service enrollment, then the session ends by contract.
       await signIn(page, operatorEmail, operatorPassword);
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
+      await onProjects(page);
       await page.getByRole("tab", { name: "Security" }).click();
       await page.getByLabel("Confirm with password").fill(operatorPassword);
       await page.getByRole("button", { name: "Enable TOTP" }).click();
@@ -411,8 +619,11 @@ describe("account GUI against the real controller over HTTPS", () => {
       // Reauthentication preserves the URL-selected Security tab.
       await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true");
       await page.getByRole("tab", { name: "Projects" }).click();
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
-      // The operator subset has no configuration rights; the panel stays absent.
+      await onProjects(page);
+      // Neither the legacy runtime operator membership nor the Knowledge membership is a project role: no project,
+      // no configuration panel.
+      await seesNoProject(page, operatorId);
+      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
       await pwExpect(page.getByRole("heading", { name: "Configuration" })).toHaveCount(0);
       // The operator's human knowledge membership flows through the same session cookie.
       await page.getByRole("tab", { name: "Knowledge" }).click();
@@ -435,7 +646,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await page.getByRole("button", { name: "Sign in with a passkey" }).click();
       await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true", { timeout: 20_000 });
       await page.getByRole("tab", { name: "Projects" }).click();
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible({ timeout: 20_000 });
+      await onProjects(page, 20_000);
       await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 
       // Recovery replaces the password and revokes every subject session immediately.
@@ -460,7 +671,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("heading", { name: "Verification code" })).toBeVisible();
       await fillFreshTotp(page, secret!);
       await page.getByRole("button", { name: "Verify" }).click();
-      await pwExpect(page.getByRole("heading", { name: "project-a" })).toBeVisible();
+      await onProjects(page);
+      expect(await operation(page, "session.describe")).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, projects: [] } });
     } finally {
       await page.close();
     }
