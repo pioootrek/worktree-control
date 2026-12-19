@@ -498,6 +498,8 @@ for (const kind of ["bootstrap", "live"] as const) {
     await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
     const operationPath = "**/api/projects/web/operation";
     const message = "Server limit of 2 reached.";
+    // Raw failure text that no localized message contains, so its absence proves the cause is not shown.
+    const rawRefreshFailure = "fixture-raw-refresh-failure-5356ebee";
     await page.route(operationPath, route => route.fulfill({ status: 409, json: { error: message } }));
     await page.getByRole("button", { name: "Start", exact: true }).click();
     const operationError = page.getByRole("alert").filter({ hasText: message });
@@ -510,7 +512,7 @@ for (const kind of ["bootstrap", "live"] as const) {
       const capacity = { ...data.capacity, enabled: true, limit, available: limit };
       return route.fulfill({ status, json: status === 200
         ? kind === "bootstrap" ? { ...data, capacity } : { projects: [], capacity }
-        : { error: "refresh failed" } });
+        : { error: rawRefreshFailure } });
     });
     let revision = 0;
     const refresh = () => page.evaluate(({ kind, revision }) => {
@@ -532,7 +534,7 @@ for (const kind of ["bootstrap", "live"] as const) {
     await refresh();
     const refreshError = page.locator('[data-refresh-failure="stale"]');
     await expect(refreshError).toContainText(translate("en", "dashboard.refresh.stale"));
-    await expect(refreshError).not.toContainText("refresh failed");
+    await expect(refreshError).not.toContainText(rawRefreshFailure);
     status = 200; limit = 4;
     await refresh();
     await expectCapacity("0/4");
@@ -1343,3 +1345,72 @@ test("a transport failure keeps the last read as stale, a session without any re
   await expect(failure).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+// An action of one session can settle after a sign-out and the next sign-in. Its result stays what the server
+// answered, but it shows no notice or error and reads nothing for the next session, even one with the same token.
+const STALE_ACTION_FAILURE = "fixture-stale-action-refusal-sentinel";
+
+for (const outcome of ["success", "refusal"] as const) {
+  for (const next of ["the same token", "another token"] as const) {
+    test(`a held action's late ${outcome} after signing in again with ${next} reaches nothing of the new session`, async ({ page }) => {
+      const nextToken = next === "the same token" ? FIXTURE_INSTALLATION_TOKEN : SECOND_INSTALLATION_TOKEN;
+      const sent: Array<{ path: string; credentials: string[] }> = [];
+      page.on("request", request => {
+        const { pathname } = new URL(request.url());
+        const headers = request.headers();
+        if (pathname.startsWith("/api/")) sent.push({ path: pathname, credentials: [headers["x-worktree-control-token"], headers.authorization].filter((value): value is string => typeof value === "string") });
+      });
+      const { operations, requests, errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN] });
+      const card = page.locator('[data-project-id="web"]');
+      await expect(card).toBeVisible();
+      const held: Route[] = [];
+      await page.route("**/api/projects/web/operation", route => {
+        if (held.length > 0) return route.fallback();
+        held.push(route);
+      });
+      await page.getByRole("button", { name: "Start", exact: true }).click();
+      await expect.poll(() => held.length).toBe(1);
+      expect(held[0].request().headers()["x-worktree-control-token"]).toBe(FIXTURE_INSTALLATION_TOKEN);
+
+      await openPreferences(page);
+      await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+      await expect(card).toHaveCount(0);
+      const signedOut = { operations: operations.length, sent: sent.length };
+      await page.getByLabel("Access token", { exact: true }).fill(nextToken);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(card).toBeVisible();
+
+      // The old session's action settles only now: the fixture applies the start, or the server refuses it.
+      const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/projects/web/operation");
+      if (outcome === "success") await held[0].fallback();
+      else await held[0].fulfill({ status: 409, json: { error: STALE_ACTION_FAILURE } });
+      await settled;
+      // A refresh of the new session that starts after the old answer arrived; whatever that answer caused precedes it.
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await expect.poll(() => operations.length - signedOut.operations).toBe(4);
+
+      // Only the new session's bootstrap and its focus refresh: the late success read nothing, with either token.
+      const bearer = `Bearer ${nextToken}`;
+      expect(operations.slice(signedOut.operations).map(call => [call.operation, call.authorization])).toEqual([
+        ["session.describe", bearer], ["project.list", bearer], ["session.describe", bearer], ["project.list", bearer],
+      ]);
+      if (nextToken !== FIXTURE_INSTALLATION_TOKEN) {
+        expect(sent.slice(signedOut.sent).filter(request => request.credentials.some(value => value.includes(FIXTURE_INSTALLATION_TOKEN)))).toEqual([]);
+      }
+      // Neither the old success notice nor the old refusal is shown to the new session.
+      await expect(page.getByRole("status")).toBeEmpty();
+      await expect(page.getByText(STALE_ACTION_FAILURE)).toHaveCount(0);
+      await expect(page.getByText(translate("en", "dashboard.operationError"), { exact: true })).toHaveCount(0);
+      await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+      // The server's own outcome stands: the new session's read shows the started server only after a success.
+      await expect(page.getByRole("button", { name: outcome === "success" ? "Open" : "Start", exact: true })).toBeVisible();
+
+      // The new session acts and reports with its own credential.
+      await page.getByRole("button", { name: translate("en", "metadata.refresh"), exact: true }).click();
+      await expect(page.getByRole("status")).toContainText(translate("en", "metadata.refreshed", { name: "Fixture Web" }));
+      expect(requests.at(-1)).toEqual({ path: "/api/projects/web/metadata/refresh", method: "POST", body: {} });
+      expect(sent.filter(request => request.path === "/api/projects/web/metadata/refresh").map(request => request.credentials)).toEqual([[nextToken]]);
+      expect(errors).toEqual([]);
+    });
+  }
+}

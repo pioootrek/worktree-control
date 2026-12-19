@@ -114,6 +114,13 @@ export function useDashboard(sessionsActive = false) {
   const projectsLoaded = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   const generation = useRef(0);
+  /**
+   * The session this render's `mutate` and `setError` act for: `generation` as
+   * of the latest start, sign-out or refused credential. An action that outlives
+   * its session reports nothing and reads nothing for the next one, even when
+   * the next session uses the same token.
+   */
+  const [sessionGeneration, setSessionGeneration] = useState(0);
   const pending = useRef<PendingRefresh>(emptyPending());
   const inFlight = useRef<Promise<void> | null>(null);
   const requestAbort = useRef<AbortController | null>(null);
@@ -131,6 +138,7 @@ export function useDashboard(sessionsActive = false) {
     // Ends this session: nothing read with the refused credential stays on screen.
     const refuseCredential = () => {
       generation.current += 1;
+      setSessionGeneration(generation.current);
       projectsLoaded.current = false;
       removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       setToken("");
@@ -312,6 +320,7 @@ export function useDashboard(sessionsActive = false) {
    */
   const start = useCallback((accessToken: string, persist: boolean, session: SessionDescription | null = null) => {
     resetRequests();
+    setSessionGeneration(generation.current);
     setData(emptyData());
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
@@ -346,6 +355,7 @@ export function useDashboard(sessionsActive = false) {
 
   const signOut = useCallback(() => {
     resetRequests();
+    setSessionGeneration(generation.current);
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
     removeStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY);
     setToken("");
@@ -454,8 +464,17 @@ export function useDashboard(sessionsActive = false) {
     return () => events.close();
   }, [token, knowledgeToken, reconcile, t]);
 
+  /**
+   * Sends one action with this render's session credential. The action's own
+   * result reaches the caller unchanged: a failure rejects and a success
+   * resolves. Its notice and its refresh belong to that session alone: once a
+   * sign-out, a new sign-in or a refused credential has replaced it, a late
+   * success neither shows a notice nor reads anything, because a refresh would
+   * send the old token or end the newer session.
+   */
   const mutate = useCallback(async (path: string, body: unknown, success: string, method: "POST" | "DELETE" = "POST") => {
-    if (!token) throw new Error(t("dashboard.sessionPending"));
+    const owned = () => generation.current === sessionGeneration;
+    if (!token || !owned()) throw new Error(t("dashboard.sessionPending"));
     setNotice(null);
     const response = await fetch(path, {
       method,
@@ -463,10 +482,20 @@ export function useDashboard(sessionsActive = false) {
       body: JSON.stringify(body),
     });
     await parseResponse(response, t("http.error", { status: response.status }));
+    if (!owned()) return;
     setNotice(success);
     setError(null);
     await reconcile(token, { bootstrap: true });
-  }, [locale, reconcile, t, token]);
+  }, [locale, reconcile, sessionGeneration, t, token]);
+
+  /**
+   * The operation-error setter handed to feature code, bound to this render's
+   * session like `mutate`. A caller that reports a failure of a replaced
+   * session's action (its catch runs after the sign-out) changes nothing.
+   */
+  const reportError = useCallback((message: string | null) => {
+    if (generation.current === sessionGeneration) setError(message);
+  }, [sessionGeneration]);
 
   const runningCount = useMemo(
     () => data.projects.filter(({ runtime }) => runtime.phase === "running").length,
@@ -555,5 +584,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledgeToken, knowledgeAccess, knowledgeSessionVersion,
-    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError, runningCount };
+    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }
