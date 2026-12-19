@@ -6,6 +6,7 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { describeSession, listAllProjects, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
+import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import type {
@@ -134,7 +135,8 @@ export function useDashboard(sessionsActive = false) {
    * The session this render's `mutate` and `setError` act for: `generation` as
    * of the latest start, sign-out or refused credential. An action that outlives
    * its session reports nothing and reads nothing for the next one, even when
-   * the next session uses the same token.
+   * the next session uses the same token. Returned to the dashboard, which keys
+   * and guards the dialogs and views of one session with it.
    */
   const [sessionGeneration, setSessionGeneration] = useState(0);
   const pending = useRef<PendingRefresh>(emptyPending());
@@ -161,6 +163,8 @@ export function useDashboard(sessionsActive = false) {
     const activeGeneration = generation.current;
     // Ends this session: nothing read with the refused credential stays on screen.
     const refuseCredential = () => {
+      // The refused installation's Knowledge drafts are not offered to whoever signs in next.
+      endInstallationDraftSession();
       generation.current += 1;
       setSessionGeneration(generation.current);
       projectsLoaded.current = false;
@@ -377,14 +381,20 @@ export function useDashboard(sessionsActive = false) {
     openModeSession.current = () => start(OPEN_ACCESS, false);
   }, [start]);
 
-  /** Signs in with a typed or linked installation token. The open-mode marker is not a token. */
+  /**
+   * Signs in with a typed installation token. The open-mode marker is not a
+   * token. An explicit sign-in ends the previous installation's Knowledge draft
+   * session; restoring the stored token on reload does not.
+   */
   const signIn = useCallback((value: string) => {
     const accessToken = value.trim();
     if (!accessToken) return;
+    endInstallationDraftSession();
     start(accessToken === OPEN_ACCESS ? "" : accessToken, true);
   }, [start]);
 
   const signOut = useCallback(() => {
+    endInstallationDraftSession();
     resetRequests();
     setSessionGeneration(generation.current);
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
@@ -406,10 +416,13 @@ export function useDashboard(sessionsActive = false) {
     const probe = new AbortController();
     const initialRefresh = window.setTimeout(() => {
       const fragment = new URLSearchParams(window.location.hash.slice(1));
-      const accessToken = fragment.get("token") ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
+      const linkedToken = fragment.get("token");
+      const accessToken = linkedToken ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
       setKnowledgeToken(readStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY) ?? "");
       if (accessToken) {
+        // A token in the link is an explicit sign-in, like a typed one; a stored token restored on reload continues its session.
+        if (linkedToken !== null) endInstallationDraftSession();
         // A linked or stored value is external input like a typed one: the open-mode marker is not a token,
         // so it is refused locally, never persisted and never sent.
         const external = accessToken.trim();
@@ -626,5 +639,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledgeToken, knowledgeAccess, knowledgeSessionVersion,
-    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    changeKnowledgeToken, knowledgeChange, sessionGeneration, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

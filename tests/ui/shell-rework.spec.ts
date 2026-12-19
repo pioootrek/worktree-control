@@ -254,3 +254,81 @@ for (const outcome of ["success", "refusal"] as const) {
     expect(errors).toEqual([]);
   });
 }
+
+// A system dialog belongs to one session too. A capacity save held across a refused credential and a new sign-in
+// settles while the next session's queue dialog is open with its own draft: it neither closes that dialog, nor moves
+// its focus, nor shows the old session's notice or error.
+const STALE_CAPACITY_FAILURE = "fixture-stale-capacity-refusal-sentinel";
+
+/** A page round trip begun after the held answer arrived, so the old save's continuation has run when it ends. */
+async function afterHeldAnswer(page: Page) {
+  await page.route(url => url.pathname === "/__fixture-sync", route => route.fulfill({ status: 204 }));
+  await page.evaluate(async () => {
+    await fetch("/__fixture-sync", { cache: "no-store" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+}
+
+for (const outcome of ["success", "refusal"] as const) {
+  test(`a held capacity save's late ${outcome} after a refused credential and a new sign-in leaves the next session's queue dialog alone`, async ({ page }) => {
+    const initial = dashboardFixture();
+    const { errors } = await mountDashboard(page, initial);
+    await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+    const held: Route[] = [];
+    const capacity = recordRequests(page, "/api/settings/capacity", (route, index) => {
+      if (index === 0) { held.push(route); return; }
+      return route.fallback();
+    });
+    await capacity.routed;
+    const queue = recordRequests(page, "/api/settings/test-queue", route => route.fallback());
+    await queue.routed;
+    const system = page.getByRole("button", { name: en("layout.system"), exact: true });
+
+    await openSystemDialog(page, "capacity.openSettings");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: en("capacity.title") })).toBeVisible();
+    await dialog.getByLabel(en("capacity.limit")).fill("9");
+    await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+    await expect.poll(() => held.length).toBe(1);
+    await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeDisabled();
+
+    await refuseAndSignIn(page, dialog, FIXTURE_INSTALLATION_TOKEN);
+
+    // The next session's capacity dialog starts from its own snapshot, not from the old draft or its pending save.
+    await openSystemDialog(page, "capacity.openSettings");
+    await expect(dialog.getByLabel(en("capacity.limit"))).toHaveValue(String(initial.capacity.limit));
+    await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeEnabled();
+    await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+    await expect(system).toBeFocused();
+
+    await openSystemDialog(page, "tests.openSettings");
+    await expect(dialog.getByRole("heading", { name: en("tests.queueTitle") })).toBeVisible();
+    const limit = dialog.getByLabel(en("tests.limit"));
+    await limit.fill("7");
+    await expect(limit).toBeFocused();
+
+    const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/settings/capacity");
+    if (outcome === "success") await held[0].fulfill({ json: {} });
+    else await held[0].fulfill({ status: 409, json: { error: STALE_CAPACITY_FAILURE } });
+    await settled;
+    await afterHeldAnswer(page);
+
+    await expect(dialog.getByRole("heading", { name: en("tests.queueTitle") })).toBeVisible();
+    await expect(limit).toHaveValue("7");
+    await expect(limit).toBeFocused();
+    await expect(page.getByText(STALE_CAPACITY_FAILURE)).toHaveCount(0);
+    await expect(page.getByText(en("capacity.saved"))).toHaveCount(0);
+    await expect(page.getByText(en("dashboard.operationError"))).toHaveCount(0);
+
+    // The queue dialog saves with the new session as usual and returns focus to the System menu.
+    await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("status")).toContainText(en("tests.queueSaved"));
+    await expect(system).toBeFocused();
+    expect(capacity.sent.map(({ token, body }) => ({ token, body }))).toEqual([
+      { token: FIXTURE_INSTALLATION_TOKEN, body: { enabled: initial.capacity.enabled, limit: 9 } },
+    ]);
+    expect(queue.sent.map(({ token, body }) => ({ token, body }))).toEqual([{ token: FIXTURE_INSTALLATION_TOKEN, body: { limit: 7 } }]);
+    expect(errors).toEqual([]);
+  });
+}
