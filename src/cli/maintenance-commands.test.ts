@@ -146,9 +146,12 @@ describe("the maintenance commands through the CLI entry", () => {
     expect(result.backup).toMatch(/\/pre-establishment-v40-[0-9a-f-]{36}$/);
     expect(readdirSync(backups)).toHaveLength(1);
     expect(marker(paths)).toEqual({ state: "pending", plan_hash: null });
-    const refused = await cli(root, ["project", "list", ...dirs(paths)]);
-    expect(refused.code).toBe(1);
-    expect(body(refused)).toMatchObject({ code: "upgrade_required", nextStep: "upgrade inspect" });
+    // Ordinary access waits for the upgrade: the project gateway and its replacement read both refuse.
+    for (const args of [["project", "remove", "maintenance-fixture"], ["projects", "list"]]) {
+      const refused = await cli(root, [...args, ...dirs(paths)]);
+      expect(refused.code, args.join(" ")).toBe(1);
+      expect(body(refused), args.join(" ")).toMatchObject({ code: "upgrade_required", nextStep: "upgrade inspect" });
+    }
     // The trusted no-op takes no backup and writes nothing to the directory; it still points to the upgrade.
     const again = JSON.parse((await cli(root, ["auth", "fence", "inspect", ...dirs(paths)])).stdout) as { preflight: string; nextStep: string };
     expect(again.nextStep).toBe("upgrade inspect");

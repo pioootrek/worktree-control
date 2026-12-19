@@ -26,7 +26,7 @@ export const CLI_HELP = [
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
   "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project, user-cleanup",
-  "  project            Registered projects: add <path>, list, remove <id>",
+  "  project            Registered projects: add <path>, remove <id>, godot-web <id>, rebuild-web <id>",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           Local operator, one exact run via the private admin socket: inspect <run-id>, stop <run-id> --reason TEXT [--wait-seconds N]",
   "  knowledge          Project knowledge operations and Hub imports",
@@ -66,6 +66,7 @@ export const CLI_HELP = [
   "Legacy token commands are removed: identity issue-agent-token, revoke-token, issue-runtime-credential and",
   "rotate-runtime-credential; use account token-issue and token-revoke (better-auth mode).",
   "See docs/authentication.md, \"Retire owner sessions\".",
+  "The legacy project list command is removed; use projects list.",
   "",
   "Guides: README.md and docs/ in the installed package.",
 ].join("\n");

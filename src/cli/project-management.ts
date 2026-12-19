@@ -109,41 +109,29 @@ export async function openProjectGateway(paths: AppPaths, locale: Locale): Promi
   }
 }
 
+/**
+ * The `project` actions the CLI parses. The legacy `list` is removed without an alias: the
+ * `projects list` read (project.list) replaces it.
+ */
+const PROJECT_ACTIONS: ReadonlySet<string> = new Set(["add", "godot-web", "rebuild-web", "remove"]);
+
+/**
+ * Refuses an unknown `project` action, including the removed `list`, with the project usage.
+ * The entry calls it before any path, handoff check, lock, store or controller request.
+ */
+export function assertProjectAction(args: readonly string[], locale: Locale): void {
+  if (!PROJECT_ACTIONS.has(args[0] ?? "")) throw new Error(translate(locale, "cli.project.commands"));
+}
+
 export async function runProjectCommand(
   args: string[],
   gateway: ProjectGateway,
   locale: Locale,
   dependencies: ProjectCommandDependencies = {},
 ): Promise<void> {
+  assertProjectAction(args, locale);
   const write = dependencies.write ?? ((line) => process.stdout.write(`${line}\n`));
   const action = args[0];
-  if (action === "list") {
-    const dashboard = await gateway.dashboard();
-    if (args.includes("--json")) {
-      write(JSON.stringify(dashboard.projects.map(({ project, runtime, reservation, discoveryError }) => ({
-        id: project.id,
-        name: project.name,
-        repositoryPath: project.repositoryPath,
-        port: project.port,
-        launchPreset: project.launchPreset,
-        selectedWorktreePath: project.selectedWorktreePath,
-        runtimePhase: project.launchPreset === "none" ? "no_server" : runtime.phase,
-        reservedBy: reservation?.owner ?? null,
-        discoveryError: discoveryError ?? null,
-      })), null, 2));
-      return;
-    }
-    if (dashboard.projects.length === 0) {
-      write(translate(locale, "cli.project.empty"));
-      return;
-    }
-    write(translate(locale, "cli.project.listHeader"));
-    for (const { project, runtime } of dashboard.projects) {
-      write([project.id, project.name, project.port, project.launchPreset, project.launchPreset === "none" ? "no_server" : runtime.phase, project.selectedWorktreePath ?? "-"].join("\t"));
-    }
-    return;
-  }
-
   if (action === "add") {
     const repositoryPath = positionalArgument(args, 1, ["--name", "--port", "--preset", "--godot-web-config"]);
     if (!repositoryPath) throw new Error(translate(locale, "cli.project.addUsage"));

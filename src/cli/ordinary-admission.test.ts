@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/released-schema";
+import { translate } from "../i18n/messages";
 import { bootstrapServiceInstallationToken } from "./first-run-token";
 
 /**
@@ -113,7 +114,11 @@ describe("the ordinary admission through the registered CLI", () => {
       ["identity", paths => ["identity", "create-knowledge-project", "--name", "Admission", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["knowledge execute-import", (paths, root) => { const plan = join(root, "plan.json"); writeFileSync(plan, "{}");
         return ["knowledge", "execute-import", "--plan-file", plan, "--target-id", "target", "--target-name", "Target", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]; }],
-      ["project list", paths => ["project", "list", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
+      // The project gateway (add, remove, godot-web, rebuild-web): with no live controller it takes the lock and opens
+      // the store, which refuses before the registration lookup. The removed `project list` never gets this far.
+      ["project remove", paths => ["project", "remove", "admission-fixture", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
+      // Its replacement read, lock-first like session describe: the offline store refuses before the read.
+      ["projects list", paths => ["projects", "list", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["doctor", paths => ["doctor", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["config mcp", paths => ["config", "mcp", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["remote-verification inspect", paths => ["remote-verification", "inspect", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
@@ -138,6 +143,13 @@ describe("the ordinary admission through the registered CLI", () => {
     expect(results.find(({ name }) => name === "start")!.result.stderr).not.toContain("deprecated");
     expect(await refused(port)).toBe(true);
   }, 90_000);
+
+  it("refuses the removed project list with the project usage before the store could answer upgrade_required", async () => {
+    const { root, paths } = installation(), before = state(root, paths);
+    const result = await cli(root, ["project", "list", "--json", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]);
+    expect(result).toEqual({ code: 1, stdout: "", stderr: `${translate("en", "cli.project.commands")}\n` });
+    expect(state(root, paths)).toEqual(before);
+  }, 30_000);
 
   it("refuses service install's pre-bootstrap before it issues a token", () => {
     const { root, paths } = installation(), before = state(root, paths), written: string[] = [];
