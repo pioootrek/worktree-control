@@ -652,4 +652,85 @@ describe("direct query refusal delivery (D3-1e)", () => {
       }
     });
   });
+
+  describe("a listener closed at revalidation: authority first", () => {
+    const closed = answer("unauthenticated", 401, "listener_closed", "reauthenticate");
+    const ineligible = answer("unavailable", 503, "release_not_eligible");
+    /** Direct `refuse`, `refuse` with a staged success, and a staged `refusal` with `refuse`. */
+    type Mode = "direct" | "stage" | "both";
+    const released = (fixture: ReturnType<typeof createWorld>, mode: Mode, flags: { eligible: boolean }) => {
+      const d = delivery(fixture, { eligible: () => flags.eligible });
+      const options = mode === "both" ? { ...d.options, refusal: d.refusal }
+        : mode === "stage" ? { ...d.options, async stage(value: unknown) { d.record("value")(value); d.hooks.during?.(); } } : d.options;
+      return { ...d, options };
+    };
+    /** Maintenance or shutdown: the listener boundary closes, and with `lose` the release policy's eligibility goes with it. */
+    const maintenance = (fixture: ReturnType<typeof createWorld>, flags: { eligible: boolean }, lose: boolean) => {
+      fixture.listenerOpen.value = false;
+      if (lose) flags.eligible = false;
+    };
+    const cases = (["direct", "stage", "both"] as const).flatMap(mode => [true, false].map(lose => [mode, lose] as const));
+
+    it.each(cases)("%s: a closed listener found by step 3 is returned when eligibility went with it (lost: %s)", async (mode, lose) => {
+      const { world: fixture, alice } = world();
+      const flags = { eligible: true };
+      const { operation, log: work } = worktrees(fixture, async () => maintenance(fixture, flags, lose));
+      const d = released(fixture, mode, flags);
+      const result = await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options);
+      if (mode === "both") {
+        // Staged, then reproduced by the same step: committed only while eligible.
+        expect(result).toEqual(lose ? { status: "refused", error: closed } : { status: "committed" });
+        expect(d.log).toEqual(lose ? [{ kind: "stage", value: closed, admitted: false }]
+          : [{ kind: "stage", value: closed, admitted: false }, { kind: "staged", value: closed, admitted: true }]);
+      } else {
+        expect(result).toEqual(lose ? { status: "refused", error: closed } : { status: "committed" });
+        expect(d.log).toEqual(lose ? [] : [{ kind: "refuse", value: closed, admitted: true }]);
+      }
+      expect(work).toMatchObject({ works: 1, projected: 0 });
+    });
+
+    it.each([true, false])("a closed listener found by the final phase after a staged success is returned when eligibility went with it (lost: %s)", async lose => {
+      const { world: fixture, alice } = world();
+      const flags = { eligible: true };
+      const { operation, log: work } = worktrees(fixture);
+      const d = released(fixture, "stage", flags);
+      d.hooks.during = () => maintenance(fixture, flags, lose);
+      const result = await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options);
+      expect(result).toEqual(lose ? { status: "refused", error: closed } : { status: "committed" });
+      expect(d.kinds()).toEqual(lose ? ["value"] : ["value", "refuse"]);
+      if (!lose) expect(d.log[1]).toEqual({ kind: "refuse", value: closed, admitted: true });
+      expect(work).toMatchObject({ works: 1, projected: 1 });
+    });
+
+    const origins = (["listener", "operation"] as const).flatMap(origin =>
+      (["direct", "both"] as const).flatMap(mode => [true, false].map(lose => [origin, mode, lose] as const)));
+    it.each(origins)("step 1 refused by the %s's listener_closed (%s, lost: %s): only the listener's survives lost eligibility", async (origin, mode, lose) => {
+      const { world: fixture, alice } = world();
+      const flags = { eligible: true };
+      const base = worktrees(fixture);
+      const work = base.log;
+      // The operation's own identical error: eligibility goes inside the plan that the delivery's last policy check
+      // follows (the first plan when direct, the reproducing plan when staged), and the listener stays open.
+      const operation: WorktreeQuery = origin === "listener" ? base.operation : {
+        ...base.operation,
+        plan: () => {
+          work.plans++;
+          if (lose && work.plans === (mode === "direct" ? 1 : 2)) flags.eligible = false;
+          throw new OperationError("unauthenticated", "listener_closed");
+        },
+      };
+      if (origin === "listener") maintenance(fixture, flags, lose);
+      const d = released(fixture, mode, flags);
+      const result = await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options);
+      if (lose) {
+        expect(result).toEqual({ status: "refused", error: origin === "listener" ? closed : ineligible });
+        expect(d.log).toEqual(mode === "direct" ? [] : [{ kind: "stage", value: closed, admitted: false }]);
+      } else {
+        expect(result).toEqual({ status: "committed" });
+        expect(d.log).toEqual(mode === "direct" ? [{ kind: "refuse", value: closed, admitted: true }]
+          : [{ kind: "stage", value: closed, admitted: false }, { kind: "staged", value: closed, admitted: true }]);
+      }
+      expect(work).toMatchObject({ plans: origin === "listener" ? 0 : mode === "direct" ? 1 : 2, works: 0 });
+    });
+  });
 });

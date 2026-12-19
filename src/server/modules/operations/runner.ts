@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
-import { currentAuthorityWithCredential, mintedListener, type AuthenticationContext, type CredentialRef, type CurrentAuthority } from "./authentication-context";
+import { currentAuthorityWithCredential, isListenerClosure, mintedListener, type AuthenticationContext, type CredentialRef, type CurrentAuthority } from "./authentication-context";
 import { decideWith } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
@@ -194,7 +194,10 @@ export interface ReadReleaseOptions<P> extends RunOptions {
    * a failed `stage` are only returned as `refused`, for the transport. With
    * `refuse` or `refusal`, an operation's refusal that would be staged or
    * written after `signal` aborted is returned as `unavailable`/
-   * `request_cancelled` instead, never with its own reason.
+   * `request_cancelled` instead, never with its own reason. A closed
+   * listener found by a phase's revalidation, when eligibility was lost with
+   * it (maintenance, shutdown), is returned as `listener_closed`: authority
+   * comes first, and the policy's `release_not_eligible` never replaces it.
    */
   refuse?(error: PublicOperationError): void;
 }
@@ -372,13 +375,32 @@ function refusalOf(value: unknown, expectedCanonical: string | undefined): Refus
   });
 }
 
+/** Every `release_not_eligible` a release policy threw, by identity: an operation's equal error is never in it. */
+const eligibilityLost = new WeakSet<object>();
+
+/**
+ * The answer when a release policy, checked again before a refusal is written
+ * or committed, threw `lost`. Authority first: when `error` is the closed
+ * listener that the phase's own revalidation found (the boundary's refusal,
+ * by identity) and the policy lost eligibility with it (maintenance and
+ * shutdown close both), that `listener_closed` stays the answer, returned for
+ * the transport. Otherwise the policy's refusal. Never throws.
+ */
+function afterPolicy(error: unknown, lost: unknown): unknown {
+  return isListenerClosure(error) && typeof lost === "object" && lost !== null && eligibilityLost.has(lost) ? error : lost;
+}
+
 /** The release policy of a request, checked at the start of an admitted phase (decision Y). */
 function releaseCheck(options: object, eligible: () => boolean, connected: () => boolean, deadline: number, signal: AbortSignal | undefined) {
   return (now: number) => {
     // Throwing predicates, like thenables and non-booleans, give no answer (decision W).
     let allowed = false;
     try { allowed = holds(Reflect.apply(eligible, options, [])); } catch { /* no answer */ }
-    if (!allowed) throw new OperationError("unavailable", "release_not_eligible");
+    if (!allowed) {
+      const lost = new OperationError("unavailable", "release_not_eligible");
+      eligibilityLost.add(lost);
+      throw lost;
+    }
     if (!Number.isFinite(now)) throw new OperationError("internal", "invalid_input");
     if (now >= deadline) throw new OperationError("unavailable", "release_timed_out", { retry: "retry" });
     let open = false;
@@ -1028,10 +1050,12 @@ export class OperationRunner {
    * once more after the match, whatever step refused: a refusal raised before
    * `reproduce` reached the policy (a revoked credential, a closed listener,
    * the account-mode gate in an earlier order) is never written to a caller
-   * who left, became ineligible or ran out of time while it was staged. Any
-   * other fresh answer commits nothing staged and goes to `refuseRead`
-   * (written by `refuse` when given, otherwise returned); a success is
-   * `conflict`/`release_payload_changed`. Never throws.
+   * who left, became ineligible or ran out of time while it was staged; a
+   * closed listener whose eligibility went with it is returned as
+   * `listener_closed` (`afterPolicy`). Any other fresh answer commits
+   * nothing staged and goes to `refuseRead` (written by `refuse` when given,
+   * otherwise returned); a success is `conflict`/`release_payload_changed`.
+   * Never throws.
    */
   private async releaseRefusal(refusal: RefusalRelease, delivery: ReadDelivery, error: PublicOperationError,
     reproduce: () => void): Promise<ReadReleaseResult> {
@@ -1048,7 +1072,7 @@ export class OperationRunner {
         if (!refused) return this.refuseRead(delivery, new OperationError("conflict", "release_payload_changed"));
         if (!operationRefusal(delivery, fresh) || canonicalJson(failure(fresh, null, signal)) !== expected) return this.refuseRead(delivery, fresh);
         // A clock without a finite answer is the deadline itself: eligibility first, then `release_timed_out`.
-        delivery.check(this.policyNow(deadline));
+        try { delivery.check(this.policyNow(deadline)); } catch (lost) { throw afterPolicy(fresh, lost); }
         return this.commitRelease(refusal, refusal.commit, error, delivery);
       }, { signal });
     } catch (thrown) {
@@ -1081,7 +1105,10 @@ export class OperationRunner {
    * the database admission, it is only returned. Otherwise a fresh release
    * policy (at the deadline when the clock gives no finite answer) and then
    * the deadline come before the call's one write; a refusal of either is
-   * returned instead. Must run inside an admitted phase. Never throws.
+   * returned instead, except that a closed listener this phase's
+   * revalidation found stays the returned answer when eligibility was lost
+   * with it (`afterPolicy`); it is still never written here. Must run inside
+   * an admitted phase. Never throws.
    */
   private refuseRead(delivery: ReadDelivery, error: unknown): ReadReleaseResult {
     const returned = (thrown: unknown): ReadReleaseResult => ({ status: "refused", error: failure(thrown, null, delivery.signal) });
@@ -1091,7 +1118,7 @@ export class OperationRunner {
       delivery.check(this.policyNow(delivery.deadline));
       return this.commitRelease(delivery.receiver, refuse, failure(error, null, delivery.signal), delivery);
     } catch (thrown) {
-      return returned(thrown);
+      return returned(afterPolicy(error, thrown));
     }
   }
 

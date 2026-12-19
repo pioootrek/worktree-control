@@ -454,8 +454,10 @@ describe("direct refusal delivery (D3-1e)", () => {
     const log: { kind: Kind; value: unknown; admitted: boolean }[] = [];
     const record = (kind: Kind) => (value: unknown) => { log.push({ kind, value, admitted: world.admission.admitted }); };
     const kinds = () => log.map(entry => entry.kind);
+    // Typed for the released value, so each call's options infer `Value`.
+    const commit: (value: Value) => void = record("commit");
     return {
-      log, kinds, commit: record("commit"), refuse: record("refuse"),
+      log, kinds, commit, refuse: record("refuse"),
       refusal: (during: () => void = () => undefined) => ({ async stage(error: unknown) { record("stage")(error); during(); }, commit: record("staged") }),
     };
   }
@@ -837,6 +839,114 @@ describe("direct refusal delivery (D3-1e)", () => {
         expect(f.reads.count).toBe(1);
         expect(f.world.admission.events.length - before).toBe(1);
       }
+    });
+  });
+
+  describe("a listener closed at revalidation: authority first", () => {
+    const closed = publicError("unauthenticated", 401, "listener_closed", "reauthenticate");
+    const ineligible = publicError("unavailable", 503, "release_not_eligible");
+    /** Maintenance or shutdown: the listener boundary closes, and with `lose` the release policy's eligibility goes with it. */
+    const maintenance = (f: ReturnType<typeof projectFixture>, flags: { eligible: boolean }, lose: boolean) => {
+      f.world.listenerOpen.value = false;
+      if (lose) flags.eligible = false;
+    };
+
+    it.each([true, false])("direct: the read's closed listener is returned when eligibility went with it, written otherwise (lost: %s)", async lose => {
+      for (const raw of [project, {}]) {
+        // A parsed read refuses in its own phase; an input refusal (`{}`) gets one fresh phase whose revalidation answers first.
+        const f = projectFixture(), w = writes(f.world), flags = { eligible: true };
+        maintenance(f, flags, lose);
+        const result = await f.runner.readRelease(f.read, f.alice.context, raw, options(w.commit, { eligible: () => flags.eligible, refuse: w.refuse }));
+        if (lose) {
+          expect(result, JSON.stringify(raw)).toEqual({ status: "refused", error: closed });
+          expect(w.log).toEqual([]);
+        } else {
+          expect(result, JSON.stringify(raw)).toEqual({ status: "committed" });
+          expect(w.log).toEqual([{ kind: "refuse", value: closed, admitted: true }]);
+        }
+        expect(f.reads.count).toBe(0);
+      }
+    });
+
+    it.each([true, false])("a validated buffered payload: the closed listener is returned when eligibility went with it, written otherwise (lost: %s)", async lose => {
+      const f = projectFixture();
+      const earlier = await f.runner.run(f.read, f.alice.context, project);
+      if (!earlier.ok) throw new Error("fixture read failed");
+      const w = writes(f.world), flags = { eligible: true };
+      maintenance(f, flags, lose);
+      const result = await f.runner.readRelease(f.read, f.alice.context, project,
+        options(w.commit, { eligible: () => flags.eligible, expectedCanonical: canonicalJson(earlier.value), refuse: w.refuse }));
+      expect(result).toEqual(lose ? { status: "refused", error: closed } : { status: "committed" });
+      expect(w.log).toEqual(lose ? [] : [{ kind: "refuse", value: closed, admitted: true }]);
+      expect(f.reads.count).toBe(1);
+    });
+
+    it.each([
+      ["both", true], ["both", false], ["buffered", true], ["buffered", false],
+    ] as const)("%s: a staged denial that the fresh phase answers with the closed listener commits nothing staged (lost: %s)", async (mode, lose) => {
+      const f = projectFixture(), w = writes(f.world), flags = { eligible: true };
+      const result = await f.runner.readRelease(f.read, f.bob.context, project, options(w.commit, {
+        eligible: () => flags.eligible, ...(mode === "both" ? { refuse: w.refuse } : {}), refusal: w.refusal(() => maintenance(f, flags, lose)),
+      }));
+      if (mode === "both" && !lose) {
+        expect(result).toEqual({ status: "committed" });
+        expect(w.log).toEqual([{ kind: "stage", value: notFound, admitted: false }, { kind: "refuse", value: closed, admitted: true }]);
+      } else {
+        expect(result).toEqual({ status: "refused", error: closed });
+        expect(w.kinds()).toEqual(["stage"]);
+      }
+      expect(f.reads.count).toBe(0);
+    });
+
+    it.each([true, false])("buffered: a staged closed listener reproduced while eligibility went with it is returned, never committed (lost: %s)", async lose => {
+      const f = projectFixture(), w = writes(f.world), flags = { eligible: true };
+      f.world.listenerOpen.value = false;
+      const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+        eligible: () => flags.eligible, refuse: w.refuse, refusal: w.refusal(() => { if (lose) flags.eligible = false; }),
+      }));
+      if (lose) {
+        expect(result).toEqual({ status: "refused", error: closed });
+        expect(w.log).toEqual([{ kind: "stage", value: closed, admitted: false }]);
+      } else {
+        expect(result).toEqual({ status: "committed" });
+        expect(w.log).toEqual([{ kind: "stage", value: closed, admitted: false }, { kind: "staged", value: closed, admitted: true }]);
+      }
+    });
+
+    it.each([
+      ["direct", true], ["direct", false], ["buffered", true], ["buffered", false],
+    ] as const)("%s: the read's own identical listener_closed is the operation's, so lost eligibility answers with the policy (lost: %s)", async (mode, lose) => {
+      const f = projectFixture(), w = writes(f.world), flags = { eligible: true };
+      // Eligibility goes inside the read that the delivery's last policy check follows: the first read when direct,
+      // the reproducing read when buffered. The listener stays open: only the operation says `listener_closed`.
+      f.read.read = () => {
+        f.reads.count++;
+        if (lose && f.reads.count === (mode === "direct" ? 1 : 2)) flags.eligible = false;
+        throw new OperationError("unauthenticated", "listener_closed");
+      };
+      const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+        eligible: () => flags.eligible, refuse: w.refuse, ...(mode === "buffered" ? { refusal: w.refusal() } : {}),
+      }));
+      if (lose) {
+        expect(result).toEqual({ status: "refused", error: ineligible });
+        expect(w.kinds()).toEqual(mode === "direct" ? [] : ["stage"]);
+      } else {
+        expect(result).toEqual({ status: "committed" });
+        expect(w.log).toEqual(mode === "direct" ? [{ kind: "refuse", value: closed, admitted: true }]
+          : [{ kind: "stage", value: closed, admitted: false }, { kind: "staged", value: closed, admitted: true }]);
+      }
+      expect(f.reads.count).toBe(mode === "direct" ? 1 : 2);
+    });
+
+    it.each(["connection", "deadline"] as const)("keeps the policy's answer when the closed listener came with a lost %s, not eligibility", async change => {
+      const f = projectFixture(), w = writes(f.world);
+      f.world.listenerOpen.value = false;
+      const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+        ...(change === "connection" ? { connected: () => false } : { deadline: f.world.clock.now }), refuse: w.refuse,
+      }));
+      expect(result).toEqual({ status: "refused", error: change === "connection"
+        ? publicError("unavailable", 503, "request_cancelled", "retry") : publicError("unavailable", 503, "release_timed_out", "retry") });
+      expect(w.log).toEqual([]);
     });
   });
 });
