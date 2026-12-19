@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
 const projectId = "navigation-project";
@@ -28,12 +28,11 @@ const threadRelations = [
   ...Array.from({length:24},(_,index)=>relation(`thread-extra-${index}`,"relates_to","thread",threadId,"task",taskId,{kind:"task",id:taskId,title:index===23?"Last relation page":"Route this work",status:"open"})),
 ];
 
+// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
 async function mountNavigation(page: Page) {
-  await page.addInitScript(() => sessionStorage.setItem("worktree-control-knowledge-token", "navigation-fixture"));
   const data = dashboardFixture(); data.projects = [];
   const calls: Array<{ operation: string; input: Record<string, unknown> }> = [];
-  const fixture = await mountDashboard(page, data);
-  await page.route("**/api/identity", route => route.fulfill({ json: { principal: { id: "owner", kind: "owner" }, credential: { kind: "owner_session" } } }));
+  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
   await page.route("**/api/knowledge", route => {
     const request = route.request().postDataJSON() as { operation: string; input: Record<string, unknown> };
     calls.push(request);

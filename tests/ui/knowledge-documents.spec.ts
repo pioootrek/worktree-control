@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { openPreferences } from "./shell-actions";
 
 const project = { id: "knowledge-only", name: "Knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -21,10 +21,10 @@ const files = [
   { id: "huge", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "huge.md", relativePath: "notes/huge.md", mediaType: "text/markdown", size: 256 * 1024 + 1, sha256: "t", createdBy: "owner", createdAt: "2026-01-01" },
 ];
 
+// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
 async function mountDocuments(page: Page) {
-  await page.addInitScript(() => sessionStorage.setItem("worktree-control-knowledge-token", "knowledge-fixture"));
   const data = dashboardFixture(); data.projects = [];
-  const fixture = await mountDashboard(page, data);
+  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
   const requests: Array<{ operation: string; input: Record<string, unknown>; token: string }> = [];
   let denied = false;
   let denyListing = false;
@@ -32,7 +32,6 @@ async function mountDocuments(page: Page) {
   let listingGate: Promise<void> | null = null;
   let completedListings = 0;
   let pendingListings = 0;
-  await page.route("**/api/identity", route => route.fulfill({ json: { principal: { id: "owner", kind: "owner" }, credential: { kind: "owner_session" } } }));
   await page.route("**/api/knowledge", async route => {
     const { operation, input } = route.request().postDataJSON();
     requests.push({ operation, input, token: route.request().headers().authorization ?? "" });
@@ -147,17 +146,23 @@ test("invalid text and oversized documents offer download without fetching overs
   expect(fixture.errors).toEqual([]);
 });
 
-test("signing out clears an open document before a different credential can read it", async ({ page }) => {
+test("signing out clears an open document before the next session can read it", async ({ page }) => {
   const fixture = await mountDocuments(page);
   await page.getByRole("link", { name: "Open: implementation-plan.md" }).click();
   await expect(page.getByRole("heading", { name: "Storage plan" })).toBeVisible();
+  const reads = fixture.requests.filter(call => call.operation === "attachment").length;
   await openPreferences(page);
-  await page.getByRole("menuitem", { name: "Disconnect Knowledge access", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Storage plan" })).toHaveCount(0);
   fixture.deny(true);
-  await page.getByLabel("Knowledge credential", { exact: true }).fill("second-credential");
-  await page.getByRole("button", { name: "Sign in to knowledge", exact: true }).click();
+  await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  // The next session reopens the note, asks for the document again and is refused; nothing of the earlier read reappears.
+  await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
+  await expect.poll(() => fixture.requests.filter(call => call.operation === "attachment").length).toBeGreaterThan(reads);
   await expect(page.getByRole("heading", { name: "Storage plan" })).toHaveCount(0);
+  expect(fixture.requests.every(call => call.token === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toBe(true);
   expect(fixture.errors).toEqual([]);
 });
 
