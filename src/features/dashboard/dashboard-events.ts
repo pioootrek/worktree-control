@@ -5,7 +5,15 @@ const STABLE_CONNECTION_MS = 30_000;
 type EventHandler = (type: string, data: string) => void;
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
-export async function consumeDashboardEvents(body: ReadableStream<Uint8Array>, onEvent: EventHandler): Promise<void> {
+/**
+ * Reads server-sent events from `body`. Once `signal` aborts, no further event is
+ * delivered and the reader is cancelled, even when the body itself ignores the abort.
+ */
+export async function consumeDashboardEvents(
+  body: ReadableStream<Uint8Array>,
+  onEvent: EventHandler,
+  signal?: AbortSignal,
+): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -15,7 +23,7 @@ export async function consumeDashboardEvents(body: ReadableStream<Uint8Array>, o
 
   const acceptLine = (line: string) => {
     if (line === "") {
-      if (dataLines.length) onEvent(eventType, dataLines.join("\n"));
+      if (dataLines.length && !signal?.aborted) onEvent(eventType, dataLines.join("\n"));
       eventType = "message";
       dataLines = [];
       eventBytes = 0;
@@ -31,12 +39,21 @@ export async function consumeDashboardEvents(body: ReadableStream<Uint8Array>, o
     if (eventBytes > MAX_EVENT_BYTES) throw new Error("Dashboard event exceeded the size limit.");
   };
 
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => undefined);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
     while (true) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) break;
       buffer += decoder.decode(value, { stream: !done });
       let newline = buffer.indexOf("\n");
-      while (newline !== -1) {
+      while (newline !== -1 && !signal?.aborted) {
         const line = buffer.slice(0, newline).replace(/\r$/, "");
         buffer = buffer.slice(newline + 1);
         acceptLine(line);
@@ -49,8 +66,14 @@ export async function consumeDashboardEvents(body: ReadableStream<Uint8Array>, o
     await reader.cancel(error).catch(() => undefined);
     throw error;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
+}
+
+/** Releases a body this client will not read, without waiting for its source to acknowledge. */
+function releaseBody(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
 }
 
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
@@ -73,7 +96,10 @@ export function connectDashboardEvents(options: {
   knowledgeToken?: string;
   onEvent: EventHandler;
   onError: () => void;
-  /** A rejected credential cannot recover by retrying; the stream stops and reports it once. */
+  /**
+   * A rejected credential cannot recover by retrying; the stream stops and reports it once.
+   * No callback runs after `close()`, including for a response or frame that arrives later.
+   */
   onUnauthorized?: () => void;
   fetcher?: Fetcher;
   retryDelayMs?: number;
@@ -97,9 +123,16 @@ export function connectDashboardEvents(options: {
           },
           signal: controller.signal,
         });
+        // A fetcher may resolve after close() although the request was aborted.
+        if (closed) {
+          releaseBody(response);
+          return;
+        }
         if (response.status === 401 && options.onUnauthorized) {
-          await response.body?.cancel();
+          // The status decides; a slow body cancellation must not delay the report
+          // or let it arrive after close().
           closed = true;
+          releaseBody(response);
           options.onUnauthorized();
           return;
         }
@@ -114,8 +147,8 @@ export function connectDashboardEvents(options: {
         if (!response.body) throw new Error("Dashboard event stream returned no body.");
         connectedAt = Date.now();
         await consumeDashboardEvents(response.body, (type, data) => {
-          options.onEvent(type, data);
-        });
+          if (!closed) options.onEvent(type, data);
+        }, controller.signal);
         if (!closed) options.onError();
       } catch {
         if (closed || controller.signal.aborted) return;
