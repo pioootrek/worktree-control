@@ -148,7 +148,9 @@ and 10 in the then-unmounted module, as recorded in the `Status` column and
 described in [the authorization contract](authorization-contract.md#contract-extensions-of-slice-4).
 Mounted `session.describe` and the project reads now use the read runner, listener
 boundaries and SQLite adapters, and `project.worktrees` uses the query extension.
-The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1) covers unmounted session operations. Transport bindings follow separately.
+The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1)
+covers the session store and operations. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+mounts them on the API, online unix socket and MCP listener.
 
 | # | Extension | Marker in `Needs` | What it adds | Status |
 | --- | --- | --- | --- | --- |
@@ -1688,7 +1690,8 @@ No listener, schema step, credential usage writer or legacy command change is ad
 
 D1a-7b mounts the D1a-7a request-scoped MCP adapter for `/mcp/operations`.
 Each POST authenticates through `mint("mcp", ...)` and owns a fresh stateless SDK
-server/transport pair. Its only descriptor is `session_describe`. SDK JSON is
+server/transport pair. The original D1a-7b adapter exposed only
+`session_describe`. SDK JSON is
 bounded and buffered before a final admitted recomputation and synchronous Node
 write; request capacity spans response completion and work settlement. The
 [module import guard and request model](authorization-contract.md#mounted-mcp-boundary-d1a-7b)

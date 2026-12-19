@@ -7,12 +7,15 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains eighteen operations.
+**Unreleased breaking change.** The registry contains 21 operations.
 The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
-[agent token operations](#agent-tokens-d3-1c) and two operations for
-[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d).
+[agent token operations](#agent-tokens-d3-1c), two operations for
+[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
+and three [coordination operations](#coordination-authority-d1c-1).
+The last three serve the API, the online unix socket and MCP protocol
+messages. The MCP catalogue still contains 18 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
