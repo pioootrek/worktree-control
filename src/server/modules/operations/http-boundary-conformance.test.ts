@@ -1713,8 +1713,34 @@ describe("MCP listener boundary conformance", () => {
     if (f.built.supported) expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(f.built.registry.idsOn("mcp"));
     const calls = mint.mock.calls.length;
     const legacy = await f.client(true, mode === "legacy" ? "synthetic-mcp-secret" : mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
-    expect((await legacy.listTools()).tools.map(tool => tool.name)).toContain(mode === "better-auth" ? "get_identity" : "list_projects");
+    const legacyTools = (await legacy.listTools()).tools.map(tool => tool.name);
+    // Legacy authentication is unchanged: the better-auth agent reaches its Knowledge tools, every other mode the installation runtime tools.
+    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_create_task" : "wait_for_status_change");
+    // D3-1e: the identity and project reads left /mcp in every mode, with no alias; their replacements live on /mcp/operations only.
+    for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) {
+      expect(legacyTools).not.toContain(name);
+      expect(await legacy.callTool({ name, arguments: {} })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
+    const retiredUris = ["worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
+    if (mode === "better-auth") {
+      // An agent principal registers no legacy resource at all.
+      await expect(legacy.listResources()).rejects.toMatchObject({ code: -32601 });
+      for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
+    } else {
+      expect((await legacy.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+      expect((await legacy.listResourceTemplates()).resourceTemplates).toEqual([]);
+      for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+    }
     expect(mint).toHaveBeenCalledTimes(calls);
+    if (mode === "token") {
+      // A token-mode `wts_` agent credential is refused on /mcp/operations without any legacy verifier or usage write,
+      // so a scoped agent that lost the legacy reads has no replacement there.
+      for (const secret of [f.agent, f.unknownMachine]) {
+        const reply = await f.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(mcpList) }).reply;
+        expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("credential_not_accepted_here"));
+      }
+      expect(f.authenticate).not.toHaveBeenCalledWith(f.agent);
+    }
   });
 
   it.each(["open", "token", "better-auth"])("%s SDK sequential initialize/list/call has no session authority", async mode => {

@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { admitNowOrLater, admissionOf, databaseAdmissionFailure } from "../../database-admission";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ErrorCode, McpError, isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
@@ -120,7 +120,9 @@ export class McpRuntime {
   constructor(
     private readonly service: ControlService,
     private readonly diagnostic: (message: string, details?: Record<string, unknown>) => void = () => undefined,
-    private readonly identity?: Pick<IdentityService, "describeIdentity">,
+    // Unread since get_identity left the legacy surface (D3-1e). The slot keeps
+    // the composition caller's positional arguments until that caller changes.
+    _identity?: Pick<IdentityService, "describeIdentity">,
     private readonly diagnostics = new McpDiagnostics(),
     private readonly governor = new McpSessionGovernor(),
     private readonly devVault?: DevVaultOperations,
@@ -448,13 +450,6 @@ export class McpRuntime {
       registerKnowledgeTools(server, this.service, actor);
       registerDevVaultTools(server, this.devVault, actor);
       registerRemoteVerificationTools(server, this.service, actor);
-      server.registerTool("get_identity", {
-        description: "Read the authenticated principal, credential metadata, and active knowledge grants.",
-        annotations: { readOnlyHint: true, idempotentHint: true },
-      }, async () => {
-        if (!this.identity) throw new Error("Scoped identity authentication is unavailable.");
-        return jsonContent(this.identity.describeIdentity(actor));
-      });
       // Scoped credentials stop here; the installation authority also controls the runtime.
       if (session.authentication.kind === "principal") {
         if (actor.principalKind === "agent" && this.service.scopedRuntimeEnabled?.()) {
@@ -475,24 +470,11 @@ export class McpRuntime {
       const claim = [...session.claims.values()].find((candidate) => candidate.projectId === projectId);
       return { owner: owner(), leaseToken: claim?.token };
     };
-    const projectList = async () => (await english(() => this.service.projectSummaries())).map(({ project, runtime, reservation }) => ({
-      id: project.id,
-      name: project.name,
-      port: project.port,
-      runtime: runtime.phase,
-      worktreePath: runtime.worktreePath ?? project.selectedWorktreePath,
-      resources: runtime.resources,
-      reservation,
-    }));
 
     // Resource URIs are a stable client contract like tool names, so they keep the
-    // `worktree-switcher://` scheme from before the product rename.
-    server.registerResource(
-      "projects",
-      "worktree-switcher://projects",
-      { description: "Registered projects and their current runtime placement", mimeType: "application/json" },
-      async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await projectList(), null, 2) }] }),
-    );
+    // `worktree-switcher://` scheme from before the product rename. The project
+    // list, status and worktree views moved to the project family on
+    // /mcp/operations (D3-1e); only the capacity and queue views stay here.
     server.registerResource(
       "server-capacity",
       "worktree-switcher://capacity",
@@ -505,41 +487,6 @@ export class McpRuntime {
       { description: "Global test queue limit and current usage", mimeType: "application/json" },
       async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await english(() => this.service.testQueueStatus()), null, 2) }] }),
     );
-    server.registerResource(
-      "project-status",
-      new ResourceTemplate("worktree-switcher://projects/{projectId}/status", {
-        list: async () => ({ resources: (await projectList()).map((project) => ({
-          uri: `worktree-switcher://projects/${project.id}/status`,
-          name: `${project.name} status`,
-          mimeType: "application/json",
-        })) }),
-      }),
-      { description: "Runtime, reservation, and worktree status for one project", mimeType: "application/json" },
-      async (uri, variables) => {
-        const snapshot = await english(() => this.service.projectSnapshot(String(variables.projectId)));
-        return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(agentSnapshot(snapshot), null, 2) }] };
-      },
-    );
-    server.registerResource(
-      "project-worktrees",
-      new ResourceTemplate("worktree-switcher://projects/{projectId}/worktrees", {
-        list: async () => ({ resources: (await projectList()).map((project) => ({
-          uri: `worktree-switcher://projects/${project.id}/worktrees`,
-          name: `${project.name} worktrees`,
-          mimeType: "application/json",
-        })) }),
-      }),
-      { description: "Discovered Git worktrees for one project", mimeType: "application/json" },
-      async (uri, variables) => {
-        const snapshot = await english(() => this.service.projectSnapshot(String(variables.projectId)));
-        return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(snapshot.worktrees, null, 2) }] };
-      },
-    );
-
-    server.registerTool("list_projects", {
-      description: "List registered projects with their runtime placement and active reservation.",
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async () => jsonContent(await projectList()));
 
     server.registerTool("get_server_capacity", {
       description: "Read the global managed-server limit, current usage, available slots, and slot holders.",
@@ -550,18 +497,6 @@ export class McpRuntime {
       description: "Read the global parallel-test limit and current running and queued counts.",
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => jsonContent(await english(() => this.service.testQueueStatus())));
-
-    server.registerTool("get_project_status", {
-      description: "Read the full runtime, reservation, and selected-worktree status of one project.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent(agentSnapshot(await english(() => this.service.projectSnapshot(projectId)))));
-
-    server.registerTool("get_project_status_compact", {
-      description: "Read cheap bounded project placement, ownership, runtime, and capacity status without discovery or histories.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent(await english(() => this.service.compactProjectStatus(projectId, owner()))));
 
     server.registerTool("get_runtime_logs", {
       description: "Read a bounded tail of the managed runtime's in-memory logs.",
@@ -574,12 +509,6 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid() },
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).storage));
-
-    server.registerTool("list_worktrees", {
-      description: "List Git worktrees discovered for one registered project.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).worktrees));
 
     server.registerTool("list_test_presets", {
       description: "List safe test and verification presets discovered in each worktree of one project.",

@@ -38,6 +38,9 @@ import { TestJobManager } from "./test-job-manager";
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 const configurationActions: RuntimeAction[] = [...all, "profiles:select", "config:write"];
 const SENTINEL = "PRIVATE-ENV-LOG-ERROR-DETAIL";
+/** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
+const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+const METHOD_NOT_FOUND = -32601;
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
@@ -142,6 +145,21 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     for (const secret of [SENTINEL, "PRIVATE_API_KEY", "PRIVATE_STAGE_KEY", "agent:mcp:", ...issued.map(entry => entry.token)]) expect(output).not.toContain(secret);
     return { error: result.isError === true, output, value: result.isError ? undefined : JSON.parse(output) };
   };
+  // A cursor no envelope carries: the wait answers at once with the current authorized compact status
+  // (value.result.status), or with the same refusal for a foreign and a missing project.
+  const status = (client: Client, projectId: string) => call(client, "wait_for_status_change", { projectId, cursor: "unobserved", timeoutMs: 1 });
+  /** Each retired read is an unknown tool; without a resource-bearing action the resource methods do not exist. */
+  const expectRetiredReadsAbsent = async (client: Client, projectIds: string[]) => {
+    const names = (await client.listTools()).tools.map(tool => tool.name);
+    for (const name of RETIRED_TOOLS) {
+      expect(names).not.toContain(name);
+      expect(await call(client, name, { projectId: projectIds[0] })).toEqual({ error: true, output: `MCP error -32602: Tool ${name} not found`, value: undefined });
+    }
+    const uris = ["worktree-switcher://projects", ...projectIds.flatMap(id => [`worktree-switcher://projects/${id}/status`, `worktree-switcher://projects/${id}/worktrees`])];
+    await expect(client.listResources()).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
+    await expect(client.listResourceTemplates()).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
+    for (const uri of uris) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
+  };
   const claim = (client: Client, index = 0, extra: Record<string, unknown> = {}) => call(client, "claim_project", {
     projectId: projects[index].id, worktreePath: projects[index].repositoryPath, reason: "transport verification", idempotencyKey: randomUUID(), ttlSeconds: 120, ...extra,
   });
@@ -155,7 +173,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     try { return db.prepare("SELECT actor, event_type, details_json FROM audit_events WHERE event_type LIKE 'configuration.%' ORDER BY id").all() as Array<{ actor: string; event_type: string; details_json: string }>; }
     finally { db.close(); }
   };
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, claim, base, mcp, configurationClient, audits };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, expectRetiredReadsAbsent, claim, base, mcp, configurationClient, audits };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -237,60 +255,68 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     // 512 sequential calls: 5.5 s median, 16.6 s maximum in 66 passing CI runs, and two timeouts at 20 s on slow runners.
   }, 60_000);
 
-  it("filters two credentials across discovery/status/worktrees and exposes no privileged runtime capabilities", async () => {
+  it("filters two credentials across status and worktree discovery and exposes no privileged runtime capabilities or retired reads", async () => {
     const f = await fixture();
+    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     for (const index of [0, 1]) {
       const client = f.clients[index], project = f.projects[index], foreign = f.projects[1 - index];
-      const listed = await f.call(client, "list_projects");
-      expect(listed.value).toEqual([{ id: project.id, name: project.name, port: project.port, actions: all, phase: "stopped", worktreePath: null, claim: "none" }]);
-      const status = await f.call(client, "get_project_status", { projectId: project.id });
-      const trees = await f.call(client, "list_worktrees", { projectId: project.id });
-      expect(status.value).toMatchObject({ id: project.id, phase: "stopped", ownClaim: null });
-      expect(trees.value).toEqual([{ path: project.repositoryPath, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false }]);
-      for (const result of [listed, status, trees]) {
-        for (const forbidden of [foreign.id, foreign.name, SENTINEL, "PRIVATE_API_KEY", "pnpm", "environment", "logs", "capacity", "tls", f.issued[index].token]) expect(result.output).not.toContain(forbidden);
-      }
+      // The effective scope and safe view the retired list, status and identity reads returned: own project only.
+      const own = await f.status(client, project.id);
+      expect(own.value).toMatchObject({ changed: true, result: { status: {
+        id: project.id, name: project.name, port: project.port, actions: all, phase: "stopped", worktreePath: null, claim: "none",
+        selectedWorktreePath: null, startedAt: null, managedServer: true, ownClaim: null,
+      } } });
+      for (const forbidden of [foreign.id, foreign.name, SENTINEL, "PRIVATE_API_KEY", "pnpm", "environment", "logs", "capacity", "tls", f.issued[index].token]) expect(own.output).not.toContain(forbidden);
       f.git.list.mockClear();
-      for (const name of ["get_project_status", "list_worktrees"]) {
-        const denied = await f.call(client, name, { projectId: foreign.id });
-        const missing = await f.call(client, name, { projectId: randomUUID() });
-        expect(denied).toEqual(missing);
-        expect(denied.error).toBe(true);
-      }
+      // Foreign and missing projects are indistinguishable, and refused before any discovery.
+      const denied = await f.status(client, foreign.id), missing = await f.status(client, randomUUID());
+      expect(denied).toEqual(missing);
+      expect(denied.output).toMatch(/^project_access_denied:/);
+      const deniedClaim = await f.claim(client, 1 - index, { idempotencyKey: "foreign" });
+      const missingClaim = await f.call(client, "claim_project", { projectId: randomUUID(), worktreePath: foreign.repositoryPath, reason: "transport verification", idempotencyKey: "missing", ttlSeconds: 120 });
+      expect(deniedClaim).toEqual(missingClaim);
+      expect(deniedClaim.output).toMatch(/^project_access_denied:/);
       expect(f.git.list).not.toHaveBeenCalled();
+      // Worktree discovery under the credential's own scope: a discovered path is claimable, an undiscovered one is not.
+      expect((await f.claim(client, index, { worktreePath: `${project.repositoryPath}-undiscovered` })).output).toMatch(/^worktree_unavailable:/);
+      const discovered = await f.claim(client, index);
+      expect(discovered.value).toMatchObject({ projectId: project.id, worktreePath: project.repositoryPath, startRequested: false, leaseHeld: true });
+      expect(f.git.list).toHaveBeenCalledWith(project.repositoryPath);
+      expect(f.git.list).not.toHaveBeenCalledWith(foreign.repositoryPath);
+      expect((await f.call(client, "release_project_claim", { projectId: project.id, reservationId: discovered.value.reservationId })).value).toMatchObject({ released: true });
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toEqual(expect.arrayContaining(["get_identity", "claim_project", "start_project", "restart_project", "stop_project"]));
-      expect(names).toEqual(expect.arrayContaining(["get_project_status_compact", "wait_for_status_change"]));
+      expect(names).toEqual(expect.arrayContaining(["claim_project", "start_project", "restart_project", "stop_project", "wait_for_status_change"]));
       for (const name of ["get_runtime_logs", "get_server_capacity", "set_project_environment", "save_environment_profile", "issue_runtime_credential", "set_runtime_delegation"]) expect(names).not.toContain(name);
-      const resources = await client.listResources();
-      expect(resources.resources.map(resource => resource.uri).sort()).toEqual([
-        "worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`,
-      ].sort());
-      for (const resource of resources.resources) {
-        const result = JSON.stringify(await client.readResource({ uri: resource.uri }));
-        for (const forbidden of [foreign.id, foreign.name, SENTINEL, "PRIVATE_API_KEY", "pnpm", "environment", "logs", "capacity", "tls"]) expect(result).not.toContain(forbidden);
-      }
-      for (const kind of ["status", "worktrees"]) {
-        const denied = await client.readResource({ uri: `worktree-switcher://projects/${foreign.id}/${kind}` }).catch(error => error);
-        const missing = await client.readResource({ uri: `worktree-switcher://projects/${randomUUID()}/${kind}` }).catch(error => error);
-        expect(denied.message).toContain("project_access_denied");
-        expect(denied.message).toBe(missing.message);
-      }
-      for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue"]) await expect(client.readResource({ uri })).rejects.toThrow();
+      await f.expectRetiredReadsAbsent(client, [project.id, foreign.id, randomUUID()]);
+      for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue"]) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
       for (const path of ["/api/projects", `/api/projects/${project.id}/worktrees`, `/api/projects/${project.id}/start`]) {
         const response = await fetch(`${f.base}${path}`, { headers: { Authorization: `Bearer ${f.issued[index].token}` } });
         expect(response.status).toBe(401);
         expect(await response.text()).not.toContain(project.id);
       }
-      expect((await f.call(client, "get_identity")).value.runtimeAccess).toEqual([{ projectId: project.id, actions: all, expiresAt: null }]);
+      // After every refusal the stored scope still authorizes exactly as before.
+      expect((await f.status(client, project.id)).value.result.status.actions).toEqual(all);
     }
+    // capacity:read keeps the two aggregate resources: the retired project URIs are unknown resources there, with no template.
+    f.grant(0, [...all, "capacity:read"], undefined, 1);
+    const aggregate = await f.connect(f.issue(0, [...all, "capacity:read"]).token);
+    expect((await aggregate.listResources()).resources.map(resource => resource.uri).sort()).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+    expect((await aggregate.listResourceTemplates()).resourceTemplates).toEqual([]);
+    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${f.projects[0].id}/status`, `worktree-switcher://projects/${f.projects[0].id}/worktrees`]) {
+      await expect(aggregate.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+    }
+    for (const name of RETIRED_TOOLS) expect((await f.call(aggregate, name, { projectId: f.projects[0].id })).output).toBe(`MCP error -32602: Tool ${name} not found`);
+    expect(describeIdentity).not.toHaveBeenCalled();
     expect(f.processes.start).not.toHaveBeenCalled();
+    expect(f.store.getActiveReservation(f.projects[0].id)).toBeNull();
+    expect(f.store.getActiveReservation(f.projects[1].id)).toBeNull();
   });
 
-  it("delivers only authorized compact changes over MCP, then denies revoked waits and resource discovery", async () => {
+  it("delivers only authorized compact changes over MCP, then denies revoked waits and fresh reads", async () => {
     const f = await fixture();
     const client = f.clients[0], projectId = f.projects[0].id;
-    const current = (await f.call(client, "get_project_status_compact", { projectId })).value;
+    const current = (await f.status(client, projectId)).value;
+    expect(current).toMatchObject({ changed: true, result: { status: { id: projectId, phase: "stopped" } } });
     const waitInput = { projectId, cursor: current.cursor, timeoutMs: 3000 };
     const waiting = f.call(client, "wait_for_status_change", waitInput);
     await vi.waitFor(() => expect(f.service.statusWaitDiagnostics().waiters).toBe(1));
@@ -303,20 +329,25 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
     expect((await denied).output).toMatch(/^project_access_denied:/);
     expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
-    expect((await client.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://projects"]);
-    await expect(client.readResource({ uri: `worktree-switcher://projects/${projectId}/status` })).rejects.toThrow("project_access_denied");
+    // A fresh read after the revocation is refused at once; no resource view exists to discover instead.
+    expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
+    await f.expectRetiredReadsAbsent(client, [projectId]);
     expect(f.git.list).not.toHaveBeenCalled();
     expect((await f.call(client, "wait_for_status_change", { ...waitInput, runId: randomUUID() })).error).toBe(true);
   });
 
-  it("rechecks worktree resource authority after asynchronous discovery", async () => {
+  it("rechecks authority after asynchronous worktree discovery", async () => {
     const f = await fixture();
     const projectId = f.projects[0].id;
     f.git.list.mockImplementationOnce(async () => {
       f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
       return f.worktrees.get(f.projects[0].repositoryPath)!;
     });
-    await expect(f.clients[0].readResource({ uri: `worktree-switcher://projects/${projectId}/worktrees` })).rejects.toThrow("project_access_denied");
+    // The claim discovers worktrees, then rechecks: the revocation during discovery refuses it and stores nothing.
+    expect((await f.claim(f.clients[0])).output).toMatch(/^project_access_denied:/);
+    expect(f.git.list).toHaveBeenCalledOnce();
+    expect(f.store.getActiveReservation(projectId)).toBeNull();
+    expect(f.processes.start).not.toHaveBeenCalled();
   });
 
   it("refuses removed runtime and token administration over HTTP to every caller; only the legacy bearer check moves lastUsedAt on the scoped agent's credential", async () => {
@@ -387,7 +418,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     usage.mockRestore();
     expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
     // The stored scope still authorizes: the refusals changed nothing.
-    expect((await f.call(f.clients[0], "get_identity")).value.runtimeAccess).toEqual([{ projectId: target.projectId, actions: all, expiresAt: null }]);
+    expect((await f.status(f.clients[0], target.projectId)).value.result.status).toMatchObject({ id: target.projectId, actions: all });
   });
 
   it("refuses removed runtime and token commands on the online CLI without opening SQLite, and still routes the supported one", async () => {
@@ -453,8 +484,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.claim(reader)).error).toBe(true);
     expect(f.store.getActiveReservation(f.projects[0].id)).toBeNull();
     const blindClaimant = await f.connect(f.issue(0, ["claims:manage"]).token);
-    expect((await f.call(blindClaimant, "list_projects")).value).toEqual([]);
-    expect((await f.call(blindClaimant, "get_project_status", { projectId: f.projects[0].id })).error).toBe(true);
+    expect((await f.status(blindClaimant, f.projects[0].id)).output).toMatch(/^project_access_denied:/);
     const blindClaim = await f.claim(blindClaimant);
     expect(blindClaim.value).toMatchObject({ startRequested: false, leaseHeld: true, status: null });
     expect((await f.call(blindClaimant, "release_project_claim", { projectId: f.projects[0].id, reservationId: blindClaim.value.reservationId })).error).toBe(false);
@@ -469,7 +499,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const otherSession = await f.connect(claimCredential.token);
     for (const client of [f.clients[0], otherSession]) {
       for (const name of ["renew_project_claim", "release_project_claim", "start_project"]) expect((await f.call(client, name, { ...target, ...(name === "start_project" ? { idempotencyKey: "stolen" } : {}) })).error).toBe(true);
-      const status = (await f.call(client, "get_project_status", { projectId: target.projectId })).value;
+      const status = (await f.status(client, target.projectId)).value.result.status;
       expect(status).toMatchObject({ claim: "other", ownClaim: null });
       expect(JSON.stringify(status)).not.toContain(target.reservationId);
     }
@@ -554,8 +584,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
     expect((await f.call(client, "start_project", input)).error).toBe(true);
     expect((await f.claim(client, 0, { start: true, idempotencyKey: "claim-replay" })).error).toBe(true);
-    expect((await f.call(client, "list_projects")).value).toEqual([]);
-    expect((await f.call(client, "get_identity")).value.runtimeAccess).toEqual([]);
+    expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
     for (const name of ["renew_project_claim", "release_project_claim"]) expect((await f.call(client, name, { projectId, reservationId })).error).toBe(true);
     clock.advance(45_000);
     expect(f.store.getActiveReservation(projectId)).toMatchObject({ id: reservationId, expiresAt: lease.expiresAt });
@@ -570,17 +599,17 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const f = await fixture(), client = f.clients[0], projectId = f.projects[0].id;
     const held = await f.claim(client);
     const rotated = f.authority.rotate({ credentialId: f.issued[0].credential.id, projects: [{ projectId, actions: ["projects:read", "claims:manage"] }] });
-    await expect(f.call(client, "list_projects")).rejects.toMatchObject({ code: 401 });
+    await expect(f.status(client, projectId)).rejects.toMatchObject({ code: 401 });
     const replacement = await f.connect(rotated.token);
-    const status = (await f.call(replacement, "get_project_status", { projectId })).value;
-    expect(status).toMatchObject({ claim: "other", ownClaim: null });
+    const status = (await f.status(replacement, projectId)).value.result.status;
+    expect(status).toMatchObject({ actions: ["projects:read", "claims:manage"], claim: "other", ownClaim: null });
     expect((await f.call(replacement, "renew_project_claim", { projectId, reservationId: held.value.reservationId })).error).toBe(true);
     expect(f.store.getActiveReservation(projectId)?.id).toBe(held.value.reservationId);
     // The removed HTTP revoke-token (D3-1c, row 11.10) is an unknown action: the replacement session keeps working.
     expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(400);
-    expect((await f.call(replacement, "get_identity")).error).toBe(false);
+    expect((await f.status(replacement, projectId)).error).toBe(false);
     f.agentTokens.revoke(rotated.credential.id);
-    await expect(f.call(replacement, "get_identity")).rejects.toMatchObject({ code: 401 });
+    await expect(f.status(replacement, projectId)).rejects.toMatchObject({ code: 401 });
   });
 
   it("applies credential/delegation expiry and sponsor disablement while sponsorship needs no sponsor session", async () => {
@@ -590,16 +619,15 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const expiring = await f.connect(f.issue(0, all, new Date(Date.now() + 60_000).toISOString()).token);
     f.grant(0, all, new Date(Date.now() + 60_000).toISOString(), 1);
     clock.advance(61_000);
-    await expect(f.call(expiring, "get_identity")).rejects.toMatchObject({ code: 401 });
-    expect((await f.call(f.clients[0], "list_projects")).value).toEqual([]);
+    await expect(f.status(expiring, f.projects[0].id)).rejects.toMatchObject({ code: 401 });
+    expect((await f.status(f.clients[0], f.projects[0].id)).output).toMatch(/^project_access_denied:/);
     // The second delegation has no expiry and the agent credential is durable.
     clock.advance(240_000);
-    expect((await f.call(f.clients[1], "list_projects")).value).toHaveLength(1);
+    expect((await f.status(f.clients[1], f.projects[1].id)).value.result.status).toMatchObject({ id: f.projects[1].id, actions: all });
     // The sponsor is an account, not a session: it holds no credential at all.
     expect(f.store.listPrincipalCredentials(f.authority.sponsor.id)).toEqual([]);
     f.authority.disableSponsor();
-    expect((await f.call(f.clients[1], "list_projects")).value).toEqual([]);
-    expect((await f.call(f.clients[1], "get_project_status", { projectId: f.projects[1].id })).error).toBe(true);
+    expect((await f.status(f.clients[1], f.projects[1].id)).output).toMatch(/^project_access_denied:/);
   });
 });
 
@@ -649,7 +677,7 @@ describe("independent scoped configuration transport boundaries", () => {
     expect((await f.call(profiles, "get_project_configuration", { projectId, worktreePath })).error).toBe(true);
     expect((await f.call(profiles, "set_test_preset_timeout", timeout)).error).toBe(true);
     for (const client of [profiles, config]) {
-      expect((await f.call(client, "list_projects")).value).toEqual([]);
+      expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
       expect((await f.claim(client)).error).toBe(true);
     }
     expect((await f.call(profiles, "select_environment_profile", { ...select, idempotencyKey: "permitted-select" })).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
@@ -679,9 +707,7 @@ describe("independent scoped configuration transport boundaries", () => {
       expect((await f.call(client, name, { projectId })).error).toBe(true);
     }
     const configOnly = await f.connect(f.issue(0, ["config:write"]).token);
-    expect((await configOnly.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://projects"]);
-    await expect(configOnly.readResource({ uri: `worktree-switcher://projects/${projectId}/status` })).rejects.toThrow("project_access_denied");
-    expect((await f.call(configOnly, "get_project_status_compact", { projectId })).output).toMatch(/^project_access_denied:/);
+    await f.expectRetiredReadsAbsent(configOnly, [projectId]);
     expect((await f.call(configOnly, "wait_for_status_change", { projectId, cursor: "stale" })).output).toMatch(/^project_access_denied:/);
     for (const [suffix, body] of [
       ["environment", { environment: { INJECTED: SENTINEL } }],

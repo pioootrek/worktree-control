@@ -124,10 +124,13 @@ describe("scoped agent claims", () => {
     };
     const start = vi.fn(async (_project: unknown, path: string, beforeSpawn?: () => void) => { beforeSpawn?.(); runtime.phase = "running"; runtime.pid = 4343; runtime.worktreePath = path; });
     const stop = vi.fn(async () => { runtime.phase = "stopped"; runtime.pid = null; runtime.worktreePath = null; });
-    const processes = { snapshot: () => ({ ...runtime }), start, stop, stopAll: vi.fn(async () => undefined) } as unknown as ProcessManager;
+    // The compact status behind wait_for_status_change reads the placement summary, not the snapshot.
+    const statusSummary = () => ({ phase: runtime.phase, worktreePath: runtime.worktreePath, startedAt: runtime.startedAt, failureCode: null, ownsProcess: runtime.pid !== null });
+    const processes = { snapshot: () => ({ ...runtime }), statusSummary, start, stop, stopAll: vi.fn(async () => undefined) } as unknown as ProcessManager;
     const service = new ControlService(store, { list: vi.fn(async () => [worktree]) } as unknown as GitWorktreeReader, processes, undefined,
       { resolve: () => ({ preset: "node", executable: "pnpm", args: ["run", "dev"], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) },
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, identity);
+    const describeIdentity = vi.spyOn(identity, "describeIdentity");
     const agent = authority.agent();
     authority.delegate({ principalId: agent.id, projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], expectedRevision: 0 });
     const issued = authority.issue({ principalId: agent.id, label: "scoped", projects: [{ projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"] }] });
@@ -140,6 +143,8 @@ describe("scoped agent claims", () => {
     cleanups.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${issued.token}` } } }));
     const text = (result: Awaited<ReturnType<Client["callTool"]>>) => (result.content as Array<{ text: string }>)[0]!.text;
+    // A cursor no envelope carries: the wait answers at once with the current authorized compact status.
+    const status = () => client.callTool({ name: "wait_for_status_change", arguments: { projectId: project.id, cursor: "unobserved", timeoutMs: 1 } });
 
     const tools = (await client.listTools()).tools.map(tool => tool.name);
     for (const absent of ["get_runtime_logs", "set_project_environment", "get_server_capacity", "save_environment_profile",
@@ -157,10 +162,19 @@ describe("scoped agent claims", () => {
     expect(deniedRun.isError).toBe(true);
     expect(text(deniedRun)).toMatch(/^project_access_denied:/);
     expect(tools.some(name => /issue|grant|delegat|token|rotate/.test(name))).toBe(false);
-    const identityView = JSON.parse(text(await client.callTool({ name: "get_identity", arguments: {} })));
-    expect(identityView.runtimeAccess).toEqual([{ projectId: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], expiresAt: null }]);
-    const listed = await client.callTool({ name: "list_projects", arguments: {} });
-    expect(text(listed)).not.toMatch(/env-sentinel|SECRET_VALUE|log-sentinel/);
+    // The identity and project reads left the legacy surface (D3-1e): unknown tools, no identity read, no resources.
+    for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) {
+      expect(tools).not.toContain(name);
+      expect(await client.callTool({ name, arguments: { projectId: project.id } })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
+    expect(describeIdentity).not.toHaveBeenCalled();
+    for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: "worktree-switcher://projects" }),
+      () => client.readResource({ uri: `worktree-switcher://projects/${project.id}/status` })]) await expect(request()).rejects.toMatchObject({ code: -32601 });
+    // The effective scope the identity view used to report is the one the authorized status carries; it leaks no secret.
+    const visible = await status();
+    expect(visible.isError, text(visible)).toBeFalsy();
+    expect(JSON.parse(text(visible))).toMatchObject({ changed: true, result: { status: { id: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], claim: "none" } } });
+    expect(text(visible)).not.toMatch(/env-sentinel|SECRET_VALUE|log-sentinel/);
     const claimed = await client.callTool({ name: "claim_project", arguments: { projectId: project.id, worktreePath: worktree.path, reason: "scoped", idempotencyKey: "scoped", start: true } });
     expect(claimed.isError, text(claimed)).toBeFalsy();
     const reservationId = JSON.parse(text(claimed)).reservationId as string;
@@ -171,7 +185,10 @@ describe("scoped agent claims", () => {
     clock.advance(10 * MINUTE); // authorized renewal
     await poll(() => store.getActiveReservation(project.id)?.expiresAt).toBe("2026-10-07T12:40:00.000Z");
     authority.revokeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: 1 });
-    await client.callTool({ name: "get_identity", arguments: {} }); // keep the session active: only authority stops renewal
+    // Keep the session active (a refused call still qualifies): only authority stops renewal.
+    const revoked = await status();
+    expect(revoked.isError).toBe(true);
+    expect(text(revoked)).toMatch(/^project_access_denied:/);
     clock.advance(10 * MINUTE);
     await poll(() => diagnostics.some(([message]) => message === "mcp.claim_auto_renew_failed")).toBe(true);
     expect(diagnostics.find(([message]) => message === "mcp.claim_auto_renew_failed")?.[1]?.error).toMatch(/not authorized/);
