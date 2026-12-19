@@ -201,6 +201,13 @@ const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" 
  * the view and hiding the page unmount it with the password, and the inputs'
  * live values are emptied first; an answer arriving after that is discarded.
  *
+ * Hiding the page (it may be kept for Back and Forward) also aborts an attempt
+ * still running, so no answer of it reaches the restored page; hiding sends
+ * nothing and reads nothing. The surface learns only whether an attempt of
+ * this dialog was running or had an unknown outcome: the restored page's
+ * re-read then decides what a lost session means, never this dialog's late
+ * answer.
+ *
  * Keys: one intent key per opened dialog and set of fields. Changing any sent
  * field (including the factor choice) is a new intent with a new key. Nothing
  * is retried on its own: only after an attempt whose outcome is unknown, or
@@ -219,13 +226,19 @@ const REFUSAL_FIELDS: Partial<Readonly<Record<ProviderRefusal, "email" | "name" 
  * by the re-read that Cancel starts: the earlier attempt may have committed
  * and ended the session itself.
  */
-export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onClose, returnFocus, onDone, onSelfRecovered, onSavedBeforeLoss, onReauthenticate }: {
+export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onClose, onHidden, returnFocus, onDone, onSelfRecovered, onSavedBeforeLoss, onReauthenticate }: {
   action: ProviderAction;
   accountId: AccountId;
   isSelf: boolean;
   admin: Administration;
   /** `unresolved` when the user closed it after an attempt whose outcome it never learned; never for a refusal or a discarded answer. */
   onClose: (unresolved: boolean) => void;
+  /**
+   * The page was hidden: close the dialog, which has already emptied its passwords and abandoned any running attempt.
+   * `outcomeUnknown` when an attempt was running then, or an earlier one's outcome was never learned. Called inside the
+   * hiding event; it must neither send nor read anything.
+   */
+  onHidden: (outcomeUnknown: boolean) => void;
   returnFocus: () => void;
   /** A released receipt; `factors` is the recovery's choice, null for an enrollment. Never given the password. */
   onDone: (action: ProviderAction, receipt: AccountProviderReceipt, factors: RecoveryFactors | null) => void;
@@ -262,8 +275,10 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
   const unresolved = useRef(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const closeRef = useRef(onClose);
-  useEffect(() => { closeRef.current = onClose; }, [onClose]);
+  const hiddenRef = useRef(onHidden);
+  useEffect(() => { hiddenRef.current = onHidden; }, [onHidden]);
+  /** The attempt in flight, so hiding the page can abandon it; null while none runs. */
+  const attempt = useRef<AbortController | null>(null);
   const emailInput = useRef<HTMLInputElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
@@ -276,12 +291,17 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
 
   /** Empty the live values of the uncontrolled password inputs, which React never resets itself. */
   const emptySecretInputs = () => { for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = ""; };
-  // A hidden page may be kept for Back and Forward: drop the password (and the dialog) before it is stored.
+  // A hidden page may be kept for Back and Forward: drop the password (and the dialog) before it is stored, and abandon a
+  // running attempt so that none of its answer is applied to the restored page. Nothing is sent or read here.
   useEffect(() => {
-    const hide = () => flushSync(() => {
-      for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = "";
-      setPassword(""); setRepeat(""); setSent(null); closeRef.current(false);
-    });
+    const hide = () => {
+      const running = attempt.current !== null;
+      attempt.current?.abort(); attempt.current = null;
+      flushSync(() => {
+        for (const input of [passwordInput.current, repeatInput.current]) if (input) input.value = "";
+        setPassword(""); setRepeat(""); setSent(null); hiddenRef.current(running || unresolved.current);
+      });
+    };
     window.addEventListener("pagehide", hide);
     return () => window.removeEventListener("pagehide", hide);
   }, []);
@@ -329,6 +349,8 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
       if (sent && !sameRequest(sent.request, request)) { requestKey = newIntentKey(); setKey(requestKey); }
     }
     const sending = request;
+    const controller = new AbortController();
+    attempt.current = controller;
     setPending(true); setError(null);
     const result = await admin.mutate(
       (operations, signal) => (sending.action === "enroll"
@@ -340,7 +362,10 @@ export function ProviderCredentialDialog({ action, accountId, isSelf, admin, onC
       // ends it here as an unknown outcome, never as a success (only a receipt or a stated commit confirms one).
       cause => sending.action === "recover" && isSelf
         && ((isUnauthenticated(cause) && (mayHaveTakenEffect(cause) || unresolved.current)) || (isForbidden(cause) && tookEffect(cause))),
+      // Hiding the page abandons this attempt: its answer is then discarded, whatever it says.
+      { signal: controller.signal },
     );
+    if (attempt.current === controller) attempt.current = null;
     // The refusal cleared the detail and unmounted this dialog; the surface keeps the confirmation. Only this attempt's own
     // refusal stating a committed effect counts: never a discarded answer, an unknown outcome or one that did not start.
     if (result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error)) onSavedBeforeLoss();

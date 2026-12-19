@@ -102,6 +102,15 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const heading = useRef<HTMLHeadingElement>(null);
   /** The session ended: the sign-in screen owns focus from now on. */
   const signInOwnsFocus = useRef(false);
+  /**
+   * The page was hidden while this session's own recovery was running or had
+   * an outcome never learned: it may have committed and ended the session
+   * while the page was stored. One use: the first re-read of the restored page
+   * consumes it, and a lost session that re-read meets is reported as that
+   * recovery's unknown outcome. A refusal or restart clears it. It holds no
+   * account, key or password, and lives only in this mounted view.
+   */
+  const selfRecoveryUnknown = useRef(false);
   const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   // Called synchronously with every refusal and restart: private transient state goes with the rows.
   const reset = useCallback(() => {
@@ -114,6 +123,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     providerTrigger.current = null;
     focusDetail.current = null;
     returnTo.current = null;
+    selfRecoveryUnknown.current = false;
   }, []);
   const admin = useAccountAdministration({ credential: SESSION_CREDENTIAL, onUnauthenticated: lost, onAuthorityReset: reset });
 
@@ -195,13 +205,27 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     closeToken(opening);
     if (unresolved && !signInOwnsFocus.current) admin.revalidate();
   };
-  // A page restored from history may show metadata older than an attempt dropped when it was hidden: re-read it, reads only.
+  /** This session's own recovery ended it: `confirmed` only for a validated receipt or an answer stating the commit. */
+  const selfRecoveryEnded = useCallback((confirmed: boolean) => {
+    // Otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
+    signInOwnsFocus.current = true;
+    onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
+  }, [onSessionLost]);
+  // A page restored from history may show metadata older than an attempt dropped when it was hidden: re-read it, reads
+  // only, and never on a fresh load. After this session's own recovery was abandoned with an unknown outcome, a lost
+  // session met by this re-read may be that recovery's commit; the hint is consumed here whatever the re-read meets.
   const { revalidate } = admin;
   useEffect(() => {
-    const show = (event: PageTransitionEvent) => { if (event.persisted && !signInOwnsFocus.current) revalidate(); };
+    const show = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      const recovering = selfRecoveryUnknown.current;
+      selfRecoveryUnknown.current = false;
+      if (signInOwnsFocus.current) return;
+      revalidate(recovering ? { onUnauthenticated: () => selfRecoveryEnded(false) } : undefined);
+    };
     window.addEventListener("pageshow", show);
     return () => window.removeEventListener("pageshow", show);
-  }, [revalidate]);
+  }, [revalidate, selfRecoveryEnded]);
   // The notice names only the account and token IDs, never the token.
   const tokenIssued = (receipt: AccountTokenReceipt, delivered: boolean) => {
     setNotice(t(delivered ? "accountAdmin.tokenIssue.issued" : "accountAdmin.tokenIssue.receiptNotice", { id: receipt.accountId, tokenId: receipt.tokenId }));
@@ -217,12 +241,6 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     providerTrigger.current = trigger;
     setProviderDialog({ opening: openings.current, action, accountId });
   };
-  /** This session's own recovery ended it: `confirmed` only for a validated receipt or an answer stating the commit. */
-  const selfRecoveryEnded = (confirmed: boolean) => {
-    // Otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
-    signInOwnsFocus.current = true;
-    onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
-  };
   /**
    * As for a token dialog: closing after an attempt whose outcome was never
    * learned re-reads the account, reads only. After a recovery of one's own
@@ -234,6 +252,15 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setProviderDialog(current => (current?.opening === opening ? null : current));
     if (!unresolved || signInOwnsFocus.current) return;
     admin.revalidate(recoveringSelf ? { onUnauthenticated: () => selfRecoveryEnded(false) } : undefined);
+  };
+  /**
+   * The page was hidden: the dialog already emptied its passwords and abandoned any running attempt. Nothing is sent
+   * or read now; the restored page re-reads. Only this session's own recovery leaves the hint, and only when an attempt
+   * was running or its outcome was never learned: another account's recovery, a setup or no attempt leave none.
+   */
+  const hideProvider = (opening: number, outcomeUnknown: boolean, recoveringSelf: boolean) => {
+    setProviderDialog(current => (current?.opening === opening ? null : current));
+    if (outcomeUnknown && recoveringSelf) selfRecoveryUnknown.current = true;
   };
   // The notice names the account only: never the email, the name or the password.
   const providerDone = (action: ProviderAction, receipt: AccountProviderReceipt, factors: RecoveryFactors | null) => {
@@ -387,6 +414,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           isSelf={providerDialog.accountId === currentAccountId}
           admin={admin}
           onClose={unresolved => closeProvider(providerDialog.opening, unresolved,
+            providerDialog.action === "recover" && providerDialog.accountId === currentAccountId)}
+          onHidden={outcomeUnknown => hideProvider(providerDialog.opening, outcomeUnknown,
             providerDialog.action === "recover" && providerDialog.accountId === currentAccountId)}
           returnFocus={() => restoreFocus(providerTrigger.current, detailHeading.current)}
           onDone={providerDone}

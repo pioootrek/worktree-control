@@ -2930,6 +2930,184 @@ for (const control of ["another account", "a later read"] as const) {
   });
 }
 
+// A page kept for Back and Forward is hidden and later shown again as the same document: `persisted` on both events.
+const RECOVER_PATH = "/api/operations/account.recover";
+const DETAIL_PATH = "/api/operations/account.get";
+/**
+ * Hide the page and count the requests the page sends while the event is dispatched, its synchronous renders and
+ * effects included. Only this page's own `fetch` is counted; the original is restored before the count is returned.
+ */
+const hidePage = (page: Page) => page.evaluate(() => {
+  const original = window.fetch;
+  let sent = 0;
+  window.fetch = ((...args: Parameters<typeof fetch>) => { sent += 1; return original(...args); }) as typeof fetch;
+  try {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+  } finally {
+    window.fetch = original;
+  }
+  return sent;
+});
+const showPage = (page: Page) => page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+const accountsRefresh = (page: Page) => page.locator("[data-account-administration]").getByRole("button", { name: en("accountAdmin.refresh"), exact: true });
+const sessionLostAnswer = () => publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null);
+
+for (const moment of ["after its answer was lost", "while it runs"] as const) {
+  test(`recovering one's own password: a page hidden ${moment} and restored to a lost session says the outcome is unknown; hiding sends nothing and keeps no password`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    try {
+      await expect(rows(page)).toHaveCount(20);
+      let dialog: Locator;
+      if (moment === "after its answer was lost") {
+        dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
+        // The commit ended this session at the provider; the browser has not learned it yet.
+        fixture.session = null;
+      } else {
+        // The recovery commits, which ends this session at the provider, and its answer is still on the way.
+        ops.onRecovered = accountId => { if (accountId === fixture.session?.principal.id) fixture.session = null; };
+        ops.override = call => {
+          if (call.operation !== "account.recover") return null;
+          ops.override = null;
+          expect(answerAccountOperation(ops, call)).toMatchObject({ status: 200 });
+          return "hold";
+        };
+        await openHuman(page, SELF_ID);
+        await recoverButton(page).click();
+        dialog = providerDialog(page);
+        await fillRecovery(dialog, NEW_PASSWORD);
+        await dialog.getByRole("button", { name: en("accountAdmin.provider.recoverSubmit"), exact: true }).click();
+        await expect.poll(() => fixture.requests.filter(request => request.path === RECOVER_PATH).length).toBe(1);
+        await expect(field(dialog, "accountAdmin.provider.newPassword")).toBeDisabled();
+      }
+      const inputs = await holdSecretInputs(dialog, "accountAdmin.provider.newPassword");
+
+      // Hiding closes the dialog, empties both detached inputs, and sends nothing: no read, no retry.
+      expect(await hidePage(page)).toBe(0);
+      await expect(dialog).toHaveCount(0);
+      await expectDetachedEmpty(inputs);
+      await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
+      await expect(signInNotice(page)).toHaveCount(0);
+      if (moment === "while it runs") {
+        // Hiding abandoned the running attempt: its receipt, arriving now, reaches no one and confirms nothing.
+        await fixture.releaseHeld(RECOVER_PATH, { status: 200, json: { accountId: SELF_ID, revision: "f".repeat(32) } });
+        await expect(notice(page)).toHaveCount(0);
+        await expect(signInNotice(page)).toHaveCount(0);
+      }
+
+      // The restored page re-reads; the lost session it meets may be the recovery's own commit.
+      await showPage(page);
+      await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+      await expectSignInNotice(page, en("accountAdmin.provider.selfRecoverUncertain"), "caution");
+      await expect(page.getByText(en("account.sessionLost"))).toHaveCount(0);
+      await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+      // One recovery was sent and never again. The override in the running case asks for the simulated commit through
+      // `answerAccountOperation`, which logs that call a second time, so the request is counted where it was sent.
+      expect(fixture.requests.filter(request => request.path === RECOVER_PATH)).toHaveLength(1);
+      expect(new Set(providerCalls(ops, "account.recover").map(call => call.key)).size).toBe(1);
+      expect(ops.providerChanges).toEqual([{ operation: "account.recover", accountId: SELF_ID, factors: "preserve", revision: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+      expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+      expect(await persistedText(page)).not.toContain(NEW_PASSWORD);
+      expect(fixture.errors).toEqual([]);
+    } finally {
+      fixture.holds.clear();
+      await fixture.releaseHeld();
+    }
+  });
+}
+
+test("recovering one's own password: the re-read Cancel starts, still running when the page is hidden, hands its unknown outcome to the restored page's re-read", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  const detailRequests = () => fixture.requests.filter(request => request.path === DETAIL_PATH).length;
+  try {
+    await expect(rows(page)).toHaveCount(20);
+    const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
+    fixture.session = null;
+    for (const path of [LIST_PATH, DETAIL_PATH]) fixture.holds.add(path);
+    const before = detailRequests();
+    await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(detailRequests).toBe(before + 1);
+    // The dialog is gone: hiding sends nothing, and the held re-read stays unanswered across it.
+    expect(await hidePage(page)).toBe(0);
+    await showPage(page);
+    // The restored page's re-read replaces the held one and answers the same question.
+    await expect.poll(detailRequests).toBe(before + 2);
+    fixture.holds.clear();
+    // The replaced reads were abandoned and cannot be answered; the restored page's reads meet the lost session.
+    await fixture.releaseHeld(LIST_PATH, sessionLostAnswer());
+    await fixture.releaseHeld(DETAIL_PATH, sessionLostAnswer());
+    await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+    await expectSignInNotice(page, en("accountAdmin.provider.selfRecoverUncertain"), "caution");
+    await expect(page.getByText(en("account.sessionLost"))).toHaveCount(0);
+    await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+    expect(providerCalls(ops, "account.recover")).toHaveLength(1);
+    expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+for (const control of ["another account", "no attempt", "a surviving session", "a refusal and restart"] as const) {
+  test(`a page hidden and restored to a lost session stays neutral after ${control}`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const ops = fixture.accountOperations;
+    const denied = page.locator('[data-account-refusal="denied"]');
+    await expect(rows(page)).toHaveCount(20);
+    if (control === "another account") {
+      // Another person's recovery cannot end this session, whatever its outcome.
+      const dialog = await loseRecoveryAnswer(page, ops, "user-01");
+      expect(await hidePage(page)).toBe(0);
+      await expect(dialog).toHaveCount(0);
+    } else if (control === "no attempt") {
+      // One's own recovery typed but never sent: nothing can have ended the session.
+      await openHuman(page, SELF_ID);
+      await recoverButton(page).click();
+      const dialog = providerDialog(page);
+      await fillRecovery(dialog, NEW_PASSWORD);
+      const inputs = await holdSecretInputs(dialog, "accountAdmin.provider.newPassword");
+      expect(await hidePage(page)).toBe(0);
+      await expect(dialog).toHaveCount(0);
+      await expectDetachedEmpty(inputs);
+    } else {
+      const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
+      expect(await hidePage(page)).toBe(0);
+      await expect(dialog).toHaveCount(0);
+      if (control === "a surviving session") {
+        // The session survived the recovery: the restored page's re-read succeeds and has used the hint up.
+        const reads = detailReads(ops, SELF_ID);
+        await showPage(page);
+        await expect.poll(() => detailReads(ops, SELF_ID)).toBeGreaterThan(reads);
+        // An explicit refresh, still signed in, replaces that re-read; the next hide and restore meets a later expiry.
+        const refreshed = detailReads(ops, SELF_ID);
+        await accountsRefresh(page).click();
+        await expect.poll(() => detailReads(ops, SELF_ID)).toBeGreaterThan(refreshed);
+        expect(await hidePage(page)).toBe(0);
+      } else {
+        // A refusal clears the hint with the rows; the restart proves access again without it.
+        ops.mode = "denied";
+        await accountsRefresh(page).click();
+        await expect(denied).toBeVisible();
+        ops.mode = "allowed";
+        await denied.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+        await expect(rows(page)).toHaveCount(20);
+      }
+    }
+    fixture.session = null;
+    await showPage(page);
+    await expect(page.getByRole("heading", { name: en("account.title") })).toBeVisible();
+    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+    await expect(page.getByText(en("accountAdmin.provider.selfRecoverUncertain"))).toHaveCount(0);
+    await expect(page.getByText(en("accountAdmin.provider.selfRecovered"))).toHaveCount(0);
+    expect(providerCalls(ops, "account.recover")).toHaveLength(control === "no attempt" ? 0 : 1);
+    expect(await pageText(page)).not.toContain(NEW_PASSWORD);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
 test("sign-in setup: a lost answer is retried with the same key and exact request only on request; an edit is a new request; a forgotten outcome offers no retry", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
   const ops = fixture.accountOperations;

@@ -89,6 +89,13 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
   const epoch = useRef(0);
   const listAbort = useRef<AbortController | null>(null);
   const detailAbort = useRef<AbortController | null>(null);
+  /**
+   * The lost-credential handler of the list and detail reads in flight, when
+   * a revalidation gave them one: a revalidation that supersedes them keeps it
+   * (see `revalidate`). Cleared when that read settles or is superseded.
+   */
+  const listLost = useRef<LostHandler | null>(null);
+  const detailLost = useRef<LostHandler | null>(null);
   const mutationAbort = useRef(new Set<AbortController>());
   /** The account whose detail is open; reads and refreshes follow it, never the list selection alone. */
   const detailTarget = useRef<AccountId | null>(null);
@@ -103,8 +110,8 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
   /** End the epoch: cancel every read and every pending mutation; their answers are discarded. */
   const endEpoch = useCallback(() => {
     epoch.current += 1;
-    listAbort.current?.abort(); listAbort.current = null;
-    detailAbort.current?.abort(); detailAbort.current = null;
+    listAbort.current?.abort(); listAbort.current = null; listLost.current = null;
+    detailAbort.current?.abort(); detailAbort.current = null; detailLost.current = null;
     for (const controller of mutationAbort.current) controller.abort();
     mutationAbort.current.clear();
     cursors.current = [null]; page.current = 0; detailTarget.current = null;
@@ -141,6 +148,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     listAbort.current?.abort();
     const controller = new AbortController();
     listAbort.current = controller;
+    listLost.current = options.onLost ?? null;
     const started = epoch.current;
     page.current = index;
     setList(current => ({
@@ -162,7 +170,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       if (refuse(cause, options.onLost)) return;
       setList(current => ({ ...current, phase: "failed", error: unexpected(cause), stale: current.items !== null }));
     } finally {
-      if (listAbort.current === controller) listAbort.current = null;
+      if (listAbort.current === controller) { listAbort.current = null; listLost.current = null; }
     }
   }, [operations, refuse]);
 
@@ -170,6 +178,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
     detailAbort.current?.abort();
     const controller = new AbortController();
     detailAbort.current = controller;
+    detailLost.current = options.onLost ?? null;
     detailTarget.current = accountId;
     const started = epoch.current;
     setDetail(current => ({
@@ -188,7 +197,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       if (isAccountNotFound(cause)) { setDetail({ accountId, phase: "missing", account: null, error: unexpected(cause) }); return; }
       setDetail(current => ({ accountId, phase: "failed", account: current?.accountId === accountId ? current.account : null, error: unexpected(cause) }));
     } finally {
-      if (detailAbort.current === controller) detailAbort.current = null;
+      if (detailAbort.current === controller) { detailAbort.current = null; detailLost.current = null; }
     }
   }, [operations, refuse]);
 
@@ -222,10 +231,14 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
    * abandoned (a cancelled unresolved attempt, a page restored from history).
    * `onUnauthenticated` reports a lost credential met by these reads only, in
    * place of the surface's handler: what that loss means can depend on the
-   * abandoned mutation. A later or newer read reports to the surface again.
+   * abandoned mutation. A revalidation without its own handler that
+   * supersedes one still in flight keeps that one's: its reads answer the
+   * question the abandoned mutation left open, even when the earlier reads
+   * crossed a page hidden and restored. Any other later or newer read reports
+   * to the surface again.
    */
   const revalidate = useCallback((options?: { onUnauthenticated?: LostHandler }) => {
-    if (allowedRef.current) reread(options?.onUnauthenticated);
+    if (allowedRef.current) reread(options?.onUnauthenticated ?? listLost.current ?? detailLost.current ?? undefined);
   }, [reread]);
   /** Retry after a refusal: the access state is re-proven by a fresh first page. */
   const reload = useCallback(() => {
@@ -246,7 +259,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
   }, [loadPage]);
   const select = useCallback((accountId: AccountId) => { void loadDetail(accountId, { keepAccount: false }); }, [loadDetail]);
   const closeDetail = useCallback(() => {
-    detailAbort.current?.abort(); detailAbort.current = null; detailTarget.current = null;
+    detailAbort.current?.abort(); detailAbort.current = null; detailLost.current = null; detailTarget.current = null;
     setDetail(null);
   }, []);
 
@@ -255,15 +268,20 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
    * (identity change or leaving the surface) and by any refusal or reload;
    * its answer is then discarded, never applied to a later epoch or identity.
    * A mutation is refused before it is sent when the epoch already lost its
-   * authority.
+   * authority. The caller's `signal` abandons this one attempt alone (its
+   * page was hidden): the request is aborted and its answer discarded like
+   * any other, without ending the epoch and without sending anything.
    */
   const mutate = useCallback(async <T,>(
     run: (operations: AccountOperations, signal: AbortSignal) => Promise<T>,
     /** A failure the caller handles before the generic refusal rules, such as a committed self-disable; it ends this epoch. */
     intercept?: (cause: unknown) => boolean,
+    options?: { signal?: AbortSignal },
   ): Promise<AccountMutationResult<T>> => {
-    if (!allowedRef.current) return { outcome: "discarded" };
+    if (!allowedRef.current || options?.signal?.aborted) return { outcome: "discarded" };
     const controller = new AbortController();
+    const abandon = () => controller.abort();
+    options?.signal?.addEventListener("abort", abandon, { once: true });
     mutationAbort.current.add(controller);
     const started = epoch.current;
     try {
@@ -282,6 +300,7 @@ export function useAccountAdministration({ credential, onUnauthenticated, onAuth
       return { outcome: "failed", error: unexpected(cause) };
     } finally {
       mutationAbort.current.delete(controller);
+      options?.signal?.removeEventListener("abort", abandon);
     }
   }, [endEpoch, operations, refuse]);
 
