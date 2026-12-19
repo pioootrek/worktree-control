@@ -173,7 +173,8 @@ export function Dashboard() {
           </div>
           {section !== "knowledge" && data.projects.length > 0 && <p className="w-full truncate px-2 pb-0.5 text-xs font-medium text-muted-foreground sm:hidden">{sectionLabel}</p>}
         </header>
-        {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${knowledgeSessionVersion}`} token={knowledgeToken} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
+        {/* Opened while the dashboard loads or asks for sign-in, User backups restores no saved credential; one can still be typed. */}
+        {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${knowledgeSessionVersion}`} token={knowledgeToken} restore={Boolean(token) && !loading && !accessRequired} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
         {systemDialog === "accounts" && <InstallationAccountsDialog key={`accounts:${sessionGeneration}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
         {systemDialog === "backups" && <BackupsDialog key={`backups:${sessionGeneration}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
         <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />

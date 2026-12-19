@@ -332,3 +332,51 @@ for (const outcome of ["success", "refusal"] as const) {
     expect(errors).toEqual([]);
   });
 }
+
+test("User backups opened from the sign-in form after a transient probe failure offers no stored credential and keeps it", async ({ page }) => {
+  const data = dashboardFixture();
+  data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
+  const { errors } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
+  let unavailable = false;
+  await page.route("**/api/operations/session.describe", route => unavailable
+    ? route.fulfill({ status: 503, json: { error: { category: "unavailable", status: 503, reason: "temporarily_unavailable", retry: "retry", effect: null } } })
+    : route.fallback());
+  const authorization: string[] = [];
+  await page.route("**/api/user-backups", route => {
+    authorization.push(route.request().headers().authorization ?? "");
+    return route.fulfill({ status: 403, json: { code: "forbidden" } });
+  });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  // Synthetic values of the shapes the dialog writes: a valid-looking schedule credential and its retry record.
+  const stored = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
+  const seeded = {
+    "worktree-control-user-schedule-token": stored,
+    "worktree-control-user-schedule-request": JSON.stringify({ credential: stored.slice(0, 40), input: null }),
+  };
+  const readStorage = () => page.evaluate(keys => Object.fromEntries(keys.map(key => [key, sessionStorage.getItem(key)])), Object.keys(seeded));
+  await page.evaluate(values => { for (const [key, value] of Object.entries(values)) sessionStorage.setItem(key, value); }, seeded);
+
+  // The no-credential probe fails temporarily: the sign-in form shows and the stored values stay.
+  unavailable = true;
+  await page.reload();
+  await expect(page.getByRole("heading", { name: en("access.title") })).toBeVisible();
+
+  await openSystemDialog(page, "userBackups.title");
+  const dialog = page.getByRole("dialog");
+  const credential = dialog.getByLabel(en("userBackups.credential"), { exact: true });
+  await expect(credential).toBeVisible();
+  // The dialog restores a stored credential on the frame after it opens; two frames later it still asks for one.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(credential).toHaveValue("");
+  await expect(dialog.getByRole("button", { name: en("userBackups.disconnect"), exact: true })).toHaveCount(0);
+  expect(authorization).toEqual([]);
+  expect(await readStorage()).toEqual(seeded);
+
+  // A separately typed schedule credential still connects, and only it is sent.
+  const typed = `wts_00000000-0000-4000-8000-000000000006_${"f".repeat(64)}`;
+  await credential.fill(typed);
+  await dialog.getByRole("button", { name: en("userBackups.connect"), exact: true }).click();
+  await expect(dialog.getByRole("button", { name: en("userBackups.disconnect"), exact: true })).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${typed}`]);
+  expect(errors).toEqual([]);
+});
