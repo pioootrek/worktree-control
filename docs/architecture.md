@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-11-22"
+last_reviewed: "2026-12-19"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -994,12 +994,16 @@ worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
 worktree-control config path
 worktree-control config mcp
 worktree-control project add <path> [--name <name>] [--port <port>] [--preset auto|node|django|none]
-worktree-control project list [--json]
+worktree-control projects list
 worktree-control project remove <id>
 worktree-control doctor
 worktree-control service install [--refresh]
 worktree-control service status|start|stop|restart|open|url|uninstall
 ```
+
+On the integration branch, [project reads](authentication.md#replace-old-browser-and-cli-reads-integration-branch)
+use the local operator's private socket or offline lock. The release
+candidate used `project list [--json]` for its dashboard snapshot.
 
 Project mutations share `ControlService` with HTTP and MCP. When the user
 service is running, project CLI commands use its owner-only access record and

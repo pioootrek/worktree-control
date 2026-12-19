@@ -25,6 +25,8 @@ sessions, issuing agent credentials, Knowledge grants and roles, runtime delegat
 membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch) and
 [replacement MCP reads](#project-resources-on-mcp-integration-branch).
+For browser and CLI changes, see
+[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -388,8 +390,30 @@ Claims, test runs, capacity and the test queue still use the original
 For a registration without a parent, an authorized `list_test_presets` call
 can identify exact worktree paths. A stateless project read cannot renew
 or prove ownership of a claim. Use `renew_project_claim` on the session
-that acquired it. The legacy `project list` command and HTTP project reads
-remain until the browser and CLI migration.
+that acquired it.
+
+### Replace old browser and CLI reads (integration branch)
+
+Use `worktree-control projects list` in scripts. The singular `project list`
+command is gone. The new command prints JSON by default. Follow `nextCursor`
+with `--cursor` while the cursor is non-null. Look for each managed server
+in an item's `registrations` array. Use the registration ID for commands
+that still act on a server and the parent project ID for `projects status`
+and `projects worktrees`. A project can have no servers, and a server
+without a parent has no project details to open.
+
+| Retired request | Replacement POST under `/api/operations/` | Input |
+| --- | --- | --- |
+| `GET /api/identity` | `session.describe` | `{}` |
+| `/api/runtime/read` with `list-projects` | `project.list` | `{}` for the first page |
+| `/api/runtime/read` with `project-status` | `project.status` | `{"projectId":"example"}` |
+| `/api/runtime/read` with `list-worktrees` | `project.worktrees` | `{"projectId":"example"}` |
+
+A browser in account mode uses its session cookie. In token mode send only
+the installation bearer. In open mode send no credential. Use one credential
+per request. A refusal ends the request. The session description gives a
+bounded summary of access. Each project operation checks current permissions
+again, including after Git discovery.
 
 ## Write a Knowledge thread through each listener (integration branch)
 
@@ -1969,7 +1993,7 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
 | Cookie `/api/knowledge` | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
-| Cookie `/api/runtime/read` | `ProviderRuntimeReadApplication` and shared runtime reads require explicit `projects:read` |
+| Cookie `/api/runtime/read` (release candidate only) | The integration branch uses [project operations](#replace-old-browser-and-cli-reads-integration-branch) with `project:read` |
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
 | Cookie `/api/runtime/tests` | `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |
 | Cookie `/api/runtime/configuration` | `HumanConfigurationService` requires explicit profile/timeout permission, original authority and atomic revision checks |

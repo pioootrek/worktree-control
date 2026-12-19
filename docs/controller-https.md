@@ -1,6 +1,6 @@
 ---
 audience: "self-hosters exposing the dashboard through HTTPS"
-last_reviewed: "2026-11-08"
+last_reviewed: "2026-12-19"
 source_of_truth: "supported Caddy reverse-proxy transport for the local controller"
 status: "active"
 ---
@@ -174,7 +174,8 @@ or expose its plaintext port as an accidental fallback.
 
 After every initial setup, upgrade, or certificate replacement:
 
-1. `service status` and `project list` work locally even with Caddy stopped.
+1. `service status` and `projects list` work locally even with Caddy stopped.
+   On the released controller use `project list`.
 2. The sign-in page, API mutation, and live updates work through HTTPS.
 3. A foreign or `null` browser Origin is rejected.
 4. A wrong hostname, missing CA trust, or expired certificate fails visibly.

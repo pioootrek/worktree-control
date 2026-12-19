@@ -151,21 +151,35 @@ revocation and explicit session renewal retain their own write rules.
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| Legacy Knowledge create_thread tools and `/api/knowledge` dispatch case | shared legacy Knowledge router and its clients | D3-2, alongside the full Knowledge data client; do not call it deleted at D3-1 |
-| Aggregate `/api/dashboard` and its browser snapshot accessor | still serves fields of later runtime/configuration/test/storage families | D3-1 replaces project-read use with registry projections; each family removes its fields/callers; D3-8 deletes the final aggregate endpoint |
-| Legacy `/api/events` and browser event source | event stream spans several not-yet-migrated families | D3-8 implements events.subscribe and removes it; earlier families use their new reads for refresh, not its payload as authority |
-| Remaining legacy `/mcp` router and non-migrated descriptors | families still in migration; no proxy aliases from new tools | remove descriptors per family; E removes the empty router, F removes the legacy mode and startup conversion |
-| Old current-user/owner projection needed by legacy Knowledge/Vault readers | deleting account administration does not yet delete every content reader | D3-2 and D3-9 migrate those readers; D3-1 inventories and denies any obsolete credential they would otherwise accept |
-| `owner` kind and fence owner-continuity readers | must convert with account authority, not only change a label | D3-1a, in one versioned data/reader transition; historical author IDs stay |
+| `knowledge_create_thread` in `registerKnowledgeTools`, `/api/knowledge` in `http-server.ts` and `authentication-http.ts`, and the `create_thread` case in `knowledge-service.ts` | `knowledge-editor.tsx` calls `knowledgeRequest` in `knowledge-client.ts` on the shared content route | D3-2 removes the old dispatch alongside the Knowledge data client |
+| `/api/identity/admin` in `http-server.ts` | `identity-management.ts` still sends `create-knowledge-project` | D3-3 replaces project creation |
+| `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for port selection in `project add` and for the local `doctor` report | D3-3 replaces port selection. D3-8 removes the aggregate dependency of the local report |
+| `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
+| `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
+| `/api/runtime/mutate`, `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | Human leases, configuration and verification have their own authority and receipts | D3-4 replaces claims, D3-5 runtime effects, D3-6 configuration and D3-7 tests |
+| `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | The wait uses a session-bound cursor and a compact status view | D3-3 moves `project.wait` after D1c |
+| Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
+| Internal `IdentityService.describeIdentity` calls | `provider-knowledge-application.ts`, `knowledge-service.ts`, `dev-vault-service.ts` and `remote-verification-controller.ts` recheck existing actors | D3-2, D3-9 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 | Intent origin lookup and proof (`6d680061`, deferred D2) | first real cancellation/recovery consumer | D3-7 |
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 | Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
 
-The deferral inventory is bounded by these deletion steps. Before D3-1e is
-accepted, replace module-level names with the exact source dispatch cases and
-browser call sites found on its implementation head. A newly discovered old
-path cannot disappear from accounting because it was absent in this plan.
+The installation dashboard joins a registration to its snapshot by
+`registrationId`. The aggregate still supplies the following fields.
+
+- D3-3 owns the registration mapping, including registrations without a
+  parent. Keep worktree metadata used by `worktree-insights.ts` until a
+  replacement preserves default-branch protection, merge state and age.
+  D3-8 removes the remaining snapshot metadata and discovery diagnostics.
+- D3-4 owns reservation details. D3-5 owns runtime details and resource
+  samples. D3-6 owns configuration and test presets.
+- D3-7 owns test runs, history and the queue. D3-8 owns storage, capacity,
+  Godot web export, MCP status and the listen address of the open-mode banner.
+  The listener kind in `session.describe` cannot supply a host and port.
+
+The deferral inventory is bounded by these deletion steps. Add each newly
+found caller to its family before accepting the change.
 
 ## Test budget and execution policy
 
