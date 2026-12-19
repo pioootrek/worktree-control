@@ -67,6 +67,7 @@ export {
   createRoleOperations, isReleasedRoleResult, ROLE_GRANTS_LIMIT, ROLE_OPERATION_IDS,
   type RoleAdministrationStore, type RoleChangeRequest, type RoleOperationId, type RoleOperationPorts,
 } from "./role-administration";
+export { createCoordinationOperations, type CoordinationOperations } from "./coordination";
 export { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeDiscoveryLimits, type WorktreeGit } from "./adapters/worktree-discovery";
 export { InstallationVerifier, type InstallationPolicy, type InstallationPolicyReader, type InstallationVerifierOptions } from "./adapters/installation-verifier";
 export { AgentTokenVerifier, type AgentCredentialReader, type AgentCredentialRecord, type AgentTokenVerifierOptions } from "./adapters/agent-token-verifier";
