@@ -50,6 +50,14 @@ import { absorb, isThenable } from "./synchronous";
  * row with its binding and verifier before the secret is released, the
  * unchanged identity of a still-live renewed session, the exact original
  * close receipt.
+ *
+ * A phase clock (the runner's, sampled after the boundary's own) that
+ * observes the authenticated, matching row at or past its deadline (an
+ * unclosed row's expiry, a close receipt's retention) removes that exact row
+ * through `CoordinationStore.expire` before refusing, as the boundary does: an
+ * observed expiry stays final however the clock moves afterwards. A reversed
+ * clock, a mismatched row, a still-valid read and any other failure write
+ * nothing.
  */
 
 /** Deadline of a never-used session, from its creation. */
@@ -137,6 +145,25 @@ const sameIdentity = (left: Readonly<CoordinationRow>, right: Readonly<Coordinat
 
 /** The latest time a row records; a phase clock earlier than it is a reversal, as the boundary and the store treat it. */
 const latest = (row: Readonly<CoordinationRow>) => Math.max(row.createdAt, row.firstUsedAt ?? 0, row.lastActivityAt ?? 0, row.closedAt ?? 0);
+
+/** The deadline that ends a row: an unclosed row's expiry, a close receipt's retention (`null` when missing). */
+const deadline = (row: Readonly<CoordinationRow>) => row.closedAt === null ? row.expiresAt : row.retainUntil;
+
+/** Whether `now` observes `row` at or past its deadline; never under a reversed clock. */
+function elapsed(row: Readonly<CoordinationRow>, now: number): boolean {
+  const end = deadline(row);
+  return now >= latest(row) && end !== null && now >= end;
+}
+
+/**
+ * Removes an authenticated row, matched under this phase's authority, that
+ * `now` observes at or past its deadline. Only a synchronous `undefined` is a
+ * cleanup; a throw, a thenable or any answer is
+ * `internal`/`coordination_expire_failed`. Callers refuse in every case.
+ */
+function expire(store: CoordinationStore, row: Readonly<CoordinationRow>, now: number): void {
+  if (port(() => store.expire({ ...row }, now), "coordination_expire_failed") !== undefined) throw corrupt("coordination_expire_failed");
+}
 
 const accountOf = (actor: Actor): string | null => actor.kind === "human" || actor.kind === "agent" ? actor.accountId : null;
 
@@ -327,8 +354,10 @@ const openTrust: CoordinationTrust = Object.freeze({
       if (authority.coordinationSession !== null || facts.row !== null) throw unconfirmed();
       // The open presentation carries no row: the new one is read here, live in [createdAt, expiresAt) of this phase's clock.
       const stored = rowCopy(port(() => facts.store.read(row.id), "coordination_read_failed"));
-      if (!stored || !sameRow(stored, row) || stored.closedAt !== null || at < latest(stored) || !(at < stored.expiresAt)) throw unconfirmed();
+      if (!stored || !sameRow(stored, row) || stored.closedAt !== null || at < latest(stored)) throw unconfirmed();
       if (!issued(stored, authority, facts) || stored.verifier !== verifierOf(secret)) throw unconfirmed();
+      // The exact new row, observed expired by this clock: removed, never released.
+      if (elapsed(stored, at)) { expire(facts.store, stored, at); throw unconfirmed(); }
     } catch {
       throw unconfirmed();
     }
@@ -353,7 +382,9 @@ function renewOperation(): MutationOperation<Empty, Readonly<CoordinationRow>, C
         const now = phaseClock(scope.now);
         if (session.id !== row.id || session.generation !== row.generation || !sameBinding(session.binding, facts.binding)
           || !issued(row, authority, facts)) throw sessionChanged();
-        if (row.closedAt !== null || now < latest(row) || now >= row.expiresAt) throw sessionNotLive();
+        if (row.closedAt !== null || now < latest(row)) throw sessionNotLive();
+        // Observed expired by this clock after the boundary's earlier sample: removed before the refusal, never extended.
+        if (elapsed(row, now)) { expire(facts.store, row, now); throw sessionNotLive(); }
         // 2. The commit point; renewal keeps no record.
         scope.commit();
         // 3. One transaction re-checks the exact row and extends only its deadline.
@@ -382,10 +413,11 @@ const renewTrust: CoordinationTrust = Object.freeze({
       const session = authority.coordinationSession, current = facts.row ? rowCopy(facts.row) : undefined;
       if (!session || !current || !sameIdentity(current, renewed)) throw unconfirmed();
       if (session.id !== current.id || session.generation !== current.generation || !sameBinding(session.binding, facts.binding)) throw unconfirmed();
-      if (!issued(current, authority, facts) || current.closedAt !== null || at < latest(current) || at < latest(renewed) || !(at < current.expiresAt)
+      if (!issued(current, authority, facts) || current.closedAt !== null || at < latest(current) || at < latest(renewed)
         || current.expiresAt < renewed.expiresAt) {
         throw unconfirmed();
       }
+      if (elapsed(current, at)) { expire(facts.store, current, at); throw unconfirmed(); }
     } catch {
       throw unconfirmed();
     }
@@ -410,6 +442,8 @@ function closeOperation(): MutationOperation<Empty, Readonly<CoordinationRow>, C
         if (!issued(row, authority, facts)) throw sessionChanged();
         // Past the entry commit point: a reversed clock is an unknown outcome, never a write the store would refuse anyway.
         if (now < latest(row)) throw sessionNotLive();
+        // Observed past its expiry or its receipt's retention by this clock: removed instead of a close the store would refuse.
+        if (elapsed(row, now)) { expire(facts.store, row, now); throw sessionNotLive(); }
         // One transaction closes the exact live row once, or answers its retained receipt unchanged.
         const closed = sessionRow(written(facts.store.close({ ...row }, now), false), "invalid_close_outcome");
         if (!sameIdentity(closed, row) || closed.closedAt === null || closed.retainUntil === null || !(now < closed.retainUntil)
@@ -434,9 +468,10 @@ const closeTrust: CoordinationTrust = Object.freeze({
       const facts = factsOf(authority, "close");
       const current = facts.row ? rowCopy(facts.row) : undefined;
       if (!current || authority.coordinationSession !== null || !sameRow(current, closed)) throw unconfirmed();
-      if (current.closedAt === null || current.retainUntil === null || at < latest(current) || !(at < current.retainUntil) || !issued(current, authority, facts)) {
+      if (current.closedAt === null || current.retainUntil === null || at < latest(current) || !issued(current, authority, facts)) {
         throw unconfirmed();
       }
+      if (elapsed(current, at)) { expire(facts.store, current, at); throw unconfirmed(); }
     } catch {
       throw unconfirmed();
     }

@@ -75,6 +75,12 @@ class MemoryCoordinationStore implements CoordinationStore {
     stored.retainUntil = now + RECEIPT;
     return { ...stored };
   }
+  expire(row: CoordinationRow, now: number): void {
+    this.calls.push("expire");
+    const stored = this.#exact(row, now);
+    if (now < (stored.closedAt === null ? stored.expiresAt : stored.retainUntil!)) throw new Error("not_expired");
+    this.rows.delete(row.id);
+  }
 }
 
 function coordinationWorld() {
@@ -83,8 +89,11 @@ function coordinationWorld() {
   const idempotency = new MemoryIdempotency();
   const runner = new OperationRunner(world.runtime({ idempotency }));
   const ops = createCoordinationOperations();
+  /** How far the boundary's clock samples behind the runner's: an expiry first observed at the runner's later sample. */
+  const lag = { boundary: 0 };
   const boundary = (mode: AuthenticationMode, listener: Exclude<ListenerKind, "offline">) =>
-    createListenerBoundary({ mode, listener, verifier: world.verifier, open: () => world.listenerOpen.value, coordination: { store, now: () => world.clock.now } });
+    createListenerBoundary({ mode, listener, verifier: world.verifier, open: () => world.listenerOpen.value,
+      coordination: { store, now: () => world.clock.now - lag.boundary } });
   /** One installation token in token mode, presented on MCP; `mint` adds a presentation. */
   const token = (credentialId: string) => {
     const secret = `wsi-${credentialId}`;
@@ -101,8 +110,14 @@ function coordinationWorld() {
     if (!result.ok) throw new Error(JSON.stringify(result.error));
     return result;
   };
-  return { world, store, idempotency, runner, ops, boundary, token, operator, value };
+  return { world, store, idempotency, runner, ops, boundary, token, operator, value, lag };
 }
+
+/** The reason a synchronous call refuses with; `"ok"` when it returns. */
+const reasonOf = (call: () => unknown): unknown => {
+  try { call(); } catch (error) { return (error as { reason?: unknown }).reason; }
+  return "ok";
+};
 
 const before = (category: string, status: number, reason: string, retry = "none") => ({ ok: false, error: answer(category, status, reason, retry, "not_started") });
 const mismatch = before("unauthenticated", 401, "coordination_purpose_mismatch", "reauthenticate");
@@ -358,6 +373,7 @@ describe("coordination operations: open, renew and close", () => {
     const renewed = await value(ops.renew, credential.mint({ kind: "active", secret }));
     expect(renewed).toEqual({ ok: true, value: { sessionId, expiresAt: iso(world.clock.now + IDLE) }, replayed: false });
     expect(store.rows.get(sessionId)).toMatchObject({ id: sessionId, generation: 1, verifier: sha256(secret), createdAt: created, closedAt: null });
+    expect(store.calls).not.toContain("expire");
   });
 
   it("refuses renewal under a reversed clock before its commit point", async () => {
@@ -372,6 +388,8 @@ describe("coordination operations: open, renew and close", () => {
     expect(result.ok).toBe(false);
     expect((result as unknown as { error: { effect: string } }).error.effect).toBe("not_started");
     expect(store.calls).not.toContain("renew");
+    expect(store.calls).not.toContain("expire");
+    expect(store.rows.has(sessionId)).toBe(true);
   });
 
   it("closes once, repeats the original terminal result, and leaves the closed binding usable for nothing else", async () => {
@@ -388,6 +406,7 @@ describe("coordination operations: open, renew and close", () => {
     expect(await runner.mutationRelease(ops.close, credential.mint({ kind: "close", secret }), {}, staged.options)).toEqual({ status: "committed" });
     expect(staged.writes).toMatchObject([{ kind: "commit", value: { sessionId, closedAt } }]);
     expect(store.rows.get(sessionId)).toMatchObject({ closedAt: Date.parse(closedAt), retainUntil: Date.parse(closedAt) + RECEIPT });
+    expect(store.calls).not.toContain("expire");
     // The binding confers nothing after its close: neither its earlier active context nor a new active presentation.
     expect((await runner.run(ops.renew, active, {})).ok).toBe(false);
     expect((await runner.run(sessionDescribe, active, {})).ok).toBe(false);
@@ -408,5 +427,140 @@ describe("coordination operations: open, renew and close", () => {
     expect(staged.writes).toHaveLength(1);
     expect(staged.writes[0]).toMatchObject({ kind: "refuse", value: { status: expect.any(Number), effect: "committed" } });
     expect(JSON.stringify(staged.writes)).not.toContain(secret);
+  });
+});
+
+describe("coordination operations: expiry observed at the runner's clock", () => {
+  const unconfirmedRelease = answer("conflict", 409, "coordination_release_unconfirmed", "none", "committed");
+  type Opened = { sessionId: string; secret: string };
+
+  it("removes an unused or used session that renewal observes expired after the boundary's earlier sample; T−1 revives nothing", async () => {
+    for (const used of [false, true]) {
+      const { world, store, ops, runner, token, value, lag } = coordinationWorld();
+      const credential = token("inst-1");
+      const { sessionId, secret } = (await value(ops.open, credential.mint({ kind: "open" }))).value as Opened;
+      let deadline = world.clock.now + FIRST_USE;
+      if (used) {
+        world.clock.now += 1_000;
+        deadline = store.use(store.rows.get(sessionId)!, world.clock.now).expiresAt;
+      }
+      const active = credential.mint({ kind: "active", secret });
+      world.clock.now = deadline;
+      lag.boundary = 1;
+      store.calls.length = 0;
+      const late = await runner.run(ops.renew, active, {});
+      expect(late, String(used)).toMatchObject({ ok: false, error: { category: "unauthenticated", reason: "coordination_session_not_live", effect: "not_started" } });
+      expect(store.calls, String(used)).toContain("expire");
+      expect(store.calls, String(used)).not.toContain("renew");
+      expect(store.rows.has(sessionId), String(used)).toBe(false);
+      world.clock.now = deadline - 1;
+      lag.boundary = 0;
+      expect(await runner.run(ops.renew, active, {}), String(used))
+        .toMatchObject({ ok: false, error: { reason: "coordination_session_changed", effect: "not_started" } });
+      expect(reasonOf(() => credential.mint({ kind: "active", secret })), String(used)).toBe("invalid_coordination_session");
+      expect(store.calls.filter(call => call === "renew"), String(used)).toEqual([]);
+    }
+  });
+
+  it("removes a renewed session that the final release phase observes expired, and withholds the release", async () => {
+    const { world, store, ops, runner, token, value, lag } = coordinationWorld();
+    const credential = token("inst-1");
+    const deadline = world.clock.now + FIRST_USE;
+    const { sessionId, secret } = (await value(ops.open, credential.mint({ kind: "open" }))).value as Opened;
+    world.clock.now += 1_000;
+    const staged = recordingDelivery(world, { stage: async () => { world.clock.now = deadline; lag.boundary = 1; } });
+    expect(await runner.mutationRelease(ops.renew, credential.mint({ kind: "active", secret }), {}, staged.options)).toEqual({ status: "committed" });
+    expect(staged.writes).toMatchObject([{ kind: "refuse", value: unconfirmedRelease }]);
+    expect(store.calls).toContain("expire");
+    expect(store.rows.has(sessionId)).toBe(false);
+    world.clock.now = deadline - 1;
+    lag.boundary = 0;
+    expect(reasonOf(() => credential.mint({ kind: "active", secret }))).toBe("invalid_coordination_session");
+  });
+
+  it("removes the new row of an open whose final release phase observes its first-use deadline, and never releases the secret", async () => {
+    const { world, store, ops, runner, token } = coordinationWorld();
+    const credential = token("inst-1");
+    const created = world.clock.now;
+    const staged = recordingDelivery(world, { stage: async () => { world.clock.now = created + FIRST_USE; } });
+    expect(await runner.mutationRelease(ops.open, credential.mint({ kind: "open" }), {}, staged.options)).toEqual({ status: "committed" });
+    expect(staged.writes).toMatchObject([{ kind: "refuse", value: unconfirmedRelease }]);
+    expect(JSON.stringify(staged.writes)).not.toContain("wcs_");
+    expect(store.calls).toContain("expire");
+    expect(store.rows.size).toBe(0);
+  });
+
+  it("removes a session or a close receipt that close observes past its deadline at entry; T−1 revives nothing", async () => {
+    for (const receipt of [false, true]) {
+      const { world, store, ops, runner, token, value, lag } = coordinationWorld();
+      const credential = token("inst-1");
+      const { sessionId, secret } = (await value(ops.open, credential.mint({ kind: "open" }))).value as Opened;
+      world.clock.now += 1_000;
+      let deadline = store.use(store.rows.get(sessionId)!, world.clock.now).expiresAt;
+      if (receipt) {
+        world.clock.now += 1_000;
+        deadline = Date.parse(((await value(ops.close, credential.mint({ kind: "close", secret }))).value as { closedAt: string }).closedAt) + RECEIPT;
+      }
+      const closing = credential.mint({ kind: "close", secret });
+      world.clock.now = deadline;
+      lag.boundary = 1;
+      store.calls.length = 0;
+      expect((await runner.run(ops.close, closing, {})).ok, String(receipt)).toBe(false);
+      expect(store.calls, String(receipt)).toContain("expire");
+      expect(store.calls, String(receipt)).not.toContain("close");
+      expect(store.rows.has(sessionId), String(receipt)).toBe(false);
+      world.clock.now = deadline - 1;
+      lag.boundary = 0;
+      expect(await runner.run(ops.close, closing, {}), String(receipt))
+        .toMatchObject({ ok: false, error: { reason: "coordination_session_changed", effect: "not_started" } });
+      expect(reasonOf(() => credential.mint({ kind: "close", secret })), String(receipt)).toBe("invalid_coordination_session");
+    }
+  });
+
+  it("removes a close receipt that the final release phase observes past its retention, and withholds the release", async () => {
+    const { world, store, ops, runner, token, value, lag } = coordinationWorld();
+    const credential = token("inst-1");
+    const { sessionId, secret } = (await value(ops.open, credential.mint({ kind: "open" }))).value as Opened;
+    world.clock.now += 1_000;
+    const closedAt = world.clock.now;
+    const staged = recordingDelivery(world, { stage: async () => { world.clock.now = closedAt + RECEIPT; lag.boundary = 1; } });
+    expect(await runner.mutationRelease(ops.close, credential.mint({ kind: "close", secret }), {}, staged.options)).toEqual({ status: "committed" });
+    expect(staged.writes).toMatchObject([{ kind: "refuse", value: unconfirmedRelease }]);
+    expect(store.calls).toContain("expire");
+    expect(store.rows.has(sessionId)).toBe(false);
+    world.clock.now = closedAt + RECEIPT - 1;
+    lag.boundary = 0;
+    expect(reasonOf(() => credential.mint({ kind: "close", secret }))).toBe("invalid_coordination_session");
+  });
+
+  it("writes nothing and refuses when the cleanup throws or answers a thenable", async () => {
+    const failures: Array<(store: MemoryCoordinationStore) => void> = [
+      store => { store.expire = () => { throw new Error("disk"); }; },
+      store => { store.expire = (() => Promise.reject(new Error("late"))) as never; },
+      store => { store.expire = (() => 1) as never; },
+    ];
+    for (const fail of failures) {
+      const { world, store, ops, runner, token, value, lag } = coordinationWorld();
+      const credential = token("inst-1");
+      const deadline = world.clock.now + FIRST_USE;
+      const { sessionId, secret } = (await value(ops.open, credential.mint({ kind: "open" }))).value as Opened;
+      const active = credential.mint({ kind: "active", secret });
+      fail(store);
+      world.clock.now = deadline;
+      lag.boundary = 1;
+      const late = await runner.run(ops.renew, active, {});
+      expect(late).toMatchObject({ ok: false, error: { effect: "not_started" } });
+      expect(store.calls).not.toContain("renew");
+      expect(store.rows.has(sessionId)).toBe(true);
+      // The open's final confirmation refuses as well, and keeps the secret.
+      world.clock.now = deadline;
+      lag.boundary = 0;
+      const created = world.clock.now;
+      const staged = recordingDelivery(world, { stage: async () => { world.clock.now = created + FIRST_USE; } });
+      await runner.mutationRelease(ops.open, credential.mint({ kind: "open" }), {}, staged.options);
+      expect(staged.writes).toMatchObject([{ kind: "refuse", value: unconfirmedRelease }]);
+      expect(JSON.stringify(staged.writes)).not.toContain("wcs_");
+      expect(store.rows.size).toBe(2);
+    }
   });
 });

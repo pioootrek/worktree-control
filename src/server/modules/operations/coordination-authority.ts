@@ -62,6 +62,14 @@ export interface CoordinationStore {
   renew(row: CoordinationRow, now: number): CoordinationRow;
   use(row: CoordinationRow, now: number): CoordinationRow;
   close(row: CoordinationRow, now: number): CoordinationRow;
+  /**
+   * Immediate cleanup of an observed expiry: deletes `row` under the fence
+   * only while the stored row is still exactly `row` and, at `now`, an
+   * unclosed row past its expiry or a close receipt past its retention;
+   * anything else is left unchanged. Called only for a correctly
+   * authenticated, matching presentation. Returns nothing.
+   */
+  expire(row: CoordinationRow, now: number): void;
 }
 
 /**
@@ -362,7 +370,7 @@ export function coordinationOption(value: unknown): CoordinationOption | undefin
   if (typeof value !== "object" || value === null) throw new TypeError("Invalid coordination option.");
   const { store, now } = value as Record<string, unknown>;
   if (typeof now !== "function" || typeof store !== "object" || store === null) throw new TypeError("Invalid coordination option.");
-  for (const method of ["policy", "read", "capacity", "create", "renew", "use", "close"]) {
+  for (const method of ["policy", "read", "capacity", "create", "renew", "use", "close", "expire"]) {
     if (typeof (store as Record<string, unknown>)[method] !== "function") throw new TypeError("Invalid coordination option.");
   }
   return Object.freeze({ store: store as CoordinationStore, now: now as () => number });
@@ -386,7 +394,9 @@ export interface CoordinationAdmission {
    * One phase: re-reads the live policy and the stored row and compares them
    * with the mint baseline. Returns the session reference the phase's
    * authority carries (only for `active`) and the phase's facts. Throws
-   * `unauthenticated`.
+   * `unauthenticated`. The boundary calls it at mint, after its live listener
+   * and credential checks, before the context exists; that first phase is the
+   * earliest that may expire the row in the store.
    */
   phase(): { session: CoordinationSessionRef | null; facts: CoordinationFacts };
 }
@@ -429,18 +439,48 @@ function follows(last: Readonly<CoordinationRow>, next: Readonly<CoordinationRow
 /** The latest time a row records; a clock earlier than it is refused. */
 const latest = (row: Readonly<CoordinationRow>) => Math.max(row.createdAt, row.firstUsedAt ?? 0, row.lastActivityAt ?? 0, row.closedAt ?? 0);
 
-/** Whether the row may be used by a presentation of `kind` at `now`. Only `close` accepts a retained close receipt. */
-function usable(kind: CoordinationKind, row: Readonly<CoordinationRow>, now: number): boolean {
-  if (now < latest(row)) return false;
-  if (row.closedAt === null) return now < row.expiresAt;
-  return kind === "close" && now < row.retainUntil!;
+/** The deadline that ends a row: an unclosed row's expiry, a close receipt's retention. */
+const deadline = (row: Readonly<CoordinationRow>) => row.closedAt === null ? row.expiresAt : row.retainUntil!;
+
+/** Whether `now` observes the row at or past its deadline; never under a reversed clock. */
+const elapsed = (row: Readonly<CoordinationRow>, now: number) => now >= latest(row) && now >= deadline(row);
+
+const sameRow = (left: Readonly<CoordinationRow>, right: Readonly<CoordinationRow>) => FIELDS.every(field => left[field] === right[field]);
+
+/**
+ * Refuses, without a write, a row that a presentation of `kind` cannot use
+ * at `now`: a clock earlier than the row's latest time, a row past its
+ * deadline, or a close receipt presented for anything but `close`.
+ */
+function requireLive(kind: CoordinationKind, row: Readonly<CoordinationRow>, now: number): void {
+  if (now < latest(row) || now >= deadline(row)) throw unauthenticated("coordination_session_not_live");
+  if (row.closedAt !== null && kind !== "close") throw unauthenticated("coordination_session_not_live");
+}
+
+/**
+ * Removes an authenticated, matching row observed at or past its deadline,
+ * then refuses it with `coordination_session_not_live`: an observed expiry is
+ * final once the cleanup commits. A cleanup that throws, answers a thenable
+ * or answers anything is `coordination_unavailable`, never an admission.
+ */
+function expireAndRefuse(store: CoordinationStore, row: Readonly<CoordinationRow>, now: number): never {
+  const answer: unknown = call(() => store.expire({ ...row }, now));
+  if (answer !== undefined) throw unauthenticated("coordination_unavailable");
+  throw unauthenticated("coordination_session_not_live");
 }
 
 /**
  * Begins the admission of a parsed presentation for an authenticated subject.
  * At mint the row must exist, match the presented verifier in constant time
  * and have been issued to exactly this subject, binding, listener, mode and
- * live policy, and be usable now. Throws `unauthenticated`.
+ * live policy, and be usable now. Every phase admits only a row that follows
+ * the last one it admitted. Only such an authenticated, matching row observed
+ * at or past its deadline is expired in the store; a missing or mismatched
+ * row, a reversed clock and a valid read write nothing. Mint itself never
+ * writes: an expiry it observes is removed by the mandatory first phase, after
+ * the boundary's live listener and credential checks, at the later of the two
+ * observations, and refused whatever that phase meets. Throws
+ * `unauthenticated`.
  * @internal
  */
 export function beginCoordination(option: CoordinationOption, presentation: ParsedPresentation, subject: CoordinationSubject): CoordinationAdmission {
@@ -451,6 +491,8 @@ export function beginCoordination(option: CoordinationOption, presentation: Pars
   const binding = bindingOf(subject, baselinePolicy);
   if (!binding) throw unauthenticated("invalid_coordination_session");
   let last: Readonly<CoordinationRow> | null = null;
+  /** The mint's clock when it observed `last` at or past its deadline; consumed by the first phase. */
+  let observedExpiry: number | null = null;
   if (kind !== "open") {
     const id = presentation.id!, verifier = presentation.verifier!;
     const at = readNow(now);
@@ -458,7 +500,8 @@ export function beginCoordination(option: CoordinationOption, presentation: Pars
     if (!row || row.id !== id || !sameVerifier(row.verifier, verifier) || !issuedTo(row, subject, binding, baselinePolicy)) {
       throw unauthenticated("invalid_coordination_session");
     }
-    if (!usable(kind, row, at)) throw unauthenticated("coordination_session_not_live");
+    if (elapsed(row, at)) observedExpiry = at;
+    else requireLive(kind, row, at);
     last = row;
   }
   const session: CoordinationSessionRef | null = kind === "active" && last
@@ -475,8 +518,17 @@ export function beginCoordination(option: CoordinationOption, presentation: Pars
       if (last) {
         const at = readNow(now);
         row = readRow(store, last.id);
+        const observed = observedExpiry;
+        observedExpiry = null;
+        if (observed !== null) {
+          // The first phase of a mint that observed the expiry: the listener and the credential were checked
+          // live just before. Only the unchanged row is removed; this context is refused in every case.
+          if (row && sameRow(row, last) && issuedTo(row, subject, binding, policy)) expireAndRefuse(store, row, Math.max(observed, at));
+          throw unauthenticated("coordination_session_not_live");
+        }
         if (!row || !follows(last, row) || !issuedTo(row, subject, binding, policy)) throw unauthenticated("coordination_session_changed");
-        if (!usable(kind, row, at)) throw unauthenticated("coordination_session_not_live");
+        if (elapsed(row, at)) expireAndRefuse(store, row, at);
+        requireLive(kind, row, at);
         last = row;
       }
       const facts: CoordinationFacts = Object.freeze({

@@ -27,9 +27,11 @@ const failure = (call: () => unknown): string => {
 const sameRow = (left: CoordinationRow, right: CoordinationRow) =>
   (Object.keys(left) as Array<keyof CoordinationRow>).every(key => left[key] === right[key]);
 
-/** In-memory double of the session store's semantics: exact-row writes, deadlines and receipts. */
+/** In-memory double of the session store's semantics: exact-row writes, deadlines, receipts and observed expiry. */
 class MemoryStore implements CoordinationStore {
   readonly rows = new Map<string, CoordinationRow>();
+  /** Every `expire` call, made or refused. */
+  readonly expiries: Array<{ id: string; now: number }> = [];
   installationId = INSTALLATION;
   policyGeneration = 0;
   policy() { return { installationId: this.installationId, policyGeneration: this.policyGeneration }; }
@@ -61,6 +63,14 @@ class MemoryStore implements CoordinationStore {
     current.closedAt = now;
     current.retainUntil = now + RECEIPT;
     return { ...current };
+  }
+  /** The exact stored row, still at or past its deadline and not under a reversed clock, is deleted; anything else throws. */
+  expire(row: CoordinationRow, now: number): void {
+    this.expiries.push({ id: row.id, now });
+    const current = this.#exact(row);
+    if (now < Math.max(current.createdAt, current.firstUsedAt ?? 0, current.lastActivityAt ?? 0, current.closedAt ?? 0)) throw new Error("clock_reversal");
+    if (now < (current.closedAt === null ? current.expiresAt : current.retainUntil!)) throw new Error("not_expired");
+    this.rows.delete(row.id);
   }
   tamper(id: string, change: Partial<CoordinationRow>): void { this.rows.set(id, { ...this.rows.get(id)!, ...change }); }
   #exact(row: CoordinationRow): CoordinationRow {
@@ -160,7 +170,9 @@ describe("the presentation boundary", () => {
 
   it("refuses a malformed coordination option when the boundary is created", () => {
     const w = world();
-    for (const coordination of [null, {}, { store: w.store }, { store: {}, now: () => T0 }, { store: { ...w.store, close: 1 }, now: () => T0 }]) {
+    const withoutExpire = Object.fromEntries(["policy", "read", "capacity", "create", "renew", "use", "close"].map(method => [method, () => undefined]));
+    for (const coordination of [null, {}, { store: w.store }, { store: {}, now: () => T0 }, { store: { ...w.store, close: 1 }, now: () => T0 },
+      { store: withoutExpire, now: () => T0 }, { store: { ...withoutExpire, expire: true }, now: () => T0 }]) {
       expect(() => createListenerBoundary({ mode: "better-auth", listener: "mcp", verifier: w.verifier, open: () => true, coordination: coordination as never }))
         .toThrow(TypeError);
     }
@@ -323,7 +335,9 @@ describe("active presentations", () => {
     expect(currentAuthority(context).coordinationSession).toMatchObject({ id, generation: 1 });
     w.clock.now += IDLE;
     expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_not_live");
-    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    // The observed expiry removed the row: a new presentation finds no session.
+    expect(w.store.rows.has(id)).toBe(false);
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
   });
 
   it("expire an unused session 120 seconds after creation", () => {
@@ -333,8 +347,8 @@ describe("active presentations", () => {
     w.clock.now = T0 + FIRST_USE - 1;
     expect(failure(() => currentAuthority(context))).toBe("ok");
     w.clock.now = T0 + FIRST_USE;
-    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_not_live");
     expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_changed");
   });
 
   it("end at the absolute lifetime however often the session is used", () => {
@@ -405,7 +419,7 @@ describe("close presentations", () => {
     expect(failure(() => w.mcp({ kind: "active", secret: w.secret }))).toBe("unauthenticated:coordination_session_not_live");
     w.clock.now = closed.closedAt! + RECEIPT;
     expect(failure(() => currentAuthorityWithCredential(first, "close"))).toBe("unauthenticated:coordination_session_not_live");
-    expect(failure(() => w.mcp({ kind: "close", secret: w.secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(failure(() => w.mcp({ kind: "close", secret: w.secret }))).toBe("unauthenticated:invalid_coordination_session");
   });
 
   it("never let a closed session regress to active, and refuse a swept receipt", () => {
@@ -426,6 +440,241 @@ describe("close presentations", () => {
     const context = w.mcp({ kind: "close", secret: w.secret });
     w.clock.now += IDLE;
     expect(failure(() => currentAuthorityWithCredential(context, "close"))).toBe("unauthenticated:coordination_session_not_live");
+  });
+});
+
+describe("observed expiry", () => {
+  type World = ReturnType<typeof world>;
+  /** A session for `presentation` that ends at `deadline`: an unused row, a used row, or a close receipt. */
+  const states: Record<string, (w: World) => { id: string; secret: string; kind: "active" | "close"; purpose: "renew" | "close"; deadline: number }> = {
+    unused: w => ({ ...w.issue(), kind: "active", purpose: "renew", deadline: T0 + FIRST_USE }),
+    used: w => {
+      const session = w.issue();
+      w.clock.now += 1_000;
+      return { ...session, kind: "active", purpose: "renew", deadline: w.store.use(w.store.read(session.id)!, w.clock.now).expiresAt };
+    },
+    receipt: w => {
+      const session = w.issue();
+      w.clock.now += 1_000;
+      w.store.use(w.store.read(session.id)!, w.clock.now);
+      w.clock.now += 1_000;
+      return { ...session, kind: "close", purpose: "close", deadline: w.store.close(w.store.read(session.id)!, w.clock.now).retainUntil! };
+    },
+  };
+
+  it("removes the exact row once an existing context observes its deadline, so T−1 revives and extends nothing", () => {
+    for (const [name, state] of Object.entries(states)) {
+      const w = world();
+      const session = state(w);
+      const presentation = { kind: session.kind, secret: session.secret };
+      const context = w.mcp(presentation);
+      const phase = () => currentAuthorityWithCredential(context, session.purpose);
+      w.clock.now = session.deadline - 1;
+      expect(failure(phase), name).toBe("ok");
+      const before = w.store.read(session.id)!;
+      expect(w.store.expiries, name).toEqual([]);
+      w.clock.now = session.deadline;
+      expect(failure(phase), name).toBe("unauthenticated:coordination_session_not_live");
+      expect(w.store.expiries, name).toEqual([{ id: session.id, now: session.deadline }]);
+      expect(w.store.rows.has(session.id), name).toBe(false);
+      w.clock.now = session.deadline - 1;
+      expect(failure(phase), name).toBe("unauthenticated:coordination_session_changed");
+      expect(failure(() => w.mcp(presentation)), name).toBe("unauthenticated:invalid_coordination_session");
+      expect(() => w.store.use(before, w.clock.now), name).toThrow("stale_row");
+      expect(() => w.store.renew(before, w.clock.now), name).toThrow("stale_row");
+      expect(w.store.expiries, name).toHaveLength(1);
+    }
+  });
+
+  it("removes it when a new presentation observes the deadline at mint, for new and pre-existing contexts at T−1", () => {
+    for (const [name, state] of Object.entries(states)) {
+      const w = world();
+      const session = state(w);
+      const presentation = { kind: session.kind, secret: session.secret };
+      const existing = w.mcp(presentation);
+      w.clock.now = session.deadline;
+      expect(failure(() => w.mcp(presentation)), name).toBe("unauthenticated:coordination_session_not_live");
+      expect(w.store.expiries, name).toEqual([{ id: session.id, now: session.deadline }]);
+      expect(w.store.rows.has(session.id), name).toBe(false);
+      w.clock.now = session.deadline - 1;
+      expect(failure(() => w.mcp(presentation)), name).toBe("unauthenticated:invalid_coordination_session");
+      expect(failure(() => currentAuthorityWithCredential(existing, session.purpose)), name).toBe("unauthenticated:coordination_session_changed");
+      expect(w.store.expiries, name).toHaveLength(1);
+    }
+  });
+
+  it("removes the row at the later of the mint's and its first phase's observations, and never when the row is gone", () => {
+    const deadline = T0 + FIRST_USE;
+    for (const step of [-1, 1]) {
+      const w = world();
+      const { id, secret } = w.issue();
+      w.clock.now = step < 0 ? deadline : deadline - 1;
+      // The clock moves between the mint's observation and its first phase's.
+      const read = w.store.read.bind(w.store);
+      let reads = 0;
+      w.store.read = (key: string) => { const row = read(key); if (reads++ === 0) w.clock.now += step; return row; };
+      expect(failure(() => w.mcp({ kind: "active", secret })), String(step)).toBe("unauthenticated:coordination_session_not_live");
+      expect(w.store.expiries, String(step)).toEqual([{ id, now: deadline }]);
+      expect(w.store.rows.has(id), String(step)).toBe(false);
+      w.store.read = read;
+      w.clock.now = deadline - 1;
+      expect(failure(() => w.mcp({ kind: "active", secret })), String(step)).toBe("unauthenticated:invalid_coordination_session");
+    }
+    // The mint observed the expiry; the row is gone by its first phase: refused as expired, nothing written.
+    const w = world();
+    const { id, secret } = w.issue();
+    w.clock.now = deadline;
+    const read = w.store.read.bind(w.store);
+    let reads = 0;
+    w.store.read = (key: string) => { const row = read(key); if (reads++ === 0) w.store.rows.delete(id); return row; };
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.expiries).toEqual([]);
+  });
+
+  it("never writes at mint before its first phase checked the listener: closed unix, MCP and API listeners at the deadline", () => {
+    const w = world();
+    const operator = w.issue(operatorOnUnix);
+    const onMcp = w.issue();
+    const onApi = w.issue({ ...botOnMcp, listener: "api" });
+    const mints = [
+      () => w.unix({ kind: "active", secret: operator.secret }),
+      () => w.mcp({ kind: "close", secret: onMcp.secret }),
+      () => w.boundary("better-auth", "api").mint(w.asBot(), { kind: "active", secret: onApi.secret }),
+    ];
+    w.clock.now = T0 + FIRST_USE;
+    w.listener.open = false;
+    for (const mint of mints) expect(failure(mint)).toBe("unauthenticated:listener_closed");
+    expect(w.store.expiries).toEqual([]);
+    expect(w.store.rows.size).toBe(3);
+    w.listener.open = true;
+    for (const mint of mints) expect(failure(mint)).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.expiries.map(entry => entry.id)).toEqual([operator.id, onMcp.id, onApi.id]);
+    expect(w.store.rows.size).toBe(0);
+  });
+
+  it("never writes at mint for a credential revoked or rotated between its verification and the first phase", () => {
+    const changes: Array<(w: World) => void> = [
+      w => { w.verifier.revoke("agent_token", "c-bot"); },
+      w => { w.verifier.update("agent_token", "c-bot", current => ({ ...current, identity: { ...current.identity, generation: 2 } })); },
+      w => { w.verifier.update("agent_token", "c-bot", current => ({ ...current, actor: { kind: "agent", accountId: A("eve") } })); },
+    ];
+    for (const change of changes) {
+      const w = world();
+      const { id, secret } = w.issue();
+      w.clock.now = T0 + FIRST_USE;
+      const verify = w.verifier.verify.bind(w.verifier);
+      w.verifier.verify = (...args) => { const answer = verify(...args); change(w); return answer; };
+      expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:credential_no_longer_valid");
+      expect(w.store.expiries).toEqual([]);
+      expect(w.store.rows.has(id)).toBe(true);
+    }
+  });
+
+  it("applies the same rule to the unix operator", () => {
+    const w = world();
+    const { id, secret } = w.issue(operatorOnUnix);
+    const context = w.unix({ kind: "active", secret });
+    w.clock.now = T0 + FIRST_USE;
+    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.rows.has(id)).toBe(false);
+    w.clock.now -= 1;
+    expect(failure(() => w.unix({ kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
+  });
+
+  it("leaves a still-retained receipt presented as active, and removes it once its retention elapsed", () => {
+    const w = world();
+    const { id, secret } = w.issue();
+    const active = w.mcp({ kind: "active", secret });
+    w.clock.now += 1_000;
+    const closed = w.store.close(w.store.read(id)!, w.clock.now);
+    w.clock.now = closed.retainUntil! - 1;
+    expect(failure(() => currentAuthority(active))).toBe("unauthenticated:coordination_session_not_live");
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.expiries).toEqual([]);
+    expect(w.store.read(id)).toEqual(closed);
+    w.clock.now = closed.retainUntil!;
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.expiries).toEqual([{ id, now: closed.retainUntil! }]);
+    expect(w.store.rows.has(id)).toBe(false);
+  });
+
+  it("never removes a row for a wrong secret, another binding, a stale credential, another policy or a changed row", () => {
+    const w = world();
+    const { id, secret } = w.issue();
+    const context = w.mcp({ kind: "active", secret });
+    w.clock.now = T0 + FIRST_USE;
+    const wrong = `${secret.slice(0, -1)}${secret.endsWith("0") ? "1" : "0"}`;
+    expect(failure(() => w.mcp({ kind: "active", secret: wrong }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(failure(() => w.mcp({ kind: "close", secret: wrong }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(failure(() => w.mcp({ kind: "active", secret }, w.asBot("token-bot-2")))).toBe("unauthenticated:invalid_coordination_session");
+    expect(failure(() => w.boundary("better-auth", "api").mint(w.asBot(), { kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(failure(() => w.unix({ kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(failure(() => w.mcp({ kind: "active", secret }, w.asBot("unknown")))).toBe("unauthenticated:invalid_credential");
+    w.store.policyGeneration = 1;
+    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_changed");
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
+    w.store.policyGeneration = 0;
+    w.listener.open = false;
+    expect(isListenerClosure((() => { try { currentAuthority(context); } catch (error) { return error; } })())).toBe(true);
+    w.listener.open = true;
+    w.verifier.update("agent_token", "c-bot", current => ({ ...current, identity: { ...current.identity, generation: 2 } }));
+    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:credential_no_longer_valid");
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(w.store.expiries).toEqual([]);
+    expect(w.store.rows.has(id)).toBe(true);
+    // A row whose immutable identity changed under an existing context is refused as changed, never removed.
+    const fresh = world();
+    const session = fresh.issue();
+    const existing = fresh.mcp({ kind: "active", secret: session.secret });
+    fresh.store.tamper(session.id, { verifier: "f".repeat(64) });
+    fresh.clock.now = T0 + FIRST_USE;
+    expect(failure(() => currentAuthority(existing))).toBe("unauthenticated:coordination_session_changed");
+    expect(failure(() => fresh.mcp({ kind: "active", secret: session.secret }))).toBe("unauthenticated:invalid_coordination_session");
+    expect(fresh.store.expiries).toEqual([]);
+    expect(fresh.store.rows.has(session.id)).toBe(true);
+  });
+
+  it("writes nothing on a valid read or under a reversed clock", () => {
+    const w = world();
+    const { id, secret } = w.issue();
+    const context = w.mcp({ kind: "active", secret });
+    const stored = w.store.read(id)!;
+    for (const at of [T0, T0 + 1, T0 + FIRST_USE - 1]) {
+      w.clock.now = at;
+      expect(failure(() => currentAuthority(context))).toBe("ok");
+      expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("ok");
+      expect(failure(() => currentAuthorityWithCredential(w.mcp({ kind: "close", secret }), "close"))).toBe("ok");
+    }
+    expect(w.store.expiries).toEqual([]);
+    expect(w.store.read(id)).toEqual(stored);
+    w.store.use(stored, T0 + 1_000);
+    w.clock.now = T0 + 999;
+    expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_session_not_live");
+    expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(failure(() => w.mcp({ kind: "close", secret }))).toBe("unauthenticated:coordination_session_not_live");
+    expect(w.store.expiries).toEqual([]);
+    expect(w.store.rows.has(id)).toBe(true);
+  });
+
+  it("authenticates nothing when the cleanup throws, answers a thenable or answers a value", () => {
+    const failures: Array<(store: MemoryStore) => void> = [
+      store => { store.expire = () => { throw new Error("disk"); }; },
+      store => { store.expire = (() => Promise.reject(new Error("late"))) as never; },
+      store => { store.expire = (() => Promise.resolve()) as never; },
+      store => { store.expire = (() => true) as never; },
+    ];
+    for (const fail of failures) {
+      const w = world();
+      const { id, secret } = w.issue();
+      const context = w.mcp({ kind: "active", secret });
+      const closing = w.mcp({ kind: "close", secret });
+      fail(w.store);
+      w.clock.now = T0 + FIRST_USE;
+      expect(failure(() => currentAuthority(context))).toBe("unauthenticated:coordination_unavailable");
+      expect(failure(() => currentAuthorityWithCredential(closing, "close"))).toBe("unauthenticated:coordination_unavailable");
+      expect(failure(() => w.mcp({ kind: "active", secret }))).toBe("unauthenticated:coordination_unavailable");
+      expect(w.store.rows.has(id)).toBe(true);
+    }
   });
 });
 
