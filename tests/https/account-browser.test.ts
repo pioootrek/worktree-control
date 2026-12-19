@@ -586,6 +586,17 @@ describe("account GUI against the real controller over HTTPS", () => {
 
       // The dashboard never asked the deferred runtime routes or the retired identity read.
       expect(seen).toEqual([]);
+      // Probe the retired paths explicitly through Caddy with the same signed-in browser.
+      const refused = { status: 401, body: { code: "invalid_credential" } };
+      expect(await page.evaluate(async () => {
+        const response = await fetch("/api/identity", {
+          mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error",
+        });
+        return { status: response.status, body: await response.json() };
+      })).toEqual(refused);
+      expect(await pagePost(page, "/api/runtime/read", { operation: "list-projects" })).toEqual(refused);
+      expect(await operation(page, "project.list")).toEqual({ status: 200, body: { items: [], nextCursor: null } });
+      expect(seen).toEqual(["/api/identity", "/api/runtime/read"]);
       await signOut(page);
       await signedOut(page);
     } finally {
