@@ -368,6 +368,50 @@ and actual drain before close. Installed scripts exercise both paths in all
 three supported modes; the RBAC script hides/restores the controller's synthetic
 socket to prove an installed failure without touching host state.
 
+### Coordination authority (D1c-1)
+
+The [admission and delivery map](auth-phase-p-sessions-plan.md#d1c-1-admission-and-delivery-map)
+applies to three unmounted mutations. Each takes exactly `{}`. The listener
+authenticates the request as usual. A session presentation is additional
+evidence. The request cannot name an owner in its payload. The worker and
+offline listeners are excluded. CLI coordination uses the running controller's
+private unix socket, including when a lock-held offline command would otherwise
+be available.
+
+A `CoordinationSessionRef` contains an ID, a session generation and a binding.
+The session generation starts at one and stays fixed for that identity.
+Renewal changes a deadline. Each new session has its own random ID.
+
+- A credential binding contains the accepted path, credential ID and
+  credential generation. The original actor must still match. Anonymous
+  access uses the anonymous installation verifier.
+- A local operator binding contains the checkpoint installation ID, actor
+  `operator`, `via: unix`, active mode and policy generation. Each admission
+  requires a live unix boundary. The operator's credential stays null.
+
+At every presentation the listener must also match the issuing listener.
+The checks cover the stored actor, installation, active mode, policy
+generation, expiry and secret verifier. An invalid presentation fails the
+request even when the operation accepts a caller without a session.
+The session carries no grants. Claim holders, run origins, worker assignments
+and ownership projections compare the complete reference. Worker assignments
+also require the recorded account. Original-intent lookup still needs the
+original credential.
+
+The first successful `coordination.open` release carries the secret once.
+A completed keyed replay supplies the identifier alone. Another binding
+cannot recover the original receipt. A caller that lost the first answer
+can open an independent session with a new key. The first session expires
+under its own deadlines and keeps any ownership it already acquired.
+
+`coordination.renew` requires a live session. Neither renewal nor discovery
+counts as qualifying activity. `coordination.close` can authenticate the
+original presentation during the bounded retention of its close receipt.
+Only that operation can use the receipt, and it can only return the original
+terminal result. Fresh authorization and the delivery policy apply again
+after any staging, even for a repeat close. A concurrent revocation can
+prevent delivery after the close has committed.
+
 ### Credential revalidation
 
 At mint, the boundary copies and deep-freezes the credential identity, actor,
@@ -1759,7 +1803,7 @@ Nothing about a cause is released.
 
 **Claim relation.** The relation is `none` without an active claim and `other`
 with one. `own` needs the caller's coordination session as the holder. Stored
-claims carry none, and coordination sessions do not exist yet (D1c), so no
+claims carry none, and the session operations remain unmounted, so no
 caller of this surface sees `own`, and no session adopts a claim. The active
 claim is evaluated in the read's own predicate, with the expiry rules that
 `expireReservations` applies before a write, without writing.
@@ -2808,7 +2852,7 @@ receipt (`claim_not_held`, `not_found` or `resource_changed`).
 
 Delta 3, owner decision `42019833`. The predicate `claim_holder_if_claimed`
 holds when the slot's `claim` relation has no holder, or when its holder is
-the caller's coordination session (identifier, generation and credential).
+the caller's coordination session (identifier, generation and full binding).
 Otherwise it is `claim_held`/`claim_held_by_another_session`. Full authority
 is not exempt, and a caller without a coordination session only passes an
 absent claim.
@@ -3004,7 +3048,7 @@ implementation.
 | Operator thread writes attributed as `installation` with method `none` (D2b-2) | Historical through schema 55. [Step 56](auth-phase-p-operator-plan.md) distinguishes new local writes. |
 
 The `run_originating_session` predicate only compares the caller's
-coordination session with the run's recorded origin session and credential.
+coordination session with the run's recorded origin session and full binding.
 It is the rule for ordinary cancel from the originating session. It is **not**
 the I1 original-intent lookup. That lookup is the `intent_origin` predicate
 (see [Original intent](#original-intent)); the query operation that uses it is
@@ -3125,9 +3169,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   (see [Knowledge thread write](#knowledge-thread-write-d2b-2)). The grants
   snapshot returns active grants only.
   The resolver keeps versions that are never reused for one reference.
-- **Coordination sessions and leases.** Issuance, lease secret, renewal,
-  expiry, generation changes, disconnect and restart. The module only compares
-  a `CoordinationSessionRef` that a verifier returns.
+- **Coordination sessions and leases.** [D1c-1](#coordination-authority-d1c-1)
+  covers the session store and operations. Transport binding, shared capacity
+  and real-client acceptance remain due before the first consumer.
 - **Resolver adapter for the new kinds.** A `project_claim` resolves while its
   project exists and carries a `claim` relation with a `null` holder when no
   claim exists; its version changes with every claim change. `schedule`,
@@ -3298,8 +3342,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Coordination-session issuance and storage (`coordination.*`) and
-  `project.wait` remain open. The project resource views in row 1.R moved
+- Transport binding for `coordination.*` and `project.wait` remain open.
+  The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.
 - Moving the 204 current operations onto the registry, as decided in the
