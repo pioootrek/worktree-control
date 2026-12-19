@@ -188,6 +188,12 @@ controller, Caddy 2.11.3, real TLS, two SSE connections, certificate
 replacement, an unavailable backend, an expired certificate, local CLI access,
 and Chromium through `pnpm test:https`.
 
+On the authorization integration branch, the account browser test also
+checks the `Origin` of project reads against the public HTTPS address, port
+included. It grants a reader role through the local CLI, loads the project's
+worktrees in Chromium, then revokes the role and verifies that the project
+and its paths disappear on refresh.
+
 [install]: https://caddyserver.com/docs/install
 [automatic-https]: https://caddyserver.com/docs/automatic-https
 [local-https]: https://caddyserver.com/docs/automatic-https#local-https

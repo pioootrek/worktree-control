@@ -2227,6 +2227,11 @@ TOTP/passkey protection retain their existing rules.
 
 ### Human runtime access
 
+The commands and membership rules below apply to the release candidate.
+On the integration branch, [grant a project role](#manage-roles-integration-branch)
+to make the project visible. See the [project reads and action limits](#replace-old-browser-and-cli-reads-integration-branch)
+before changing access.
+
 Protected `runtime-access` commands give a person explicit permissions on one
 registered runtime project. There is no default project access, including for
 the owner. Knowledge memberships confer no runtime access, and runtime
@@ -2276,9 +2281,9 @@ and a failed probe shows a retry state rather than the token dashboard.
 
 - **Sign-in** with email and password, then a TOTP code or a passkey when the
   account selected one, or directly with a passkey.
-- **Projects:** the permissions above, shown and enforced per project. The
-  dashboard never infers rights from the owner label; denials come from the
-  server and are shown as such.
+- **Projects** shows the runtime permissions above on the release candidate.
+  The integration branch shows [projects and registrations](#replace-old-browser-and-cli-reads-integration-branch)
+  according to the current project roles. The server checks each read.
 - **Knowledge:** tasks, discussions and memory within the person's Knowledge
   membership.
 - **Security:** change password, enable TOTP, register a passkey (two steps:
