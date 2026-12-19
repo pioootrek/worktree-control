@@ -259,6 +259,22 @@ cannot become a successful unbound request. Existing operations that allow
 unbound calls still accept a request with no presentation. Workers and
 offline callers cannot use these bindings.
 
+After proving the installation or cookie identity, the dashboard opens
+a tab binding when it first reads the project list. Present it on the list
+pages and the project's status and worktree reads. Keep identity probes
+and unrelated endpoints independent. A reload can resume a binding only
+when the new document can establish exclusive use. A second tab must
+discard any inherited copy without closing the original tab's session.
+Keep the secret out of persistent storage, messages between tabs and
+lock names. Sign-out discards the local session before attempting close.
+
+Distinguish a validated coordination refusal from a lost login. Discard
+the affected binding. A safe read can restart once with a fresh session,
+starting pagination from the beginning. An ambiguous write never triggers
+replay. A refusal with a presented handle cannot silently turn into an
+unbound success. Lack of capacity to open a first session leaves ordinary
+reads available where the operation already allows them.
+
 The unix socket also carries `Coordination-Operator` on a fresh successful
 open and on subsequent bound requests. Its value is the checkpoint
 installation ID, mode and decimal policy generation separated by dots.
@@ -277,7 +293,12 @@ and the runner's confirmed release commits both the header and the bounded
 negotiation response. A lost response leaves at most the unused lease.
 A new initialize starts an independent lease. DELETE requires a close
 presentation. A stale handle fails authentication before dispatch. Avoid
-HTTP 404 for this refusal because the measured proxy can resend a write.
+HTTP 404 for this refusal because the proxy can resend a write. The
+`mcp-remote` 0.8.2 source also retries some HTTP 401 responses after
+reauthorization. For an authenticated request with a valid RPC ID and
+a stale binding return a JSON-RPC error carrying the operation refusal
+over HTTP 200. Keep credential failures on the existing authentication
+path. Count the HTTP attempts and the durable effects in the proxy trial.
 
 A cancellation identifies a live logical session and a typed JSON-RPC
 request ID. A number and its string representation are distinct. Reserve a
