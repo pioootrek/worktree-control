@@ -4,7 +4,7 @@ import { OperationError } from "./errors";
 import { OperationRegistry, type QueryOperation, type StreamOperation } from "./operation";
 import { admissionRefusal, createWorld, P } from "./operations-fixture";
 import { onProject } from "./requirements";
-import { OperationRunner, type StreamItem } from "./runner";
+import { OperationRunner, type RunOptions, type StreamItem } from "./runner";
 import { collect, deferred, gatedAdmission, tick, unhandledDuring } from "./runner-fixture";
 
 /**
@@ -536,5 +536,120 @@ describe("direct query refusal delivery (D3-1e)", () => {
       .toEqual({ status: "refused", error: answer("invalid_request", 400, "invalid_input") });
     expect(fixture.admission.events).toEqual([]);
     expect(work.plans).toBe(0);
+  });
+
+  describe("a caller who already left (review #14)", () => {
+    const cancelled = answer("unavailable", 503, "request_cancelled", "retry");
+    /** Direct `refuse`, a staged `refusal`, both, and `refuse` with a staged success. */
+    type Mode = "direct" | "buffered" | "both" | "stage";
+    const modes: readonly Mode[] = ["direct", "buffered", "both", "stage"];
+    const released = (fixture: ReturnType<typeof createWorld>, mode: Mode, extra: object = {}) => {
+      const d = delivery(fixture, extra);
+      const options = mode === "buffered" ? { ...d.options, refuse: undefined, refusal: d.refusal }
+        : mode === "both" ? { ...d.options, refusal: d.refusal }
+          : mode === "stage" ? { ...d.options, async stage(value: unknown) { d.record("value")(value); } } : d.options;
+      return { ...d, options };
+    };
+    const broken = (operation: WorktreeQuery): WorktreeQuery => ({ ...operation, parse: () => { throw new OperationError("invalid_request", "invalid_registration"); } });
+    /** Refusals found before any admitted phase, and a request that would succeed. */
+    const inputs: [string, (operation: WorktreeQuery) => WorktreeQuery, RunOptions, string][] = [
+      ["an invalid registration", broken, {}, "invalid_registration"],
+      ["an idempotency key", operation => operation, { idempotencyKey: "k-1" }, "idempotency_not_supported"],
+      ["a valid request", operation => operation, {}, "request_cancelled"],
+    ];
+
+    for (const mode of modes) {
+      it.each(inputs)(`${mode}: an already aborted request with %s is request_cancelled, with no phase, plan, discovery, stage or write`, async (_name, shape, extra) => {
+        const { world: fixture, alice } = world();
+        const { operation, log: work } = worktrees(fixture), d = released(fixture, mode, { ...extra, signal: AbortSignal.abort() });
+        expect(await new OperationRunner(fixture.runtime()).queryRelease(shape(operation), alice.context, { registrationId: REG.id }, d.options))
+          .toEqual({ status: "refused", error: cancelled });
+        expect(d.log).toEqual([]);
+        expect(work).toMatchObject({ plans: 0, works: 0, projected: 0 });
+        expect(fixture.admission.events).toEqual([]);
+      });
+    }
+
+    it.each(inputs)("without either delivery, an already aborted request with %s returns what run returns, writing nothing", async (_name, shape, extra, reason) => {
+      const { world: fixture, alice } = world();
+      const { operation, log: work } = worktrees(fixture), runner = new OperationRunner(fixture.runtime()), signal = AbortSignal.abort();
+      const normal = await runner.run(shape(operation), alice.context, { registrationId: REG.id }, { ...extra, signal });
+      expect(normal).toMatchObject({ ok: false, error: { reason } });
+      if (normal.ok) throw new Error("expected refusal");
+      const commit = vi.fn();
+      expect(await runner.queryRelease(shape(operation), alice.context, { registrationId: REG.id },
+        { eligible: () => true, connected: () => true, deadline: fixture.clock.now + 60_000, commit, ...extra, signal }))
+        .toEqual({ status: "refused", error: normal.error });
+      expect(commit).not.toHaveBeenCalled();
+      expect(work).toMatchObject({ plans: 0, works: 0 });
+    });
+
+    it("still refuses malformed delivery options of an already aborted request as invalid_input", async () => {
+      const { world: fixture, alice } = world();
+      const { operation, log: work } = worktrees(fixture), signal = AbortSignal.abort();
+      for (const extra of [{ refuse: "write" }, { stage: "write" }, { expectedCanonical: "{}" }, { refusal: { stage: async () => undefined } }, { deadline: NaN }]) {
+        const d = delivery(fixture, { ...extra, signal });
+        expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options as never), JSON.stringify(Object.keys(extra)))
+          .toEqual({ status: "refused", error: answer("invalid_request", 400, "invalid_input") });
+        expect(d.log).toEqual([]);
+      }
+      expect(work).toMatchObject({ plans: 0, works: 0 });
+      expect(fixture.admission.events).toEqual([]);
+    });
+
+    it.each(modes)("%s: keeps the release policy's own refusal when the policy answers an aborted request first", async mode => {
+      for (const reason of ["release_not_eligible", "release_timed_out"] as const) {
+        const { world: fixture, alice } = world();
+        const { operation, log: work } = worktrees(fixture);
+        const policy = reason === "release_not_eligible" ? { eligible: () => false } : { deadline: fixture.clock.now };
+        const d = released(fixture, mode, { ...policy, signal: AbortSignal.abort() });
+        const runner = new OperationRunner(fixture.runtime());
+        // Inside a caller's admission step 1 still runs, and its release policy answers before the abort.
+        expect(await fixture.admission.run(() => runner.queryRelease(operation, alice.context, { registrationId: REG.id }, d.options)), reason)
+          .toEqual({ status: "refused", error: reason === "release_timed_out" ? answer("unavailable", 503, reason, "retry") : answer("unavailable", 503, reason) });
+        expect(d.log).toEqual([]);
+        expect(work).toMatchObject({ plans: 0, works: 0 });
+      }
+    });
+
+    it.each(modes)("%s: a refusal of step 1 for a caller who left during plan is request_cancelled, never staged or written", async mode => {
+      for (const leave of [false, true]) {
+        const { world: fixture, alice } = world();
+        const controller = new AbortController();
+        const { operation, log: work } = worktrees(fixture);
+        const refusing: WorktreeQuery = { ...operation, plan: () => { work.plans++; if (leave) controller.abort(); throw new OperationError("conflict", "plan_refused"); } };
+        const d = released(fixture, mode, { signal: controller.signal });
+        const result = await new OperationRunner(fixture.runtime()).queryRelease(refusing, alice.context, { registrationId: REG.id }, d.options);
+        if (!leave) {
+          // Control: the same refusal is delivered while the caller is still there.
+          expect(result).toEqual({ status: "committed" });
+          expect(d.kinds()).toEqual(mode === "direct" || mode === "stage" ? ["refuse"] : ["stage", "staged"]);
+          continue;
+        }
+        expect(result).toEqual({ status: "refused", error: cancelled });
+        expect(d.log).toEqual([]);
+        expect(work).toMatchObject({ plans: 1, works: 0, projected: 0 });
+        expect(runs(fixture)).toBe(1);
+      }
+    });
+
+    it("prepares no staged success once the caller left during the first fresh decision of step 3", async () => {
+      for (const leave of [false, true]) {
+        const { world: fixture, alice } = world();
+        const controller = new AbortController();
+        const { operation, log: work } = worktrees(fixture);
+        const leaving: WorktreeQuery = { ...operation, project: (result, release) => { if (leave) controller.abort(); return operation.project(result, release); } };
+        const d = released(fixture, "stage", { signal: controller.signal });
+        const result = await new OperationRunner(fixture.runtime()).queryRelease(leaving, alice.context, { registrationId: REG.id }, d.options);
+        if (!leave) {
+          expect(result).toEqual({ status: "committed" });
+          expect(d.kinds()).toEqual(["value", "commit"]);
+          continue;
+        }
+        expect(result).toEqual({ status: "refused", error: cancelled });
+        expect(d.log).toEqual([]);
+        expect(work).toMatchObject({ works: 1, projected: 1 });
+      }
+    });
   });
 });

@@ -753,4 +753,90 @@ describe("direct refusal delivery (D3-1e)", () => {
     expect(refuse).not.toHaveBeenCalled();
     expect(f.world.admission.events.length).toBe(before);
   });
+
+  describe("a caller who already left (review #14)", () => {
+    const cancelled = publicError("unavailable", 503, "request_cancelled", "retry");
+    type Mode = "direct" | "buffered" | "both";
+    const modes: readonly Mode[] = ["direct", "buffered", "both"];
+    const hooks = (w: ReturnType<typeof writes>, mode: Mode): Partial<ReadReleaseOptions<Value>> =>
+      mode === "direct" ? { refuse: w.refuse } : mode === "buffered" ? { refusal: w.refusal() } : { refuse: w.refuse, refusal: w.refusal() };
+    /** Refusals found before any admitted phase, and a request that would succeed. */
+    const inputs: [string, unknown, RunOptions, string][] = [
+      ["an invalid project ID", {}, {}, "invalid_project_id"],
+      ["an idempotency key", project, { idempotencyKey: "k" }, "idempotency_not_supported"],
+      ["a valid request", project, {}, "request_cancelled"],
+    ];
+
+    for (const mode of modes) {
+      it.each(inputs)(`${mode}: an already aborted request with %s is request_cancelled, with no phase, read, stage or write`, async (_name, raw, extra) => {
+        const f = projectFixture(), w = writes(f.world);
+        const before = f.world.admission.events.length;
+        expect(await f.runner.readRelease(f.read, f.alice.context, raw, options(w.commit, { ...extra, ...hooks(w, mode), signal: AbortSignal.abort() })))
+          .toEqual({ status: "refused", error: cancelled });
+        expect(w.log).toEqual([]);
+        expect(f.reads.count).toBe(0);
+        expect(f.world.admission.events.length).toBe(before);
+      });
+    }
+
+    it.each(inputs)("without either delivery, an already aborted request with %s returns what run returns, writing nothing", async (_name, raw, extra, reason) => {
+      const f = projectFixture(), commit = vi.fn(), signal = AbortSignal.abort();
+      const normal = await f.runner.run(f.read, f.alice.context, raw, { ...extra, signal });
+      expect(normal).toMatchObject({ ok: false, error: { reason } });
+      if (normal.ok) throw new Error("expected refusal");
+      expect(await f.runner.readRelease(f.read, f.alice.context, raw, options(commit, { ...extra, signal })))
+        .toEqual({ status: "refused", error: normal.error });
+      expect(commit).not.toHaveBeenCalled();
+      expect(f.reads.count).toBe(0);
+    });
+
+    it("still refuses malformed delivery options of an already aborted request as invalid_input", async () => {
+      const f = projectFixture(), signal = AbortSignal.abort(), staged = vi.fn();
+      const refusal = { stage: async () => undefined, commit: staged };
+      const before = f.world.admission.events.length;
+      for (const extra of [{ refuse: 17 }, { refusal: { stage: async () => undefined } }, { refusal, expectedCanonical: "{}" }, { deadline: NaN }]) {
+        const commit = vi.fn(), refuse = vi.fn();
+        expect(await f.runner.readRelease(f.read, f.alice.context, {}, options(commit, { refuse, ...extra, signal } as never)), JSON.stringify(Object.keys(extra)))
+          .toEqual({ status: "refused", error: publicError("invalid_request", 400, "invalid_input") });
+        expect(commit).not.toHaveBeenCalled();
+        expect(refuse).not.toHaveBeenCalled();
+      }
+      expect(staged).not.toHaveBeenCalled();
+      expect(f.reads.count).toBe(0);
+      expect(f.world.admission.events.length).toBe(before);
+    });
+
+    it.each(modes)("%s: keeps the release policy's own refusal when the policy answers an aborted request first", async mode => {
+      for (const reason of ["release_not_eligible", "release_timed_out"] as const) {
+        const f = projectFixture(), w = writes(f.world);
+        const policy = reason === "release_not_eligible" ? { eligible: () => false } : { deadline: f.world.clock.now };
+        // Inside a caller's admission the phase still runs, and its release policy answers before the abort.
+        const result = await f.world.admission.run(() => f.runner.readRelease(f.read, f.alice.context, project,
+          options(w.commit, { ...policy, ...hooks(w, mode), signal: AbortSignal.abort() })));
+        expect(result, reason).toEqual({ status: "refused", error: reason === "release_timed_out"
+          ? publicError("unavailable", 503, reason, "retry") : publicError("unavailable", 503, reason) });
+        expect(w.log).toEqual([]);
+        expect(f.reads.count).toBe(0);
+      }
+    });
+
+    it.each(modes)("%s: the read's refusal for a caller who left during the read is request_cancelled, never staged or written", async mode => {
+      for (const leave of [false, true]) {
+        const f = projectFixture(), w = writes(f.world), controller = new AbortController();
+        f.read.read = () => { f.reads.count++; if (leave) controller.abort(); throw new OperationError("gone", "fixture_gone"); };
+        const before = f.world.admission.events.length;
+        const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, { ...hooks(w, mode), signal: controller.signal }));
+        if (!leave) {
+          // Control: the same refusal is delivered while the caller is still there.
+          expect(result).toEqual({ status: "committed" });
+          expect(w.kinds()).toEqual(mode === "direct" ? ["refuse"] : ["stage", "staged"]);
+          continue;
+        }
+        expect(result).toEqual({ status: "refused", error: cancelled });
+        expect(w.log).toEqual([]);
+        expect(f.reads.count).toBe(1);
+        expect(f.world.admission.events.length - before).toBe(1);
+      }
+    });
+  });
 });

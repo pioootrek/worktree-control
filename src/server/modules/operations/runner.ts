@@ -191,7 +191,10 @@ export interface ReadReleaseOptions<P> extends RunOptions {
    * or with `expectedCanonical`. Then the result is `committed`; a throw or
    * thenable is `commit_failed`, never followed by another write. A refusal
    * of the release policy, a refused admission, invalid delivery options and
-   * a failed `stage` are only returned as `refused`, for the transport.
+   * a failed `stage` are only returned as `refused`, for the transport. With
+   * `refuse` or `refusal`, an operation's refusal that would be staged or
+   * written after `signal` aborted is returned as `unavailable`/
+   * `request_cancelled` instead, never with its own reason.
    */
   refuse?(error: PublicOperationError): void;
 }
@@ -956,10 +959,13 @@ export class OperationRunner {
     } catch (error) {
       const refused = failure(error, null, signal);
       const active = delivery, frozenGate = gate, ready = planned;
-      // Invalid options, the release policy, a refused admission, a caller who left: returned, never staged or written.
-      if (!active || !frozenGate || signal?.aborted || !operationRefusal(active, error)) return { status: "refused", error: refused };
+      // Invalid options, the release policy, a refused admission: returned as they are, never staged or written.
+      if (!active || !frozenGate || !operationRefusal(active, error)) return { status: "refused", error: refused };
       // Admitted, but the read did not refuse (the commit's own failure): returned.
       if (ready && !(held.refused && held.error === error)) return { status: "refused", error: refused };
+      // The operation's refusal for a caller who already left: cancelled, never its reason, which no fresh phase
+      // validated and which the transport would write. Without either delivery only the refusal is returned, as by `run`.
+      if (signal?.aborted && (refusal || active.refuse)) return { status: "refused", error: failure(cancelled(), null, signal) };
       // Reproduced in a fresh phase: the full read when its input parsed, otherwise the authority,
       // listener and policy checks (never the account-mode gate, which input refusals precede)
       // before the same input refusal.
@@ -1030,7 +1036,8 @@ export class OperationRunner {
   private async releaseRefusal(refusal: RefusalRelease, delivery: ReadDelivery, error: PublicOperationError,
     reproduce: () => void): Promise<ReadReleaseResult> {
     const { signal, deadline } = delivery;
-    if (signal?.aborted) return { status: "refused", error };
+    // A caller who left is never staged for, nor handed the unvalidated refusal.
+    if (signal?.aborted) return { status: "refused", error: failure(cancelled(), null, signal) };
     try {
       const expected = canonicalJson(error);
       await this.runtime.admission.idle(async () => { await Reflect.apply(refusal.stage, refusal, [error]); });
@@ -1264,6 +1271,8 @@ export class OperationRunner {
       if (stage) {
         const staged = await admitted(() => this.queryPhase(query, context, done, signal, active.check));
         if (!("value" in staged)) return staged;
+        // A caller who left during that phase: no envelope is prepared (step 3, so only returned).
+        if (signal?.aborted) throw cancelled();
         expected = canonicalJson(staged.value);
         // From here a refusal is never staged: `stage` already prepared this call's one envelope.
         progress.step = "staged";
@@ -1285,11 +1294,14 @@ export class OperationRunner {
     } catch (error) {
       const refused = failure(error, null, signal);
       const active = delivery, { step, planned, resources } = progress, done = worked;
-      // Invalid options, the release policy, a refused admission, a caller who left, a failed or abandoned
-      // `stage` and anything after it: returned, never staged or written.
-      if (!active || signal?.aborted || step === "staged" || !operationRefusal(active, error)) return { status: "refused", error: refused };
+      // Invalid options, the release policy, a refused admission, a failed or abandoned `stage` and anything
+      // after it: returned as they are, never staged or written.
+      if (!active || step === "staged" || !operationRefusal(active, error)) return { status: "refused", error: refused };
       // Admitted, but no phase refused (the commit's own failure): returned.
       if ((step === "plan" || step === "release") && !(held.refused && held.error === error)) return { status: "refused", error: refused };
+      // The operation's refusal for a caller who already left: cancelled, never its reason, which no fresh phase
+      // validated and which the transport would write. Without either delivery only the refusal is returned, as by `run`.
+      if (signal?.aborted && (refusal || active.refuse)) return { status: "refused", error: failure(cancelled(), null, signal) };
       // Reproduced by the step that refused, in a fresh admitted phase; the work never runs again.
       const reproduce = () => {
         if (step === "release" && done) { this.queryPhase(query, context, done, signal, active.check); return; }
