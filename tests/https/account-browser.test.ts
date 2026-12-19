@@ -242,7 +242,16 @@ function recordRuntimeRequests(page: Page): string[] {
 }
 
 interface ClaimAnswer { operation: string; projectId: string; claim: { reservationId: string; worktreePath: string }; startRequested: boolean; error: unknown; replayed: boolean }
-interface TestEnvelope { cursor: string; status: { runId: string; projectId: string; presetId: string; worktreePath: string; phase: string; exitCode: number | null } }
+/** The scoped run envelope that `enqueue` and `status` answer, and that a changed `wait` carries as `result`. */
+interface TestEnvelope {
+  schemaVersion: 1; epoch: string; cursor: string; observedAt: string; retryAfterMs: number | null;
+  status: { runId: string; projectId: string; presetId: string; worktreePath: string; phase: string; exitCode: number | null };
+}
+/**
+ * One `wait` long poll: not an envelope. A changed answer carries the new envelope as `result` and its cursor; an
+ * unchanged one (the poll timed out) only the same cursor. `errorCode` appears only when the waiter budget is spent.
+ */
+interface WaitAnswer { changed: boolean; result?: TestEnvelope; epoch: string; cursor: string; retryAfterMs: number; errorCode?: string }
 
 describe("account GUI against the real controller over HTTPS", () => {
   let directory = "";
@@ -464,28 +473,73 @@ describe("account GUI against the real controller over HTTPS", () => {
       const presetId = tree?.presets.find(preset => /(?:^|:)test$/.test(preset.id))?.id;
       expect(presetId, "the fixture's passing test preset on its main worktree").toBeTruthy();
 
-      const claimed = await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false });
-      expect(claimed).toMatchObject({ status: 200, body: { operation: "claim", projectId: registrationId, claim: { worktreePath: main }, startRequested: false, error: null, replayed: false } });
-      const { reservationId } = (claimed.body as ClaimAnswer).claim;
-      expect(reservationId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(await runtime("mutate", { operation: "renew", projectId: registrationId, idempotencyKey: randomUUID(), reservationId, ttlSeconds: 1800 }))
-        .toMatchObject({ status: 200, body: { operation: "renew", projectId: registrationId, claim: { reservationId, worktreePath: main }, replayed: false } });
+      // The full-authority local read of the registration's claim relation: `other` for any held claim, else `none`.
+      const claimState = async () => {
+        const result = await fixture.cliResult(["projects", "list"]);
+        expect(result.code, result.stderr).toBe(0);
+        const listed = JSON.parse(result.stdout) as { items: Array<{ projectId: string | null; registrations: Array<{ registrationId: string; claim: string }> }> };
+        return listed.items.find(item => item.projectId === runtimeProjectId)?.registrations.find(entry => entry.registrationId === registrationId)?.claim;
+      };
+      expect(await claimState(), "no claim before this proof").toBe("none");
+      // A claim this proof took and has not released, and a run it queued that has not finished: a failure below
+      // cancels and releases them, so later tests start from no claim, and then reports the original failure.
+      let held: string | null = null, unfinished: string | null = null;
+      try {
+        const claimed = await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false });
+        const taken = (claimed.body as { claim?: { reservationId?: unknown } } | null)?.claim?.reservationId;
+        held = typeof taken === "string" ? taken : null;
+        expect(claimed).toMatchObject({ status: 200, body: { operation: "claim", projectId: registrationId, claim: { worktreePath: main }, startRequested: false, error: null, replayed: false } });
+        const { reservationId } = (claimed.body as ClaimAnswer).claim;
+        expect(reservationId).toMatch(/^[0-9a-f-]{36}$/);
+        expect(await claimState(), "the claim is held").toBe("other");
+        expect(await runtime("mutate", { operation: "renew", projectId: registrationId, idempotencyKey: randomUUID(), reservationId, ttlSeconds: 1800 }))
+          .toMatchObject({ status: 200, body: { operation: "renew", projectId: registrationId, claim: { reservationId, worktreePath: main }, replayed: false } });
 
-      const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID(), reservationId });
-      expect(enqueued).toMatchObject({ status: 200, body: { schemaVersion: 1, status: { projectId: registrationId, presetId, worktreePath: main } } });
-      let envelope = enqueued.body as TestEnvelope;
-      const runId = envelope.status.runId;
-      // Each wait is a bounded long poll on the run's own cursor; no fixed sleep.
-      for (const deadline = Date.now() + 45_000; !TERMINAL_PHASES.has(envelope.status.phase);) {
-        expect(Date.now(), "the test run reached a terminal phase").toBeLessThan(deadline);
-        const next = await runtime("tests", { operation: "wait", runId, projectId: registrationId, cursor: envelope.cursor, timeoutMs: 10_000 });
-        expect(next.status).toBe(200);
-        envelope = next.body as TestEnvelope;
+        const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID(), reservationId });
+        const queuedRun = (enqueued.body as { status?: { runId?: unknown } } | null)?.status?.runId;
+        unfinished = typeof queuedRun === "string" ? queuedRun : null;
+        expect(enqueued).toMatchObject({ status: 200, body: { schemaVersion: 1, epoch: expect.any(String), cursor: expect.any(String), observedAt: expect.any(String),
+          status: { runId: expect.stringMatching(/^[0-9a-f-]{36}$/), projectId: registrationId, presetId, worktreePath: main } } });
+        let envelope = enqueued.body as TestEnvelope;
+        const runId = envelope.status.runId;
+        let cursor = envelope.cursor;
+        // Each wait is a bounded long poll on the run's own cursor; no fixed sleep.
+        for (const deadline = Date.now() + 45_000; !TERMINAL_PHASES.has(envelope.status.phase);) {
+          expect(Date.now(), "the test run reached a terminal phase").toBeLessThan(deadline);
+          const next = await runtime("tests", { operation: "wait", runId, projectId: registrationId, cursor, timeoutMs: 10_000 });
+          expect(next.status, "wait").toBe(200);
+          const answer = next.body as WaitAnswer;
+          // This proof's only waiter never meets the waiter budget, so no answer names an error code.
+          if (answer.changed) {
+            expect(Reflect.ownKeys(answer).sort(), "a changed wait").toEqual(["changed", "cursor", "epoch", "result", "retryAfterMs"]);
+            expect(answer.cursor).not.toBe(cursor);
+            expect(answer.result).toMatchObject({ schemaVersion: 1, epoch: answer.epoch, cursor: answer.cursor,
+              status: { runId, projectId: registrationId, presetId, worktreePath: main } });
+            envelope = answer.result!;
+          } else {
+            expect(answer, "an unchanged wait").toEqual({ changed: false, epoch: envelope.epoch, cursor, retryAfterMs: expect.any(Number) });
+          }
+          cursor = answer.cursor;
+        }
+        unfinished = null;
+        expect(envelope.status).toMatchObject({ runId, projectId: registrationId, presetId, worktreePath: main, phase: "passed", exitCode: 0 });
+
+        expect(await runtime("mutate", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId }))
+          .toMatchObject({ status: 200, body: { operation: "release", projectId: registrationId, reservationId, released: true, replayed: false } });
+        held = null;
+        expect(await claimState(), "the clean release left no claim").toBe("none");
+      } catch (error) {
+        // Best effort only: a cleanup failure is noted, never thrown in place of the original failure.
+        const cleanup = async (step: string, input: object, route: "mutate" | "tests") => {
+          try {
+            const answer = await runtime(route, input);
+            if (answer.status !== 200) console.error(`Cleanup ${step} answered ${answer.status}.`);
+          } catch (cleanupError) { console.error(`Cleanup ${step} failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
+        };
+        if (unfinished) await cleanup("cancel", { operation: "cancel", runId: unfinished, projectId: registrationId }, "tests");
+        if (held) await cleanup("release", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId: held }, "mutate");
+        throw error;
       }
-      expect(envelope.status).toMatchObject({ runId, projectId: registrationId, presetId, worktreePath: main, phase: "passed", exitCode: 0 });
-
-      expect(await runtime("mutate", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId }))
-        .toMatchObject({ status: 200, body: { operation: "release", projectId: registrationId, reservationId, released: true, replayed: false } });
       // None of it was a dashboard request, and none of it conferred a project role.
       expect(seen.length).toBe(direct);
       expect(seen.every(path => path === "/api/runtime/mutate" || path === "/api/runtime/tests")).toBe(true);
