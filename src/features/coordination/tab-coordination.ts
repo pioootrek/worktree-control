@@ -25,7 +25,16 @@
  * entry while the original still holds the lock, discards its copy without
  * sending or closing anything. Without Web Locks nothing is stored or adopted.
  * There is no heartbeat: an adopted binding is renewed once by its first read,
- * and bound reads record their own use.
+ * and bound reads record their own use. A renew that fails without showing
+ * the binding stale or the login lost (no answer, its deadline, a retryable
+ * refusal, an unknown outcome) keeps the adopted binding with its lock and
+ * entry, so a later independent read renews it again instead of opening
+ * another session. Nothing is retried automatically.
+ *
+ * A capacity refusal leaves a read unbound only outside `account` scope and
+ * only before the instance first held or adopted a binding; this holds for the
+ * refused request's waiters and for the cool-down alike. An `account` tab is
+ * never read unbound.
  */
 
 export type TabCoordinationScope = "open" | "token" | "account";
@@ -46,11 +55,20 @@ export interface CoordinationCredential {
 }
 /** One session as the tab presents it. The object's identity names the binding in `discard`. */
 export interface CoordinationSecret { readonly sessionId: string; readonly secret: string }
-/** What `establish` gets: an adopted binding to renew (or `null` to open), and the lifecycle request's own signal. */
-export interface CoordinationTask { readonly candidate: CoordinationSecret | null; readonly signal: AbortSignal }
-/** `capacity`: the open was refused for lack of session capacity; nothing was presented. */
-export type CoordinationOutcome = { readonly kind: "bound"; readonly binding: CoordinationSecret } | { readonly kind: "capacity" };
-export type CoordinationEstablish = (task: CoordinationTask) => Promise<CoordinationOutcome>;
+/**
+ * What `establish` gets: an adopted binding to renew (or `null` to open), and the lifecycle request's own signal.
+ * `retain`, called before `establish` rejects after a transient renew failure, keeps the candidate for a later
+ * read's renew; it has no effect without a candidate or once the request was stopped by an end or an interruption.
+ */
+export interface CoordinationTask { readonly candidate: CoordinationSecret | null; readonly signal: AbortSignal; retain(): void }
+/** What `establish` resolves with. `capacity`: the open was refused for lack of session capacity; nothing was presented. */
+export type CoordinationEstablished = { readonly kind: "bound"; readonly binding: CoordinationSecret } | { readonly kind: "capacity" };
+/**
+ * What `acquire` resolves with. A `capacity` outcome is `unbound` only outside `account` scope and before
+ * this instance first held or adopted a binding; otherwise the read must fail rather than continue unbound.
+ */
+export type CoordinationOutcome = { readonly kind: "bound"; readonly binding: CoordinationSecret } | { readonly kind: "capacity"; readonly unbound: boolean };
+export type CoordinationEstablish = (task: CoordinationTask) => Promise<CoordinationEstablished>;
 
 export interface CoordinationPort {
   readonly scope: TabCoordinationScope;
@@ -85,7 +103,7 @@ const LOCK_PREFIX = "worktree-control.coordination.v1.";
 const LIFECYCLE_DEADLINE_MS = 15_000;
 /** The explicit close is abandoned after this long. */
 const CLOSE_DEADLINE_MS = 5_000;
-/** After a capacity refusal, reads stay unbound this long before another open is tried. */
+/** After a capacity refusal, no other open is tried for this long; see `CoordinationOutcome` for what a read may do meanwhile. */
 const CAPACITY_COOLDOWN_MS = 30_000;
 const MAX_STORED_LENGTH = 1024;
 const MAX_ACCOUNT_ID_LENGTH = 256;
@@ -206,7 +224,10 @@ class Keeper {
 
 interface Held {
   readonly secret: CoordinationSecret;
-  /** The credential the binding was established or renewed with; `null` for an adopted binding before its first read. */
+  /**
+   * The credential the binding was established or renewed with; for an adopted binding, the one its last
+   * failed renew presented, or `null` before its first read.
+   */
   readonly credential: CoordinationCredential | null;
   readonly key: string | null;
   readonly keeper: Keeper | null;
@@ -258,11 +279,16 @@ class Instance {
   readonly tab: TabCoordination;
   readonly port: CoordinationPort;
   private binding: Held | null = null;
-  /** An adopted binding: its lock decision, then (once granted) the binding until its first read settles. */
+  /**
+   * An adopted binding: its lock decision, then (once granted) the binding until its first read settles,
+   * or again after a renew that failed transiently.
+   */
   private adoption: Promise<Held | null> | null = null;
   private adopted: Held | null = null;
   private task: Task | null = null;
   private capacityUntil = 0;
+  /** Whether this instance has held or adopted a binding: from then on a capacity refusal never leaves a read unbound. */
+  private seen = false;
 
   constructor(readonly scope: TabCoordinationScope, readonly accountId: string | null, readonly key: string, restored: StoredBinding | null) {
     this.tab = Object.freeze({ scope, accountId });
@@ -280,6 +306,7 @@ class Instance {
     this.adoption = lock.granted.then(granted => {
       if (!granted || !this.live) { held.keeper?.release(); return null; }
       this.adopted = held;
+      this.seen = true;
       return held;
     });
   }
@@ -302,9 +329,14 @@ class Instance {
         continue;
       }
       if (task) return await waitFor(task.promise, signal);
-      if (!this.adoption && Date.now() < this.capacityUntil) return { kind: "capacity" };
+      if (!this.adoption && Date.now() < this.capacityUntil) return { kind: "capacity", unbound: this.unbound() };
       return await waitFor(this.start(credential, key, establish).promise, signal);
     }
+  }
+
+  /** Whether a capacity refusal may leave a read unbound: never in `account` scope, never once a binding was held or adopted. */
+  private unbound(): boolean {
+    return this.scope !== "account" && !this.seen;
   }
 
   private start(credential: CoordinationCredential, key: string, establish: CoordinationEstablish): Task {
@@ -335,11 +367,17 @@ class Instance {
     const adoption = this.adoption;
     this.adoption = null;
     void (async () => {
-      const candidate = adoption ? await adoption : null;
+      let candidate = adoption ? await adoption : null;
       if (task.settled) { this.forgetAdopted(candidate); return; }
-      let outcome: CoordinationOutcome;
-      try { outcome = await establish({ candidate: candidate?.secret ?? null, signal: controller.signal }); } catch (error) {
-        this.forgetAdopted(candidate);
+      // A binding kept after a failed renew is presented again only with the credential that renewed it.
+      if (candidate && candidate.key !== null && candidate.key !== key) { this.forgetAdopted(candidate); candidate = null; }
+      let retained = false;
+      let outcome: CoordinationEstablished;
+      try {
+        outcome = await establish({ candidate: candidate?.secret ?? null, signal: controller.signal, retain: () => { retained = true; } });
+      } catch (error) {
+        if (candidate && retained && !task.settled && this.live) this.retainAdopted(candidate, task.credential, key);
+        else this.forgetAdopted(candidate);
         task.fail(error);
         return;
       }
@@ -348,7 +386,7 @@ class Instance {
       if (outcome.kind === "capacity") {
         this.forgetAdopted(candidate);
         this.capacityUntil = Date.now() + CAPACITY_COOLDOWN_MS;
-        succeed({ kind: "capacity" });
+        succeed({ kind: "capacity", unbound: this.unbound() });
         return;
       }
       const { sessionId, secret } = outcome.binding;
@@ -362,6 +400,7 @@ class Instance {
         held = { secret: Object.freeze({ sessionId, secret }), credential: task.credential, key, keeper: this.keep(sessionId, secret) };
       }
       this.binding = held;
+      this.seen = true;
       this.capacityUntil = 0;
       succeed({ kind: "bound", binding: held.secret });
     })().catch((error: unknown) => { task.fail(error); });
@@ -373,6 +412,17 @@ class Instance {
     const lock = nonce();
     if (lock === null || !lockManager()) return null;
     return new Keeper({ v: 1, scope: this.scope, accountId: this.accountId, sessionId, secret, lock }, requestLock(LOCK_PREFIX + lock));
+  }
+
+  /**
+   * Keeps an adopted binding, its lock and its entry after a transient renew failure, so that the next read
+   * renews it again with the same credential instead of opening another session. Nothing is retried here.
+   */
+  private retainAdopted(candidate: Held, credential: CoordinationCredential, key: string): void {
+    if (this.adopted !== candidate || !candidate.keeper?.lock.isGranted()) { this.forgetAdopted(candidate); return; }
+    const held: Held = { secret: candidate.secret, credential, key, keeper: candidate.keeper };
+    this.adopted = held;
+    this.adoption = Promise.resolve(held);
   }
 
   private forgetAdopted(candidate: Held | null): void {
@@ -404,7 +454,7 @@ class Instance {
     // An adopted binding counts only once its lock is held: a duplicated tab never closes the original's session.
     const adopted = this.adopted?.keeper?.lock.isGranted() ? this.adopted : null;
     const closable = this.binding ?? adopted;
-    const credential = this.binding?.credential ?? this.task?.credential ?? this.implied();
+    const credential = this.binding?.credential ?? this.task?.credential ?? adopted?.credential ?? this.implied();
     if (close && closable && credential) sendClose(credential, closable.secret.secret);
     this.task?.fail(new TabCoordinationEnded());
     this.task = null;

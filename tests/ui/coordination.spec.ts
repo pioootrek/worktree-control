@@ -510,6 +510,65 @@ test("a second account refusal shows the list failure, keeps the login and never
   expect(fixture.errors).toEqual([]);
 });
 
+const PROJECT_READ_PATHS = ["session.describe", "project.list", "project.status", "project.worktrees"].map(operation => `${OPERATIONS}${operation}`);
+
+test("an account tab without room for a binding fails its project reads closed: nothing is read unbound and the login stays", async ({ page }) => {
+  const coordination = createCoordination();
+  coordination.capacity = 0;
+  const fixture = await mountAccount(page, { preAuthenticated: true, coordination });
+  // A retryable failure of the list, not a lost login.
+  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")}`)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
+
+  const opens = coordination.lifecycle("coordination.open");
+  expect(opens.length).toBeGreaterThanOrEqual(1);
+  for (const call of opens) {
+    expectFreshOpen(call, null);
+    expect([call.status, call.reason]).toEqual([503, "coordination_capacity"]);
+  }
+  // No project read and no session description reached the host, so no project data was released unbound.
+  expect(coordination.reads).toEqual([]);
+  expect(fixture.requests.filter(request => PROJECT_READ_PATHS.includes(request.path))).toEqual([]);
+  expect(coordination.sessions).toEqual([]);
+  expect(Object.keys((await tabState(page)).session)).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an account tab whose binding expires while capacity is exhausted keeps the login and never reads unbound", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const { coordination } = fixture;
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect.poll(() => coordination.reads.filter(read => read.operation === "project.status").length).toBeGreaterThanOrEqual(1);
+  const first = coordination.sessions[0]!;
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+  coordination.expire(first.sessionId);
+  coordination.capacity = 0;
+
+  await refreshProjects(page);
+  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("accountProjects.stale")}`)).toBeVisible();
+  // The refused handle was replaced by one refused open; nothing was then read without a binding.
+  const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
+  expect(reopened.length).toBeGreaterThanOrEqual(1);
+  for (const call of reopened) {
+    expectFreshOpen(call, null);
+    expect([call.status, call.reason]).toEqual([503, "coordination_capacity"]);
+  }
+  // The concurrent status read may observe the expiry first, after which the store no longer knows the handle.
+  const refused = lists(coordination.reads.slice(mark.reads));
+  expect(refused.map(read => read.session)).toEqual([first.secret]);
+  expect(["coordination_session_not_live", "invalid_coordination_session"]).toContain(refused[0]!.outcome);
+  expect(coordination.reads.every(read => read.session !== null)).toBe(true);
+  // The last projects stay with the failure, and the login is untouched.
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  expect(coordination.lifecycle("coordination.close")).toEqual([]);
+  expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("account sign-out discards the handle and closes it with the cookie before signing out; the next cookie opens a new binding", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const { coordination } = fixture;

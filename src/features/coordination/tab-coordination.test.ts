@@ -401,39 +401,55 @@ describe("tab coordination: account scope", () => {
     expect(server.ops()).not.toContain("coordination.close");
   });
 
-  it("the capacity fallback reads unbound only between two unbound describes of the same account", async () => {
+  it("an account tab never reads unbound for lack of capacity: not on the first open, its waiters, the cool-down or a cookie switched A→B→A", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     const { server, tabs, reads } = await setup({ mode: "account" });
     server.capacity = false;
-    const tab = tabs.beginTabCoordination("account", "ada");
-    await reads.projectStatus(session, "alpha", undefined, tab);
-    expect(server.presented()).toEqual([["coordination.open", null], ["session.describe", null], ["project.status", null], ["session.describe", null]]);
-    server.account = "bob";
-    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, tab))).reason).toBe("account_changed");
-    expect(server.ops().slice(4)).toEqual(["session.describe"]);
-  });
-
-  it("a cookie switched during an unbound fallback read returns nothing of that read", async () => {
-    const { server, tabs, reads } = await setup({ mode: "account" });
-    server.capacity = false;
-    server.pages = 2;
+    // Another tab signs in as bob and back as ada around every unbound request: describes before and after
+    // an unbound read would both show ada while the read itself answered for bob.
     server.overrides.push(call => {
-      // The other tab signs in as another account while the second page is in flight.
-      if (call.op === "project.list" && JSON.parse(call.body).cursor) server.account = "bob";
-      return undefined;
+      if (call.op.startsWith("coordination.") || call.headers.get("coordination-session") !== null) return undefined;
+      server.account = call.op === "session.describe" ? "ada" : "bob";
+      return call.op === "project.list" ? json(200, { items: [item("bobs")], nextCursor: null }) : undefined;
     });
-    const error = await failure(reads, reads.listAllProjects(session, undefined, tabs.beginTabCoordination("account", "ada")));
-    expect([error.status, error.reason]).toEqual([401, "account_changed"]);
-    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "project.list", "session.describe"]);
+    const tab = tabs.beginTabCoordination("account", "ada");
+    const results: PromiseSettledResult<unknown>[] = await Promise.allSettled([
+      reads.listAllProjects(session, undefined, tab), reads.projectStatus(session, "alpha", undefined, tab), reads.projectWorktrees(session, "alpha", undefined, tab),
+    ]);
+    // Within the cool-down nothing is requested, and the read still fails closed.
+    now += 29_000;
+    results.push(...await Promise.allSettled([reads.listAllProjects(session, undefined, tab)]));
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      // Retryable and never a lost login: the dashboard keeps the sign-in and its next refresh tries again.
+      expect((result as PromiseRejectedResult).reason).toMatchObject({ status: 0, reason: "coordination_capacity", category: "unavailable", retry: "retry" });
+    }
+    expect(server.presented()).toEqual([["coordination.open", null]]);
+
+    // After the cool-down another open is tried; refused again, it still reads nothing unbound.
+    now += 2_000;
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, tab))).reason).toBe("coordination_capacity");
+    expect(server.presented()).toEqual([["coordination.open", null], ["coordination.open", null]]);
+
+    // Once capacity returns, the next refresh after the cool-down binds and reads bound.
+    server.capacity = true;
+    now += 31_000;
+    expect(await reads.listAllProjects(session, undefined, tab)).toEqual([item("alpha")]);
+    expect(server.presented().slice(2)).toEqual([["coordination.open", null], ["session.describe", secretOf(1)], ["project.list", secretOf(1)]]);
+    expect(server.calls.every(call => call.op.startsWith("coordination.") || call.headers.get("coordination-session") !== null)).toBe(true);
   });
 
   it("another account's handle never inherits the first one's binding or cool-down", async () => {
     const { server, tabs, reads } = await setup({ mode: "account" });
     server.capacity = false;
-    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada")))).reason).toBe("coordination_capacity");
     server.capacity = true;
     server.account = "bob";
     await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "bob"));
-    expect(server.presented().slice(4)).toEqual([["coordination.open", null], ["session.describe", secretOf(1)], ["project.status", secretOf(1)]]);
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["coordination.open", null], ["session.describe", secretOf(1)], ["project.status", secretOf(1)],
+    ]);
   });
 });
 
@@ -705,5 +721,148 @@ describe("tab coordination: tab storage and Web Locks", () => {
     expect(server.presented()).toEqual([["coordination.close", secretOf(7)]]);
     expect(server.calls[0]!.init.credentials).toBe("same-origin");
     expect(server.calls[0]!.headers.get("authorization")).toBeNull();
+  });
+});
+
+describe("tab coordination: capacity after a binding", () => {
+  const credentialOf = (mode: "token" | "open") => (mode === "token" ? installation : open);
+  const ownerOf = (mode: "token" | "open") => (mode === "token" ? `token:Bearer ${INSTALLATION_TOKEN}` : "open");
+  const unboundReads = (server: { presented(): ReadonlyArray<readonly [string, string | null]> }) =>
+    server.presented().filter(([op, secret]) => !op.startsWith("coordination.") && secret === null);
+  const capacityFailure = { status: 0, reason: "coordination_capacity", category: "unavailable", retry: "retry" };
+
+  /** A reloaded installation tab whose stored binding (session 7) is still live and whose lock is free. */
+  const installationReload = async (mode: "token" | "open") => {
+    const storage = memoryStorage();
+    storage.map.set(KEY, JSON.stringify({ v: 1, scope: mode, accountId: null, sessionId: sessionId(7), secret: secretOf(7), lock: "0".repeat(32) }));
+    const context = await setup({ mode, storage, navigation: "reload" });
+    context.server.sessions.set(secretOf(7), { id: sessionId(7), owner: ownerOf(mode), live: true });
+    context.server.next = 8;
+    return { ...context, credential: credentialOf(mode) };
+  };
+
+  for (const mode of ["token", "open"] as const) {
+    it(`${mode}: after a stale read and a capacity refusal, no later read of the tab is unbound, and capacity recovers`, async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const { server, tabs, reads } = await setup({ mode });
+      const credential = credentialOf(mode);
+      const tab = tabs.beginTabCoordination(mode);
+      await reads.projectStatus(credential, "alpha", undefined, tab);
+      server.invalidate();
+      server.capacity = false;
+      expect((await failure(reads, reads.projectStatus(credential, "alpha", undefined, tab))).reason).toBe("coordination_lost");
+
+      // The next, independent refresh: concurrent waiters inside the cool-down, then another refused open after it.
+      const waiters = await Promise.allSettled([
+        reads.listAllProjects(credential, undefined, tab), reads.projectStatus(credential, "alpha", undefined, tab), reads.projectWorktrees(credential, "alpha", undefined, tab),
+      ]);
+      for (const result of waiters) expect((result as PromiseRejectedResult).reason).toMatchObject(capacityFailure);
+      now += 30_001;
+      expect(await failure(reads, reads.projectWorktrees(credential, "alpha", undefined, tab))).toMatchObject(capacityFailure);
+      expect(server.presented()).toEqual([
+        ["coordination.open", null], ["project.status", secretOf(1)], ["project.status", secretOf(1)], ["coordination.open", null], ["coordination.open", null],
+      ]);
+
+      server.capacity = true;
+      now += 30_001;
+      await reads.projectStatus(credential, "alpha", undefined, tab);
+      expect(server.presented().slice(5)).toEqual([["coordination.open", null], ["project.status", secretOf(2)]]);
+      expect(unboundReads(server)).toEqual([]);
+    });
+
+    it(`${mode}: after a reload's stale renew and a capacity refusal, the next independent read is not unbound either`, async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const { server, tabs, reads, credential } = await installationReload(mode);
+      server.invalidate();
+      server.capacity = false;
+      const tab = tabs.beginTabCoordination(mode);
+      expect((await failure(reads, reads.projectStatus(credential, "alpha", undefined, tab))).reason).toBe("coordination_lost");
+      expect(await failure(reads, reads.listAllProjects(credential, undefined, tab))).toMatchObject(capacityFailure);
+      expect(await failure(reads, reads.projectWorktrees(credential, "alpha", undefined, tab))).toMatchObject(capacityFailure);
+      expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.open", null], ["coordination.open", null]]);
+
+      server.capacity = true;
+      now += 30_001;
+      await reads.projectStatus(credential, "alpha", undefined, tab);
+      expect(server.presented().slice(3)).toEqual([["coordination.open", null], ["project.status", secretOf(8)]]);
+      expect(unboundReads(server)).toEqual([]);
+    });
+  }
+
+  it("a tab that never held a binding keeps the first-open capacity fallback for concurrent reads", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.capacity = false;
+    const tab = tabs.beginTabCoordination("token");
+    await Promise.all([reads.projectStatus(installation, "alpha", undefined, tab), reads.projectWorktrees(installation, "alpha", undefined, tab)]);
+    expect(server.presented()).toEqual([["coordination.open", null], ["project.status", null], ["project.worktrees", null]]);
+  });
+
+  it("a renew of an adopted binding that fails transiently keeps it: the next read renews it again instead of opening another", async () => {
+    const transient = [
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      () => refusal("unavailable", 503, "store_unavailable", "retry", "not_started"),
+      () => refusal("outcome_unknown", 409, "outcome_unknown", "inspect_first", "unknown"),
+    ];
+    for (const answer of transient) {
+      const { server, storage, locks, tabs, reads, credential } = await installationReload("token");
+      let first = true;
+      server.overrides.push(call => {
+        if (call.op !== "coordination.renew" || !first) return undefined;
+        first = false;
+        return answer();
+      });
+      const tab = tabs.beginTabCoordination("token");
+      const error = await failure(reads, reads.projectStatus(credential, "alpha", undefined, tab));
+      expect(error.status).not.toBe(401);
+      await flush();
+      // The binding, its entry and its lock are kept; nothing was retried meanwhile.
+      expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ scope: "token", sessionId: sessionId(7) });
+      expect(locks!.held.has(`${LOCK_PREFIX}${"0".repeat(32)}`)).toBe(true);
+      expect(server.ops()).toEqual(["coordination.renew"]);
+      await reads.projectStatus(credential, "alpha", undefined, tab);
+      expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.renew", secretOf(7)], ["project.status", secretOf(7)]]);
+      expect(server.ops()).not.toContain("coordination.open");
+    }
+  });
+
+  it("an adopted binding kept after a lost renew answer is closed by a sign-out with the credential that renewed it", async () => {
+    const { server, storage, locks, tabs, reads, credential } = await installationReload("token");
+    server.overrides.push(call => call.op === "coordination.renew" ? Promise.reject(new TypeError("Failed to fetch")) : undefined);
+    const tab = tabs.beginTabCoordination("token");
+    expect((await failure(reads, reads.projectStatus(credential, "alpha", undefined, tab))).reason).toBe("transport_failed");
+    tabs.endTabCoordination({ close: true });
+    const close = server.calls.at(-1)!;
+    expect([close.op, close.headers.get("coordination-session"), close.headers.get("authorization")]).toEqual(["coordination.close", secretOf(7), `Bearer ${INSTALLATION_TOKEN}`]);
+    expect(server.ops()).toEqual(["coordination.renew", "coordination.close"]);
+    await flush();
+    expect(storage!.map.size).toBe(0);
+    expect(locks!.held.size).toBe(0);
+  });
+
+  it("a renew refused as a lost login or with another token does not keep the adopted binding", async () => {
+    const { server, storage, tabs, reads, credential } = await installationReload("token");
+    let first = true;
+    server.overrides.push(call => {
+      if (call.op !== "coordination.renew" || !first) return undefined;
+      first = false;
+      return refusal("unauthenticated", 401, "invalid_credential", "reauthenticate");
+    });
+    const tab = tabs.beginTabCoordination("token");
+    expect((await failure(reads, reads.projectStatus(credential, "alpha", undefined, tab))).status).toBe(401);
+    await flush();
+    expect(storage!.map.has(KEY)).toBe(false);
+    await reads.projectStatus(credential, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.open", null], ["project.status", secretOf(8)]]);
+
+    // A binding kept after a transient failure is never presented with another token.
+    const again = await installationReload("token");
+    again.server.overrides.push(call => call.op === "coordination.renew" && call.headers.get("authorization") === `Bearer ${INSTALLATION_TOKEN}`
+      ? Promise.reject(new TypeError("Failed to fetch")) : undefined);
+    const other = again.tabs.beginTabCoordination("token");
+    expect((await failure(again.reads, again.reads.projectStatus(credential, "alpha", undefined, other))).reason).toBe("transport_failed");
+    await again.reads.projectStatus({ kind: "installation", token: OTHER_TOKEN }, "alpha", undefined, other);
+    expect(again.server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.open", null], ["project.status", secretOf(8)]]);
   });
 });

@@ -58,11 +58,20 @@ import {
  * `coordination_lost` (status 0), never an unbound retry and never a sign-out.
  * Another coordination refusal is `coordination_unavailable` (status 0). Any
  * other 401, including a torn or late refusal body, is a lost login: it stops
- * a pending lifecycle request at once. A first open refused for capacity
- * leaves the read unbound (in `account` scope only between two unbound
- * describes that show the same account, the second after the complete read);
- * after any presented refusal, a refused renew of an adopted binding
- * included, it is `coordination_lost`. A read through an ended handle is
+ * a pending lifecycle request at once.
+ *
+ * Capacity. Only an `open` or `token` tab that has never held or adopted a
+ * binding reads unbound when its open is refused for capacity (and during the
+ * cool-down that follows). An `account` tab never reads unbound: describes
+ * before and after an unbound read cannot show that the cookie did not change
+ * to another account and back meanwhile. After a presented refusal in the same
+ * read, a refused renew of an adopted binding included, it is
+ * `coordination_lost`; otherwise it is `coordination_capacity` (status 0,
+ * category `unavailable`, retry `retry`), never a lost login, and a later
+ * read tries again once the cool-down has passed. A renew of an adopted
+ * binding that fails without an answer, with a retryable refusal or an
+ * unknown outcome keeps the binding for the next read's renew; the failed
+ * read itself is not repeated. A read through an ended handle is
  * `coordination_ended`.
  */
 
@@ -89,7 +98,8 @@ export type ProjectStatusDetail = ProjectStatusResult & { compact: false; regist
  * usable answer (a transport failure, a redirect, a malformed or mismatched
  * success, an input this client will not send). `reason` is the released
  * reason or one of this client's fixed reasons. `category` and `retry` are
- * null when the client has no answer to take them from.
+ * null when the client has no answer to take them from, except for its own
+ * retryable `coordination_capacity` (category `unavailable`, retry `retry`).
  */
 export class ProjectReadError extends Error {
   readonly status: number;
@@ -439,6 +449,11 @@ const lostLogin = (error: unknown) => error instanceof ProjectReadError && error
 const capacityRefusal = (error: unknown) =>
   error instanceof ProjectReadError && error.status === 503 && error.category === "busy" && error.reason === "coordination_capacity";
 const accountChanged = () => new ProjectReadError(401, "account_changed", "unauthenticated", "reauthenticate");
+/** No session could be established and the read may not run unbound: retryable, never a lost login. */
+const capacityExhausted = () => new ProjectReadError(0, "coordination_capacity", "unavailable", "retry");
+/** A renew failure that shows neither a stale binding nor a lost login: the adopted binding may be renewed again later. */
+const transientRenewFailure = (error: unknown) => error instanceof ProjectReadError && error.status !== 401
+  && (error.reason === "transport_failed" || error.retry === "retry" || error.category === "outcome_unknown");
 
 /** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
 function coordinationFailure(error: unknown): unknown {
@@ -462,27 +477,32 @@ async function renewCoordination(prepared: Prepared, binding: CoordinationSecret
   canonicalInstant(body.expiresAt);
 }
 
-/** The account the session cookie, and the binding when presented, belong to must be the handle's. */
-async function confirmAccount(prepared: Prepared, accountId: string | null, presentation: string | undefined, signal: AbortSignal | undefined): Promise<void> {
-  const answer = await post(prepared, "session.describe", {}, signal, presentation === undefined ? {} : { presentation });
+/** The account the session cookie and the presented binding belong to must be the handle's. */
+async function confirmAccount(prepared: Prepared, accountId: string | null, presentation: string, signal: AbortSignal): Promise<void> {
+  const answer = await post(prepared, "session.describe", {}, signal, { presentation });
   if (parseDescription(answer, prepared.expected).actor.accountId !== accountId) throw accountChanged();
 }
 
 /**
  * The tab's one lifecycle request: renew an adopted binding (a stale one is
  * replaced by an open), or open. Nothing is repeated, also after a lost
- * answer. Only an open without any presentation may end in `capacity`: after
- * a refused renew it is `coordination_lost` for every waiter, so none of them
- * reads unbound. A stopped request (its deadline, an end or an interruption)
+ * answer; a renew that failed transiently keeps its binding for a later read.
+ * Only an open without any presentation may end in `capacity`: after a refused
+ * renew it is `coordination_lost` for every waiter, so none of them reads
+ * unbound. A stopped request (its deadline, an end or an interruption)
  * is a transport failure; the port reports an end or an interruption itself.
  */
 function establisher(prepared: Prepared, port: CoordinationPort): CoordinationEstablish {
-  return async ({ candidate, signal }) => {
+  return async ({ candidate, signal, retain }) => {
     try {
       let binding: CoordinationSecret | null = null;
       if (candidate) {
         try { await renewCoordination(prepared, candidate, signal); binding = candidate; } catch (error) {
-          if (!staleBinding(error)) throw error;
+          if (!staleBinding(error)) {
+            // The port ignores this after an end or an interruption, which also stop the signal.
+            if (signal.aborted || transientRenewFailure(error)) retain();
+            throw error;
+          }
         }
       }
       if (!binding) {
@@ -540,14 +560,10 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
     }
     if (outcome.kind === "capacity") {
       if (presented) throw localError("coordination_lost");
+      // An account tab, or a tab that has held or adopted a binding, never reads unbound.
+      if (port.scope === "account" || !outcome.unbound) throw capacityExhausted();
       try {
-        // The cookie may change during an unbound read: its account is shown before and again after the
-        // complete read, and nothing of it is returned otherwise.
-        const account = port.scope === "account";
-        if (account) await confirmAccount(prepared, port.accountId, undefined, signal);
-        const value = await run(undefined);
-        if (account) await confirmAccount(prepared, port.accountId, undefined, signal);
-        return settled(value);
+        return settled(await run(undefined));
       } catch (error) {
         if (lostLogin(error)) port.interrupt(error);
         throw error;
