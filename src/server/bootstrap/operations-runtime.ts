@@ -438,6 +438,31 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     };
     return Object.freeze({ sessionId: row ? row.id : null, generation: row ? row.generation : null, operatorBinding: binding, activity, release });
   };
+  /**
+   * The refusal of an MCP presentation that fails the coordination grammar
+   * (D1c-2). The ordinary credential decides first, so a missing, malformed,
+   * revoked or wrong bearer keeps its own authentication answer (HTTP 401)
+   * and only an authenticated caller learns of the presentation. Inside one
+   * core admission: the unbound preflight, the staged credentials, and the
+   * credential-only listener boundary's mint and revalidation. The context
+   * that boundary mints is discarded. Then always the presentation refusal:
+   * no budget ticket, no coordination row read or written, no lease.
+   */
+  const refusedMcpPresentation = async (presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null,
+    admissionOptions: DatabaseAdmissionOptions): Promise<MintResult> => {
+    try {
+      return await store.admission.run((): MintResult => {
+        const failed = preflight("mcp", presented);
+        if (failed) return failed;
+        const credentials = stagedCredentials(presented, resolvedSession);
+        if (!credentials) return refused("invalid_credential");
+        boundaries.mcp!.mint(credentials).revalidate();
+        return refused("invalid_coordination_presentation");
+      }, admissionOptions);
+    } catch (error) {
+      return mintFailure(error, admissionOptions);
+    }
+  };
   /** Releases a ticket that no lease took over. Never throws. */
   const discard = (ticket: CoordinationTicket): void => {
     try { ticket.release(); } catch {
@@ -462,8 +487,11 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     // A worker never carries a session; an offline context never reaches this method.
     if (listener === "worker") return refused("coordination_listener_excluded");
     // The boundary's own grammar, before anything is staged: a presentation it would refuse before `verify` leaves no handle.
+    // MCP answers a coordination refusal as a JSON-RPC error over HTTP 200, so there the credential is checked first.
     const kind = presentationKind(presentation, presented);
-    if (kind === undefined) return refused("invalid_coordination_presentation");
+    if (kind === undefined) {
+      return listener === "mcp" ? refusedMcpPresentation(presented, resolvedSession, admissionOptions) : refused("invalid_coordination_presentation");
+    }
     if (supplied !== undefined && (typeof supplied !== "string" || supplied.length === 0 || supplied.length > OPERATOR_BINDING_LIMIT)) {
       return refused("invalid_coordination_operator");
     }

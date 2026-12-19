@@ -3,6 +3,7 @@ import * as nodeHttp from "node:http";
 import * as nodeHttps from "node:https";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Server as McpSdkServer } from "@modelcontextprotocol/sdk/server/index.js";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { createOperationsMcp, OPERATIONS_MCP_TOOLS } from "@/server/transports/operations-mcp";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -13,6 +14,7 @@ import { createRemoteVerificationServer } from "@/server/transports/remote-verif
 import { createRemoteVerificationRuntime } from "@/cli/remote-verification-runtime";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { CoordinationBudget } from "@/server/bootstrap/coordination-budget";
 import { existsSync, lstatSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -2271,6 +2273,76 @@ describe("MCP listener boundary conformance", () => {
     expect((await sessionRows(f))).toEqual([expect.objectContaining({ id: own.sessionId, accountId: "agent", firstUsedAt: null, closedAt: null })]);
     expect((await send(f.agent, own.handle)).body.result.structuredContent.actor.accountId).toBe("agent");
     expect((await sessionRows(f))).toEqual([expect.objectContaining({ id: own.sessionId, accountId: "agent", firstUsedAt: expect.any(Number), closedAt: null })]);
+  });
+
+  it("a malformed handle answers the credential's own 401 first and a JSON-RPC refusal only to a verified caller, with no SDK, handle, budget or row", async () => {
+    const f = await mcpFixture("better-auth"), revokedToken = await agentToken(f, "revoked-agent");
+    await f.store.admission.run(() => f.db.prepare("UPDATE principal_credentials SET status='revoked' WHERE id=?").run(revokedToken.slice(4, 40)));
+    const mint = vi.spyOn(f.runtime, "mint"), connect = vi.spyOn(McpSdkServer.prototype, "connect");
+    const ticket = vi.spyOn(CoordinationBudget.prototype, "request"), sessions = vi.spyOn(f.store, "coordinationSessions");
+    // Each passes the header grammar but not the presentation grammar; the last is the caller's own bearer as a handle.
+    const handles = ["forged", `wcs_${randomUUID()}_short`, f.agent];
+    // Missing, malformed, revoked, shaped with the stored ID but a wrong secret, shaped and unknown, and refused by acceptance.
+    const credentials = [[undefined, "credential_required"], ["unrecognized", "unrecognized_credential"], [revokedToken, "invalid_credential"],
+      [token("wts", f.credentialId), "invalid_credential"], [f.unknownMachine, "invalid_credential"], [f.installation, "installation_token_in_account_mode"]] as const;
+    const send = (secret: string | undefined, handle: string, method: "POST" | "DELETE", message: object | undefined) =>
+      f.driver.send({ method, headers: { ...mcpHeaders(secret), "Mcp-Session-Id": handle }, body: message === undefined ? "" : JSON.stringify(message) }).reply;
+    for (const handle of handles) {
+      for (const [secret, reason] of credentials) {
+        for (const [method, message] of [["POST", mcpCall], ["POST", mcpNotification], ["DELETE", undefined]] as const) {
+          const reply = await send(secret, handle, method, message);
+          expect(reply.status, `${method} ${reason}`).toBe(401); expect(reply.body, `${method} ${reason}`).toEqual(refusal(reason));
+          expect(reply.headers["mcp-session-id"]).toBeUndefined();
+        }
+      }
+      // The verified caller learns of the presentation: with a valid RPC ID over HTTP 200, without one in the HTTP envelope.
+      const call = await send(f.agent, handle, "POST", mcpCall);
+      expect(call.status).toBe(200); expect(call.body).toEqual(jsonRpcRefusal("invalid_coordination_presentation"));
+      expect(call.headers["mcp-session-id"]).toBeUndefined();
+      expect(await send(f.agent, handle, "POST", mcpNotification)).toMatchObject({ status: 401, body: refusal("invalid_coordination_presentation") });
+      expect(await send(f.agent, handle, "DELETE", undefined)).toMatchObject({ status: 401, body: refusal("invalid_coordination_presentation") });
+    }
+    // Every refusal above reached mint once with its presentation, and nothing past it: no SDK pair, no ticket, no session port.
+    expect(mint).toHaveBeenCalledTimes(handles.length * (credentials.length + 1) * 3);
+    expect(new Set(mint.mock.calls.map(args => args[4]?.kind))).toEqual(new Set(["active", "close"]));
+    expect(connect).not.toHaveBeenCalled(); expect(ticket).not.toHaveBeenCalled(); expect(sessions).not.toHaveBeenCalled();
+    expect(await sessionRows(f)).toEqual([]);
+    expect(f.authenticate).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    await f.store.admission.run(() => expect(f.store.getCredentialForAuthentication(f.credentialId)?.lastUsedAt).toBeNull());
+    // Header-level faults stay before the body and mint whatever the credential: the presentation refusal, never a credential one.
+    mint.mockClear();
+    const body = JSON.stringify(mcpCall);
+    for (const fault of [["Mcp-Session-Id", "forged", "Mcp-Session-Id", "forged"], ["Mcp-Session-Id", "a b"], ["Mcp-Session-Id", "x".repeat(257)], ["Coordination-Session", "forged"]]) {
+      for (const [secret] of credentials) {
+        const headers = ["Host", "localhost", "Content-Type", "application/json", "Accept", "application/json, text/event-stream", "Content-Length", String(Buffer.byteLength(body)),
+          ...(secret ? ["Authorization", `Bearer ${secret}`] : []), ...fault];
+        const reply = await f.driver.send({ headers, body }).reply;
+        expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_coordination_presentation"));
+      }
+    }
+    for (const [secret] of credentials) {
+      const initialize = await f.driver.send({ headers: { ...mcpHeaders(secret), "Mcp-Session-Id": "forged" }, body: JSON.stringify(mcpInitialize) }).reply;
+      expect(initialize.status).toBe(401); expect(initialize.body).toEqual(refusal("invalid_coordination_presentation"));
+    }
+    expect(mint).not.toHaveBeenCalled(); expect(connect).not.toHaveBeenCalled(); expect(sessions).not.toHaveBeenCalled();
+    // A well-formed handle still takes the single presented mint: the caller's real binding answers, its use recorded once.
+    const own = await openBinding(f, f.agent, false);
+    mint.mockClear();
+    await useBinding(f, own.handle, f.agent);
+    expect(mint.mock.calls.map(args => args[4])).toEqual([{ kind: "active", secret: own.handle }]);
+    expect(await sessionRows(f)).toEqual([expect.objectContaining({ id: own.sessionId, firstUsedAt: expect.any(Number), closedAt: null })]);
+  });
+
+  it.each([["open", "credential_in_open_mode"], ["token", "credential_required"]] as const)("%s mode checks the credential before a malformed handle too", async (mode, reason) => {
+    const f = await mcpFixture(mode), connect = vi.spyOn(McpSdkServer.prototype, "connect");
+    // The bearer each mode refuses, then the one it accepts (open mode accepts none).
+    const refusedSecret = mode === "open" ? f.agent : undefined, accepted = mode === "token" ? f.installation : undefined;
+    const send = (secret: string | undefined) => f.driver.send({ headers: { ...mcpHeaders(secret), "Mcp-Session-Id": "forged" }, body: JSON.stringify(mcpCall) }).reply;
+    expect(await send(refusedSecret)).toMatchObject({ status: 401, body: refusal(reason) });
+    expect(await send("unrecognized")).toMatchObject({ status: 401, body: refusal("unrecognized_credential") });
+    const verified = await send(accepted);
+    expect(verified.status).toBe(200); expect(verified.body).toEqual(jsonRpcRefusal("invalid_coordination_presentation"));
+    expect(connect).not.toHaveBeenCalled(); expect(await sessionRows(f)).toEqual([]);
   });
 
   it("refuses repeated, malformed and cross-surface handles before the body or mint, and an initialize that carries a handle before mint", async () => {
