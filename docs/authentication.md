@@ -97,6 +97,13 @@ ownership and inode before removing the matching `.operator-session-*.tmp`
 alias. The CLI refuses files with extra links, unsafe permissions or a
 malformed record. Never print the file contents to diagnose a refusal.
 
+An expired session or a change of installation can also leave a valid
+file that the controller refuses. Check the selected state directory and
+the running installation first. If you have confirmed the session is
+obsolete and no command is using the file, remove only the obsolete
+`operator-session.json` and run `session open` again. Removing a local file
+does not close a live session on a controller.
+
 ## Describe authority through each listener (integration branch)
 
 These requests use an existing synthetic installation. Set `WTC_API` and
@@ -454,6 +461,20 @@ per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
 
+The dashboard opens a coordination session for the tab when it first
+requests the project list. It sends the handle in `Coordination-Session`
+on the list, status and worktree requests. The handle is a secret and
+works only alongside the original login or open-mode identity. Reloading
+can continue a session if the tab can establish exclusive use. A second
+tab starts its own session.
+
+If the controller explicitly refuses an expired or stale coordination
+handle, the dashboard can replace it and restart a safe read once. A
+paginated list starts again at the first page. This recovery keeps the
+login and never repeats a write. If the controller has no room for an
+initial session, project reads that allow an unbound caller remain
+available.
+
 The installation dashboard accepts an installation token in token mode
 and starts without one in open mode. A legacy pairing link cannot open
 this dashboard. On an installation still in `legacy` mode, the local
@@ -463,7 +484,7 @@ using the new reads. If the controller explicitly reports
 starts a new session without credentials.
 
 When the dashboard refreshes the project list and the server snapshots
-together, a 401 from either request ends the session and clears the stored
+together, a credential refusal (401) from either request ends the session and clears the stored
 installation token without waiting for the other request. A late reply
 cannot refresh the next session. If you started an action before losing
 access, check its outcome after signing in again. The controller may
