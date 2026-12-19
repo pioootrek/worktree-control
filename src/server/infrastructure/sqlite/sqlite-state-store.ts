@@ -11,6 +11,7 @@ import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } f
 import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
+import { CoordinationSessionQueries, type CoordinationRow, type CoordinationSessionPort } from "./coordination-session-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
@@ -1028,6 +1029,33 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       facts: (accountId: string, projectId: string | null, role: string) => queries.facts(accountId, projectId, role),
       page: (projectId: string, after: string | null, limit: number) => queries.page(projectId, after, limit),
       change: (input: RoleChange) => queries.change(input),
+    };
+  }
+
+  /**
+   * The coordination session port (D1c-1) on this owner's core connection:
+   * the installation and policy generation rows are bound to, one stored row,
+   * the capacity check, and the create, renew, use and close transactions,
+   * which re-check the exact row, the policy and the deadlines and throw
+   * instead of writing; `activate` deletes every row the activated mode
+   * cannot use, `sweep` deletes expired rows and elapsed receipts, `counts`
+   * reads live rows. Reads within an admitted core phase; every write starts
+   * outside a transaction and owns its own. Validation, authentication and
+   * every refusal before a commit point belong to the operation.
+   */
+  coordinationSessions(): CoordinationSessionPort {
+    const queries = new CoordinationSessionQueries(this.database);
+    return {
+      policy: () => queries.policy(),
+      read: (id: string) => queries.read(id),
+      capacity: (row: CoordinationRow, now: number) => queries.capacity(row, now),
+      create: (row: CoordinationRow, now: number) => queries.create(row, now),
+      renew: (row: CoordinationRow, now: number) => queries.renew(row, now),
+      use: (row: CoordinationRow, now: number) => queries.use(row, now),
+      close: (row: CoordinationRow, now: number) => queries.close(row, now),
+      activate: (mode: string) => queries.activate(mode),
+      sweep: (now: number) => queries.sweep(now),
+      counts: (now: number) => queries.counts(now),
     };
   }
 
