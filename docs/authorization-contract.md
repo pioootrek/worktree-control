@@ -380,7 +380,11 @@ be available.
 
 A `CoordinationSessionRef` contains an ID, a session generation and a binding.
 The session generation starts at one and stays fixed for that identity.
-Renewal changes a deadline. Each new session has its own random ID.
+Zero is invalid for a session generation. Both credential and policy
+generations can start at zero. Renewal changes a deadline. Each new session
+has its own random version-4 UUID in lowercase. The public timestamps
+`expiresAt` and `closedAt` are UTC instants in `YYYY-MM-DDTHH:mm:ss.sssZ`
+format.
 
 - A credential binding contains the accepted path, credential ID and
   credential generation. The original actor must still match. Anonymous
@@ -421,10 +425,15 @@ prevent delivery after the close has committed.
 ### Credential revalidation
 
 At mint, the boundary copies and deep-freezes the credential identity, actor,
-provider evidence and coordination session returned by the
-`CredentialVerifier`. This copy is the baseline. Each revalidation copies the
-verifier's current answer again, compares it with the baseline and returns a
-new, deeply frozen `CurrentAuthority`. Mutating a returned authority, or the
+provider evidence and any session reference returned by the
+`CredentialVerifier`. The production verifiers return a null reference.
+With a separate coordination presentation, the boundary rejects a verifier
+answer that already contains a session. It reads the stored binding and
+verifies the presentation against the authenticated actor. It rechecks the
+live policy and session at every phase. For credential-backed requests the
+boundary also copies the verifier's current answer and compares it with the
+mint baseline. A successful revalidation returns a new, deeply frozen
+`CurrentAuthority`. Mutating a returned authority, or the
 objects a verifier returned or keeps, cannot change the baseline. Revalidation
 fails with `unauthenticated` when the listener has closed, the credential is
 revoked or rotated, the actor differs or the coordination session changed. It
