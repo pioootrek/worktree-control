@@ -1037,11 +1037,13 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
    * the installation and policy generation rows are bound to, one stored row,
    * the capacity check, and the create, renew, use and close transactions,
    * which re-check the exact row, the policy and the deadlines and throw
-   * instead of writing; `activate` deletes every row the activated mode
-   * cannot use, `sweep` deletes expired rows and elapsed receipts, `counts`
-   * reads live rows. Reads within an admitted core phase; every write starts
-   * outside a transaction and owns its own. Validation, authentication and
-   * every refusal before a commit point belong to the operation.
+   * instead of writing; `expire` deletes the exact row an operation found
+   * unusable at `now`, `activate` deletes at `now` every row the activated
+   * mode cannot use and then every expired row and elapsed receipt, `sweep`
+   * deletes expired rows and elapsed receipts, `counts` reads live rows.
+   * Reads within an admitted core phase; every write starts outside a
+   * transaction and owns its own. Validation, authentication and every
+   * refusal before a commit point belong to the operation.
    */
   coordinationSessions(): CoordinationSessionPort {
     const queries = new CoordinationSessionQueries(this.database);
@@ -1053,7 +1055,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       renew: (row: CoordinationRow, now: number) => queries.renew(row, now),
       use: (row: CoordinationRow, now: number) => queries.use(row, now),
       close: (row: CoordinationRow, now: number) => queries.close(row, now),
-      activate: (mode: string) => queries.activate(mode),
+      expire: (row: CoordinationRow, now: number) => queries.expire(row, now),
+      activate: (mode: string, now: number) => queries.activate(mode, now),
       sweep: (now: number) => queries.sweep(now),
       counts: (now: number) => queries.counts(now),
     };
