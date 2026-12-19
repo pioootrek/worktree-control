@@ -24,7 +24,7 @@ import type { ClaimedRuntimeAction, ProjectSnapshot } from "@/shared/contracts";
 import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
-import type { ControllerAuthentication, IdentityService } from "../../modules/identity";
+import type { ControllerAuthentication } from "../../modules/identity";
 import { registerScopedDiagnosticsTools } from "./scoped-diagnostics-tools";
 import { McpSessionGovernor, type GovernedMcpSession, type McpPolicyCloseReason, type McpTimer } from "../../modules/mcp-sessions";
 
@@ -120,9 +120,6 @@ export class McpRuntime {
   constructor(
     private readonly service: ControlService,
     private readonly diagnostic: (message: string, details?: Record<string, unknown>) => void = () => undefined,
-    // Unread since get_identity left the legacy surface (D3-1e). The slot keeps
-    // the composition caller's positional arguments until that caller changes.
-    _identity?: Pick<IdentityService, "describeIdentity">,
     private readonly diagnostics = new McpDiagnostics(),
     private readonly governor = new McpSessionGovernor(),
     private readonly devVault?: DevVaultOperations,

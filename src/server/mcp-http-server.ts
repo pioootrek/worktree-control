@@ -120,7 +120,6 @@ export function createMcpControllerServer(options: {
     runtimePromise ??= import("./transports/mcp/mcp-runtime").then(({ McpRuntime }) => new McpRuntime(
       options.service,
       options.onDiagnostic,
-      options.identity,
       diagnostics,
       governor,
       options.devVault,

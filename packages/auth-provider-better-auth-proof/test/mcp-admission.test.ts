@@ -44,7 +44,7 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const processes = new ProcessManager();
   const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined, new KnowledgeService(f.store, f.identity), undefined, f.identity);
-  const runtime = new McpRuntime(service, diagnostic, f.identity, undefined, governor);
+  const runtime = new McpRuntime(service, diagnostic, undefined, governor);
   const admitted = governor.admit(`principal:${actor.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
   // Match HTTP initialization's bounded admission for capability registration;

@@ -1116,9 +1116,10 @@ async function legacyProjectReadsRemoved(label, client, { installation }) {
     if (installation) assert.deepEqual(uris, ["worktree-switcher://capacity", "worktree-switcher://tests/queue"], `${label}: only capacity and the test queue remain`);
     else assert(!uris.some(uri => uri.startsWith(RESOURCE_ROOT)), `${label}: no project resource remains`);
     assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, [], `${label}: no project resource template remains`);
+    // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
     for (const uri of forms) {
       const error = await rejection(() => client.readResource({ uri }));
-      assert.deepEqual([error.code, error.message], [-32602, `MCP error -32602: Resource ${uri} not found`], `${label}: ${uri} is an unknown resource`);
+      assert.deepEqual([error.code, error.message], [-32602, `MCP error -32602: MCP error -32602: Resource ${uri} not found`], `${label}: ${uri} is an unknown resource`);
     }
   } else {
     for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: RESOURCE_ROOT })]) {

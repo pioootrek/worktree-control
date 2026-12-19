@@ -579,9 +579,10 @@ async function main() {
     const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
     check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]), "Legacy MCP resources differ.");
     check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
+    // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
     for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
       const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
-      check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: Resource ${uri} not found`,
+      check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
         `Removed legacy MCP resource ${uri} is not unknown.`);
     }
   });
