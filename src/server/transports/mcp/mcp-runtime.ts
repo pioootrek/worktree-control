@@ -59,6 +59,59 @@ interface McpSession {
   closeAnnounced: boolean;
   /** Call responses still awaiting the SDK; answered with an unknown outcome if the session closes first. */
   pendingCalls: Map<ServerResponse, unknown>;
+  /** The shared budget found this session's credential permanently revoked. */
+  revoked: boolean;
+}
+
+/**
+ * The shared logical-session budget's decision for one legacy session, as
+ * bootstrap's coordination budget answers it. On success `release` (when
+ * present) ends the shared lease; the runtime calls it exactly once, when the
+ * closed session's accepted work and responses have settled.
+ */
+export type McpSharedSessionDecision =
+  | { allowed: true; release?: () => void }
+  | { allowed: false; scope: "global" | "credential" | "rate"; retryAfterSeconds: number };
+
+/**
+ * Admission of one legacy session in the shared legacy/new logical-session
+ * budget. Synchronous, and called only inside the initialize's core database
+ * admission, with the authentication verified in that same admission.
+ * `onRevoked` is called at most once, at a later admission that finds the
+ * credential permanently revoked; it must not touch the database. `undefined`
+ * means no shared budget exists (a standalone legacy controller without the
+ * operations runtime): the legacy governor alone admits.
+ */
+export type McpSharedSessionAdmission = (authentication: ControllerAuthentication, onRevoked: () => void) => McpSharedSessionDecision | undefined;
+
+/** Verifies this request's credentials again; synchronous, run by the runtime inside a core database admission. */
+export type McpRequestAuthentication = () => ControllerAuthentication | null;
+
+/** Upper bound of a shared-budget refusal's Retry-After, in seconds. */
+const SHARED_RETRY_AFTER_LIMIT = 3600;
+const SHARED_RETRY_AFTER_DEFAULT = 60;
+
+type SharedAdmission =
+  | { allowed: true; release: () => void }
+  | { allowed: false; scope: "global" | "credential" | "rate"; retryAfterSeconds: number };
+
+type InitializeAdmission =
+  | { kind: "unauthenticated" }
+  | { kind: "shared-refused"; scope: "global" | "credential" | "rate"; retryAfterSeconds: number }
+  | { kind: "refused"; scope: "global" | "credential"; limit: number }
+  | { kind: "created"; session: McpSession; revokedEarly: boolean };
+
+/** An immutable copy of a verified authentication; the session keeps this, never the resolver's object. */
+function frozenAuthentication(authentication: ControllerAuthentication): ControllerAuthentication {
+  if (authentication.kind === "legacy") return Object.freeze({ kind: "legacy" as const });
+  const { principalId, principalKind, credentialId, authenticationMethod } = authentication.actor;
+  const actor = Object.freeze({ principalId, principalKind, credentialId, authenticationMethod });
+  return Object.freeze(authentication.kind === "principal" ? { kind: "principal" as const, actor } : { kind: "installation" as const, actor });
+}
+
+function unauthenticated(response: ServerResponse): void {
+  response.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+  response.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "A valid MCP bearer token is required." }, id: null }));
 }
 
 interface RuntimeOperationEntry {
@@ -115,6 +168,8 @@ export class McpRuntime {
   private readonly sessions = new Map<string, McpSession>();
   /** Sessions removed from routing that still drain accepted calls. */
   private readonly draining = new Set<McpSession>();
+  /** Sessions constructed for an initialize that is not yet routed; shutdown and policy close reach them too. */
+  private readonly initializing = new Set<McpSession>();
   private runtimeOperationCount = 0;
 
   constructor(
@@ -123,59 +178,31 @@ export class McpRuntime {
     private readonly diagnostics = new McpDiagnostics(),
     private readonly governor = new McpSessionGovernor(),
     private readonly devVault?: DevVaultOperations,
+    private readonly sharedAdmission: McpSharedSessionAdmission = () => undefined,
   ) {}
 
   private get clock() { return this.governor.clock; }
 
+  /**
+   * `authenticate` verifies the request's credentials afresh. An initialize
+   * runs it inside the one admission that also takes the shared budget lease,
+   * the legacy governor's slot and constructs the session, so no gap
+   * separates the verified authentication from the admission it holds.
+   */
   async handle(
     request: IncomingMessage,
     response: ServerResponse,
-    authentication: ControllerAuthentication,
+    authenticate: McpRequestAuthentication,
     body?: unknown,
   ): Promise<void> {
     const sessionId = header(request, "mcp-session-id");
-    let session = sessionId ? this.sessions.get(sessionId) : undefined;
-
-    if (!session && request.method === "POST" && !sessionId && isInitializeRequest(body)) {
-      const admission = this.governor.admit(this.authenticationKey(authentication));
-      if (!admission.admitted) {
-        // Predictable refusal: established sessions are untouched and no
-        // session state, timer or transport is created for this request.
-        this.diagnostics.refused();
-        this.diagnostic("mcp.session_refused", { reason: "admission-refused", scope: admission.scope, limit: admission.limit });
-        response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Retry-After": "60" });
-        response.end(JSON.stringify({
-          jsonrpc: "2.0",
-          error: {
-            code: -32000,
-            message: `MCP session limit reached (${admission.scope === "global" ? "controller" : "per-credential"} limit ${admission.limit}). Existing sessions keep working; close unused MCP clients or retry later.`,
-            data: { reason: "admission-refused", scope: admission.scope, limit: admission.limit },
-          },
-          id: (body as { id?: string | number }).id ?? null,
-        }));
-        return;
-      }
-      try {
-        // Registration reads current diagnostic permissions. Keep this bounded
-        // construction inside the same SQLite admission as other identity reads.
-        session = await admissionOf(this.service).run(() => this.createSession(authentication, admission.session));
-        await session.server.connect(session.transport);
-        this.observeMessages(session);
-        await this.handleTransport(session, request, response, body, true);
-        if (!session.transport.sessionId) { session.closeReason = "initialization-failed"; await session.server.close(); this.cleanupSession(session); }
-      } catch (error) {
-        if (session) {
-          session.closeReason = "initialization-failed";
-          try { await session.server.close(); }
-          finally { this.cleanupSession(session); }
-        } else {
-          // Construction failed before a transport owned this admission slot.
-          admission.session.markClosed();
-        }
-        throw error;
-      }
+    if (request.method === "POST" && !sessionId && isInitializeRequest(body)) {
+      await this.initialize(request, response, authenticate, body);
       return;
     }
+    const authentication = await admissionOf(this.service).run(authenticate);
+    if (!authentication) return unauthenticated(response);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
     if (!session) {
       const status = sessionId ? 404 : 400;
       response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
@@ -201,10 +228,191 @@ export class McpRuntime {
     await this.handleTransport(session, request, response, body);
   }
 
+  /**
+   * One initialize. Inside a single core admission, in this order: fresh
+   * authentication, the shared budget (its rate limit, then the shared pool),
+   * the legacy governor (its own global and per-credential limits) and the
+   * session's construction. Nothing is allocated for a refusal, and no SDK
+   * object exists before both budgets admit. From then on the governor's slot
+   * owns the shared lease and releases both together, once, after the closed
+   * session's last call and response settle, including after a failed
+   * construction, connection or first dispatch.
+   */
+  private async initialize(request: IncomingMessage, response: ServerResponse, authenticate: McpRequestAuthentication, body: unknown): Promise<void> {
+    const id = (body as { id?: string | number }).id ?? null;
+    // The budget signals revocation only at a later admission; the holder lets that signal find this session.
+    const target: { session: McpSession | null; revokedEarly: boolean } = { session: null, revokedEarly: false };
+    const onRevoked = () => {
+      if (target.session) this.revoke(target.session);
+      else target.revokedEarly = true;
+    };
+    const built: { governed?: GovernedMcpSession; session?: McpSession } = {};
+    let admission: InitializeAdmission;
+    try {
+      admission = await admissionOf(this.service).run((): InitializeAdmission => {
+        const verified = authenticate();
+        if (!verified) return { kind: "unauthenticated" };
+        const authentication = frozenAuthentication(verified);
+        const shared = this.shared(authentication, onRevoked);
+        if (!shared.allowed) return { kind: "shared-refused", scope: shared.scope, retryAfterSeconds: shared.retryAfterSeconds };
+        const governed = this.governor.admit(this.authenticationKey(authentication), shared.release);
+        if (!governed.admitted) {
+          shared.release();
+          return { kind: "refused", scope: governed.scope, limit: governed.limit };
+        }
+        built.governed = governed.session;
+        // Registration reads current diagnostic permissions. Keep this bounded
+        // construction inside the same SQLite admission as other identity reads.
+        const session = this.createSession(authentication, governed.session);
+        built.session = session;
+        target.session = session;
+        return { kind: "created", session, revokedEarly: target.revokedEarly };
+      });
+    } catch (error) {
+      // An admission that failed after construction still owns what it built.
+      if (built.session) await this.abandonInitialize(built.session, "initialization-failed");
+      else built.governed?.markClosed();
+      throw error;
+    }
+    if (admission.kind === "unauthenticated") return unauthenticated(response);
+    if (admission.kind === "shared-refused") return this.refuseShared(response, admission, id);
+    if (admission.kind === "refused") return this.refuseGoverned(response, admission, id);
+    const session = admission.session;
+    if (admission.revokedEarly) this.revoke(session);
+    try {
+      if (!session.closing) {
+        await session.server.connect(session.transport);
+        this.observeMessages(session);
+      }
+      if (session.closing) {
+        // Revoked or closed by policy before the initialize was dispatched: it never is.
+        await this.abandonInitialize(session, session.closeReason);
+        if (session.revoked) return unauthenticated(response);
+        response.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "The MCP session closed before initialization completed. Start a new session." },
+          id,
+        }));
+        return;
+      }
+      await this.handleTransport(session, request, response, body, true);
+      if (!session.transport.sessionId) {
+        await this.abandonInitialize(session, "initialization-failed");
+      } else if (session.closing && !session.cleanedUp && !this.draining.has(session)) {
+        // Closed while dispatching, and nothing else will dispose it.
+        await this.abandonInitialize(session, session.closeReason);
+      }
+    } catch (error) {
+      await this.abandonInitialize(session, "initialization-failed");
+      throw error;
+    }
+  }
+
+  /** Closes a session whose initialize did not complete; its admission is released when its responses settle. */
+  private async abandonInitialize(session: McpSession, reason: McpCloseReason): Promise<void> {
+    if (!session.closing) session.closeReason = reason;
+    try { await session.server.close(); }
+    finally { this.cleanupSession(session); }
+  }
+
+  /** The shared budget's decision, read defensively; a malformed answer fails the admission closed. */
+  private shared(authentication: ControllerAuthentication, onRevoked: () => void): SharedAdmission {
+    const decision: unknown = this.sharedAdmission(authentication, onRevoked);
+    if (decision === undefined) return { allowed: true, release: () => undefined };
+    const allowed = typeof decision === "object" && decision !== null ? (decision as { allowed?: unknown }).allowed : undefined;
+    if (allowed === true) {
+      const release: unknown = (decision as { release?: unknown }).release;
+      if (release !== undefined && typeof release !== "function") throw new Error("The shared MCP session budget answered malformed.");
+      let released = false;
+      return {
+        allowed: true,
+        release: () => {
+          if (released) return;
+          released = true;
+          if (typeof release !== "function") return;
+          try { (release as () => void)(); } catch { this.diagnostic("mcp.session_budget_release_failed"); }
+        },
+      };
+    }
+    const scope = allowed === false ? (decision as { scope?: unknown }).scope : undefined;
+    if (scope !== "global" && scope !== "credential" && scope !== "rate") throw new Error("The shared MCP session budget answered malformed.");
+    const retry: unknown = (decision as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+    const retryAfterSeconds = typeof retry === "number" && Number.isFinite(retry)
+      ? Math.min(SHARED_RETRY_AFTER_LIMIT, Math.max(1, Math.ceil(retry)))
+      : SHARED_RETRY_AFTER_DEFAULT;
+    return { allowed: false, scope, retryAfterSeconds };
+  }
+
+  /** Predictable refusal: established sessions are untouched and no session state, timer or transport exists for it. */
+  private refuseShared(response: ServerResponse, refusal: { scope: "global" | "credential" | "rate"; retryAfterSeconds: number }, id: string | number | null): void {
+    this.diagnostics.refused();
+    this.diagnostic("mcp.session_refused", { reason: refusal.scope === "rate" ? "rate-limited" : "admission-refused", scope: refusal.scope, budget: "shared" });
+    response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Retry-After": String(refusal.retryAfterSeconds) });
+    const message = refusal.scope === "rate"
+      ? "MCP session initialization is rate limited. Existing sessions keep working; retry after the indicated delay."
+      : `MCP session limit reached (shared ${refusal.scope === "global" ? "controller" : "per-owner"} limit). Existing sessions keep working; close unused MCP clients or retry later.`;
+    response.end(JSON.stringify({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message,
+        data: { reason: refusal.scope === "rate" ? "rate-limited" : "admission-refused", scope: refusal.scope, retryAfterSeconds: refusal.retryAfterSeconds },
+      },
+      id,
+    }));
+  }
+
+  private refuseGoverned(response: ServerResponse, admission: { scope: "global" | "credential"; limit: number }, id: string | number | null): void {
+    // Predictable refusal: established sessions are untouched and no
+    // session state, timer or transport is created for this request.
+    this.diagnostics.refused();
+    this.diagnostic("mcp.session_refused", { reason: "admission-refused", scope: admission.scope, limit: admission.limit });
+    response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Retry-After": "60" });
+    response.end(JSON.stringify({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: `MCP session limit reached (${admission.scope === "global" ? "controller" : "per-credential"} limit ${admission.limit}). Existing sessions keep working; close unused MCP clients or retry later.`,
+        data: { reason: "admission-refused", scope: admission.scope, limit: admission.limit },
+      },
+      id,
+    }));
+  }
+
+  /**
+   * The shared budget proved this session's credential permanently revoked.
+   * Called synchronously inside another request's admission, so it touches
+   * no storage: it stops new work and routing now, stops renewal and timers,
+   * and starts the bounded drain after that admission's synchronous work.
+   * The slot and the shared lease are released only after the session's
+   * accepted calls and responses settle.
+   */
+  private revoke(session: McpSession): void {
+    if (session.revoked) return;
+    session.revoked = true;
+    // Already closing or closed: its own settlement releases the slot.
+    if (session.closing) return;
+    session.closing = true;
+    session.closeReason = "authentication-policy";
+    const sessionId = session.transport.sessionId;
+    if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+    this.initializing.delete(session);
+    this.draining.add(session);
+    this.clearTimers(session);
+    this.diagnostics.close(session.observation, "authentication-policy");
+    this.announceClosed(session);
+    queueMicrotask(() => {
+      if (session.cleanedUp) return;
+      session.governed.beginDrain(() => { void session.server.close(); });
+    });
+  }
+
   /** Immediate close for controller shutdown and authentication policy; draining sessions keep their policy reason. */
   async close(reason: McpCloseReason = "controller-shutdown"): Promise<void> {
-    const sessions = [...this.sessions.values(), ...this.draining];
+    const sessions = [...new Set([...this.sessions.values(), ...this.draining, ...this.initializing])];
     this.sessions.clear();
+    this.initializing.clear();
     for (const session of sessions) {
       if (!session.closing) session.closeReason = reason;
       session.closing = true;
@@ -217,7 +425,7 @@ export class McpRuntime {
   diagnosticsSnapshot(): McpDiagnosticsSnapshot {
     const snapshot = this.diagnostics.snapshot();
     const live = new Map<number, McpSession>();
-    for (const session of [...this.sessions.values(), ...this.draining]) live.set(session.observation.label, session);
+    for (const session of [...this.sessions.values(), ...this.draining, ...this.initializing]) live.set(session.observation.label, session);
     return {
       ...snapshot,
       runtimeRetryEntries: this.runtimeOperationCount,
@@ -306,6 +514,7 @@ export class McpRuntime {
         cleanedUp: false,
         closeAnnounced: false,
         pendingCalls: new Map(),
+        revoked: false,
       };
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: randomUUID,
@@ -313,6 +522,9 @@ export class McpRuntime {
         onsessionclosed: () => { if (!session.closing) session.closeReason = "client-delete"; },
         onsessioninitialized: (sessionId) => {
           session.owner = `agent:mcp:${sessionId}`;
+          this.initializing.delete(session);
+          // Revoked or closed while this initialize was dispatched: never routed, never resurrected.
+          if (session.closing) return;
           this.sessions.set(sessionId, session);
           this.diagnostics.initialize(session.observation);
           this.diagnostic("mcp.session_started", { sessionId });
@@ -329,6 +541,7 @@ export class McpRuntime {
       transport.onclose = () => {
         this.cleanupSession(session);
       };
+      this.initializing.add(session);
       return session;
     } catch (error) {
       // Nothing has connected yet. Do not retain a partially constructed
@@ -349,6 +562,7 @@ export class McpRuntime {
     session.closeReason = reason;
     const sessionId = session.transport.sessionId;
     if (sessionId) this.sessions.delete(sessionId);
+    this.initializing.delete(session);
     this.draining.add(session);
     this.clearTimers(session);
     this.diagnostics.close(session.observation, reason);
@@ -368,6 +582,7 @@ export class McpRuntime {
     session.closing = true;
     const sessionId = session.transport.sessionId;
     if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+    this.initializing.delete(session);
     this.draining.delete(session);
     this.clearTimers(session);
     this.disposeRuntimeOperations(session);

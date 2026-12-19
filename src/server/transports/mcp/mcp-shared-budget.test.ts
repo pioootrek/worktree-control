@@ -1,0 +1,516 @@
+// test-tier: heavy (network listeners)
+import type { AddressInfo } from "node:net";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { Reservation } from "@/shared/contracts";
+import type { ControlService } from "../../control-service";
+import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
+import type { CredentialAuthenticatedPrincipal } from "../../modules/identity";
+import type { McpSessionLimits } from "../../modules/mcp-sessions";
+import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
+import type { OperationsHttpRuntime } from "../operations-http";
+
+// Wrap the native ESM exports so a test can observe or fail SDK construction.
+vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOriginal => ({
+  ...await importOriginal<typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js")>(),
+}));
+
+// Owned fixtures only: an in-process loopback listener on an ephemeral port,
+// SDK clients created by this file, a mocked application service and a test
+// double of the shared coordination budget's legacy hold. The real budget and
+// its inventory are covered by bootstrap tests; no controller, data directory,
+// session or claim outside this process is touched.
+
+const poll = <T>(read: () => T | Promise<T>) => expect.poll(read, { timeout: 10_000, interval: 20 });
+const token = "shared-budget-fixture-secret";
+const agentToken = "wsa_shared-budget-fixture-agent-secret";
+const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
+const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
+const reservation = { id: reservationId, projectId, worktreePath: "/code/web" } as Reservation;
+const claimArguments = { projectId, worktreePath: "/code/web", reason: "owned budget fixture", idempotencyKey: "claim-1", responseMode: "compact" };
+const OriginalTransport = serverTransport.StreamableHTTPServerTransport;
+
+const controllers: McpControllerServer[] = [];
+const clients: Client[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.allSettled(clients.splice(0).map(client => client.close()));
+  await Promise.allSettled(controllers.splice(0).map(controller => controller.close()));
+});
+
+type FixtureService = Record<string, unknown>;
+
+function fixtureService(overrides: FixtureService = {}): FixtureService {
+  return {
+    remoteVerificationEnabled: vi.fn(() => false),
+    claimProject: vi.fn(async () => ({ reservation, leaseToken: "owned-budget-lease-secret", snapshot: null, operationError: null, operationErrorCode: null })),
+    compactProjectStatus: vi.fn(() => ({ status: { projectId } })),
+    renewAgentClaim: vi.fn(() => reservation),
+    releaseAgentClaim: vi.fn(async () => undefined),
+    serverCapacity: vi.fn(() => ({ enabled: false, limit: 0, used: 0, available: 0, holders: [] })),
+    executeKnowledge: vi.fn(() => ({ projects: [] })),
+    ...overrides,
+  };
+}
+
+interface Lease { accountId: string | null; credentialId: string; onRevoked: () => void; released: number }
+
+/** A test double of the budget's `legacy` hold: records each admission and its release count. */
+function budgetDouble() {
+  const leases: Lease[] = [];
+  let refusal: { scope: "global" | "credential" | "rate"; retryAfterSeconds: number } | null = null;
+  let during: ((lease: Lease) => void) | null = null;
+  const legacyCoordination = vi.fn((accountId: string | null, credentialId: string, onRevoked: () => void) => {
+    if (refusal) return { allowed: false as const, ...refusal };
+    const lease: Lease = { accountId, credentialId, onRevoked, released: 0 };
+    leases.push(lease);
+    during?.(lease);
+    return { allowed: true as const, release: () => { lease.released += 1; } };
+  });
+  return {
+    legacyCoordination, leases,
+    refuse(next: typeof refusal) { refusal = next; },
+    /** Runs inside the budget's own call, as a signal that arrives in the same admission would. */
+    onAdmit(next: typeof during) { during = next; },
+    held: () => leases.filter(lease => lease.released === 0).length,
+  };
+}
+
+function operationsRuntime(legacyCoordination?: ReturnType<typeof budgetDouble>["legacyCoordination"]): OperationsHttpRuntime {
+  return {
+    supported: true, mint: vi.fn(), eligible: () => true, legacyCoordination,
+    requestBudget: {}, resolveSession: vi.fn(), providerSessionEligibility: () => "eligible",
+    runtime: { now: () => Date.now() }, registry: { get: () => undefined, idsOn: () => [] }, runner: {},
+  } as unknown as OperationsHttpRuntime;
+}
+
+/** An admission that counts its runs and exposes the current one, so tests can tie calls to one admission. */
+function recordingAdmission() {
+  let next = 0;
+  let current: number | null = null;
+  const runs = { count: 0 };
+  const enter = async <T>(operation: () => T | Promise<T>): Promise<T> => {
+    const id = ++next;
+    runs.count += 1;
+    const previous = current;
+    current = id;
+    try {
+      const value = operation();
+      // A synchronous operation's admission ends here; async work continues outside it.
+      current = previous;
+      return await value;
+    } finally {
+      current = previous;
+    }
+  };
+  return {
+    runs,
+    current: () => current,
+    admission: {
+      run: enter, detached: enter, idle: <T>(operation: () => Promise<T>) => operation(),
+      tryRun: <T>(operation: () => T) => ({ ran: true as const, value: operation() }),
+      outside: <T>(operation: () => T) => operation(),
+    },
+  };
+}
+
+type ListenOptions = Partial<Parameters<typeof createMcpControllerServer>[0]> & { limits?: Partial<McpSessionLimits> };
+
+async function listen(service: FixtureService, options: ListenOptions = {}) {
+  const clock = new ManualMcpClock();
+  const { limits, ...rest } = options;
+  const controller = createMcpControllerServer({
+    service: service as unknown as ControlService, port: 0, accessToken: token, sessionLimits: limits, sessionClock: clock, ...rest,
+  });
+  controllers.push(controller);
+  await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
+  const endpoint = new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`);
+  const snapshot = async () => await controller.diagnosticsSnapshot() as unknown as {
+    logicalSessions: number; drainingSessions: number; openResponses: number; sseResponses: number; operations: number; renewalTimers: number;
+    admission: { admittedSessions: number }; closeReasons: Record<string, number>;
+  };
+  return { controller, endpoint, clock, snapshot };
+}
+
+async function connect(endpoint: URL, bearer = token) {
+  const transport = new StreamableHTTPClientTransport(endpoint, {
+    requestInit: { headers: { Authorization: `Bearer ${bearer}` } },
+    reconnectionOptions: { maxReconnectionDelay: 1000, initialReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1, maxRetries: 0 },
+  });
+  const client = new Client({ name: "owned-budget-fixture", version: "1" });
+  clients.push(client);
+  await client.connect(transport);
+  return { client, transport };
+}
+
+function initialize(endpoint: URL, bearer = token) {
+  return fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "owned-raw-fixture", version: "1" } } }),
+  });
+}
+
+function listTools(endpoint: URL, sessionId: string) {
+  return fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Mcp-Session-Id": sessionId, "Mcp-Protocol-Version": "2025-03-26" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+  });
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const agent = (overrides: Partial<CredentialAuthenticatedPrincipal> = {}): CredentialAuthenticatedPrincipal => ({
+  principalId: "agent-principal-1", principalKind: "agent", credentialId: "agent-credential-1", authenticationMethod: "agent_token", ...overrides,
+});
+const betterAuth = { mode: () => "better-auth" as const, authenticateInstallation: () => null, anonymousInstallation: () => null };
+
+/** Counts SDK transport constructions without changing them. */
+function countTransports() {
+  const constructed = { count: 0 };
+  // The spy constructs against its own prototype; returning a real instance keeps the SDK's behaviour.
+  vi.spyOn(serverTransport, "StreamableHTTPServerTransport").mockImplementation(class {
+    constructor(...args: ConstructorParameters<typeof OriginalTransport>) {
+      constructed.count += 1;
+      return new OriginalTransport(...args);
+    }
+  } as unknown as typeof serverTransport.StreamableHTTPServerTransport);
+  return constructed;
+}
+
+describe("shared budget wiring", () => {
+  it("leaves a standalone legacy controller without a shared budget unchanged", async () => {
+    const budget = budgetDouble();
+    const unsupported = { supported: false, mint: vi.fn(), legacyCoordination: budget.legacyCoordination } as unknown as OperationsHttpRuntime;
+    for (const operations of [undefined, unsupported, operationsRuntime(undefined)]) {
+      const { endpoint, snapshot } = await listen(fixtureService(), { operations });
+      const { client, transport } = await connect(endpoint);
+      expect((await client.callTool({ name: "get_server_capacity", arguments: {} })).isError).toBeFalsy();
+      await transport.terminateSession();
+      await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
+    }
+    expect(budget.legacyCoordination).not.toHaveBeenCalled();
+  });
+
+  it("admits through the shared budget by stable account in better-auth and as the installation in every other mode, with raw credential IDs", async () => {
+    const budget = budgetDouble();
+    const operations = operationsRuntime(budget.legacyCoordination);
+
+    const legacy = await listen(fixtureService(), { operations });
+    await connect(legacy.endpoint);
+
+    const installation = agent({ principalId: "installation", principalKind: "installation", credentialId: "installation-credential", authenticationMethod: "installation_token" });
+    const tokenMode = await listen(fixtureService(), {
+      operations,
+      authentication: { mode: () => "token", authenticateInstallation: (bearer: string) => bearer === "wsi_owned-installation" ? installation : null, anonymousInstallation: () => null },
+      identity: { authenticateBearer: () => agent({ principalId: "scoped-principal" }), describeIdentity: vi.fn() } as never,
+    });
+    await connect(tokenMode.endpoint, "wsi_owned-installation");
+    await connect(tokenMode.endpoint, agentToken); // a scoped token in token mode is still the installation
+
+    const accounts = await listen(fixtureService(), {
+      operations, authentication: betterAuth,
+      identity: { authenticateBearer: () => agent(), describeIdentity: vi.fn() } as never,
+    });
+    await connect(accounts.endpoint, agentToken);
+
+    expect(budget.leases.map(({ accountId, credentialId }) => ({ accountId, credentialId }))).toEqual([
+      { accountId: null, credentialId: "legacy-installation-secret" },
+      { accountId: null, credentialId: "installation-credential" },
+      { accountId: null, credentialId: "agent-credential-1" },
+      { accountId: "agent-principal-1", credentialId: "agent-credential-1" },
+    ]);
+    for (const call of budget.legacyCoordination.mock.calls) {
+      for (const value of call.slice(0, 2)) expect([token, agentToken, "wsi_owned-installation"]).not.toContain(value);
+      // Never the runtime's composite `<kind>:<credential>` session key.
+      expect(String(call[1])).not.toMatch(/^(installation|principal):/);
+    }
+  });
+
+  it("verifies authentication again inside the one admission that takes the shared lease and constructs the session", async () => {
+    const budget = budgetDouble();
+    const recorder = recordingAdmission();
+    const events: Array<[string, number | null]> = [];
+    let revoked = false;
+    const identity = {
+      authenticateBearer: () => {
+        events.push(["authenticate", recorder.current()]);
+        if (revoked) throw new Error("owned revoked credential");
+        return agent();
+      },
+      describeIdentity: vi.fn(),
+    };
+    budget.legacyCoordination.mockImplementation(((original) => (...args: Parameters<typeof original>) => {
+      events.push(["budget", recorder.current()]);
+      return original(...args);
+    })(budget.legacyCoordination.getMockImplementation()!));
+    const constructed = countTransports();
+    const { endpoint, snapshot } = await listen(fixtureService({ admission: recorder.admission }), {
+      operations: operationsRuntime(budget.legacyCoordination), authentication: betterAuth, identity: identity as never,
+    });
+    const response = await initialize(endpoint, agentToken);
+    expect(response.status).toBe(200);
+    await response.text();
+    const budgetAt = events.findIndex(([name]) => name === "budget");
+    expect(budgetAt).toBeGreaterThan(0);
+    // The verification right before the budget ran in the same admission run.
+    expect(events[budgetAt - 1]).toEqual(["authenticate", events[budgetAt][1]]);
+    expect(events[budgetAt][1]).not.toBeNull();
+    expect(constructed.count).toBe(1);
+
+    // Revoked after the listener's first verification: refused in the admission, before any allocation.
+    const verifications = events.length;
+    identity.authenticateBearer = () => {
+      events.push(["authenticate", recorder.current()]);
+      if (events.length - verifications >= 2) revoked = true;
+      if (revoked) throw new Error("owned revoked credential");
+      return agent();
+    };
+    const refused = await initialize(endpoint, agentToken);
+    expect(refused.status).toBe(401);
+    expect(await refused.text()).not.toContain(agentToken);
+    expect(budget.legacyCoordination).toHaveBeenCalledOnce();
+    expect(constructed.count).toBe(1);
+    expect((await snapshot()).admission.admittedSessions).toBe(1);
+  });
+});
+
+describe("shared budget refusals", () => {
+  it.each([
+    ["rate", 7.2, 8, "rate-limited"],
+    ["credential", 10 ** 9, 3600, "admission-refused"],
+    ["global", 0, 1, "admission-refused"],
+  ] as const)("refuses %s before SDK allocation and the legacy governor with bounded Retry-After", async (scope, given, expected, reason) => {
+    const budget = budgetDouble();
+    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const established = await connect(endpoint);
+    budget.refuse({ scope, retryAfterSeconds: given });
+    const constructed = countTransports();
+    const response = await initialize(endpoint);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe(String(expected));
+    expect(response.headers.get("mcp-session-id")).toBeNull();
+    const text = await response.text();
+    expect(text).not.toContain(token);
+    expect(JSON.parse(text)).toMatchObject({ id: 1, error: { code: -32000, data: { reason, scope, retryAfterSeconds: expected } } });
+    expect(constructed.count).toBe(0);
+    expect(await snapshot()).toMatchObject({ logicalSessions: 1, admission: { admittedSessions: 1 }, closeReasons: { "admission-refused": 1 } });
+    // Established sessions keep working.
+    expect((await established.client.callTool({ name: "get_server_capacity", arguments: {} })).isError).toBeFalsy();
+  });
+
+  it("fails a malformed shared decision closed without allocation", async () => {
+    const budget = budgetDouble();
+    budget.legacyCoordination.mockImplementation((() => ({ allowed: "yes" })) as never);
+    const constructed = countTransports();
+    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const response = await initialize(endpoint);
+    expect(response.status).toBe(500);
+    await response.text();
+    expect(constructed.count).toBe(0);
+    expect((await snapshot()).admission.admittedSessions).toBe(0);
+  });
+
+  it("returns the shared lease when the legacy governor's own limit refuses", async () => {
+    const budget = budgetDouble();
+    const { endpoint, snapshot } = await listen(fixtureService(), {
+      operations: operationsRuntime(budget.legacyCoordination), limits: { maxSessions: 2, maxSessionsPerCredential: 1 },
+    });
+    await connect(endpoint);
+    const refused = await initialize(endpoint);
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: { data: { reason: "admission-refused", scope: "credential", limit: 1 } } });
+    expect(budget.leases.map(lease => lease.released)).toEqual([0, 1]);
+    expect((await snapshot()).admission.admittedSessions).toBe(1);
+  });
+});
+
+describe("shared lease lifetime", () => {
+  it("keeps the lease through a held call after DELETE and releases it exactly once on settlement", async () => {
+    const hold = deferred();
+    const service = fixtureService({ serverCapacity: vi.fn(async () => { await hold.promise; return { enabled: false, limit: 0, used: 0, available: 0, holders: [] }; }) });
+    const budget = budgetDouble();
+    const { controller, endpoint, snapshot } = await listen(service, { operations: operationsRuntime(budget.legacyCoordination) });
+    const { client, transport } = await connect(endpoint);
+    const call = client.callTool({ name: "get_server_capacity", arguments: {} }).catch(error => error);
+    await poll(async () => (await snapshot()).operations).toBe(1);
+    await transport.terminateSession();
+    await poll(async () => (await snapshot()).closeReasons["client-delete"]).toBe(1);
+    expect(budget.leases[0].released).toBe(0);
+    expect((await snapshot()).admission.admittedSessions).toBe(1);
+    hold.resolve();
+    await call;
+    await poll(() => budget.leases[0].released).toBe(1);
+    expect((await snapshot()).admission.admittedSessions).toBe(0);
+    await controller.closeSessions();
+    await controller.close();
+    expect(budget.leases[0].released).toBe(1);
+  });
+
+  it.each(["transport construction", "tool registration", "connection"] as const)("releases the lease once after a failed %s", async (stage) => {
+    const budget = budgetDouble();
+    const { endpoint, clock, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const failure = () => { throw new Error("owned initialization failure"); };
+    if (stage === "transport construction") {
+      vi.spyOn(serverTransport, "StreamableHTTPServerTransport").mockImplementation(class { constructor() { failure(); } } as never);
+    } else if (stage === "tool registration") {
+      vi.spyOn(McpServer.prototype, "registerTool").mockImplementation(failure);
+    } else {
+      vi.spyOn(McpServer.prototype, "connect").mockRejectedValue(new Error("owned connection failure"));
+    }
+    const response = await initialize(endpoint);
+    expect(response.status).toBe(500);
+    await response.text();
+    expect(budget.leases.map(lease => lease.released)).toEqual([1]);
+    expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, closeReasons: { "initialization-failed": 1 } });
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("releases the lease of an initialize the SDK rejects", async () => {
+    const budget = budgetDouble();
+    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const rejected = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "owned-rejected", version: "1" } } }),
+    });
+    expect(rejected.status).toBe(406);
+    await rejected.text();
+    await poll(() => budget.leases[0]?.released).toBe(1);
+    expect((await snapshot()).admission.admittedSessions).toBe(0);
+  });
+});
+
+describe("shared budget revocation", () => {
+  it("drains a revoked session with the authentication-policy reason: routing ends at once, no storage access, release after settlement", async () => {
+    const hold = deferred();
+    const recorder = recordingAdmission();
+    const service = fixtureService({
+      admission: recorder.admission,
+      serverCapacity: vi.fn(async () => { await hold.promise; return { enabled: false, limit: 0, used: 0, available: 0, holders: [] }; }),
+    });
+    const budget = budgetDouble();
+    const { endpoint, clock, snapshot } = await listen(service, { operations: operationsRuntime(budget.legacyCoordination) });
+    const { client, transport } = await connect(endpoint);
+    await poll(async () => (await snapshot()).sseResponses).toBe(1);
+    await client.callTool({ name: "claim_project", arguments: claimArguments });
+    expect((await snapshot()).renewalTimers).toBe(1);
+    const call = client.callTool({ name: "get_server_capacity", arguments: {} });
+    await poll(async () => (await snapshot()).operations).toBe(1);
+    const sessionId = transport.sessionId!;
+
+    const before = recorder.runs.count;
+    budget.leases[0].onRevoked();
+    budget.leases[0].onRevoked();
+    expect(recorder.runs.count).toBe(before);
+    await Promise.resolve();
+    expect(recorder.runs.count).toBe(before);
+
+    const routed = await listTools(endpoint, sessionId);
+    expect(routed.status).toBe(404);
+    await routed.text();
+    expect(await snapshot()).toMatchObject({ logicalSessions: 0, drainingSessions: 1, operations: 1, renewalTimers: 0, closeReasons: { "authentication-policy": 1 } });
+    expect(budget.leases[0].released).toBe(0);
+    // Only the bounded drain timer remains: the deadline and the claim renewal timer stopped.
+    expect(clock.pendingTimers).toBe(1);
+    clock.advance(119_000);
+    expect(service.renewAgentClaim).not.toHaveBeenCalled();
+    expect(budget.leases[0].released).toBe(0);
+
+    hold.resolve();
+    // The accepted call keeps its real outcome.
+    expect((await call).isError).toBeFalsy();
+    await poll(() => budget.leases[0].released).toBe(1);
+    await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
+    expect(service.releaseAgentClaim).not.toHaveBeenCalled();
+    budget.leases[0].onRevoked();
+    expect(budget.leases[0].released).toBe(1);
+  });
+
+  it("never routes a session revoked while its initialize is dispatched", async () => {
+    const budget = budgetDouble();
+    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const original = OriginalTransport.prototype.handleRequest;
+    vi.spyOn(OriginalTransport.prototype, "handleRequest").mockImplementationOnce(async function (this: InstanceType<typeof OriginalTransport>, ...args) {
+      budget.leases.at(-1)!.onRevoked();
+      return await original.apply(this, args);
+    });
+    const response = await initialize(endpoint);
+    await response.text();
+    const sessionId = response.headers.get("mcp-session-id");
+    if (sessionId) {
+      const routed = await listTools(endpoint, sessionId);
+      expect(routed.status).toBe(404);
+      await routed.text();
+    }
+    await poll(() => budget.leases[0].released).toBe(1);
+    expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, closeReasons: { "authentication-policy": 1 } });
+  });
+
+  it("refuses an initialize whose credential was revoked in its own admission and dispatches nothing", async () => {
+    const budget = budgetDouble();
+    budget.onAdmit(lease => lease.onRevoked());
+    const handled = vi.spyOn(OriginalTransport.prototype, "handleRequest");
+    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const response = await initialize(endpoint);
+    expect(response.status).toBe(401);
+    expect(response.headers.get("mcp-session-id")).toBeNull();
+    await response.text();
+    expect(handled).not.toHaveBeenCalled();
+    await poll(() => budget.leases[0].released).toBe(1);
+    expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 } });
+  });
+});
+
+describe("shared budget across mounting and policy close", () => {
+  it("uses a budget mounted with the operations runtime and keeps it after a policy close recreates the request owner", async () => {
+    const budget = budgetDouble();
+    const clock = new ManualMcpClock();
+    const controller = createMcpControllerServer({ service: fixtureService() as unknown as ControlService, port: 0, accessToken: token, sessionClock: clock });
+    controllers.push(controller);
+    controller.mountOperations(operationsRuntime(budget.legacyCoordination));
+    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
+    const endpoint = new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`);
+    await connect(endpoint);
+    expect(budget.leases).toHaveLength(1);
+    await controller.closeSessions();
+    await poll(() => budget.leases[0].released).toBe(1);
+    await connect(endpoint);
+    expect(budget.leases.map(lease => lease.released)).toEqual([1, 0]);
+  });
+
+  it("closes a session still initializing on policy close, never routes it and releases its lease", async () => {
+    const budget = budgetDouble();
+    const { controller, endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination) });
+    const gate = deferred();
+    const entered = deferred();
+    const connectOriginal = McpServer.prototype.connect;
+    vi.spyOn(McpServer.prototype, "connect").mockImplementationOnce(async function (this: McpServer, ...args) {
+      entered.resolve();
+      await gate.promise;
+      return await connectOriginal.apply(this, args);
+    });
+    const pending = initialize(endpoint);
+    await entered.promise;
+    const closing = controller.closeSessions();
+    gate.resolve();
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect(response.headers.get("mcp-session-id")).toBeNull();
+    await response.text();
+    await closing;
+    await poll(() => budget.leases[0].released).toBe(1);
+    expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, closeReasons: { "authentication-policy": 1 } });
+  });
+});

@@ -14,13 +14,14 @@ import { resolveControllerAuthentication, type ControllerAuthenticationDependenc
 import type { ControllerAuthentication, IdentityService } from "./modules/identity";
 import { knowledgeRequestLimit } from "@/shared/contracts/knowledge";
 import { McpSessionGovernor, type McpSessionClock, type McpSessionLimits } from "./modules/mcp-sessions";
+import type { McpRequestAuthentication, McpSharedSessionAdmission, McpSharedSessionDecision } from "./transports/mcp/mcp-runtime";
 
 const BODY_LIMIT = 1024 * 1024;
 const ATTACHMENT_BODY_LIMIT = knowledgeRequestLimit("create_attachment") + 16 * 1024;
 const MANIFEST_BODY_LIMIT = knowledgeRequestLimit("check_attachment_batch") + 16 * 1024;
 
 interface McpRuntimeLike {
-  handle(request: IncomingMessage, response: ServerResponse, authentication: ControllerAuthentication, body?: unknown): Promise<void>;
+  handle(request: IncomingMessage, response: ServerResponse, authenticate: McpRequestAuthentication, body?: unknown): Promise<void>;
   close(reason?: McpCloseReason): Promise<void>;
   diagnosticsSnapshot(): McpDiagnosticsSnapshot;
 }
@@ -30,6 +31,11 @@ export interface McpControllerServer {
   /** Ends every MCP session so clients must reconnect under the current authentication policy. */
   closeSessions(): Promise<void>;
   stopOperations(): void;
+  /**
+   * Mounts `/mcp/operations` before the listener starts. Its runtime's
+   * `legacyCoordination`, when present, also admits every later legacy
+   * `/mcp` session into the shared logical-session budget.
+   */
   mountOperations(runtime: OperationsHttpRuntime): void;
   diagnosticsSnapshot(): Promise<McpDiagnosticsSnapshot>;
   close(): Promise<void>;
@@ -52,6 +58,26 @@ function authenticate(
       return supplied.length === expectedBuffer.length && timingSafeEqual(supplied, expectedBuffer);
     },
   });
+}
+
+/**
+ * A legacy session has no machine credential of its own: the pre-mode shared
+ * secret. Its owner is the installation (`null`), which the shared budget
+ * never looks up, so this fixed name only satisfies the budget's contract.
+ */
+const LEGACY_SECRET_CREDENTIAL = "legacy-installation-secret";
+
+/**
+ * The owner of a legacy session in the shared budget. Only better-auth has
+ * accounts: there the stable authenticated principal is the owner. Every
+ * other mode, including scoped legacy and token-mode agent tokens, is the
+ * one shared installation (`null`). The credential is the raw verified
+ * credential ID, never the bearer or the runtime's composite session key.
+ */
+function sharedOwner(mode: string, authentication: ControllerAuthentication): { accountId: string | null; credentialId: string } {
+  if (authentication.kind === "legacy") return { accountId: null, credentialId: LEGACY_SECRET_CREDENTIAL };
+  const { principalId, credentialId } = authentication.actor;
+  return { accountId: mode === "better-auth" && authentication.kind === "principal" ? principalId : null, credentialId };
 }
 
 function validOrigin(request: IncomingMessage, port: number): boolean {
@@ -115,6 +141,20 @@ export function createMcpControllerServer(options: {
   const stopOperations = () => { stopped = true; operations?.stop(); };
   const diagnostics = new McpDiagnostics();
   const governor = new McpSessionGovernor(options.sessionLimits, options.sessionClock);
+  /**
+   * The shared legacy/new logical-session budget, read at each legacy
+   * initialize from the operations runtime currently configured (at
+   * construction, by `mountOperations`, and kept across a policy close's
+   * recreation of the request owner). Without an operations runtime that
+   * offers one, the legacy governor alone admits, as before.
+   */
+  const sharedAdmission: McpSharedSessionAdmission = (authentication, onRevoked): McpSharedSessionDecision | undefined => {
+    const current = operationsRuntime;
+    const coordinate = current?.supported ? current.legacyCoordination : undefined;
+    if (!coordinate) return undefined;
+    const { accountId, credentialId } = sharedOwner(options.authentication?.mode() ?? "legacy", authentication);
+    return coordinate(accountId, credentialId, onRevoked);
+  };
   let runtimePromise: Promise<McpRuntimeLike> | null = null;
   const runtime = () => {
     runtimePromise ??= import("./transports/mcp/mcp-runtime").then(({ McpRuntime }) => new McpRuntime(
@@ -123,6 +163,7 @@ export function createMcpControllerServer(options: {
       diagnostics,
       governor,
       options.devVault,
+      sharedAdmission,
     ));
     return runtimePromise;
   };
@@ -167,9 +208,8 @@ export function createMcpControllerServer(options: {
       try {
         const body = request.method === "POST" ? await readJson(request) : undefined;
         const currentRuntime = await runtime();
-        const currentAuthentication = await admission.run(() => authenticate(request, options.accessToken, options));
-        if (!currentAuthentication) return jsonError(response, 401, "A valid MCP bearer token is required.");
-        await currentRuntime.handle(request, response, currentAuthentication, body);
+        // The runtime verifies again inside the admission that uses the result, after the body read.
+        await currentRuntime.handle(request, response, () => authenticate(request, options.accessToken, options), body);
       } catch (error) {
         options.onDiagnostic?.("mcp.request_failed", {
           error: error instanceof Error ? error.message : String(error),

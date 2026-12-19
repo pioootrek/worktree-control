@@ -43,8 +43,16 @@ export class McpSessionGovernor {
   /**
    * Admit one initialize request. The slot stays counted while initializing,
    * open and draining, until the closed session's accepted work settles.
+   *
+   * `onRelease` is an outside hold bound to this slot, such as the shared
+   * coordination budget's lease. An admitted session adopts it and calls it
+   * exactly once, right after its own counters drop, when the closed
+   * session's last accepted call and last open response (including an SSE
+   * stream) have settled. A refused admission does not adopt it: the caller
+   * still owns that hold. It must not throw; a throw is ignored so these
+   * counters stay exact.
    */
-  admit(credentialKey: string): McpAdmission {
+  admit(credentialKey: string, onRelease?: () => void): McpAdmission {
     if (this.total >= this.limits.maxSessions) return { admitted: false, scope: "global", limit: this.limits.maxSessions };
     const held = this.perCredential.get(credentialKey) ?? 0;
     if (held >= this.limits.maxSessionsPerCredential) {
@@ -60,6 +68,9 @@ export class McpSessionGovernor {
       const remaining = (this.perCredential.get(credentialKey) ?? 1) - 1;
       if (remaining > 0) this.perCredential.set(credentialKey, remaining);
       else this.perCredential.delete(credentialKey);
+      if (onRelease) {
+        try { onRelease(); } catch { /* The outside hold reports its own failure; these counters are already exact. */ }
+      }
     };
     return { admitted: true, session: new GovernedMcpSession(this.limits, this.clock, release) };
   }

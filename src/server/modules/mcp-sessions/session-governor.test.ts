@@ -210,4 +210,54 @@ describe("MCP session governor", () => {
     expect(gauges).toEqual({ deadline: 0, drain: 0 });
     expect(clock.pendingTimers).toBe(0);
   });
+
+  it("releases an adopted outside hold exactly once, after the last call, response and stream settle", () => {
+    const { governor } = setup();
+    const outside = vi.fn();
+    const admission = governor.admit("credential-a", outside);
+    if (!admission.admitted) throw new Error("refused");
+    const session = admission.session;
+    const stream = session.openResponse();
+    stream.markStream();
+    const call = session.openResponse();
+    const settleCall = session.callStarted();
+    session.markClosed();
+    call.close();
+    settleCall();
+    // The SSE stream is still an open response: nothing is released yet.
+    expect(outside).not.toHaveBeenCalled();
+    expect(governor.describe().admission.admittedSessions).toBe(1);
+    stream.close();
+    expect(outside).toHaveBeenCalledOnce();
+    expect(governor.describe().admission).toMatchObject({ admittedSessions: 0, credentials: 0 });
+    // Repeated settlement and close never release a second time.
+    stream.close();
+    settleCall();
+    session.markClosed();
+    expect(outside).toHaveBeenCalledOnce();
+  });
+
+  it("does not adopt an outside hold on refusal and keeps its counters exact when that hold throws", () => {
+    const { governor } = setup({ maxSessions: 1, maxSessionsPerCredential: 1 });
+    const thrower = vi.fn(() => { throw new Error("owned release failure"); });
+    const first = governor.admit("credential-a", thrower);
+    if (!first.admitted) throw new Error("refused");
+    const refusedHold = vi.fn();
+    expect(governor.admit("credential-b", refusedHold)).toEqual({ admitted: false, scope: "global", limit: 1 });
+    first.session.markClosed();
+    expect(thrower).toHaveBeenCalledOnce();
+    expect(refusedHold).not.toHaveBeenCalled();
+    expect(governor.describe().admission).toMatchObject({ admittedSessions: 0, credentials: 0 });
+    expect(governor.admit("credential-b").admitted).toBe(true);
+  });
+
+  it("releases an adopted hold when a session closes before any response opened (construction failure)", () => {
+    const { governor } = setup();
+    const outside = vi.fn();
+    const admission = governor.admit("credential-a", outside);
+    if (!admission.admitted) throw new Error("refused");
+    admission.session.markClosed();
+    expect(outside).toHaveBeenCalledOnce();
+    expect(governor.describe().admission.admittedSessions).toBe(0);
+  });
 });
