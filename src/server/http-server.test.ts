@@ -247,20 +247,22 @@ describe("controller access boundary", () => {
     const run = vi.fn(directAdmission.run);
     const { base, dashboard } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] },
       authentication: { mode: () => "better-auth", authenticateInstallation, anonymousInstallation } });
+    // Product tokens and a cookie beside an Authorization header are refused first, as on every API path.
+    const refusedHeaders: Record<string, string>[] = [
+      { "X-Worktree-Control-Token": "test-access-token" }, { "X-Worktree-Switcher-Token": "test-access-token" },
+      { Authorization: `Bearer wsi_${"a".repeat(64)}` }, { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer agent" },
+      { Cookie: "__Secure-wtc.session_token=fixture" },
+    ];
+    // An agent token or no credential at all reaches the terminal 404, never authentication.
+    const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }];
     for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
       const send = (headers: Record<string, string>) => fetch(`${base}${path}`, { method, headers });
-      // Product tokens and a cookie beside an Authorization header are refused first, as on every API path.
-      for (const headers of [
-        { "X-Worktree-Control-Token": "test-access-token" }, { "X-Worktree-Switcher-Token": "test-access-token" },
-        { Authorization: `Bearer wsi_${"a".repeat(64)}` }, { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer agent" },
-        { Cookie: "__Secure-wtc.session_token=fixture" },
-      ]) {
+      for (const headers of refusedHeaders) {
         const refused = await send(headers);
         expect(refused.status, `${method} ${path} ${Object.keys(headers).join("+")}`).toBe(401);
         expect(await refused.json()).toEqual({ code: "invalid_credential" });
       }
-      // An agent token or no credential at all reaches the terminal 404, never authentication.
-      for (const headers of [{}, { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }]) {
+      for (const headers of retiredHeaders) {
         const retired = await send(headers);
         expect(retired.status, `${method} ${path}`).toBe(404);
         expect(await retired.json()).toEqual({ code: "not_found" });

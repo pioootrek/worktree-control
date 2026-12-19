@@ -178,7 +178,7 @@ const refusal = (category: string, status: number, reason: string) =>
   operationJson(status, { error: { category, status, reason, retry: category === "unauthenticated" ? "reauthenticate" : "none", effect: null } });
 
 function stubOperations(answer: () => Response) {
-  const stub = vi.fn((_path: string, _init: RequestInit) => Promise.resolve(answer()));
+  const stub = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(() => Promise.resolve(answer()));
   vi.stubGlobal("fetch", stub);
   return stub;
 }

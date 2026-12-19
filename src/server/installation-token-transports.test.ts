@@ -295,7 +295,8 @@ describe("installation token mode across transports", () => {
     // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
-    for (const path of ["/api/identity", "/api/runtime/read"]) for (const headers of [{}, { Authorization: `Bearer ${f.agentToken}` }]) {
+    const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer ${f.agentToken}` }];
+    for (const path of ["/api/identity", "/api/runtime/read"]) for (const headers of retiredHeaders) {
       const retired = await fetch(`${f.base}${path}`, { headers });
       expect(retired.status, path).toBe(404);
       expect(await retired.json(), path).toEqual({ code: "not_found" });
