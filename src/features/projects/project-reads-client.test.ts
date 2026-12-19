@@ -29,11 +29,21 @@ const refusal = (category: string, status: number, reason: string, retry = "none
   json(status, { error: { category, status, reason, retry, effect: null } });
 
 type Handler = (body: Record<string, unknown>, init: RequestInit, index: number) => Response | Promise<Response>;
+let reusedAnswer = false;
+/**
+ * A fixed answer is handed over once, as it is, never a clone: a clone tees the body, and cancelling one tee
+ * branch settles only once the other branch is cancelled too, so the client's awaited cancel would never
+ * finish. A read that needs more than one answer gets a handler, which builds a fresh answer per request.
+ */
 function stub(handler: Handler | Response) {
   let index = 0;
   const fetch = vi.fn((_path: string, init: RequestInit) => {
-    const answer = typeof handler === "function" ? handler(JSON.parse(String(init.body)) as Record<string, unknown>, init, index++) : handler.clone();
-    return Promise.resolve(answer);
+    const call = index++;
+    if (typeof handler === "function") return Promise.resolve(handler(JSON.parse(String(init.body)) as Record<string, unknown>, init, call));
+    if (call === 0) return Promise.resolve(handler);
+    // The client reports any fetch rejection as a transport failure, so the reuse is also failed after the test.
+    reusedAnswer = true;
+    return Promise.reject(new Error("A fixed answer was requested twice."));
   });
   vi.stubGlobal("fetch", fetch);
   return fetch;
@@ -42,7 +52,32 @@ const sent = (fetch: ReturnType<typeof stub>, index = 0) => {
   const [path, init] = fetch.mock.calls[index]!;
   return { path, init, headers: new Headers(init.headers), body: JSON.parse(String(init.body)) as unknown };
 };
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  const reused = reusedAnswer;
+  reusedAnswer = false;
+  expect(reused, "a fixed answer was requested twice; stub a handler that builds a fresh answer").toBe(false);
+});
+
+/**
+ * A response body that serves `text` in 64 KiB chunks only when a read asks for one (no read-ahead), and
+ * reports its end only to a read past the last chunk. A client that stops reading early must cancel it, and
+ * only that cancellation reaches the source.
+ */
+function probedBody(text: string) {
+  const bytes = new TextEncoder().encode(text);
+  const seen = { cancelled: 0, ended: false };
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) { seen.ended = true; controller.close(); return; }
+      controller.enqueue(bytes.slice(offset, offset + 64 * 1024));
+      offset += 64 * 1024;
+    },
+    cancel() { seen.cancelled++; },
+  }, { highWaterMark: 0 });
+  return Object.assign(seen, { stream });
+}
 
 async function failure(promise: Promise<unknown>): Promise<ProjectReadError> {
   try { await promise; } catch (error) {
@@ -533,6 +568,8 @@ describe("project reads client: transport and failures", () => {
   });
 
   it("refuses malformed successful answers with status 0", async () => {
+    // A success other than 200 is refused unread, and its body is cancelled rather than left open.
+    const created = probedBody(JSON.stringify(humanDescription()));
     const cases: Response[] = [
       new Response("not json", { status: 200, headers: { "Content-Type": "application/json" } }),
       new Response(JSON.stringify(humanDescription()), { status: 200, headers: { "Content-Type": "text/html" } }),
@@ -540,18 +577,22 @@ describe("project reads client: transport and failures", () => {
       new Response(`\ufeff${JSON.stringify(humanDescription())}`, { status: 200, headers: { "Content-Type": "application/json" } }),
       new Response(new Uint8Array([0x7b, 0xff, 0x7d]), { status: 200, headers: { "Content-Type": "application/json" } }),
       new Response(null, { status: 204 }),
-      json(201, humanDescription()),
+      new Response(created.stream, { status: 201, headers: { "Content-Type": "application/json; charset=utf-8" } }),
       json(200, null),
     ];
     for (const response of cases) {
       stub(response);
       await refused(describeSession(session), 0, "malformed_response");
     }
+    expect({ cancelled: created.cancelled, ended: created.ended }).toEqual({ cancelled: 1, ended: false });
   });
 
   it("refuses an answer above the transport's response ceiling", async () => {
-    stub(page([item("alpha", [], { name: "x".repeat(270_000) })]));
+    // Valid JSON of about 270 KB: only its size is wrong. The client stops at the ceiling and cancels the rest.
+    const oversized = probedBody(JSON.stringify({ items: [item("alpha", [], { name: "x".repeat(270_000) })], nextCursor: null }));
+    stub(new Response(oversized.stream, { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } }));
     await refused(listAllProjects(session), 0, "malformed_response");
+    expect({ cancelled: oversized.cancelled, ended: oversized.ended }).toEqual({ cancelled: 1, ended: false });
     stub(page([item("alpha", [], { name: "x".repeat(200_000) })]));
     expect(await listAllProjects(session)).toHaveLength(1);
   });
