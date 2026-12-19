@@ -152,6 +152,7 @@ revocation and explicit session renewal retain their own write rules.
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
 | `knowledge_create_thread` in `registerKnowledgeTools`, `/api/knowledge` in `http-server.ts` and `authentication-http.ts`, and the `create_thread` case in `knowledge-service.ts` | `knowledge-editor.tsx` calls `knowledgeRequest` in `knowledge-client.ts` on the shared content route | D3-2 removes the old dispatch alongside the Knowledge data client |
+| Separate Knowledge sign-in and disconnect controls in `knowledge-dashboard.tsx` and `dashboard.tsx` | Unreachable with the supported installation and account sessions. The shared content client still accepts a separate credential | D3-2 removes the unused controls and separate credential state when moving the content client |
 | `/api/identity/admin` in `http-server.ts` | `identity-management.ts` still sends `create-knowledge-project` | D3-3 replaces project creation |
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for port selection in `project add` and for the local `doctor` report | D3-3 replaces port selection. D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
@@ -166,8 +167,11 @@ revocation and explicit session renewal retain their own write rules.
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 | Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
 
-The installation dashboard joins a registration to its snapshot by
-`registrationId`. The aggregate still supplies the following fields.
+The installation dashboard uses `session.describe` for the mode and
+`project.list` for visibility, registration name and port. It joins each
+listed registration to its snapshot by `registrationId`. The bootstrap
+does not issue a status request or a Git scan per project. The aggregate
+still supplies the following fields.
 
 - D3-3 owns the registration mapping, including registrations without a
   parent. Keep worktree metadata used by `worktree-insights.ts` until a

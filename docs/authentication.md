@@ -415,6 +415,19 @@ per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
 
+The installation dashboard accepts an installation token in token mode
+and starts without one in open mode. A legacy pairing link cannot open
+this dashboard. On an installation still in `legacy` mode, the local
+operator must select a supported mode and restart the controller before
+using the new reads. If the controller explicitly reports
+`credential_in_open_mode`, the dashboard discards the stored token and
+starts a new session without credentials.
+
+Knowledge shares the installation session. Its view gets the actor and
+installation authority from `session.describe`. In account mode it keeps
+the current provider session through `/api/auth/get-session`. The Knowledge
+service still checks access to the content and decides each approval.
+
 In the account dashboard, the **Projects** tab lists projects where your
 role grants `project:read`. A project can appear before anyone attaches
 a server. Open the project to see its registrations. Load worktrees when
