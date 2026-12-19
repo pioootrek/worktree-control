@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { expect, test, type Page, type Route } from "@playwright/test";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
 import type { TaskStateInput, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
 import { openPreferences, selectLanguage } from "./shell-actions";
 
@@ -17,10 +17,13 @@ async function signIn(page: Page) {
 
 // The fixture describes the installation actor for the shell and Knowledge alike. Tests never refuse
 // `session.describe`: the shell would end the whole session. Knowledge denials come from its own route.
-async function mountKnowledge(page: Page, { withRuntimeProject = false }: { withRuntimeProject?: boolean } = {}) {
+/** `acceptedTokens` adds bearers the fixture accepts, such as the open-mode marker of a session that switches to open mode. */
+interface KnowledgeMountOptions { withRuntimeProject?: boolean; acceptedTokens?: string[] }
+
+async function mountKnowledge(page: Page, { withRuntimeProject = false, acceptedTokens }: KnowledgeMountOptions = {}) {
   const data = dashboardFixture();
   if (!withRuntimeProject) data.projects = [];
-  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
+  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, ...(acceptedTokens ? { acceptedTokens } : {}) });
   const project = { id: "knowledge-only", name: "Knowledge without server", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
   const records: Array<{ id: string; projectId: string; title: string; body?: string; description?: string; priority?: string; status?: string; revision: number; createdBy: string; presentation?: { displayTitle: string; preview: string; imported: boolean; replyCount: number } }> = [];
   const replies: Array<{ id: string; threadId: string; body: string; revision: number; createdBy: string; createdAt?: string; historicalImport?: { sourceAttribution: "verified" | "unverified"; sourceAuthor: string | null; sourceDate: string | null; sourceDateStatus: "valid" | "missing" | "invalid" | "unverified"; sourceOrder: "verified" | "unverified" } }> = [];
@@ -835,8 +838,8 @@ test("Back and Forward never initialize an editor from the previous record", asy
   expect(f.errors).toEqual([]);
 });
 
-async function mountMemory(page: Page) {
-  const fixture = await mountKnowledge(page);
+async function mountMemory(page: Page, options: Pick<KnowledgeMountOptions, "acceptedTokens"> = {}) {
+  const fixture = await mountKnowledge(page, options);
   const memories: import("../../src/shared/contracts/knowledge-memory").KnowledgeMemory[] = [];
   const saved = new Map<string, unknown>();
   const requestHashes = new Map<string, string>();
@@ -1422,6 +1425,325 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     const saved = f.calls.findLast(call => call.operation === (task ? "update_task" : mode === "reply" ? "create_reply" : "task_from_thread"));
     expect(saved?.input[task ? "taskId" : "threadId"]).toBe("existing");
     expect(saved?.input[mode === "reply" ? "body" : "description"]).toBe("Unsaved record draft");
+    expect(f.errors).toEqual([]);
+  });
+}
+
+// Installation drafts end with their dashboard session (#59). Every installation view describes the
+// same principal, `installation`, so neither a sign-out and sign-in with the same token nor a switch
+// from token to open mode may hand the previous session's drafts, or the late answer of its held save,
+// to the next session. Each step waits on an observed request or a rendered state, never on a delay,
+// and the held save is answered in `finally`.
+
+const OPEN_MARKER = "open-mode";
+const OPEN_BANNER = "Open mode — no authentication (127.0.0.1:47831)";
+const BOUNDARIES = ["sign-out and sign-in", "token to open mode"] as const;
+const LATE_OUTCOMES = ["success", "error"] as const;
+type LateOutcome = typeof LATE_OUTCOMES[number];
+const operationRefusal = (reason: string) => ({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } } });
+
+/** Rendered text with every form field's value, and every value in this tab's session storage. */
+const traces = (page: Page) => page.evaluate(() => ({
+  shown: [document.body.innerText, ...Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea"), field => field.value)].join("\n"),
+  stored: Array.from({ length: sessionStorage.length }, (_, index) => sessionStorage.getItem(sessionStorage.key(index) ?? "") ?? "").join("\n"),
+}));
+
+/** Neither shown nor stored: the previous session's drafts are gone, not merely hidden. */
+async function expectNoTrace(page: Page, texts: readonly string[]) {
+  const { shown, stored } = await traces(page);
+  for (const text of texts) {
+    expect(shown).not.toContain(text);
+    expect(stored).not.toContain(text);
+  }
+}
+
+async function closeEditor(page: Page) {
+  await page.getByRole("dialog").getByRole("button", { name: "Close and keep draft", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+}
+
+/**
+ * Holds the first `operation` request whose title is `title` until `release`, which answers it once
+ * and waits until the page received the answer. Every request of `operation` records its retry key.
+ */
+async function holdSave(page: Page, operation: string, title: string, committed: Record<string, unknown>) {
+  let signal!: () => void;
+  const present = new Promise<void>(resolve => { signal = resolve; });
+  let held: Route | null = null;
+  let taken = false;
+  const keys: Array<{ title: string; key: string }> = [];
+  await page.route("**/api/knowledge", route => {
+    const { operation: name, input } = route.request().postDataJSON();
+    if (name !== operation) return route.fallback();
+    keys.push({ title: input.title, key: input.idempotencyKey });
+    if (taken || input.title !== title) return route.fallback();
+    taken = true; held = route; signal();
+  });
+  return {
+    present,
+    keys,
+    async release(outcome: LateOutcome) {
+      const route = held as Route | null;
+      if (!route) return;
+      held = null;
+      const delivered = route.request().response().then(response => response?.finished());
+      const answer = outcome === "success"
+        ? route.fulfill({ json: { value: committed, replayed: false } })
+        : route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
+      await answer.catch(() => undefined);
+      await delivered;
+    },
+  };
+}
+
+/**
+ * Returns how the test ends the token session with an editor's save still in flight. Sign-out first
+ * closes the modal editor, which covers the shell; the save stays in flight. The switch to open mode
+ * happens under the open editor: the installation refuses the token's registry read as
+ * `credential_in_open_mode`, and answers only requests without any credential afterwards.
+ */
+async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number]) {
+  if (boundary === "sign-out and sign-in") return async () => {
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page).not.toHaveURL(/knowledgeEditor=/);
+    await signOut(page);
+    await signIn(page);
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
+  };
+  let open = false;
+  await page.route("**/api/operations/*", route => {
+    if (!open) return route.fallback();
+    const headers = route.request().headers();
+    const operation = new URL(route.request().url()).pathname.slice("/api/operations/".length);
+    if (headers.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`) return operation === "project.list" ? route.fulfill(operationRefusal("credential_in_open_mode")) : route.fallback();
+    if (headers.authorization !== undefined || headers.cookie !== undefined || headers["x-worktree-control-token"] !== undefined) return route.fulfill(operationRefusal("credential_in_open_mode"));
+    if (operation === "session.describe") return route.fulfill({ json: installationSessionDescription("open", []) });
+    if (operation === "project.list") return route.fulfill({ json: { items: [], nextCursor: null } });
+    return route.fallback();
+  });
+  await page.route("**/api/dashboard", route => open && route.request().headers()["x-worktree-control-token"] === OPEN_MARKER
+    ? route.fulfill({ json: { ...dashboardFixture(), projects: [], authentication: { mode: "open", listen: "127.0.0.1:47831" } } })
+    : route.fallback());
+  return async () => {
+    open = true;
+    // A topology change makes the token session read its registry again.
+    await page.evaluate(() => (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
+      "changed", { epoch: "fixture", revision: 1, kinds: ["topology"], projectIds: [], allProjects: true, at: "2026-01-01T12:00:01.000Z" },
+    ));
+    await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+    expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
+  };
+}
+
+/** The next session may reopen the editor its URL still names; if it does, that editor starts empty and without the old error. */
+async function expectNoResumedEditor(page: Page) {
+  const dialog = page.getByRole("dialog");
+  if (new URL(page.url()).searchParams.get("knowledgeEditor") === null) {
+    await expect(dialog).toHaveCount(0);
+    return;
+  }
+  await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue("");
+  await expect(dialog.getByLabel("Body", { exact: true })).toHaveValue("");
+  await expect(dialog.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  await closeEditor(page);
+}
+
+const UNTRACKED_TASK = { title: "Untracked task draft", body: "Untracked task body" };
+const OLD_THREAD = { title: "Old discussion draft", body: "Old discussion body" };
+const OLD_EDIT_BODY = "Old task edit draft";
+const OLD_TASK = { title: "Old in-flight task", body: "Old in-flight body" };
+
+for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
+  test(`task and discussion drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
+    const f = await mountKnowledge(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
+    const cross = await prepareBoundary(page, boundary);
+    const save = await holdSave(page, "create_task", OLD_TASK.title,
+      { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation" });
+    const old = [OLD_THREAD.title, OLD_THREAD.body, OLD_EDIT_BODY, OLD_TASK.title, OLD_TASK.body];
+    try {
+      // A draft stored under the principal alone, before drafts had a session, is never resumed.
+      await page.evaluate(draft => sessionStorage.setItem("knowledge:draft:installation:knowledge-only:task:new", JSON.stringify({
+        ...draft, priority: "later", status: "open", expectedRevision: 1, idempotencyKey: "untracked-retry-key", error: null,
+      })), UNTRACKED_TASK);
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("");
+      await closeEditor(page);
+
+      // The old session keeps a discussion draft, which it can resume itself.
+      await page.getByRole("tab", { name: "Discussions", exact: true }).click();
+      await page.getByRole("button", { name: "Start discussion", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill(OLD_THREAD.title);
+      await page.getByLabel("Body", { exact: true }).fill(OLD_THREAD.body);
+      await closeEditor(page);
+      await page.getByRole("button", { name: "Start discussion", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue(OLD_THREAD.body);
+      await closeEditor(page);
+
+      // It reads a task, keeps an edit draft of it, and saves a new task whose answer is held.
+      await page.getByRole("tab", { name: "Backlog", exact: true }).click();
+      f.records.push({ id: "session-task", projectId: "knowledge-only", title: "Session task", description: "Saved task body", status: "open", priority: "now", revision: 1, createdBy: "owner" });
+      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await page.getByRole("link", { name: "Session task", exact: true }).click();
+      await expect(page.getByText("Saved task body", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Edit task", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Saved task body");
+      await page.getByLabel("Body", { exact: true }).fill(OLD_EDIT_BODY);
+      await closeEditor(page);
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill(OLD_TASK.title);
+      await page.getByLabel("Body", { exact: true }).fill(OLD_TASK.body);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await save.present;
+      await expect(page.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+      // The drafts are stored, so their absence later is the session's end, not a draft that was never kept.
+      const before = (await traces(page)).stored;
+      for (const text of [OLD_THREAD.body, OLD_EDIT_BODY, OLD_TASK.title]) expect(before).toContain(text);
+
+      await cross();
+      await expectNoResumedEditor(page);
+      await expectNoTrace(page, old);
+      await expect(page.getByText(UNTRACKED_TASK.title)).toHaveCount(0);
+
+      // The old session's save answers only now; the fresh session's read lands after its answer.
+      const selected = new URL(page.url()).searchParams.get("record");
+      await save.release(outcome);
+      f.records.push({ id: "fresh-read", projectId: "knowledge-only", title: "Fresh read task", description: "Fresh read body", status: "open", priority: "now", revision: 1, createdBy: "owner" });
+      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await expect(page.getByRole("link", { name: "Fresh read task", exact: true })).toBeVisible();
+      await expect(page.getByText("Saved task body", { exact: true })).toBeVisible();
+      await expect(page.getByText("Saved.", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+      await expect(page.getByText("Late committed task")).toHaveCount(0);
+      expect(new URL(page.url()).searchParams.get("record")).toBe(selected);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expectNoTrace(page, old);
+
+      // Every editor of the fresh session starts from the record or from nothing.
+      await page.getByRole("tab", { name: "Discussions", exact: true }).click();
+      await page.getByRole("button", { name: "Start discussion", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("");
+      await closeEditor(page);
+      await page.getByRole("tab", { name: "Backlog", exact: true }).click();
+      await page.getByRole("link", { name: "Session task", exact: true }).click();
+      await page.getByRole("button", { name: "Edit task", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Saved task body");
+      await closeEditor(page);
+
+      // The fresh session edits, resumes its own draft after a reload of the same tab, and saves it with a retry key of its own.
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
+      await page.getByLabel("Title", { exact: true }).fill("Fresh task draft");
+      await page.getByLabel("Body", { exact: true }).fill("Fresh task body");
+      await page.reload();
+      if (boundary === "token to open mode") await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Fresh task draft");
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Fresh task body");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Fresh task draft", exact: true })).toBeVisible();
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+      const fresh = save.keys.filter(entry => entry.title === "Fresh task draft");
+      expect(fresh).toHaveLength(1);
+      expect(save.keys.filter(entry => entry.title === OLD_TASK.title)).toHaveLength(1);
+      expect(fresh[0].key).not.toBe(save.keys.find(entry => entry.title === OLD_TASK.title)!.key);
+      expect(f.records.some(record => record.title === OLD_TASK.title)).toBe(false);
+      await expectNoTrace(page, old);
+    } finally {
+      await save.release(outcome);
+    }
+    expect(f.errors).toEqual([]);
+  });
+}
+
+const UNTRACKED_MEMORY = { title: "Untracked memory draft", body: "Untracked memory body" };
+const OLD_MEMORY_EDIT_BODY = "Old memory edit draft";
+const OLD_MEMORY = { title: "Old in-flight memory", body: "Old in-flight memory body" };
+
+for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
+  test(`memory drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
+    const f = await mountMemory(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
+    const cross = await prepareBoundary(page, boundary);
+    const save = await holdSave(page, "create_memory", OLD_MEMORY.title, { id: "late-memory" });
+    const old = [OLD_MEMORY_EDIT_BODY, OLD_MEMORY.title, OLD_MEMORY.body];
+    try {
+      // A memory draft stored under the principal alone, before drafts had a session, is never resumed.
+      await page.evaluate(draft => sessionStorage.setItem("knowledge:memory-draft:v1:installation:knowledge-only:new", JSON.stringify({
+        ...draft, category: "decision", tags: "", legacyId: "", sources: [{ kind: "task", id: "k0", revision: 1 }], revision: 1, key: "untracked-retry-key", error: null,
+      })), UNTRACKED_MEMORY);
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
+      await closeEditor(page);
+
+      // The old session reads a memory, keeps an edit draft it can resume, and saves a new memory whose answer is held.
+      await addMemory(page, "Session memory");
+      await page.getByRole("button", { name: "Edit memory", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Use one SQLite owner");
+      await page.getByLabel("Body", { exact: true }).fill(OLD_MEMORY_EDIT_BODY);
+      await closeEditor(page);
+      await page.getByRole("button", { name: "Edit memory", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue(OLD_MEMORY_EDIT_BODY);
+      await closeEditor(page);
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await page.getByLabel("Title", { exact: true }).fill(OLD_MEMORY.title);
+      await page.getByLabel("Body", { exact: true }).fill(OLD_MEMORY.body);
+      await page.getByLabel("Source record ID", { exact: true }).fill("k0");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await save.present;
+      await expect(page.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+      const before = (await traces(page)).stored;
+      for (const text of [OLD_MEMORY_EDIT_BODY, OLD_MEMORY.title]) expect(before).toContain(text);
+
+      await cross();
+      // The memory editor is not part of the URL: the fresh session opens none, and reads the selected memory again.
+      await expect(page.getByRole("heading", { name: "Session memory", exact: true })).toBeVisible();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expectNoTrace(page, old);
+      await expect(page.getByText(UNTRACKED_MEMORY.title)).toHaveCount(0);
+
+      // The old session's save answers only now; the fresh session's read lands after its answer.
+      const selected = new URL(page.url()).searchParams.get("record");
+      await save.release(outcome);
+      f.memories.push({ ...f.memories[0], id: "fresh-memory", title: "Fresh read memory", body: "Fresh read memory body" });
+      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await expect(page.getByRole("link", { name: "Fresh read memory", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Session memory", exact: true })).toBeVisible();
+      await expect(page.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+      expect(new URL(page.url()).searchParams.get("record")).toBe(selected);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expectNoTrace(page, old);
+
+      // Every memory editor of the fresh session starts from the record or from nothing.
+      await page.getByRole("button", { name: "Edit memory", exact: true }).click();
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Use one SQLite owner");
+      await closeEditor(page);
+
+      // The fresh session edits, resumes its own draft after a reload of the same tab, and saves it with a retry key of its own.
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("");
+      await page.getByLabel("Title", { exact: true }).fill("Fresh memory draft");
+      await page.getByLabel("Body", { exact: true }).fill("Fresh memory body");
+      await page.getByLabel("Source record ID", { exact: true }).fill("k0");
+      await page.reload();
+      if (boundary === "token to open mode") await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Fresh memory draft");
+      await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Fresh memory body");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Fresh memory draft", exact: true })).toBeVisible();
+      const fresh = save.keys.filter(entry => entry.title === "Fresh memory draft");
+      expect(fresh).toHaveLength(1);
+      expect(save.keys.filter(entry => entry.title === OLD_MEMORY.title)).toHaveLength(1);
+      expect(fresh[0].key).not.toBe(save.keys.find(entry => entry.title === OLD_MEMORY.title)!.key);
+      expect(f.memories.some(memory => memory.title === OLD_MEMORY.title)).toBe(false);
+      await expectNoTrace(page, old);
+    } finally {
+      await save.release(outcome);
+    }
     expect(f.errors).toEqual([]);
   });
 }
