@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, runAccountCommand, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
+import { isCoordinationCommand, runCoordinationCommand } from "./coordination-command";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
 import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
@@ -116,6 +117,14 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   const locale = systemLocale(process.env);
   const command = process.argv[2] && !process.argv[2].startsWith("-") ? process.argv[2] : "start";
+  if (command === "session" && isCoordinationCommand(process.argv.slice(3))) {
+    // The operator coordination session (D1c-2), routed before every other parser: online only, through
+    // the running controller's private socket, with its own path options and no offline fallback. Its
+    // output is that of the retained mutations: a failed standard output after the outcome is committed.
+    sessionOutput = createThreadsCreateOutput();
+    await runCoordinationCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
   if (command === "session" || command === "projects") sessionOutput = createSessionDescribeOutput();
   // The legacy `project list` is removed (`projects list` replaces it), with no alias: an unknown
   // project action is refused before any path, handoff check, lock, store or controller request.
