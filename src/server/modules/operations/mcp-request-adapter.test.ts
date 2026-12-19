@@ -650,7 +650,7 @@ describe("project resources on the request-scoped MCP adapter", () => {
     expect(listed.nextCursor).toBeUndefined();
     expect(listed.resources.map(resource => resource.uri)).toEqual([ROOT, viewUri("project-a", "status"), viewUri("project-a", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]);
     expect((await client.listResourceTemplates()).resourceTemplates).toEqual(OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => ({ ...template })));
-    const exact = async (uri: string, name: string, args: object) => {
+    const exact = async (uri: string, name: string, args: Record<string, unknown>) => {
       const { contents } = await client.readResource({ uri });
       const called = await client.callTool({ name, arguments: args });
       expect(called.isError, uri).not.toBe(true);

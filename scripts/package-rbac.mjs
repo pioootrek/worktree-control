@@ -1041,8 +1041,8 @@ async function resourceOutcome(client, uri) {
 /** Project reads as resource views on one SDK client, in the shape {@link repositoryReads} takes; the root is the default first page. */
 const resourceRead = client => async (operation, input) => {
   if (operation === "project.list") assert.deepEqual(input, { limit: 50 }, "The root resource is the default page of 50.");
-  const { text, ...reply } = await resourceOutcome(client, operation === "project.list" ? RESOURCE_ROOT : resourceUri(input.projectId, operation.split(".")[1]));
-  return reply;
+  const { status, body } = await resourceOutcome(client, operation === "project.list" ? RESOURCE_ROOT : resourceUri(input.projectId, operation.split(".")[1]));
+  return { status, body };
 };
 /**
  * The resource catalogue of one caller against its own tools: resources/list is the root and, per visible non-null
