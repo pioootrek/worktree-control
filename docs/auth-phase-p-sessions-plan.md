@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of coordination and MCP lifecycle"
-last_reviewed: "2026-12-04"
+last_reviewed: "2026-12-19"
 source_of_truth: "P(a) D1c proposal and reconciliation of task 48284853 with auth revision 5"
 status: "reference"
 ---
@@ -41,6 +41,40 @@ session reference bound to credential ID and generation. Resolver relations
 for claims, test origin and worker assignment are the consumers to wire.
 
 ## D1c contract proposal
+
+### D1c-1 admission and delivery map
+
+The owner started D1c after the D3-1 checkpoint on 2026-12-19. The first
+cut starts from `804c8b5c` and reserves provisional schema 59. It adds
+no route, tool or command. The following map fixes the contract to review
+before exposing a session. The three operations use the existing synchronous
+admitted mutation path with `authenticated`, empty resource slots and
+exactly `{}` as input. The listener supplies the presentation separately.
+Worker and offline contexts cannot invoke them. CLI coordination requires
+the online private unix listener.
+
+| Operation | Before the effect and at the commit point | Completion and fresh release |
+| --- | --- | --- |
+| `coordination.open` | Authenticate the current actor without borrowing another session. Capture the server's binding. Check capacity under sole ownership. Declare commit before the first durable session change. | Use the runner's secret receipt hooks. Only the first successful delivery may include the secret. Confirm the new row still matches the live binding before handing out the secret. A completed keyed replay returns identifiers alone, even after expiry. |
+| `coordination.renew` | Require an active presentation. Check the original binding and deadlines again before declared commit. Extend only the renewable deadline within the absolute and first-use limits. | No retained result. Revalidate the unchanged session identity and binding. A concurrent close, expiry or revocation prevents a success. |
+| `coordination.close` | Authenticate a close-only presentation against the exact active row or its unexpired closed receipt. Validate before entry. At entry close that row once or keep its original terminal result. | No general idempotency record. Confirm the same closed row and original terminal result under fresh authority. A missing row, a different row or an expired receipt cannot confirm close. |
+
+The closing transition concerns authentication state. The runner's
+`transitions` slots describe resolver resources and cannot stand in for
+that check. Only close can use the terminal proof. It must confer no active
+session on a read, a different mutation or a stored principal. Every final
+phase, including a second phase after staging, checks the live listener,
+actor, credential or local policy, grants and delivery policy. Lost
+eligibility cannot authorize a write. A post-commit failure keeps the
+runner's effect classification. A lost open response requires a fresh open
+with a new key to obtain a new secret.
+
+The same session comparison applies to the mint baseline and to resolver,
+decision and projection checks. Match the ID, session generation and full
+binding. For a credential match path, credential ID and generation. For the
+unix operator match the installation in the security checkpoint, operator
+and unix provenance, active mode and policy generation. Neither comparison
+substitutes for the existing credential proof on an intent.
 
 Use the sole SQLite adapter to store coordination ID, secret verifier, trusted
 actor identity, a discriminated authority binding, session generation, creation,
