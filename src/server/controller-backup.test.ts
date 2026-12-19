@@ -2,7 +2,7 @@
 import { resumeFixtureSecurity } from "./infrastructure/sqlite/fixtures/protected-security";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { OwnedSqliteDatabase } from "./infrastructure/sqlite";
@@ -11,9 +11,11 @@ import Database from "better-sqlite3";
 import { initializeSchema } from "./infrastructure/sqlite/migrations";
 import { inspectSchema } from "./infrastructure/sqlite/schema-inspection";
 import { configureDurability } from "./infrastructure/sqlite/database-validation";
-import { parseManifest, validateBackup, validateSnapshot } from "./infrastructure/sqlite/backup-validation";
+import { hashFile, parseManifest, validateBackup, validateSnapshot } from "./infrastructure/sqlite/backup-validation";
 import { applyRegistryMigration } from "./infrastructure/sqlite/migration-registry";
-import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
+import { ANONYMOUS_INSTALLATION_CREDENTIAL_ID, COORDINATION_SESSION_COLUMNS, COORDINATION_SESSION_LIMITS } from "./infrastructure/sqlite/coordination-session-migration";
+import { AuthenticationService } from "./modules/authentication";
 
 const cleanups: Array<() => void> = []; afterEach(() => cleanups.splice(0).reverse().forEach(fn => fn()));
 function root() { const value=mkdtempSync(join(tmpdir(),"controller-backup-")); cleanups.push(()=>rmSync(value,{recursive:true,force:true})); return value; }
@@ -133,6 +135,84 @@ describe("controller backup", () => {
     const restored = new Database(target, { readonly: true, fileMustExist: true });
     try { expect(inspectSchema(restored).version).toBe(version); } finally { restored.close(); }
   }, 30_000);
+  describe("at schema 59, with coordination sessions", () => {
+    const INSERT_SESSION = `INSERT INTO coordination_sessions(${COORDINATION_SESSION_COLUMNS.join(",")}) VALUES(${COORDINATION_SESSION_COLUMNS.map(column => `@${column}`).join(",")})`;
+    const L = COORDINATION_SESSION_LIMITS, T0 = Date.now();
+    const sessions = (database: Database.Database) => database.prepare("SELECT * FROM coordination_sessions ORDER BY id").all();
+    /** A valid row of every accepted path, as the table's CHECKs require: unused unless overridden. */
+    function rows(installation: string, policyGeneration: number, tokenId: string): Array<Record<string, unknown>> {
+      const base = (n: number, binding: Record<string, unknown>, deadlines: Record<string, unknown> = {}) => ({
+        id: `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`, generation: 1, verifier: n.toString(16).repeat(64).slice(0, 64), installation_id: installation,
+        policy_generation: policyGeneration, ...binding, created_at: T0, first_used_at: null, last_activity_at: null, expires_at: T0 + L.firstUse, closed_at: null, retain_until: null, ...deadlines,
+      });
+      return [
+        base(1, { mode: "open", listener: "api", actor_kind: "installation", account_id: null, path: "anonymous_installation", credential_id: ANONYMOUS_INSTALLATION_CREDENTIAL_ID, credential_generation: 0 }),
+        // The active credential: the installation's current token, used and open, unexpired at the backup.
+        base(2, { mode: "token", listener: "mcp", actor_kind: "installation", account_id: null, path: "installation_token", credential_id: tokenId, credential_generation: 1 },
+          { first_used_at: T0, last_activity_at: T0 + 10, expires_at: T0 + 3_600_000 }),
+        base(3, { mode: "better-auth", listener: "api", actor_kind: "human", account_id: "alice", path: "provider_session", credential_id: "provider-session-1", credential_generation: 2 }),
+        base(4, { mode: "better-auth", listener: "mcp", actor_kind: "agent", account_id: "agent-1", path: "agent_token", credential_id: "0123456789abcdef-0123456789abcdef-01", credential_generation: 3 }),
+        // The unix operator's close receipt, retained exactly the close retention.
+        base(5, { mode: "token", listener: "unix", actor_kind: "operator", account_id: null, path: "operator_unix", credential_id: null, credential_generation: null },
+          { closed_at: T0 + 1, retain_until: T0 + 1 + L.closeRetention }),
+      ];
+    }
+
+    it("backs up a session of every path, the active credential and the operator's close receipt included, and the restore with the protected resume quarantines them all", async () => {
+      const directory = root(), databasePath = join(directory, "state.sqlite3"), backupPath = join(directory, "backup"), target = join(directory, "restored", "state.sqlite3");
+      const store = new SqliteStateStore(databasePath);
+      let seeded: Array<Record<string, unknown>> = [];
+      try {
+        store.addProject({name:"Kept",repositoryPath:join(directory,"repo"),port:3456,executable:"pnpm",args:["dev"]});
+        new AuthenticationService(store).generateToken("local-cli");
+        const policy = store.getAuthenticationPolicy(), database = ownedFixtureDatabase(store);
+        const installation = database.prepare("SELECT installation FROM security_checkpoint").pluck().get() as string;
+        seeded = rows(installation, policy.generation, policy.token!.id);
+        for (const row of seeded) database.prepare(INSERT_SESSION).run(row);
+        expect(sessions(database)).toEqual(seeded);
+        const manifest = await createControllerBackup(store, backupPath, { applicationVersion: "test", attachmentDirectory: join(directory, "attachments") });
+        expect(manifest.database.schemaVersion).toBe(59);
+        expect(() => validateBackup(backupPath, parseManifest(manifest), true)).not.toThrow();
+      } finally { store.close(); }
+      // The snapshot holds every session as it was written.
+      const snapshot = new Database(join(backupPath, "state.sqlite3"), { readonly: true, fileMustExist: true });
+      try { expect(sessions(snapshot)).toEqual(seeded); } finally { snapshot.close(); }
+      restoreControllerBackup(backupPath, target);
+      const restoredRaw = new Database(target, { readonly: true, fileMustExist: true });
+      try { expect(sessions(restoredRaw)).toEqual(seeded); } finally { restoredRaw.close(); }
+      await resumeFixtureSecurity(target);
+      const restored = new SqliteStateStore(target);
+      try {
+        expect(restored.schemaVersion()).toBe(59);
+        expect(restored.listProjects().map(project => project.name)).toEqual(["Kept"]);
+        expect(sessions(ownedFixtureDatabase(restored))).toEqual([]);
+      } finally { restored.close(); }
+      const reopened = new Database(target, { readonly: true, fileMustExist: true });
+      try { expect(inspectSchema(reopened).version).toBe(59); } finally { reopened.close(); }
+    }, 30_000);
+
+    it("refuses a snapshot whose session the CHECK admits but validation does not (257 astral characters, 514 UTF-16 units), and restores nothing", async () => {
+      const directory = root(), backupPath = join(directory, "backup"), target = join(directory, "restored", "state.sqlite3");
+      const store = new SqliteStateStore(join(directory, "state.sqlite3"));
+      const manifest = await createControllerBackup(store, backupPath, { applicationVersion: "test", attachmentDirectory: join(directory, "attachments") }).finally(() => store.close());
+      const snapshotPath = join(backupPath, "state.sqlite3"), snapshot = unmanagedFixtureDatabase(snapshotPath);
+      try {
+        const [, , provider] = rows("b".repeat(64), 0, "11111111-2222-4333-8444-555555555555");
+        snapshot.prepare(INSERT_SESSION).run({ ...provider, credential_id: "\u{1F600}".repeat(257) });
+        expect(snapshot.prepare("SELECT length(credential_id) AS points,length(CAST(credential_id AS BLOB)) AS bytes FROM coordination_sessions").all()).toEqual([{ points: 257, bytes: 1028 }]);
+      } finally { snapshot.close(); }
+      // The manifest names the changed snapshot, so only the session's shape is wrong.
+      const updated = { ...manifest, database: { ...manifest.database, ...hashFile(snapshotPath) } };
+      writeFileSync(join(backupPath, "manifest.json"), JSON.stringify(updated));
+      const shape = "SQLite application invariant failed (coordination session shape); startup stopped.";
+      expect(() => validateSnapshot(snapshotPath, parseManifest(updated))).toThrow(shape);
+      expect(() => validateBackup(backupPath, parseManifest(updated))).toThrow(shape);
+      expect(() => restoreControllerBackup(backupPath, target)).toThrow(/coordination session shape/);
+      const restoredDirectory = dirname(target);
+      expect(existsSync(restoredDirectory) ? readdirSync(restoredDirectory).filter(name => name.includes("state.sqlite3")) : []).toEqual([]);
+    }, 30_000);
+  });
+
   it("refuses a schema-60 manifest and snapshot at the default ceiling", async () => {
     const directory = root(), source = join(directory, "source.sqlite3"), backup = join(directory, "backup");
     versioned(source, 59);
