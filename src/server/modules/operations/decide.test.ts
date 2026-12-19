@@ -211,6 +211,61 @@ describe("decision", () => {
     expect(verdict(check(authority({ kind: "operator", via: "unix" }, { session: null }), holder, claim(unixSession)))).toBe("claim_held:claim_held_by_another_session");
   });
 
+  it("denies every ownership predicate to a malformed caller session, even against an identical malformed owner", () => {
+    const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
+    const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
+    const attempt = (accountId: typeof bot | null, session: CoordinationSessionRef) =>
+      ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee: { accountId, session } }) });
+    const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
+    const cancel = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
+    const report = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
+    const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } })
+      .grant({ accountId: bot, role: "operator", scope: { kind: "project", projectId: projectA } });
+    for (const forged of [
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0 }),
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0, credentialGeneration: 0 }),
+      localOperatorSession("s-unix", { generation: 0 }),
+    ]) {
+      const caller = forged.binding.kind === "local_operator"
+        ? authority({ kind: "operator", via: "unix" }, { session: forged }) : authority({ kind: "agent", accountId: bot }, { session: forged });
+      const accountId = forged.binding.kind === "local_operator" ? null : bot;
+      // A positive control first: the same facts at generation one are the caller's own under a valid session.
+      const valid = { ...forged, generation: 1 };
+      const validCaller = { ...caller, coordinationSession: valid };
+      expect(verdict(check(validCaller, holder, claim(valid), executor))).toBe("allowed");
+      expect(verdict(check(validCaller, cancel, run(valid), executor))).toBe("allowed");
+      expect(verdict(check(validCaller, report, attempt(accountId, valid), executor))).toBe("allowed");
+      for (const owner of [forged, { ...forged, binding: { ...forged.binding } }, valid]) {
+        expect(verdict(check(caller, holder, claim(owner), executor))).toBe("claim_held:claim_held_by_another_session");
+        expect(verdict(check(caller, cancel, run(owner), executor))).toBe("forbidden:not_originating_session");
+        expect(verdict(check(caller, report, attempt(accountId, owner), executor))).toBe("forbidden:not_assigned");
+      }
+    }
+  });
+
+  it("lets zero credential and policy generations own their own sessions, under any positive session generation", () => {
+    const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
+    const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
+    const operatorGrants = grants().grant({ accountId: bot, role: "operator", scope: { kind: "project", projectId: projectA } });
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const zeroCredential = credentialSession("s-0", "agent_token", "c-1", { generation, credentialGeneration: 0 });
+      const zeroPolicy = localOperatorSession("s-unix", { generation, policyGeneration: 0 });
+      const agentCaller = authority({ kind: "agent", accountId: bot }, { session: zeroCredential });
+      const unixCaller = authority({ kind: "operator", via: "unix" }, { session: zeroPolicy });
+      expect(verdict(check(agentCaller, holder, claim({ ...zeroCredential, binding: { ...zeroCredential.binding } }), operatorGrants))).toBe("allowed");
+      expect(verdict(check(unixCaller, holder, claim({ ...zeroPolicy, binding: { ...zeroPolicy.binding } })))).toBe("allowed");
+      // A differing valid session generation is another session.
+      expect(verdict(check(agentCaller, holder, claim({ ...zeroCredential, generation: generation === 1 ? 2 : 1 }), operatorGrants)))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(unixCaller, holder, claim({ ...zeroPolicy, generation: generation === 1 ? 2 : 1 }))))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(agentCaller, holder, claim(credentialSession("s-0", "agent_token", "c-1", { generation })), operatorGrants)))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(unixCaller, holder, claim(localOperatorSession("s-unix", { generation, policyGeneration: 1 })))))
+        .toBe("claim_held:claim_held_by_another_session");
+    }
+  });
+
   it("refuses a predicate on a resource of the wrong kind", () => {
     expect(verdict(check(installationActor(), { require: claimHolder("p") }, { p: resource("project", projectA) }))).toBe("forbidden:relation_unavailable");
   });

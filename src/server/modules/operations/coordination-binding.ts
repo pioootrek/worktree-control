@@ -46,8 +46,17 @@ const CREDENTIAL_KEYS = Object.freeze(["credentialId", "generation", "kind", "pa
 const LOCAL_OPERATOR_KEYS = Object.freeze(["actor", "installationId", "kind", "mode", "policyGeneration", "via"]);
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
-/** Generations are non-negative safe integers; zero is a valid generation. */
+/**
+ * A credential or authentication-policy generation: a non-negative safe
+ * integer. Zero is valid, as the verifier or the policy answers it.
+ */
 const isGeneration = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+/**
+ * A session generation: a positive safe integer. It starts at one and stays
+ * fixed for that session, so zero is malformed on both binding branches,
+ * whether or not a store read the reference.
+ */
+const isSessionGeneration = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
 /** The installation ID of the security checkpoint: 64 lowercase hexadecimal characters. */
 const isInstallationId = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
@@ -105,7 +114,8 @@ export function copyBinding(value: unknown): CoordinationBinding | undefined {
 /**
  * A fresh, deeply frozen copy of a session reference: `null` for an explicit
  * `null`, `undefined` for anything malformed (an absent value, the legacy
- * `{ id, generation, credentialId }` shape and extra fields included). Never throws.
+ * `{ id, generation, credentialId }` shape, a session generation below one
+ * and extra fields included). Never throws.
  */
 export function copySession(value: unknown): CoordinationSessionRef | null | undefined {
   if (value === null) return null;
@@ -114,7 +124,7 @@ export function copySession(value: unknown): CoordinationSessionRef | null | und
     if (!source) return undefined;
     const { id, generation } = source;
     const binding = readBinding(source.binding);
-    if (!isText(id) || !isGeneration(generation) || !binding) return undefined;
+    if (!isText(id) || !isSessionGeneration(generation) || !binding) return undefined;
     return Object.freeze({ id, generation, binding });
   } catch {
     return undefined;
@@ -141,8 +151,10 @@ export function sameBinding(left: CoordinationBinding, right: CoordinationBindin
 /**
  * Whether two session references name the same session: ID, session
  * generation and the complete binding. `null` equals only `null`; a malformed
- * reference equals nothing. Ownership checks must also reject a missing
- * session themselves: two absent sessions are never a shared owner.
+ * reference equals nothing, an identical one included, so two forged
+ * zero-generation references never share an owner. Ownership checks must
+ * also reject a missing session themselves: two absent sessions are never a
+ * shared owner.
  */
 export function sameSession(left: CoordinationSessionRef | null, right: CoordinationSessionRef | null): boolean {
   if (left === null || right === null) return left === right;

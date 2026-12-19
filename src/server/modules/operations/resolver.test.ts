@@ -150,6 +150,7 @@ describe("session relations: complete references, copied and compared whole", ()
   /** The same session ID with one other fact changed each. */
   const nearMisses = [
     credentialSession("s-1", "agent_token", "c-1", { generation: 2 }),
+    credentialSession("s-1", "agent_token", "c-1", { generation: Number.MAX_SAFE_INTEGER }),
     credentialSession("s-1", "agent_token", "c-1", { credentialGeneration: 0 }),
     credentialSession("s-1", "agent_token", "c-2"),
     credentialSession("s-1", "provider_session", "c-1"),
@@ -181,6 +182,41 @@ describe("session relations: complete references, copied and compared whole", ()
       { kind: "worker_attempt", assignee: { accountId: "bot" as never, session: mine } })).toBe(false);
     expect(sameRelation({ kind: "claim", holder: null }, { kind: "claim", holder: mine })).toBe(false);
     expect(sameRelation({ kind: "test_run", origin: null }, { kind: "test_run", origin: null })).toBe(true);
+  });
+
+  it("keeps zero credential and policy generations valid, and equal only to themselves", () => {
+    const zeroCredential = credentialSession("s-0", "agent_token", "c-1", { generation: 3, credentialGeneration: 0 });
+    const zeroPolicy = localOperatorSession("s-unix", { generation: 3, policyGeneration: 0 });
+    for (const session of [zeroCredential, zeroPolicy]) {
+      relations(session).forEach((relation, index) => {
+        expect(copyRelation(relation)).toEqual(relation);
+        expect(sameRelation(relation, relations({ ...session, binding: { ...session.binding } })[index])).toBe(true);
+      });
+    }
+    relations(zeroCredential).forEach((relation, index) => {
+      expect(sameRelation(relation, relations(credentialSession("s-0", "agent_token", "c-1", { generation: 3 }))[index])).toBe(false);
+    });
+    relations(zeroPolicy).forEach((relation, index) => {
+      expect(sameRelation(relation, relations(localOperatorSession("s-unix", { generation: 3, policyGeneration: 1 }))[index])).toBe(false);
+    });
+  });
+
+  it("refuses a session generation of zero in a claim holder, run origin or worker assignment on both branches", () => {
+    for (const session of [
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0 }),
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0, credentialGeneration: 0 }),
+      localOperatorSession("s-unix", { generation: 0 }),
+      { ...mine, generation: -0 },
+    ]) {
+      for (const relation of relations(session)) expect(copyRelation(relation)).toBeUndefined();
+      // Never equal, not even to an identical malformed relation.
+      relations(session).forEach((relation, index) => expect(sameRelation(relation, relations(session)[index])).toBe(false));
+      const resolver: ResourceResolver = {
+        resolve: ref => ({ ref: { ...ref }, projectId: projectA, version: 1, relation: { kind: "claim", holder: session } }),
+        listProjects: () => [projectA],
+      };
+      expect(reason(() => resolveAll(resolver, { c: { kind: "claim", id: "claim-1" } }))).toBe("not_found:resource_not_found");
+    }
   });
 
   it("refuses legacy and partial session shapes without a fallback", () => {

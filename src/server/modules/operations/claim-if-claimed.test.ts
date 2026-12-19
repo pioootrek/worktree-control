@@ -65,8 +65,9 @@ describe("claim_holder_if_claimed: the decision", () => {
     const id = alice.session.id;
     for (const holder of [
       credentialSession(id, "provider_session", alice.credentialId, { generation: 2 }),
-      credentialSession(id, "provider_session", alice.credentialId, { generation: 0 }),
+      credentialSession(id, "provider_session", alice.credentialId, { generation: Number.MAX_SAFE_INTEGER }),
       credentialSession(id, "provider_session", alice.credentialId, { credentialGeneration: 2 }),
+      credentialSession(id, "provider_session", alice.credentialId, { credentialGeneration: 0 }),
       credentialSession(id, "provider_session", "provider-bob"),
       credentialSession(id, "agent_token", alice.credentialId),
       localOperatorSession(id),
@@ -76,6 +77,27 @@ describe("claim_holder_if_claimed: the decision", () => {
     }
     fixture.resolver.setRelation(CLAIM_A, { kind: "claim", holder: credentialSession(id, "provider_session", alice.credentialId) });
     expect(decision(fixture, alice.context)).toMatchObject({ allowed: true });
+  });
+
+  it("refuses a claim whose holder has session generation zero as malformed, even the caller's own forged reference", () => {
+    const { world: fixture, alice } = world();
+    const id = alice.session.id;
+    for (const holder of [
+      credentialSession(id, "provider_session", alice.credentialId, { generation: 0 }),
+      credentialSession(id, "provider_session", alice.credentialId, { generation: 0, credentialGeneration: 0 }),
+      localOperatorSession(id, { generation: 0 }),
+    ]) {
+      fixture.resolver.setRelation(CLAIM_A, { kind: "claim", holder });
+      // The malformed relation does not resolve: never an absent claim, never the caller's.
+      expect(() => decision(fixture, alice.context)).toThrow(expect.objectContaining({ category: "not_found", reason: "resource_not_found" }));
+    }
+    // An authority carrying a forged zero-generation reference under the holder's other facts holds no claim.
+    fixture.resolver.setRelation(CLAIM_A, { kind: "claim", holder: alice.session });
+    expect(decision(fixture, alice.context)).toMatchObject({ allowed: true });
+    const forged = { ...alice.session, generation: 0 };
+    const resources = resolveAll(fixture.resolver, { project: { kind: "project", id: projectA }, claim: CLAIM_A });
+    expect(decide({ authority: { ...alice.context.revalidate(), coordinationSession: forged }, requirement, resources, grants: fixture.grants, now: fixture.clock.now }))
+      .toEqual({ allowed: false, category: "claim_held", reason: "claim_held_by_another_session" });
   });
 
   it("refuses a relation of the wrong kind", () => {

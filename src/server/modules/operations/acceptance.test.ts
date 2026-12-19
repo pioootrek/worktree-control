@@ -231,12 +231,14 @@ describe("authority values are immutable copies", () => {
   });
 
   it("keeps the baseline when the verifier mutates the objects it returned", () => {
-    for (const change of ["actor", "generation", "session", "session-generation", "binding", "credential"] as const) {
+    for (const change of ["actor", "generation", "session", "session-generation", "session-generation-zero", "binding", "credential"] as const) {
       const { stored, context } = sharingVerifier();
       if (change === "actor") stored.actor.accountId = A("mallory");
       if (change === "generation") stored.identity.generation = 2;
       if (change === "session") stored.coordinationSession.id = "adopted";
       if (change === "session-generation") stored.coordinationSession.generation = 2;
+      // A zero session generation is malformed: the whole answer is invalid, never a session-less authority.
+      if (change === "session-generation-zero") stored.coordinationSession.generation = 0;
       // A binding that no longer fits the verified credential makes the whole answer invalid.
       if (change === "binding") stored.coordinationSession.binding.generation = 2;
       if (change === "credential") stored.identity.credentialId = "c-mallory";
@@ -276,15 +278,50 @@ describe("coordination session binding at the credential boundary", () => {
       .mint(presented({ bearers: [{ class: "agent_token", secret: "token" }] }));
   };
 
+  /** A verifier whose credential has `credentialGeneration` and answers `session`. */
+  const mintAt = (credentialGeneration: number, session: unknown) => {
+    const verifier = new FakeVerifier();
+    verifier.register("token", "agent_token", "c-bot", bot);
+    verifier.update("agent_token", "c-bot", current => ({
+      ...current, identity: { ...current.identity, generation: credentialGeneration }, coordinationSession: session as never,
+    }));
+    return createListenerBoundary({ mode: "better-auth", listener: "mcp", verifier, open: () => true })
+      .mint(presented({ bearers: [{ class: "agent_token", secret: "token" }] }));
+  };
+
   it("accepts only a session bound to exactly the verified path, credential and generation", () => {
     expect(failure(mintWith(credentialSession("s", "agent_token", "c-bot")))).toBe("ok");
-    expect(failure(mintWith(credentialSession("s", "agent_token", "c-bot", { generation: 0 })))).toBe("ok");
+    for (const generation of [2, Number.MAX_SAFE_INTEGER]) {
+      expect(failure(mintWith(credentialSession("s", "agent_token", "c-bot", { generation })))).toBe("ok");
+    }
     for (const session of [
       credentialSession("s", "installation_token", "c-bot"),
       credentialSession("s", "agent_token", "c-other"),
       credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 2 }),
       credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 0 }),
     ]) expect(failure(mintWith(session))).toBe("unauthenticated:invalid_credential");
+  });
+
+  it("refuses a zero session generation at mint instead of minting without the session", () => {
+    for (const session of [
+      credentialSession("s", "agent_token", "c-bot", { generation: 0 }),
+      { ...credentialSession("s", "agent_token", "c-bot"), generation: -0 },
+      localOperatorSession("s", { generation: 0 }),
+    ]) expect(failure(mintWith(session))).toBe("unauthenticated:invalid_credential");
+    expect(failure(() => mintAt(0, credentialSession("s", "agent_token", "c-bot", { generation: 0, credentialGeneration: 0 }))))
+      .toBe("unauthenticated:invalid_credential");
+  });
+
+  it("accepts a zero credential generation only when the verifier answers zero, with any positive session generation", () => {
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const session = credentialSession("s", "agent_token", "c-bot", { generation, credentialGeneration: 0 });
+      const context = mintAt(0, session);
+      expect(context.revalidate().coordinationSession).toEqual(session);
+      expect(context.revalidate().coordinationSession).toEqual(session);
+    }
+    // Zero is still a generation of its own: a binding of 1 under a credential of 0 is not bound to it.
+    expect(failure(() => mintAt(0, credentialSession("s", "agent_token", "c-bot")))).toBe("unauthenticated:invalid_credential");
+    expect(failure(() => mintAt(1, credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 0 })))).toBe("unauthenticated:invalid_credential");
   });
 
   it("never accepts a local-operator binding from a credential verifier", () => {
@@ -299,6 +336,7 @@ describe("coordination session binding at the credential boundary", () => {
       { id: "s", generation: 1, binding: { ...binding, extra: true } },
       { id: "s", generation: 1, binding: { kind: "credential", credentialId: "c-bot", generation: 1 } },
       { id: "s", generation: -1, binding },
+      { id: "s", generation: 0, binding },
       { id: "s", generation: 1.5, binding },
       { id: "", generation: 1, binding },
       { id: "s", generation: 1, binding: { ...binding, generation: Number.MAX_SAFE_INTEGER + 1 } },
@@ -311,6 +349,9 @@ describe("coordination session binding at the credential boundary", () => {
     const world = createWorld();
     const cases: [string, (session: ReturnType<typeof credentialSession>) => unknown][] = [
       ["unauthenticated:coordination_session_changed", session => ({ ...session, generation: session.generation + 1 })],
+      // A zero session generation never downgrades the context to one without a session: the answer is invalid.
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, generation: 0 })],
+      ["unauthenticated:coordination_session_changed", () => null],
       ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, generation: 2 } })],
       ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, credentialId: "agent-other" } })],
       ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, path: "installation_token" } })],

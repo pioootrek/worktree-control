@@ -127,6 +127,38 @@ describe("own-session projection", () => {
       { ...localOperatorSession("s-unix"), binding: { ...localOperatorSession("s-unix").binding, installationId: "A".repeat(64) } },
     ]) expect(context.ownsSession(other)).toBe(false);
   });
+
+  it("owns nothing under a zero session generation, not even an identical forged reference, on either branch", () => {
+    for (const [actor, forged] of [
+      [{ kind: "installation" }, credentialSession("s-1", "installation_token", "c-1", { generation: 0 })],
+      [{ kind: "installation" }, credentialSession("s-1", "installation_token", "c-1", { generation: 0, credentialGeneration: 0 })],
+      [{ kind: "operator", via: "unix" }, localOperatorSession("s-unix", { generation: 0 })],
+    ] as [Actor, CoordinationSessionRef][]) {
+      const context = release(actor, forged);
+      for (const other of [forged, { ...forged, binding: { ...forged.binding } }, { ...forged, generation: 1 }, null]) {
+        expect(context.ownsSession(other)).toBe(false);
+      }
+      // A valid caller session does not own the forged reference either.
+      expect(release(actor, { ...forged, generation: 1 }).ownsSession(forged)).toBe(false);
+      expect(release(actor, { ...forged, generation: 1 }).ownsSession({ ...forged, generation: 1 })).toBe(true);
+    }
+  });
+
+  it("owns its own session with zero credential and policy generations, under any positive session generation", () => {
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const zeroCredential = credentialSession("s-0", "installation_token", "c-1", { generation, credentialGeneration: 0 });
+      const zeroPolicy = localOperatorSession("s-unix", { generation, policyGeneration: 0 });
+      const credentialCaller = release({ kind: "installation" }, zeroCredential);
+      const unixCaller = release({ kind: "operator", via: "unix" }, zeroPolicy);
+      expect(credentialCaller.ownsSession({ ...zeroCredential, binding: { ...zeroCredential.binding } })).toBe(true);
+      expect(unixCaller.ownsSession({ ...zeroPolicy, binding: { ...zeroPolicy.binding } })).toBe(true);
+      const differing = generation === 1 ? 2 : 1;
+      expect(credentialCaller.ownsSession({ ...zeroCredential, generation: differing })).toBe(false);
+      expect(unixCaller.ownsSession({ ...zeroPolicy, generation: differing })).toBe(false);
+      expect(credentialCaller.ownsSession(credentialSession("s-0", "installation_token", "c-1", { generation }))).toBe(false);
+      expect(unixCaller.ownsSession(localOperatorSession("s-unix", { generation, policyGeneration: 1 }))).toBe(false);
+    }
+  });
 });
 
 describe("several collection requirements on one operation", () => {
