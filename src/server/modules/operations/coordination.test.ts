@@ -33,7 +33,7 @@ class MemoryCoordinationStore implements CoordinationStore {
   afterCreate: ((row: CoordinationRow) => void) | null = null;
   policy() { return { ...this.current }; }
   read(id: string): CoordinationRow | null { this.calls.push("read"); const row = this.rows.get(id); return row ? { ...row } : null; }
-  capacity(_row: CoordinationRow, _now: number): boolean { this.calls.push("capacity"); return this.room; }
+  capacity(): boolean { this.calls.push("capacity"); return this.room; }
   create(row: CoordinationRow, now: number): void {
     this.calls.push("create");
     if (row.createdAt !== now || this.rows.has(row.id) || !this.room) throw new Error("refused");
@@ -171,7 +171,7 @@ describe("coordination operations: definitions and trust", () => {
     const ops = createCoordinationOperations();
     const confirm = () => undefined;
     const admission = () => "{}";
-    const plain = (operation: object, change: Record<string, unknown> = {}) => ({ ...operation, ...change }) as MutationOperation<any, any, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const plain = <O extends object>(operation: O, change: Record<string, unknown> = {}): O => ({ ...operation, ...change });
     const branded = brand(plain(ops.close), { purpose: "close", confirm });
     expect(fresh.coordinationTrustOf(branded)?.purpose).toBe("close");
     expect(fresh.coordinationTrustOf(brand(plain(ops.open), { purpose: "open", admission, confirm }))?.purpose).toBe("open");
@@ -208,9 +208,9 @@ describe("coordination operations: purposes, input and listeners", () => {
     const ordinary = credential.mint();
     const opening = credential.mint({ kind: "open" });
     // An ordinary context reaches no coordination operation, whatever its input.
-    for (const operation of [ops.open, ops.renew, ops.close]) {
-      expect(await runner.run(operation, ordinary, { unexpected: true })).toEqual(mismatch);
-    }
+    expect(await runner.run(ops.open, ordinary, { unexpected: true })).toEqual(mismatch);
+    expect(await runner.run(ops.renew, ordinary, { unexpected: true })).toEqual(mismatch);
+    expect(await runner.run(ops.close, ordinary, { unexpected: true })).toEqual(mismatch);
     // A dedicated open context reaches open alone: never an ordinary read, renewal or close.
     expect(await runner.run(sessionDescribe, opening, {})).toEqual({ ok: false, error: answer("unauthenticated", 401, "coordination_purpose_mismatch", "reauthenticate", null) });
     expect(await runner.run(ops.renew, opening, {})).toEqual(mismatch);
@@ -268,10 +268,11 @@ describe("coordination operations: purposes, input and listeners", () => {
     world.verifier.register("wsi-worker", "installation_token", "inst-worker", { kind: "installation" });
     const worker = boundary("token", "worker").mint(presented({ bearers: [{ class: "installation_token", secret: "wsi-worker" }] }));
     const offline = mintOfflineContext({ mode: "token", lockHeld: () => true });
+    const unregistered = before("not_found", 404, "operation_not_registered");
     for (const context of [worker, offline]) {
-      for (const operation of [ops.open, ops.renew, ops.close]) {
-        expect(await runner.run(operation, context, {})).toEqual(before("not_found", 404, "operation_not_registered"));
-      }
+      expect(await runner.run(ops.open, context, {})).toEqual(unregistered);
+      expect(await runner.run(ops.renew, context, {})).toEqual(unregistered);
+      expect(await runner.run(ops.close, context, {})).toEqual(unregistered);
     }
     const registry = new OperationRegistry();
     for (const operation of [ops.open, ops.renew, ops.close]) registry.register(operation);

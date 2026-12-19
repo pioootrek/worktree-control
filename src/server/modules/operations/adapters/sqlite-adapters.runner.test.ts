@@ -20,7 +20,7 @@ import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite/migrati
 import type { AuthenticationContext } from "../authentication-context";
 import { effectivePermissions, type GrantsSnapshot } from "../grants";
 import type { ReadOperation } from "../operation";
-import { A, createWorld, InMemoryGrants, MemoryIdempotency, P, presented } from "../operations-fixture";
+import { A, createWorld, credentialSession, InMemoryGrants, MemoryIdempotency, P, presented } from "../operations-fixture";
 import { allOf, onProject, resourceKinds, sameProject, type OperationRequirement, type ResourceRef } from "../requirements";
 import { OperationRunner } from "../runner";
 import { fakeStart } from "../runner-fixture";
@@ -78,13 +78,13 @@ function open(paths: AppPaths) {
   const human = (accountId: string): AuthenticationContext => {
     const secret = `cookie-${++credentials}`;
     world.verifier.register(secret, "provider_session", `provider-${credentials}`, { kind: "human", accountId: A(accountId) },
-      { evidence: { authenticatedAt: world.clock.now - 1_000 }, session: { id: `session-${credentials}`, generation: 1, credentialId: `provider-${credentials}` } });
+      { evidence: { authenticatedAt: world.clock.now - 1_000 }, session: credentialSession(`session-${credentials}`, "provider_session", `provider-${credentials}`) });
     return world.boundary("better-auth", "api").mint(presented({ providerSession: { secret }, browserHeaders: true }));
   };
   const agent = (accountId: string): AuthenticationContext => {
     const secret = `token-${++credentials}`;
     world.verifier.register(secret, "agent_token", `agent-${credentials}`, { kind: "agent", accountId: A(accountId) },
-      { session: { id: `session-${credentials}`, generation: 1, credentialId: `agent-${credentials}` } });
+      { session: credentialSession(`session-${credentials}`, "agent_token", `agent-${credentials}`) });
     return world.boundary("better-auth", "mcp").mint(presented({ bearers: [{ class: "agent_token", secret }] }));
   };
   const roles = new RoleAdministrationQueries(database);
