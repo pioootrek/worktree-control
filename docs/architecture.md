@@ -1751,17 +1751,20 @@ The checkpoint epoch changes on fenced writes, so it cannot identify a
 session across requests.
 
 Creation checks capacity again inside the write transaction. Live counts
-exclude expired and closed rows. The physical limit of 512 rows includes
-terminal receipts, so closing a session needs no additional slot. A close
-keeps its original timestamp for a two-minute retry window. A sweep can
-remove the row once that window ends. No claim, accepted job or audit entry
-depends on the continued presence of the row.
+exclude expired and closed rows. A separate count per owner includes live
+rows and unexpired close receipts. Its limits are 64 rows for MCP and 32
+for API and unix together. The physical limit of 512 rows includes terminal
+receipts, so closing a session needs no additional slot. A close keeps its
+original timestamp for a two-minute retry window. No claim, accepted job
+or audit entry depends on the continued presence of the row.
 
 Every insert, update and deletion advances the security fence. Restore
 quarantine discards all presentations, including those of local operators.
 Selection of a mode for the next start leaves the current mode in force.
-At activation the controller removes incompatible sessions before serving
-requests. A return to an earlier mode cannot restore a deleted session.
+At activation the controller removes incompatible sessions, expired sessions
+and elapsed receipts before serving requests. A verified presentation at or
+after its deadline also retires the exact expired row. Once committed, that
+deletion survives a restart, a clock correction or a return to an earlier mode.
 An authentication generation change invalidates sessions in the transaction
 that saves the policy.
 
