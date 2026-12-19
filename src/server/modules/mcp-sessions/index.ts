@@ -1,3 +1,11 @@
+export {
+  defaultMcpInitializeLimits,
+  McpInitializeLimiter,
+  type McpInitializeBucketLimits,
+  type McpInitializeDecision,
+  type McpInitializeLimiterDiagnostics,
+  type McpInitializeLimits,
+} from "./initialize-limiter";
 export { defaultMcpSessionLimits, resolveMcpSessionLimits, type McpSessionLimits } from "./session-limits";
 export { systemMcpSessionClock, type McpSessionClock, type McpTimer } from "./session-clock";
 export {
