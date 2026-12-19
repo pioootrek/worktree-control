@@ -214,6 +214,17 @@ reading is not a compatibility result. In particular, do not assume that a
 client automatically reinitializes after a refusal or safely retries a lost
 write. Record actual client/proxy versions and those behaviours in D1c-2.
 
+The local `mcp-remote` 0.8.2 fixture used for the
+[MCP measurements](mcp-diagnostics.md#reproduction) adds two checks for
+D1c-2. In its bundled `sendToServer`, an HTTP 404 with a session ID triggers
+reinitialization and a resend of the original message. This includes tool
+calls. Its `doReinitializeSession` logs the replacement session ID by default.
+The isolated trial must use `--silent` with debug logging off, capture no
+raw handle in evidence and check the number of requests and committed effects
+separately. Exercise expiry before dispatch and a lost answer after commit.
+Do not treat successful reconnection as proof that a write was safe to retry.
+This is a source observation about that fixture, before a transport trial.
+
 Cross-request cancellation keys include the authenticated coordination ID and
 request identity, with bounded registration and lifetime. One caller cannot
 cancel another session's request even under the same token. Transport
