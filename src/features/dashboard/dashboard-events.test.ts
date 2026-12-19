@@ -38,7 +38,7 @@ describe("dashboard event stream", () => {
   });
 
   it("authenticates with a header, reconnects, and never puts the token in the URL", async () => {
-    let secondController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const activeCancel = vi.fn();
     const requests: Array<{ url: string; token: string | null }> = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push({
@@ -46,7 +46,7 @@ describe("dashboard event stream", () => {
         token: new Headers(init?.headers).get("X-Worktree-Control-Token"),
       });
       if (requests.length === 1) return eventResponse(["event: ready\ndata: {}\n\n"]);
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { secondController = controller; } }), {
+      return new Response(new ReadableStream<Uint8Array>({ cancel: activeCancel }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     });
@@ -64,9 +64,9 @@ describe("dashboard event stream", () => {
       { url: "/api/events", token: "synthetic-event-secret" },
     ]);
     expect(ready).toHaveBeenCalledOnce();
+    expect(activeCancel).not.toHaveBeenCalled();
     connection.close();
-    const controllerToClose = secondController as ReadableStreamDefaultController<Uint8Array> | null;
-    controllerToClose?.close();
+    expect(activeCancel).toHaveBeenCalledOnce();
   });
 
   it("aborts an active stream and does not reconnect after close", async () => {
@@ -93,12 +93,12 @@ describe("dashboard event stream", () => {
 
   it("cancels a rejected response body before reconnecting", async () => {
     const cancel = vi.fn();
-    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const activeCancel = vi.fn();
     const fetcher = vi.fn(async () => {
       if (fetcher.mock.calls.length === 1) {
         return new Response(new ReadableStream({ cancel }), { status: 401 });
       }
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { activeController = controller; } }), {
+      return new Response(new ReadableStream<Uint8Array>({ cancel: activeCancel }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     });
@@ -112,9 +112,10 @@ describe("dashboard event stream", () => {
 
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     expect(cancel).toHaveBeenCalledOnce();
+    expect(activeCancel).not.toHaveBeenCalled();
     connection.close();
-    const controllerToClose = activeController as ReadableStreamDefaultController<Uint8Array> | null;
-    controllerToClose?.close();
+    expect(activeCancel).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("backs off when streams flap immediately after the ready event", async () => {
