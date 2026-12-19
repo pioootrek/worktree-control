@@ -55,7 +55,8 @@ describe("real provider human runtime mutations", () => {
       for(const permissions of [[],["profiles:edit"],["env:use"],["claims:manage","claims:manage"]]) {
         await expect(assign(f,f.human,permissions,1)).rejects.toThrow();
       }
-      expect((await http.human.call("/api/runtime/read",{body:{operation:"list-projects"}})).body.projects).toEqual([]);
+      // No projects:read: the scoped project reads, called directly inside admission, list nothing.
+      expect(await f.core(()=>f.service.scopedProjects(actor,null))).toEqual([]);
     } finally {await f.close();}
   });
   it("claims without starting, proves exact own status, controls and renews a finite lease, then releases idempotently", async () => {
@@ -63,9 +64,11 @@ describe("real provider human runtime mutations", () => {
     try {
       await assign(f); await assign(f,EXISTING_HUMAN,all,0,f.b.id);
       const id=await take(f); expect(f.start).not.toHaveBeenCalled();
-      const status=await f.http.human.call("/api/runtime/read",{body:{operation:"project-status",projectId:f.a.id}});
-      expect(status).toMatchObject({status:200,body:{status:{claim:"own",ownClaim:{reservationId:id}}}});
-      expect(await f.second.call("/api/runtime/read",{body:{operation:"project-status",projectId:f.a.id}})).toMatchObject({status:200,body:{status:{claim:"other",ownClaim:null}}});
+      // The claim relation through the scoped status, directly inside admission: own for this session, other for the second.
+      const actor=await f.actor(f.http.human),second=await f.actor(f.second);
+      const status=await f.core(()=>f.service.scopedProjectStatus(actor,null,f.a.id));
+      expect(status).toMatchObject({claim:"own",ownClaim:{reservationId:id}});
+      expect(await f.core(()=>f.service.scopedProjectStatus(second,null,f.a.id))).toMatchObject({claim:"other",ownClaim:null});
       const lease=await f.core(()=>f.store.getActiveReservation(f.a.id));
       expect(Date.parse(lease!.expiresAt!)-Date.now()).toBeGreaterThan(1700_000);
       expect(Date.parse(lease!.maximumExpiresAt!)-Date.now()).toBeLessThanOrEqual(8*3600_000);
@@ -81,7 +84,7 @@ describe("real provider human runtime mutations", () => {
       expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();
       expect(await f.http.existing.call(route,{body:claim(f,"owner-b",{projectId:f.b.id,worktreePath:"/code/b"})})).toMatchObject({status:200});
       expect(await f.core(()=>f.store.getPrincipal(EXISTING_HUMAN))).toEqual({id:EXISTING_HUMAN,kind:"human",status:"active"});
-      expect(JSON.stringify([status.body,lease])).not.toContain(SECRET);
+      expect(JSON.stringify([status,lease])).not.toContain(SECRET);
     } finally {await f.close();}
   });
   it("requires control captured at claim as well as current authority; a changed revision never attaches backward", async () => {
@@ -122,7 +125,9 @@ describe("real provider human runtime mutations", () => {
     const f=await fixture();
     try {
       await assign(f,f.human,["claims:manage","runtime:control"]);const id=await take(f);
-      expect((await f.http.human.call("/api/runtime/read",{body:{operation:"project-status",projectId:f.a.id}})).status).toBe(403);
+      // Without projects:read the scoped status refuses, called directly inside admission; the actions below still run.
+      const actor=await f.actor(f.http.human);
+      await expect(f.core(()=>f.service.scopedProjectStatus(actor,null,f.a.id))).rejects.toMatchObject({code:"project_access_denied"});
       const r=await f.http.human.call(route,{body:body("start",f,id)});expect(r.status).toBe(200);
       const text=JSON.stringify(r.body);for(const secret of [SECRET,"sessionKey","evidenceKey","generation","membershipRevision","capacity","commands","environment","owner","token","credential"]) expect(text).not.toContain(secret);
       expect(r.headers["set-cookie"]).toBeUndefined();expect(r.headers["cache-control"]).toBe("no-store");
@@ -207,7 +212,7 @@ describe("real provider human runtime mutations", () => {
       const effects=vi.fn();
       const service=new ControlService(store,f.git,{snapshot:()=>({phase:"stopped",pid:null,worktreePath:null,startedAt:null}),start:effects,stop:effects} as never,
         undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,composition.identity);
-      await composition.prepareBrowserAuthentication({origin:ORIGIN,knowledge:new KnowledgeService(store,composition.identity),runtimeReads:service,runtimeMutations:service});
+      await composition.prepareBrowserAuthentication({origin:ORIGIN,knowledge:new KnowledgeService(store,composition.identity),runtimeMutations:service});
       const current=await loaded!.authenticate(new Headers({cookie}));expect(current).not.toBeNull();
       const authority=await store.admission.run(()=>composition!.identity.resolveHumanRuntimeAuthority(current!,f.a.id,["runtime:control"]));
       expect(authority).toEqual(original);
@@ -275,7 +280,8 @@ describe("real provider human runtime mutations", () => {
       await assign(f);const id=await take(f);f.hooks.afterSpawn=async()=>{entered.open();await resume.opened;};
       const request=f.http.human.start(route),cancelled=request.completed.catch(error=>error);request.send(JSON.stringify(body("restart",f,id)));await entered.opened;
       for(let i=0;i<15;i++){const call=f.http.human.start(route);slow.push({abort:call.abort,completed:call.completed.catch(error=>error)});call.write('{"operation":');}
-      const status=()=>f.http.human.call("/api/runtime/read",{body:{operation:"list-projects"}});
+      // The saturation probe is the native session read, a completion request like the held mutation and the slow bodies.
+      const status=()=>f.http.human.session();
       await vi.waitFor(async()=>expect((await status()).status).toBe(503));request.abort();await cancelled;
       expect((await status()).status).toBe(503);for(const call of slow)call.abort();await Promise.all(slow.map(call=>call.completed));
       // Accepted work remains tracked after the response is closed, even though other slots are free.
