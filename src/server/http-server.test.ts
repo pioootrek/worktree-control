@@ -10,6 +10,7 @@ import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import { createControllerServer, type ControllerServer } from "./http-server";
 import { IdentityError, type IdentityService } from "./modules/identity";
+import { directAdmission, type DatabaseAdmission } from "./database-admission";
 
 const controllers: ControllerServer[] = [];
 const directories: string[] = [];
@@ -17,6 +18,8 @@ const directories: string[] = [];
 async function fixture(options: {
   publicOrigin?: string;
   identity?: IdentityService;
+  admission?: DatabaseAdmission;
+  authentication?: Parameters<typeof createControllerServer>[0]["authentication"];
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "worktree-control-http-"));
   directories.push(directory);
@@ -80,6 +83,8 @@ async function fixture(options: {
     accessToken: "test-access-token",
     publicOrigin: options.publicOrigin,
     identity: options.identity,
+    admission: options.admission,
+    authentication: options.authentication,
   });
   controllers.push(controller);
   await new Promise<void>((resolve, reject) => {
@@ -137,50 +142,141 @@ describe("controller access boundary", () => {
     })).status).toBe(401);
   });
 
-  it("exposes scoped identity without granting access to runtime APIs", async () => {
+  it("answers the retired identity and runtime read routes with a terminal 404 for every method and credential, before authentication, admission or any service (D3-1e)", async () => {
     let active = true;
     const actor = {
-      principalId: "agent-1",
-      principalKind: "agent" as const,
-      credentialId: "credential-1",
-      authenticationMethod: "agent_token" as const,
+      principalId: "agent-1", principalKind: "agent" as const,
+      credentialId: "credential-1", authenticationMethod: "agent_token" as const,
     };
-    const identity = {
-      authenticateBearer: vi.fn((token: string) => {
-        if (!active || token !== "scoped-token") throw new Error("invalid credential");
-        return actor;
-      }),
-      describeIdentity: vi.fn(() => ({
-        principal: { id: "agent-1", kind: "agent" as const, status: "active" as const },
-        credential: {
-          id: "credential-1", principalId: "agent-1", kind: "agent_token" as const,
-          label: "Codex", tokenPrefix: "wts_credential", status: "active" as const,
-          expiresAt: null, createdAt: "2026-09-13T12:00:00.000Z", revokedAt: null, lastUsedAt: null,
-        },
-        knowledgeGrants: [{ projectId: "knowledge-a", permissions: ["knowledge:read" as const] }],
-      })),
-    };
-    const { base, dashboard } = await fixture({ identity: identity as unknown as IdentityService });
+    const project = { id: "knowledge-1", name: "Shared", status: "active", revision: 1, createdAt: "2026-12-18T00:00:00.000Z", updatedAt: "2026-12-18T00:00:00.000Z" };
+    const authenticateBearer = vi.fn((token: string) => {
+      if (!active || token !== "scoped-token") throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie.");
+      return actor;
+    });
+    // Every reader the old handler, or a broader fallback, could reach.
+    const readers = { describeIdentity: vi.fn(), requireOwnerSession: vi.fn(), authorizeRuntime: vi.fn(), authorizeKnowledge: vi.fn() };
+    const createKnowledgeProject = vi.fn(() => project);
+    const identity = { authenticateBearer, createKnowledgeProject, ...readers } as unknown as IdentityService;
+    let busy = false;
+    const run = vi.fn(<T,>(operation: () => T | Promise<T>) => busy
+      ? Promise.reject(Object.assign(new Error("fixture contention"), { name: "ExclusiveConnectionError", code: "busy" }))
+      : directAdmission.run(operation));
+    const { base, dashboard, runtimeMetrics } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
 
-    const response = await fetch(`${base}/api/identity`, {
-      headers: { Authorization: "Bearer scoped-token" },
-    });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      principal: { id: "agent-1", kind: "agent" },
-      knowledgeGrants: [{ projectId: "knowledge-a", permissions: ["knowledge:read"] }],
-    });
-    expect((await fetch(`${base}/api/dashboard`, {
-      headers: { Authorization: "Bearer scoped-token" },
-    })).status).toBe(401);
-    expect((await fetch(`${base}/api/identity`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    })).status).toBe(401);
-    active = false;
-    expect((await fetch(`${base}/api/identity`, {
-      headers: { Authorization: "Bearer scoped-token" },
-    })).status).toBe(401);
+    const credentials: Array<[string, Record<string, string>]> = [
+      ["none", {}],
+      ["scoped bearer", { Authorization: "Bearer scoped-token" }],
+      ["pairing token", { "X-Worktree-Control-Token": "test-access-token" }],
+      ["pre-rename pairing header", { "X-Worktree-Switcher-Token": "test-access-token" }],
+      ["installation-shaped bearer", { Authorization: `Bearer wsi_${"a".repeat(64)}` }],
+      ["refused account token", { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }],
+      ["pairing token and scoped bearer", { "X-Worktree-Control-Token": "test-access-token", Authorization: "Bearer scoped-token" }],
+      ["foreign origin", { Authorization: "Bearer scoped-token", Origin: "https://attacker.invalid" }],
+    ];
+    const retired = ["/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
+    for (const path of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) for (const [name, headers] of credentials) {
+      const label = `${method} ${path} with ${name}`;
+      const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify({ operation: "list-projects" });
+      const response = await fetch(`${base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });
+      expect(response.status, label).toBe(404);
+      expect(response.headers.get("cache-control"), label).toBe("no-store");
+      expect(response.headers.get("allow"), label).toBeNull();
+      if (method === "HEAD") expect(await response.text(), label).toBe("");
+      else expect(await response.json(), label).toEqual({ code: "not_found" });
+    }
+    // Contention cannot reach them either: the answer needs no admission.
+    busy = true;
+    for (const path of ["/api/identity", "/api/runtime/read"]) {
+      expect((await fetch(`${base}${path}`, { headers: { Authorization: "Bearer scoped-token" } })).status, path).toBe(404);
+    }
+    expect(run).not.toHaveBeenCalled();
+    expect(authenticateBearer).not.toHaveBeenCalled();
+    for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
+    expect(createKnowledgeProject).not.toHaveBeenCalled();
     expect(dashboard).not.toHaveBeenCalled();
+
+    // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
+    for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
+      const refused = await fetch(`${base}${path}`, { method, headers: { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer scoped-token" } });
+      expect(refused.status, `${method} ${path}`).toBe(401);
+      expect(await refused.json(), `${method} ${path}`).toEqual({ code: "invalid_credential" });
+    }
+    expect(run).not.toHaveBeenCalled();
+    // Contention on a supported route is still reported as such, never as an invalid credential.
+    const contended = await fetch(`${base}/api/identity/admin`, { method: "POST", headers: { Authorization: "Bearer scoped-token", "Content-Type": "application/json" }, body: JSON.stringify({ action: "create-knowledge-project", name: "Busy" }) });
+    expect(contended.status).toBe(503);
+    expect(await contended.json()).toMatchObject({ code: "database_busy" });
+    expect(run).toHaveBeenCalledOnce();
+    busy = false;
+    // The match is exact: neighbouring paths stay behind legacy authentication and its own 404.
+    for (const path of ["/api/identity/", "/api/identityx", "/api/identity/describe", "/api/runtime/read/", "/api/runtime/reads"]) {
+      expect((await fetch(`${base}${path}`)).status, path).toBe(401);
+    }
+    for (const path of ["/api/identity/", "/api/identityx"]) {
+      const unknown = await fetch(`${base}${path}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
+      expect(unknown.status, path).toBe(404);
+      expect(await unknown.json(), path).not.toEqual({ code: "not_found" });
+    }
+    run.mockClear();
+
+    // Equivalent evidence through supported surfaces: the same scoped credential authenticates as its
+    // actor on identity administration, still opens no runtime API, and stops working once inactive.
+    const administer = () => fetch(`${base}/api/identity/admin`, {
+      method: "POST", headers: { Authorization: "Bearer scoped-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "create-knowledge-project", name: "Shared" }),
+    });
+    const administered = await administer();
+    expect(administered.status).toBe(200);
+    expect(await administered.json()).toEqual({ project });
+    expect(createKnowledgeProject).toHaveBeenCalledWith({ name: "Shared" }, actor);
+    expect(run).toHaveBeenCalled();
+    expect((await fetch(`${base}/api/dashboard`, { headers: { Authorization: "Bearer scoped-token" } })).status).toBe(401);
+    expect((await fetch(`${base}/api/metrics`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(200);
+    expect(runtimeMetrics).toHaveBeenCalledOnce();
+    active = false;
+    expect((await administer()).status).toBe(401);
+    expect(createKnowledgeProject).toHaveBeenCalledOnce();
+    expect(dashboard).not.toHaveBeenCalled();
+    for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
+  });
+
+  it("keeps the fixed account-mode credential refusals ahead of the retired routes' 404, with no fallback (D3-1e)", async () => {
+    const authenticateBearer = vi.fn(() => { throw new IdentityError("invalid_credential", "Nieprawidłowe lub nieaktywne poświadczenie."); });
+    const describeIdentity = vi.fn(), authenticateInstallation = vi.fn(() => null), anonymousInstallation = vi.fn(() => null);
+    const identity = { authenticateBearer, describeIdentity } as unknown as IdentityService;
+    const run = vi.fn(directAdmission.run);
+    const { base, dashboard } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] },
+      authentication: { mode: () => "better-auth", authenticateInstallation, anonymousInstallation } });
+    for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
+      const send = (headers: Record<string, string>) => fetch(`${base}${path}`, { method, headers });
+      // Product tokens and a cookie beside an Authorization header are refused first, as on every API path.
+      for (const headers of [
+        { "X-Worktree-Control-Token": "test-access-token" }, { "X-Worktree-Switcher-Token": "test-access-token" },
+        { Authorization: `Bearer wsi_${"a".repeat(64)}` }, { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer agent" },
+        { Cookie: "__Secure-wtc.session_token=fixture" },
+      ]) {
+        const refused = await send(headers);
+        expect(refused.status, `${method} ${path} ${Object.keys(headers).join("+")}`).toBe(401);
+        expect(await refused.json()).toEqual({ code: "invalid_credential" });
+      }
+      // An agent token or no credential at all reaches the terminal 404, never authentication.
+      for (const headers of [{}, { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }]) {
+        const retired = await send(headers);
+        expect(retired.status, `${method} ${path}`).toBe(404);
+        expect(await retired.json()).toEqual({ code: "not_found" });
+      }
+    }
+    expect(run).not.toHaveBeenCalled();
+    for (const spy of [authenticateBearer, describeIdentity, authenticateInstallation, anonymousInstallation]) expect(spy).not.toHaveBeenCalled();
+    expect(dashboard).not.toHaveBeenCalled();
+    // Negative controls: a neighbouring unknown path still enters legacy routing and its runtime
+    // authentication, and the surviving identity route still authenticates its bearer.
+    expect((await fetch(`${base}/api/identity/describe`, { headers: { Authorization: "Bearer agent" } })).status).toBe(401);
+    expect(run).toHaveBeenCalledOnce();
+    const admin = await fetch(`${base}/api/identity/admin`, { method: "POST", headers: { Authorization: "Bearer agent", "Content-Type": "application/json" }, body: JSON.stringify({ action: "create-knowledge-project", name: "Refused" }) });
+    expect(admin.status).toBe(401);
+    expect(authenticateBearer).toHaveBeenCalledWith("agent");
+    expect(describeIdentity).not.toHaveBeenCalled();
   });
 
   it("dispatches the surviving identity action with the authenticated actor through the running controller", async () => {

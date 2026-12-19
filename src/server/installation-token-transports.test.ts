@@ -148,13 +148,18 @@ describe("installation token mode across transports", () => {
     const project = await (await f.knowledgeCall(f.installationToken, "project", { projectId: f.project.id })).json() as { writable: boolean };
     expect(project.writable).toBe(true);
 
-    const identity = await fetch(`${f.base}/api/identity`, { headers: { Authorization: `Bearer ${f.installationToken}` } });
-    expect(await identity.json()).toEqual({
-      principal: { id: "installation", kind: "installation", status: "active" },
-      credential: null,
-      knowledgeGrants: [],
-      installationAuthority: true,
-    });
+    // `GET /api/identity` and `POST /api/runtime/read` were retired (D3-1e, rows 11.1 and 1.1): a
+    // terminal 404 for this authority too, with no describe call. The installation's authority is
+    // evidenced on supported surfaces instead: writable Knowledge above, and below the retained
+    // administration action and the history row written as the installation token.
+    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
+    for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
+      const retired = await fetch(`${f.base}${path}`, { method, headers: { Authorization: `Bearer ${f.installationToken}`, "X-Worktree-Control-Token": f.installationToken } });
+      expect(retired.status, `${method} ${path}`).toBe(404);
+      expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
+    }
+    expect(describeIdentity).not.toHaveBeenCalled();
+    describeIdentity.mockRestore();
     const admin = (token: string, body: unknown) => fetch(`${f.base}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -241,7 +246,10 @@ describe("installation token mode across transports", () => {
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
     expect((await f.knowledgeCall(accountToken, "projects", {})).status).toBe(401);
-    expect((await fetch(`${f.base}/api/identity`, { headers: { Authorization: `Bearer ${accountToken}` } })).status).toBe(401);
+    expect((await fetch(`${f.base}/api/identity/admin`, {
+      method: "POST", headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "create-knowledge-project", name: "Account" }),
+    })).status).toBe(401);
     const initialize = await fetch(f.endpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -284,6 +292,16 @@ describe("installation token mode across transports", () => {
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     expect(bootstrap.status).toBe(404);
     expect(JSON.stringify(await bootstrap.json())).not.toContain("token");
+    // Open mode once described the anonymous installation on `GET /api/identity`. Both retired routes
+    // are now the same terminal 404 for an anonymous caller and for any ignored credential.
+    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
+    for (const path of ["/api/identity", "/api/runtime/read"]) for (const headers of [{}, { Authorization: `Bearer ${f.agentToken}` }]) {
+      const retired = await fetch(`${f.base}${path}`, { headers });
+      expect(retired.status, path).toBe(404);
+      expect(await retired.json(), path).toEqual({ code: "not_found" });
+    }
+    expect(describeIdentity).not.toHaveBeenCalled();
+    describeIdentity.mockRestore();
 
     const client = new Client({ name: "anonymous", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));

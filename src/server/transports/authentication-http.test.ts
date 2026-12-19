@@ -65,14 +65,14 @@ describe("authentication request lifetime and socket peer", () => {
     ["configuration", "capacity", 409, "capacity", undefined],
     ["tests", "preset_discovery_unavailable", 503, "runtime_read_unavailable", "1"],
     ["mutate", "runtime_operation_failed", 503, "runtime_read_unavailable", "1"],
-    ["read", "private_unknown_code", 503, "runtime_read_unavailable", "1"],
+    ["configuration", "private_unknown_code", 503, "runtime_read_unavailable", "1"],
   ] as const)("classifies authenticated %s refusal %s without disclosing details", async (route, code, status, publicCode, retry) => {
     const execute = vi.fn().mockRejectedValue(new ScopedRuntimeError(code, "private project, profile and capacity-holder details"));
     const authenticateRequest = vi.fn().mockReturnValue({ result: Promise.resolve({ principalId: "fixture" }), settled: Promise.resolve() });
     const application = { execute };
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
       runtime: { authenticateRequest } as never, knowledge: {} as never,
-      runtimeReads: application as never, runtimeMutations: application as never, verification: application as never, configuration: application as never,
+      runtimeMutations: application as never, verification: application as never, configuration: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
     const request = incoming("127.0.0.1"), response = outgoing();
     request.url = `/api/runtime/${route}`;
@@ -86,19 +86,38 @@ describe("authentication request lifetime and socket peer", () => {
     response.emit("finish");
   });
 
-  it("claims only the explicit runtime routes without a cookie and refuses unknown cookie routes", async () => {
+  it("claims only the explicit runtime routes without a cookie and refuses unknown cookie routes, the retired read and identity routes included", async () => {
     const f = adapter();
-    for (const path of ["/api/runtime/read", "/api/runtime/mutate", "/api/runtime/unknown"]) {
+    // `/api/runtime/read` and `/api/identity` were retired (D3-1e): without a cookie they are not
+    // claimed here, so the API listener answers them; the surviving runtime routes still are.
+    for (const path of ["/api/runtime/mutate", "/api/runtime/tests", "/api/runtime/configuration", "/api/runtime/read", "/api/identity", "/api/runtime/unknown"]) {
       const request = incoming("127.0.0.1"); request.url = path;
       const response = outgoing();
-      expect(await f.value.handle(request as never, response as never)).toBe(path !== "/api/runtime/unknown");
-      if (path !== "/api/runtime/unknown") expect(response.status).toBe(401);
+      const claimed = !["/api/runtime/read", "/api/identity", "/api/runtime/unknown"].includes(path);
+      expect(await f.value.handle(request as never, response as never), path).toBe(claimed);
+      expect(response.status, path).toBe(claimed ? 401 : 0);
       response.emit("finish");
     }
-    const request = incoming("127.0.0.1"); request.url = "/api/runtime/unknown";
-    Object.assign(request.headers, {cookie:"__Secure-wtc.session_token=fixture"});
-    const response = outgoing(); expect(await f.value.handle(request as never,response as never)).toBe(true);
-    expect(response.status).toBe(401); expect(f.browser).not.toHaveBeenCalled(); response.emit("finish");
+    // With a provider cookie every unknown route, the retired ones included, is the generic terminal
+    // 401 for any method: no provider authentication, no application and no browser operation.
+    const execute = vi.fn(), authenticateRequest = vi.fn();
+    const application = { execute };
+    const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
+      runtime: { authenticateRequest, browser: f.browser } as never, knowledge: { executeAdmitted: execute } as never,
+      runtimeMutations: application as never, verification: application as never, configuration: application as never,
+      status: () => ({ mode: "better-auth", loginAvailable: true }) });
+    for (const path of ["/api/runtime/read", "/api/identity", "/api/runtime/unknown"]) for (const method of ["POST", "GET"]) {
+      const request = incoming("127.0.0.1"); request.url = path; request.method = method;
+      Object.assign(request.headers, { cookie: "__Secure-wtc.session_token=fixture" });
+      const response = outgoing();
+      expect(await value.handle(request as never, response as never), `${method} ${path}`).toBe(true);
+      expect(response.status, `${method} ${path}`).toBe(401);
+      expect(response.body, `${method} ${path}`).toEqual({ code: "invalid_credential" });
+      response.emit("finish");
+    }
+    expect(authenticateRequest).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(f.browser).not.toHaveBeenCalled();
   });
   it.each(["maintenance", "provider_configuration_restart_required"] as const)("reports unavailable guarded composition without calling the provider: %s", async code => {
     const f = adapter(() => { throw new AuthenticationProviderError(code, "private configuration detail"); }), response = outgoing();
