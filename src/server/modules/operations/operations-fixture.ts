@@ -9,6 +9,7 @@ import {
   createListenerBoundary,
   type Actor, type CoordinationSessionRef, type CredentialIdentity, type CredentialVerifier, type ProviderEvidence, type VerifiedCredential,
 } from "./authentication-context";
+import type { CredentialBindingPath } from "./coordination-binding";
 import type { IdempotencyKey, IdempotencyRecord, IdempotencyStore, OperationObserver, OperationRuntime } from "./runner";
 import type { GrantsSnapshot, StoredGrant } from "./grants";
 import type { ResolvedResource, ResourceKind, ResourceRef, ResourceRelation } from "./requirements";
@@ -158,6 +159,22 @@ export const A = (value: string) => accountId(value);
 const noCredentials: PresentedCredentials = { bearers: [], providerSession: null, legacySecret: false, browserHeaders: false };
 export const presented = (change: Partial<PresentedCredentials> = {}): PresentedCredentials => ({ ...noCredentials, ...change });
 
+/** A session reference bound to a credential (fixture credentials have generation 1). */
+export const credentialSession = (id: string, path: CredentialBindingPath, credentialId: string,
+  extra: { generation?: number; credentialGeneration?: number } = {}): CoordinationSessionRef =>
+  ({ id, generation: extra.generation ?? 1, binding: { kind: "credential", path, credentialId, generation: extra.credentialGeneration ?? 1 } });
+
+/** A fixed security-checkpoint installation ID (64 lowercase hex). */
+export const FIXTURE_INSTALLATION_ID = "a".repeat(64);
+
+/** A session reference bound to the online unix operator of the fixture installation. */
+export const localOperatorSession = (id: string,
+  extra: { generation?: number; installationId?: string; mode?: AuthenticationMode; policyGeneration?: number } = {}): CoordinationSessionRef =>
+  ({ id, generation: extra.generation ?? 1, binding: {
+    kind: "local_operator", installationId: extra.installationId ?? FIXTURE_INSTALLATION_ID, actor: "operator", via: "unix",
+    mode: extra.mode ?? "better-auth", policyGeneration: extra.policyGeneration ?? 0,
+  } });
+
 /** A small installation: verifier, grants, resolver and boundaries for every mode. */
 export function createWorld(options: { now?: number } = {}) {
   const verifier = new FakeVerifier();
@@ -169,13 +186,13 @@ export function createWorld(options: { now?: number } = {}) {
   const boundary = (mode: AuthenticationMode, listener: Exclude<ListenerKind, "offline">) =>
     createListenerBoundary({ mode, listener, verifier, open: () => listenerOpen.value });
   let sessions = 0;
-  const session = (credentialId: string): CoordinationSessionRef => ({ id: `session-${++sessions}`, generation: 1, credentialId });
+  const session = (path: CredentialBindingPath, credentialId: string): CoordinationSessionRef => credentialSession(`session-${++sessions}`, path, credentialId);
 
   const human = (name: string, extra: { authenticatedAt?: number | null; listener?: "api" } = {}) => {
     const id = A(name);
     grants.account(id, "human");
     const credentialId = `provider-${name}`;
-    const coordination = session(credentialId);
+    const coordination = session("provider_session", credentialId);
     const at = extra.authenticatedAt === undefined ? clock.now - 1_000 : extra.authenticatedAt;
     verifier.register(`cookie-${name}`, "provider_session", credentialId, { kind: "human", accountId: id },
       { evidence: at === null ? null : { authenticatedAt: at }, session: coordination });
@@ -186,14 +203,14 @@ export function createWorld(options: { now?: number } = {}) {
     const id = A(name);
     grants.account(id, "agent");
     const credentialId = `agent-${name}`;
-    const coordination = session(credentialId);
+    const coordination = session("agent_token", credentialId);
     verifier.register(`token-${name}`, "agent_token", credentialId, { kind: "agent", accountId: id }, { session: coordination });
     const context = boundary("better-auth", listener).mint(presented({ bearers: [{ class: "agent_token", secret: `token-${name}` }] }));
     return { id, credentialId, session: coordination, context };
   };
   const installation = (listener: "api" | "mcp" | "worker" = "mcp") => {
     const credentialId = `installation-${++sessions}`;
-    const coordination = session(credentialId);
+    const coordination = session("installation_token", credentialId);
     verifier.register(`wsi-${credentialId}`, "installation_token", credentialId, { kind: "installation" }, { session: coordination });
     const context = boundary("token", listener).mint(presented({ bearers: [{ class: "installation_token", secret: `wsi-${credentialId}` }] }));
     return { credentialId, session: coordination, context };

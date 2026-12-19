@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { FRESH_LOGIN_WINDOW_MS, type ErrorCategory, type FreshLoginState, type ProjectId } from "@/shared/contracts/operations";
 import { isFullAuthority, type CredentialRef, type CurrentAuthority } from "./authentication-context";
+import { sameSession, type CoordinationSessionRef } from "./coordination-binding";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import type { IntentOrigin, OperationRequirement, PredicateName, Requirement, ResolvedResource, ResolvedResources, StoredPrincipal } from "./requirements";
 import { isSlotName, predicatesOf, requiredSlots } from "./requirements";
@@ -202,6 +203,15 @@ function sameProjects(requirement: Requirement, resources: ResolvedResources): b
   return projects.size === 1 && [...projects].every(projectId => projectId === null || isProjectId(projectId));
 }
 
+/**
+ * Whether the caller's session is exactly `owner`: ID, session generation and
+ * the complete binding. A caller without a session owns nothing, and no
+ * missing owner is ever matched.
+ */
+function heldBy(session: CoordinationSessionRef | null, owner: CoordinationSessionRef | null): boolean {
+  return session !== null && owner !== null && sameSession(session, owner);
+}
+
 function predicateHolds(name: PredicateName, authority: CurrentAuthority, resource: ResolvedResource): Denial | null {
   const session = authority.coordinationSession;
   const relation = resource.relation;
@@ -210,9 +220,7 @@ function predicateHolds(name: PredicateName, authority: CurrentAuthority, resour
       // Owner decision 42019833: no claim, anyone holding the permission; a claim, only its holder. Full authority is not exempt.
       if (relation?.kind !== "claim") return deny("forbidden", "relation_unavailable");
       if (!relation.holder) return null;
-      if (!session || session.id !== relation.holder.id || session.generation !== relation.holder.generation
-        || session.credentialId !== relation.holder.credentialId) return deny("claim_held", "claim_held_by_another_session");
-      return null;
+      return heldBy(session, relation.holder) ? null : deny("claim_held", "claim_held_by_another_session");
     }
     case "schedule_owner":
       // The ownership itself is decided by masking; only the relation's presence is left to check.
@@ -229,24 +237,20 @@ function predicateHolds(name: PredicateName, authority: CurrentAuthority, resour
     case "claim_holder": {
       if (relation?.kind !== "claim") return deny("forbidden", "relation_unavailable");
       if (!relation.holder) return deny("conflict", "claim_not_held");
-      if (!session || session.id !== relation.holder.id || session.generation !== relation.holder.generation
-        || session.credentialId !== relation.holder.credentialId) return deny("claim_held", "claim_held_by_another_session");
-      return null;
+      return heldBy(session, relation.holder) ? null : deny("claim_held", "claim_held_by_another_session");
     }
     case "run_originating_session": {
       // Cancel from the originating session only. This is NOT the I1 original-intent lookup.
       if (relation?.kind !== "test_run") return deny("forbidden", "relation_unavailable");
-      if (!relation.origin || !session || session.id !== relation.origin.sessionId || session.credentialId !== relation.origin.credentialId) {
-        return deny("forbidden", "not_originating_session");
-      }
-      return null;
+      return heldBy(session, relation.origin) ? null : deny("forbidden", "not_originating_session");
     }
     case "worker_assignment": {
       if (relation?.kind !== "worker_attempt") return deny("forbidden", "relation_unavailable");
       const assignee = relation.assignee;
-      if (!assignee || !session || session.id !== assignee.sessionId) return deny("forbidden", "not_assigned");
-      if (authority.actor.kind === "agent" && assignee.accountId !== authority.actor.accountId) return deny("forbidden", "not_assigned");
+      if (!assignee || !heldBy(session, assignee.session)) return deny("forbidden", "not_assigned");
+      // The account must match too: an agent only its own account's assignment, full authority only an unowned one, a human never.
       if (authority.actor.kind === "human") return deny("forbidden", "not_assigned");
+      if (authority.actor.kind === "agent" ? assignee.accountId !== authority.actor.accountId : assignee.accountId !== null) return deny("forbidden", "not_assigned");
       return null;
     }
   }

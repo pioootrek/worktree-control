@@ -1,5 +1,6 @@
 import { authenticationModes, listenerKinds, type AccountId, type AuthenticationMode, type ListenerKind } from "@/shared/contracts/operations";
 import { pathActorKind, resolveAcceptance, type AcceptedPath, type PresentedCredentials } from "./acceptance";
+import { copySession, sameSession, type CoordinationSessionRef } from "./coordination-binding";
 import { OperationError } from "./errors";
 import { absorb, holds, isThenable } from "./synchronous";
 
@@ -16,8 +17,7 @@ export type Actor =
  */
 export interface ProviderEvidence { readonly authenticatedAt: number }
 
-/** Server-issued coordination session (MCP session, bounded browser or CLI session). Never caller-supplied. */
-export interface CoordinationSessionRef { readonly id: string; readonly generation: number; readonly credentialId: string }
+export type { CoordinationBinding, CoordinationSessionRef, CredentialBindingPath } from "./coordination-binding";
 
 /** Identity and generation of the credential a context was minted from. */
 export interface CredentialIdentity { readonly path: AcceptedPath; readonly credentialId: string; readonly generation: number }
@@ -178,15 +178,6 @@ function copyActor(value: unknown): Actor | null {
   return null;
 }
 
-function copySession(value: unknown): CoordinationSessionRef | null | undefined {
-  if (value === null) return null;
-  if (typeof value !== "object" || value === undefined) return undefined;
-  const source = value as Record<string, unknown>;
-  const id = source.id, generation = source.generation, credentialId = source.credentialId;
-  if (!isString(id) || !isGeneration(generation) || !isString(credentialId)) return undefined;
-  return Object.freeze({ id, generation, credentialId });
-}
-
 function copyEvidence(value: unknown): ProviderEvidence | null | undefined {
   if (value === null) return null;
   if (typeof value !== "object" || value === undefined) return undefined;
@@ -226,8 +217,9 @@ function copyVerification(path: AcceptedPath, value: VerifiedCredential | null):
   if (!identity || !actor || evidence === undefined || session === undefined) return null;
   if (identity.path !== path || actor.kind !== pathActorKind[path]) return null;
   if (path !== "provider_session" && evidence !== null) return null;
-  // A coordination session is bound to the credential that opened it.
-  if (session && session.credentialId !== identity.credentialId) return null;
+  // A verified credential's session is bound to exactly this credential: its path, ID and generation.
+  // A local-operator binding never comes from a credential verifier.
+  if (session && !boundTo(session, identity)) return null;
   return { identity, actor, evidence, session };
 }
 
@@ -242,17 +234,20 @@ function sameIdentity(left: CredentialIdentity, right: CredentialIdentity): bool
   return left.path === right.path && left.credentialId === right.credentialId && left.generation === right.generation;
 }
 
-function sameSession(left: CoordinationSessionRef | null, right: CoordinationSessionRef | null): boolean {
-  if (!left || !right) return left === right;
-  return left.id === right.id && left.generation === right.generation && left.credentialId === right.credentialId;
+function boundTo(session: CoordinationSessionRef, identity: CredentialIdentity): boolean {
+  const binding = session.binding;
+  return binding.kind === "credential" && binding.path === identity.path
+    && binding.credentialId === identity.credentialId && binding.generation === identity.generation;
 }
 
 function authority(actor: Actor, mode: AuthenticationMode, listener: ListenerKind, evidence: ProviderEvidence | null, session: CoordinationSessionRef | null): CurrentAuthority {
   // Fresh frozen copies on every call: a caller mutating or retaining one result affects nothing else.
+  const coordinationSession = copySession(session);
+  if (coordinationSession === undefined) throw unauthenticated("coordination_session_changed");
   return Object.freeze({
     actor: copyActor(actor)!, mode, listener,
     evidence: evidence ? Object.freeze({ authenticatedAt: evidence.authenticatedAt }) : null,
-    coordinationSession: session ? Object.freeze({ id: session.id, generation: session.generation, credentialId: session.credentialId }) : null,
+    coordinationSession,
   });
 }
 

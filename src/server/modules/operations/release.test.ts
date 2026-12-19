@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectId } from "@/shared/contracts/operations";
+import type { Actor, CoordinationSessionRef, CurrentAuthority } from "./authentication-context";
+import { effectivePermissions } from "./grants";
 import type { ReadOperation } from "./operation";
-import { createWorld, P } from "./operations-fixture";
-import { canonicalJson, pick, releaseError, releaseValue, serializeRelease, MAX_RELEASE_DEPTH, MAX_RELEASE_NODES, type Page } from "./release";
+import { createWorld, credentialSession, InMemoryGrants, localOperatorSession, P } from "./operations-fixture";
+import { canonicalJson, createReleaseContext, pick, releaseError, releaseValue, serializeRelease, MAX_RELEASE_DEPTH, MAX_RELEASE_NODES, type Page } from "./release";
 import { allOf, collection } from "./requirements";
 import { OperationRunner, type RunResult } from "./runner";
 
@@ -84,6 +86,46 @@ describe("collection release", () => {
     for (const id of ["a", "b", "c"].map(P)) world.resolver.addProject(id);
     const result = await new OperationRunner(world.runtime()).run(listFixture, world.installation().context, { limit: 10 });
     expect(result).toMatchObject({ ok: true, value: { items: [{ projectId: "a" }, { projectId: "b" }, { projectId: "c" }], nextCursor: null } });
+  });
+});
+
+describe("own-session projection", () => {
+  const release = (actor: Actor, session: CoordinationSessionRef | null) => {
+    const authority: CurrentAuthority = { actor, mode: "better-auth", listener: "api", evidence: null, coordinationSession: session };
+    return createReleaseContext(authority, effectivePermissions(actor, new InMemoryGrants()), Object.freeze(Object.create(null)));
+  };
+
+  it("owns only the caller's exact session: ID, generation and complete credential binding", () => {
+    const mine = credentialSession("s-1", "installation_token", "c-1");
+    const context = release({ kind: "installation" }, mine);
+    expect(context.ownsSession(credentialSession("s-1", "installation_token", "c-1"))).toBe(true);
+    for (const other of [
+      credentialSession("s-2", "installation_token", "c-1"),
+      credentialSession("s-1", "installation_token", "c-1", { generation: 2 }),
+      credentialSession("s-1", "installation_token", "c-1", { credentialGeneration: 2 }),
+      credentialSession("s-1", "installation_token", "c-2"),
+      credentialSession("s-1", "anonymous_installation", "c-1"),
+      localOperatorSession("s-1"),
+      null,
+    ]) expect(context.ownsSession(other)).toBe(false);
+    // The legacy shape is no session at all, even under the caller's IDs.
+    expect(context.ownsSession({ id: "s-1", generation: 1, credentialId: "c-1" } as never)).toBe(false);
+    // A caller without a session owns nothing, not even a missing session.
+    expect(release({ kind: "installation" }, null).ownsSession(null)).toBe(false);
+  });
+
+  it("gives the online unix operator its own local-operator session only", () => {
+    const context = release({ kind: "operator", via: "unix" }, localOperatorSession("s-unix"));
+    expect(context.ownsSession(localOperatorSession("s-unix"))).toBe(true);
+    for (const other of [
+      localOperatorSession("s-unix-2"),
+      localOperatorSession("s-unix", { generation: 2 }),
+      localOperatorSession("s-unix", { installationId: "b".repeat(64) }),
+      localOperatorSession("s-unix", { mode: "open" }),
+      localOperatorSession("s-unix", { policyGeneration: 1 }),
+      credentialSession("s-unix", "installation_token", "c-1"),
+      { ...localOperatorSession("s-unix"), binding: { ...localOperatorSession("s-unix").binding, installationId: "A".repeat(64) } },
+    ]) expect(context.ownsSession(other)).toBe(false);
   });
 });
 

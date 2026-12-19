@@ -1,4 +1,5 @@
 import type { AccountId, ProjectId } from "@/shared/contracts/operations";
+import { copySession, sameSession } from "./coordination-binding";
 import { OperationError } from "./errors";
 import {
   isSlotName, resourceKinds,
@@ -19,13 +20,6 @@ export interface ResourceResolver {
 }
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
-
-function copySession(value: unknown): { id: string; generation: number; credentialId: string } | null | undefined {
-  if (value === null) return null;
-  if (typeof value !== "object" || value === undefined) return undefined;
-  const { id, generation, credentialId } = value as Record<string, unknown>;
-  return isText(id) && Number.isSafeInteger(generation) && isText(credentialId) ? Object.freeze({ id, generation: generation as number, credentialId }) : undefined;
-}
 
 /** Deep, frozen copy of a stored principal; `undefined` when malformed. Reads own data properties only. */
 export function copyPrincipal(value: unknown): StoredPrincipal | undefined {
@@ -69,17 +63,21 @@ export function copyRelation(value: unknown): ResourceRelation | null | undefine
       return holder === undefined ? undefined : Object.freeze({ kind: "claim", holder });
     }
     case "test_run": {
-      if (source.origin === null) return Object.freeze({ kind: "test_run", origin: null });
-      if (typeof source.origin !== "object" || source.origin === undefined) return undefined;
-      const { sessionId, credentialId } = source.origin as Record<string, unknown>;
-      return isText(sessionId) && isText(credentialId) ? Object.freeze({ kind: "test_run", origin: Object.freeze({ sessionId, credentialId }) }) : undefined;
+      // A complete session reference or an explicit `null`; the legacy `{ sessionId, credentialId }` origin is malformed.
+      const origin = copySession(source.origin);
+      return origin === undefined ? undefined : Object.freeze({ kind: "test_run", origin });
     }
     case "worker_attempt": {
       if (source.assignee === null) return Object.freeze({ kind: "worker_attempt", assignee: null });
       if (typeof source.assignee !== "object" || source.assignee === undefined) return undefined;
-      const { accountId, sessionId } = source.assignee as Record<string, unknown>;
-      if (!(accountId === null || isText(accountId)) || !isText(sessionId)) return undefined;
-      return Object.freeze({ kind: "worker_attempt", assignee: Object.freeze({ accountId: accountId as AccountId | null, sessionId }) });
+      const assignee = source.assignee as object;
+      // Exactly `{ accountId, session }`: the legacy `{ accountId, sessionId }` assignee, or one with both, is malformed.
+      const keys = Reflect.ownKeys(assignee);
+      if (keys.length !== 2 || !keys.includes("accountId") || !keys.includes("session")) return undefined;
+      const accountId = own(assignee, "accountId");
+      const session = copySession(own(assignee, "session"));
+      if (!(accountId === null || isText(accountId)) || !session) return undefined;
+      return Object.freeze({ kind: "worker_attempt", assignee: Object.freeze({ accountId: accountId as AccountId | null, session }) });
     }
     case "schedule": {
       const owner = copyPrincipal(source.owner);
@@ -264,17 +262,11 @@ export function sameRelation(left: ResourceRelation | null, right: ResourceRelat
   if (left === null || right === null) return left === right;
   if (left.kind !== right.kind) return false;
   switch (left.kind) {
-    case "claim": {
-      const a = left.holder, b = (right as RelationOf<"claim">).holder;
-      return !a || !b ? a === b : a.id === b.id && a.generation === b.generation && a.credentialId === b.credentialId;
-    }
-    case "test_run": {
-      const a = left.origin, b = (right as RelationOf<"test_run">).origin;
-      return !a || !b ? a === b : a.sessionId === b.sessionId && a.credentialId === b.credentialId;
-    }
+    case "claim": return sameSession(left.holder, (right as RelationOf<"claim">).holder);
+    case "test_run": return sameSession(left.origin, (right as RelationOf<"test_run">).origin);
     case "worker_attempt": {
       const a = left.assignee, b = (right as RelationOf<"worker_attempt">).assignee;
-      return !a || !b ? a === b : a.accountId === b.accountId && a.sessionId === b.sessionId;
+      return !a || !b ? a === b : a.accountId === b.accountId && sameSession(a.session, b.session);
     }
     case "schedule": return samePrincipal(left.owner, (right as RelationOf<"schedule">).owner);
     case "remote_request": return samePrincipal(left.submitter, (right as RelationOf<"remote_request">).submitter);
