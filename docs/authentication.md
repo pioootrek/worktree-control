@@ -453,9 +453,17 @@ In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
 Save your work before signing out, following a new sign-in link or switching
 modes. A new session cannot resume the previous session's drafts, including
-drafts created before the dashboard began tracking their session. The
-dashboard also discards unfinished repository and system settings forms
-when the session ends.
+drafts created before the dashboard began tracking their session. If the
+controller requires sign-in when you reload an open dashboard, the 401
+ends that draft session. A temporary connection failure preserves it.
+
+When the installation session ends, the dashboard closes its dialogs,
+discards unsent form edits and forgets the separate credentials for
+Knowledge and user backup schedules. Enter the schedule credential again
+to reconnect. A submitted backup or schedule request can outlive the
+session. The tab keeps its retry information so you can check the outcome
+and retry with the same request key after reconnecting with the same
+credential. Close the tab to discard its session storage.
 
 In the account dashboard, the **Projects** tab lists projects where your
 role grants `project:read`. A project can appear before anyone attaches
