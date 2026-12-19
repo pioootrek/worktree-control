@@ -11,7 +11,7 @@ import { AuthenticationService } from "@/server/modules/authentication";
 import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
-import { revokeSeededToken, seedAgentWithToken, seedScopedRuntimeAgent } from "./account-seeds";
+import { revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject, seedScopedRuntimeAgent } from "./account-seeds";
 
 afterEach(cleanupStrictRoots);
 /** Manual session timers only: real gate deadlines and real SQLite remain untouched. */
@@ -61,6 +61,26 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   const close = async () => { await session.transport.close(); await client.close(); await session.server.close(); admitted.session.markClosed(); };
   return { client, clock, diagnostic, actor, project, session, processes, close, runtime, service, authentication };
 }
+/**
+ * One Knowledge project the agent may read and one it may not, written before
+ * the provider holds admission. knowledge_projects is a retained legacy read
+ * that authenticates the credential again and lists only granted projects, so
+ * it replaces get_identity, which left /mcp in D3-1e, as the probe of current
+ * authority after a provider wait.
+ */
+async function knowledgeScope(f: StrictProof, principalId: string) {
+  return f.run(() => {
+    const granted = seedKnowledgeProject(f.store, "Granted strict project"), hidden = seedKnowledgeProject(f.store, "Hidden strict project");
+    seedAgentKnowledgeGrant(f.store, principalId, granted.id, ["knowledge:read"]);
+    return { granted, hidden };
+  });
+}
+/** The single JSON text part of a tool result. */
+function resultText(result: unknown): string {
+  const content = (result as { content?: unknown }).content as Array<{ type?: unknown; text?: unknown }> | undefined;
+  expect(content).toHaveLength(1); expect(content![0]!.type).toBe("text"); expect(typeof content![0]!.text).toBe("string");
+  return content![0]!.text as string;
+}
 
 describe("strict in-memory MCP protocol admission", () => {
   it("does not revive a lease that expires while automatic renewal and a runtime call wait for admission", async () => {
@@ -109,30 +129,36 @@ describe("strict in-memory MCP protocol admission", () => {
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
-  it.each(["commit", "rollback"] as const)("waits for provider %s and reads current identity after release", async outcome => {
+  it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
+    const scope = await knowledgeScope(f, mcp.actor.principalId);
     const hold = pauseProvisioning(f, faults, outcome);
     try {
       await hold.paused; let settled = false;
-      const pending = mcp.client.callTool({ name: "get_identity", arguments: {} }).finally(() => { settled = true; });
+      const pending = mcp.client.callTool({ name: "knowledge_projects", arguments: {} }).finally(() => { settled = true; });
       await sleep(20); expect(settled).toBe(false);
-      hold.resume(); await hold.pending;
+      hold.resume(); expect(await hold.pending).toBe(outcome === "commit" ? "committed" : "provider_failed");
       const result = await pending;
       expect(result.isError).not.toBe(true);
-      expect(JSON.stringify(result)).toContain(mcp.actor.principalId);
+      const page = JSON.parse(resultText(result)) as { items: Array<{ id: string; writable: boolean }> };
+      expect(page.items.map(item => ({ id: item.id, writable: item.writable }))).toEqual([{ id: scope.granted.id, writable: false }]);
+      expect(JSON.stringify(result)).not.toContain(scope.hidden.id);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
-  it("rejects a queued call after credential revocation, without exposing cached identity", async () => {
+  it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
+    const scope = await knowledgeScope(f, mcp.actor.principalId);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
       const revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
-      const pending = mcp.client.callTool({ name: "get_identity", arguments: {} });
+      const pending = mcp.client.callTool({ name: "knowledge_projects", arguments: {} });
       hold.resume(); await hold.pending; await revoke;
       const result = await pending;
-      expect(result.isError).toBe(true); expect(JSON.stringify(result)).not.toContain(mcp.actor.principalId);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(resultText(result))).toEqual({ code: "invalid_credential", error: "Knowledge access denied." });
+      for (const value of [mcp.actor.principalId, mcp.actor.credentialId, scope.granted.id, scope.granted.name, scope.hidden.id]) expect(JSON.stringify(result)).not.toContain(value);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
