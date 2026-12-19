@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KnowledgeTaskCounts, KnowledgeTaskPage, KnowledgeFilters, KnowledgeRelationView, KnowledgePage, KnowledgeProjectSummary, KnowledgeReplyPage, KnowledgeTask, KnowledgeTaskSummary, KnowledgeThread, KnowledgeThreadSummary } from "@/shared/contracts/knowledge";
-import { isKnowledgeAccessError, knowledgeIdentity, knowledgeRequest, type KnowledgeIdentity, type KnowledgeCredential } from "./knowledge-client";
+import { isKnowledgeAccessError, knowledgeIdentity, knowledgeRequest, type KnowledgeAccess, type KnowledgeIdentity, type KnowledgeCredential } from "./knowledge-client";
 
 export type KnowledgeTab = "backlog" | "discussions" | "memory";
 export interface KnowledgeSelection { projectId: string; tab: KnowledgeTab; recordId: string; replyId?: string }
 const emptyPage = <T,>(): KnowledgePage<T> => ({ items: [], nextOffset: null });
+/** Keep the current object when nothing changed, so reads keyed on the identity do not repeat. */
+const sameIdentity = (current: KnowledgeIdentity | null, next: KnowledgeIdentity) => current !== null && current.principal.id === next.principal.id
+  && current.principal.kind === next.principal.kind && current.installationAuthority === next.installationAuthority;
 
-export function useKnowledge(token: KnowledgeCredential, change: { version: number; projectIds: string[] }) {
+export function useKnowledge(token: KnowledgeCredential, change: { version: number; projectIds: string[] }, access: KnowledgeAccess) {
   const [identity, setIdentity] = useState<KnowledgeIdentity | null>(null);
   const [project, setProject] = useState<KnowledgeProjectSummary | null>(null);
   const [projects, setProjects] = useState(emptyPage<KnowledgeProjectSummary>);
@@ -86,11 +89,11 @@ export function useKnowledge(token: KnowledgeCredential, change: { version: numb
     if (!token || !ready) return;
     const abort = new AbortController();
     void Promise.all([
-      knowledgeIdentity(token, abort.signal),
+      knowledgeIdentity(token, access, abort.signal),
       knowledgeRequest<KnowledgePage<KnowledgeProjectSummary>>(token, "projects", { offset: projectOffset }, abort.signal),
     ]).then(([who, page]) => {
       if (abort.signal.aborted) return;
-      setIdentity(current => current?.principal.id === who.principal.id ? current : who); setProjects(page); setSessionError(false); setDiscoveryError(false);
+      setIdentity(current => sameIdentity(current, who) ? current : who); setProjects(page); setSessionError(false); setDiscoveryError(false);
       if (!selectionRef.current.projectId && page.items[0]) {
         const projectId = page.items[0].id;
         changeSelection({ ...selectionRef.current, projectId });
@@ -103,7 +106,7 @@ export function useKnowledge(token: KnowledgeCredential, change: { version: numb
       } else setDiscoveryError(true);
     });
     return () => abort.abort();
-  }, [token, ready, projectOffset, revision, changeSelection]);
+  }, [token, access, ready, projectOffset, revision, changeSelection]);
 
   useEffect(() => {
     if (!token || !identity || !selection.projectId) return;
