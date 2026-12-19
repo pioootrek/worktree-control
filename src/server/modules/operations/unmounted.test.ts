@@ -92,6 +92,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": "D3-1d human account administration proof reads account enroll and recover refusals by the shared contract's PublicOperationError type; not a production importer",
   "src/features/projects/project-reads-client.ts": "D3-1e browser project reads client validates session.describe and project list, status and worktrees requests and replies against the shared contract only; never the module or a server path",
   "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": "D3-1e provider proof drives the project reads on the mounted operations surface through the test-only boundary driver and its cookie assertions; not a production importer",
+  "tests/ui/dashboard-fixture.ts": "test-only full installation session description fixture",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -124,6 +125,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": ["src/shared/contracts/operations.ts"],
   "src/features/projects/project-reads-client.ts": ["src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": ["src/server/modules/operations/http-boundary-driver.ts"],
+  "tests/ui/dashboard-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
