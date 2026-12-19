@@ -9,6 +9,7 @@ import { accountGrantsViolation } from "./account-grants-migration";
 import { operatorPrincipalViolation } from "./operator-principal-migration";
 import { ownerContinuityViolation } from "./owner-continuity-migration";
 import { roleRevisionViolation } from "./role-revision-migration";
+import { coordinationSessionViolation } from "./coordination-session-migration";
 
 /** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
 const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
@@ -85,6 +86,13 @@ export function validateDatabase(database: Database.Database, version: number): 
   // Nothing is written or repaired here.
   if (version >= 58) {
     const rule = roleRevisionViolation(database);
+    if (rule) fail(rule);
+  }
+  // Step 59: every coordination session has its shape (binding and deadlines included) and the
+  // table holds at most its physical capacity (see coordination-session-migration.ts). Expired
+  // and closed rows are ordinary. Nothing is deleted or repaired here.
+  if (version >= 59) {
+    const rule = coordinationSessionViolation(database);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (

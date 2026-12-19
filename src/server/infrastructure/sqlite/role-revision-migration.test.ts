@@ -105,12 +105,13 @@ const formerCheck = (database: Database.Database, expression: string, parameters
   database.prepare(`SELECT typeof(v)='text' AND length(CAST(v AS BLOB))=32 AND NOT v GLOB '*[^0-9a-f]*' FROM (SELECT ${expression} AS v)`).pluck().get(...parameters);
 
 describe("schema step 58: role-set revisions", () => {
-  it("is the supported version, with its name, checksum, structural step and the explicit upgrade target", () => {
+  it("is an explicit target below the supported 59, with its name, checksum, structural step and the explicit upgrade target", () => {
     expect(ROLE_REVISION_VERSION).toBe(58);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(58);
-    expect(schemaTarget()).toBe(58);
-    expect(upgradeTarget()).toBe(58);
-    expect(() => schemaTarget(59)).toThrow("Unsupported schema target.");
+    // Step 59 is the supported version; it is pinned in coordination-session-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(59);
+    expect(schemaTarget(58)).toBe(58);
+    expect(upgradeTarget(58)).toBe(58);
+    expect(() => schemaTarget(60)).toThrow("Unsupported schema target.");
     expect(roleRevisionMigration.name).toBe("role-set-revisions");
     expect(roleRevisionChecksum).toBe(createHash("sha256").update(`58\0role-set-revisions\0${roleRevisionMigration.sql}`).digest("hex"));
     expect(structuralSteps(57, 58)).toEqual([{ version: 58, name: roleRevisionMigration.name, checksum: roleRevisionChecksum }]);
@@ -122,8 +123,8 @@ describe("schema step 58: role-set revisions", () => {
 
   it("fences its table from the start, adds its guards and grant triggers as the step's own and changes no trigger below 58", () => {
     expect(ROLE_REVISION_SECURITY_TABLES).toEqual(["role_revisions"]);
-    expect(SECURITY_COVERAGE.at(-1)).toEqual({ version: 58, tables: ROLE_REVISION_SECURITY_TABLES, triggers: roleRevisionFenceTriggers });
-    expect(STEP_TRIGGERS.at(-1)).toEqual({ version: 58, triggers: roleRevisionTriggers });
+    expect(SECURITY_COVERAGE.find(step => step.version === 58)).toEqual({ version: 58, tables: ROLE_REVISION_SECURITY_TABLES, triggers: roleRevisionFenceTriggers });
+    expect(STEP_TRIGGERS.find(step => step.version === 58)).toEqual({ version: 58, triggers: roleRevisionTriggers });
     expect(roleRevisionFenceTriggers.map(trigger => trigger.name)).toEqual(["security_role_revisions_insert", "security_role_revisions_update", "security_role_revisions_delete"]);
     expect(securityTriggersAt(58)).toEqual([...securityTriggersAt(57), ...roleRevisionFenceTriggers]);
     const at58 = schemaTriggersAt(58);
@@ -383,13 +384,13 @@ describe("schema step 58: role-set revisions", () => {
   it("migrates the released schema 49 (pending marker) and a fresh 57 to an empty, valid table", () => {
     const released = schemaAt49(unmanagedFixtureDatabase(":memory:"));
     databases.push(released);
-    initializeSchema(released, false, current => { inspectSchema(current); });
+    initializeSchema(released, false, current => { inspectSchema(current, 58); }, { target: 58 });
     expect(inspectSchema(released)).toEqual({ version: 58, fresh: false });
     expect(rows(released)).toEqual([]);
     expect(triggers(released)).toEqual(new Map(schemaTriggersAt(58).map(trigger => [trigger.name, trigger.sql])));
     expect(released.prepare("SELECT state FROM upgrade_marker").pluck().get()).toBe("pending");
     const fresh57 = at(57);
-    initializeSchema(fresh57, false, current => { inspectSchema(current); });
+    initializeSchema(fresh57, false, current => { inspectSchema(current, 58); }, { target: 58 });
     expect(inspectSchema(fresh57)).toEqual({ version: 58, fresh: false });
     expect(rows(fresh57)).toEqual([]);
   });
