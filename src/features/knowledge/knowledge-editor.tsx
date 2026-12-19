@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFailure, KnowledgeTask, KnowledgeTaskPriority, KnowledgeTaskStatus, KnowledgeThread } from "@/shared/contracts/knowledge";
-import { KnowledgeClientError, knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
+import { KnowledgeClientError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
 
 function retryKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -17,8 +18,8 @@ export const fieldClass = "w-full rounded-lg border border-input bg-background p
 export type EditorMode = "thread" | "task" | "reply" | "from_thread" | "edit";
 interface Draft { title: string; body: string; priority: KnowledgeTaskPriority; status: KnowledgeTaskStatus; expectedRevision: number; idempotencyKey: string; error: KnowledgeFailure | null }
 
-export function KnowledgeEditor({ token, principalId, projectId, mode, record, onSaved, onCancel, onConflict }: {
-  token: KnowledgeCredential; principalId: string; projectId: string; mode: EditorMode;
+export function KnowledgeEditor({ token, access, principalId, projectId, mode, record, onSaved, onCancel, onConflict }: {
+  token: KnowledgeCredential; access: KnowledgeAccess; principalId: string; projectId: string; mode: EditorMode;
   record?: KnowledgeTask | KnowledgeThread;
   onSaved: (recordId?: string, tab?: "backlog" | "discussions") => void;
   onCancel: () => void; onConflict: () => void;
@@ -28,11 +29,17 @@ export function KnowledgeEditor({ token, principalId, projectId, mode, record, o
   const storageKey = `knowledge:draft:${principalId}:${projectId}:${mode}:${record?.id ?? "new"}`;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
+  const storeRef = useRef<KnowledgeDraftStore | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => {
+    // Installation drafts belong to one dashboard session; account drafts keep their principal key.
+    const store = openKnowledgeDraftStore(access, storageKey, ["record", principalId, projectId, mode, record?.id ?? "new"]);
+    storeRef.current = store;
     const timer = setTimeout(() => {
       const initial: Draft = { title: record?.title ?? "", body: record ? ("description" in record ? record.description : mode === "from_thread" ? record.body : "") : "", priority: record && "priority" in record ? record.priority : "later", status: record && "status" in record ? record.status : "open", expectedRevision: record?.revision ?? 1, idempotencyKey: retryKey(), error: null };
       try {
-        const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as Draft | null;
+        const stored = store.read() as Draft | null;
         if (stored && typeof stored.title === "string" && typeof stored.body === "string" && typeof stored.idempotencyKey === "string" && Number.isInteger(stored.expectedRevision)) setDraft(stored);
         else setDraft(initial);
       } catch { setDraft(initial); }
@@ -40,15 +47,19 @@ export function KnowledgeEditor({ token, principalId, projectId, mode, record, o
     return () => clearTimeout(timer);
     // Only a different editor identity initializes the draft. Live records do not replace local edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storageKey]);
+  }, [access, storageKey]);
 
   const persist = (value: Draft) => {
     setDraft(value);
-    try { sessionStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* In-memory draft remains usable when storage is full. */ }
+    storeRef.current?.write(value);
   };
   if (!draft) return <p role="status">{t("knowledge.loading")}</p>;
   const edit = (patch: Partial<Draft>) => persist({ ...draft, ...patch });
   const submit = async () => {
+    const store = storeRef.current;
+    if (!store) return;
+    // A result reaches this editor and the dashboard only while both still belong to the session that sent it.
+    const current = () => mountedRef.current && storeRef.current === store && store.live();
     persist(draft);
     setBusy(true);
     try {
@@ -62,13 +73,15 @@ export function KnowledgeEditor({ token, principalId, projectId, mode, record, o
         else if (mode === "from_thread") result = await knowledgeRequest(token, "task_from_thread", { ...task, threadId: record!.id });
         else result = await knowledgeRequest(token, "create_task", task);
       }
-      sessionStorage.removeItem(storageKey);
+      store.discard(draft.idempotencyKey);
+      if (!current()) return;
       onSaved(mode === "reply" ? record!.id : result.value.task?.id ?? result.value.id, mode === "reply" || mode === "thread" ? "discussions" : "backlog");
     } catch (error) {
+      if (!current()) return;
       const failure = error instanceof KnowledgeClientError ? error.failure : { code: "network_error", error: "Network error" };
       persist({ ...draft, error: failure });
       if (failure.code === "revision_conflict") onConflict();
-    } finally { setBusy(false); }
+    } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
   const conflict = draft.error?.code === "revision_conflict";
   return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>

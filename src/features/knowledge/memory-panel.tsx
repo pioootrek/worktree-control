@@ -11,7 +11,7 @@ import { useI18n } from "@/i18n/provider";
 import { knowledgeSourceHref as sourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeMemory, KnowledgeSearchHit } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgePage, KnowledgeInput, KnowledgeOperation } from "@/shared/contracts/knowledge";
-import { knowledgeRequest, KnowledgeClientError, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, KnowledgeClientError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import { MemoryEditor, knowledgeRetryKey } from "./memory-editor";
 import { fieldClass } from "./knowledge-editor";
 import type { KnowledgeTab } from "./use-knowledge";
@@ -22,6 +22,8 @@ export { knowledgeSourceHref as sourceHref } from "@/shared/contracts/knowledge-
 
 type MemoryPanelProps = {
   token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; writable: boolean; approvable: boolean; changeVersion: number;
+  /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
+  access: KnowledgeAccess;
   /** Token-only attachment routes are hidden when the session cannot authorize them (account mode). */
   attachments?: boolean;
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
@@ -58,7 +60,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
   return <MemoryPanelContent key={props.recordId} {...props} onSelect={(tab, id, replyId, fromSearch) => { setReaderExpanded(false); props.onSelect(tab, id, replyId, fromSearch); }} search={search} setSearch={setSearch} filtersOpen={filtersOpen} setFiltersOpen={setFiltersOpen} readerExpanded={readerExpanded} setReaderExpanded={setReaderExpanded} listScrollRef={listScrollRef} returnFocusIdRef={returnFocusIdRef} />;
 }
 
-function MemoryPanelContent({ token, principalId, projectId, recordId, writable, approvable, attachments = true, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
+function MemoryPanelContent({ token, access, principalId, projectId, recordId, writable, approvable, attachments = true, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
   search: MemorySearchState; setSearch: (value: MemorySearchState) => void;
   filtersOpen: boolean; setFiltersOpen: (value: boolean) => void; readerExpanded: boolean; setReaderExpanded: (value: boolean) => void;
   listScrollRef: React.RefObject<number>; returnFocusIdRef: React.RefObject<string>;
@@ -160,7 +162,7 @@ function MemoryPanelContent({ token, principalId, projectId, recordId, writable,
     <Dialog open={Boolean(editor)} onOpenChange={open => { if (!open) setEditor(null); }}>
       {editor && (editor === "new" || record) && <DialogContent className="sm:max-w-2xl" aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (focusReaderAfterSaveRef.current) { focusReaderAfterSaveRef.current = false; requestAnimationFrame(() => (document.querySelector<HTMLElement>("[data-memory-detail] h3") ?? document.querySelector<HTMLElement>("[data-memory-detail]"))?.focus()); return; } const trigger = editorTriggerRef.current; (trigger?.isConnected && trigger.getClientRects().length ? trigger : readerRef.current?.querySelector<HTMLElement>("h3") ?? document.getElementById("memory-query"))?.focus(); }}>
         <DialogTitle className="sr-only">{t(editor === "new" ? "knowledge.addMemory" : "knowledge.editMemory")}</DialogTitle>
-        <MemoryEditor key={`${projectId}:${editor === "new" ? "new" : recordId}`} token={token} principalId={principalId} projectId={projectId} record={editor === "edit" ? record! : undefined} onClose={() => setEditor(null)} onConflict={() => setVersion(v => v + 1)} onSaved={id => { focusReaderAfterSaveRef.current = true; setEditor(null); setVersion(v => v + 1); onSelect("memory", id); }} />
+        <MemoryEditor key={`${projectId}:${editor === "new" ? "new" : recordId}`} token={token} access={access} principalId={principalId} projectId={projectId} record={editor === "edit" ? record! : undefined} onClose={() => setEditor(null)} onConflict={() => setVersion(v => v + 1)} onSaved={id => { focusReaderAfterSaveRef.current = true; setEditor(null); setVersion(v => v + 1); onSelect("memory", id); }} />
       </DialogContent>}
     </Dialog>
     <div className={`grid min-w-0 flex-1 grid-cols-1 rounded-xl border border-border bg-card/30 lg:min-h-0 lg:overflow-hidden ${recordId && !readerExpanded ? "lg:grid-cols-[minmax(320px,360px)_minmax(0,1fr)]" : ""}`} data-memory-layout>
