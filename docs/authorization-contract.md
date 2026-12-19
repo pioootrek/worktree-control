@@ -399,8 +399,11 @@ also require the recorded account. Original-intent lookup still needs the
 original credential.
 
 The first successful `coordination.open` release carries the secret once.
-A completed keyed replay supplies the identifier alone. Another binding
-cannot recover the original receipt. A caller that lost the first answer
+A completed keyed replay supplies the identifier alone. The key stays in
+the ordinary principal namespace. The fingerprint also covers the verified
+actor, original binding, issuing listener, installation, active mode and
+policy generation. A different binding using the same key in that namespace
+gets an idempotency conflict. A caller that lost the first answer
 can open an independent session with a new key. The first session expires
 under its own deadlines and keeps any ownership it already acquired.
 
@@ -2468,8 +2471,10 @@ serializer's canonical copy. The canonical text of that copy is JSON with
 object keys sorted by code unit, where `-0` is `0`. Key order therefore never
 matters, and a `Date` is never equal to its string. The stored fingerprint is
 a keyed digest of the operation ID and that text, `hmac-sha256:v1:<hex>`
-(`29cf8fa5` delta 7). The text itself is never stored, and the same input
-under another key never matches. A key on any other operation is
+(`29cf8fa5` delta 7). [Coordination open](#coordination-authority-d1c-1)
+also binds this digest to the server's admission facts. The text itself is
+never stored, and the same input under another key never matches.
+A key on any operation without retention is
 `invalid_request`/`idempotency_not_supported`. Without a store it is
 `unavailable`/`idempotency_unavailable`. Reads and streams never take a key.
 
