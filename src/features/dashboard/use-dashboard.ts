@@ -46,6 +46,22 @@ const isRegistryRefusal = (cause: unknown): cause is ProjectReadError => cause i
 const refusesCredential = (cause: unknown) => cause instanceof AggregateUnauthorized
   || (cause instanceof ProjectReadError && (cause.status === 401 || (cause.status === 0 && cause.reason === "invalid_credential")));
 
+/** One read of a bootstrap pair that did not refuse the credential. */
+type PeerOutcome<T> = { ok: true; value: T } | { ok: false; cause: unknown };
+/**
+ * Lets a credential refusal reject at once and turns every other result into a
+ * fulfilled outcome. `Promise.all` over such reads ends with the first refusal
+ * without waiting for the other read, and otherwise waits for both, so a later
+ * refusal still outranks an earlier ordinary failure.
+ */
+const unlessRefused = <T>(read: Promise<T>): Promise<PeerOutcome<T>> => read.then<PeerOutcome<T>, PeerOutcome<T>>(
+  value => ({ ok: true, value }),
+  (cause: unknown) => {
+    if (refusesCredential(cause)) throw cause;
+    return { ok: false, cause };
+  },
+);
+
 /**
  * Why the dashboard's project data is not current. Each kind maps to fixed,
  * localized text; no cause message, reason code, status or token is shown.
@@ -128,7 +144,15 @@ export function useDashboard(sessionsActive = false) {
   /** Starts an open-mode session; assigned once `start` exists. */
   const openModeSession = useRef<() => void>(() => undefined);
 
-  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}) => {
+  /**
+   * Queues a refresh for `accessToken` and coalesces it with the one in flight.
+   * A caller bound to one session passes that session's generation as `owner`:
+   * once a sign-out, a new sign-in or a refused credential has replaced it, the
+   * request changes nothing, so a late focus, stream event or action of the old
+   * session never sends its token on behalf of the new one.
+   */
+  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}, owner?: number): Promise<void> => {
+    if (owner !== undefined && owner !== generation.current) return Promise.resolve();
     if (request.bootstrap) pending.current.bootstrap = true;
     if (request.session) pending.current.session = request.session;
     for (const id of request.projectIds ?? []) pending.current.projectIds.add(id);
@@ -147,6 +171,7 @@ export function useDashboard(sessionsActive = false) {
       setIncompleteProjects([]);
       setRefreshFailure(null);
       setError(null);
+      setNotice(null);
       setLoading(false);
       setAccessRequired(accessToken === OPEN_ACCESS ? "missing" : "invalid");
     };
@@ -157,7 +182,8 @@ export function useDashboard(sessionsActive = false) {
         headers: { "Accept-Language": locale, "X-Worktree-Control-Token": accessToken },
       });
       if (response.status === 401) {
-        await response.body?.cancel().catch(() => undefined);
+        // Released without waiting: a body that never ends must not delay ending the session.
+        void response.body?.cancel().catch(() => undefined);
         throw new AggregateUnauthorized();
       }
       return parseResponse<ControllerDashboardResponse>(response, t("http.error", { status: response.status }));
@@ -166,6 +192,12 @@ export function useDashboard(sessionsActive = false) {
      * The authenticated bootstrap: the session description first, then the
      * registry and the aggregate together. Resolves null when a newer session
      * replaced this one.
+     *
+     * The first credential refusal of either read rejects at once, without
+     * waiting for the other, which the caller then aborts; any later result of
+     * that other read is ignored, so its abort never replaces the refusal. Other
+     * failures wait for both reads, so a refusal that arrives later outranks
+     * them, and the registry's failure is reported before the aggregate's.
      */
     const readBootstrap = async (session: SessionDescription | null, signal: AbortSignal) => {
       const credential = installationCredential(accessToken);
@@ -174,14 +206,10 @@ export function useDashboard(sessionsActive = false) {
       // The client accepts only the credential's own mode on the API listener with full installation authority.
       const described = session ?? await describeSession(credential, signal);
       if (generation.current !== activeGeneration) return null;
-      const [listed, aggregate] = await Promise.allSettled([listAllProjects(credential, signal), readAggregate(signal)]);
+      const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal)), unlessRefused(readAggregate(signal))]);
       if (generation.current !== activeGeneration) return null;
-      // A refused credential outranks every other failure of the same bootstrap.
-      for (const result of [listed, aggregate]) {
-        if (result.status === "rejected" && refusesCredential(result.reason)) throw result.reason;
-      }
-      if (listed.status === "rejected") throw listed.reason;
-      if (aggregate.status === "rejected") throw aggregate.reason;
+      if (!listed.ok) throw listed.cause;
+      if (!aggregate.ok) throw aggregate.cause;
       if (!aggregateMatchesSession(described, aggregate.value)) throw new ProjectReadError(0, "mismatched_response");
       return { items: listed.value, dashboard: aggregate.value };
     };
@@ -200,6 +228,8 @@ export function useDashboard(sessionsActive = false) {
                 const openMode = cause instanceof ProjectReadError && cause.reason === "credential_in_open_mode" && accessToken !== OPEN_ACCESS;
                 // A rotated or mistyped token cannot recover by retrying; ask for the current one.
                 refuseCredential();
+                // The other read of the pair may still be pending and may ignore the abort; nothing waits for it.
+                controller.abort();
                 // The installation now runs in open mode: the refused token is discarded, and the new session sends no credential.
                 if (openMode) openModeSession.current();
                 return null;
@@ -247,7 +277,8 @@ export function useDashboard(sessionsActive = false) {
               headers: { "Accept-Language": locale, "X-Worktree-Control-Token": accessToken },
             });
             if (response.status === 401) {
-              await response.body?.cancel().catch(() => undefined);
+              // Released without waiting, like the aggregate's refusal.
+              void response.body?.cancel().catch(() => undefined);
               // A refused live refresh ends the session like a refused bootstrap: no data of it stays.
               if (generation.current === activeGeneration) refuseCredential();
               return;
@@ -401,24 +432,31 @@ export function useDashboard(sessionsActive = false) {
     };
   }, [resetRequests, start]);
 
+  // The focus and stream callbacks belong to the session of the render that set them up:
+  // one that fires after the session was replaced, before React removes it, does nothing.
   useEffect(() => {
     if (!token) return;
-    const focusHandler = () => void reconcile(token, { bootstrap: true });
+    const owner = sessionGeneration;
+    const focusHandler = () => void reconcile(token, { bootstrap: true }, owner);
     window.addEventListener("focus", focusHandler);
     return () => window.removeEventListener("focus", focusHandler);
-  }, [reconcile, token]);
+  }, [reconcile, sessionGeneration, token]);
 
   // A credential change must update the shared stream's HTTP headers, but does not
   // restart runtime bootstrap, abort runtime reads or install another subscription.
+  // A new session, even with the same token, subscribes again.
   const eventVersion = useRef<string | null>(null);
   const streamInterrupted = useRef(false);
   useEffect(() => {
     if (!token) return;
+    const owner = sessionGeneration;
+    const owned = () => generation.current === owner;
     let readyCount = 0;
     const events = connectDashboardEvents({
       token,
       knowledgeToken,
       onEvent(type, payload) {
+        if (!owned()) return;
         if (type === "knowledge-changed") {
           try {
             const value = JSON.parse(payload) as { projectIds: string[] };
@@ -434,7 +472,7 @@ export function useDashboard(sessionsActive = false) {
             if (typeof value.epoch === "string" && Number.isInteger(value.revision)) version = JSON.stringify([value.epoch, value.revision]);
           } catch { /* Unknown versions require reconciliation after a reconnect. */ }
           if (readyCount > 0 || streamInterrupted.current || (eventVersion.current !== null && eventVersion.current !== version)) {
-            void reconcile(token, { bootstrap: true });
+            void reconcile(token, { bootstrap: true }, owner);
           }
           readyCount += 1;
           eventVersion.current = version;
@@ -446,23 +484,27 @@ export function useDashboard(sessionsActive = false) {
           const change = JSON.parse(payload) as DashboardChangeEvent;
           eventVersion.current = JSON.stringify([change.epoch, change.revision]);
           if (change.kinds.includes("topology") || change.kinds.includes("metadata")) {
-            void reconcile(token, { bootstrap: true });
+            void reconcile(token, { bootstrap: true }, owner);
             return;
           }
           const sections = change.kinds.filter((kind): kind is DashboardSection =>
             ["runtime", "reservation", "tests", "storage", "controller"].includes(kind),
           );
-          void reconcile(token, { projectIds: change.allProjects ? [] : change.projectIds, sections });
+          void reconcile(token, { projectIds: change.allProjects ? [] : change.projectIds, sections }, owner);
         } catch {
-          void reconcile(token, { bootstrap: true });
+          void reconcile(token, { bootstrap: true }, owner);
         }
       },
-      onError: () => { streamInterrupted.current = true; setRefreshFailure(current => keepHiding(current, "connectionLost")); },
+      onError: () => {
+        if (!owned()) return;
+        streamInterrupted.current = true;
+        setRefreshFailure(current => keepHiding(current, "connectionLost"));
+      },
       // After a rotation or mode change the bootstrap read shows the sign-in form on 401.
-      onUnauthorized: () => void reconcile(token, { bootstrap: true }),
+      onUnauthorized: () => void reconcile(token, { bootstrap: true }, owner),
     });
     return () => events.close();
-  }, [token, knowledgeToken, reconcile, t]);
+  }, [token, knowledgeToken, reconcile, sessionGeneration, t]);
 
   /**
    * Sends one action with this render's session credential. The action's own
@@ -485,7 +527,7 @@ export function useDashboard(sessionsActive = false) {
     if (!owned()) return;
     setNotice(success);
     setError(null);
-    await reconcile(token, { bootstrap: true });
+    await reconcile(token, { bootstrap: true }, sessionGeneration);
   }, [locale, reconcile, sessionGeneration, t, token]);
 
   /**
