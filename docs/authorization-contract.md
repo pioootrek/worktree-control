@@ -1402,8 +1402,9 @@ A read passed to `queryRelease`, or a query passed to `readRelease`, is
 `internal`/`invalid_operation`.
 
 Both `readRelease` and `queryRelease` take an optional `refusal` delivery
-(`stage`, `commit`) for a buffered refusal. Without it a refusal is only
-returned. With it, the operation's own refusal is staged outside admission and
+(`stage`, `commit`) for a buffered refusal. When neither delivery callback
+is present the caller receives the refusal as a return value. With buffered
+delivery the operation's own refusal is staged outside admission and
 committed only inside a fresh admitted phase of the same operation and input
 that reproduces the identical public error. The fresh phase repeats the step
 that refused: the read, the plan of step 1, the decision on the same resolution
@@ -1413,17 +1414,20 @@ connection and cancellation. It preserves the input error without consulting
 the account mode, grants, project directory or retained records. Before
 committing any matching refusal the runner checks the release policy again,
 including when credential revalidation itself produced the refusal.
-When the fresh phase answers anything else,
-nothing staged is committed and the fresh answer is returned: another refusal
-as itself, a success as `conflict`/`release_payload_changed`. The release
+If the fresh decision changes, the runner discards the staged refusal.
+The new refusal keeps its own reason. A fresh success becomes
+`conflict`/`release_payload_changed`. The release
 policy's own refusals (`release_not_eligible`, `release_timed_out`,
 `request_cancelled`) are never staged, a query never stages a refusal after it
-staged a value, and the work never runs again. A delivery combined with
+staged a value, and the work never runs again. A buffered refusal combined with
 `expectedCanonical`, or without both functions, is `invalid_request`/`invalid_input`.
 
 **Direct refusal delivery (D3-1e).** HTTP on the API and private socket
 supplies a synchronous `refuse` callback. The runner writes an operation
-refusal under admission after checking the release policy. MCP can also
+refusal under admission after checking the release policy. An error found
+before admission, such as a malformed input, passes a fresh authority,
+listener and release check before delivery. A direct read that fails
+inside admission can deliver the error in that same phase. MCP can also
 supply this callback alongside a buffered refusal. If the fresh decision
 differs from the staged result, only the fresh error can be sent. A changed
 decision never justifies a second discovery or a second SDK dispatch.
