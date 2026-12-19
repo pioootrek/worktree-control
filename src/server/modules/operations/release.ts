@@ -4,6 +4,7 @@ import {
   type ActorKind, type InstallationPermission, type ProjectId, type ProjectPermission, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { isFullAuthority, type CoordinationSessionRef, type CurrentAuthority } from "./authentication-context";
+import { sameSession } from "./coordination-binding";
 import { durablePrincipal, isProjectId, projectVisible } from "./decide";
 import { OperationError } from "./errors";
 import type { EffectivePermissions } from "./grants";
@@ -26,8 +27,13 @@ export interface ReleaseContext {
   readonly actorKind: ActorKind;
   readonly fullAuthority: boolean;
   readonly resources: ResolvedResources;
-  /** The caller's coordination session ID, for "own claim/run" projections. Never released itself. */
-  ownsSession(session: Pick<CoordinationSessionRef, "id" | "credentialId"> | null): boolean;
+  /**
+   * Whether `session` is exactly the caller's coordination session (ID,
+   * session generation and complete binding), for "own claim/run"
+   * projections. A missing session on either side is never owned. The
+   * caller's session is never released itself.
+   */
+  ownsSession(session: CoordinationSessionRef | null): boolean;
   /**
    * Whether `permission` is held on a project. `null` is "no project" (a
    * parentless item): held by full authority only, never by an account.
@@ -82,7 +88,7 @@ export function createReleaseContext(authority: CurrentAuthority, permissions: E
     actorKind: authority.actor.kind,
     fullAuthority: full,
     resources,
-    ownsSession: other => !!other && !!session && other.id === session.id && other.credentialId === session.credentialId,
+    ownsSession: other => !!other && session !== null && sameSession(other, session),
     can,
     owns: owner => {
       if (full) return true;

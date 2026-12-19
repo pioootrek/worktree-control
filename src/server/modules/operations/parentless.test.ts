@@ -151,13 +151,13 @@ describe("parentless resources through the runner", () => {
     const cases: [string, ResourceRef, ResourceRelation, OperationRequirement, AuthenticationContext][] = [
       ["claim", { kind: "claim", id: "claim-1" }, { kind: "claim", holder: maintainer.session },
         { require: allOf(onProject("claims:manage", "item"), claimHolder("item")) }, accounts.maintainer],
-      ["test run", { kind: "test_run", id: "run-1" }, { kind: "test_run", origin: { sessionId: maintainer.session.id, credentialId: maintainer.credentialId } },
+      ["test run", { kind: "test_run", id: "run-1" }, { kind: "test_run", origin: maintainer.session },
         { require: allOf(onProject("tests:run", "item"), runOriginatingSession("item")) }, accounts.maintainer],
       ["schedule", { kind: "schedule", id: "schedule-1" }, { kind: "schedule", owner: { kind: "account", accountId: maintainer.id } },
         { require: allOf(onProject("knowledge:export", "item"), scheduleOwner("item")) }, accounts.maintainer],
       ["remote request", { kind: "remote_request", id: "request-1" }, { kind: "remote_request", submitter: { kind: "account", accountId: maintainer.id } },
         { require: allOf(onProject("tests:run", "item"), requestSubmitter("item")) }, accounts.maintainer],
-      ["worker attempt", { kind: "worker_attempt", id: "attempt-1" }, { kind: "worker_attempt", assignee: { accountId: robot.id, sessionId: robot.session.id } },
+      ["worker attempt", { kind: "worker_attempt", id: "attempt-1" }, { kind: "worker_attempt", assignee: { accountId: robot.id, session: robot.session } },
         { require: allOf(onProject("worker:execute", "item"), workerAssignment("item")) }, accounts.robot],
     ];
     for (const [name, ref, relation, requirement, owner] of cases) {

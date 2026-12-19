@@ -383,11 +383,11 @@ async function main() {
     "Offline CLI registration mismatch.");
     await refuseRemovedProjectList(runtimeEnv);
   });
-  // A fresh installation is created at schema 58 with a complete upgrade marker and no plan hash: nothing to upgrade.
-  await step("fresh-schema-58-marker-complete", async () => {
+  // A fresh installation is created at schema 59 with a complete upgrade marker and no plan hash: nothing to upgrade.
+  await step("fresh-schema-59-marker-complete", async () => {
     const inspection = JSON.parse((await run(cliCommand, ["upgrade", "inspect", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 58 && inspection.marker === "complete"
-      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 58 with a complete marker and no plan hash.");
+    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 59 && inspection.marker === "complete"
+      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 59 with a complete marker and no plan hash.");
   });
   // The fixture is addressed by its registration ID on every later surface.
   const project = { id: (await projectsList()).items[0].registrations[0].registrationId };

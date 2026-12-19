@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { AuthenticationService } from "@/server/modules/authentication";
 import { SqliteStateStore } from "./index";
-import { AuthenticationQueries } from "./authentication-queries";
+import { AUTHENTICATION_COORDINATION_STEP, AuthenticationQueries } from "./authentication-queries";
 
 const directories: string[] = [];
 const NOW = "2026-09-26T12:00:00.000Z";
@@ -139,8 +139,12 @@ describe("authentication policy SQLite persistence", () => {
 it("rolls back next-start configuration and its audit when the atomic audit write fails", () => {
   const db = unmanagedFixtureDatabase(":memory:");
   try {
-    db.exec(`CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT);
+    // A pre-59 ledger: this minimal database has no `coordination_sessions`, so its
+    // migration ledger stops before AUTHENTICATION_COORDINATION_STEP.
+    db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE controller_settings(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT);
       CREATE TABLE controller_audit_events(event_type TEXT, actor TEXT, details_json TEXT, created_at TEXT);`);
+    db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(AUTHENTICATION_COORDINATION_STEP - 1, NOW);
     db.prepare("INSERT INTO controller_settings VALUES ('authentication', ?, ?)").run(JSON.stringify({ mode: "open", token: null, generation: 0 }), NOW);
     const queries = new AuthenticationQueries(db), auth = new AuthenticationService(queries);
     auth.generateToken("fixture");

@@ -1,13 +1,15 @@
 ---
 audience: "owner, implementers and reviewers of coordination and MCP lifecycle"
-last_reviewed: "2026-12-04"
+last_reviewed: "2026-12-19"
 source_of_truth: "P(a) D1c proposal and reconciliation of task 48284853 with auth revision 5"
 status: "reference"
 ---
 
 # P(a): coordination sessions and MCP capacity
 
-Proposal on `fcaa3ea4`, not implementation or approval of tuning values.
+The transport assessment below describes the baseline at `fcaa3ea4`.
+The D1c-1 admission map records the first implementation decisions.
+The proposed tuning values still need client acceptance.
 Read with [the authorization contract](authorization-contract.md) and
 [session dispositions](authorization-operation-dispositions.md#31-session-and-coordination).
 The original MCP acceptance task is `48284853d99c88ae756dfb967a93e5de`;
@@ -35,12 +37,47 @@ the existing 10-second bound with the older proposed 30-second initialize
 budget. Long-running operation contracts must explicitly arrange their own
 accepted work and bounded response, not disable admission.
 
-The operations verifier currently returns `coordinationSession: null`.
-`authentication-context.ts` already requires a server-minted immutable
-session reference bound to credential ID and generation. Resolver relations
-for claims, test origin and worker assignment are the consumers to wire.
+The production credential verifiers return `coordinationSession: null`.
+D1c-1 adds a separate presentation at the listener boundary. It checks the
+stored session against the authenticated actor and the issuing listener.
+Claim holders, run origins and worker assignments compare the full reference.
+The transport adapters start presenting sessions in D1c-2.
 
 ## D1c contract proposal
+
+### D1c-1 admission and delivery map
+
+The owner started D1c after the D3-1 checkpoint on 2026-12-19. The first
+cut starts from `804c8b5c` and reserves provisional schema 59. It adds
+no route, tool or command. The following map fixes the contract to review
+before exposing a session. The three operations use the existing synchronous
+admitted mutation path with `authenticated`, empty resource slots and
+exactly `{}` as input. The listener supplies the presentation separately.
+Worker and offline contexts cannot invoke them. CLI coordination requires
+the online private unix listener.
+
+| Operation | Before the effect and at the commit point | Completion and fresh release |
+| --- | --- | --- |
+| `coordination.open` | Authenticate the current actor without borrowing another session. Capture the server's binding. Check capacity under sole ownership. Declare commit before the first durable session change. | Use the runner's secret receipt hooks. Only the initial execution's single delivery attempt may include the secret. Confirm the new row still matches the live binding before handing out the secret. A completed keyed replay returns the ID alone, even after expiry. |
+| `coordination.renew` | Require an active presentation. Check the original binding and deadlines again before declared commit. Extend only the renewable deadline within the absolute and first-use limits. | No retained result. Revalidate the unchanged session identity and binding. A concurrent close, expiry or revocation prevents a success. |
+| `coordination.close` | Authenticate a close-only presentation against the exact active row or its unexpired closed receipt. Validate before entry. At entry close that row once or keep its original terminal result. | No general idempotency record. Confirm the same closed row and original terminal result under fresh authority. A missing row, a different row or an expired receipt cannot confirm close. |
+
+The closing transition concerns authentication state. The runner's
+`transitions` slots describe resolver resources and cannot stand in for
+that check. Only close can use the terminal proof. It must confer no active
+session on a read, a different mutation or a stored principal. Every final
+phase, including a second phase after staging, checks the live listener,
+actor, credential or local policy, grants and delivery policy. Lost
+eligibility cannot authorize a write. A post-commit failure keeps the
+runner's effect classification. A lost open response requires a fresh open
+with a new key to obtain a new secret.
+
+The same session comparison applies to the mint baseline and to resolver,
+decision and projection checks. Match the ID, session generation and full
+binding. For a credential match path, credential ID and generation. For the
+unix operator match the installation in the security checkpoint, operator
+and unix provenance, active mode and policy generation. Neither comparison
+substitutes for the existing credential proof on an intent.
 
 Use the sole SQLite adapter to store coordination ID, secret verifier, trusted
 actor identity, a discriminated authority binding, session generation, creation,
@@ -142,10 +179,20 @@ cost must be stated and tested before enabling it; initial implementation uses
 explicit durable renewals, without reviving `last_used_at` on every auth check.
 
 Expiry is enforced at verification/admission even if the bounded sweeper has
-not deleted the row. Restart reconstructs live rows and admission counts, not
-new deadlines. Tombstones/expired rows have bounded retention; durable claim,
-job and audit references outlive session storage without becoming orphaned
-foreign keys. Deleting a session row cannot delete claims or accepted jobs.
+not deleted the row. Activation sweeps elapsed deadlines before listeners
+start. When a matching authenticated presentation reaches its expiry, remove
+that exact row under the fence. Apply the same rule to the retention deadline
+of a close receipt. This makes an observed expiry final across reconnect and
+restart once cleanup commits. A valid read performs no such write. A wrong
+secret or a different binding cannot cause this cleanup.
+
+Deadlines use the controller's wall clock in epoch milliseconds. Refuse a
+clock reading earlier than the row's creation, recorded activity or close.
+The controller cannot detect time that passed during an outage if the clock
+was then set back before it observed expiry. A restart preserves all
+remaining deadlines. Tombstones and expired rows have bounded retention.
+Claim, job and audit references outlive session storage. Deleting a session
+row cannot delete claims or accepted jobs.
 
 ## Transport binding
 
@@ -176,6 +223,17 @@ instance, must validate the durable binding and process DELETE. This source
 reading is not a compatibility result. In particular, do not assume that a
 client automatically reinitializes after a refusal or safely retries a lost
 write. Record actual client/proxy versions and those behaviours in D1c-2.
+
+The local `mcp-remote` 0.8.2 fixture used for the
+[MCP measurements](mcp-diagnostics.md#reproduction) adds two checks for
+D1c-2. In its bundled `sendToServer`, an HTTP 404 with a session ID triggers
+reinitialization and a resend of the original message. This includes tool
+calls. Its `doReinitializeSession` logs the replacement session ID by default.
+The isolated trial must use `--silent` with debug logging off, capture no
+raw handle in evidence and check the number of requests and committed effects
+separately. Exercise expiry before dispatch and a lost answer after commit.
+Do not treat successful reconnection as proof that a write was safe to retry.
+This is a source observation about that fixture, before a transport trial.
 
 Cross-request cancellation keys include the authenticated coordination ID and
 request identity, with bounded registration and lifetime. One caller cannot
@@ -214,7 +272,15 @@ logical sessions and new durable MCP bindings together; two independent
 64-slot pools would double the intended protection. Non-MCP browser/CLI
 coordination storage also needs an explicit bounded budget, proposed 64 per
 installation with 16 per account/operator, separate from the MCP logical pool.
-These are proposed capacity values to test, not enabled settings.
+The unix operator shares that pool. Recovery and other ordinary operator
+commands continue to work without opening a session.
+
+D1c-1 also limits the space reserved by one owner for live sessions and
+retained close receipts together. At creation, allow at most 64 such rows
+per owner in the MCP pool and 32 in the browser/CLI pool, within 512 rows
+across both pools. Close always reuses its row. Reaching a limit refuses
+new sessions and preserves every existing receipt until its deadline.
+These limits still need transport acceptance.
 
 In better-auth, aggregate MCP capacity and initialization rate by stable
 account across its credentials, as well as by credential and global budget.
@@ -229,6 +295,13 @@ buckets (candidate 256); expire only idle fully replenished entries, refuse
 new entries at the cap rather than evicting active limiter state. Rate-limit
 before SDK construction/session persistence/reclaim, with safe Retry-After;
 failed attempts consume budget. Validate normal multi-connection client startup.
+
+Before mounting creation in D1c-2, account for credential revocation in
+the shared budget. A revoked token, a removed provider session or a disabled
+account already fails authentication. Without cleanup its rows can still
+consume slots until expiry. Prove that replacement credentials regain slots
+after invalidation while accepted work retains its slot through settlement.
+Include a full owner budget at rotation and a second owner as a control.
 
 Only after client acceptance consider reclaiming the oldest never-used MCP
 binding of the same budget owner, age at least 60 seconds, with initialization

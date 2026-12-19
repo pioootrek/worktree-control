@@ -368,13 +368,81 @@ and actual drain before close. Installed scripts exercise both paths in all
 three supported modes; the RBAC script hides/restores the controller's synthetic
 socket to prove an installed failure without touching host state.
 
+### Coordination authority (D1c-1)
+
+The [admission and delivery map](auth-phase-p-sessions-plan.md#d1c-1-admission-and-delivery-map)
+applies to three unmounted mutations. Each takes exactly `{}`. The listener
+authenticates the request as usual. A session presentation is additional
+evidence. The request cannot name an owner in its payload. The worker and
+offline listeners are excluded. CLI coordination uses the running controller's
+private unix socket, including when a lock-held offline command would otherwise
+be available.
+
+A `CoordinationSessionRef` contains an ID, a session generation and a binding.
+The session generation starts at one and stays fixed for that identity.
+Zero is invalid for a session generation. Both credential and policy
+generations can start at zero. Renewal changes a deadline. Each new session
+has its own random version-4 UUID in lowercase. The public timestamps
+`expiresAt` and `closedAt` are UTC instants in `YYYY-MM-DDTHH:mm:ss.sssZ`
+format.
+
+- A credential binding contains the accepted path, credential ID and
+  credential generation. The original actor must still match. Anonymous
+  access uses the anonymous installation verifier.
+- A local operator binding contains the checkpoint installation ID, actor
+  `operator`, `via: unix`, active mode and policy generation. Each admission
+  requires a live unix boundary. The operator's credential stays null.
+
+At every presentation the listener must also match the issuing listener.
+The checks cover the stored actor, installation, active mode, policy
+generation, expiry and secret verifier. An invalid presentation fails the
+request even when the operation accepts a caller without a session.
+The session carries no grants. Claim holders, run origins, worker assignments
+and ownership projections compare the complete reference. Worker assignments
+also require the recorded account. Original-intent lookup still needs the
+original credential.
+
+Only the initial execution of `coordination.open` can attempt to deliver
+`{sessionId, secret, expiresAt}`. A failed or partial write consumes that
+attempt. A completed keyed replay supplies only `{sessionId}`. The key stays in
+the ordinary principal namespace. The fingerprint also covers the verified
+actor, original binding, issuing listener, installation, active mode and
+policy generation. A different binding using the same key in that namespace
+gets an idempotency conflict. A caller that lost the first answer
+can open an independent session with a new key. The first session expires
+under its own deadlines and keeps any ownership it already acquired.
+
+`coordination.renew` requires a live session and returns
+`{sessionId, expiresAt}`. Retrying later can extend the deadline again.
+Neither renewal nor discovery counts as qualifying activity.
+`coordination.close` returns `{sessionId, closedAt}` and can authenticate the
+original presentation during the bounded retention of its close receipt.
+Only that operation can use the receipt, and it can only return the original
+terminal result. Fresh authorization and the delivery policy apply again
+after any staging, even for a repeat close. A concurrent revocation can
+prevent delivery after the close has committed.
+
+After checking the live listener and current authority, the controller
+deletes the exact matching row if it has observed the session or its close
+receipt at or past its deadline. This cleanup can accompany a refusal.
+For example, a renewal refused before its commit point reports
+`effect: not_started` even when cleanup removed the expired session.
+Once the deletion commits, moving the clock back cannot revive that row.
+If cleanup fails, the request still fails. A failed final confirmation
+withholds the result with `coordination_release_unconfirmed`.
+
 ### Credential revalidation
 
 At mint, the boundary copies and deep-freezes the credential identity, actor,
-provider evidence and coordination session returned by the
-`CredentialVerifier`. This copy is the baseline. Each revalidation copies the
-verifier's current answer again, compares it with the baseline and returns a
-new, deeply frozen `CurrentAuthority`. Mutating a returned authority, or the
+provider evidence and any session reference returned by the
+`CredentialVerifier`. The production verifiers return a null reference.
+With a separate coordination presentation, the boundary rejects a verifier
+answer that already contains a session. It reads the stored binding and
+verifies the presentation against the authenticated actor. It rechecks the
+live policy and session at every phase. For credential-backed requests the
+boundary also copies the verifier's current answer and compares it with the
+mint baseline. A successful revalidation returns a new, deeply frozen
+`CurrentAuthority`. Mutating a returned authority, or the
 objects a verifier returned or keeps, cannot change the baseline. Revalidation
 fails with `unauthenticated` when the listener has closed, the credential is
 revoked or rotated, the actor differs or the coordination session changed. It
@@ -1759,7 +1827,7 @@ Nothing about a cause is released.
 
 **Claim relation.** The relation is `none` without an active claim and `other`
 with one. `own` needs the caller's coordination session as the holder. Stored
-claims carry none, and coordination sessions do not exist yet (D1c), so no
+claims carry none, and the session operations remain unmounted, so no
 caller of this surface sees `own`, and no session adopts a claim. The active
 claim is evaluated in the read's own predicate, with the expiry rules that
 `expireReservations` applies before a write, without writing.
@@ -2424,8 +2492,10 @@ serializer's canonical copy. The canonical text of that copy is JSON with
 object keys sorted by code unit, where `-0` is `0`. Key order therefore never
 matters, and a `Date` is never equal to its string. The stored fingerprint is
 a keyed digest of the operation ID and that text, `hmac-sha256:v1:<hex>`
-(`29cf8fa5` delta 7). The text itself is never stored, and the same input
-under another key never matches. A key on any other operation is
+(`29cf8fa5` delta 7). [Coordination open](#coordination-authority-d1c-1)
+also binds this digest to the server's admission facts. The text itself is
+never stored, and the same input under another key never matches.
+A key on any operation without retention is
 `invalid_request`/`idempotency_not_supported`. Without a store it is
 `unavailable`/`idempotency_unavailable`. Reads and streams never take a key.
 
@@ -2808,7 +2878,7 @@ receipt (`claim_not_held`, `not_found` or `resource_changed`).
 
 Delta 3, owner decision `42019833`. The predicate `claim_holder_if_claimed`
 holds when the slot's `claim` relation has no holder, or when its holder is
-the caller's coordination session (identifier, generation and credential).
+the caller's coordination session (identifier, generation and full binding).
 Otherwise it is `claim_held`/`claim_held_by_another_session`. Full authority
 is not exempt, and a caller without a coordination session only passes an
 absent claim.
@@ -3004,7 +3074,7 @@ implementation.
 | Operator thread writes attributed as `installation` with method `none` (D2b-2) | Historical through schema 55. [Step 56](auth-phase-p-operator-plan.md) distinguishes new local writes. |
 
 The `run_originating_session` predicate only compares the caller's
-coordination session with the run's recorded origin session and credential.
+coordination session with the run's recorded origin session and full binding.
 It is the rule for ordinary cancel from the originating session. It is **not**
 the I1 original-intent lookup. That lookup is the `intent_origin` predicate
 (see [Original intent](#original-intent)); the query operation that uses it is
@@ -3125,9 +3195,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   (see [Knowledge thread write](#knowledge-thread-write-d2b-2)). The grants
   snapshot returns active grants only.
   The resolver keeps versions that are never reused for one reference.
-- **Coordination sessions and leases.** Issuance, lease secret, renewal,
-  expiry, generation changes, disconnect and restart. The module only compares
-  a `CoordinationSessionRef` that a verifier returns.
+- **Coordination sessions and leases.** [D1c-1](#coordination-authority-d1c-1)
+  covers the session store and operations. Transport binding, shared capacity
+  and real-client acceptance remain due before the first consumer.
 - **Resolver adapter for the new kinds.** A `project_claim` resolves while its
   project exists and carries a `claim` relation with a `null` holder when no
   claim exists; its version changes with every claim change. `schedule`,
@@ -3298,8 +3368,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Coordination-session issuance and storage (`coordination.*`) and
-  `project.wait` remain open. The project resource views in row 1.R moved
+- Transport binding for `coordination.*` and `project.wait` remain open.
+  The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.
 - Moving the 204 current operations onto the registry, as decided in the

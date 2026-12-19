@@ -94,7 +94,7 @@ assignments and owned schedules.
 and execution shapes of the first contract pull request. Otherwise it names the
 contract extension from [section 1.2](#12-planned-contract-extensions) that the
 row depends on; the `Status` column there says whether the extension is
-implemented (all but `coordination` are):
+implemented. The markers are
 `query`, `bounded_stream`, `expected_transition`, `claim_holder_if_claimed`,
 `any_project`, `schedule_owner`, `remote_request`, `request_submitter`,
 `secret_safe_retention`, `token_delivery`, `intent_origin`, `coordination`.
@@ -148,7 +148,7 @@ and 10 in the then-unmounted module, as recorded in the `Status` column and
 described in [the authorization contract](authorization-contract.md#contract-extensions-of-slice-4).
 Mounted `session.describe` and the project reads now use the read runner, listener
 boundaries and SQLite adapters, and `project.worktrees` uses the query extension.
-The mutation, stream and coordination extensions remain unmounted; each catalogue row records what its own future workflow needs.
+The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1) covers unmounted session operations. Transport bindings follow separately.
 
 | # | Extension | Marker in `Needs` | What it adds | Status |
 | --- | --- | --- | --- | --- |
@@ -162,7 +162,7 @@ The mutation, stream and coordination extensions remain unmounted; each catalogu
 | 8 | Separate profile structure and literal-value operations | none | Catalogue structure only; the split operations use the implemented requirement forms. | nothing to implement in the contract |
 | 9 | Drop `projects:remove` | none | The permission leaves the closed vocabulary; code, documentation and fixtures change together in the first slice 4 pull request. | implemented: removed from the code, the tests and both authorization documents |
 | 10 | Predicate `intent_origin` | `intent_origin` | Original principal, credential, project, worktree, preset, key and the saved origin digest with its version, for `test_run.lookup_intent`. | implemented, unmounted: resource kind `test_intent`, digest version 1; the lookup query is not |
-| 11 | Operations `coordination.open`, `coordination.renew`, `coordination.close` and the session store | `coordination` | Server-issued coordination sessions. Today the contract only compares a `CoordinationSessionRef` that a verifier returns. | not implemented (D1) |
+| 11 | Operations `coordination.open`, `coordination.renew`, `coordination.close` and the session store | `coordination` | Server-issued sessions with a complete credential or online unix operator binding. | D1c-1, unmounted |
 
 The planned contract changes do not need a general `anyOf` or a conditional
 requirement: the splits of extension 8 and the two import operations replace
@@ -232,9 +232,9 @@ remote verification, administrative stop, accounts, sensitive output).
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `session.describe` | read | none | `authenticated` | - | - | - | no | H M C | A hint, never an authorization. Actor, mode, listener, installation permissions, a bounded sorted prefix of the visible projects with the permissions held there, flagged by `projectsTruncated` (decision M), fresh-login state. Works with zero roles. The only operation implemented in slice 1. |
-| `coordination.open` | mutation | none | `authenticated` | `coordination`, `secret_safe_retention` | - | declared: the credential identity and generation are checked before the session is stored | yes, secret-safe | H C; M: the transport opens one at MCP session start, no tool | OPEN-2. Returns a session id and a secret, bound to the credential identity and generation, with an idle expiry. The receipt holds ids only: a replay never returns the secret, and a lost response is repaired by opening again. A new session never adopts a claim. |
-| `coordination.renew` | mutation | none (the presented session secret) | `authenticated` | `coordination` | - | declared: an expired or invalidated session is refused before the extension | no | H C; M: transport | Extends the idle expiry. Idempotent by nature. |
-| `coordination.close` | mutation | none (the presented session secret) | `authenticated` | `coordination` | - | entry: closing has no typed refusal | no | H C; M: the transport closes it at MCP session end, no tool | Closes the session. |
+| `coordination.open` | mutation | none | `authenticated` | `coordination`, `secret_safe_retention` | - | declared before storage, after binding and capacity checks | yes, secret-safe | H C (online unix only), M at initialize without a tool | OPEN-2. Deliver a new ID and secret once. Retain the ID alone. After lost delivery, open with a fresh key. No adoption of claims. |
+| `coordination.renew` | mutation | none (separate presentation) | `authenticated` | `coordination` | - | declared after checking the active binding and deadline | no | H C (online unix only), M via transport | Extend within the first-use and absolute deadlines. Preserve the session generation. |
+| `coordination.close` | mutation | none (separate presentation) | `authenticated` | `coordination` | - | entry after authenticating the active or retained terminal presentation | no | H C (online unix only), M at DELETE without a tool | Recheck the exact terminal result on release. Repeat close returns that result during retention. Existing claims expire separately. |
 
 Surfaces of the session (OPEN-2, `29cf8fa5`). Browser: the dashboard opens one
 per tab and keeps the secret in tab storage, so a reload continues. CLI:
@@ -593,7 +593,7 @@ hazard for the integration, not a demonstrated leak from the contract module.
 | `config.environment_values_set`, `profile.values_set`, `test_profile.values_set` | literal values | project, profile, names changed, revision |
 | `vault.import`, `vault.update` | dotenv or values | entry ids, revisions |
 | `account.enroll`, `account.recover` | password | account id, revision |
-| `coordination.open` | the session secret | session id, expiry |
+| `coordination.open` | the session secret | session id only |
 | `account.token_issue` | the token | account id, token id, expiry |
 
 Token issuance (OPEN-20, delta 7). `account.token_issue` replaces the account's
@@ -1596,7 +1596,7 @@ decision is in the sections it names.
 | Item | Decision | Decided by | Record |
 | --- | --- | --- | --- |
 | OPEN-1 | Option (b): `runtime.start`, `restart`, `stop`, `switch` need `runtime:control` plus `claim_holder_if_claimed`; no claim required; when a claim exists only its holder may act, others need `claim.force_release`; absence rechecked under lifecycle coordination before each effect, including after the stop inside a restart; the same predicate covers every configuration mutation (3.4, 3.5, 4.1) | **owner** | `42019833`; recheck condition `ce8aa214`, adopted by `29cf8fa5` |
-| OPEN-2 | `coordination.open`, `renew`, `close`; MCP transport opens and closes, browser per tab, CLI `session open` file; stored with expiry, survive restart, invalidated by rotation or generation change; a new session never adopts a claim (3.1). Implementation deferred (D1) | agent | `29cf8fa5` |
+| OPEN-2 | `coordination.open`, `renew`, `close`. MCP transport opens and closes, browser per tab, CLI online private file. Durable identity, expiry and restart rules in [D1c](auth-phase-p-sessions-plan.md). A new session never adopts a claim. | agent | `29cf8fa5` |
 | OPEN-3 | No hard delete of a project; removal is `registration.detach` under `project:manage`; Knowledge is preserved, not archived; `projects:remove` dropped | agent | `e06943b7`, corrected by `29cf8fa5`; agreed in `ce8aa214` |
 | OPEN-4 | `capacity.read` and `test_queue.read` need `any_project(project:read)`; holders filtered by `claims:manage`; `capacity.detail_read` (`capacity:read`) works on an empty installation | agent | `e06943b7`, corrected by `ce8aa214` F7 and `29cf8fa5` delta 4 |
 | OPEN-5 | `request_submitter` for cancel; `worker.poll` evaluates the executor and, separately, the stored submitter's current grants | agent | `e06943b7`, corrected by `ce8aa214` F8 and `29cf8fa5` delta 6 |

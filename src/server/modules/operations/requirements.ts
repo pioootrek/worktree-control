@@ -2,7 +2,7 @@ import {
   isInstallationPermission, isProjectPermission,
   type AccountId, type InstallationPermission, type ProjectId, type ProjectPermission,
 } from "@/shared/contracts/operations";
-import type { CoordinationSessionRef } from "./authentication-context";
+import type { CoordinationSessionRef } from "./coordination-binding";
 
 /**
  * Typed reference to something an operation acts on. Each kind resolves in its
@@ -58,11 +58,17 @@ export interface IntentOrigin {
   digestVersion: number;
 }
 
-/** Relation facts used by ownership and assignment predicates. */
+/**
+ * Relation facts used by ownership and assignment predicates. Every session
+ * fact is a complete `CoordinationSessionRef` (ID, session generation and
+ * binding), compared whole; there is no session ID or credential ID alone.
+ */
 export type ResourceRelation =
   | { kind: "claim"; holder: CoordinationSessionRef | null }
-  | { kind: "test_run"; origin: { sessionId: string; credentialId: string } | null }
-  | { kind: "worker_attempt"; assignee: { accountId: AccountId | null; sessionId: string } | null }
+  /** The session that started the run, or `null` when it has none. */
+  | { kind: "test_run"; origin: CoordinationSessionRef | null }
+  /** The assigned session, and the agent account it must belong to (`null`: a full-authority worker). */
+  | { kind: "worker_attempt"; assignee: { accountId: AccountId | null; session: CoordinationSessionRef } | null }
   | { kind: "schedule"; owner: StoredPrincipal }
   | { kind: "remote_request"; submitter: StoredPrincipal }
   | { kind: "test_intent"; origin: IntentOrigin };

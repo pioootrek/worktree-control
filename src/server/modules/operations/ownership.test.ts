@@ -3,7 +3,7 @@ import type { ProjectId } from "@/shared/contracts/operations";
 import type { AuthenticationContext } from "./authentication-context";
 import { durablePrincipal, intentOriginDigest } from "./decide";
 import type { EffectScope, MutationOperation, ReadOperation } from "./operation";
-import { A, createWorld, P, presented } from "./operations-fixture";
+import { A, createWorld, credentialSession, P, presented } from "./operations-fixture";
 import { decideForPrincipal } from "./principal";
 import { createReleaseContext } from "./release";
 import { effectivePermissions } from "./grants";
@@ -346,7 +346,7 @@ describe("intent_origin", () => {
     const { world: fixture, alice, runner } = world();
     save(fixture, origin({ kind: "account", accountId: alice.id }, alice.credentialId));
     expect(await runner.run(guarded(lookup, INTENT), alice.context, {})).toMatchObject({ ok: true });
-    fixture.verifier.update("provider_session", alice.credentialId, current => ({ ...current, coordinationSession: { id: "session-new", generation: 1, credentialId: alice.credentialId } }));
+    fixture.verifier.update("provider_session", alice.credentialId, current => ({ ...current, coordinationSession: credentialSession("session-new", "provider_session", alice.credentialId) }));
     const renewed: AuthenticationContext = fixture.boundary("better-auth", "api").mint(presented({ providerSession: { secret: "cookie-alice" }, browserHeaders: true }));
     expect(await runner.run(guarded(lookup, INTENT), renewed, {})).toMatchObject({ ok: true });
   });
