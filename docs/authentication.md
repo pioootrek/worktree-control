@@ -65,6 +65,38 @@ mid-write, a consumer may receive truncated JSON on stdout; the command exits 1
 with the sanitized error on usable stderr.
 See the [error mapping](authorization-contract.md#mounted-cli-boundary-d1a-8b).
 
+## Keep an operator session (integration branch)
+
+Use the running controller's private unix socket for a sequence of project
+reads. In this example the project list establishes first use.
+
+```bash
+worktree-control session open --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control session renew --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control session close --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+```
+
+Open saves the secret in `operator-session.json` in the private state
+directory, with permissions `0600`. Keep that file private. The controller
+checks the installation, active mode and policy generation on each bound
+request. Close removes the matching file after confirmation. The three
+lifecycle commands require an online controller. Offline project reads
+ignore this file, and `session describe` works independently of it.
+
+Use a session within two minutes of opening it. Renewal alone cannot
+extend this first deadline. After first use the idle window is one hour,
+subject to an eight-hour lifetime from open. A replacement session has a
+new identity and cannot inherit another session's claims.
+
+After an interrupted command, first check that no command is changing
+the file. A leftover empty `.operator-session.lock` directory in the state
+directory can then be removed. Leave the controller lock alone. A crash
+during publication can leave a second name for the same file. Check
+ownership and inode before removing the matching `.operator-session-*.tmp`
+alias. The CLI refuses files with extra links, unsafe permissions or a
+malformed record. Never print the file contents to diagnose a refusal.
+
 ## Describe authority through each listener (integration branch)
 
 These requests use an existing synthetic installation. Set `WTC_API` and
@@ -186,10 +218,17 @@ are verified by installed `operations-worker-${mode}`.
 > token in every mode. See the [changelog](../CHANGELOG.md) and
 > [owner decision 4(b)](authorization-contract.md#mounted-worker-boundary).
 
-MCP uses a separate port and the exact `/mcp/operations` path. Each POST is
-stateless and authenticates independently. No session ID is needed. This exchange
-is executed verbatim as JSON messages by `describe-rpc-${mode}` in the installed
-RBAC script, as well as through the installed SDK client:
+MCP uses a separate port and the exact `/mcp/operations` path. Each POST
+authenticates independently. A successful initialize returns a secret
+`Mcp-Session-Id` header. Let the SDK send it with subsequent requests and
+use DELETE on the same endpoint to close the session. Keep the header out
+of debug logs. A disconnect alone leaves the session open.
+
+The following raw requests demonstrate that listing tools and describing
+authority also work without presenting the handle. They discard the
+initialize header, so the unused session expires after two minutes.
+The installed RBAC script exercises these messages in `describe-rpc-${mode}`
+and also uses the SDK client.
 
 ```bash
 curl --fail-with-body "$WTC_MCP/mcp/operations" \
@@ -388,7 +427,7 @@ Claims, test runs, capacity and the test queue still use the original
 `/mcp` session. Its `projectId` argument for a managed server takes the
 **registration ID**. Check the selected registration in the project response.
 For a registration without a parent, an authorized `list_test_presets` call
-can identify exact worktree paths. A stateless project read cannot renew
+can identify exact worktree paths. A project read on `/mcp/operations` cannot renew
 or prove ownership of a claim. Use `renew_project_claim` on the session
 that acquired it.
 
