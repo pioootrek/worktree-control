@@ -42,7 +42,13 @@ test("rejects a wrong password and signs in with the right one without storing a
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  await expect(page.getByText("Claim: none")).toBeVisible();
+  // The signed-in page shows the web registration's own claim: exactly the localized label, and exactly its value beside it.
+  const web = page.locator('[data-project-registration="web"]');
+  await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
+  const claimTerm = web.locator("dt").filter({ hasText: new RegExp(`^${en("accountProjects.claim")}$`) });
+  await expect(claimTerm).toHaveCount(1);
+  await expect(claimTerm).toBeVisible();
+  await expect(claimTerm.locator("+ dd")).toHaveText(en("accountProjects.claim.none"));
 
   // The cookie is the sole authority: no token or secret is stored or sent as a header.
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
