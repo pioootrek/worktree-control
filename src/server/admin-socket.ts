@@ -4,7 +4,7 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { dirname } from "node:path";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } from "./modules/authentication";
-import { createOperationsHttp, operationsFailure, type OperationsHttpRuntime } from "./transports/operations-http";
+import { createOperationsHttp, fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 
 const BODY_LIMIT = 16 * 1024;
 /** The retired owner-session identity channel; refused without reaching `execute`. */
@@ -42,7 +42,8 @@ export async function listenAdminSocket(
       // Cookie refusal precedes even the shared owner's slot.
       if (!operations.preflight(request, response)) return;
       if (closing || accepted.size >= 32) {
-        operationsFailure(response, { category: "busy", status: 503, reason: "listener_capacity", retry: "retry", effect: null }); return;
+        // Outside admission: a write that throws terminates the response instead of escaping the listener.
+        fallbackFailure(response, { category: "busy", status: 503, reason: "listener_capacity", retry: "retry", effect: null }); return;
       }
       const pending = operations.handle(request, response);
       accepted.add(pending);

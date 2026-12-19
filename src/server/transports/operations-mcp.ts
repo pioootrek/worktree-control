@@ -1,15 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema, JSONRPCRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, JSONRPCRequestSchema, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema,
+  ReadResourceRequestSchema, type ListResourcesResult, type ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
-import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
+import { fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
 import { parseOperationsPath } from "./operations-path";
+import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
+  type ProjectResourceTarget } from "./operations-mcp-resources";
 
 const PROJECT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
 /**
@@ -232,14 +235,37 @@ type ToolResult = { readonly ok: true; readonly serialized: string; readonly can
  * The hint is never identity: an `M†` tool named here is still gated by the witness.
  */
 function projectToolHint(body: Record<string, unknown>): ToolDescriptor | null {
-  const own = (value: unknown, key: string): unknown => {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    return descriptor && "value" in descriptor ? descriptor.value : undefined;
-  };
   if (own(body, "method") !== "tools/call") return null;
   const name = own(own(body, "params"), "name");
   return OPERATIONS_MCP_TOOLS.find(each => each.name === name && each.operation !== "session.describe") ?? null;
+}
+/** An own data property of a plain JSON object, never an inherited or accessor one. */
+function own(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/**
+ * The project resource request a body names (dispositions 1.R): every
+ * `resources/list`, and a `resources/read` of an exact view URI. A routing
+ * hint like `projectToolHint`: the SDK still validates the message, and the
+ * view's operation starts only when the SDK dispatches it with the same URI.
+ * Every other body, an unknown URI and `resources/templates/list` included,
+ * stays under the describe witness.
+ */
+type ResourceHint = { readonly method: "list" } | { readonly method: "read"; readonly uri: string; readonly target: ProjectResourceTarget };
+function projectResourceHint(body: Record<string, unknown>): ResourceHint | null {
+  const method = own(body, "method");
+  if (method === "resources/list") return { method: "list" };
+  if (method !== "resources/read") return null;
+  const uri = own(own(body, "params"), "uri");
+  const target = typeof uri === "string" ? projectResourceTarget(uri) : null;
+  return target && typeof uri === "string" ? { method: "read", uri, target } : null;
+}
+/** A JSON-RPC application error for the SDK to serialize: code -32000, the public reason as message, the public error as data. */
+function resourceFailure(error: PublicOperationError): Error {
+  return Object.assign(new Error(error.reason), { code: -32000, data: error });
 }
 
 /**
@@ -304,8 +330,17 @@ export function createOperationsMcp(options: {
     let engaged = false, rpcId: string | number | undefined;
     // Per request: a call of a tool with a declared larger ceiling budgets its own serialized ID instead of the fixed allowance.
     let envelopeBytes = baseEnvelopeBytes;
-    // Set once a mutation's one delivery attempt failed: nothing more is written, also from the outer catch.
-    let deliveryFailed = false;
+    // A request has one network write. `wired` is set before that attempt starts, so nothing is written after it,
+    // whatever answered first; `deliveryFailed` once the attempt (or a mutation's one delivery) threw, which ends
+    // the response. Building and buffering the SDK's answer is no network write and sets neither.
+    let wired = false, deliveryFailed = false;
+    const abandonDelivery = () => { wired = true; deliveryFailed = true; terminateOperationsResponse(response); };
+    /** The one network write. Throws when it was already attempted, or when it throws itself (then the response is ended). */
+    const transmit = (write: () => void): void => {
+      if (wired) throw new OperationError("internal", "release_commit_failed");
+      wired = true;
+      try { write(); } catch (error) { abandonDelivery(); throw error; }
+    };
     const cancelled = new Promise<never>((_, reject) => {
       abort.signal.addEventListener("abort", () => reject(new OperationError("unavailable", timedOut ? "request_timed_out" : "request_cancelled", { retry: "retry" })), { once: true });
     });
@@ -319,8 +354,9 @@ export function createOperationsMcp(options: {
     response.once("finish", finish); response.once("close", closed);
     if (response.destroyed || response.writableFinished) closed();
     const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
-    const connected = () => !abort.signal.aborted && !response.destroyed && !response.writableEnded;
-    const refuse = (error: PublicOperationError) => {
+    const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
+    /** A refusal's bytes: the HTTP envelope before engagement, afterwards a JSON-RPC error with the request's ID. */
+    const writeRefusal = (error: PublicOperationError) => {
       if (!engaged || rpcId === undefined) { operationsFailure(response, error); return; }
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.destroy(); return; }
@@ -328,14 +364,27 @@ export function createOperationsMcp(options: {
       writeOperationsResponse(response, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId,
         error: { code: -32000, message: error.reason, data: error } }));
     };
+    /**
+     * A release's synchronous refusal (`ReadReleaseOptions.refuse`, a mutation's `refuse`): written inside the
+     * admitted phase that established it. A throw reaches the runner as a failed delivery; the response is ended.
+     */
+    const refuseInPhase = (error: PublicOperationError) => { transmit(() => { writeRefusal(error); }); };
+    /**
+     * A refusal written by this adapter outside any release. Nothing once the one write was attempted: a
+     * delivered answer stands, a failed one only ends the response. Never throws.
+     */
+    const refuse = (error: PublicOperationError) => {
+      if (wired) { if (deliveryFailed) terminateOperationsResponse(response); return; }
+      try { refuseInPhase(error); } catch { /* transmit ended the response; nothing is written again. */ }
+    };
     try {
       const parsed = path(request);
       if (!parsed.claimed || parsed.surface !== "mcp" || request.url !== "/mcp/operations") {
-        operationsFailure(response, failure("not_found", "operation_not_found")); return;
+        refuse(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
         response.setHeader("Allow", "POST");
-        operationsFailure(response, { ...failure("invalid_request", "method_not_allowed"), status: 405 }); return;
+        refuse({ ...failure("invalid_request", "method_not_allowed"), status: 405 }); return;
       }
       if (closing || (runtime.supported && !runtime.eligible())) { refuse(failure("unavailable", "release_not_eligible")); return; }
       if (!runtime.supported) {
@@ -366,13 +415,19 @@ export function createOperationsMcp(options: {
       if (!runtime.supported) { refuse(failure("unauthenticated", "unknown_mode")); return; }
       const operation = runtime.registry.get("session.describe");
       if (!operation) { refuse(failure("not_found", "operation_not_found")); return; }
-      const releaseOptions = { eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal };
+      // Every release writes its own final refusal inside the admitted phase that established it (`refuse`); a
+      // release that returns `refused` without writing leaves it to this adapter, and `refuse` never writes twice.
+      const releaseOptions = { eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, refuse: refuseInPhase };
       const message = body as Record<string, unknown>;
       // From here a refusal is a JSON-RPC error carrying the request's ID.
       const engage = () => { rpcId = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined; engaged = true; };
       // The one CallTool handler asks this for the called tool's released result. It
       // never runs application work: the request's own release supplies the answer.
       let answer: (name: string, args: unknown) => Promise<ToolResult> = async () => { throw new OperationError("not_found", "operation_not_found"); };
+      // The same for the resources handlers. Under the describe witness every resource request it reaches names an
+      // unknown resource: an exact view URI and every listing are this request's own release instead.
+      let answerResource: (request: { method: "list"; cursor: string | undefined } | { method: "read"; uri: string }) => Promise<Record<string, unknown>> =
+        async () => { throw resourceFailure(failure("not_found", "resource_not_found")); };
       let dispatched = false;
       // Set only from a witness snapshot: whether the listing may include the `M†` tools.
       let listedFullAuthority = false;
@@ -381,7 +436,8 @@ export function createOperationsMcp(options: {
         if (dispatched) throw new OperationError("internal", "invalid_operation");
         dispatched = true;
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-        server = new Server({ name: "worktree-control-operations", version: "1" }, { capabilities: { tools: {} } });
+        // Resources without subscription or change notifications: the SDK answers subscribe as an unknown method.
+        server = new Server({ name: "worktree-control-operations", version: "1" }, { capabilities: { tools: {}, resources: {} } });
         // The catalogue of this caller: `M†` tools only for the full authority of the witnessed description.
         server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: operationsMcpCatalogue(listedFullAuthority).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }));
         server.setRequestHandler(CallToolRequestSchema, async call => {
@@ -397,6 +453,10 @@ export function createOperationsMcp(options: {
             return { isError: true, content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload };
           }
         });
+        // The resources handlers answer only what the request's own release settles; templates are static and witnessed.
+        server.setRequestHandler(ListResourcesRequestSchema, request => answerResource({ method: "list", cursor: request.params?.cursor }) as Promise<ListResourcesResult>);
+        server.setRequestHandler(ReadResourceRequestSchema, request => answerResource({ method: "read", uri: request.params.uri }) as Promise<ReadResourceResult>);
+        server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => ({ ...template })) }));
         // Bound messages sent via send before Response allocation. SDK protocol
         // errors bypass send, so also bound the buffered Response. This is NOT release.
         let rejectOutput!: (error: unknown) => void;
@@ -437,12 +497,16 @@ export function createOperationsMcp(options: {
       };
       // No await, SDK send, or network drain inside admission. SDK security or
       // session headers cannot replace this boundary's response headers.
-      const write = (output: { status: number; buffer: Buffer }) => () => { writeOperationsResponse(response, output.status, output.buffer.toString("utf8")); };
+      const write = (output: { status: number; buffer: Buffer }) => () => {
+        transmit(() => { writeOperationsResponse(response, output.status, output.buffer.toString("utf8")); });
+      };
       /**
        * The describe witness: the current public DTO, captured in an admitted phase.
-       * Initialize, listing, notifications, session_describe and every body the SDK
-       * answers without dispatching a project tool are written only after a final
-       * readRelease reproduces it. An oversized DTO commits one refusal here, as on HTTP.
+       * Initialize, listing, notifications, session_describe, resource templates and
+       * every body the SDK answers without dispatching a project tool or resource are
+       * written only after a final readRelease reproduces it. An oversized DTO commits
+       * one refusal here, as on HTTP. `committed` without a snapshot means a refusal
+       * was written: nothing more is written for this request.
        */
       type Witness = { readonly serialized: string; readonly canonical: string; readonly fullAuthority: boolean };
       const witness = async (): Promise<Witness | undefined> => {
@@ -451,14 +515,15 @@ export function createOperationsMcp(options: {
           commit(dto) {
             const serialized = JSON.stringify(dto);
             if (Buffer.byteLength(serialized) > limits.responseBytes) {
-              // Throwing here would be remapped to release_commit_failed by the runner.
-              operationsFailure(response, failure("payload_too_large", "response_too_large")); return;
+              // A network write inside the phase; its failure is the release's failed delivery.
+              refuseInPhase(failure("payload_too_large", "response_too_large")); return;
             }
             // The released description itself, never a client hint: its canonical text is reproduced before any write.
+            // Buffer only: a throw here leaves nothing written, so the adapter's refusal may still be written.
             snapshot = Object.freeze({ serialized, canonical: canonicalJson(dto), fullAuthority: (dto as { fullAuthority?: unknown }).fullAuthority === true });
           } });
         if (initial.status !== "committed") { refuse(initial.error); return undefined; }
-        return snapshot;
+        return wired ? undefined : snapshot;
       };
       const releaseWitnessed = async (snapshot: { readonly canonical: string }, output: { status: number; buffer: Buffer }) => {
         const released = await runtime.runner.readRelease(operation, minted.context, {}, {
@@ -467,6 +532,8 @@ export function createOperationsMcp(options: {
       };
       const hint = projectToolHint(message);
       const tool = hint ? runtime.registry.get(hint.operation) : undefined;
+      const resource = hint ? null : projectResourceHint(message);
+      const view = resource ? runtime.registry.get(resource.method === "list" ? "project.list" : resource.target.operation) : undefined;
       // An `M†` tool is decided by the witness first: without full authority it is answered as an unknown
       // tool under that witness, and neither the operation nor its parse runs. The actor of a minted context
       // never changes, and the final release reproduces the same description before anything is written.
@@ -475,8 +542,9 @@ export function createOperationsMcp(options: {
         gate = await witness();
         if (!gate) return;
       }
-      if (!hint || !tool || (gate && !gate.fullAuthority)) {
-        // Initialize, listing, notifications and session_describe: the witness precedes SDK dispatch.
+      const target = hint && tool && !(gate && !gate.fullAuthority) ? tool : resource && view ? view : undefined;
+      if (!target) {
+        // Initialize, listing, notifications, session_describe and resource templates: the witness precedes SDK dispatch.
         const snapshot = gate ?? await witness();
         if (!snapshot) return;
         listedFullAuthority = snapshot.fullAuthority;
@@ -489,26 +557,34 @@ export function createOperationsMcp(options: {
         await releaseWitnessed(snapshot, await collect(await dispatch(true)));
         return;
       }
-      // A project tool. The SDK decides first: only its dispatch of this tool's call,
-      // with the arguments it parsed, starts the tool's release. Neither the describe
-      // witness nor any project work precedes that, so a describe failure cannot
-      // refuse a targeted read and a protocol rejection never reaches Git.
-      let settle: { resolve(result: ToolResult): void; reject(error: unknown): void } | undefined;
+      // A project tool or resource. The SDK decides first: only its dispatch of this tool's call,
+      // or of this resource request, with what it parsed, starts the release. Neither the describe
+      // witness nor any project work precedes that, so a describe failure cannot refuse a targeted
+      // read and a protocol rejection never reaches Git.
+      let settle: { resolve(result: unknown): void; reject(error: unknown): void } | undefined;
       let enter!: (args: unknown) => void;
       const entered = new Promise<{ arguments: unknown }>(resolve => { enter = args => resolve({ arguments: args }); });
-      answer = (name, args) => {
-        if (name !== hint.name || settle) return Promise.reject(new OperationError("not_found", "operation_not_found"));
-        return new Promise<ToolResult>((resolve, reject) => {
-          settle = { resolve, reject };
-          abandon = () => { reject(new OperationError("unavailable", "request_cancelled", { retry: "retry" })); };
-          engage(); enter(args);
-        });
-      };
+      const open = <T>(args: unknown) => new Promise<T>((resolve, reject) => {
+        settle = { resolve: resolve as (result: unknown) => void, reject };
+        abandon = () => { reject(new OperationError("unavailable", "request_cancelled", { retry: "retry" })); };
+        engage(); enter(args);
+      });
+      if (hint) {
+        answer = (name, args) => name !== hint.name || settle ? Promise.reject(new OperationError("not_found", "operation_not_found")) : open<ToolResult>(args);
+      } else if (resource) {
+        // Only the hinted request with the same raw URI enters; the listing's input is the SDK's parsed cursor.
+        answerResource = request => {
+          if (settle || request.method !== resource.method || (request.method === "read" && resource.method === "read" && request.uri !== resource.uri)) {
+            return Promise.reject(resourceFailure(failure("not_found", "resource_not_found")));
+          }
+          return open<Record<string, unknown>>(request.method === "list" ? projectResourceListInput(request.cursor) : resource.method === "read" ? resource.target.input : undefined);
+        };
+      }
       const sdk = dispatch(false);
       void sdk.catch(() => undefined);
       const first = await Promise.race([entered, sdk.then(answered => ({ answered }))]);
       if ("answered" in first) {
-        // The SDK answered without dispatching the tool (negotiation, protocol or
+        // The SDK answered without dispatching the tool or resource (negotiation, protocol or
         // parameter refusal, or a notification): no project work, describe witness.
         const snapshot = await witness();
         if (!snapshot) return;
@@ -517,19 +593,20 @@ export function createOperationsMcp(options: {
         await releaseWitnessed(snapshot, await collect(first.answered));
         return;
       }
-      // A project tool's answer, success or refusal, is released by that tool alone: its envelope is
-      // built outside admission and written only inside a fresh admitted phase of the same tool and
-      // arguments that reproduces it. The describe witness plays no part, so a change of unrelated
-      // authority never replaces the tool's own answer.
+      // A project tool's or resource's answer is released by that operation alone: its envelope is
+      // built outside admission and written only inside a fresh admitted phase of the same operation
+      // and input that reproduces it. The describe witness plays no part, so a change of unrelated
+      // authority never replaces the operation's own answer.
       let output: { status: number; buffer: Buffer } | undefined, staged = false;
-      const stageTool = async (result: ToolResult) => {
-        // One envelope per request: the handler is answered once, by this request's own release.
+      /** Answers the SDK handler once, by this request's own release, and buffers the SDK's envelope. Never a network write. */
+      const stageAnswer = async (deliver: (handler: NonNullable<typeof settle>) => void) => {
         if (!settle || staged) throw new OperationError("internal", "invalid_operation");
         staged = true;
-        settle.resolve(result);
+        deliver(settle);
         output = await collect(await sdk);
       };
-      const commitTool = () => { if (!output) throw new OperationError("internal", "invalid_operation"); write(output)(); };
+      const stageTool = (result: ToolResult) => stageAnswer(handler => { handler.resolve(result); });
+      const commitStaged = () => { if (!output) throw new OperationError("internal", "invalid_operation"); write(output)(); };
       // The DTO alone may not exceed the response ceiling; the envelope bound applies after the SDK.
       const toolValue = (dto: object): { result: ToolResult; canonical: string } => {
         const serialized = JSON.stringify(dto), canonical = canonicalJson(dto);
@@ -537,12 +614,12 @@ export function createOperationsMcp(options: {
           ? { result: Object.freeze({ ok: false as const, error: failure("payload_too_large", "response_too_large") }), canonical }
           : { result: Object.freeze({ ok: true as const, serialized, canonical }), canonical };
       };
-      if (tool.kind === "mutation") {
-        // Buffered success: staged once outside admission, written by the final admitted phase. Every refusal is a
-        // JSON-RPC error written synchronously inside the phase that established it. Called outside admission with
-        // this request's signal, which the deadline timer and the caller's departure abort.
+      if (target.kind === "mutation") {
+        // Only a tool is a mutation. Buffered success: staged once outside admission, written by the final admitted
+        // phase. Every refusal is a JSON-RPC error written synchronously inside the phase that established it. Called
+        // outside admission with this request's signal, which the deadline timer and the caller's departure abort.
         const { input, key } = withoutIdempotencyArgument(first.arguments);
-        const released = await runtime.runner.mutationRelease(tool, minted.context, input, {
+        const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
           async stage(value: object) {
             const staged = toolValue(value);
@@ -550,38 +627,57 @@ export function createOperationsMcp(options: {
             if (!staged.result.ok) throw new OperationError("payload_too_large", "response_too_large");
             await stageTool(staged.result);
           },
-          commit: commitTool,
-          refuse(error: PublicOperationError) { refuse(error); },
+          commit: commitStaged,
         });
-        if (released.status === "commit_failed") { deliveryFailed = true; terminateOperationsResponse(response); }
+        // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
+        if (released.status === "commit_failed") abandonDelivery();
         else if (released.status === "refused") refuse(released.error);
         return;
       }
-      const refusal = { stage: (error: PublicOperationError) => stageTool(Object.freeze({ ok: false as const, error })), commit: commitTool };
-      if (tool.kind === "query") {
+      /**
+       * The staged answer of a released DTO, and the canonical text the final phase must reproduce. A tool answers
+       * a result (an oversized DTO as an isError result); a resource answers its contents or listing, and an oversized
+       * DTO as a JSON-RPC -32000 error. A shape the listing cannot read throws: buffer only, nothing is written.
+       */
+      // The root leads only the first listing page, the one read without a cursor.
+      const firstPage = resource?.method === "list" && (first.arguments as { cursor?: unknown }).cursor === undefined;
+      const valueOf = (dto: object): { canonical: string; deliver: (handler: NonNullable<typeof settle>) => void } => {
+        const { result, canonical } = toolValue(dto);
+        if (!resource) return { canonical, deliver: handler => { handler.resolve(result); } };
+        if (!result.ok) return { canonical, deliver: handler => { handler.reject(resourceFailure(result.error)); } };
+        const answered = resource.method === "read"
+          ? projectResourceContents(resource.uri, result.serialized)
+          : projectResourceListing(dto, firstPage);
+        return { canonical, deliver: handler => { handler.resolve(answered); } };
+      };
+      // A tool's refusal is its own isError result: buffered by the SDK, then committed only by a fresh admitted phase that
+      // reproduces it. A resource's is a JSON-RPC -32000 error with nothing to buffer: the release writes it through
+      // `refuse` inside the admitted phase that established it (an input refusal after a fresh decision).
+      const refusal = resource ? {} : { refusal: { stage: (error: PublicOperationError) => stageTool(Object.freeze({ ok: false as const, error })), commit: commitStaged } };
+      if (target.kind === "query") {
         // Discovery runs once. The envelope is built from the value of a fresh decision and
         // written only after another fresh decision re-projects it unchanged.
-        const released = await runtime.runner.queryRelease(tool, minted.context, first.arguments, {
-          ...releaseOptions, refusal, async stage(value: object) { await stageTool(toolValue(value).result); }, commit: commitTool });
+        const released = await runtime.runner.queryRelease(target, minted.context, first.arguments, {
+          ...releaseOptions, ...refusal, async stage(value: object) { await stageAnswer(valueOf(value).deliver); }, commit: commitStaged });
         if (released.status !== "committed") refuse(released.error);
         return;
       }
       // A holder, not a local: the commit closure sets it, and narrowing must not assume undefined.
-      const first$: { value?: { result: ToolResult; canonical: string } } = {};
-      const read = await runtime.runner.readRelease(tool, minted.context, first.arguments, {
-        ...releaseOptions, refusal, commit(dto) { first$.value = toolValue(dto); } });
+      const first$: { value?: ReturnType<typeof valueOf> } = {};
+      const read = await runtime.runner.readRelease(target, minted.context, first.arguments, {
+        ...releaseOptions, ...refusal, commit(dto) { first$.value = valueOf(dto); } });
       if (read.status !== "committed") { refuse(read.error); return; }
-      // Committed without a value: the tool's refusal was written.
+      // Committed without a value: the operation's refusal was written.
       const value = first$.value;
-      if (!value) return;
-      await stageTool(value.result);
-      // A fresh read of the same tool must project exactly the value the envelope carries.
-      const released = await runtime.runner.readRelease(tool, minted.context, first.arguments, {
-        ...releaseOptions, expectedCanonical: value.canonical, commit: commitTool });
+      if (!value || wired) return;
+      await stageAnswer(value.deliver);
+      // A fresh read of the same operation must project exactly the value the envelope carries.
+      const released = await runtime.runner.readRelease(target, minted.context, first.arguments, {
+        ...releaseOptions, expectedCanonical: value.canonical, commit: commitStaged });
       if (released.status !== "committed") refuse(released.error);
     } catch (error) {
-      if (deliveryFailed) terminateOperationsResponse(response);
-      else refuse(operationsRequestFailure(error, abort.signal, timedOut));
+      // After the one write was attempted this only ends a failed response (`refuse`).
+      refuse(operationsRequestFailure(error, abort.signal, timedOut));
     } finally {
       // All application reads are awaited by this function, never by the SDK. A
       // project tool's handler waits only for this request's own answer, settled
@@ -606,11 +702,12 @@ export function createOperationsMcp(options: {
     claims(request: IncomingMessage) { return path(request).claimed; },
     handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
       // Match HTTP's fixed preflight: before path/method, slot, body or admission.
+      // Both early refusals are outside admission: a write that throws terminates the response, never rejects.
       if (presentedCredentials(request, "refuse").providerSession) {
-        operationsFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return Promise.resolve();
+        fallbackFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return Promise.resolve();
       }
       if (closing || accepted.size >= limits.maxInFlight) {
-        operationsFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
+        fallbackFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
       }
       const work = execute(request, response); accepted.add(work);
       const forget = () => { accepted.delete(work); }; void work.then(forget, forget);

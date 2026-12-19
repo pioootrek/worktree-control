@@ -526,6 +526,66 @@ async function main() {
     } finally { await operations.close(); }
   });
   check(client.getServerVersion()?.version === metadata.version, "MCP server version does not match the installed package.");
+  // D3-1e (row 1.R): the three project resources are views of project.list, project.status and project.worktrees on
+  // /mcp/operations. The fixture's one registration has no parent: the full-authority installation sees it as a
+  // project.list item with projectId null, which contributes no resource URI, and its registration ID is never a
+  // project ID. Every unknown or non-canonical URI is refused like a missing project; nothing is normalized.
+  await step("operations-installed-mcp-project-resources", async () => {
+    const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+    const operations = new Client({ name: "portable-operations-resources", version: "1" });
+    try {
+      await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      const rootUri = "worktree-switcher://projects";
+      const listedTool = await operations.callTool({ name: "project_list", arguments: {} });
+      check(!listedTool.isError, "Installed project_list failed.");
+      const parentless = listedTool.structuredContent.items.filter(item => item.projectId === null);
+      check(listedTool.structuredContent.items.length === 1 && parentless.length === 1 && parentless[0].registrations.length === 1
+        && parentless[0].registrations[0].registrationId === project.id && listedTool.structuredContent.nextCursor === null,
+      "The installation does not see the fixture registration as one parentless project.list item.");
+      const listed = await operations.listResources();
+      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri]) && listed.nextCursor === undefined,
+        "resources/list must hold only the root for a parentless registration, without a cursor.");
+      const templates = (await operations.listResourceTemplates()).resourceTemplates.map(template => template.uriTemplate).sort();
+      check(JSON.stringify(templates) === JSON.stringify([`${rootUri}/{projectId}/status`, `${rootUri}/{projectId}/worktrees`]), "resources/templates/list differs.");
+      const read = await operations.readResource({ uri: rootUri });
+      check(read.contents.length === 1 && read.contents[0].uri === rootUri && read.contents[0].mimeType === "application/json"
+        && read.contents[0].text === listedTool.content[0].text, "The root resource is not the first page of project.list.");
+      const missing = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none", effect: null } };
+      const refusedRead = async uri => {
+        const outcome = await operations.readResource({ uri }).then(value => ({ value }), error => ({ error }));
+        check(!("value" in outcome), `Installed resource read of ${uri} resolved instead of rejecting.`);
+        return outcome.error;
+      };
+      for (const uri of [`${rootUri}/missing-project/status`, `${rootUri}/missing-project/worktrees`, `${rootUri}/${project.id}/status`, `${rootUri}/${project.id}/worktrees`,
+        `${rootUri}?limit=1`, `${rootUri}/`, `${rootUri}/missing-project`, `${rootUri}/missing-project/status/`, `${rootUri}/missing-project/status?compact=true`,
+        "WORKTREE-SWITCHER://projects", "worktree-switcher://capacity", "worktree-switcher://tests/queue"]) {
+        const error = await refusedRead(uri);
+        check(error instanceof McpError && error.code === -32000 && error.message === "MCP error -32000: resource_not_found"
+          && JSON.stringify({ error: error.data }) === JSON.stringify(missing), `Installed resource read of ${uri} is not refused like a missing project.`);
+      }
+    } finally { await operations.close(); }
+  });
+  // D3-1e: the legacy /mcp session no longer serves identity or project reads, as tools or as resources. Capacity and
+  // the test queue keep their resources there until their own families.
+  await step("legacy-mcp-project-reads-removed", async () => {
+    const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+    const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"];
+    const tools = (await client.listTools()).tools.map(({ name }) => name);
+    for (const name of removed) {
+      check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
+      const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
+      check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
+    }
+    const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
+    check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]), "Legacy MCP resources differ.");
+    check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
+    // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
+    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
+      const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
+      check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
+        `Removed legacy MCP resource ${uri} is not unknown.`);
+    }
+  });
   const call = async (name, args = {}) => {
     const result = await client.callTool({ name, arguments: args });
     check(!result.isError, `${name} returned an MCP error.`);
@@ -533,13 +593,24 @@ async function main() {
   };
   await step("mcp-runtime", async () => {
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    for (const name of ["list_projects", "list_worktrees", "claim_project", "start_project", "restart_project", "stop_project", "release_project_claim"]) check(tools.includes(name), `MCP tool missing: ${name}`);
-    const projects = await call("list_projects");
-    check(projects[0].id === project.id, "MCP project identity mismatch.");
-    const worktrees = await call("list_worktrees", { projectId: project.id });
-    const worktreePath = check(worktrees.find((item) => item.path === fixture)?.path, "Fixture worktree was not discovered.");
+    for (const name of ["list_test_presets", "claim_project", "start_project", "restart_project", "stop_project", "release_project_claim"]) check(tools.includes(name), `MCP tool missing: ${name}`);
+    // The registration ID is the project ID of the legacy runtime tools; its parentless worktree is found by the
+    // existing preset discovery (D3-1e removed list_projects and list_worktrees from this endpoint).
+    const discovered = await call("list_test_presets", { projectId: project.id });
+    const worktreePath = check(discovered.find((item) => item.worktreePath === fixture)?.worktreePath, "Fixture worktree was not discovered.");
+    // The claim seen by the stateless operations surface, which holds no coordination session: `other` while claimed.
+    const operationsClaim = async () => {
+      const reader = new Client({ name: "portable-operations-claim", version: "1" });
+      try {
+        await reader.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+        const listed = await reader.callTool({ name: "project_list", arguments: {} });
+        check(!listed.isError, "Installed project_list failed.");
+        return check(listed.structuredContent.items.flatMap(item => item.registrations).find(entry => entry.registrationId === project.id), "The fixture registration is not listed.").claim;
+      } finally { await reader.close(); }
+    };
     const claim = await call("claim_project", { projectId: project.id, worktreePath, reason: "Portable package verification", idempotencyKey: "claim-1", responseMode: "compact" });
     const reservationId = claim.reservationId;
+    check(await operationsClaim() === "other", "The operations surface does not see the legacy claim.");
     const health = async () => {
       const response = await fetch(`http://127.0.0.1:${fixturePort}/`, { signal: AbortSignal.timeout(1_000) });
       const value = await response.json();
@@ -558,8 +629,7 @@ async function main() {
     check(replay.replayed === true && first.pid !== second.pid && third.pid !== second.pid, "Runtime idempotency/PID assertions failed.");
     await call("stop_project", { projectId: project.id, reservationId, idempotencyKey: "stop-2" });
     await call("release_project_claim", { projectId: project.id, reservationId });
-    const status = await call("get_project_status_compact", { projectId: project.id });
-    check(status.status.reservation === null, "Claim remained after release.");
+    check(await operationsClaim() === "none", "Claim remained after release.");
   });
 
   await client.close();

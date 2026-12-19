@@ -3,7 +3,9 @@
 **Version boundary for the live step.** Reproduce the two-agent browser
 trial with a revision from before the [retirement of owner sessions](../docs/authentication.md#retire-owner-sessions-integration-branch).
 The historical live script uses `identity list-agents` and `identity create-agent`.
-Both commands are gone at schema 57. On that branch, the offline credential
+Both commands are gone at schema 57. The live script also checks
+`get_identity`, which left the legacy MCP catalogue in D3-1e. On the
+integration branch, the offline credential
 probe still works in token mode, but creating an agent requires `better-auth`.
 Keep the pilot isolated and leave the running controller's mode unchanged.
 

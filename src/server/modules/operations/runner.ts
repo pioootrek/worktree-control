@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
-import { currentAuthorityWithCredential, mintedListener, type AuthenticationContext, type CredentialRef, type CurrentAuthority } from "./authentication-context";
+import { currentAuthorityWithCredential, isListenerClosure, mintedListener, type AuthenticationContext, type CredentialRef, type CurrentAuthority } from "./authentication-context";
 import { decideWith } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
@@ -165,16 +165,41 @@ export interface ReadReleaseOptions<P> extends RunOptions {
   commit(value: P): void;
   /**
    * Buffered delivery of a refusal (MCP). Without it a refusal is only
-   * returned. With it, a refusal of the operation itself is staged outside
-   * admission and committed only inside a fresh admitted phase of the same
-   * operation and input that reproduces the identical public error; then the
-   * result is `committed`. When the fresh phase answers anything else, nothing
-   * staged is committed and that fresh answer is returned as `refused`
-   * (`conflict`/`release_payload_changed` when it would now succeed). The
-   * release policy's own refusals (eligibility, deadline, cancellation) are
-   * never staged. Not combined with `expectedCanonical`.
+   * returned, or written by `refuse`. With it, a refusal of the operation
+   * itself is staged outside admission and committed only inside a fresh
+   * admitted phase of the same operation and input that reproduces the
+   * identical public error; then the result is `committed`. When the fresh
+   * phase answers anything else, nothing staged is committed: that fresh
+   * answer (`conflict`/`release_payload_changed` when it would now succeed) is
+   * written by `refuse` when given, otherwise returned as `refused`. A refusal
+   * of the request's release policy (recognized by its origin in this call,
+   * never by its reason), a refused database admission and a failed `stage`
+   * are never staged. Not combined with `expectedCanonical`.
    */
   refusal?: RefusalRelease;
+  /**
+   * Direct, synchronous write of a refusal (HTTP, and MCP for an answer it
+   * did not stage), inside the final admitted phase that established it,
+   * after a fresh release policy and the deadline. Without `refusal`, every
+   * refusal of the operation is written here: one found in an admitted phase
+   * in that phase (a read runs once, a query's work never runs again), one
+   * found before any admission (input, key, registration) in one admitted
+   * phase whose fresh authority, listener and policy checks come first and
+   * whose own refusal is written instead. With `refusal`, only what the
+   * staged refusal cannot carry: a different fresh denial, a success that
+   * became `release_payload_changed`, and a refusal after a staged success
+   * or with `expectedCanonical`. Then the result is `committed`; a throw or
+   * thenable is `commit_failed`, never followed by another write. A refusal
+   * of the release policy, a refused admission, invalid delivery options and
+   * a failed `stage` are only returned as `refused`, for the transport. With
+   * `refuse` or `refusal`, an operation's refusal that would be staged or
+   * written after `signal` aborted is returned as `unavailable`/
+   * `request_cancelled` instead, never with its own reason. A closed
+   * listener found by a phase's revalidation, when eligibility was lost with
+   * it (maintenance, shutdown), is returned as `listener_closed`: authority
+   * comes first, and the policy's `release_not_eligible` never replaces it.
+   */
+  refuse?(error: PublicOperationError): void;
 }
 export interface RefusalRelease {
   /** Prepares the refusal outside admission, for example a protocol envelope. Must not write to the caller. */
@@ -182,8 +207,6 @@ export interface RefusalRelease {
   /** Synchronous write of the staged refusal, inside the admitted phase that reproduced it. Never retried. */
   commit(error: PublicOperationError): void;
 }
-/** Refusals that belong to the request's release policy, not to the operation: never staged as the operation's answer. */
-const RELEASE_POLICY_REASONS: readonly string[] = Object.freeze(["release_not_eligible", "release_timed_out", "request_cancelled"]);
 export type ReadReleaseResult =
   | { status: "committed" }
   | { status: "refused"; error: PublicOperationError }
@@ -283,6 +306,22 @@ interface MutationDelivery<P> {
   outcome: ReadReleaseResult | null;
 }
 
+/** The captured release of one `readRelease` or `queryRelease` call: its policy and its one write. */
+interface ReadDelivery {
+  /** The options object, receiver of `refuse`. */
+  receiver: object;
+  /** The direct refusal write; undefined when refusals are only returned (or staged). */
+  refuse: ((error: PublicOperationError) => void) | undefined;
+  /** The request's release policy (`releaseCheck`); every refusal it throws is recorded in `policy`. */
+  check: (now: number) => void;
+  deadline: number;
+  signal: AbortSignal | undefined;
+  /** Refusals of this call's release policy, recognized by identity (their origin), never by reason. */
+  policy: WeakSet<object>;
+  /** Set before the one write (`commit`, the staged refusal's `commit` or `refuse`); never cleared. */
+  attempted: boolean;
+}
+
 /** The release policy of one admitted phase; `passed` once it allowed this phase. */
 interface PhaseGuard { passed: boolean; check(now: number): void }
 
@@ -310,6 +349,13 @@ interface QueryProgress<I> {
   resources?: ResolvedResources;
 }
 
+/** A query's checked definition, read once, and its parsed input: everything before step 1. */
+interface QueryDefinition<I> {
+  work: (plan: unknown, signal: AbortSignal) => Promise<unknown>;
+  timeout: number | undefined;
+  planned: Planned<I>;
+}
+
 /** What steps 1 and 2 of a query leave for its release. The work result never leaves the runner unprojected. */
 interface QueryWorked<R> {
   gate: Gate;
@@ -329,19 +375,69 @@ function refusalOf(value: unknown, expectedCanonical: string | undefined): Refus
   });
 }
 
+/** Every `release_not_eligible` a release policy threw, by identity: an operation's equal error is never in it. */
+const eligibilityLost = new WeakSet<object>();
+
+/**
+ * The answer when a release policy, checked again before a refusal is written
+ * or committed, threw `lost`. Authority first: when `error` is the closed
+ * listener that the phase's own revalidation found (the boundary's refusal,
+ * by identity) and the policy lost eligibility with it (maintenance and
+ * shutdown close both), that `listener_closed` stays the answer, returned for
+ * the transport. Otherwise the policy's refusal. Never throws.
+ */
+function afterPolicy(error: unknown, lost: unknown): unknown {
+  return isListenerClosure(error) && typeof lost === "object" && lost !== null && eligibilityLost.has(lost) ? error : lost;
+}
+
 /** The release policy of a request, checked at the start of an admitted phase (decision Y). */
 function releaseCheck(options: object, eligible: () => boolean, connected: () => boolean, deadline: number, signal: AbortSignal | undefined) {
   return (now: number) => {
     // Throwing predicates, like thenables and non-booleans, give no answer (decision W).
     let allowed = false;
     try { allowed = holds(Reflect.apply(eligible, options, [])); } catch { /* no answer */ }
-    if (!allowed) throw new OperationError("unavailable", "release_not_eligible");
+    if (!allowed) {
+      const lost = new OperationError("unavailable", "release_not_eligible");
+      eligibilityLost.add(lost);
+      throw lost;
+    }
     if (!Number.isFinite(now)) throw new OperationError("internal", "invalid_input");
     if (now >= deadline) throw new OperationError("unavailable", "release_timed_out", { retry: "retry" });
     let open = false;
     try { open = holds(Reflect.apply(connected, options, [])); } catch { /* no answer */ }
     if (!open || signal?.aborted) throw cancelled();
   };
+}
+
+/**
+ * The delivery of one read or query release. Its `check` is the request's
+ * release policy, and each refusal that policy throws is remembered by
+ * identity, so an operation's own error with the same public fields is still
+ * the operation's.
+ */
+function readDelivery(options: object, eligible: () => boolean, connected: () => boolean, deadline: number,
+  signal: AbortSignal | undefined, refuse: ((error: PublicOperationError) => void) | undefined): ReadDelivery {
+  const policy = new WeakSet<object>();
+  const check = releaseCheck(options, eligible, connected, deadline, signal);
+  return {
+    receiver: options, refuse, deadline, signal, policy, attempted: false,
+    check: (now: number) => {
+      try { check(now); } catch (error) {
+        if (typeof error === "object" && error !== null) policy.add(error);
+        throw error;
+      }
+    },
+  };
+}
+
+/**
+ * Whether a refusal is the operation's own, so it may be staged or written:
+ * neither a refusal of this call's release policy (by identity) nor a refused
+ * database admission. Never throws.
+ */
+function operationRefusal(delivery: ReadDelivery, error: unknown): boolean {
+  if (typeof error === "object" && error !== null && delivery.policy.has(error)) return false;
+  return !admissionFailureOf(error);
 }
 
 /** Whether an admitted phase is still running synchronously; `authorizePrincipal` works only then. */
@@ -835,52 +931,76 @@ export class OperationRunner {
    * result is never reused: expectedCanonical validates a buffered payload
    * against a fresh read. A commit failure confirms no successful release;
    * it cannot undo bytes the callback already wrote, or promise client receipt.
+   * A refusal is staged (`refusal`), written (`refuse`) or returned, as
+   * `ReadReleaseOptions` describes; a call has at most one write.
    */
   async readRelease<I, R, P extends object>(operation: Operation<I, R, P> | StreamOperation<I, R, P>, context: AuthenticationContext,
     raw: unknown, options: ReadReleaseOptions<P>): Promise<ReadReleaseResult> {
     const { signal } = options;
-    let refusal: RefusalRelease | undefined, check: ((now: number) => void) | undefined, deadline = 0;
+    let refusal: RefusalRelease | undefined, delivery: ReadDelivery | undefined;
     let gate: Gate | undefined, planned: Planned<I> | undefined;
+    // The refusal of the admitted read, rethrown for its staged delivery; nothing else that leaves admission is staged.
+    const held: { refused: boolean; error: unknown } = { refused: false, error: undefined };
+    const read = operation as ReadOperation<I, R, P>;
     try {
       if (operation.kind !== "read") throw new OperationError("internal", "invalid_operation");
-      const read = operation as ReadOperation<I, R, P>;
-      // Capture the call's policy and payload before waiting for admission.
-      const { eligible, connected, expectedCanonical, commit, idempotencyKey } = options;
-      deadline = options.deadline;
+      // Capture the call's policy, payload and writes before waiting for admission.
+      const { eligible, connected, expectedCanonical, commit, refuse, idempotencyKey } = options;
+      const deadline = options.deadline;
       if (typeof eligible !== "function" || typeof connected !== "function" || typeof commit !== "function"
-        || !Number.isFinite(deadline) || (expectedCanonical !== undefined && typeof expectedCanonical !== "string")) {
+        || !Number.isFinite(deadline) || (expectedCanonical !== undefined && typeof expectedCanonical !== "string")
+        || (refuse !== undefined && typeof refuse !== "function")) {
         throw new OperationError("invalid_request", "invalid_input");
       }
       refusal = refusalOf(options.refusal, expectedCanonical);
-      check = releaseCheck(options, eligible, connected, deadline, signal);
+      delivery = readDelivery(options, eligible, connected, deadline, signal, refuse);
       gate = gateOf(read);
       if (!this.registeredFor(read, context)) throw notRegistered();
       this.idempotency(false, idempotencyKey);
       planned = this.planned(read, raw, gate);
-      const ready = planned, policy = check;
-      return await this.runtime.admission.run(() => {
-        const value = this.readPhase(read, context, ready, signal, policy);
-        // canonicalJson runs the strict serializer and sorts object keys;
-        // serializeRelease alone returns data, not canonical comparison text.
-        if (expectedCanonical !== undefined && canonicalJson(value) !== expectedCanonical) {
-          throw new OperationError("conflict", "release_payload_changed");
+      const ready = planned, active = delivery;
+      // Without a staged delivery, the read's refusal is written in the phase that found it: the read runs once.
+      const direct = refusal === undefined && active.refuse !== undefined;
+      return await this.runtime.admission.run((): ReadReleaseResult => {
+        let value: P;
+        try {
+          value = this.readPhase(read, context, ready, signal, active.check);
+          // canonicalJson runs the strict serializer and sorts object keys;
+          // serializeRelease alone returns data, not canonical comparison text.
+          if (expectedCanonical !== undefined && canonicalJson(value) !== expectedCanonical) {
+            throw new OperationError("conflict", "release_payload_changed");
+          }
+        } catch (error) {
+          if (direct) return this.refuseRead(active, error);
+          held.refused = true;
+          held.error = error;
+          throw error;
         }
-        return this.commitRelease(options, commit, value, deadline);
+        return this.commitRelease(options, commit, value, active);
       }, { signal });
     } catch (error) {
       const refused = failure(error, null, signal);
-      if (!refusal || !gate || !check) return { status: "refused", error: refused };
-      const read = operation as ReadOperation<I, R, P>, policy = check, ready = planned, frozenGate = gate;
+      const active = delivery, frozenGate = gate, ready = planned;
+      // Invalid options, the release policy, a refused admission: returned as they are, never staged or written.
+      if (!active || !frozenGate || !operationRefusal(active, error)) return { status: "refused", error: refused };
+      // Admitted, but the read did not refuse (the commit's own failure): returned.
+      if (ready && !(held.refused && held.error === error)) return { status: "refused", error: refused };
+      // The operation's refusal for a caller who already left: cancelled, never its reason, which no fresh phase
+      // validated and which the transport would write. Without either delivery only the refusal is returned, as by `run`.
+      if (signal?.aborted && (refusal || active.refuse)) return { status: "refused", error: failure(cancelled(), null, signal) };
       // Reproduced in a fresh phase: the full read when its input parsed, otherwise the authority,
       // listener and policy checks (never the account-mode gate, which input refusals precede)
       // before the same input refusal.
-      return this.releaseRefusal(refusal, refused, signal, deadline, policy, () => {
+      const reproduce = () => {
         if (!ready) {
-          this.revalidate(context, frozenGate, policy);
+          this.revalidate(context, frozenGate, active.check);
           throw error;
         }
-        this.readPhase(read, context, ready, signal, policy);
-      });
+        this.readPhase(read, context, ready, signal, active.check);
+      };
+      if (refusal) return this.releaseRefusal(refusal, active, refused, reproduce);
+      if (active.refuse && !ready) return this.freshRefusal(active, refused, reproduce);
+      return { status: "refused", error: refused };
     }
   }
 
@@ -924,33 +1044,88 @@ export class OperationRunner {
    * Buffered delivery of an operation's refusal: `stage` outside admission,
    * then a fresh admitted phase that runs `reproduce` (which throws the
    * operation's current refusal) and commits the staged refusal only when the
-   * fresh public error is identical and the release policy still holds. The
-   * policy is applied once more after the match, whatever step refused: a
-   * refusal raised before `reproduce` reached the policy (a revoked
-   * credential, a closed listener, the account-mode gate in an earlier
-   * order) is never written to a caller who left, became ineligible or ran
-   * out of time while it was staged. Never throws.
+   * fresh public error is identical, is the operation's own (neither this
+   * call's release policy, recognized by identity, nor a refused database
+   * admission) and the release policy still holds. The policy is applied
+   * once more after the match, whatever step refused: a refusal raised before
+   * `reproduce` reached the policy (a revoked credential, a closed listener,
+   * the account-mode gate in an earlier order) is never written to a caller
+   * who left, became ineligible or ran out of time while it was staged; a
+   * closed listener whose eligibility went with it is returned as
+   * `listener_closed` (`afterPolicy`). Any other fresh answer commits
+   * nothing staged and goes to `refuseRead` (written by `refuse` when given,
+   * otherwise returned); a success is `conflict`/`release_payload_changed`.
+   * Never throws.
    */
-  private async releaseRefusal(refusal: RefusalRelease, error: PublicOperationError, signal: AbortSignal | undefined, deadline: number,
-    policy: (now: number) => void, reproduce: () => void): Promise<ReadReleaseResult> {
-    if (signal?.aborted || RELEASE_POLICY_REASONS.includes(error.reason)) return { status: "refused", error };
+  private async releaseRefusal(refusal: RefusalRelease, delivery: ReadDelivery, error: PublicOperationError,
+    reproduce: () => void): Promise<ReadReleaseResult> {
+    const { signal, deadline } = delivery;
+    // A caller who left is never staged for, nor handed the unvalidated refusal.
+    if (signal?.aborted) return { status: "refused", error: failure(cancelled(), null, signal) };
     try {
       const expected = canonicalJson(error);
       await this.runtime.admission.idle(async () => { await Reflect.apply(refusal.stage, refusal, [error]); });
       if (signal?.aborted) throw cancelled();
       return await this.runtime.admission.run((): ReadReleaseResult => {
-        let fresh: PublicOperationError | null = null;
-        try { reproduce(); } catch (thrown) { fresh = failure(thrown, null, signal); }
-        if (fresh === null) throw new OperationError("conflict", "release_payload_changed");
-        if (canonicalJson(fresh) !== expected) return { status: "refused", error: fresh };
+        let fresh: unknown, refused = false;
+        try { reproduce(); } catch (thrown) { fresh = thrown; refused = true; }
+        if (!refused) return this.refuseRead(delivery, new OperationError("conflict", "release_payload_changed"));
+        if (!operationRefusal(delivery, fresh) || canonicalJson(failure(fresh, null, signal)) !== expected) return this.refuseRead(delivery, fresh);
         // A clock without a finite answer is the deadline itself: eligibility first, then `release_timed_out`.
-        const now = this.policyClock();
-        policy(Number.isFinite(now) ? now : deadline);
-        return this.commitRelease(refusal, refusal.commit, error, deadline);
+        try { delivery.check(this.policyNow(deadline)); } catch (lost) { throw afterPolicy(fresh, lost); }
+        return this.commitRelease(refusal, refusal.commit, error, delivery);
       }, { signal });
     } catch (thrown) {
       return { status: "refused", error: failure(thrown, null, signal) };
     }
+  }
+
+  /**
+   * A refusal found outside any admitted phase, written directly: one fresh
+   * admitted phase runs `reproduce`, which throws that refusal after the
+   * checks that precede it (or the fresh refusal of one of them), and
+   * `refuseRead` writes what it threw. A refused admission is returned.
+   * Never throws.
+   */
+  private async freshRefusal(delivery: ReadDelivery, error: PublicOperationError, reproduce: () => void): Promise<ReadReleaseResult> {
+    try {
+      return await this.runtime.admission.run((): ReadReleaseResult => {
+        try { reproduce(); } catch (thrown) { return this.refuseRead(delivery, thrown); }
+        // `reproduce` always throws; without a fresh refusal nothing is written.
+        return { status: "refused", error };
+      }, { signal: delivery.signal });
+    } catch (thrown) {
+      return { status: "refused", error: failure(thrown, null, delivery.signal) };
+    }
+  }
+
+  /**
+   * Writes a refusal established in this admitted phase through `refuse`.
+   * Without `refuse`, and for a refusal of this call's release policy or of
+   * the database admission, it is only returned. Otherwise a fresh release
+   * policy (at the deadline when the clock gives no finite answer) and then
+   * the deadline come before the call's one write; a refusal of either is
+   * returned instead, except that a closed listener this phase's
+   * revalidation found stays the returned answer when eligibility was lost
+   * with it (`afterPolicy`); it is still never written here. Must run inside
+   * an admitted phase. Never throws.
+   */
+  private refuseRead(delivery: ReadDelivery, error: unknown): ReadReleaseResult {
+    const returned = (thrown: unknown): ReadReleaseResult => ({ status: "refused", error: failure(thrown, null, delivery.signal) });
+    const refuse = delivery.refuse;
+    if (!refuse || !operationRefusal(delivery, error)) return returned(error);
+    try {
+      delivery.check(this.policyNow(delivery.deadline));
+      return this.commitRelease(delivery.receiver, refuse, failure(error, null, delivery.signal), delivery);
+    } catch (thrown) {
+      return returned(afterPolicy(error, thrown));
+    }
+  }
+
+  /** The runtime clock for a delivery's release policy: the deadline itself when the clock gives no finite answer. Never throws. */
+  private policyNow(deadline: number): number {
+    const now = this.policyClock();
+    return Number.isFinite(now) ? now : deadline;
   }
 
   /**
@@ -976,25 +1151,36 @@ export class OperationRunner {
 
   /** Steps 1 and 2 of a query: the admitted authorization and plan, then the bounded work outside admission. */
   private async queryWork<I, R, P extends object>(operation: QueryOperation<I, R, P>, context: AuthenticationContext, raw: unknown,
-    signal: AbortSignal | undefined, check?: (now: number) => void, progress?: QueryProgress<I>): Promise<QueryWorked<R>> {
-    const { admission } = this.runtime;
+    signal: AbortSignal | undefined): Promise<QueryWorked<R>> {
+    const definition = this.queryDefinition(operation, raw);
+    const { planned } = definition;
+    const first = await this.runtime.admission.run(() => this.queryStart(operation, context, planned, signal), { signal });
+    if (signal?.aborted) throw cancelled();
+    const outcome = await this.queryRun<R>(operation, definition, first.plan, signal);
+    return { gate: planned.gate, refs: planned.refs, resources: first.phase.resources, outcome };
+  }
+
+  /** A query's own definition checks, then its parsed input and references; before any admitted phase. */
+  private queryDefinition<I, R, P extends object>(operation: QueryOperation<I, R, P>, raw: unknown): QueryDefinition<I> {
     const work: unknown = operation.work, timeout: unknown = operation.timeoutMs;
     if (typeof work !== "function" || typeof operation.plan !== "function" || (timeout !== undefined && (!Number.isSafeInteger(timeout) || (timeout as number) < 1))) {
       throw new OperationError("internal", "invalid_operation");
     }
-    const gate = gateOf(operation);
-    const planned = this.planned(operation, raw, gate);
-    if (progress) { progress.planned = planned; progress.step = "plan"; }
-    const first = await admission.run(() => this.queryStart(operation, context, planned, signal, check), { signal });
-    if (signal?.aborted) throw cancelled();
-    if (progress) { progress.resources = first.phase.resources; progress.step = "work"; }
+    const planned = this.planned(operation, raw, gateOf(operation));
+    return { work: work as QueryDefinition<I>["work"], timeout: timeout as number | undefined, planned };
+  }
 
-    // 2. The asynchronous work, outside admission, bounded and cancellable. A caller that
-    //    already holds admission (`run` joins it) is suspended through `idle`, so other
-    //    admissions, provider borrows included, proceed while the work waits.
-    const outcome = await admission.idle(async (): Promise<{ ok: true; value: R } | { ok: false; error: unknown }> => {
+  /**
+   * Step 2 of a query: the asynchronous work, outside admission, bounded and
+   * cancellable. A caller that already holds admission (`run` joins it) is
+   * suspended through `idle`, so other admissions, provider borrows included,
+   * proceed while the work waits. Runs the work once.
+   */
+  private queryRun<R>(operation: object, definition: QueryDefinition<unknown>, plan: unknown,
+    signal: AbortSignal | undefined): Promise<{ ok: true; value: R } | { ok: false; error: unknown }> {
+    return this.runtime.admission.idle(async (): Promise<{ ok: true; value: R } | { ok: false; error: unknown }> => {
       const controller = new AbortController();
-      const limit = Math.min((timeout as number | undefined) ?? Number.POSITIVE_INFINITY, this.runtime.queryDeadlineMs ?? 30_000);
+      const limit = Math.min(definition.timeout ?? Number.POSITIVE_INFINITY, this.runtime.queryDeadlineMs ?? 30_000);
       let timedOut = false;
       const onAbort = () => controller.abort();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1002,7 +1188,7 @@ export class OperationRunner {
       timer.unref?.();
       try {
         let pending: Promise<R>;
-        try { pending = Promise.resolve((work as (plan: unknown, signal: AbortSignal) => Promise<R>).call(operation, first.plan, controller.signal)); }
+        try { pending = Promise.resolve(definition.work.call(operation, plan, controller.signal) as Promise<R>); }
         catch (error) { pending = Promise.reject(error); }
         try {
           const settled = await untilAbort(pending, controller.signal);
@@ -1017,8 +1203,6 @@ export class OperationRunner {
         signal?.removeEventListener("abort", onAbort);
       }
     });
-    if (progress) progress.step = "release";
-    return { gate, refs: planned.refs, resources: first.phase.resources, outcome };
   }
 
   /** Step 1 of a query: a fresh decision (`check` first) and the synchronous plan. Must run inside an admitted phase. */
@@ -1053,77 +1237,140 @@ export class OperationRunner {
    * resolution, re-projects the same work result, refuses a different
    * canonical value (`conflict`/`release_payload_changed`) and only then
    * commits. The work runs once; nothing it found is released without the
-   * final decision. `stage` must not write to the caller.
+   * final decision. `stage` must not write to the caller. Refusals as in
+   * `readRelease`: without `refusal`, `refuse` writes the refusal of step 1 or
+   * 3 in that phase, and a refusal of the input or a failed work (a timeout)
+   * in one fresh phase that decides again on the same resolution first; with
+   * `refusal`, the step that refused is reproduced. After a staged success a
+   * refusal is never staged: only `refuse` writes it.
    */
   async queryRelease<I, R, P extends object>(operation: AnyOperation, context: AuthenticationContext, raw: unknown,
     options: ReadReleaseOptions<P> & { stage?(value: P): Promise<void> }): Promise<ReadReleaseResult> {
     const { signal } = options;
     const progress: QueryProgress<I> = { step: "input" };
-    let refusal: RefusalRelease | undefined, check: ((now: number) => void) | undefined, deadline = 0;
+    let refusal: RefusalRelease | undefined, delivery: ReadDelivery | undefined;
     let worked: QueryWorked<R> | undefined;
+    // The refusal of an admitted phase, rethrown for its staged delivery; nothing else that leaves admission is staged.
+    const held: { refused: boolean; error: unknown } = { refused: false, error: undefined };
     const query = operation as QueryOperation<I, R, P>;
     try {
       if (operation.kind !== "query") throw new OperationError("internal", "invalid_operation");
-      const { eligible, connected, commit, stage, idempotencyKey } = options;
-      deadline = options.deadline;
+      const { eligible, connected, commit, refuse, stage, idempotencyKey } = options;
+      const deadline = options.deadline;
       if (typeof eligible !== "function" || typeof connected !== "function" || typeof commit !== "function"
-        || !Number.isFinite(deadline) || (stage !== undefined && typeof stage !== "function") || options.expectedCanonical !== undefined) {
+        || !Number.isFinite(deadline) || (stage !== undefined && typeof stage !== "function") || options.expectedCanonical !== undefined
+        || (refuse !== undefined && typeof refuse !== "function")) {
         throw new OperationError("invalid_request", "invalid_input");
       }
       refusal = refusalOf(options.refusal, undefined);
-      check = releaseCheck(options, eligible, connected, deadline, signal);
+      delivery = readDelivery(options, eligible, connected, deadline, signal, refuse);
       if (!this.registeredFor(query, context)) throw notRegistered();
       this.idempotency(false, idempotencyKey);
-      const policy = check;
-      const done = await this.queryWork(query, context, raw, signal, policy, progress);
+      const active = delivery, { admission } = this.runtime;
+      // Without a staged delivery, the refusal of steps 1 and 3 is written in that phase.
+      const direct = refusal === undefined && active.refuse !== undefined;
+      /** A refusal of an admitted phase: written there (`writes`), otherwise held and rethrown. */
+      const refusedIn = (writes: boolean, error: unknown): ReadReleaseResult => {
+        if (writes) return this.refuseRead(active, error);
+        held.refused = true;
+        held.error = error;
+        throw error;
+      };
+      /** One admitted phase before the final one: its value, or the answer `refusedIn` gave. */
+      const admitted = <T>(body: () => T) => admission.run((): ReadReleaseResult | { value: T } => {
+        try { return { value: body() }; } catch (error) { return refusedIn(direct, error); }
+      }, { signal });
+      const definition = this.queryDefinition(query, raw);
+      const { planned } = definition;
+      progress.planned = planned;
+      progress.step = "plan";
+      const first = await admitted(() => this.queryStart(query, context, planned, signal, active.check));
+      if (!("value" in first)) return first;
+      if (signal?.aborted) throw cancelled();
+      const resources = first.value.phase.resources;
+      progress.resources = resources;
+      progress.step = "work";
+      const outcome = await this.queryRun<R>(query, definition, first.value.plan, signal);
+      progress.step = "release";
+      const done: QueryWorked<R> = { gate: planned.gate, refs: planned.refs, resources, outcome };
       worked = done;
-      const { admission } = this.runtime;
       let expected: string | undefined;
       if (stage) {
-        const staged = await admission.run(() => this.queryPhase(query, context, done, signal, policy), { signal });
-        expected = canonicalJson(staged);
+        const staged = await admitted(() => this.queryPhase(query, context, done, signal, active.check));
+        if (!("value" in staged)) return staged;
+        // A caller who left during that phase: no envelope is prepared (step 3, so only returned).
+        if (signal?.aborted) throw cancelled();
+        expected = canonicalJson(staged.value);
         // From here a refusal is never staged: `stage` already prepared this call's one envelope.
         progress.step = "staged";
-        await admission.idle(async () => { await Reflect.apply(stage, options, [staged]); });
+        await admission.idle(async () => { await Reflect.apply(stage, options, [staged.value]); });
         if (signal?.aborted) throw cancelled();
       }
+      // After a staged success only `refuse` writes a refusal; before, as in steps 1 and 3.
+      const writes = expected === undefined ? direct : active.refuse !== undefined;
       return await admission.run((): ReadReleaseResult => {
-        const value = this.queryPhase(query, context, done, signal, policy);
-        if (expected !== undefined && canonicalJson(value) !== expected) throw new OperationError("conflict", "release_payload_changed");
-        return this.commitRelease(options, commit, value, deadline);
+        let value: P;
+        try {
+          value = this.queryPhase(query, context, done, signal, active.check);
+          if (expected !== undefined && canonicalJson(value) !== expected) throw new OperationError("conflict", "release_payload_changed");
+        } catch (error) {
+          return refusedIn(writes, error);
+        }
+        return this.commitRelease(options, commit, value, active);
       }, { signal });
     } catch (error) {
       const refused = failure(error, null, signal);
-      if (!refusal || !check || progress.step === "staged") return { status: "refused", error: refused };
-      const policy = check, { step, planned, resources } = progress, done = worked;
+      const active = delivery, { step, planned, resources } = progress, done = worked;
+      // Invalid options, the release policy, a refused admission, a failed or abandoned `stage` and anything
+      // after it: returned as they are, never staged or written.
+      if (!active || step === "staged" || !operationRefusal(active, error)) return { status: "refused", error: refused };
+      // Admitted, but no phase refused (the commit's own failure): returned.
+      if ((step === "plan" || step === "release") && !(held.refused && held.error === error)) return { status: "refused", error: refused };
+      // The operation's refusal for a caller who already left: cancelled, never its reason, which no fresh phase
+      // validated and which the transport would write. Without either delivery only the refusal is returned, as by `run`.
+      if (signal?.aborted && (refusal || active.refuse)) return { status: "refused", error: failure(cancelled(), null, signal) };
       // Reproduced by the step that refused, in a fresh admitted phase; the work never runs again.
-      return this.releaseRefusal(refusal, refused, signal, deadline, policy, () => {
-        if (step === "release" && done) { this.queryPhase(query, context, done, signal, policy); return; }
-        if (step === "plan" && planned) { this.queryStart(query, context, planned, signal, policy); return; }
+      const reproduce = () => {
+        if (step === "release" && done) { this.queryPhase(query, context, done, signal, active.check); return; }
+        if (step === "plan" && planned) { this.queryStart(query, context, planned, signal, active.check); return; }
         if (step === "work" && planned && resources) {
-          // The work itself failed (a timeout or cancellation): the same decision on the same resolution, then the same failure.
-          const phase = this.decideOn(this.prepare(context, planned.gate, policy), planned.gate, planned.refs);
+          // The work itself failed (a timeout): the same decision on the same resolution, then the same failure.
+          const phase = this.decideOn(this.prepare(context, planned.gate, active.check), planned.gate, planned.refs);
           if (!sameResolution(resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
           throw error;
         }
         // Input refusals: the authority, listener and policy checks (not the account-mode gate), then the same refusal.
-        this.revalidate(context, gateOf(query), policy);
+        this.revalidate(context, gateOf(query), active.check);
         throw error;
-      });
+      };
+      if (refusal) return this.releaseRefusal(refusal, active, refused, reproduce);
+      if (active.refuse && (step === "input" || step === "work")) return this.freshRefusal(active, refused, reproduce);
+      return { status: "refused", error: refused };
     }
   }
 
-  /** The last deadline check and the synchronous commit, inside the caller's admitted phase. */
-  private commitRelease<P>(options: object, commit: (value: P) => void, value: P, deadline: number): ReadReleaseResult {
+  /**
+   * The last deadline check and the call's one synchronous write, inside the
+   * caller's admitted phase. A missed deadline is this call's release
+   * policy's refusal (recorded by identity) and is thrown before any write.
+   */
+  private commitRelease<T>(receiver: object, write: (value: T) => void, value: T, delivery: ReadDelivery): ReadReleaseResult {
+    const failed = (): ReadReleaseResult => ({ status: "commit_failed", error: failure(new OperationError("internal", "release_commit_failed"), null, undefined) });
+    if (delivery.attempted) return failed();
     const now = this.runtime.now();
     if (isThenable(now)) absorb(now);
-    if (!Number.isFinite(now) || now >= deadline) throw new OperationError("unavailable", "release_timed_out", { retry: "retry" });
+    if (!Number.isFinite(now) || now >= delivery.deadline) {
+      const late = new OperationError("unavailable", "release_timed_out", { retry: "retry" });
+      delivery.policy.add(late);
+      throw late;
+    }
+    delivery.attempted = true;
     try {
-      synchronous(Reflect.apply(commit, options, [value]), "release_commit_failed");
+      synchronous(Reflect.apply(write, receiver, [value]), "release_commit_failed");
       return { status: "committed" };
     } catch {
-      // The write may have partially happened. Never retry or expose its thrown value.
-      return { status: "commit_failed", error: failure(new OperationError("internal", "release_commit_failed"), null, undefined) };
+      // The write may have partially happened. Never retry, never follow it with another write, never expose its thrown value.
+      return failed();
     }
   }
 

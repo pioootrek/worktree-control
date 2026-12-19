@@ -47,7 +47,7 @@ async function remote(f: StrictProof, expiresAt?: string) {
 
 async function remoteProtocol(f: StrictProof, controller: RemoteVerificationController, caller: AuthenticatedPrincipal) {
   const service = new ControlService(f.store, { list: async () => [] } as never, new ProcessManager(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, controller);
-  const governor = new McpSessionGovernor(), runtime = new McpRuntime(service, undefined, f.identity, undefined, governor);
+  const governor = new McpSessionGovernor(), runtime = new McpRuntime(service, undefined, undefined, governor);
   const admitted = governor.admit(`principal:${caller.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
   const session = (runtime as unknown as { createSession(auth: unknown, governed: GovernedMcpSession): { server: McpServer; transport: { close(): Promise<void> } } })

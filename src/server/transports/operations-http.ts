@@ -72,6 +72,18 @@ export function presentedCredentials(request: IncomingMessage, legacyHeaders: "t
   return { bearers, providerSession: cookie ? { secret: "" } : null, legacySecret, browserHeaders };
 }
 
+/**
+ * A refusal written outside any admitted phase (the transport's own refusals,
+ * the runner's undelivered ones, an outer listener's early refusals of the
+ * operations namespace). A write that throws, before its headers or after part
+ * of its output, is not replaced: the response is terminated. Never throws.
+ * Inside an admitted phase use `operationsFailure`, whose throw is the
+ * release's failed delivery.
+ */
+export function fallbackFailure(response: ServerResponse, error: PublicOperationError): void {
+  try { operationsFailure(response, error); } catch { terminateOperationsResponse(response); }
+}
+
 export function operationsFailure(response: ServerResponse, error: PublicOperationError): void {
   if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) { response.destroy(); return; }
@@ -120,7 +132,7 @@ export function createOperationsHttp(options: {
   const preflight = (request: IncomingMessage, response: ServerResponse): boolean => {
     // One fixed refusal, independent of mode, method, malformed path or other credentials.
     if (presentedCredentials(request).providerSession && (listener !== "api" || !runtime.supported)) {
-      operationsFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return false;
+      fallbackFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return false;
     }
     return true;
   };
@@ -143,23 +155,41 @@ export function createOperationsHttp(options: {
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
     const connected = () => !abort.signal.aborted && !response.destroyed && !response.writableEnded;
-    // Set once a mutation's one delivery attempt failed: nothing more is written, also from the outer catch.
-    let deliveryFailed = false;
+    // Set before this request's one response write begins, and when a delivery failed; never cleared.
+    // Once set, nothing more is written, also from the outer catch: a failed write is terminated, never replaced.
+    let written = false;
+    /** The one write outside admission. A throw (before headers or after partial output) terminates. */
+    const writeRefusal = (error: PublicOperationError) => {
+      if (written) { terminateOperationsResponse(response); return; }
+      written = true;
+      fallbackFailure(response, error);
+    };
+    /**
+     * The one write of a read or query, inside the runner's admitted phase. It
+     * throws instead of writing when a write already began or the response can
+     * no longer take one, so the runner reports `commit_failed`, never `committed`
+     * for nothing written. A write that throws reaches the runner the same way.
+     */
+    const admitted = (write: () => void) => {
+      if (written || response.headersSent || response.destroyed || response.writableEnded) throw new OperationError("internal", "release_commit_failed");
+      written = true;
+      write();
+    };
     try {
       const parsed = path(request);
       if (!parsed.claimed || !parsed.operation || parsed.surface !== "api") {
-        operationsFailure(response, failure("not_found", "operation_not_found")); return;
+        writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
         response.setHeader("Allow", "POST");
-        operationsFailure(response, failure("invalid_request", "method_not_allowed")); return;
+        writeRefusal(failure("invalid_request", "method_not_allowed")); return;
       }
       if (!runtime.supported) {
         await runtime.mint(listener, presentedCredentials(request), null, { signal: abort.signal });
-        operationsFailure(response, failure("unauthenticated", "unknown_mode"));
+        writeRefusal(failure("unauthenticated", "unknown_mode"));
         return;
       }
-      if (closing || !runtime.eligible()) { operationsFailure(response, failure("unavailable", "release_not_eligible")); return; }
+      if (closing || !runtime.eligible()) { writeRefusal(failure("unavailable", "release_not_eligible")); return; }
       const presented = presentedCredentials(request);
       const cookie = presented.providerSession !== null;
       let nativeHeaders: Headers | undefined;
@@ -168,8 +198,8 @@ export function createOperationsHttp(options: {
         // Let the existing acceptance table choose its exact public refusal.
         if (!options.cookieBoundary) {
           const minted = await runtime.mint(listener, presented, null, { signal: abort.signal });
-          if (!minted.ok && minted.error.reason !== "provider_session_unavailable") operationsFailure(response, minted.error);
-          else operationsFailure(response, failure("unauthenticated", "invalid_credential"));
+          if (!minted.ok && minted.error.reason !== "provider_session_unavailable") writeRefusal(minted.error);
+          else writeRefusal(failure("unauthenticated", "invalid_credential"));
           return;
         }
         authenticationRequestBoundary(request, options.cookieBoundary);
@@ -179,7 +209,7 @@ export function createOperationsHttp(options: {
         const session = cookies.get(SESSION_COOKIE);
         if (session !== undefined) nativeHeaders.set("cookie", `${SESSION_COOKIE}=${session}`);
         slot = runtime.requestBudget.acquire("initiating");
-        if (!slot) { operationsFailure(response, failure("busy", "listener_capacity")); return; }
+        if (!slot) { writeRefusal(failure("busy", "listener_capacity")); return; }
         if (response.writableFinished || response.destroyed) slot.responseFinished();
         // The browser checks the pinned configuration before any body read.
         // Reuse the current policy; preserve mint's acceptance-table refusals.
@@ -189,12 +219,12 @@ export function createOperationsHttp(options: {
           const minted = await runtime.mint(listener, presented, null, { signal: abort.signal });
           // No session was resolved. Readiness may change during mint, but it
           // cannot turn this pre-body refusal into a credential verdict or success.
-          if (!minted.ok && minted.error.reason !== "invalid_credential") operationsFailure(response, minted.error);
+          if (!minted.ok && minted.error.reason !== "invalid_credential") writeRefusal(minted.error);
           else throw new OperationError("unavailable", "provider_session_unavailable", { retry: "retry" });
           return;
         }
       }
-      if (!cookie && options.originAllowed && !options.originAllowed(request)) { operationsFailure(response, failure("forbidden", "origin_forbidden")); return; }
+      if (!cookie && options.originAllowed && !options.originAllowed(request)) { writeRefusal(failure("forbidden", "origin_forbidden")); return; }
       // Do not let Node collapse singleton transport fields into an accepted value.
       validateOperationsSingletonHeaders(request, [IDEMPOTENCY_KEY_HEADER]);
       if (cookie) authenticationJsonContentType(request);
@@ -212,9 +242,9 @@ export function createOperationsHttp(options: {
         session = (await resolution.result)?.session ?? null;
       }
       const minted = await runtime.mint(listener, presented, session, { signal: abort.signal });
-      if (!minted.ok) { operationsFailure(response, minted.error); return; }
+      if (!minted.ok) { writeRefusal(minted.error); return; }
       const operation = runtime.registry.get(parsed.operation);
-      if (!operation) { operationsFailure(response, failure("not_found", "operation_not_found")); return; }
+      if (!operation) { writeRefusal(failure("not_found", "operation_not_found")); return; }
       // Passed for every kind: the runner refuses a key on anything that does not retain.
       const header = request.headers[IDEMPOTENCY_KEY_HEADER];
       const idempotencyKey = typeof header === "string" ? header : undefined;
@@ -222,6 +252,7 @@ export function createOperationsHttp(options: {
         const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
           eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
           commit(value: object) {
+            written = true;
             const serialized = JSON.stringify(value);
             // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
             // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
@@ -229,33 +260,39 @@ export function createOperationsHttp(options: {
             writeOperationsResponse(response, 200, serialized);
           },
           // Inside the admitted phase that established the refusal.
-          refuse(error: PublicOperationError) { operationsFailure(response, error); },
+          refuse(error: PublicOperationError) { written = true; operationsFailure(response, error); },
         });
-        if (released.status === "commit_failed") { deliveryFailed = true; terminateOperationsResponse(response); }
+        if (released.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
         // Only the runner's returned refusals (policy, refused admission, invalid options) are written here, as returned.
-        else if (released.status === "refused") operationsFailure(response, released.error);
+        else if (released.status === "refused") writeRefusal(released.error);
         return;
       }
       const releaseOptions = {
         eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
         commit(value: object) {
           const serialized = JSON.stringify(value);
-          if (Buffer.byteLength(serialized) > limits.responseBytes) {
+          admitted(() => {
             // This refusal is itself committed inside admission. Returning normally
             // reports `committed` to the runner, preventing a second, outside-phase write.
-            operationsFailure(response, failure("payload_too_large", "response_too_large")); return;
-          }
-          writeOperationsResponse(response, 200, serialized);
+            if (Buffer.byteLength(serialized) > limits.responseBytes) operationsFailure(response, failure("payload_too_large", "response_too_large"));
+            else writeOperationsResponse(response, 200, serialized);
+          });
         },
+        // The operation's own refusal (authorization, input, a query's step), written once
+        // inside the admitted phase that established it.
+        refuse(error: PublicOperationError) { admitted(() => { operationsFailure(response, error); }); },
       };
-      // Reads and queries release their values inside an admitted phase; their refusals are still written here.
+      // Reads and queries release their values and their own refusals inside an admitted phase.
       const result = operation.kind === "query"
         ? await runtime.runner.queryRelease(operation, minted.context, body, releaseOptions)
         : await runtime.runner.readRelease(operation, minted.context, body, releaseOptions);
-      if (result.status !== "committed") operationsFailure(response, result.error);
+      // `commit_failed`: the one attempt may have written part of a response; nothing replaces it.
+      if (result.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
+      // Only the runner's undelivered refusals (the release policy, a refused admission) are written here.
+      else if (result.status === "refused") writeRefusal(result.error);
     } catch (error) {
-      if (deliveryFailed) terminateOperationsResponse(response);
-      else operationsFailure(response, operationsRequestFailure(error, abort.signal, timedOut));
+      // After a write began or a delivery failed, `writeRefusal` terminates instead of writing.
+      writeRefusal(operationsRequestFailure(error, abort.signal, timedOut));
     } finally {
       // Never relinquish ownership merely because the handler returned or the client disconnected.
       // settle is called once; failed cleanup retains capacity. No race against
@@ -276,7 +313,7 @@ export function createOperationsHttp(options: {
     handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
       if (!preflight(request, response)) return Promise.resolve();
       if (closing || (!options.externallyOwned && accepted.size >= limits.maxInFlight)) {
-        operationsFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
+        fallbackFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
       }
       const work = execute(request, response);
       if (!options.externallyOwned) {

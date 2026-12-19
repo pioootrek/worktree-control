@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-16"
+last_reviewed: "2026-12-19"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -1769,9 +1769,13 @@ never on the worker listener (`H` is the API on TCP and unix). `project.worktree
 is the first mounted query; `OperationRunner.queryRelease` commits it inside its
 final admitted phase. The exact field allowlists of these rows (D5), the claim
 relation without coordination sessions, the bounds and the transport behaviour
-are in [the contract](authorization-contract.md#project-reads-d2a). The legacy
-project reads they replace (rows 1.1 to 1.4, 1.R and part of 2.5) remain until
-their removal step. Every mutation keeps its prerequisites below.
+are in [the contract](authorization-contract.md#project-reads-d2a). D3-1e
+part 1 removes the legacy MCP tools in rows 1.1 to 1.4 and 11.1 and moves
+the three project resources in 1.R to `/mcp/operations`. The two remaining
+resource views move with test queue and capacity. Part 2 covers the old
+identity and project HTTP reads, CLI list and dashboard callers. The
+aggregate fields needed by later families retain their own removal steps.
+Every mutation keeps its prerequisites below.
 
 D2b mounts the retained Knowledge write of item 3, `knowledge.create_thread`
 (row 7.23), on the API listener, the private unix socket, MCP and the CLI,

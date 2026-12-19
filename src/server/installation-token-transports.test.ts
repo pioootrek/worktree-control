@@ -30,6 +30,25 @@ import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identit
 import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 
 const cleanups: Array<() => void | Promise<void>> = [];
+/** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
+const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+const RETIRED_URIS = (projectId: string) => ["worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`];
+/** Each retired read is an unknown tool for this client. */
+async function expectRetiredTools(client: Client, projectId: string) {
+  const names = (await client.listTools()).tools.map(({ name }) => name);
+  for (const name of RETIRED_TOOLS) {
+    expect(names).not.toContain(name);
+    expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+  }
+}
+/** Installation authority keeps the capacity and queue resources only: the project URIs and both templates are unknown. */
+async function expectInstallationResources(client: Client, projectId: string) {
+  expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+  expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+  for (const uri of RETIRED_URIS(projectId)) {
+    await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+  }
+}
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function setup(mode: "token" | "open" = "token") {
@@ -186,8 +205,11 @@ describe("installation token mode across transports", () => {
   it("opens runtime and knowledge MCP tools for the installation token and rejects the legacy MCP token", async () => {
     const f = await setup();
     const client = await f.mcpClient(f.installationToken);
+    const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["list_projects", "knowledge_create_task", "get_identity"]));
+    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "list_test_presets", "get_server_capacity", "knowledge_create_task"]));
+    await expectRetiredTools(client, randomUUID());
+    await expectInstallationResources(client, randomUUID());
 
     const legacy = await fetch(f.endpoint, {
       method: "POST",
@@ -196,7 +218,15 @@ describe("installation token mode across transports", () => {
     });
     expect(legacy.status).toBe(401);
     const scoped = await f.mcpClient(f.agentToken);
-    expect((await scoped.listTools()).tools.map(({ name }) => name)).not.toContain("list_projects");
+    const scopedTools = (await scoped.listTools()).tools.map(({ name }) => name);
+    expect(scopedTools).toContain("knowledge_create_task");
+    expect(scopedTools).not.toContain("wait_for_status_change");
+    await expectRetiredTools(scoped, randomUUID());
+    // The read-only Knowledge agent registers no resource: every resource method is unknown, the retired URIs included.
+    await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });
+    await expect(scoped.listResourceTemplates()).rejects.toMatchObject({ code: -32601 });
+    for (const uri of RETIRED_URIS(randomUUID())) await expect(scoped.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
+    expect(describeIdentity).not.toHaveBeenCalled();
   });
 
   it("refuses an unexpired account token over HTTP and MCP in token mode before any use, while the better-auth verifier still accepts it (OPEN-19)", async () => {
@@ -258,7 +288,9 @@ describe("installation token mode across transports", () => {
     const client = new Client({ name: "anonymous", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
     cleanups.push(() => client.close());
-    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(expect.arrayContaining(["list_projects", "knowledge_create_task"]));
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "knowledge_create_task"]));
+    await expectRetiredTools(client, randomUUID());
+    await expectInstallationResources(client, randomUUID());
 
     const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
     const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();

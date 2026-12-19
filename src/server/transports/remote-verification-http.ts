@@ -6,7 +6,7 @@ import type { RemoteVerificationController, RemoteWorkerTransport } from "@/serv
 import { remotePollResultSchema, remotePollSchema, remoteReportEnvelopeSchema, type RemoteWorkerReport } from "@/shared/contracts/remote-verification";
 import { createHttpServerCloser } from "@/server/http-server-lifecycle";
 
-import { createOperationsHttp, operationsFailure, type OperationsHttpRuntime } from "./operations-http";
+import { createOperationsHttp, fallbackFailure, type OperationsHttpRuntime } from "./operations-http";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 function json(response: ServerResponse, status: number, body: unknown): void {
@@ -58,7 +58,9 @@ export function createRemoteVerificationServer(options: {
     const claimed = operations?.claims(request) === true;
     const refusal = transportRefusal(request, !!options.tls);
     if (refusal) {
-      if (claimed) operationsFailure(response, { category: "forbidden", status: 403, reason: refusal, retry: "none", effect: null });
+      // A claimed refusal is outside admission: a write that throws terminates the response, so the
+      // listener's catch never attempts a second response.
+      if (claimed) fallbackFailure(response, { category: "forbidden", status: 403, reason: refusal, retry: "none", effect: null });
       else json(response, 403, { error: refusal });
       return;
     }

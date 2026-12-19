@@ -182,7 +182,13 @@ In token mode, this prints a bearer-token placeholder. Supply the installation
 token privately in your client's configuration, or set `WORKTREE_CONTROL_TOKEN`
 before running the command to include it in the output. Do not commit that output.
 
-For a managed dev server:
+On the **authorization integration branch**, connect to `/mcp/operations`
+for `session_describe`, `project_list`, `project_status` and `project_worktrees`.
+Use a project ID for these reads. Use the registration ID for claims and test
+runs on the original `/mcp` connection. Keep that session for renewal and
+release. See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
+
+For a managed dev server on the released controller:
 
 ```text
 list_projects → list_worktrees → get_project_status → claim_project
@@ -195,7 +201,7 @@ For a finite check:
 list_test_presets → run_test → get_test_run_status → get_test_run
 ```
 
-Use the exact path returned by `list_worktrees`. Reuse the idempotency key when
+Use the exact worktree path discovered by the controller. Reuse the idempotency key when
 retrying the same submission. Claims expire and belong to the creating MCP
 session; an agent cannot force-release someone else's reservation. Automatic
 renewal stops 15 minutes after the session's last tool call, so a claim lapses

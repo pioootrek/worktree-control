@@ -64,7 +64,8 @@ Run its real-library tests from the repository root:
 pnpm test:auth-provider-proof
 ```
 
-On a Worktree Control registered checkout, use `list_worktrees` and
+On a Worktree Control registered checkout, use `project_worktrees`
+(`list_worktrees` on older controllers) and
 `list_test_presets`, then queue the suite with `run_test` against the exact
 discovered path. On the integration branch the whole suite takes longer than
 one queue run allows, so queue it as three parts instead of

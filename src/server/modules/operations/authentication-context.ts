@@ -71,6 +71,26 @@ export interface AuthenticationContext {
 
 const unauthenticated = (reason: string) => new OperationError("unauthenticated", reason);
 
+/**
+ * Module-private identity of every `listener_closed` a listener boundary's
+ * revalidation threw because its listener no longer serves. An equal error
+ * made anywhere else (an operation, a port, a caller) is never in it.
+ */
+const listenerClosures = new WeakSet<object>();
+function listenerClosed(): OperationError {
+  const error = unauthenticated("listener_closed");
+  listenerClosures.add(error);
+  return error;
+}
+
+/**
+ * Whether `error` is the very refusal a listener boundary's revalidation threw
+ * for its closed listener: by identity, never by its fields. Never throws.
+ */
+export function isListenerClosure(error: unknown): boolean {
+  return typeof error === "object" && error !== null && listenerClosures.has(error);
+}
+
 /** Module-private registry of minted contexts and their revalidation closures. Never exported. */
 const minted = new WeakMap<object, () => CurrentAuthority>();
 /**
@@ -267,7 +287,7 @@ export function createListenerBoundary(options: {
       const { path } = acceptance;
       if (path === "operator_unix") {
         const current = (): CurrentAuthority => {
-          if (!holds(open())) throw unauthenticated("listener_closed");
+          if (!holds(open())) throw listenerClosed();
           return authority({ kind: "operator", via: "unix" }, mode, listener, null, null);
         };
         current();
@@ -279,7 +299,7 @@ export function createListenerBoundary(options: {
       const baseline = ask(path, () => verifier.verify(path, secret));
       if (!baseline) throw unauthenticated("invalid_credential");
       const current = (): CurrentAuthority => {
-        if (!holds(open())) throw unauthenticated("listener_closed");
+        if (!holds(open())) throw listenerClosed();
         // The verifier receives its own copy of the identity, never the baseline object.
         const now = ask(path, () => verifier.current({ ...baseline.identity }));
         if (!now || !sameIdentity(baseline.identity, now.identity) || !sameActor(baseline.actor, now.actor)) {

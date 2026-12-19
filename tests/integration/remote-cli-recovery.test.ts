@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { INSTALLATION_PRINCIPAL_ID } from "../../src/server/modules/authentication/contracts";
 import type { RemoteVerificationAttempt, RemoteVerificationRequest } from "../../src/server/modules/remote-verification/contracts";
 import type { RemoteWorkerReport } from "../../src/shared/contracts/remote-verification";
 import type { TestQueueStatus, WorktreeTestPresets } from "../../src/shared/contracts";
@@ -42,13 +43,24 @@ async function active(f: RemoteCliRecoveryFixture, client: RecoveryMcp, requestI
     return current;
   }, 20_000, () => "fixture_remote_command_and_descendant_not_running");
 }
-/** The scoped agent submits and reads; it is not the installation and holds no owner session. */
+/**
+ * The scoped agent submits and reads; it is not the installation and holds no
+ * owner session. get_identity left /mcp in D3-1e, so the session proves only
+ * that the retired read is gone and that the installation's own queue history
+ * is not registered for it; attribution comes from the durable request.
+ */
 async function submitter(f: RemoteCliRecoveryFixture) {
   const client = await f.broker.mcp("agent");
-  const identity = await client.call<{ principal: { id: string; kind: string }; credential: { principalId: string; kind: string } | null; installationAuthority?: boolean }>("get_identity");
-  expect(identity).toMatchObject({ principal: { id: f.broker.agentPrincipalId, kind: "agent" }, credential: { principalId: f.broker.agentPrincipalId, kind: "agent_token" } });
-  expect(identity.installationAuthority).not.toBe(true);
+  expect(await client.refused("get_identity", {}, "Tool get_identity not found")).toBe(true);
+  expect(await client.refused("list_test_runs", {}, "Tool list_test_runs not found")).toBe(true);
   return client;
+}
+/** The stored submitter is the seeded agent behind the token, never the installation. */
+function attributed(f: RemoteCliRecoveryFixture, request: RemoteVerificationRequest) {
+  expect(f.broker.agentPrincipalId).not.toBe("");
+  expect(request.requestedBy).toBe(f.broker.agentPrincipalId);
+  expect(request.requestedBy).not.toBe(INSTALLATION_PRINCIPAL_ID);
+  return request;
 }
 /**
  * Worker recovery inspection and reconciliation were owner-only. D3-1a retired
@@ -77,23 +89,25 @@ it("recovers a full broker CLI SIGKILL, replays the exact request and receives t
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });
   let client = await submitter(f);
   const input = submission(f, "broker-cli-crash");
-  const request = await client.call<RemoteVerificationRequest>("submit_remote_verification", input);
+  const request = attributed(f, await client.call<RemoteVerificationRequest>("submit_remote_verification", input));
   await f.save(join(f.root, "submission.json"), { input, requestId: request.id });
   const running = await active(f, client, request.id);
+  expect(running.request).toMatchObject({ id: request.id, requestedBy: f.broker.agentPrincipalId });
   const attemptId = running.attempt!.id, localRunId = running.result!.localRunId;
   await f.broker.stop(true);
   // Worker command is still gated while the same broker installation reopens.
   expect((await f.events()).filter(event => event.event === "exit")).toEqual([]);
   await f.broker.start(); client = await submitter(f);
-  expect((await client.call<RemoteVerificationRequest>("submit_remote_verification", input)).id).toBe(request.id);
+  // The idempotency key is per submitter: the replay finds the durable request only under the same agent.
+  expect(attributed(f, await client.call<RemoteVerificationRequest>("submit_remote_verification", input)).id).toBe(request.id);
   const recovered = await status(client, request.id);
-  expect(recovered).toMatchObject({ executionUncertain: true, attempt: { id: attemptId, phase: "uncertain", localRunId, executedCommitSha: f.sha }, result: running.result });
+  expect(recovered).toMatchObject({ executionUncertain: true, request: { id: request.id, requestedBy: f.broker.agentPrincipalId }, attempt: { id: attemptId, phase: "uncertain", localRunId, executedCommitSha: f.sha }, result: running.result });
   await singleExecution(f, attemptId);
   await f.release();
   const completed = await waitFor(async () => {
     const current = await status(client, request.id); return current.attempt?.phase === "succeeded" ? current : null;
   }, 20_000, () => "fixture_original_result_not_delivered_after_broker_restart");
-  expect(completed).toMatchObject({ executionUncertain: false, request: { id: request.id, commitSha: f.sha, phase: "completed" },
+  expect(completed).toMatchObject({ executionUncertain: false, request: { id: request.id, requestedBy: f.broker.agentPrincipalId, commitSha: f.sha, phase: "completed" },
     attempt: { id: attemptId, localRunId, executedCommitSha: f.sha }, result: { attemptId, localRunId, executedCommitSha: f.sha, exitCode: 0,
       phase: "succeeded", execution: { cleanup: "confirmed" }, source: { attribution: "observed_match", finishCommitSha: f.sha } } });
   expect(completed.result!.presetFingerprint).toMatch(/^[a-f0-9]{64}$/);
@@ -113,7 +127,7 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   // Keep original signed installation, artifacts and private diagnostics for independent review.
   f.preserve = true;
   const client = await submitter(f), input = submission(f, "worker-cli-crash");
-  const request = await client.call<RemoteVerificationRequest>("submit_remote_verification", input);
+  const request = attributed(f, await client.call<RemoteVerificationRequest>("submit_remote_verification", input));
   await f.save(join(f.root, "submission.json"), { input, requestId: request.id });
   const running = await active(f, client, request.id), attemptId = running.attempt!.id;
   await f.worker.stop(true);
@@ -134,15 +148,17 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   await f.worker.start(false);
   const local = await f.worker.mcp();
   expect(await local.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed", running: 0, queued: 0 });
-  const worktrees = await local.call<Array<{ path: string }>>("list_worktrees", { projectId: f.worker.projectId });
-  const exact = worktrees.find(worktree => worktree.path === f.human); expect(exact).toBeDefined();
+  // list_worktrees left /mcp with the project family (D3-1e). The fixture knows the human
+  // worktree's path; the preset discovery for that exact path proves it is discovered.
+  expect(await local.refused("list_worktrees", { projectId: f.worker.projectId }, "Tool list_worktrees not found")).toBe(true);
   const presets = await local.call<WorktreeTestPresets[]>("list_test_presets", { projectId: f.worker.projectId });
-  expect(presets.find(entry => entry.worktreePath === exact!.path)?.presets.some(preset => preset.id === "node:test")).toBe(true);
-  expect(await local.refused("run_test", { projectId: f.worker.projectId, worktreePath: exact!.path, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "remote_execution_cleanup_unconfirmed")).toBe(true);
+  const exact = presets.find(entry => entry.worktreePath === f.human);
+  expect(exact?.presets.some(preset => preset.id === "node:test")).toBe(true);
+  expect(await local.refused("run_test", { projectId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "remote_execution_cleanup_unconfirmed")).toBe(true);
   await f.worker.stop();
   await f.worker.start();
   const uncertain = await waitFor(async () => { const current = await status(client, request.id); return current.result?.phase === "uncertain" ? current : null; }, 20_000, () => "fixture_worker_uncertain_report_missing");
-  expect(uncertain).toMatchObject({ executionUncertain: true, attempt: { id: attemptId, localRunId: running.result!.localRunId, phase: "uncertain", executedCommitSha: f.sha },
+  expect(uncertain).toMatchObject({ executionUncertain: true, request: { id: request.id, requestedBy: f.broker.agentPrincipalId }, attempt: { id: attemptId, localRunId: running.result!.localRunId, phase: "uncertain", executedCommitSha: f.sha },
     result: { attemptId, localRunId: running.result!.localRunId, phase: "uncertain" } });
   const restarted = await f.worker.mcp();
   expect(await restarted.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed" });

@@ -20,10 +20,12 @@ import { createOperationsMcp, isOperationsMcpOrigin, OPERATIONS_MCP_TOOLS, OPERA
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, operationsFailure, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { SESSION_COOKIE } from "@/server/transports/authentication-http-boundary";
 import { createBoundaryDriver, conform, ConformanceFailure } from "./http-boundary-driver";
-import { installationPermissions, projectId, projectPermissions } from "@/shared/contracts/operations";
+import { installationPermissions, projectId, projectPermissions, type PublicOperationError } from "@/shared/contracts/operations";
 import { MAX_DESCRIBED_BYTES, MAX_DESCRIBED_PROJECTS, sessionDescribe } from "./session-describe";
 import { acceptanceTable, resolveAcceptance } from "./acceptance";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceListing, projectResourceTarget } from "@/server/transports/operations-mcp-resources";
+import { OperationError, publicError } from "./errors";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); vi.restoreAllMocks(); });
@@ -579,5 +581,259 @@ describe("request-scoped MCP adapter", () => {
     const f = await fixture("token", undefined, "omit_list_authentication");
     await exactNegative("tools/list authentication", (await f.send(list, undefined, { "X-Omit-Authentication": "1" }).reply).status, 401);
     expect(f.minted).not.toHaveBeenCalled();
+  });
+});
+
+// D3-1e (row 1.R): the three project resources are views of project.list, project.status and project.worktrees.
+const ROOT = "worktree-switcher://projects";
+const viewUri = (id: string, kind: "status" | "worktrees") => `${ROOT}/${id}/${kind}`;
+const resourceRead = (uri: string, id: string | number = 7) => ({ jsonrpc: "2.0", id, method: "resources/read", params: { uri } });
+const resourceList = (cursor?: string) => ({ jsonrpc: "2.0", id: 7, method: "resources/list", ...(cursor === undefined ? {} : { params: { cursor } }) });
+const toolCall = (name: string, args: object) => ({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } });
+const MISSING = Object.freeze({ category: "not_found", reason: "resource_not_found", retry: "none", effect: null, status: 404 });
+/** Counts the response's network writes; `throws` makes the first one fail before any output, or after partial output. */
+function writes(f: Fixture, throws?: "before output" | "after partial output") {
+  const calls: string[] = [];
+  f.hooks.beforeHandle = (_request, response) => {
+    const head = response.writeHead.bind(response) as (...args: unknown[]) => ServerResponse;
+    const end = response.end.bind(response) as (...args: unknown[]) => ServerResponse;
+    const write = response.write.bind(response) as (...args: unknown[]) => boolean;
+    response.writeHead = ((...args: unknown[]) => {
+      calls.push("writeHead");
+      if (throws === "before output") throw new Error("network write failed");
+      return head(...args);
+    }) as ServerResponse["writeHead"];
+    response.write = ((...args: unknown[]) => { calls.push("write"); return write(...args); }) as ServerResponse["write"];
+    response.end = ((...args: unknown[]) => {
+      calls.push("end");
+      if (throws === "after partial output") { write(String(args[0]).slice(0, 8)); throw new Error("network write failed"); }
+      return end(...args);
+    }) as ServerResponse["end"];
+  };
+  return calls;
+}
+
+describe("project resources on the request-scoped MCP adapter", () => {
+  it("maps only exact view URIs and lists two URIs per non-null projectId", () => {
+    expect(projectResourceTarget(ROOT)).toEqual({ operation: "project.list", input: {} });
+    expect(projectResourceTarget(viewUri("project-a", "status"))).toEqual({ operation: "project.status", input: { projectId: "project-a" } });
+    expect(projectResourceTarget(viewUri("project-a", "worktrees"))).toEqual({ operation: "project.worktrees", input: { projectId: "project-a" } });
+    // A raw segment reaches the operation's parse unchanged: no decoding, the parse is the one validation.
+    expect(projectResourceTarget(viewUri("%41", "status"))).toEqual({ operation: "project.status", input: { projectId: "%41" } });
+    expect(projectResourceTarget(`${ROOT}//worktrees`)).toEqual({ operation: "project.worktrees", input: { projectId: "" } });
+    for (const uri of [`${ROOT}/`, `${ROOT}?limit=1`, `${ROOT}#top`, `${ROOT}/project-a`, `${ROOT}/project-a/status/`, `${ROOT}/project-a/status?compact=true`,
+      `${ROOT}/project-a/worktrees#top`, `${ROOT}/a/b/status`, `${ROOT}/project-a/storage`, `${ROOT}/project-a/STATUS`, "WORKTREE-SWITCHER://projects/project-a/status",
+      "worktree-switcher://capacity", "worktree-switcher://tests/queue", ` ${ROOT}`, `${ROOT} `, "worktree-switcher:/projects", ""]) {
+      expect(projectResourceTarget(uri), uri).toBeNull();
+    }
+    const item = (projectId: string | null, name: string, status: string | null) => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
+    const page = { items: [item(null, "loose", null), item("project-b", "B", "archived")], nextCursor: null };
+    const views = [{ uri: viewUri("project-b", "status"), name: "B status", mimeType: "application/json" }, { uri: viewUri("project-b", "worktrees"), name: "B worktrees", mimeType: "application/json" }];
+    // A parentless item contributes no URI and never its registration's ID; the root leads the first page only.
+    expect(projectResourceListing(page, true)).toEqual({ resources: [{ uri: ROOT, name: "projects", mimeType: "application/json", description: expect.any(String) }, ...views] });
+    expect(projectResourceListing({ ...page, nextCursor: "next" }, false)).toEqual({ resources: views, nextCursor: "next" });
+    for (const bad of [null, {}, { items: {}, nextCursor: null }, { items: [], nextCursor: undefined }, { items: [], nextCursor: 1 }, { items: [{ projectId: 1, name: "x" }], nextCursor: null }]) {
+      expect(() => projectResourceListing(bad, true)).toThrow(TypeError);
+    }
+    expect(OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => template.uriTemplate)).toEqual([`${ROOT}/{projectId}/status`, `${ROOT}/{projectId}/worktrees`]);
+  });
+
+  it("serves the views on one real SDK client with the exact text of the matching tools, archived included", async () => {
+    const f = await fixture("open", undefined, undefined, ["project-a", "project-b"]);
+    await f.admission.run(() => f.store.saveKnowledgeProject({ id: "project-b", name: "fixture", status: "archived", revision: 2, createdAt: iso(NOW), updatedAt: iso(NOW) }, "fixture"));
+    const client = await f.client();
+    // Advertised without subscription or change notifications.
+    expect(client.getServerCapabilities()?.resources).toEqual({});
+    const page = await client.callTool({ name: "project_list", arguments: {} });
+    expect((page.structuredContent as { items: { projectId: string; status: string }[] }).items.map(each => [each.projectId, each.status])).toEqual([["project-a", "active"], ["project-b", "archived"]]);
+    const listed = await client.listResources();
+    expect(listed.nextCursor).toBeUndefined();
+    expect(listed.resources.map(resource => resource.uri)).toEqual([ROOT, viewUri("project-a", "status"), viewUri("project-a", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]);
+    expect((await client.listResourceTemplates()).resourceTemplates).toEqual(OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => ({ ...template })));
+    const exact = async (uri: string, name: string, args: Record<string, unknown>) => {
+      const { contents } = await client.readResource({ uri });
+      const called = await client.callTool({ name, arguments: args });
+      expect(called.isError, uri).not.toBe(true);
+      expect(contents, uri).toEqual([{ uri, mimeType: "application/json", text: (called.content as { text: string }[])[0].text }]);
+    };
+    await exact(ROOT, "project_list", {});
+    for (const id of ["project-a", "project-b"]) {
+      await exact(viewUri(id, "status"), "project_status", { projectId: id });
+      await exact(viewUri(id, "worktrees"), "project_worktrees", { projectId: id });
+    }
+  });
+
+  it("answers JSON-RPC -32000 with the request ID: unknown and hidden alike, bad IDs and cursors by the operation's parse", async () => {
+    const f = await fixture("better-auth", undefined, undefined, ["project-a", "project-b"]); await f.grant();
+    const listed = await f.send(resourceList(), f.agent).reply;
+    expect(listed.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, viewUri("project-a", "status"), viewUri("project-a", "worktrees")]);
+    for (const uri of [`${ROOT}/`, `${ROOT}/project-a/status?compact=true`, `${ROOT}/project-a`, "worktree-switcher://capacity", viewUri("missing-project", "status"),
+      viewUri("missing-project", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]) {
+      const reply = await f.send(resourceRead(uri, "r-1"), f.agent).reply;
+      expect(reply.status, uri).toBe(200);
+      expect(reply.body, uri).toEqual({ jsonrpc: "2.0", id: "r-1", error: { code: -32000, message: "resource_not_found", data: MISSING } });
+    }
+    for (const uri of [viewUri("%41", "status"), `${ROOT}//worktrees`, viewUri("-a", "status")]) {
+      const reply = await f.send(resourceRead(uri), f.agent).reply;
+      expect(reply.body.error, uri).toMatchObject({ code: -32000, message: "invalid_project_id", data: { category: "invalid_request", reason: "invalid_project_id" } });
+      expect(reply.body.result, uri).toBeUndefined();
+    }
+    const cursor = await f.send(resourceList("x".repeat(513)), f.agent).reply;
+    expect(cursor.body.error).toMatchObject({ code: -32000, message: "invalid_cursor", data: { category: "invalid_request", reason: "invalid_cursor" } });
+  });
+
+  it("pages resources/list as one project.list page of 50 and passes its cursor through", async () => {
+    const ids = Array.from({ length: 51 }, (_, index) => `p${String(index).padStart(2, "0")}`);
+    const f = await fixture("open", undefined, undefined, ids);
+    // The default project_list page is the page of 50 that resources/list reads.
+    const page = (await f.send(toolCall("project_list", {})).reply).body.result.structuredContent;
+    expect(page.items).toHaveLength(50);
+    expect(typeof page.nextCursor).toBe("string");
+    const first = await f.send(resourceList()).reply;
+    expect(first.body.result.nextCursor).toBe(page.nextCursor);
+    expect(first.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, ...ids.slice(0, 50).flatMap(id => [viewUri(id, "status"), viewUri(id, "worktrees")])]);
+    const second = await f.send(resourceList(page.nextCursor)).reply;
+    expect(second.body.result).toEqual({ resources: [{ uri: viewUri("p50", "status"), name: "fixture status", mimeType: "application/json" }, { uri: viewUri("p50", "worktrees"), name: "fixture worktrees", mimeType: "application/json" }] });
+    // The root read is the default first page, never a cursor's.
+    const root = await f.send(resourceRead(ROOT)).reply;
+    expect(root.body.result.contents).toEqual([{ uri: ROOT, mimeType: "application/json", text: JSON.stringify(page) }]);
+  });
+
+  it("lets the SDK refuse a malformed resource request before any project work, and reads a view without the describe witness", async () => {
+    const f = await fixture();
+    const reads = vi.spyOn(f.runtime.runner, "readRelease"), queries = vi.spyOn(f.runtime.runner, "queryRelease");
+    for (const [body, code] of [
+      // The SDK's own refusals: its parameter schemas, an unsupported method and its envelope schema.
+      [{ ...resourceRead(viewUri("project-a", "worktrees")), params: { uri: viewUri("project-a", "worktrees"), _meta: 5 } }, "sdk"],
+      [{ ...resourceList(), params: { cursor: 5 } }, "sdk"],
+      [{ ...resourceRead(ROOT), params: { uri: 5 } }, "sdk"],
+      [{ ...resourceRead(ROOT), method: "resources/subscribe" }, -32601],
+      [{ ...resourceRead(viewUri("project-a", "worktrees")), jsonrpc: "1.0" }, "sdk"],
+    ] as const) {
+      const reply = await f.send(body).reply, label = JSON.stringify(body);
+      expect(reply.body.result, label).toBeUndefined();
+      expect(typeof reply.body.error.code, label).toBe("number");
+      if (code === "sdk") { expect(reply.body.error.code, label).not.toBe(-32000); expect(reply.body.error.data?.category, label).toBeUndefined(); }
+      else expect(reply.body.error.code, label).toBe(code);
+    }
+    expect(queries).not.toHaveBeenCalled();
+    expect(reads.mock.calls.map(([operation]) => operation.id)).toEqual(Array(10).fill("session.describe"));
+    reads.mockClear();
+    expect((await f.send(resourceRead(viewUri("project-a", "status"))).reply).body.result.contents).toHaveLength(1);
+    expect(reads.mock.calls.map(([operation]) => operation.id)).toEqual(["project.status", "project.status"]);
+    reads.mockClear();
+    expect((await f.send(resourceRead(viewUri("project-a", "worktrees"))).reply).body.result.contents).toHaveLength(1);
+    expect(reads).not.toHaveBeenCalled(); expect(queries.mock.calls.map(([operation]) => operation.id)).toEqual(["project.worktrees"]);
+  });
+
+  const torn = [
+    ["the describe witness", "open", list],
+    ["a read tool", "open", toolCall("project_status", { projectId: "project-a" })],
+    ["a query tool", "open", toolCall("project_worktrees", { projectId: "project-a" })],
+    ["a tool's reproduced refusal", "open", toolCall("project_status", { projectId: "missing-project" })],
+    ["a resource read", "open", resourceRead(viewUri("project-a", "status"))],
+    ["a resource query", "open", resourceRead(viewUri("project-a", "worktrees"))],
+    ["the resource listing", "open", resourceList()],
+    ["a resource refusal", "open", resourceRead(viewUri("%41", "status"))],
+    ["an unknown resource under the witness", "open", resourceRead("worktree-switcher://capacity")],
+    ["a refusal before engagement", "token", list],
+  ] as const;
+  it.each((["before output", "after partial output"] as const).flatMap(point => torn.map(([label, mode, body]) => [point, label, mode, body] as const)))(
+    "a network write failing %s for %s ends the response with no second write", async (point, _label, mode, body) => {
+      const f = await fixture(mode);
+      const unhandled = vi.fn(); process.on("unhandledRejection", unhandled);
+      cleanups.push(() => { process.off("unhandledRejection", unhandled); });
+      const calls = writes(f, point);
+      expect(await f.send(body).reply.then(() => "answered", () => "torn")).toBe("torn");
+      await expect(f.handles[0]).resolves.toBeUndefined();
+      expect(calls).toEqual(point === "before output" ? ["writeHead"] : ["writeHead", "end"]);
+      f.hooks.beforeHandle = undefined; await f.adapter.drain();
+      expect((await f.send(list, f.credential).reply).status).toBe(200);
+      expect(unhandled).not.toHaveBeenCalled();
+    });
+
+  it.each(["the describe witness", "a resource read"] as const)("writes nothing more after %s's release delivered its own refusal", async kind => {
+    const f = await fixture();
+    const denial = publicError(new OperationError("conflict", "release_payload_changed"));
+    // The release writes a final denial through `refuse` inside its phase and answers committed (D3-1e #06).
+    const reads = vi.spyOn(f.runtime.runner, "readRelease").mockImplementationOnce(async (_operation, _context, _input, options) => {
+      (options as unknown as { refuse(error: PublicOperationError): void }).refuse(denial);
+      return { status: "committed" };
+    });
+    const connect = vi.spyOn(Server.prototype, "connect");
+    const calls = writes(f);
+    const reply = await f.send(kind === "a resource read" ? resourceRead(viewUri("project-a", "status")) : list).reply;
+    expect(calls).toEqual(["writeHead", "end"]); expect(reads).toHaveBeenCalledOnce();
+    if (kind === "a resource read") {
+      expect(reply.body).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: "release_payload_changed", data: denial } });
+      expect(connect).toHaveBeenCalledOnce();
+    } else {
+      // Before engagement the witness refusal is the HTTP envelope, and no SDK pair opens.
+      expect(denial.status).toBe(409); expect(reply.status).toBe(denial.status); expect(reply.body).toEqual({ error: denial });
+      expect(connect).not.toHaveBeenCalled();
+    }
+    await f.adapter.drain();
+  });
+
+  it("still answers once when a release failed only in its buffer, before any network write", async () => {
+    const f = await fixture();
+    const failed = publicError(new OperationError("internal", "release_commit_failed"));
+    vi.spyOn(f.runtime.runner, "readRelease").mockResolvedValueOnce({ status: "commit_failed", error: failed });
+    const calls = writes(f);
+    const reply = await f.send(resourceRead(viewUri("project-a", "status"))).reply;
+    expect(reply.body).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: "release_commit_failed", data: failed } });
+    expect(calls).toEqual(["writeHead", "end"]);
+  });
+});
+
+// handle's two refusals precede every admitted phase: a throwing write terminates the response, and handle still resolves.
+describe("early MCP adapter refusals outside admission", () => {
+  const points = ["before output", "after partial output"] as const;
+  /** Faults the next response's network write through `writes`, and records the probes that would show adapter work. */
+  const faulted = (f: Fixture, point: (typeof points)[number]) => {
+    const calls = writes(f, point), install = f.hooks.beforeHandle!, seen: { response?: ServerResponse } = {};
+    f.hooks.beforeHandle = (request, response) => { seen.response = response; install(request, response); };
+    const unhandled = vi.fn(); process.on("unhandledRejection", unhandled);
+    cleanups.push(() => { process.off("unhandledRejection", unhandled); });
+    return { calls, seen, unhandled, connect: vi.spyOn(Server.prototype, "connect"), run: vi.spyOn(f.admission, "run") };
+  };
+  const oneAttempt = (point: (typeof points)[number]) => point === "before output" ? ["writeHead"] : ["writeHead", "end"];
+
+  it.each(points)("the provider-cookie refusal failing %s terminates its one attempt before any SDK work or slot", async point => {
+    const f = await fixture("open", { maxInFlight: 1 }), probe = faulted(f, point);
+    expect(await f.send(call, undefined, { Cookie: `${SESSION_COOKIE}=opaque` }).reply.then(() => "answered", () => "torn")).toBe("torn");
+    // A synchronous throw from handle would leave no handle recorded; a rejection would reach `unhandled`.
+    expect(f.handles).toHaveLength(1); await expect(f.handles[0]).resolves.toBeUndefined();
+    expect(probe.calls).toEqual(oneAttempt(point)); expect(probe.seen.response?.destroyed).toBe(true);
+    expect(f.minted).not.toHaveBeenCalled(); expect(probe.run).not.toHaveBeenCalled(); expect(probe.connect).not.toHaveBeenCalled();
+    // The only slot is free: the refusal never entered the adapter's accepted work.
+    f.hooks.beforeHandle = undefined; await f.adapter.drain();
+    expect((await f.send(list).reply).status).toBe(200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(probe.unhandled).not.toHaveBeenCalled();
+  });
+
+  it.each(points)("listener_capacity failing %s on a saturated adapter terminates its one attempt, and the held request still drains", async point => {
+    const f = await fixture("open", { maxInFlight: 1 }), intercepted = pause();
+    let finish!: () => void;
+    // The held request owns the only slot until its real Node response completes.
+    f.server.prependOnceListener("request", (_request, response) => {
+      const end = response.end.bind(response);
+      response.end = ((...args: Parameters<ServerResponse["end"]>) => { finish = () => { end(...args); }; intercepted.done(); return response; }) as ServerResponse["end"];
+    });
+    const held = f.send(call); await intercepted.promise;
+    const mints = f.minted.mock.calls.length, probe = faulted(f, point);
+    try {
+      expect(await f.send(list).reply.then(() => "answered", () => "torn")).toBe("torn");
+      expect(f.handles).toHaveLength(2); await expect(f.handles[1]).resolves.toBeUndefined();
+      expect(probe.calls).toEqual(oneAttempt(point)); expect(probe.seen.response?.destroyed).toBe(true);
+      expect(f.minted).toHaveBeenCalledTimes(mints); expect(probe.run).not.toHaveBeenCalled(); expect(probe.connect).not.toHaveBeenCalled();
+    } finally { finish(); }
+    expect((await held.reply).body.result.structuredContent.listener).toBe("mcp");
+    await expect(f.handles[0]).resolves.toBeUndefined();
+    f.hooks.beforeHandle = undefined; await f.adapter.drain();
+    expect((await f.send(list).reply).status).toBe(200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(probe.unhandled).not.toHaveBeenCalled();
   });
 });

@@ -11,6 +11,9 @@ import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
 
 const controllers: McpControllerServer[] = [];
+/** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
+const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 
 const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
 const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
@@ -87,7 +90,7 @@ afterEach(async () => {
 });
 
 describe("MCP loopback server", () => {
-  it("limits scoped credentials to knowledge and identity and reauthenticates existing sessions", async () => {
+  it("limits scoped credentials to knowledge, refuses the retired identity read and reauthenticates existing sessions", async () => {
     let active = true;
     const actor = {
       principalId: "agent-1",
@@ -129,10 +132,15 @@ describe("MCP loopback server", () => {
     const client = new Client({ name: "scoped-test", version: "1.0.0" });
     await client.connect(transport);
 
-    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([...Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`), "get_identity"]);
-    const result = await client.callTool({ name: "get_identity", arguments: {} });
-    expect(JSON.stringify(result)).toContain("knowledge:read");
-    expect(JSON.stringify(result)).not.toContain("verifierHash");
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`));
+    // get_identity and the project reads are unknown tools; the identity reader is never consulted.
+    for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
+    expect(identity.describeIdentity).not.toHaveBeenCalled();
+    // This principal registers no resource: every resource method is unknown, the retired URIs included.
+    for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: "worktree-switcher://projects" }),
+      () => client.readResource({ uri: `worktree-switcher://projects/${projectId}/status` }), () => client.readResource({ uri: `worktree-switcher://projects/${projectId}/worktrees` })]) {
+      await expect(request()).rejects.toMatchObject({ code: -32601 });
+    }
 
     const legacyTransport = new StreamableHTTPClientTransport(endpoint, {
       requestInit: { headers: { Authorization: "Bearer legacy-runtime-token" } },
@@ -175,6 +183,8 @@ describe("MCP loopback server", () => {
     const testQueue = { limit: 1, running: 0, queued: 0 };
     const dashboard = vi.fn(async (): Promise<DashboardResponse> => ({ projects: [snapshot], capacity, testQueue }));
     const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime, reservation: snapshot.reservation }]);
+    const projectSnapshot = vi.fn(async () => snapshot);
+    const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "project-cursor", retryAfterMs: 5000 }));
     const claimProject = vi.fn(async () => ({
       reservation,
       leaseToken: "never-return-this-lease-secret",
@@ -212,14 +222,14 @@ describe("MCP loopback server", () => {
       projectSummaries,
       serverCapacity: vi.fn(() => capacity),
       testQueueStatus: vi.fn(() => testQueue),
-      projectSnapshot: vi.fn(async () => snapshot),
+      projectSnapshot,
       enqueueTest,
       testRun,
       cancelTest,
       compactProjectStatus,
       compactTestRunStatus,
       runtimeLogs: vi.fn(() => ({ projectId, lines: ["ready"], retainedLines: 1, truncated: false })),
-      waitForStatusChange: vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "project-cursor", retryAfterMs: 5000 })),
+      waitForStatusChange,
       claimProject,
       renewAgentClaim: vi.fn(() => reservation),
       releaseAgentClaim,
@@ -278,14 +288,10 @@ describe("MCP loopback server", () => {
     const client = new Client({ name: "worktree-control-test", version: "1.0.0" });
     await client.connect(transport);
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
-      "list_projects",
       "get_server_capacity",
       "get_test_queue",
-      "get_project_status",
-      "get_project_status_compact",
       "get_runtime_logs",
       "get_project_storage",
-      "list_worktrees",
       "list_test_presets",
       "run_test",
       "get_test_run",
@@ -325,10 +331,26 @@ describe("MCP loopback server", () => {
     const testQueueText = (testQueueResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
     expect(JSON.parse(testQueueText)).toEqual(testQueue);
 
-    const projectsResult = await client.callTool({ name: "list_projects", arguments: {} });
-    expect(JSON.stringify(projectsResult)).toContain("Web");
-    expect(projectSummaries).toHaveBeenCalledOnce();
+    // The project and identity reads left this surface (D3-1e): unknown tools that read nothing.
+    const snapshots = projectSnapshot.mock.calls.length;
+    for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
+    expect(projectSnapshot).toHaveBeenCalledTimes(snapshots);
+    expect(projectSummaries).not.toHaveBeenCalled();
+    expect(compactProjectStatus).not.toHaveBeenCalled();
     expect(dashboard).not.toHaveBeenCalled();
+    // Only the capacity and queue views stay as resources; the project URIs and both templates are gone.
+    expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`]) {
+      await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+    }
+    const capacityResource = await client.readResource({ uri: "worktree-switcher://capacity" });
+    expect(JSON.parse((capacityResource.contents[0] as { text: string }).text)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
+    expect(projectSummaries).not.toHaveBeenCalled();
+    // The deferred project status wait remains, bound to this session's owner.
+    const waited = await client.callTool({ name: "wait_for_status_change", arguments: { projectId, cursor: "project-cursor", timeoutMs: 10 } });
+    expect(JSON.stringify(waited)).toContain("project-cursor");
+    expect(waitForStatusChange).toHaveBeenCalledWith({ projectId, runId: undefined, cursor: "project-cursor", timeoutMs: 10 }, expect.stringMatching(/^agent:mcp:/), expect.anything());
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");
@@ -393,20 +415,6 @@ describe("MCP loopback server", () => {
     }
     expect(setTestPresetTimeout).not.toHaveBeenCalled();
 
-    const statusResult = await client.callTool({ name: "get_project_status", arguments: { projectId } });
-    const statusText = (statusResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(statusText).toContain("DATABASE_PASSWORD");
-    expect(statusText).not.toContain("top-secret");
-    expect(JSON.parse(statusText).runtime.resources).toMatchObject({
-      status: "available",
-      currentRssBytes: 128_000_000,
-      peakRssBytes: 140_000_000,
-      cpuPercent: 12.5,
-      processCount: 3,
-    });
-    const compactStatus = await client.callTool({ name: "get_project_status_compact", arguments: { projectId } });
-    expect(JSON.stringify(compactStatus)).toContain("project-cursor");
-    expect(compactProjectStatus).toHaveBeenCalledWith(projectId, expect.stringMatching(/^agent:mcp:/));
     const compactRun = await client.callTool({ name: "get_test_run_status", arguments: { runId: queuedRun.id } });
     expect(JSON.stringify(compactRun)).toContain("run-cursor");
     const storageResult = await client.callTool({ name: "get_project_storage", arguments: { projectId } });
@@ -451,6 +459,8 @@ describe("MCP loopback server", () => {
     });
     expect(JSON.stringify(compactClaim)).toContain("project-cursor");
     expect(JSON.stringify(compactClaim)).not.toContain("never-return-this-lease-secret");
+    // The compact project status survives inside the compact claim, bound to this session's owner.
+    expect(compactProjectStatus).toHaveBeenCalledWith(projectId, expect.stringMatching(/^agent:mcp:/));
     expect(claimProject).toHaveBeenLastCalledWith(expect.objectContaining({ idempotencyKey: "test-run-compact" }), undefined, false);
     const firstRestart = await client.callTool({ name: "restart_project", arguments: { projectId, reservationId, idempotencyKey: "restart-1" } });
     const replayedRestart = await client.callTool({ name: "restart_project", arguments: { projectId, reservationId, idempotencyKey: "restart-1" } });
@@ -509,8 +519,8 @@ describe("bounded MCP diagnostics", () => {
   it("keeps a handler counted after closure until its actual completion", async () => {
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
-    const { controller, client } = await setup({ projectSummaries: async () => { await pending; return []; } } as unknown as Partial<ControlService>);
-    const call = client.callTool({ name: "list_projects", arguments: {} }).catch(() => undefined);
+    const { controller, client } = await setup({ serverCapacity: async () => { await pending; return { enabled: false, limit: 0, used: 0, available: 0, holders: [] }; } } as unknown as Partial<ControlService>);
+    const call = client.callTool({ name: "get_server_capacity", arguments: {} }).catch(() => undefined);
     await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(1);
     await controller.closeSessions();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, operations: 1, drainingSessions: 1, closeReasons: { "authentication-policy": 1 } });

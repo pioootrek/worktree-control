@@ -1713,8 +1713,34 @@ describe("MCP listener boundary conformance", () => {
     if (f.built.supported) expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(f.built.registry.idsOn("mcp"));
     const calls = mint.mock.calls.length;
     const legacy = await f.client(true, mode === "legacy" ? "synthetic-mcp-secret" : mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
-    expect((await legacy.listTools()).tools.map(tool => tool.name)).toContain(mode === "better-auth" ? "get_identity" : "list_projects");
+    const legacyTools = (await legacy.listTools()).tools.map(tool => tool.name);
+    // Legacy authentication is unchanged: the better-auth agent reaches its Knowledge tools, every other mode the installation runtime tools.
+    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_create_task" : "wait_for_status_change");
+    // D3-1e: the identity and project reads left /mcp in every mode, with no alias; their replacements live on /mcp/operations only.
+    for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) {
+      expect(legacyTools).not.toContain(name);
+      expect(await legacy.callTool({ name, arguments: {} })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
+    const retiredUris = ["worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
+    if (mode === "better-auth") {
+      // An agent principal registers no legacy resource at all.
+      await expect(legacy.listResources()).rejects.toMatchObject({ code: -32601 });
+      for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
+    } else {
+      expect((await legacy.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+      expect((await legacy.listResourceTemplates()).resourceTemplates).toEqual([]);
+      for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+    }
     expect(mint).toHaveBeenCalledTimes(calls);
+    if (mode === "token") {
+      // A token-mode `wts_` agent credential is refused on /mcp/operations without any legacy verifier or usage write,
+      // so a scoped agent that lost the legacy reads has no replacement there.
+      for (const secret of [f.agent, f.unknownMachine]) {
+        const reply = await f.driver.send({ headers: mcpHeaders(secret), body: JSON.stringify(mcpList) }).reply;
+        expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("credential_not_accepted_here"));
+      }
+      expect(f.authenticate).not.toHaveBeenCalledWith(f.agent);
+    }
   });
 
   it.each(["open", "token", "better-auth"])("%s SDK sequential initialize/list/call has no session authority", async mode => {
@@ -2555,4 +2581,186 @@ describe("knowledge.create_thread over the mounted cookie POST (D2b-2)", () => {
     expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("provider_cookie_not_supported"));
     expect(await threads()).toEqual([]);
   });
+});
+
+/**
+ * D3-1e: a refusal a listener writes OUTSIDE the operations adapter (the MCP
+ * listener's shared Origin guard, the unix listener's shared capacity, the
+ * worker listener's shared peer and Origin policy) has one network write
+ * attempt. A write that throws before its headers, or after part of its body,
+ * ends that response: nothing replaces it, nothing escapes as an unhandled
+ * error, no application work runs, and the same listener then serves a normal
+ * request. The fault is scoped to ONE response of the real listener through a
+ * prepended one-shot request hook; the production dispatcher is unchanged.
+ */
+type WriteFault = "before headers" | "after partial body";
+/**
+ * The server's view of the faulted response: each writeHead status, the byte
+ * length of each body chunk submitted to write (the injected partial chunk
+ * included), each end and destroy call, and how it closed.
+ */
+interface FaultedResponse { heads: number[]; writes: number[]; ends: number; destroys: number; bodyReads: number; closed: Promise<{ finished: boolean }> }
+const chunkBytes = (chunk: unknown) => typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk instanceof Uint8Array ? chunk.byteLength : 0;
+function faultNextResponse(server: Server, fault: WriteFault): FaultedResponse {
+  let close!: (value: { finished: boolean }) => void;
+  const seen: FaultedResponse = { heads: [], writes: [], ends: 0, destroys: 0, bodyReads: 0, closed: new Promise(resolve => { close = resolve; }) };
+  server.prependOnceListener("request", (request: IncomingMessage, response: ServerResponse) => {
+    request.on("newListener", event => { if (event === "data" || event === "readable") seen.bodyReads++; });
+    const head = response.writeHead.bind(response) as (...args: unknown[]) => ServerResponse;
+    const end = response.end.bind(response) as (...args: unknown[]) => ServerResponse;
+    const write = response.write.bind(response) as (...args: unknown[]) => boolean;
+    const destroy = response.destroy.bind(response) as (...args: unknown[]) => ServerResponse;
+    response.writeHead = ((...args: unknown[]) => {
+      seen.heads.push(args[0] as number);
+      if (fault === "before headers") throw new Error("network write failed before headers");
+      return head(...args);
+    }) as ServerResponse["writeHead"];
+    response.write = ((...args: unknown[]) => { seen.writes.push(chunkBytes(args[0])); return write(...args); }) as ServerResponse["write"];
+    response.end = ((...args: unknown[]) => {
+      seen.ends++;
+      if (fault === "after partial body") {
+        // The headers and the body's first eight bytes are submitted to the socket, then the write fails.
+        // Submitted is not delivered: the termination that follows destroys the socket at once and may
+        // discard those queued bytes before the client reads any, so the client may see no response at all.
+        const partial = Buffer.from(String(args[0])).subarray(0, 8);
+        seen.writes.push(partial.byteLength);
+        write(partial);
+        throw new Error("network write failed after partial output");
+      }
+      return end(...args);
+    }) as ServerResponse["end"];
+    response.destroy = ((...args: unknown[]) => { seen.destroys++; return destroy(...args); }) as ServerResponse["destroy"];
+    response.once("close", () => { close({ finished: response.writableFinished }); });
+  });
+  return seen;
+}
+/**
+ * The client's view of one request, separate from what the server attempted:
+ * no response head (`status: null`, so no body bytes), or a status with the
+ * body bytes that arrived and whether the response completed. Settles once, at
+ * the request's close when no head arrived, otherwise at the response's close
+ * (Node closes the request first, while the response may still be delivering).
+ */
+interface ClientView { status: number | null; bytes: number; complete: boolean }
+function observeClient(call: ReturnType<BoundaryDriver["send"]>["call"]): Promise<ClientView> {
+  return new Promise(resolve => {
+    let status: number | null = null, bytes = 0;
+    call.once("response", (response: IncomingMessage) => {
+      status = response.statusCode ?? null;
+      response.on("data", (chunk: Buffer) => { bytes += chunk.length; });
+      response.once("close", () => { resolve({ status, bytes, complete: response.complete }); });
+    });
+    call.once("close", () => { if (status === null) resolve({ status: null, bytes, complete: false }); });
+  });
+}
+/** Records every unhandled rejection and uncaught exception until the test ends; `escaped` settles on the first one. */
+function watchEscapes() {
+  const errors: unknown[] = [];
+  let escape!: () => void;
+  const escaped = new Promise<"escaped">(resolve => { escape = () => resolve("escaped"); });
+  const record = (error: unknown) => { errors.push(error); escape(); };
+  process.on("unhandledRejection", record); process.on("uncaughtException", record);
+  cleanups.push(() => { process.off("unhandledRejection", record); process.off("uncaughtException", record); });
+  return { errors, escaped };
+}
+interface RefusalSite {
+  status: number; listener: "mcp" | "unix" | "worker"; server: Server;
+  /** Sends the one request the listener refuses outside the adapter. */
+  refused(): ReturnType<BoundaryDriver["send"]>;
+  /** Counts of every kind of work the refusal must not start. */
+  work(): Record<string, number>;
+  /** Ends what the site held to reach its refusal; idempotent. */
+  release(): Promise<void>;
+  control(): Promise<Reply>;
+}
+const refusalSites: Record<string, () => Promise<RefusalSite>> = {
+  "MCP invalid Origin (mcp-http-server)": async () => {
+    const f = await mcpFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
+    return { status: 403, listener: "mcp", server: f.mcp.server,
+      refused: () => f.driver.send({ headers: { ...mcpHeaders(), Origin: "http://attacker.invalid" }, body: JSON.stringify(mcpCall) }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, bearer: f.authenticate.mock.calls.length,
+        installation: f.oldAuthentication.authenticateInstallation.mock.calls.length + f.oldAuthentication.anonymousInstallation.mock.calls.length }),
+      release: async () => undefined, control: () => f.driver.send().reply };
+  },
+  "unix shared listener_capacity (admin-socket)": async () => {
+    const f = await fixture(), entered = pause(), held = pause();
+    let executing = 0;
+    f.hooks.legacy = async () => { if (++executing === 32) entered.done(); await held.promise; return {}; };
+    // The real shared ceiling: 32 accepted /auth commands (executor stubbed) hold every slot.
+    const holding = Array.from({ length: 32 }, () => f.send("unix", { path: "/auth" }));
+    await entered.promise;
+    const mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
+    let released: Promise<void> | undefined;
+    const release = () => {
+      if (!released) { held.done(); released = Promise.all(holding.map(h => h.reply.catch(() => undefined))).then(() => undefined); }
+      return released;
+    };
+    cleanups.push(release);
+    return { status: 503, listener: "unix", server: f.admin.server, refused: () => f.send("unix"),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, executor: f.legacy.mock.calls.length }),
+      release, control: () => f.send("unix").reply };
+  },
+  "worker Origin (remote-verification-http)": async () => {
+    const f = await workerFixture(), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
+    return { status: 403, listener: "worker", server: f.worker.server,
+      refused: () => f.driver.send({ headers: { "Content-Type": "application/json", Origin: "https://controller.test" } }),
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, bearer: f.authenticate.mock.calls.length, poll: f.poll.mock.calls.length, report: f.report.mock.calls.length }),
+      release: async () => undefined, control: () => f.driver.send().reply };
+  },
+  "worker non-loopback peer (remote-verification-http)": async () => {
+    const f = await workerFixture("open", true), mint = vi.spyOn(f.runtime, "mint"), admission = vi.spyOn(f.store.admission, "run");
+    return { status: 403, listener: "worker", server: f.worker.server,
+      refused: () => {
+        // Only this request's peer is foreign; the faulted connection is never reused.
+        f.worker.server.prependOnceListener("request", (request: IncomingMessage) => { Object.defineProperty(request.socket, "remoteAddress", { configurable: true, value: "192.0.2.1" }); });
+        return f.driver.send();
+      },
+      work: () => ({ mint: mint.mock.calls.length, admission: admission.mock.calls.length, bearer: f.authenticate.mock.calls.length, poll: f.poll.mock.calls.length, report: f.report.mock.calls.length }),
+      release: async () => undefined, control: () => f.driver.send().reply };
+  },
+};
+
+describe("one write attempt for listener refusals outside the operations adapters (D3-1e)", () => {
+  const faults = ["before headers", "after partial body"] as const;
+  it.each(Object.keys(refusalSites).flatMap(site => faults.map(fault => [site, fault] as const)))(
+    "%s: a write failing %s ends that response with no replacement, work or escape, then the listener serves", async (site, fault) => {
+      const target = await refusalSites[site]();
+      const escapes = watchEscapes();
+      try {
+        const idle = target.work();
+        const seen = faultNextResponse(target.server, fault);
+        const pending = target.refused();
+        const client = observeClient(pending.call);
+        const answered = pending.reply.then(() => "answered" as const, () => "torn" as const);
+        // Settles once the client's reply, the client's own observation and the server's close have all
+        // ended, or at the first escaped error, never on a timer.
+        const outcome = await Promise.race([Promise.all([answered, client, seen.closed]).then(([reply]) => reply), escapes.escaped]);
+        expect(escapes.errors).toEqual([]);
+        expect(outcome).toBe("torn");
+        // The server's attempt. One write attempt: the refusal's own writeHead, and its end only when that
+        // head succeeded, with exactly the eight injected body bytes submitted. No replacement; terminated.
+        expect(seen.heads).toEqual([target.status]);
+        expect(seen.ends).toBe(fault === "before headers" ? 0 : 1);
+        expect(seen.writes).toEqual(fault === "before headers" ? [] : [8]);
+        expect(seen.destroys).toBeGreaterThanOrEqual(1);
+        expect(await seen.closed).toEqual({ finished: false });
+        // The client's observation, which need not include what was submitted: never a complete response.
+        // No head means no body bytes (possible for either fault); a head appears only after a partial body,
+        // with the refusal's exact status and at most the eight submitted bytes.
+        const view = await client;
+        expect(view.complete).toBe(false);
+        if (view.status === null) expect(view.bytes).toBe(0);
+        else {
+          expect(fault).toBe("after partial body");
+          expect(view.status).toBe(target.status);
+          expect(view.bytes).toBeLessThanOrEqual(8);
+        }
+        expect(seen.bodyReads).toBe(0);
+        expect(target.work()).toEqual(idle);
+      } finally { await target.release(); }
+      const control = await target.control();
+      expect(control.status).toBe(200);
+      expect(target.listener === "mcp" ? control.body.result.structuredContent : control.body).toMatchObject({ listener: target.listener });
+      expect(escapes.errors).toEqual([]);
+    });
 });

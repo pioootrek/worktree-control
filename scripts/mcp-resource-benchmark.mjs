@@ -28,7 +28,7 @@ assert(Number.isInteger(runs) && runs >= 1 && runs <= 3, 'Use 1–3 finite runs.
 assert.equal(process.platform, 'linux');
 const hz = Number((await exec('getconf', ['CLK_TCK'])).stdout.trim());
 const pageSize = Number((await exec('getconf', ['PAGESIZE'])).stdout.trim());
-const report = { schemaVersion: 1, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
+const report = { schemaVersion: 2, probes: { reconnect: 'get_server_capacity', waitCursor: 'wait_for_status_change seed', runtimeAfterCallerLoss: 'get_server_capacity holder phase' }, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
   node: process.version, kernel: release(), cpuModel: cpus()[0]?.model, cpuCount: cpus().length, proxyVersion: proxyPackage.version, proxyEntrySha256, buildFingerprint: (await readFile(join(root, 'dist/build-source.sha256'), 'utf8')).trim(), cliSha256: createHash('sha256').update(await readFile(cli)).digest('hex'), benchmarkSha256: createHash('sha256').update(await readFile(import.meta.filename)).digest('hex'), hz, pageSize, runs: [], cleanup: 'pending' };
 async function port() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 async function wait(read, label, ms = 15000) { const until = Date.now() + ms; while (Date.now() < until) { const r = await read(); if (r) return r; await delay(50); } throw new Error(`Timed out: ${label}`); }
@@ -83,8 +83,14 @@ async function run(number) {
     await point('owned-client-connected', { client: clientResource });
     await ipc(ownedClient, 'disconnect'); await wait(async () => (await diag()).mcp.openResponses === 0, 'transport disconnect');
     await point('transport-disconnected'); await delay(1000); await ipc(ownedClient, 'reconnect'); await point('transport-reconnected');
-    const compact = content(await ipc(ownedClient, 'call', { name: 'get_project_status_compact', arguments: { projectId } }));
-    const start = performance.now(), long = ipc(ownedClient, 'call', { name: 'wait_for_status_change', arguments: { projectId, cursor: compact.cursor, timeoutMs: 20000 } });
+    // D3-1e removed get_project_status_compact from /mcp. The reconnected session is probed with the cheap supported
+    // get_server_capacity read; the long wait's cursor comes from the wait itself: a cursor that matches no status
+    // answers at once with the current one and registers no waiter.
+    const reconnected = content(await ipc(ownedClient, 'call', { name: 'get_server_capacity', arguments: {} }));
+    assert.equal(typeof reconnected.used, 'number', 'The reconnected session reads server capacity.');
+    const seeded = content(await ipc(ownedClient, 'call', { name: 'wait_for_status_change', arguments: { projectId, cursor: 'measurement-seed', timeoutMs: 1 } }));
+    assert(seeded.changed === true && typeof seeded.cursor === 'string', 'The seed wait answers the current status cursor.');
+    const start = performance.now(), long = ipc(ownedClient, 'call', { name: 'wait_for_status_change', arguments: { projectId, cursor: seeded.cursor, timeoutMs: 20000 } });
     await wait(async () => (await diag()).statusWaits.waiters === 1, 'long waiter admission'); await point('long-operation'); await long;
     await point('long-operation-complete', { durationMs: performance.now() - start });
     content(await ipc(ownedClient, 'call', { name: 'claim_project', arguments: { projectId, worktreePath: repo, reason: 'owned resource measurement', idempotencyKey: 'measurement-claim', ttlSeconds: 30, responseMode: 'compact' } }));
@@ -97,10 +103,13 @@ async function run(number) {
     await wait(async () => (await req('/api/dashboard')).projects?.[0]?.reservation === null, 'lease availability after DELETE', 35000);
     const availabilityMs = performance.now() - deletedAt;
     const stateRead = await direct();
-    const status = content(await stateRead.c.callTool({ name: 'get_project_status_compact', arguments: { projectId } }));
+    // The server's survival is read from its capacity slot (get_server_capacity), not a removed project-status tool.
+    const capacity = content(await stateRead.c.callTool({ name: 'get_server_capacity', arguments: {} }));
+    const holder = capacity.holders.find(entry => entry.projectId === projectId);
     const test = content(await stateRead.c.callTool({ name: 'get_test_run', arguments: { runId: run.id } }));
-    assert.equal(status.status.runtimePhase, 'running'); assert.equal(test.phase, 'passed');
-    await stateRead.t.terminateSession(); await stateRead.c.close(); await point('lease-available-server-and-test-preserved', { availabilityMs, runtime: status.status.runtimePhase, test: test.phase });
+    assert.equal(holder?.phase, 'running', 'The fixture server still holds its capacity slot.'); assert.equal(test.phase, 'passed');
+    await stateRead.t.terminateSession(); await stateRead.c.close();
+    await point('lease-available-server-and-test-preserved', { availabilityMs, runtime: holder.phase, runtimeSource: 'get_server_capacity holder', test: test.phase });
     proxy = new StdioClientTransport({ command: process.execPath, args: [proxyEntry, endpoint.href, '--allow-http', '--transport', 'http-only', '--header', 'Authorization:${MCP_RESOURCE_HEADER}'], env: { ...env, MCP_RESOURCE_HEADER: `Bearer ${token}`, MCP_REMOTE_CONFIG_DIR: join(base, 'proxy-auth') }, stderr: 'pipe' });
     proxy.stderr?.resume(); proxyClient = new Client({ name: 'owned-proxy-client', version: '1' }); await proxyClient.connect(proxy); await proxyClient.listTools();
     await point('proxy-connected', { proxy: await measure(proxy.pid) });
