@@ -19,8 +19,9 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * `account.token_issue`, `account.token_revoke` (D3-1c; dispositions
  * 3.11 and 4.3) and `account.enroll`, `account.recover` (D3-1d; dispositions
  * 3.11, 4.3 and 4.8).
- * Both the account-mode dashboard and the installation dashboard use it; it
- * is the only browser module that imports the operations contract.
+ * Both the account-mode dashboard and the installation dashboard use it. It
+ * and the project reads client (`features/projects/project-reads-client.ts`)
+ * are the only browser modules that import the operations contract.
  *
  * The credential is explicit and exclusive:
  * - `session`: the same-origin HttpOnly provider cookie, never a header;
