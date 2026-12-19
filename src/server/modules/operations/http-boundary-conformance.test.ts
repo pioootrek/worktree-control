@@ -1741,14 +1741,14 @@ async function openBinding(f: McpFixture, secret?: string, refill = true) {
   return { handle, sessionId: SESSION_SECRET.exec(handle)![1] };
 }
 /** A bound session_describe call: qualifying use of the presented binding. */
-async function useBinding(f: McpFixture, handle: string, secret?: string) {
+async function callWithBinding(f: McpFixture, handle: string, secret?: string) {
   const reply = await f.driver.send({ headers: { ...mcpHeaders(secret), "Mcp-Session-Id": handle }, body: JSON.stringify(mcpCall) }).reply;
   expect(reply.status).toBe(200); expect(reply.body.result.structuredContent.listener).toBe("mcp");
 }
 /** An opened binding in use: its 60-minute idle deadline outlasts every clock step of a case. */
 async function usedBinding(f: McpFixture, secret?: string) {
   const opened = await openBinding(f, secret);
-  await useBinding(f, opened.handle, secret);
+  await callWithBinding(f, opened.handle, secret);
   return opened;
 }
 /** A legacy `/mcp` session through the real initialize; its session ID. */
@@ -2273,6 +2273,17 @@ describe("MCP listener boundary conformance", () => {
     expect((await sessionRows(f))).toEqual([expect.objectContaining({ id: own.sessionId, accountId: "agent", firstUsedAt: null, closedAt: null })]);
     expect((await send(f.agent, own.handle)).body.result.structuredContent.actor.accountId).toBe("agent");
     expect((await sessionRows(f))).toEqual([expect.objectContaining({ id: own.sessionId, accountId: "agent", firstUsedAt: expect.any(Number), closedAt: null })]);
+    // Positive isolation: concurrent distinct principals with identical RPC IDs, each presenting its own handle, are
+    // each answered bound as their own actor, with no handle echoed and only their own session used.
+    const theirs = await openBinding(f, other);
+    const bound = await Promise.all(([[f.agent, own.handle], [other, theirs.handle]] as const).map(([secret, handle]) => send(secret, handle)));
+    expect(bound.map(reply => reply.status)).toEqual([200, 200]);
+    expect(bound.map(reply => reply.body.id)).toEqual([7, 7]);
+    expect(bound.map(reply => reply.body.result.structuredContent.listener)).toEqual(["mcp", "mcp"]);
+    expect(bound.map(reply => reply.body.result.structuredContent.actor.accountId)).toEqual(["agent", "other"]);
+    expect(bound.every(reply => reply.headers["mcp-session-id"] === undefined)).toBe(true);
+    expect((await sessionRows(f)).map(row => [row.id, row.accountId, row.firstUsedAt === null, row.closedAt]).sort()).toEqual([
+      [own.sessionId, "agent", false, null], [theirs.sessionId, "other", false, null]].sort());
   });
 
   it("a malformed handle answers the credential's own 401 first and a JSON-RPC refusal only to a verified caller, with no SDK, handle, budget or row", async () => {
@@ -2328,7 +2339,7 @@ describe("MCP listener boundary conformance", () => {
     // A well-formed handle still takes the single presented mint: the caller's real binding answers, its use recorded once.
     const own = await openBinding(f, f.agent, false);
     mint.mockClear();
-    await useBinding(f, own.handle, f.agent);
+    await callWithBinding(f, own.handle, f.agent);
     expect(mint.mock.calls.map(args => args[4])).toEqual([{ kind: "active", secret: own.handle }]);
     expect(await sessionRows(f)).toEqual([expect.objectContaining({ id: own.sessionId, firstUsedAt: expect.any(Number), closedAt: null })]);
   });
@@ -2377,13 +2388,16 @@ describe("MCP listener boundary conformance", () => {
   it("DELETE closes only the caller's presented binding with an empty 200, repeatably; the closed handle binds nothing", async () => {
     const f = await mcpFixture("better-auth"), other = await agentToken(f, "other"), mint = vi.spyOn(f.runtime, "mint");
     const { handle, sessionId } = await openBinding(f, f.agent, false);
+    // A DELETE body needs its own framing: Node's client sends a DELETE unchunked, so without Content-Length the server reads no body.
     const remove = (secret: string | undefined, extra: Record<string, string> = { "Mcp-Session-Id": handle }, body = "") =>
-      f.driver.send({ method: "DELETE", headers: { ...mcpHeaders(secret), ...extra }, body }).reply;
+      f.driver.send({ method: "DELETE", headers: { ...mcpHeaders(secret), ...extra, ...(body ? { "Content-Length": String(Buffer.byteLength(body)) } : {}) }, body }).reply;
     const stored = async () => (await sessionRows(f)).find(row => row.id === sessionId);
     // Refusals close nothing: no handle, a body, another account, an unknown credential.
     expect(await remove(f.agent, {})).toMatchObject({ status: 401, body: refusal("invalid_coordination_presentation") });
+    const beforeBody = mint.mock.calls.length;
     const withBody = await remove(f.agent, undefined, "{}");
     expect(withBody.status).toBe(413); expect(withBody.body.error.reason).toBe("request_too_large");
+    expect(mint).toHaveBeenCalledTimes(beforeBody); expect((await stored())?.closedAt).toBeNull();
     expect(await remove(other)).toMatchObject({ status: 401, body: refusal("invalid_coordination_session") });
     expect(await remove("unrecognized")).toMatchObject({ status: 401, body: refusal("unrecognized_credential") });
     expect((await stored())?.closedAt).toBeNull();
@@ -2499,8 +2513,12 @@ it("MCP initialize opens only through coordination.open's fresh release; mainten
   });
   const pending = f.driver.send({ body: JSON.stringify(mcpInitialize) }); await entered.promise;
   f.state.maintenance = true; release.done(); const reply = await pending.reply;
-  expect(reply.status).toBe(200); expect(mcpError(reply).reason).toBe("listener_closed");
+  // coordination.open is a mutation release: its first phase's revalidation throws the closed listener before the
+  // policy passed, and `refuseIn` repeats the policy, which returns `release_not_eligible` unwritten. Only read and
+  // query releases keep a boundary `listener_closed` over a lost eligibility (`afterPolicy`).
+  expect(reply.status).toBe(200); expect(mcpError(reply).reason).toBe("release_not_eligible");
   expect(reply.body).not.toHaveProperty("result"); expect(reply.headers["mcp-session-id"]).toBeUndefined(); expect(commits).toBe(0);
+  expect(JSON.stringify(reply)).not.toContain("wcs_");
   f.state.maintenance = false; expect(await sessionRows(f)).toEqual([]);
 });
 
@@ -2691,7 +2709,7 @@ describe("D1c-2 mixed legacy and operations MCP budget", () => {
     // The revoked token is a credential failure even with its old handle; the other account keeps its binding and session.
     expect(await f.driver.send({ headers: { ...mcpHeaders(f.agent), "Mcp-Session-Id": template.handle }, body: JSON.stringify(mcpCall) }).reply)
       .toMatchObject({ status: 401, body: refusal("invalid_credential") });
-    await useBinding(f, control.handle, b);
+    await callWithBinding(f, control.handle, b);
     expect(await legacyAdmitted(f)).toBe(1);
   });
 
@@ -2731,7 +2749,7 @@ describe("D1c-2 mixed legacy and operations MCP budget", () => {
     expect(unknown.status).toBe(401); expect(unknown.body).toEqual(refusal("unrecognized_credential"));
     const legacyUnknown = await initializeOn(f, "/mcp", "unrecognized", false);
     expect(legacyUnknown.status).toBe(401); expect(legacyUnknown.headers["mcp-session-id"]).toBeUndefined();
-    await useBinding(f, opened[0].handle, c);
+    await callWithBinding(f, opened[0].handle, c);
   });
 });
 

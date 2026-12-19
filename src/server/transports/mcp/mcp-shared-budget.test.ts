@@ -323,6 +323,9 @@ describe("shared budget wiring", () => {
     };
     const refused = await initialize(endpoint, agentToken);
     expect(refused.status).toBe(401);
+    // The recheck's refusal keeps the listener's error headers.
+    expect(refused.headers.get("cache-control")).toBe("no-store");
+    expect(refused.headers.get("x-content-type-options")).toBe("nosniff");
     expect(await refused.text()).not.toContain(agentToken);
     expect(budget.legacyCoordination).toHaveBeenCalledOnce();
     expect(constructed.count).toBe(1);

@@ -414,12 +414,17 @@ describe("coordination budget", () => {
     const revoked = h.budget.legacy(null, "old-credential", () => { signals += 1; }, "scoped-principal");
     if (!revoked.allowed) throw new Error("refused");
     leases(h, null, 31);
+    // Preparation: each of the 31 filler admissions asked about the scoped lease once while it still authorized;
+    // the fillers carry no machine principal and are never asked about.
+    expect(h.asked).toEqual(Array.from({ length: 31 }, () => ["scoped-principal", "old-credential"]));
+    expect(signals).toBe(0);
+    h.asked.splice(0);
     h.revokedLegacy.add("old-credential");
     expect(available(h, null)).toEqual({ free: 0, refusal: full("credential") });
     expect(signals).toBe(1);
     expect(available(h, null).free).toBe(0);
     expect(signals).toBe(1);
-    // Asked about the scoped lease only, with its verified principal, never again once signalled.
+    // After revocation: asked about the scoped lease only, with its verified principal, once, never again once signalled.
     expect(h.asked).toEqual([["scoped-principal", "old-credential"]]);
     revoked.release();
     expect(available(h, null).free).toBe(1);

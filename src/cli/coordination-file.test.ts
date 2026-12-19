@@ -329,7 +329,7 @@ describe.skipIf(process.platform === "win32")("operator session file", () => {
     const f = fixture(), s = session();
     saveOperatorSession(f.state, s);
     let removed = false;
-    vi.spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode | null) => {
+    vi.spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
       if (path === f.file && !removed) { removed = true; real.unlinkSync(f.file); }
       return real.openSync(path, flags, mode);
     }) as unknown as typeof fs.openSync);
@@ -338,7 +338,7 @@ describe.skipIf(process.platform === "win32")("operator session file", () => {
 
     saveOperatorSession(f.state, s);
     let replaced = false;
-    vi.spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode | null) => {
+    vi.spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
       if (path === f.file && !replaced) {
         replaced = true;
         real.unlinkSync(f.file);

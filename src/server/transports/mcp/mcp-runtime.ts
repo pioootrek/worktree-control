@@ -110,7 +110,7 @@ function frozenAuthentication(authentication: ControllerAuthentication): Control
 }
 
 function unauthenticated(response: ServerResponse): void {
-  response.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+  response.writeHead(401, { "Content-Type": "application/json; charset=utf-8", "X-Content-Type-Options": "nosniff" });
   response.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "A valid MCP bearer token is required." }, id: null }));
 }
 

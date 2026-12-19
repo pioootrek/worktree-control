@@ -202,13 +202,14 @@ describe("revocation callbacks", () => {
   });
   const providerRow = (overrides: Partial<CoordinationRow> = {}) => agentRow({ actorKind: "human", path: "provider_session", credentialId: "session-1", ...overrides });
   function world(answer: () => unknown, options: { generation?: unknown; eligible?: unknown; session?: () => unknown; clock?: () => unknown } = {}) {
-    const credential = vi.fn((_id: string) => answer());
+    const credential = vi.fn<(id: string) => unknown>(() => answer());
     const current = vi.fn(() => options.generation === undefined ? null : { identity: { path: "agent_token", credentialId: CREDENTIAL, generation: options.generation } });
-    const currentSession = vi.fn((_provider: string, _session: string) => options.session ? options.session() : null);
-    const providerEligible = vi.fn(() => options.eligible === undefined ? true : options.eligible);
+    const currentSession = vi.fn<(provider: string, session: string) => unknown>(() => options.session ? options.session() : null);
+    // A malformed eligibility answer is deliberate: the type only describes the port.
+    const providerEligible = vi.fn<() => boolean>(() => (options.eligible === undefined ? true : options.eligible) as boolean);
     const revocation = createCoordinationRevocation({
       credentials: () => ({ credential }), agent: { current } as never,
-      provider: { providerId: "better-auth", reader: { currentSession } }, providerEligible: providerEligible as () => boolean,
+      provider: { providerId: "better-auth", reader: { currentSession } }, providerEligible,
       now: (options.clock ?? (() => AT)) as () => number,
     });
     return { revocation, credential, current, currentSession, providerEligible };
