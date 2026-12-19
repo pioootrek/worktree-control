@@ -1443,6 +1443,13 @@ database admission, a release-policy failure, invalid delivery options or
 a failure to stage the envelope can leave a refusal for the adapter to
 report if the connection is still usable.
 
+With refusal delivery enabled, cancellation before the runner can verify
+an operation refusal leaves the adapter with `request_cancelled`. If final
+authority revalidation finds that the listener closed and the release
+policy also finds the caller ineligible, the adapter receives
+`listener_closed`. This precedence applies only to a closure reported by
+the listener boundary itself. Both cases leave the delivery callback unused.
+
 #### Mutation release (D2b-1)
 
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
