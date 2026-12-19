@@ -593,7 +593,7 @@ hazard for the integration, not a demonstrated leak from the contract module.
 | `config.environment_values_set`, `profile.values_set`, `test_profile.values_set` | literal values | project, profile, names changed, revision |
 | `vault.import`, `vault.update` | dotenv or values | entry ids, revisions |
 | `account.enroll`, `account.recover` | password | account id, revision |
-| `coordination.open` | the session secret | session id, expiry |
+| `coordination.open` | the session secret | session id only |
 | `account.token_issue` | the token | account id, token id, expiry |
 
 Token issuance (OPEN-20, delta 7). `account.token_issue` replaces the account's

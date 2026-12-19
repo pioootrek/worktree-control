@@ -7,7 +7,9 @@ status: "reference"
 
 # P(a): coordination sessions and MCP capacity
 
-Proposal on `fcaa3ea4`, not implementation or approval of tuning values.
+The transport assessment below describes the baseline at `fcaa3ea4`.
+The D1c-1 admission map records the first implementation decisions.
+The proposed tuning values still need client acceptance.
 Read with [the authorization contract](authorization-contract.md) and
 [session dispositions](authorization-operation-dispositions.md#31-session-and-coordination).
 The original MCP acceptance task is `48284853d99c88ae756dfb967a93e5de`;
@@ -35,10 +37,11 @@ the existing 10-second bound with the older proposed 30-second initialize
 budget. Long-running operation contracts must explicitly arrange their own
 accepted work and bounded response, not disable admission.
 
-The operations verifier currently returns `coordinationSession: null`.
-`authentication-context.ts` already requires a server-minted immutable
-session reference bound to credential ID and generation. Resolver relations
-for claims, test origin and worker assignment are the consumers to wire.
+The production credential verifiers return `coordinationSession: null`.
+D1c-1 adds a separate presentation at the listener boundary. It checks the
+stored session against the authenticated actor and the issuing listener.
+Claim holders, run origins and worker assignments compare the full reference.
+The transport adapters start presenting sessions in D1c-2.
 
 ## D1c contract proposal
 
