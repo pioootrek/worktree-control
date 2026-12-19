@@ -46,6 +46,31 @@ const isRegistryRefusal = (cause: unknown): cause is ProjectReadError => cause i
 const refusesCredential = (cause: unknown) => cause instanceof AggregateUnauthorized
   || (cause instanceof ProjectReadError && (cause.status === 401 || (cause.status === 0 && cause.reason === "invalid_credential")));
 
+/**
+ * Why the dashboard's project data is not current. Each kind maps to fixed,
+ * localized text; no cause message, reason code, status or token is shown.
+ * - `refused`: the controller refused the session's project reads (a released
+ *   or derived error that retrying does not resolve);
+ * - `unavailable`: the controller refused them for now (its retry disposition
+ *   is `retry`);
+ * - `untrusted`: an answer the client could not verify (malformed, redirected,
+ *   mismatched with the session, or beyond the catalogue bounds);
+ * - `notLoaded`: a transport or aggregate failure with no project data of this
+ *   session to keep;
+ * - `stale`: the same failure while the last successful read stays shown;
+ * - `connectionLost`: the event stream dropped; shown data may be stale.
+ */
+export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoaded" | "stale" | "connectionLost";
+
+const HIDING_FAILURES: ReadonlySet<RefreshFailure> = new Set(["refused", "unavailable", "untrusted", "notLoaded"]);
+/** True when the failure left no project data on screen; false when the last successful read is still shown. */
+export const refreshFailureHidesProjects = (failure: RefreshFailure) => HIDING_FAILURES.has(failure);
+const registryFailure = (cause: ProjectReadError): RefreshFailure =>
+  cause.category === null ? "untrusted" : cause.retry === "retry" ? "unavailable" : "refused";
+/** A failure that hides projects keeps its explanation until a bootstrap succeeds; a weaker one does not replace it. */
+const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null) =>
+  current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
+
 /** The installation token (or open mode) authorizes runtime and knowledge alike: no second sign-in. */
 export function isInstallationToken(token: string): boolean {
   return token.startsWith("wsi_") || token === OPEN_ACCESS;
@@ -83,7 +108,9 @@ export function useDashboard(sessionsActive = false) {
   const [loading, setLoading] = useState(true);
   const [observedAt, setObservedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [refreshFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
+  /** Whether a bootstrap of the current session succeeded and its projects are still shown. */
+  const projectsLoaded = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   const generation = useRef(0);
   const pending = useRef<PendingRefresh>(emptyPending());
@@ -103,11 +130,14 @@ export function useDashboard(sessionsActive = false) {
     // Ends this session: nothing read with the refused credential stays on screen.
     const refuseCredential = () => {
       generation.current += 1;
+      projectsLoaded.current = false;
       removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       setToken("");
       setData(emptyData());
       setProjectsUnavailable(false);
       setIncompleteProjects([]);
+      setRefreshFailure(null);
+      setError(null);
       setLoading(false);
       setAccessRequired(accessToken === OPEN_ACCESS ? "missing" : "invalid");
     };
@@ -168,6 +198,7 @@ export function useDashboard(sessionsActive = false) {
               // Without a trustworthy registry answer nothing is known about the projects: show none, and not as an empty installation.
               // Installation status (mode banner, MCP, queue) of this same session stays; project data and holder names go.
               if (isRegistryRefusal(cause)) {
+                projectsLoaded.current = false;
                 setData(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
                 setIncompleteProjects([]);
                 setProjectsUnavailable(true);
@@ -177,7 +208,9 @@ export function useDashboard(sessionsActive = false) {
             if (result === null || generation.current !== activeGeneration) return;
             const joined = joinRegistry(result.items, result.dashboard.projects);
             const dashboard = result.dashboard;
+            projectsLoaded.current = true;
             setProjectsUnavailable(false);
+            setRefreshFailure(null);
             setIncompleteProjects(joined.incomplete);
             setData((current) => {
               const resources = new Map(current.projects.map((project) => [project.project.id, project.runtime.resources]));
@@ -235,12 +268,17 @@ export function useDashboard(sessionsActive = false) {
                 };
               }),
             }));
+            // A live update does not restore projects a refusal hid; only a bootstrap does.
+            setRefreshFailure(current => keepHiding(current, null));
           }
           setObservedAt(Date.now());
-          setConnectionError(null);
         } catch (cause) {
-          if (generation.current === activeGeneration && !(cause instanceof DOMException && cause.name === "AbortError")) {
-            setConnectionError(cause instanceof Error ? cause.message : String(cause));
+          if (generation.current === activeGeneration && !isAbort(cause)) {
+            // Fixed, localized text only: a cause's message may carry a raw reason or a controller string.
+            const failure: RefreshFailure = isRegistryRefusal(cause) ? registryFailure(cause) : projectsLoaded.current ? "stale" : "notLoaded";
+            // Nothing of this session is on screen: not an empty installation either.
+            if (failure === "notLoaded") setProjectsUnavailable(true);
+            setRefreshFailure(current => keepHiding(current, failure));
           }
         } finally {
           if (generation.current === activeGeneration) setLoading(false);
@@ -256,6 +294,7 @@ export function useDashboard(sessionsActive = false) {
 
   const resetRequests = useCallback(() => {
     generation.current += 1;
+    projectsLoaded.current = false;
     requestAbort.current?.abort();
     requestAbort.current = null;
     pending.current = emptyPending();
@@ -272,6 +311,10 @@ export function useDashboard(sessionsActive = false) {
     setData(emptyData());
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
+    // Nothing the previous credential's session reported stays on screen.
+    setRefreshFailure(null);
+    setError(null);
+    setNotice(null);
     if (!installationCredential(accessToken)) {
       removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       setToken("");
@@ -305,6 +348,9 @@ export function useDashboard(sessionsActive = false) {
     setData(emptyData());
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
+    setRefreshFailure(null);
+    setError(null);
+    setNotice(null);
     setLoading(false);
     setKnowledgeToken("");
     setKnowledgeSessionVersion(current => current + 1);
@@ -397,7 +443,7 @@ export function useDashboard(sessionsActive = false) {
           void reconcile(token, { bootstrap: true });
         }
       },
-      onError: () => { streamInterrupted.current = true; setConnectionError(t("dashboard.connectionLost")); },
+      onError: () => { streamInterrupted.current = true; setRefreshFailure(current => keepHiding(current, "connectionLost")); },
       // After a rotation or mode change the bootstrap read shows the sign-in form on 401.
       onUnauthorized: () => void reconcile(token, { bootstrap: true }),
     });
@@ -505,5 +551,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledgeToken, knowledgeAccess, knowledgeSessionVersion,
-    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, error: connectionError ?? error, notice, dismissNotice: () => setNotice(null), mutate, setError, runningCount };
+    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError, runningCount };
 }

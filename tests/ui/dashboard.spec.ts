@@ -314,7 +314,11 @@ test("a failed refresh after project removal does not leave the stale card disab
     exact: true,
   }).click();
 
-  await expect(page.getByRole("alert").getByText("Fixture dashboard refresh failed", { exact: true })).toBeVisible();
+  // The card stays from the last successful read and is reported as possibly out of date, in fixed text only.
+  const failure = page.locator('[data-refresh-failure="stale"]');
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.staleTitle"));
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.stale"));
+  await expect(failure).not.toContainText("Fixture dashboard refresh failed");
   await expect(page.getByRole("button", { name: translate("en", "project.remove"), exact: true })).toBeEnabled();
   expect(requests.at(-1)).toEqual({ path: "/api/projects/web", method: "DELETE", body: {} });
   expect(errors).toEqual([]);
@@ -526,8 +530,9 @@ for (const kind of ["bootstrap", "live"] as const) {
 
     status = 503;
     await refresh();
-    const refreshError = page.getByRole("alert").filter({ hasText: "refresh failed" });
-    await expect(refreshError).toBeVisible();
+    const refreshError = page.locator('[data-refresh-failure="stale"]');
+    await expect(refreshError).toContainText(translate("en", "dashboard.refresh.stale"));
+    await expect(refreshError).not.toContainText("refresh failed");
     status = 200; limit = 4;
     await refresh();
     await expectCapacity("0/4");
@@ -1111,14 +1116,16 @@ test("a registry refusal hides the aggregate's projects and is not shown as an e
   let refuse = true;
   await page.route("**/api/operations/project.list", route => refuse ? route.fulfill(refusal("forbidden", 403, "forbidden")) : route.fallback());
   await emitChange(page, ["topology"], 1);
-  await expect(page.getByText("Project read failed (forbidden).", { exact: true })).toBeVisible();
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "refused");
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.refused"));
   await expect(card).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add repository", exact: true })).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "Choose project" })).toHaveCount(0);
   refuse = false;
   await emitChange(page, ["topology"], 2);
   await expect(card).toBeVisible();
-  await expect(page.getByText("Project read failed (forbidden).", { exact: true })).toHaveCount(0);
+  await expect(failure).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -1126,7 +1133,10 @@ test("an aggregate describing another mode than the session is not shown", async
   const data = dashboardFixture();
   data.authentication = { mode: "open", listen: "127.0.0.1:47831" };
   const { errors } = await mountDashboard(page, data);
-  await expect(page.getByText("Project read failed (mismatched_response).", { exact: true })).toBeVisible();
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "untrusted");
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.untrusted"));
+  await expect(failure).not.toContainText(/mismatched|Project read failed/);
   await expect(page.locator('[data-project-id="web"]')).toHaveCount(0);
   await expect(page.getByText(/Open mode — no authentication/)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add repository", exact: true })).toHaveCount(0);
@@ -1187,9 +1197,17 @@ test("registrations beyond a truncated registry project are reported, not guesse
 
 test("a listed registration the aggregate does not describe is reported and never offered as an empty installation", async ({ page }) => {
   const { errors } = await mountDashboard(page, dashboardFixture(), { registry: { withoutSnapshot: ["web"] } });
-  await expect(page.locator("[data-projects-incomplete]")).toContainText("Fixture Web");
+  const notice = page.locator("[data-projects-incomplete]");
+  await expect(notice).toContainText(translate("en", "dashboard.incomplete.title"));
+  await expect(notice).toContainText(translate("en", "dashboard.incomplete.description", { projects: "Fixture Web" }));
+  // A complete answer with missing parts is not a failed refresh.
+  await expect(notice).not.toContainText(translate("en", "aggregate.refreshFailed", { projects: "Fixture Web" }));
+  await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
   await expect(page.locator('[data-project-id="web"]')).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add repository", exact: true })).toHaveCount(0);
+  await selectLanguage(page);
+  await expect(notice).toContainText(translate("pl", "dashboard.incomplete.title"));
+  await expect(notice).toContainText(translate("pl", "dashboard.incomplete.description", { projects: "Fixture Web" }));
   expect(errors).toEqual([]);
 });
 
@@ -1209,11 +1227,89 @@ test("a registry answer for a signed-out session never reaches the next session"
   await expect(card).toHaveCount(0);
   await page.getByLabel("Access token", { exact: true }).fill(SECOND_INSTALLATION_TOKEN);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByText("Project read failed (forbidden).", { exact: true })).toBeVisible();
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "refused");
   // The first session's registry answer arrives late; it is neither applied nor shown.
   await held[0].fallback().catch(() => undefined);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByText("Project read failed (forbidden).", { exact: true })).toBeVisible();
+  await expect(failure).toHaveAttribute("data-refresh-failure", "refused");
   await expect(card).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+// Refresh failures show fixed, localized text per kind: whether projects are hidden or
+// the last successful read stays, and how to retry. No reason code, status or cause message.
+const RAW_FAILURE = /Project read failed|forbidden|registry_unavailable|malformed|mismatched|transport_failed|Failed to fetch|\b40[13]\b|\b503\b/;
+
+for (const [kind, answer] of [
+  ["refused", refusal("forbidden", 403, "forbidden")],
+  ["unavailable", refusal("unavailable", 503, "registry_unavailable", "retry")],
+  ["untrusted", { status: 200, json: { unexpected: true } }],
+] as const) {
+  for (const locale of ["en", "pl"] as const) {
+    test(`a ${kind} registry answer hides projects with guidance that follows the language (${locale})`, async ({ page }) => {
+      const { errors } = await mountDashboard(page);
+      const card = page.locator('[data-project-id="web"]');
+      await expect(card).toBeVisible();
+      await page.route("**/api/operations/project.list", route => route.fulfill(answer));
+      await emitChange(page, ["topology"], 1);
+      const failure = page.locator("[data-refresh-failure]");
+      await expect(failure).toHaveAttribute("data-refresh-failure", kind);
+      await expect(failure).toContainText(translate("en", "dashboard.refresh.hiddenTitle"));
+      await expect(failure).toContainText(translate("en", `dashboard.refresh.${kind}`));
+      await expect(card).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Add repository", exact: true })).toHaveCount(0);
+      // A live update neither restores the hidden projects nor clears their explanation.
+      const live = page.waitForResponse(response => new URL(response.url()).pathname === "/api/dashboard/live");
+      await emitChange(page, ["runtime"], 2);
+      await live;
+      await expect(failure).toHaveAttribute("data-refresh-failure", kind);
+      await expect(card).toHaveCount(0);
+      if (locale === "pl") {
+        await selectLanguage(page);
+        await expect(page.locator("html")).toHaveAttribute("lang", "pl");
+        await expect(failure).toContainText(translate("pl", "dashboard.refresh.hiddenTitle"));
+        await expect(failure).toContainText(translate("pl", `dashboard.refresh.${kind}`));
+      }
+      await expect(failure).not.toContainText(RAW_FAILURE);
+      expect(errors).toEqual([]);
+    });
+  }
+}
+
+test("a transport failure keeps the last read as stale, a session without any read shows none, and no message outlives its credential", async ({ page }) => {
+  const { errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN] });
+  const card = page.locator('[data-project-id="web"]');
+  await expect(card).toBeVisible();
+  await page.route("**/api/operations/project.list", route => route.abort("failed"));
+  await emitChange(page, ["topology"], 1);
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "stale");
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.staleTitle"));
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.stale"));
+  await expect(card).toBeVisible();
+  await expect(failure).not.toContainText(RAW_FAILURE);
+
+  await openPreferences(page);
+  await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+  await expect(page.getByLabel("Access token", { exact: true })).toBeVisible();
+  await expect(failure).toHaveCount(0);
+
+  await page.getByLabel("Access token", { exact: true }).fill(SECOND_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  // Nothing of the new session was read: no project is shown, and not as an empty installation.
+  await expect(failure).toHaveAttribute("data-refresh-failure", "notLoaded");
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.hiddenTitle"));
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.notLoaded"));
+  await expect(card).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Add repository", exact: true })).toHaveCount(0);
+  await selectLanguage(page);
+  await expect(failure).toContainText(translate("pl", "dashboard.refresh.notLoaded"));
+  await expect(failure).not.toContainText(RAW_FAILURE);
+
+  await page.unroute("**/api/operations/project.list");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(card).toBeVisible();
+  await expect(failure).toHaveCount(0);
   expect(errors).toEqual([]);
 });

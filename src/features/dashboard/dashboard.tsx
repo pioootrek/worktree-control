@@ -18,7 +18,7 @@ import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
 import { TestsDashboard } from "@/features/verification/tests-dashboard";
 import { TelemetryDashboard } from "@/features/telemetry/telemetry-dashboard";
 import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
-import { dashboardSummary } from "@/i18n/messages";
+import { dashboardSummary, type TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, CheckCircle2, Gauge, Languages, LoaderCircle, LogOut, Moon, Radio, Settings2, Sun, TestTube2, Users, X } from "lucide-react";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
@@ -29,13 +29,22 @@ import { ALL_PROJECTS, useProjectSelection } from "./project-selection";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { DevVaultDashboard } from "@/features/dev-vault/dev-vault-dashboard";
 import { AccessTokenForm } from "./access-token-form";
-import { OPEN_ACCESS, useDashboard } from "./use-dashboard";
+import { OPEN_ACCESS, refreshFailureHidesProjects, type RefreshFailure, useDashboard } from "./use-dashboard";
+
+const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
+  refused: "dashboard.refresh.refused",
+  unavailable: "dashboard.refresh.unavailable",
+  untrusted: "dashboard.refresh.untrusted",
+  notLoaded: "dashboard.refresh.notLoaded",
+  stale: "dashboard.refresh.stale",
+  connectionLost: "dashboard.connectionLost",
+};
 
 export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, error, notice, dismissNotice, mutate, setError, runningCount, knowledgeToken, knowledgeAccess, knowledgeSessionVersion, changeKnowledgeToken, knowledgeChange } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledgeToken, knowledgeAccess, knowledgeSessionVersion, changeKnowledgeToken, knowledgeChange } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -99,7 +108,7 @@ export function Dashboard() {
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             <DropdownMenu open={systemOpen} onOpenChange={setSystemOpen}>
-              <DropdownMenuTrigger asChild><Button ref={systemTrigger} variant="ghost" size="sm" aria-label={t("layout.system")} className="px-2 sm:px-3"><Gauge aria-hidden /><span className="hidden sm:inline">{t("layout.system")}</span>{(error || (!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown"))) && <span className="size-2 rounded-full bg-destructive" aria-hidden />}</Button></DropdownMenuTrigger>
+              <DropdownMenuTrigger asChild><Button ref={systemTrigger} variant="ghost" size="sm" aria-label={t("layout.system")} className="px-2 sm:px-3"><Gauge aria-hidden /><span className="hidden sm:inline">{t("layout.system")}</span>{(error || refreshFailure || (!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown"))) && <span className="size-2 rounded-full bg-destructive" aria-hidden />}</Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={(event) => { if (systemDialog) event.preventDefault(); }}>
                 {!loading && !accessRequired && <DropdownMenuLabel>{dashboardSummary(locale, runningCount, data.projects.length)}</DropdownMenuLabel>}
                 <DropdownMenuItem onSelect={() => setSystemDialog("capacity")}><Gauge aria-hidden />{t("capacity.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.capacity.enabled ? `${data.capacity.used}/${data.capacity.limit}` : data.capacity.used}</span></DropdownMenuItem>
@@ -147,6 +156,14 @@ export function Dashboard() {
             </Alert>
           )}
         </div>
+        {refreshFailure && !accessRequired && (
+          // Fixed text per failure kind: whether projects are hidden or the last successful read stays, and how to retry.
+          <Alert variant={refreshFailureHidesProjects(refreshFailure) ? "destructive" : "warning"} className="mb-5" data-refresh-failure={refreshFailure}>
+            <AlertTriangle aria-hidden />
+            <AlertTitle>{t(refreshFailureHidesProjects(refreshFailure) ? "dashboard.refresh.hiddenTitle" : "dashboard.refresh.staleTitle")}</AlertTitle>
+            <AlertDescription>{t(REFRESH_FAILURE_TEXT[refreshFailure])}</AlertDescription>
+          </Alert>
+        )}
         {error && (
           <Alert variant="destructive" className="mb-5">
             <AlertTriangle aria-hidden />
@@ -156,9 +173,10 @@ export function Dashboard() {
         )}
 
         {!accessRequired && !loading && section !== "knowledge" && incompleteProjects.length > 0 && (
-          <Alert className="mb-5" data-projects-incomplete>
+          <Alert variant="warning" className="mb-5" data-projects-incomplete>
             <AlertTriangle aria-hidden />
-            <AlertDescription>{t("aggregate.refreshFailed", { projects: incompleteProjects.join(", ") })}</AlertDescription>
+            <AlertTitle>{t("dashboard.incomplete.title")}</AlertTitle>
+            <AlertDescription>{t("dashboard.incomplete.description", { projects: incompleteProjects.join(", ") })}</AlertDescription>
           </Alert>
         )}
 
