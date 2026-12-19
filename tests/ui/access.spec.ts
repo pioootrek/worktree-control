@@ -370,15 +370,28 @@ test("a registry refusal for open mode discards the token and starts an open ses
   await installFetchProbe(page);
   const data = dashboardFixture();
   // The fixture's catch-all accepts the open session's marker for the event stream and the aggregate only;
-  // this test answers its operations, which must carry no credential.
-  const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, OPEN_MARKER] });
+  // this test answers its operations, which must carry no credential. The page loads from a fully intercepted
+  // loopback origin, a secure context, so both sessions have Web Locks and may keep their binding in the tab.
+  const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, OPEN_MARKER], origin: "http://localhost" });
   const card = page.locator('[data-project-id="web"]');
   await expect(card).toBeVisible();
   // The token session's tab binding, opened with the bearer before the switch.
   expect(f.coordination.sessions.map(session => session.identity)).toEqual([`bearer:${INSTALLATION_TOKEN}`]);
   const tokenSecret = f.coordination.sessions[0]!.secret;
+  // The entry is written once the binding's lock is held; it is there before the switch.
+  await expect.poll(async () => (await secretPlacement(page, tokenSecret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
   const aggregate = hold();
   const openCalls: Array<{ operation: string; authorization: string | null; cookie: string | null; productToken: string | null }> = [];
+  /**
+   * The open session's lists, at least one: the new session's event stream may reconcile once more. Each presented
+   * the open handle and was admitted; none was unbound or presented another handle, and there was one open alone.
+   */
+  const expectOpenListsBound = (secret: string) => {
+    const presented = f.coordination.reads.filter(read => read.identity === "open" && read.operation === "project.list").map(read => [read.session, read.outcome]);
+    expect(presented.length).toBeGreaterThanOrEqual(1);
+    expect(presented).toEqual(Array(presented.length).fill([secret, "bound"]));
+    expect(f.coordination.lifecycle("coordination.open").filter(call => call.identity === "open")).toHaveLength(1);
+  };
   try {
     await armProbe(page, { ...AGGREGATE_READ, ignoreAbort: true });
     await page.route("**/api/dashboard", route => {
@@ -425,11 +438,10 @@ test("a registry refusal for open mode discards the token and starts an open ses
     const opens = f.coordination.lifecycle("coordination.open").filter(call => call.identity === "open");
     expect(opens.map(call => [call.authorization, call.cookie, call.productToken, call.session, call.body, call.status])).toEqual([[null, null, null, null, {}, 200]]);
     const openSession = f.coordination.sessions.find(session => session.sessionId === opens[0]!.sessionId)!;
-    const openReads = f.coordination.reads.filter(read => read.identity === "open");
-    expect(openReads.filter(read => read.operation === "project.list").map(read => [read.session, read.outcome])).toEqual([[openSession.secret, "bound"]]);
+    expectOpenListsBound(openSession.secret);
     expect(f.coordination.calls.filter(call => call.identity === "open").every(call => call.session !== tokenSecret)).toBe(true);
-    expect(openReads.every(read => read.session !== tokenSecret)).toBe(true);
-    expect((await secretPlacement(page, openSession.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    expect(f.coordination.reads.filter(read => read.identity === "open").every(read => read.session !== tokenSecret)).toBe(true);
+    await expect.poll(async () => (await secretPlacement(page, openSession.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
     expect((await secretPlacement(page, tokenSecret)).holders).toEqual([]);
     await expect.poll(() => activeStreams(page)).toBe(1);
     // The page aborted the held read when the token session ended; the probe kept its network request open.
@@ -445,6 +457,8 @@ test("a registry refusal for open mode discards the token and starts an open ses
     await expect(page.getByText("Open mode — no authentication (127.0.0.1:47831)")).toBeVisible();
     expect(await storedToken(page)).toBeNull();
     expect(openCalls.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
+    // The live update ran after every reconciliation the open session started: still its one binding.
+    expectOpenListsBound(openSession.secret);
   } finally {
     await aggregate.release(route => route.fulfill({ json: staleAggregate() }));
   }

@@ -4,7 +4,7 @@ import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { mountAccount, type FixtureProject } from "./account-fixture";
 import {
   CANONICAL_INSTANT, COORDINATION_SECRET, COORDINATION_STORAGE_KEY, createCoordination, secretPlacement, tabState,
-  type CoordinationFixture, type CoordinationLifecycleCall, type CoordinationReadCall,
+  type CoordinationFixture, type CoordinationLifecycleCall, type CoordinationReadCall, type CoordinationSession,
 } from "./coordination-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { openPreferences } from "./shell-actions";
@@ -13,6 +13,10 @@ import { openPreferences } from "./shell-actions";
 // coordination store of `coordination-fixture`. Every secret is random and bound to the one credential
 // that opened it, so a handle the page should not hold is refused rather than silently accepted. Each
 // step waits on an observed request, a recorded call or a rendered state, never on a delay.
+//
+// The installation tabs load from a fully intercepted loopback origin: a secure context, so the page has
+// Web Locks and may keep its binding in tab storage. The fixture's default origin is not one; the one test
+// that mounts there proves the memory-only binding.
 
 const en = (key: TranslationKey, params?: Record<string, string | number>) => translate("en", key, params);
 const BEARER = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
@@ -49,6 +53,25 @@ const lists = (reads: CoordinationReadCall[]) => reads.filter(read => read.opera
 const presentation = (read: CoordinationReadCall) => [read.session, read.outcome];
 const opened = (coordination: CoordinationFixture, call: CoordinationLifecycleCall) => coordination.sessions.find(session => session.sessionId === call.sessionId)!;
 
+/** A loopback origin is a secure context for Chromium; every request is still answered by the fixture. */
+const SECURE_ORIGIN = "http://localhost";
+const mountSecure = (page: Page, data = dashboardFixture(), options: NonNullable<Parameters<typeof mountDashboard>[2]> = {}) =>
+  mountDashboard(page, data, { origin: SECURE_ORIGIN, ...options });
+
+/** A binding's entry is written only once its Web Lock is granted, so its placement is awaited rather than sampled. */
+const expectKept = (page: Page, secret: string) =>
+  expect.poll(async () => (await secretPlacement(page, secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+
+/**
+ * Every list since a sign-in, a mode change or a new tab presented `secret` and was admitted. A new session's
+ * event stream may reconcile once more, so the count is at least one; no list was unbound or presented another handle.
+ */
+function expectListsBound(reads: CoordinationReadCall[], secret: string) {
+  const presented = lists(reads).map(presentation);
+  expect(presented.length).toBeGreaterThanOrEqual(1);
+  expect(presented).toEqual(Array(presented.length).fill([secret, "bound"]));
+}
+
 /** A fresh open as the store saw it: the ordinary credential, no presented handle, exactly `{}`. */
 function expectFreshOpen(call: CoordinationLifecycleCall, authorization: string | null) {
   expect([call.authorization, call.productToken, call.session]).toEqual([authorization, null, null]);
@@ -66,7 +89,7 @@ function expectPresented(call: CoordinationLifecycleCall, authorization: string 
 
 test("the browser accepts a fresh open in the controller's grammar, and the store grants a handle to its own credential only", async ({ page }) => {
   const second = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
-  const { coordination, errors } = await mountDashboard(page, dashboardFixture(), { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, second] });
+  const { coordination, errors } = await mountSecure(page, dashboardFixture(), { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, second] });
   await expect(card(page)).toBeVisible();
   const [session] = coordination.sessions;
   expect(session!.secret).toMatch(COORDINATION_SECRET);
@@ -95,7 +118,7 @@ test("the browser accepts a fresh open in the controller's grammar, and the stor
 
 test("a token tab opens one binding after the identity probe, presents it on every list and keeps it under its own key alone", async ({ page }) => {
   const sequence = operationSequence(page);
-  const { coordination, operations, errors } = await mountDashboard(page);
+  const { coordination, operations, errors } = await mountSecure(page);
   await expect(card(page)).toBeVisible();
 
   // The identity probe first, then the binding, then the first list that presents it.
@@ -108,8 +131,8 @@ test("a token tab opens one binding after the identity probe, presents it on eve
   expect(coordination.reads.map(read => [read.operation, ...presentation(read)])).toEqual([["session.describe", null, "unbound"], ["project.list", secret, "bound"]]);
 
   // The secret lives in tab storage under the dedicated key, beside the token, and nowhere else.
-  const { state, holders } = await secretPlacement(page, secret);
-  expect(holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expectKept(page, secret);
+  const { state } = await secretPlacement(page, secret);
   expect(Object.keys(state.session).sort()).toEqual([TOKEN_KEY, COORDINATION_STORAGE_KEY].sort());
   expect(Object.keys(state.local)).not.toContain(COORDINATION_STORAGE_KEY);
   expect((await secretPlacement(page, FIXTURE_INSTALLATION_TOKEN)).holders).toEqual([`session:${TOKEN_KEY}`]);
@@ -129,9 +152,13 @@ test("a token tab opens one binding after the identity probe, presents it on eve
 });
 
 test("a reload continues the tab's binding with a renewal instead of a new open", async ({ page }) => {
-  const { coordination, errors } = await mountDashboard(page);
+  const { coordination, errors } = await mountSecure(page);
   await expect(card(page)).toBeVisible();
   const { secret, sessionId } = coordination.sessions[0]!;
+  // Only a stored entry can be continued: it is written once the lock is held. The reload restores the stored
+  // token, not the link's, which would be an explicit sign-in that ends the binding.
+  await expectKept(page, secret);
+  expect(await page.evaluate(() => location.hash)).toBe("");
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
 
   await page.reload();
@@ -142,18 +169,60 @@ test("a reload continues the tab's binding with a renewal instead of a new open"
   expectPresented(renewals[0]!, BEARER, secret);
   expect(renewals[0]).toMatchObject({ status: 200, sessionId });
   expect(coordination.calls.slice(mark.calls).filter(call => call.operation !== "coordination.renew")).toEqual([]);
-  expect(lists(coordination.reads.slice(mark.reads)).map(presentation)).toEqual(Array(lists(coordination.reads.slice(mark.reads)).length).fill([secret, "bound"]));
+  expectListsBound(coordination.reads.slice(mark.reads), secret);
   expect(coordination.sessions.map(session => [session.sessionId, session.state])).toEqual([[sessionId, "live"]]);
-  expect((await secretPlacement(page, secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expectKept(page, secret);
+  expect(errors).toEqual([]);
+});
+
+test("without Web Locks the binding stays in memory, bound across live reads, and a reload opens one of its own", async ({ page }) => {
+  // The fixture's default origin is not a secure context, so the page has no Web Locks and stores no binding.
+  const { coordination, errors } = await mountDashboard(page);
+  await expect(card(page)).toBeVisible();
+  expect(await page.evaluate(() => [window.isSecureContext, "locks" in navigator])).toEqual([false, false]);
+  const opens = coordination.lifecycle("coordination.open");
+  expect(opens).toHaveLength(1);
+  expectFreshOpen(opens[0]!, BEARER);
+  const first = opened(coordination, opens[0]!);
+  expect(lists(coordination.reads).map(presentation)).toEqual([[first.secret, "bound"]]);
+
+  // Later refreshes present the binding held in memory; no new open, and nothing of it in the tab.
+  await emitChange(page, ["topology"], 1);
+  await expect.poll(() => lists(coordination.reads).length).toBe(2);
+  await emitChange(page, ["topology"], 2);
+  await expect.poll(() => lists(coordination.reads).length).toBe(3);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(3).fill([first.secret, "bound"]));
+  expect(coordination.calls.map(call => call.operation)).toEqual(["coordination.open"]);
+  // A memory-only binding has no keeper, so no entry can appear later either.
+  expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
+  expect(Object.keys((await tabState(page)).session)).toEqual([TOKEN_KEY]);
+
+  // The reload restores the stored token, not the link's; with nothing to adopt it opens its own binding.
+  expect(await page.evaluate(() => location.hash)).toBe("");
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+  await page.reload();
+  await expect(card(page)).toBeVisible();
+  const after = coordination.calls.slice(mark.calls);
+  expect(after.map(call => call.operation)).toEqual(["coordination.open"]);
+  expectFreshOpen(after[0]!, BEARER);
+  const second = opened(coordination, after[0]!);
+  expect(second.secret).not.toBe(first.secret);
+  expectListsBound(coordination.reads.slice(mark.reads), second.secret);
+  // The first binding was neither renewed, presented nor closed: it lives on at the controller until its deadline.
+  expect(coordination.reads.slice(mark.reads).some(read => read.session === first.secret)).toBe(false);
+  expect(coordination.bySecret(first.secret)?.state).toBe("live");
+  for (const secret of [first.secret, second.secret]) expect((await secretPlacement(page, secret)).holders).toEqual([]);
+  expect(Object.keys((await tabState(page)).session)).toEqual([TOKEN_KEY]);
   expect(errors).toEqual([]);
 });
 
 test("a copied tab discards the inherited handle, opens its own and leaves the original tab's session alive", async ({ page }) => {
-  const original = await mountDashboard(page);
+  const original = await mountSecure(page);
   await expect(card(page)).toBeVisible();
   const shared = original.coordination;
   const inherited = shared.sessions[0]!;
-  // A duplicated tab starts with a copy of the original's tab storage: the token and the binding.
+  // A duplicated tab starts with a copy of the original's tab storage: the token and the binding, once its lock is held.
+  await expectKept(page, inherited.secret);
   const copied = (await tabState(page)).session;
   expect(Object.keys(copied)).toContain(COORDINATION_STORAGE_KEY);
   const mark = { reads: shared.reads.length, calls: shared.calls.length };
@@ -161,7 +230,7 @@ test("a copied tab discards the inherited handle, opens its own and leaves the o
   const copy = await page.context().newPage();
   const sent = outgoing(copy);
   await copy.addInitScript(entries => { for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value); }, copied);
-  const second = await mountDashboard(copy, dashboardFixture(), { openWithToken: false, coordination: shared });
+  const second = await mountSecure(copy, dashboardFixture(), { openWithToken: false, coordination: shared });
   await expect(card(copy)).toBeVisible();
 
   // The copy opened a session of its own with the same bearer and presented only that one.
@@ -170,15 +239,15 @@ test("a copied tab discards the inherited handle, opens its own and leaves the o
   expectFreshOpen(calls[0]!, BEARER);
   const own = opened(shared, calls[0]!);
   expect(own.secret).not.toBe(inherited.secret);
-  expect(lists(shared.reads.slice(mark.reads)).map(presentation)).toEqual([[own.secret, "bound"]]);
+  expectListsBound(shared.reads.slice(mark.reads), own.secret);
   // The inherited secret never left the copy, not even to close it, and the copy keeps only its own.
   expect(sent.filter(request => request.includes(inherited.secret))).toEqual([]);
+  await expectKept(copy, own.secret);
   expect((await secretPlacement(copy, inherited.secret)).holders).toEqual([]);
-  expect((await secretPlacement(copy, own.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
 
   // The original tab's session is untouched and still admits its next list.
   expect(shared.bySecret(inherited.secret)?.state).toBe("live");
-  expect((await secretPlacement(page, inherited.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expectKept(page, inherited.secret);
   const before = shared.reads.length;
   await emitChange(page, ["topology"], 1);
   await expect.poll(() => lists(shared.reads.slice(before)).length).toBe(1);
@@ -189,9 +258,11 @@ test("a copied tab discards the inherited handle, opens its own and leaves the o
 
 for (const close of ["answered", "lost"] as const) {
   test(`sign-out discards the handle before a best-effort close (${close}), and the next sign-in opens a new binding`, async ({ page }) => {
-    const { coordination, errors } = await mountDashboard(page);
+    const { coordination, errors } = await mountSecure(page);
     await expect(card(page)).toBeVisible();
     const first = coordination.sessions[0]!;
+    // The handle is in tab storage before the sign-out, so its absence below shows it was discarded.
+    await expectKept(page, first.secret);
     coordination.holds.add("coordination.close");
     try {
       await openPreferences(page);
@@ -219,11 +290,11 @@ for (const close of ["answered", "lost"] as const) {
     expectFreshOpen(after[0]!, BEARER);
     const next = opened(coordination, after[0]!);
     expect(next.secret).not.toBe(first.secret);
-    expect(lists(coordination.reads.slice(signedOut.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+    expectListsBound(coordination.reads.slice(signedOut.reads), next.secret);
     // One best-effort close in all, and the first secret was never presented again.
     expect(coordination.lifecycle("coordination.close")).toHaveLength(1);
     expect([...coordination.calls.slice(signedOut.calls), ...coordination.reads.slice(signedOut.reads)].some(entry => entry.session === first.secret)).toBe(false);
-    expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    await expectKept(page, next.secret);
     expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
     expect(errors).toEqual([]);
   });
@@ -234,9 +305,10 @@ for (const [label, invalidate, reason] of [
   ["unknown", (coordination: CoordinationFixture, id: string) => coordination.forget(id), "invalid_coordination_session"],
 ] as const) {
   test(`an ${label} handle keeps the login, opens one fresh binding and restarts the list from its first page`, async ({ page }) => {
-    const { coordination, errors } = await mountDashboard(page);
+    const { coordination, errors } = await mountSecure(page);
     await expect(card(page)).toBeVisible();
     const stale = coordination.sessions[0]!;
+    await expectKept(page, stale.secret);
     const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
     invalidate(coordination, stale.sessionId);
 
@@ -256,21 +328,26 @@ for (const [label, invalidate, reason] of [
     // A coordination refusal is not a lost login.
     await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
     expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
-    expect((await secretPlacement(page, fresh.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    await expectKept(page, fresh.secret);
     expect((await secretPlacement(page, stale.secret)).holders).toEqual([]);
     expect(errors).toEqual([]);
   });
 }
 
 test("a second stale refusal hides the projects as unavailable without an unbound read, keeps the login, and the next refresh recovers", async ({ page }) => {
-  const { coordination, errors } = await mountDashboard(page);
+  const { coordination, errors } = await mountSecure(page);
   await expect(card(page)).toBeVisible();
   const first = coordination.sessions[0]!;
+  await expectKept(page, first.secret);
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
-  // Every handle a list presents has just expired.
+  // Every handle a list presents has just expired. The store removes an expired row once a presentation observed it,
+  // so each row is copied before it expires.
+  const presented: CoordinationSession[] = [];
   coordination.beforeRead = read => {
     const session = read.operation === "project.list" ? coordination.bySecret(read.session) : undefined;
-    if (session) coordination.expire(session.sessionId);
+    if (!session) return;
+    presented.push({ ...session });
+    coordination.expire(session.sessionId);
   };
 
   await emitChange(page, ["topology"], 1);
@@ -285,8 +362,14 @@ test("a second stale refusal hides the projects as unavailable without an unboun
   const reopened = coordination.calls.slice(mark.calls);
   expect(reopened.map(call => call.operation)).toEqual(["coordination.open"]);
   expectFreshOpen(reopened[0]!, BEARER);
+  // The copies name the tab's handle and then exactly the session the reopen created, which the store has since forgotten.
+  expect(presented.map(row => [row.sessionId, row.state])).toEqual([[first.sessionId, "live"], [reopened[0]!.sessionId, "live"]]);
+  const replacement = presented[1]!;
+  expect(replacement.secret).toMatch(COORDINATION_SECRET);
+  expect(replacement.secret).not.toBe(first.secret);
+  expect([coordination.bySecret(first.secret), coordination.bySecret(replacement.secret)]).toEqual([undefined, undefined]);
   expect(failed.map(read => [read.body, read.session])).toEqual([
-    [{ limit: 100 }, first.secret], [{ limit: 100 }, opened(coordination, reopened[0]!).secret],
+    [{ limit: 100 }, first.secret], [{ limit: 100 }, replacement.secret],
   ]);
   await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
   expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
@@ -305,7 +388,7 @@ test("a second stale refusal hides the projects as unavailable without an unboun
   const next = opened(coordination, recovered[0]!);
   expect(lists(coordination.reads.slice(retry.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
   expect(lists(coordination.reads).some(read => read.session === null)).toBe(false);
-  expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expectKept(page, next.secret);
   await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
   expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
   expect(errors).toEqual([]);
@@ -314,7 +397,7 @@ test("a second stale refusal hides the projects as unavailable without an unboun
 test("no room for a first binding leaves the unbound project reads working", async ({ page }) => {
   const coordination = createCoordination();
   coordination.capacity = 0;
-  const { errors } = await mountDashboard(page, dashboardFixture(), { coordination });
+  const { errors } = await mountSecure(page, dashboardFixture(), { coordination });
   await expect(card(page)).toBeVisible();
   const opens = coordination.lifecycle("coordination.open");
   expect(opens.length).toBeGreaterThanOrEqual(1);
@@ -331,9 +414,10 @@ test("no room for a first binding leaves the unbound project reads working", asy
 
 test("a credential lost while a reopen is pending ends the login, and the late handle is never adopted", async ({ page }) => {
   const accepted = [FIXTURE_INSTALLATION_TOKEN];
-  const { coordination, errors } = await mountDashboard(page, dashboardFixture(), { acceptedTokens: accepted });
+  const { coordination, errors } = await mountSecure(page, dashboardFixture(), { acceptedTokens: accepted });
   await expect(card(page)).toBeVisible();
   const first = coordination.sessions[0]!;
+  await expectKept(page, first.secret);
   // The refresh reads the registry and the aggregate together; the aggregate is held until the token is rotated.
   const aggregate: { route: Route | null; answered: boolean } = { route: null, answered: false };
   await page.route("**/api/dashboard", route => {
@@ -373,7 +457,13 @@ test("a credential lost while a reopen is pending ends the login, and the late h
   const opens = coordination.calls.slice(signedIn.calls).filter(call => call.operation === "coordination.open");
   expect(opens).toHaveLength(1);
   const next = opened(coordination, opens[0]!);
-  expect(lists(coordination.reads.slice(signedIn.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+  expectListsBound(coordination.reads.slice(signedIn.reads), next.secret);
+  // A later refresh runs after any reconciliation the new session's stream started: still the one new binding.
+  const checkpoint = coordination.reads.length;
+  await emitChange(page, ["topology"], 2);
+  await expect.poll(() => lists(coordination.reads.slice(checkpoint)).length).toBeGreaterThanOrEqual(1);
+  expect(coordination.calls.slice(signedIn.calls).filter(call => call.operation === "coordination.open")).toHaveLength(1);
+  expectListsBound(coordination.reads.slice(signedIn.reads), next.secret);
   // Neither the stale nor the late handle was ever presented again or renewed, and the tab keeps neither.
   for (const secret of [first.secret, late]) {
     expect(coordination.reads.slice(signedIn.reads).some(read => read.session === secret)).toBe(false);
@@ -381,7 +471,7 @@ test("a credential lost while a reopen is pending ends the login, and the late h
     expect((await secretPlacement(page, secret)).holders).toEqual([]);
   }
   expect(coordination.reads.some(read => read.session === late)).toBe(false);
-  expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  await expectKept(page, next.secret);
   expect(errors).toEqual([]);
 });
 
