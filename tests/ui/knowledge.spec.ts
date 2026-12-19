@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { isCoordinationOperation, type CoordinationFixture } from "./coordination-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
 import type { TaskStateInput, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
 import { openPreferences, selectLanguage } from "./shell-actions";
@@ -1501,8 +1502,10 @@ async function holdSave(page: Page, operation: string, title: string, committed:
  * closes the modal editor, which covers the shell; the save stays in flight. The switch to open mode
  * happens under the open editor: the installation refuses the token's registry read as
  * `credential_in_open_mode`, and answers only requests without any credential afterwards.
+ * Coordination follows the same mode: once open, a credentialed lifecycle call is refused and an
+ * uncredentialed one belongs to the open installation, whose reads admit only its own handles.
  */
-async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number]) {
+async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], coordination: CoordinationFixture) {
   if (boundary === "sign-out and sign-in") return async () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1517,8 +1520,14 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number]) 
     if (!open) return route.fallback();
     const headers = route.request().headers();
     const operation = new URL(route.request().url()).pathname.slice("/api/operations/".length);
+    const credentialed = headers.authorization !== undefined || headers.cookie !== undefined || headers["x-worktree-control-token"] !== undefined;
+    if (isCoordinationOperation(operation)) {
+      return coordination.answer(route, operation, credentialed ? { refusal: operationRefusal("credential_in_open_mode") } : { identity: "open" });
+    }
     if (headers.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`) return operation === "project.list" ? route.fulfill(operationRefusal("credential_in_open_mode")) : route.fallback();
-    if (headers.authorization !== undefined || headers.cookie !== undefined || headers["x-worktree-control-token"] !== undefined) return route.fulfill(operationRefusal("credential_in_open_mode"));
+    if (credentialed) return route.fulfill(operationRefusal("credential_in_open_mode"));
+    const refused = coordination.admit(route.request(), operation, { identity: "open" });
+    if (refused) return route.fulfill(refused);
     if (operation === "session.describe") return route.fulfill({ json: installationSessionDescription("open", []) });
     if (operation === "project.list") return route.fulfill({ json: { items: [], nextCursor: null } });
     return route.fallback();
@@ -1535,6 +1544,8 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number]) 
     await expect(page.getByText(OPEN_BANNER)).toBeVisible();
     await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
+    // The open session never presented the token session's handle: each of its reads was admitted.
+    expect(coordination.reads.filter(read => read.identity === "open" && read.outcome !== "bound" && read.outcome !== "unbound")).toEqual([]);
   };
 }
 
@@ -1560,7 +1571,7 @@ const OLD_TASK = { title: "Old in-flight task", body: "Old in-flight body" };
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`task and discussion drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
     const f = await mountKnowledge(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
-    const cross = await prepareBoundary(page, boundary);
+    const cross = await prepareBoundary(page, boundary, f.coordination);
     const save = await holdSave(page, "create_task", OLD_TASK.title,
       { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation" });
     const old = [OLD_THREAD.title, OLD_THREAD.body, OLD_EDIT_BODY, OLD_TASK.title, OLD_TASK.body];
@@ -1667,7 +1678,7 @@ const OLD_MEMORY = { title: "Old in-flight memory", body: "Old in-flight memory 
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`memory drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
     const f = await mountMemory(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
-    const cross = await prepareBoundary(page, boundary);
+    const cross = await prepareBoundary(page, boundary, f.coordination);
     const save = await holdSave(page, "create_memory", OLD_MEMORY.title, { id: "late-memory" });
     const old = [OLD_MEMORY_EDIT_BODY, OLD_MEMORY.title, OLD_MEMORY.body];
     try {

@@ -1,0 +1,549 @@
+import { expect, test, type Page, type Route } from "@playwright/test";
+
+import { translate, type TranslationKey } from "../../src/i18n/messages";
+import { mountAccount, type FixtureProject } from "./account-fixture";
+import {
+  CANONICAL_INSTANT, COORDINATION_SECRET, COORDINATION_STORAGE_KEY, createCoordination, secretPlacement, tabState,
+  type CoordinationFixture, type CoordinationLifecycleCall, type CoordinationReadCall,
+} from "./coordination-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { openPreferences } from "./shell-actions";
+
+// Tab coordination bindings of both dashboards (D1c-2), against the static export and the shared
+// coordination store of `coordination-fixture`. Every secret is random and bound to the one credential
+// that opened it, so a handle the page should not hold is refused rather than silently accepted. Each
+// step waits on an observed request, a recorded call or a rendered state, never on a delay.
+
+const en = (key: TranslationKey, params?: Record<string, string | number>) => translate("en", key, params);
+const BEARER = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
+const TOKEN_KEY = "worktree-control-token";
+const SIGN_IN = "Sign in to Worktree Control";
+const OPERATIONS = "/api/operations/";
+
+const card = (page: Page) => page.locator('[data-project-id="web"]');
+const storedToken = (page: Page) => page.evaluate(key => sessionStorage.getItem(key), TOKEN_KEY);
+const emitChange = (page: Page, kinds: string[], revision: number) => page.evaluate(({ kinds, revision }) => {
+  (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
+    "changed", { epoch: "fixture", revision, kinds, projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
+  );
+}, { kinds, revision });
+
+/** The operations the page requested, in the order it sent them. */
+function operationSequence(page: Page): string[] {
+  const sequence: string[] = [];
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith(OPERATIONS)) sequence.push(pathname.slice(OPERATIONS.length));
+  });
+  return sequence;
+}
+
+/** Every request a page sends, with its headers and body, to prove a secret never left it. */
+function outgoing(page: Page): string[] {
+  const sent: string[] = [];
+  page.on("request", request => sent.push(JSON.stringify([request.url(), request.headers(), request.postData()])));
+  return sent;
+}
+
+const lists = (reads: CoordinationReadCall[]) => reads.filter(read => read.operation === "project.list");
+const presentation = (read: CoordinationReadCall) => [read.session, read.outcome];
+const opened = (coordination: CoordinationFixture, call: CoordinationLifecycleCall) => coordination.sessions.find(session => session.sessionId === call.sessionId)!;
+
+/** A fresh open as the store saw it: the ordinary credential, no presented handle, exactly `{}`. */
+function expectFreshOpen(call: CoordinationLifecycleCall, authorization: string | null) {
+  expect([call.authorization, call.productToken, call.session]).toEqual([authorization, null, null]);
+  // An open retains its receipt, so a key is allowed; when sent it is the runner's grammar.
+  if (call.idempotencyKey !== null) expect(call.idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+  expect(call.contentType).toMatch(/^application\/json\b/i);
+  expect(call.body).toEqual({});
+}
+
+/** A renew or close presenting `secret`: the same credential, the singleton header, exactly `{}`, no idempotency key. */
+function expectPresented(call: CoordinationLifecycleCall, authorization: string | null, secret: string) {
+  expect([call.authorization, call.productToken, call.session, call.idempotencyKey, call.body]).toEqual([authorization, null, secret, null, {}]);
+  expect(call.contentType).toMatch(/^application\/json\b/i);
+}
+
+test("the browser accepts a fresh open in the controller's grammar, and the store grants a handle to its own credential only", async ({ page }) => {
+  const second = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
+  const { coordination, errors } = await mountDashboard(page, dashboardFixture(), { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, second] });
+  await expect(card(page)).toBeVisible();
+  const [session] = coordination.sessions;
+  expect(session!.secret).toMatch(COORDINATION_SECRET);
+  expect(COORDINATION_SECRET.exec(session!.secret)![1]).toBe(session!.sessionId);
+  expect(session!.expiresAt).toMatch(CANONICAL_INSTANT);
+  expect(session!.identity).toBe(`bearer:${FIXTURE_INSTALLATION_TOKEN}`);
+
+  // Requests the page itself would never send: another accepted bearer with this handle, a joined duplicate
+  // header and a malformed one are refused, and only a request without any handle stays an unbound read.
+  const refusals = await page.evaluate(async ({ secret, own, other }) => {
+    const list = async (authorization: string, presentation?: string) => {
+      const headers: Record<string, string> = { Authorization: `Bearer ${authorization}`, "Content-Type": "application/json", Accept: "application/json" };
+      if (presentation !== undefined) headers["Coordination-Session"] = presentation;
+      const response = await fetch("/api/operations/project.list", { method: "POST", headers, body: JSON.stringify({ limit: 100 }) });
+      const body = await response.json() as { error?: { reason?: string } };
+      return [response.status, body.error?.reason ?? null];
+    };
+    return [await list(other, secret), await list(own, `${secret}, ${secret}`), await list(own, secret.toUpperCase()), await list(other)];
+  }, { secret: session!.secret, own: FIXTURE_INSTALLATION_TOKEN, other: second });
+  expect(refusals).toEqual([
+    [401, "invalid_coordination_session"], [401, "invalid_coordination_presentation"], [401, "invalid_coordination_presentation"], [200, null],
+  ]);
+  expect(coordination.bySecret(session!.secret)?.state).toBe("live");
+  expect(errors).toEqual([]);
+});
+
+test("a token tab opens one binding after the identity probe, presents it on every list and keeps it under its own key alone", async ({ page }) => {
+  const sequence = operationSequence(page);
+  const { coordination, operations, errors } = await mountDashboard(page);
+  await expect(card(page)).toBeVisible();
+
+  // The identity probe first, then the binding, then the first list that presents it.
+  expect(sequence.slice(0, 3)).toEqual(["session.describe", "coordination.open", "project.list"]);
+  const opens = coordination.lifecycle("coordination.open");
+  expect(opens).toHaveLength(1);
+  expectFreshOpen(opens[0]!, BEARER);
+  expect(opens[0]).toMatchObject({ cookie: null, status: 200, reason: null });
+  const { secret } = opened(coordination, opens[0]!);
+  expect(coordination.reads.map(read => [read.operation, ...presentation(read)])).toEqual([["session.describe", null, "unbound"], ["project.list", secret, "bound"]]);
+
+  // The secret lives in tab storage under the dedicated key, beside the token, and nowhere else.
+  const { state, holders } = await secretPlacement(page, secret);
+  expect(holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  expect(Object.keys(state.session).sort()).toEqual([TOKEN_KEY, COORDINATION_STORAGE_KEY].sort());
+  expect(Object.keys(state.local)).not.toContain(COORDINATION_STORAGE_KEY);
+  expect((await secretPlacement(page, FIXTURE_INSTALLATION_TOKEN)).holders).toEqual([`session:${TOKEN_KEY}`]);
+
+  // Later refreshes reuse the binding: no second open, every list presents the same handle.
+  await emitChange(page, ["topology"], 1);
+  await expect.poll(() => lists(coordination.reads).length).toBe(2);
+  await emitChange(page, ["topology"], 2);
+  await expect.poll(() => lists(coordination.reads).length).toBe(3);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(3).fill([secret, "bound"]));
+  expect(coordination.reads.filter(read => read.operation === "session.describe").every(read => read.session === null)).toBe(true);
+  expect(coordination.lifecycle("coordination.open")).toHaveLength(1);
+  expect(coordination.lifecycle("coordination.close")).toEqual([]);
+  // The read log keeps its D3-1e shape: lifecycle calls are not reads.
+  expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list", "session.describe", "project.list", "session.describe", "project.list"]);
+  expect(errors).toEqual([]);
+});
+
+test("a reload continues the tab's binding with a renewal instead of a new open", async ({ page }) => {
+  const { coordination, errors } = await mountDashboard(page);
+  await expect(card(page)).toBeVisible();
+  const { secret, sessionId } = coordination.sessions[0]!;
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+
+  await page.reload();
+  await expect(card(page)).toBeVisible();
+  await expect.poll(() => lists(coordination.reads.slice(mark.reads)).length).toBeGreaterThanOrEqual(1);
+  const renewals = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.renew");
+  expect(renewals.length).toBeGreaterThanOrEqual(1);
+  expectPresented(renewals[0]!, BEARER, secret);
+  expect(renewals[0]).toMatchObject({ status: 200, sessionId });
+  expect(coordination.calls.slice(mark.calls).filter(call => call.operation !== "coordination.renew")).toEqual([]);
+  expect(lists(coordination.reads.slice(mark.reads)).map(presentation)).toEqual(Array(lists(coordination.reads.slice(mark.reads)).length).fill([secret, "bound"]));
+  expect(coordination.sessions.map(session => [session.sessionId, session.state])).toEqual([[sessionId, "live"]]);
+  expect((await secretPlacement(page, secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  expect(errors).toEqual([]);
+});
+
+test("a copied tab discards the inherited handle, opens its own and leaves the original tab's session alive", async ({ page }) => {
+  const original = await mountDashboard(page);
+  await expect(card(page)).toBeVisible();
+  const shared = original.coordination;
+  const inherited = shared.sessions[0]!;
+  // A duplicated tab starts with a copy of the original's tab storage: the token and the binding.
+  const copied = (await tabState(page)).session;
+  expect(Object.keys(copied)).toContain(COORDINATION_STORAGE_KEY);
+  const mark = { reads: shared.reads.length, calls: shared.calls.length };
+
+  const copy = await page.context().newPage();
+  const sent = outgoing(copy);
+  await copy.addInitScript(entries => { for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value); }, copied);
+  const second = await mountDashboard(copy, dashboardFixture(), { openWithToken: false, coordination: shared });
+  await expect(card(copy)).toBeVisible();
+
+  // The copy opened a session of its own with the same bearer and presented only that one.
+  const calls = shared.calls.slice(mark.calls);
+  expect(calls.map(call => call.operation)).toEqual(["coordination.open"]);
+  expectFreshOpen(calls[0]!, BEARER);
+  const own = opened(shared, calls[0]!);
+  expect(own.secret).not.toBe(inherited.secret);
+  expect(lists(shared.reads.slice(mark.reads)).map(presentation)).toEqual([[own.secret, "bound"]]);
+  // The inherited secret never left the copy, not even to close it, and the copy keeps only its own.
+  expect(sent.filter(request => request.includes(inherited.secret))).toEqual([]);
+  expect((await secretPlacement(copy, inherited.secret)).holders).toEqual([]);
+  expect((await secretPlacement(copy, own.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+
+  // The original tab's session is untouched and still admits its next list.
+  expect(shared.bySecret(inherited.secret)?.state).toBe("live");
+  expect((await secretPlacement(page, inherited.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  const before = shared.reads.length;
+  await emitChange(page, ["topology"], 1);
+  await expect.poll(() => lists(shared.reads.slice(before)).length).toBe(1);
+  expect(lists(shared.reads.slice(before)).map(presentation)).toEqual([[inherited.secret, "bound"]]);
+  await expect(card(page)).toBeVisible();
+  expect([...original.errors, ...second.errors]).toEqual([]);
+});
+
+for (const close of ["answered", "lost"] as const) {
+  test(`sign-out discards the handle before a best-effort close (${close}), and the next sign-in opens a new binding`, async ({ page }) => {
+    const { coordination, errors } = await mountDashboard(page);
+    await expect(card(page)).toBeVisible();
+    const first = coordination.sessions[0]!;
+    coordination.holds.add("coordination.close");
+    try {
+      await openPreferences(page);
+      await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+      await expect.poll(() => coordination.lifecycle("coordination.close").length).toBe(1);
+      // While the close is in flight the tab already holds nothing to resume.
+      expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
+      expect(Object.keys((await tabState(page)).session)).not.toContain(COORDINATION_STORAGE_KEY);
+      expectPresented(coordination.lifecycle("coordination.close")[0]!, BEARER, first.secret);
+    } finally {
+      coordination.holds.clear();
+      await coordination.releaseHeld("coordination.close", close === "answered" ? "answer" : "abort");
+    }
+    await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+    expect(await storedToken(page)).toBeNull();
+    expect(first.state).toBe(close === "answered" ? "closed" : "live");
+    const signedOut = { reads: coordination.reads.length, calls: coordination.calls.length };
+
+    // The same token signs in again: a new binding, never the discarded one.
+    await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(card(page)).toBeVisible();
+    const after = coordination.calls.slice(signedOut.calls);
+    expect(after.map(call => call.operation)).toEqual(["coordination.open"]);
+    expectFreshOpen(after[0]!, BEARER);
+    const next = opened(coordination, after[0]!);
+    expect(next.secret).not.toBe(first.secret);
+    expect(lists(coordination.reads.slice(signedOut.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+    // One best-effort close in all, and the first secret was never presented again.
+    expect(coordination.lifecycle("coordination.close")).toHaveLength(1);
+    expect([...coordination.calls.slice(signedOut.calls), ...coordination.reads.slice(signedOut.reads)].some(entry => entry.session === first.secret)).toBe(false);
+    expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const [label, invalidate, reason] of [
+  ["expired", (coordination: CoordinationFixture, id: string) => coordination.expire(id), "coordination_session_not_live"],
+  ["unknown", (coordination: CoordinationFixture, id: string) => coordination.forget(id), "invalid_coordination_session"],
+] as const) {
+  test(`an ${label} handle keeps the login, opens one fresh binding and restarts the list from its first page`, async ({ page }) => {
+    const { coordination, errors } = await mountDashboard(page);
+    await expect(card(page)).toBeVisible();
+    const stale = coordination.sessions[0]!;
+    const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+    invalidate(coordination, stale.sessionId);
+
+    await emitChange(page, ["topology"], 1);
+    await expect.poll(() => lists(coordination.reads.slice(mark.reads)).length).toBe(2);
+    await expect(card(page)).toBeVisible();
+    // The refused binding is discarded: never renewed; at most a close may still name it.
+    const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation !== "coordination.close");
+    expect(reopened.map(call => call.operation)).toEqual(["coordination.open"]);
+    expect(coordination.lifecycle("coordination.close").every(call => call.session === stale.secret)).toBe(true);
+    expectFreshOpen(reopened[0]!, BEARER);
+    const fresh = opened(coordination, reopened[0]!);
+    // The refused handle was replaced, never dropped for an unbound read, and the list started again at its first page.
+    expect(lists(coordination.reads.slice(mark.reads)).map(read => [read.body, ...presentation(read)])).toEqual([
+      [{ limit: 100 }, stale.secret, reason], [{ limit: 100 }, fresh.secret, "bound"],
+    ]);
+    // A coordination refusal is not a lost login.
+    await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
+    expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
+    expect((await secretPlacement(page, fresh.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    expect((await secretPlacement(page, stale.secret)).holders).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("a second stale refusal ends that refresh without an unbound read, keeps the login, and the next refresh recovers", async ({ page }) => {
+  const { coordination, errors } = await mountDashboard(page);
+  await expect(card(page)).toBeVisible();
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+  // Every handle a list presents has just expired.
+  coordination.beforeRead = read => {
+    const session = read.operation === "project.list" ? coordination.bySecret(read.session) : undefined;
+    if (session) coordination.expire(session.sessionId);
+  };
+
+  await emitChange(page, ["topology"], 1);
+  // The read failed as a lost binding, not a lost login: the last projects stay, marked as possibly out of date.
+  await expect(page.locator("[data-refresh-failure]")).toHaveAttribute("data-refresh-failure", "stale");
+  await expect(card(page)).toBeVisible();
+  const failed = lists(coordination.reads.slice(mark.reads));
+  expect(failed.map(read => read.outcome)).toEqual(["coordination_session_not_live", "coordination_session_not_live"]);
+  expect(failed.every(read => read.session !== null)).toBe(true);
+  const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
+  expect(reopened).toHaveLength(1);
+  expect(coordination.calls.slice(mark.calls).some(call => call.operation === "coordination.renew")).toBe(false);
+  expect(failed[1]!.session).toBe(opened(coordination, reopened[0]!).secret);
+  await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
+  expect(await storedToken(page)).toBe(FIXTURE_INSTALLATION_TOKEN);
+
+  coordination.beforeRead = null;
+  const retry = { reads: coordination.reads.length, calls: coordination.calls.length };
+  await emitChange(page, ["topology"], 2);
+  await expect.poll(() => lists(coordination.reads.slice(retry.reads)).length).toBe(1);
+  await expect(card(page)).toBeVisible();
+  await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+  const recovered = coordination.calls.slice(retry.calls).filter(call => call.operation === "coordination.open");
+  expect(recovered).toHaveLength(1);
+  expect(lists(coordination.reads.slice(retry.reads)).map(presentation)).toEqual([[opened(coordination, recovered[0]!).secret, "bound"]]);
+  expect(lists(coordination.reads).some(read => read.session === null)).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("no room for a first binding leaves the unbound project reads working", async ({ page }) => {
+  const coordination = createCoordination();
+  coordination.capacity = 0;
+  const { errors } = await mountDashboard(page, dashboardFixture(), { coordination });
+  await expect(card(page)).toBeVisible();
+  const opens = coordination.lifecycle("coordination.open");
+  expect(opens.length).toBeGreaterThanOrEqual(1);
+  for (const call of opens) {
+    expectFreshOpen(call, BEARER);
+    expect([call.status, call.reason]).toEqual([503, "coordination_capacity"]);
+  }
+  expect(lists(coordination.reads).length).toBeGreaterThanOrEqual(1);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(lists(coordination.reads).length).fill([null, "unbound"]));
+  expect(coordination.sessions).toEqual([]);
+  expect(Object.keys((await tabState(page)).session)).toEqual([TOKEN_KEY]);
+  expect(errors).toEqual([]);
+});
+
+test("a credential lost while a reopen is pending ends the login, and the late handle is never adopted", async ({ page }) => {
+  const accepted = [FIXTURE_INSTALLATION_TOKEN];
+  const { coordination, errors } = await mountDashboard(page, dashboardFixture(), { acceptedTokens: accepted });
+  await expect(card(page)).toBeVisible();
+  const first = coordination.sessions[0]!;
+  // The refresh reads the registry and the aggregate together; the aggregate is held until the token is rotated.
+  const aggregate: { route: Route | null; answered: boolean } = { route: null, answered: false };
+  await page.route("**/api/dashboard", route => {
+    if (aggregate.route !== null || accepted.length === 0) return route.fallback();
+    aggregate.route = route;
+  });
+  coordination.expire(first.sessionId);
+  coordination.holds.add("coordination.open");
+  let late = "";
+  try {
+    await emitChange(page, ["topology"], 1);
+    // The stale list was refused and its replacement is held at the store, beside the held aggregate.
+    await expect.poll(() => coordination.lifecycle("coordination.open").length).toBe(2);
+    await expect.poll(() => aggregate.route !== null).toBe(true);
+    expect(lists(coordination.reads).at(-1)!.outcome).toBe("coordination_session_not_live");
+
+    // The installation token is rotated meanwhile: the sibling read is refused and ends the login at once.
+    accepted.length = 0;
+    aggregate.answered = true;
+    await aggregate.route!.fallback();
+    await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+    expect(await storedToken(page)).toBeNull();
+  } finally {
+    if (!aggregate.answered) await aggregate.route?.fallback().catch(() => undefined);
+    coordination.holds.clear();
+    // The open had committed before the rotation; its answer arrives only now.
+    await coordination.releaseHeld("coordination.open", "answer");
+    late = coordination.sessions.find(session => session.sessionId === coordination.lifecycle("coordination.open")[1]?.sessionId)?.secret ?? "";
+  }
+  expect(late).toMatch(COORDINATION_SECRET);
+
+  accepted.push(FIXTURE_INSTALLATION_TOKEN);
+  const signedIn = { reads: coordination.reads.length, calls: coordination.calls.length };
+  await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(card(page)).toBeVisible();
+  const opens = coordination.calls.slice(signedIn.calls).filter(call => call.operation === "coordination.open");
+  expect(opens).toHaveLength(1);
+  const next = opened(coordination, opens[0]!);
+  expect(lists(coordination.reads.slice(signedIn.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+  // Neither the stale nor the late handle was ever presented again or renewed, and the tab keeps neither.
+  for (const secret of [first.secret, late]) {
+    expect(coordination.reads.slice(signedIn.reads).some(read => read.session === secret)).toBe(false);
+    expect(coordination.lifecycle("coordination.renew").some(call => call.session === secret)).toBe(false);
+    expect((await secretPlacement(page, secret)).holders).toEqual([]);
+  }
+  expect(coordination.reads.some(read => read.session === late)).toBe(false);
+  expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  expect(errors).toEqual([]);
+});
+
+// The account dashboard: the cookie is the only credential, and a binding belongs to one cookie session.
+
+const projectHeading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true, level: 2 });
+const refreshProjects = (page: Page) => page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).first().click();
+const requestIndex = (requests: Array<{ path: string }>, path: string) => requests.findIndex(request => request.path === path);
+
+async function signInWithPassword(page: Page) {
+  await page.getByLabel("Email address").fill("user@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("fixture-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+}
+
+test("an account tab binds with the cookie alone after the session probe and presents it on list, status and worktrees", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const { coordination } = fixture;
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect.poll(() => coordination.reads.filter(read => read.operation === "project.status").length).toBeGreaterThanOrEqual(1);
+  const opens = coordination.lifecycle("coordination.open");
+  expect(opens).toHaveLength(1);
+  expectFreshOpen(opens[0]!, null);
+  expect(opens[0]!.status).toBe(200);
+  const { secret } = opened(coordination, opens[0]!);
+  // The cookie session is proven before the binding opens, and the first list presents it.
+  const openIndex = requestIndex(fixture.requests, `${OPERATIONS}coordination.open`);
+  expect(requestIndex(fixture.requests, "/api/auth/get-session")).toBeLessThan(openIndex);
+  expect(openIndex).toBeLessThan(requestIndex(fixture.requests, `${OPERATIONS}project.list`));
+
+  await page.getByRole("button", { name: en("accountProjects.loadWorktrees"), exact: true }).click();
+  await expect.poll(() => coordination.reads.filter(read => read.operation === "project.worktrees").length).toBe(1);
+  for (const read of coordination.reads) {
+    // A fresh session description may present the binding to check the cookie's actor; the project reads must.
+    if (read.operation === "session.describe") expect([[null, "unbound"], [secret, "bound"]]).toContainEqual(presentation(read));
+    else expect([read.operation, ...presentation(read)]).toEqual([read.operation, secret, "bound"]);
+  }
+  expect(coordination.calls.filter(call => call.operation !== "coordination.renew")).toHaveLength(1);
+  for (const call of coordination.lifecycle("coordination.renew")) expectPresented(call, null, secret);
+  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
+  const { state, holders } = await secretPlacement(page, secret);
+  expect([Object.keys(state.local), Object.keys(state.session), holders]).toEqual([[], [COORDINATION_STORAGE_KEY], [`session:${COORDINATION_STORAGE_KEY}`]]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an account reload renews the same binding, and a copied account tab opens its own under the same cookie", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const shared = fixture.coordination;
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const { secret, sessionId } = shared.sessions[0]!;
+
+  let mark = { reads: shared.reads.length, calls: shared.calls.length };
+  await page.reload();
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect.poll(() => lists(shared.reads.slice(mark.reads)).length).toBeGreaterThanOrEqual(1);
+  const renewals = shared.calls.slice(mark.calls);
+  expect(renewals.length).toBeGreaterThanOrEqual(1);
+  for (const call of renewals) {
+    expect(call.operation).toBe("coordination.renew");
+    expectPresented(call, null, secret);
+    expect(call).toMatchObject({ status: 200, sessionId });
+  }
+  expect(lists(shared.reads.slice(mark.reads)).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
+
+  const copied = (await tabState(page)).session;
+  mark = { reads: shared.reads.length, calls: shared.calls.length };
+  const copy = await page.context().newPage();
+  const sent = outgoing(copy);
+  await copy.addInitScript(entries => { for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value); }, copied);
+  const second = await mountAccount(copy, { session: fixture.session, coordination: shared });
+  await expect(projectHeading(copy, "Fixture Web")).toBeVisible();
+  const calls = shared.calls.slice(mark.calls);
+  expect(calls.map(call => call.operation)).toEqual(["coordination.open"]);
+  expectFreshOpen(calls[0]!, null);
+  const own = opened(shared, calls[0]!);
+  // Same cookie, so the same identity: only the tab's ownership tells the two bindings apart.
+  expect(own.identity).toBe(shared.sessions.find(session => session.sessionId === sessionId)!.identity);
+  expect(lists(shared.reads.slice(mark.reads)).map(presentation)).toEqual([[own.secret, "bound"]]);
+  expect(sent.filter(request => request.includes(secret))).toEqual([]);
+  expect((await secretPlacement(copy, secret)).holders).toEqual([]);
+  expect(shared.bySecret(secret)?.state).toBe("live");
+  expect([...fixture.errors, ...second.errors]).toEqual([]);
+});
+
+test("an account handle refused on the second page restarts the list from the first page with one fresh binding", async ({ page }) => {
+  const id = (index: number) => `p-${String(index).padStart(3, "0")}`;
+  const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: [] }));
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects });
+  const { coordination } = fixture;
+  await expect(projectHeading(page, `Project ${id(0)}`)).toBeVisible();
+  await expect.poll(() => lists(coordination.reads).length).toBe(2);
+  const stale = coordination.sessions[0]!;
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+  // The handle expires between the two pages of the refresh.
+  let expired = false;
+  coordination.beforeRead = read => {
+    if (expired || read.operation !== "project.list" || (read.body as { cursor?: unknown }).cursor === undefined) return;
+    expired = true;
+    coordination.expire(stale.sessionId);
+  };
+
+  await refreshProjects(page);
+  await expect.poll(() => lists(coordination.reads.slice(mark.reads)).length).toBe(4);
+  const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
+  expect(reopened).toHaveLength(1);
+  expectFreshOpen(reopened[0]!, null);
+  const fresh = opened(coordination, reopened[0]!);
+  expect(lists(coordination.reads.slice(mark.reads)).map(read => [read.body, ...presentation(read)])).toEqual([
+    [{ limit: 100 }, stale.secret, "bound"],
+    [{ limit: 100, cursor: `p:${id(99)}` }, stale.secret, "coordination_session_not_live"],
+    [{ limit: 100 }, fresh.secret, "bound"],
+    [{ limit: 100, cursor: `p:${id(99)}` }, fresh.secret, "bound"],
+  ]);
+  await expect(page.getByLabel(en("account.projects"), { exact: true }).locator("option")).toHaveCount(101);
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+  expect((await secretPlacement(page, fresh.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a second account refusal shows the list failure, keeps the login and never reads unbound", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const { coordination } = fixture;
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
+  coordination.beforeRead = read => {
+    const session = read.operation === "project.list" ? coordination.bySecret(read.session) : undefined;
+    if (session) coordination.expire(session.sessionId);
+  };
+
+  await refreshProjects(page);
+  await expect(page.getByText(en("accountProjects.listFailed"))).toBeVisible();
+  const failed = lists(coordination.reads.slice(mark.reads));
+  expect(failed.map(read => read.outcome)).toEqual(["coordination_session_not_live", "coordination_session_not_live"]);
+  expect(failed.every(read => read.session !== null && JSON.stringify(read.body) === JSON.stringify({ limit: 100 }))).toBe(true);
+  expect(coordination.calls.slice(mark.calls).filter(call => call.operation !== "coordination.close").map(call => call.operation)).toEqual(["coordination.open"]);
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("account sign-out discards the handle and closes it with the cookie before signing out; the next cookie opens a new binding", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const { coordination } = fixture;
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const first = coordination.sessions[0]!;
+  coordination.holds.add("coordination.close");
+  try {
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect.poll(() => coordination.lifecycle("coordination.close").length).toBe(1);
+    expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
+    expectPresented(coordination.lifecycle("coordination.close")[0]!, null, first.secret);
+  } finally {
+    coordination.holds.clear();
+    await coordination.releaseHeld("coordination.close", "answer");
+  }
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  expect(first.state).toBe("closed");
+  // The close still had the cookie: it reached the controller before the sign-out request.
+  const closeIndex = requestIndex(fixture.requests, `${OPERATIONS}coordination.close`);
+  expect(closeIndex).toBeGreaterThanOrEqual(0);
+  expect(closeIndex).toBeLessThan(requestIndex(fixture.requests, "/api/auth/sign-out"));
+  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
+
+  const signedOut = { reads: coordination.reads.length, calls: coordination.calls.length };
+  await signInWithPassword(page);
+  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  const opens = coordination.calls.slice(signedOut.calls).filter(call => call.operation === "coordination.open");
+  expect(opens).toHaveLength(1);
+  const next = opened(coordination, opens[0]!);
+  // A new cookie session is a new credential identity; the old handle was never presented under it.
+  expect(next.identity).not.toBe(first.identity);
+  expect(coordination.reads.slice(signedOut.reads).every(read => read.session !== first.secret)).toBe(true);
+  expect(coordination.calls.slice(signedOut.calls).every(call => call.session !== first.secret)).toBe(true);
+  expect(lists(coordination.reads.slice(signedOut.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+  expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+  expect(fixture.errors).toEqual([]);
+});

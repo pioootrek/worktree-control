@@ -9,11 +9,25 @@ import {
 } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
+import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } from "./coordination-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
 /** An input held across the change that removes or empties it. */
 type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
+
+/**
+ * Signed in with the projects listed: the tab's one live coordination session is the only thing it
+ * stores, under the dedicated sessionStorage key, and its secret is nowhere else (no other storage,
+ * cookie, address or window name). The cookie stays the sole credential.
+ */
+async function expectOnlyTabBinding(page: Page, fixture: AccountFixture): Promise<void> {
+  const live = fixture.coordination.sessions.filter(session => session.state === "live");
+  expect(live).toHaveLength(1);
+  const { state, holders } = await secretPlacement(page, live[0]!.secret);
+  expect([Object.keys(state.local), Object.keys(state.session)]).toEqual([[], [COORDINATION_STORAGE_KEY]]);
+  expect(holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+}
 
 /** The sign-in notice and its tone: only a confirmed effect is a success. */
 const signInNotice = (page: Page) => page.locator("[data-sign-in-notice]");
@@ -50,8 +64,8 @@ test("rejects a wrong password and signs in with the right one without storing a
   await expect(claimTerm).toBeVisible();
   await expect(claimTerm.locator("+ dd")).toHaveText(en("accountProjects.claim.none"));
 
-  // The cookie is the sole authority: no token or secret is stored or sent as a header.
-  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
+  // The cookie is the sole authority: no token is stored or sent as a header; the tab keeps only its coordination handle.
+  await expectOnlyTabBinding(page, fixture);
   const apiRequests = fixture.requests.filter(request => request.path !== "/api/auth/status");
   expect(apiRequests.length).toBeGreaterThan(0);
   expect(apiRequests.every(request => request.authorization === null)).toBe(true);
@@ -151,7 +165,7 @@ test("resumes a live session after a reload and drops to sign-in when it is gone
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(sessionProbes + 1);
   expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email")).toBe(false);
-  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
+  await expectOnlyTabBinding(page, fixture);
 
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -258,8 +272,9 @@ for (const knowledgeOnly of [false, true]) {
     await expectLinkedTask(page);
     expect(new URL(page.url()).search).toBe(linkedSearch);
     expect(fixture.requests.filter(request => request.path === "/api/auth/get-session").length).toBeGreaterThan(probes);
-    // Opening and reloading a Knowledge link must never mount the Projects panel.
+    // Opening and reloading a Knowledge link must never mount the Projects panel, so no tab binding is opened either.
     expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path.startsWith("/api/operations/project."))).toEqual([]);
+    expect(fixture.coordination.calls).toEqual([]);
     expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
     expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
     expect(fixture.errors).toEqual([]);
@@ -1557,6 +1572,8 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
     const request = route.request();
     const headers = request.headers();
     const operation = new URL(request.url()).pathname.slice("/api/operations/".length);
+    // The tab binding belongs to the dashboard fixture's store, in the fixture's own mode.
+    if (isCoordinationOperation(operation)) return route.fallback();
     if (SHARED_READS.has(operation)) {
       reads.push({ operation, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
       return route.fallback();
@@ -1592,8 +1609,11 @@ test("installation dashboard: the System menu explains disabled account administ
   for (const call of ops.calls) {
     expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   }
-  // The shared reads the dashboard made went to its own fixture, with the installation bearer only.
+  // The shared reads the dashboard made went to its own fixture, with the installation bearer only, and so did its tab binding.
   for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
+  expect(shell.coordination.lifecycle("coordination.open").map(call => [call.authorization, call.productToken, call.cookie, call.status])).toEqual([
+    [`Bearer ${INSTALLATION_TOKEN}`, null, null, 200],
+  ]);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
@@ -1613,6 +1633,9 @@ test("installation dashboard: open mode sends no credential, not even the open-m
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
   for (const read of open.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.reads)).not.toContain("open-mode");
+  expect(open.shell.coordination.lifecycle("coordination.open").map(call => [call.identity, call.authorization, call.productToken, call.cookie, call.status])).toEqual([
+    ["open", null, null, null, 200],
+  ]);
   expect(open.shell.errors).toEqual([]);
 });
 
@@ -1629,6 +1652,7 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   // Nothing was sent: no account operation, no shared read (no session was opened), no other request carrying it.
   expect(legacy.ops.calls).toEqual([]);
   expect(legacy.reads).toEqual([]);
+  expect(legacy.shell.coordination.calls).toEqual([]);
   expect(JSON.stringify(legacy.shell.requests)).not.toContain(LEGACY_TOKEN);
   // The link's token is neither kept in the address nor stored.
   expect(await page.evaluate(() => JSON.stringify([location.href, Object.entries(sessionStorage), Object.entries(localStorage)]))).not.toContain(LEGACY_TOKEN);
@@ -1755,7 +1779,7 @@ test("Projects: read-only session reads with real DTOs, no bearer and no runtime
   expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
   expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/"))).toEqual([]);
   expect(fixture.requests.filter(request => request.path === "/api/identity")).toEqual([]);
-  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
+  await expectOnlyTabBinding(page, fixture);
   expect(fixture.errors).toEqual([]);
 });
 
