@@ -1129,6 +1129,36 @@ test("a registry refusal hides the aggregate's projects and is not shown as an e
   expect(errors).toEqual([]);
 });
 
+test("a database outage hides holder names across live updates until the registry returns", async ({ page }) => {
+  const data = dashboardFixture();
+  data.capacity = { enabled: true, limit: 3, used: 1, available: 2, holders: [
+    { projectId: "web", projectName: "Fixture Web", phase: "running" },
+  ] };
+  const { errors } = await mountDashboard(page, data);
+  const card = page.locator('[data-project-id="web"]');
+  await expect(card).toBeVisible();
+  let unavailable = true;
+  await page.route("**/api/operations/project.list", route => unavailable
+    ? route.fulfill(refusal("unavailable", 503, "database_unavailable", "none")) : route.fallback());
+  await emitChange(page, ["topology"], 1);
+  const failure = page.locator("[data-refresh-failure]");
+  await expect(failure).toHaveAttribute("data-refresh-failure", "unavailable");
+  await expect(failure).toContainText(translate("en", "dashboard.refresh.unavailable"));
+  await expect(card).toHaveCount(0);
+  await openSystemDialog(page, "capacity.openSettings");
+  const dialog = page.getByRole("dialog");
+  data.capacity.limit = 4;
+  data.capacity.available = 3;
+  await emitChange(page, ["controller"], 2);
+  await expect(dialog).toContainText(translate("en", "capacity.usage", { used: 1, limit: 4 }));
+  await expect(dialog).not.toContainText("Fixture Web");
+  unavailable = false;
+  await emitChange(page, ["topology"], 3);
+  await expect(dialog).toContainText("Fixture Web");
+  await expect(failure).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("an aggregate describing another mode than the session is not shown", async ({ page }) => {
   const data = dashboardFixture();
   data.authentication = { mode: "open", listen: "127.0.0.1:47831" };

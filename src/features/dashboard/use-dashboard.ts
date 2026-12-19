@@ -51,8 +51,7 @@ const refusesCredential = (cause: unknown) => cause instanceof AggregateUnauthor
  * localized text; no cause message, reason code, status or token is shown.
  * - `refused`: the controller refused the session's project reads (a released
  *   or derived error that retrying does not resolve);
- * - `unavailable`: the controller refused them for now (its retry disposition
- *   is `retry`);
+ * - `unavailable`: a server failure, rate limit or retryable refusal;
  * - `untrusted`: an answer the client could not verify (malformed, redirected,
  *   mismatched with the session, or beyond the catalogue bounds);
  * - `notLoaded`: a transport or aggregate failure with no project data of this
@@ -65,8 +64,10 @@ export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoade
 const HIDING_FAILURES: ReadonlySet<RefreshFailure> = new Set(["refused", "unavailable", "untrusted", "notLoaded"]);
 /** True when the failure left no project data on screen; false when the last successful read is still shown. */
 export const refreshFailureHidesProjects = (failure: RefreshFailure) => HIDING_FAILURES.has(failure);
-const registryFailure = (cause: ProjectReadError): RefreshFailure =>
-  cause.category === null ? "untrusted" : cause.retry === "retry" ? "unavailable" : "refused";
+function registryFailure(cause: ProjectReadError): RefreshFailure {
+  if (cause.status >= 500 || cause.status === 429 || cause.retry === "retry") return "unavailable";
+  return cause.category === null ? "untrusted" : "refused";
+}
 /** A failure that hides projects keeps its explanation until a bootstrap succeeds; a weaker one does not replace it. */
 const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null) =>
   current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
@@ -246,9 +247,12 @@ export function useDashboard(sessionsActive = false) {
             const live = await parseResponse<DashboardLiveResponse>(response, t("http.error", { status: response.status }));
             if (generation.current !== activeGeneration) return;
             const updates = new Map(live.projects.map((project) => [project.projectId, project]));
+            // Capacity counts remain useful while the registry is unavailable.
+            // Only a successful bootstrap can restore the project names.
+            const capacity = live.capacity && !projectsLoaded.current ? { ...live.capacity, holders: [] } : live.capacity;
             setData((current) => ({
               ...current,
-              capacity: live.capacity ?? current.capacity,
+              capacity: capacity ?? current.capacity,
               testQueue: live.testQueue ?? current.testQueue,
               projects: current.projects.map((snapshot) => {
                 const update = updates.get(snapshot.project.id);
