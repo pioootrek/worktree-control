@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mountDashboard } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
+import { FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
 import { translate, type Locale } from "../../src/i18n/messages";
 import { parseUserScheduleMutationKey, type UserSchedule, type UserScheduleOverview } from "../../src/shared/contracts/user-backups";
 const token = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
@@ -118,4 +118,45 @@ test("installation session remains separate from a connected schedule credential
   await expect(page.getByLabel("Scoped credential", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape"); await page.getByRole("button", { name: "System", exact: true }).click();
   await expect(page.getByRole("menuitem").filter({ hasText: "Installation backups" })).toBeVisible(); expect(f.errors).toEqual([]);
+});
+test("sign-out forgets the schedule credential; the next session connects its own, which a reload keeps", async ({ page }) => {
+  // The scoped credentials stand for two different users of the schedules; neither is an installation token.
+  const next = `wts_00000000-0000-4000-8000-000000000004_${"c".repeat(64)}`;
+  const f = await mount(page);
+  const authorization: string[] = [];
+  await page.route("**/api/user-backups", route => { authorization.push(route.request().headers().authorization ?? ""); return route.fallback(); });
+  const storedCredential = () => page.evaluate(() => [sessionStorage.getItem("worktree-control-user-schedule-token"), sessionStorage.getItem("worktree-switcher-user-schedule-token")]);
+  const dialog = page.getByRole("dialog");
+  const change = dialog.getByRole("button", { name: "Change schedule credential", exact: true });
+  await openSchedules(page, "en");
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`]);
+  await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
+
+  await openPreferences(page);
+  await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
+  await expect.poll(storedCredential).toEqual([null, null]);
+  await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("Fixture Web").first()).toBeVisible();
+
+  // The next session asks for a credential and sends nothing with the previous one.
+  await openSchedules(page, "en", false);
+  await expect(dialog.getByLabel("Scoped credential", { exact: true })).toBeVisible();
+  await expect(change).toHaveCount(0);
+  await dialog.getByLabel("Scoped credential", { exact: true }).fill(next);
+  await dialog.getByRole("button", { name: "Connect schedules", exact: true }).click();
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`]);
+  await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
+
+  // A reload continues the session, and with it the new credential.
+  await page.reload();
+  await expect(page.getByText("Fixture Web").first()).toBeVisible();
+  await openSchedules(page, "en", false);
+  await expect(change).toBeVisible();
+  await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`, `Bearer ${next}`]);
+  expect(await storedCredential()).toEqual([next, null]);
+  expect(f.errors).toEqual([]);
 });

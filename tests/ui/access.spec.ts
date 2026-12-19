@@ -520,3 +520,89 @@ test("a registry refusal that arrives after an aggregate failure ends the sessio
   }
   expect(f.errors).toEqual([]);
 });
+
+// A refused open session ends its installation draft session and the separate credentials stored with it (#68).
+// The markers are synthetic session-storage values of the shapes the dashboard writes: the opaque draft scope with
+// one of its entries, and the scoped schedule and Knowledge credentials under the current and the pre-rename prefix.
+// An account-principal draft and a credential-bound schedule retry record are not part of that session and stay.
+// Each step waits on a rendered state or on the stored values themselves, never on a delay.
+
+const DRAFT_SCOPE = "0123456789abcdef0123456789abcdef";
+const OPEN_BANNER = "Open mode — no authentication (0.0.0.0:47831)";
+const SCHEDULE_CREDENTIAL = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
+/** The values one installation dashboard session leaves behind; the access names its draft entry's mode. */
+const sessionMarkers = (access: "open" | "installation"): Record<string, string> => ({
+  "knowledge:installation-draft-scope:v1": DRAFT_SCOPE,
+  [`knowledge:installation-draft:v1:${DRAFT_SCOPE}:${access}:record:installation:shared:task:new`]: JSON.stringify({ title: "Session draft", idempotencyKey: "session-draft" }),
+  "worktree-control-user-schedule-token": SCHEDULE_CREDENTIAL,
+  "worktree-switcher-user-schedule-token": `wts_00000000-0000-4000-8000-000000000005_${"e".repeat(64)}`,
+  "worktree-control-knowledge-token": "fixture-scoped-knowledge",
+  "worktree-switcher-knowledge-token": "fixture-legacy-knowledge",
+});
+/** Values outside the installation draft session: an account draft and a schedule retry bound to its own credential. */
+const keptMarkers: Record<string, string> = {
+  "knowledge:draft:account-1:shared:task:new": JSON.stringify({ title: "Account draft", idempotencyKey: "account-draft" }),
+  "worktree-control-user-schedule-request": JSON.stringify({ credential: SCHEDULE_CREDENTIAL.slice(0, 40), input: null }),
+};
+const seedMarkers = (page: Page, values: Record<string, string>) => page.evaluate(values => {
+  for (const [key, value] of Object.entries(values)) sessionStorage.setItem(key, value);
+}, values);
+const readMarkers = (page: Page, keys: string[]) => page.evaluate(keys => Object.fromEntries(keys.map(key => [key, sessionStorage.getItem(key)])), keys);
+/** The session's markers removed, every kept marker unchanged. */
+const endedMarkers = (access: "open" | "installation") => ({
+  ...Object.fromEntries(Object.keys(sessionMarkers(access)).map(key => [key, null])),
+  ...keptMarkers,
+});
+
+test("an open reload keeps the session through a 503 and ends it on a 401, and a later open reload restores nothing", async ({ page }) => {
+  const data = dashboardFixture();
+  data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
+  const f = await mountDashboard(page, data, { openMode: true, openWithToken: false });
+  let describe: "fixture" | "unavailable" | "refused" = "fixture";
+  await page.route("**/api/operations/session.describe", route => {
+    if (describe === "unavailable") return route.fulfill(registryUnavailable());
+    if (describe === "refused") return route.fulfill(unauthenticated("credential_required"));
+    return route.fallback();
+  });
+  await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+  const seeded = { ...sessionMarkers("open"), ...keptMarkers };
+  const keys = Object.keys(seeded);
+  await seedMarkers(page, seeded);
+
+  // A temporary failure of the initial description proves nothing about the credential: every value stays.
+  describe = "unavailable";
+  await page.reload();
+  await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+  expect(await readMarkers(page, keys)).toEqual(seeded);
+
+  // The controller now requires sign-in: the open session's drafts and separate credentials end, under both prefixes.
+  describe = "refused";
+  await page.reload();
+  await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+  await expect.poll(() => readMarkers(page, keys)).toEqual(endedMarkers("open"));
+
+  // Open mode again: the new open session starts without any of them.
+  describe = "fixture";
+  await page.reload();
+  await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+  expect(await readMarkers(page, keys)).toEqual(endedMarkers("open"));
+  expect(await storedToken(page)).toBeNull();
+  expect(f.errors).toEqual([]);
+});
+
+test("a fresh sign-in link ends the previous session's drafts and separate credentials", async ({ page }) => {
+  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  const seeded = { ...sessionMarkers("installation"), ...keptMarkers };
+  const keys = Object.keys(seeded);
+  await seedMarkers(page, seeded);
+
+  // The same token arrives in a new link, loaded as a new document of this tab.
+  const origin = new URL(page.url()).origin;
+  await page.goto("about:blank");
+  await page.goto(`${origin}/#token=${INSTALLATION_TOKEN}`);
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  await expect.poll(() => readMarkers(page, keys)).toEqual(endedMarkers("installation"));
+  expect(await storedToken(page)).toBe(INSTALLATION_TOKEN);
+  expect(f.errors).toEqual([]);
+});
