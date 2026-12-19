@@ -7,6 +7,7 @@ import { ProcessManager } from "@/server/process-manager";
 import { resolveControllerAuthentication } from "@/server/modules/authentication/controller-authentication";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { OwnerVaultSession } from "./owner-session";
+import type { OwnerIdentity } from "./vault-client";
 import {
   grantState, requestState, VaultClientError, vaultGrantSchema, vaultInspectSchema, vaultListSchema, vaultProfileSchema, vaultReadSchema, vaultRequestSchema, vaultRequestsSchema,
 } from "./vault-model";
@@ -16,27 +17,47 @@ const FAKE_VALUE = "FAKE_DEV_ONLY_VALUE_987654321";
 const FAKE_PATCH = "FAKE_DEV_PATCH_NAME=FAKE_DEV_PATCH_VALUE_123";
 const VALUES = ["FAKE_DEV_KEY_NAME", FAKE_VALUE];
 /**
- * Test-only sentinel for the synthetic historical owner session (`f.owner`).
- * Owner sessions were retired (D3-1a): no such credential is stored or
- * issued, the real identity service refuses this string, and only the
- * historical mock route below admits it, for `f.vault` tests. It is not a
- * login and not a product path.
+ * Test-only state of the isolated identity mock below. `token` is the sentinel
+ * for the synthetic historical owner session (`f.owner`). Owner sessions were
+ * retired (D3-1a): no such credential is stored or issued, the real identity
+ * service refuses this string, and the product `readOwnerIdentity` refuses
+ * every token locally. `identity` is what the mock returns for the sentinel;
+ * `null` (the default, reset after every test) leaves only the product
+ * refusal. The mock exists in this test file alone; no product code can
+ * reach it, and the sentinel is not a login.
  */
-const HISTORICAL_OWNER_SESSION = "wts_historical-owner-session-test-sentinel";
-let fixture: ReturnType<typeof vaultFixture> | null = null;
-afterEach(() => { vi.restoreAllMocks(); fixture?.close(); fixture = null; });
-
-/** What `/api/identity` once described for the historical owner session; built by the test, never by the identity service. */
-function historicalOwnerIdentity(f: ReturnType<typeof vaultFixture>) {
+const historical = vi.hoisted(() => ({
+  token: "wts_historical-owner-session-test-sentinel", identity: null as OwnerIdentity | null, calls: [] as string[],
+}));
+vi.mock("./vault-client", async importOriginal => {
+  const actual = await importOriginal<typeof import("./vault-client")>();
   return {
-    principal: { id: f.owner.principalId, kind: "owner", status: "active" },
-    credential: { id: f.owner.credentialId, kind: "owner_session", label: "Historical owner session (test stand-in)", expiresAt: null },
-    knowledgeGrants: [],
+    ...actual,
+    readOwnerIdentity: (token: string) => {
+      historical.calls.push(token);
+      return historical.identity && token === historical.token ? Promise.resolve(historical.identity) : actual.readOwnerIdentity(token);
+    },
+  };
+});
+const HISTORICAL_OWNER_SESSION = historical.token;
+
+let fixture: ReturnType<typeof vaultFixture> | null = null;
+afterEach(() => { vi.restoreAllMocks(); historical.identity = null; historical.calls.length = 0; fixture?.close(); fixture = null; });
+
+/**
+ * Admits the sentinel as `f.owner` with the clock offset that the retired
+ * identity response's `Date` header (whole seconds) once gave the browser.
+ */
+function admitHistoricalOwner(f: ReturnType<typeof vaultFixture>, browserNow: number) {
+  historical.identity = {
+    principalId: f.owner.principalId, credentialId: f.owner.credentialId, label: "Historical owner session (test stand-in)", expiresAt: null,
+    skewMs: Date.parse(new Date(f.now).toUTCString()) - browserNow,
   };
 }
 
 /**
- * Routes the browser client's requests to the controller service, as the HTTP route does.
+ * Routes the browser client's `/api/dev-vault` requests to the controller service, as the HTTP
+ * route does. Every other path is recorded and refused; the tests assert none is called.
  *
  * - `product`: every bearer goes through the controller's own resolution
  *   (`resolveControllerAuthentication` over the real authentication and
@@ -63,13 +84,9 @@ function controllerFetch(f: ReturnType<typeof vaultFixture>, route: "historical"
     const historical = route === "historical" && bearer === HISTORICAL_OWNER_SESSION;
     const resolved = historical ? null : resolveControllerAuthentication({ authentication: f.authentication, identity: f.identity }, { bearer, legacySecretValid: () => false });
     const actor: AuthenticatedPrincipal | null = historical ? f.owner : resolved?.kind === "legacy" ? null : resolved?.actor ?? null;
+    // The vault reads no identity (D3-1e) or account administration (D3-1a); any such call is a defect.
+    if (path !== "/api/dev-vault") return json(404, { error: "not a vault route" });
     if (!actor) return json(401, { error: "invalid" });
-    if (path === "/api/identity") {
-      if (historical) return json(200, historicalOwnerIdentity(f));
-      try { return json(200, f.identity.describeIdentity(actor)); } catch { return json(401, { error: "invalid" }); }
-    }
-    // The vault never reads account administration (D3-1a removed its label lookup); any such call is a defect.
-    if (path.startsWith("/api/identity/admin") || path.startsWith("/api/operations/")) return json(404, { error: "not a vault route" });
     let response: Response;
     try {
       let release!: () => void;
@@ -101,16 +118,18 @@ async function connected(browserOffset = 0, serverMillis = 0) {
   const controller = controllerFetch(f);
   const session = new OwnerVaultSession({ fetch: controller.send, now: () => Date.parse(f.now) + browserOffset });
   const pem = f.pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  await session.connect(HISTORICAL_OWNER_SESSION, pem);
+  admitHistoricalOwner(f, Date.parse(f.now) + browserOffset);
+  await session.connect(HISTORICAL_OWNER_SESSION, async () => pem);
   const run = (intent: string, operation: Parameters<OwnerVaultSession["run"]>[2]) => session.run(f.project.id, intent, operation);
   const code = (promise: Promise<unknown>) => promise.then(() => "ok", (error: unknown) => error instanceof VaultClientError ? error.code : "other");
   return { f, controller, session, pem, run, code };
 }
 
 // The owner path below is the historical owner-session path, reached only through
-// the explicit historical mock route and the fixture's retired-owner stand-in
-// (`f.vault`). It keeps the browser's signing, retry, expiry, refusal and privacy
-// behaviour proven; the last group shows the controller's composition refuses it.
+// the isolated identity mock, the explicit historical mock route and the fixture's
+// retired-owner stand-in (`f.vault`). It keeps the browser's signing, retry, expiry,
+// refusal and privacy behaviour proven; the last group shows that the product client
+// and the controller's composition refuse it.
 describe("historical owner-session GUI vault flow (test-only stand-in)", () => {
   it("requires the historical owner session and its matching key before signing anything", async () => {
     const f = fixture = vaultFixture();
@@ -118,17 +137,24 @@ describe("historical owner-session GUI vault flow (test-only stand-in)", () => {
     const session = new OwnerVaultSession({ fetch: controller.send, now: () => Date.parse(f.now) });
     const pem = f.pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
     const reason = (promise: Promise<unknown>) => promise.then(() => "ok", (error: unknown) => error instanceof VaultClientError ? error.code : "other");
-    expect(await reason(session.connect(f.first.token, pem))).toBe("not_owner_session");
-    expect(await reason(session.connect("wts_not-a-real-token", pem))).toBe("session_invalid");
+    admitHistoricalOwner(f, Date.parse(f.now));
+    // Any other token is refused before its key is read.
+    const readKey = vi.fn(async () => pem);
+    expect(await reason(session.connect(f.first.token, readKey))).toBe("session_invalid");
+    expect(await reason(session.connect("wts_not-a-real-token", readKey))).toBe("session_invalid");
+    expect(readKey).not.toHaveBeenCalled();
     expect(session.connected).toBe(false);
     expect(await reason(session.run(f.project.id, "list", { operation: "list" }))).toBe("locked");
-    // The sentinel is admitted by this route only: the real identity service refuses it.
+    // The sentinel is admitted by this test's mock only: the real identity service refuses it.
     expect(() => f.identity.authenticateBearer(HISTORICAL_OWNER_SESSION)).toThrow();
+    // An unusable key file leaves the session locked.
+    expect(await reason(session.connect(HISTORICAL_OWNER_SESSION, async () => "FAKE_DEV_NAME=value"))).toBe("other");
+    expect(session.connected).toBe(false);
     // A key that does not match the controller's verifier connects locally but every operation is denied.
     const wrongKey = (await import("node:crypto")).generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-    await session.connect(HISTORICAL_OWNER_SESSION, wrongKey);
+    await session.connect(HISTORICAL_OWNER_SESSION, async () => wrongKey);
     expect(await reason(session.run(f.project.id, "list", { operation: "list" }))).toBe("vault_denied");
-    expect(controller.calls.filter(call => call.path === "/api/dev-vault")).toHaveLength(1);
+    expect(controller.calls.map(call => call.path)).toEqual(["/api/dev-vault"]);
   });
 
   it("imports fake DEV values, lists metadata only, and returns values only for an explicit signed read", async () => {
@@ -215,7 +241,7 @@ describe("historical owner-session GUI vault flow (test-only stand-in)", () => {
     expect(requestState(expiring, [{ ...f.imported, createdAt: f.now, updatedAt: f.now }], Date.parse(f.now))).toBe("expired");
     expect(await code(run("approve-expired", { operation: "approve", requestId: expiring.id, revision: 1, lifetime: "once" }))).toBe("vault_denied");
     // The owner session reads no account or token metadata: no identity administration or account operation was called.
-    expect(controller.calls.filter(call => call.path.startsWith("/api/identity/admin") || call.path.startsWith("/api/operations/"))).toEqual([]);
+    expect(controller.calls.filter(call => call.path !== "/api/dev-vault")).toEqual([]);
     session.lock();
     expect(session.ownerToken()).toBeNull();
     expect(await code(run("list", { operation: "list" }))).toBe("locked");
@@ -272,31 +298,30 @@ describe("historical owner-session GUI vault flow (test-only stand-in)", () => {
 
 // Present-day callers meet the Vault as the controller composes it: the real
 // identity service and `f.productVault`, with no historical session admitted.
-describe("present-day callers against the controller's Vault composition (D3-1a)", () => {
+describe("present-day callers against the product client and the controller's Vault composition (D3-1a, D3-1e)", () => {
   const reason = (promise: Promise<unknown>) => promise.then(() => "ok", (error: unknown) => error instanceof VaultClientError ? error.code : "other");
 
-  it("lets no current credential or the retired owner session unlock signing, and looks up no account", async () => {
+  it("refuses every token locally: no identity lookup, key read, key import, signature or request", async () => {
     const f = fixture = vaultFixture();
     const controller = controllerFetch(f, "product");
     const lookups = accountLookups(f);
+    const subtle = [vi.spyOn(globalThis.crypto.subtle, "importKey"), vi.spyOn(globalThis.crypto.subtle, "sign")];
     const session = new OwnerVaultSession({ fetch: controller.send, now: () => Date.parse(f.now) });
     const pem = f.pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+    const readKey = vi.fn(async () => pem);
     expect(() => f.identity.authenticateBearer(HISTORICAL_OWNER_SESSION)).toThrow();
-    const attempts: Array<[string, string]> = [
-      // The retired historical session and an owner-session-shaped token are no credentials at all.
-      [HISTORICAL_OWNER_SESSION, "session_invalid"], ["wts_retired-owner-session-never-issued", "session_invalid"],
-      // Real present-day credentials authenticate, but none is an owner session.
-      [f.first.token, "not_owner_session"], [f.second.token, "not_owner_session"], [f.installationToken, "not_owner_session"],
-    ];
-    for (const [token, expected] of attempts) {
-      expect(await reason(session.connect(token, pem))).toBe(expected);
+    // No historical identity is admitted here: only the product refusal answers.
+    const tokens = [HISTORICAL_OWNER_SESSION, "wts_retired-owner-session-never-issued", f.first.token, f.second.token, f.installationToken];
+    for (const token of tokens) {
+      expect(await reason(session.connect(token, readKey))).toBe("session_invalid");
       expect(session.connected).toBe(false);
       expect(session.ownerToken()).toBeNull();
       expect(await reason(session.run(f.project.id, "list", { operation: "list" }))).toBe("locked");
     }
-    // Each attempt only asked who the bearer is; nothing was signed or sent to the Vault or account administration.
-    expect(controller.calls.map(call => call.path)).toEqual(attempts.map(() => "/api/identity"));
-    for (const call of controller.calls) expect(call.body).toBe("");
+    expect(historical.calls).toEqual(tokens);
+    expect(readKey).not.toHaveBeenCalled();
+    for (const spy of subtle) expect(spy).not.toHaveBeenCalled();
+    expect(controller.calls).toEqual([]);
     for (const lookup of lookups) expect(lookup).not.toHaveBeenCalled();
   });
 

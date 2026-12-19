@@ -30,10 +30,10 @@ export function useOwnerSession() {
   // Leaving the section, a dashboard sign-out (remount) or a page change forgets the key.
   useEffect(() => () => { session.lock(); stopTimer(); }, [session, stopTimer]);
 
-  const connect = useCallback(async (token: string, keyText: string) => {
+  const connect = useCallback(async (token: string, readKey: () => Promise<string>) => {
     stopTimer();
     setConnection({ status: "locked", reason: null });
-    const identity = await session.connect(token, keyText);
+    const identity = await session.connect(token, readKey);
     setConnection({ status: "connected", identity });
     touch();
   }, [session, stopTimer, touch]);

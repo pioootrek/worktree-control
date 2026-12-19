@@ -36,12 +36,17 @@ export class OwnerVaultSession {
     this.uncertain.clear();
   }
 
-  /** Verifies the owner session identity and imports the key; neither succeeds alone. */
-  async connect(token: string, keyText: string): Promise<Omit<OwnerIdentity, "skewMs">> {
+  /**
+   * Verifies the owner session identity, then reads and imports the key; neither succeeds alone.
+   * `readKey` runs only after the identity is accepted, so a refused token never reads the key.
+   */
+  async connect(token: string, readKey: () => Promise<string>): Promise<Omit<OwnerIdentity, "skewMs">> {
     this.lock();
     const started = this.generation;
     const value = token.trim();
-    const [identity, key] = await Promise.all([readOwnerIdentity(value, this.send, () => this.now()), importOwnerSigningKey(keyText)]);
+    const identity = await readOwnerIdentity(value);
+    if (this.generation !== started) throw new VaultClientError("locked");
+    const key = await importOwnerSigningKey(await readKey());
     if (this.generation !== started) throw new VaultClientError("locked");
     this.session = { ...identity, token: value, key };
     const { skewMs: _skew, ...visible } = identity;

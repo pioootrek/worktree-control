@@ -1,6 +1,5 @@
 import type { DevOwnerProof, DevVaultCommand } from "@/shared/contracts/dev-vault";
-import { z } from "zod";
-import { clockSkew, VaultClientError, vaultErrorCode } from "./vault-model";
+import { VaultClientError, vaultErrorCode } from "./vault-model";
 
 type Fetch = typeof fetch;
 
@@ -27,24 +26,14 @@ export async function postDevVault(ownerToken: string, command: DevVaultCommand,
   return result;
 }
 
-const identitySchema = z.object({
-  principal: z.object({ id: z.string().min(1), kind: z.string() }),
-  credential: z.object({ id: z.string().min(1), kind: z.string(), label: z.string().max(200), expiresAt: z.string().nullable() }).nullable(),
-});
 export interface OwnerIdentity { principalId: string; credentialId: string; label: string; expiresAt: string | null; skewMs: number }
 
-/** Confirms that the pasted credential is a current owner session, not installation or agent access. */
-export async function readOwnerIdentity(ownerToken: string, send: Fetch = fetch, clock: () => number = Date.now): Promise<OwnerIdentity> {
-  let response: Response;
-  try {
-    response = await send("/api/identity", { cache: "no-store", credentials: "omit", redirect: "error", headers: { Authorization: `Bearer ${ownerToken}` } });
-  } catch { throw new VaultClientError("transport"); }
-  if (response.status === 401 || response.status === 403) throw new VaultClientError("session_invalid");
-  if (!response.ok) throw new VaultClientError("vault_unavailable");
-  const parsed = identitySchema.safeParse(await response.json().catch(() => null));
-  if (!parsed.success) throw new VaultClientError("invalid_response");
-  const { principal, credential } = parsed.data;
-  if (principal.kind !== "owner" || credential?.kind !== "owner_session") throw new VaultClientError("not_owner_session");
-  return { principalId: principal.id, credentialId: credential.id, label: credential.label, expiresAt: credential.expiresAt,
-    skewMs: clockSkew(response.headers.get("Date"), clock()) };
+/**
+ * Owner sessions were retired (D3-1a): no credential is an owner session any more, so the
+ * owner flow is refused here for every token, locally, before any key is read, anything is
+ * signed or a request is sent. D3-9 replaces owner authority with the `secrets` role.
+ */
+export function readOwnerIdentity(_ownerToken: string): Promise<OwnerIdentity> {
+  void _ownerToken;
+  return Promise.reject(new VaultClientError("session_invalid"));
 }

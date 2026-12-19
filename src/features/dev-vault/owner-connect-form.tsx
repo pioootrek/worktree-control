@@ -16,7 +16,7 @@ import { vaultErrorMessage } from "./vault-messages";
  * the human. Neither value is stored; the file text is dropped as soon as it is imported.
  */
 export function OwnerConnectForm({ connect, lockReason }: {
-  connect: (token: string, keyText: string) => Promise<void>;
+  connect: (token: string, readKey: () => Promise<string>) => Promise<void>;
   lockReason: "idle" | "manual" | null;
 }) {
   const { t } = useI18n();
@@ -41,9 +41,10 @@ export function OwnerConnectForm({ connect, lockReason }: {
     setPending(true);
     const selected = file;
     // Clear the visible selection before signing starts; the File object is released below.
+    // The file is read only after the session accepts the token.
     clearFile();
     try {
-      await connect(token, await selected.text());
+      await connect(token, () => selected.text());
       if (mounted.current) setToken("");
     } catch (cause) {
       if (!mounted.current) return;
