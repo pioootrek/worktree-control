@@ -141,19 +141,23 @@ function checkAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortReason(signal);
 }
 
-/** The body as text, or null when it is larger than the transport ceiling or not UTF-8. */
+/**
+ * The body as text, or null when it is larger than the transport ceiling or not UTF-8. A body read no
+ * further is cancelled without waiting for its source to settle the cancellation, which it may never do.
+ */
 async function boundedText(response: Response): Promise<string | null> {
   const body = response.body;
   if (!body) return "";
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
+  const abandon = () => { void reader.cancel().catch(() => undefined); return null; };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (!ArrayBuffer.isView(value)) { await reader.cancel().catch(() => undefined); return null; }
+    if (!ArrayBuffer.isView(value)) return abandon();
     size += value.byteLength;
-    if (size > MAX_RESPONSE_BYTES) { await reader.cancel().catch(() => undefined); return null; }
+    if (size > MAX_RESPONSE_BYTES) return abandon();
     chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
   }
   const bytes = new Uint8Array(size);
@@ -167,12 +171,15 @@ async function boundedText(response: Response): Promise<string | null> {
 
 /**
  * The body as parsed JSON, or `undefined` when it is not JSON of an acceptable
- * size and type. A body that breaks off is a transport failure.
+ * size and type. A body that breaks off is a transport failure, except under a
+ * 401: the status alone is the controller's refusal, so its body is treated as
+ * malformed and nothing of what arrived is read.
  */
 async function jsonBody(response: Response, signal: AbortSignal | undefined): Promise<unknown> {
   let raw: string | null;
   try { raw = await boundedText(response); } catch {
     checkAborted(signal);
+    if (response.status === 401) return undefined;
     throw localError("transport_failed");
   }
   checkAborted(signal);

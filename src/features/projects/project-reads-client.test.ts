@@ -62,9 +62,9 @@ afterEach(() => {
 /**
  * A response body that serves `text` in 64 KiB chunks only when a read asks for one (no read-ahead), and
  * reports its end only to a read past the last chunk. A client that stops reading early must cancel it, and
- * only that cancellation reaches the source.
+ * only that cancellation reaches the source. With `settleCancel: false` the source never settles it.
  */
-function probedBody(text: string) {
+function probedBody(text: string, { settleCancel = true } = {}) {
   const bytes = new TextEncoder().encode(text);
   const seen = { cancelled: 0, ended: false };
   let offset = 0;
@@ -74,9 +74,21 @@ function probedBody(text: string) {
       controller.enqueue(bytes.slice(offset, offset + 64 * 1024));
       offset += 64 * 1024;
     },
-    cancel() { seen.cancelled++; },
+    cancel() { seen.cancelled++; return settleCancel ? undefined : new Promise<void>(() => undefined); },
   }, { highWaterMark: 0 });
   return Object.assign(seen, { stream });
+}
+
+/** A response body that serves `text` whole and then breaks off instead of ending, as a torn connection does. */
+function tornBody(text: string) {
+  let served = false;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (served) { controller.error(new TypeError("terminated")); return; }
+      served = true;
+      controller.enqueue(new TextEncoder().encode(text));
+    },
+  }, { highWaterMark: 0 });
 }
 
 async function failure(promise: Promise<unknown>): Promise<ProjectReadError> {
@@ -611,6 +623,57 @@ describe("project reads client: transport and failures", () => {
     const error = await refused(listAllProjects(installation), 0, "transport_failed");
     expect(error.cause).toBeUndefined();
     expect(error.message).not.toContain(INSTALLATION_TOKEN);
+  });
+
+  it("keeps a 401 whose body breaks off as the controller's refusal, never trusting what arrived of it", async () => {
+    // A whole released refusal, then a prefix of one: neither is read, since the body never ended.
+    const whole = JSON.stringify({ error: { category: "unauthenticated", status: 401, reason: "credential_in_open_mode", retry: "reauthenticate", effect: null } });
+    const calls: [ProjectReadCredential, (credential: ProjectReadCredential) => Promise<unknown>][] = [
+      [installation, credential => listAllProjects(credential)],
+      [session, credential => describeSession(credential)],
+      [session, credential => listAllProjects(credential)],
+      [agent, credential => projectStatus(credential, "alpha")],
+      [installation, credential => projectWorktrees(credential, "alpha")],
+    ];
+    for (const [credential, call] of calls) {
+      for (const sentText of [whole, whole.slice(0, 40)]) {
+        const fetch = stub(new Response(tornBody(sentText), { status: 401, headers: { "Content-Type": "application/json; charset=utf-8" } }));
+        const error = await refused(call(credential), 401, "malformed_error");
+        expect({ category: error.category, retry: error.retry }).toEqual({ category: "unauthenticated", retry: "reauthenticate" });
+        expect(fetch).toHaveBeenCalledTimes(1);
+      }
+    }
+  });
+
+  it("still reports any other answer whose body breaks off as a transport failure", async () => {
+    for (const [httpStatus, sentText] of [[200, JSON.stringify(humanDescription())], [403, JSON.stringify({ error: {} })]] as const) {
+      stub(new Response(tornBody(sentText), { status: httpStatus, headers: { "Content-Type": "application/json; charset=utf-8" } }));
+      await refused(describeSession(session), 0, "transport_failed");
+    }
+  });
+
+  it("rejects with the signal's reason when cancelled while a 401's body is read", async () => {
+    for (const reason of [new Error("left the page"), { left: true }]) {
+      const controller = new AbortController();
+      let served = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(stream) {
+          if (!served) { served = true; stream.enqueue(new TextEncoder().encode('{"error":')); return; }
+          controller.abort(reason);
+          stream.error(new TypeError("terminated"));
+        },
+      }, { highWaterMark: 0 });
+      stub(new Response(body, { status: 401, headers: { "Content-Type": "application/json" } }));
+      await expect(describeSession(session, controller.signal)).rejects.toBe(reason);
+    }
+  });
+
+  it("answers an oversized 401 without waiting for its source to settle the cancellation", async () => {
+    const oversized = probedBody(JSON.stringify({ error: { category: "unauthenticated", padding: "x".repeat(270_000) } }), { settleCancel: false });
+    stub(new Response(oversized.stream, { status: 401, headers: { "Content-Type": "application/json; charset=utf-8" } }));
+    const error = await refused(listAllProjects(installation), 401, "malformed_error");
+    expect(error.category).toBe("unauthenticated");
+    expect({ cancelled: oversized.cancelled, ended: oversized.ended }).toEqual({ cancelled: 1, ended: false });
   });
 
   it("does not start a request on an aborted signal", async () => {
