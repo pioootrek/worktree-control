@@ -271,9 +271,17 @@ lock names. Sign-out discards the local session before attempting close.
 Distinguish a validated coordination refusal from a lost login. Discard
 the affected binding. A safe read can restart once with a fresh session,
 starting pagination from the beginning. An ambiguous write never triggers
-replay. A refusal with a presented handle cannot silently turn into an
-unbound success. Lack of capacity to open a first session leaves ordinary
-reads available where the operation already allows them.
+replay. A tab that presented a binding must obtain a new one after
+refusal, including on later refreshes. If capacity prevents a first
+binding in token or open mode, the installation dashboard can still use
+ordinary reads that accept unbound requests.
+
+The account dashboard always requires a binding for project reads.
+Confirm the account with a bound `session.describe` after opening or
+resuming. Refuse the read when capacity is full. An unbound read could
+run under a different cookie even if the same account answered probes
+before and after the read. A second tab could switch the shared login
+twice during pagination.
 
 The unix socket also carries `Coordination-Operator` on a fresh successful
 open and on subsequent bound requests. Its value is the checkpoint

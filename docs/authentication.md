@@ -491,10 +491,16 @@ If the controller explicitly refuses an expired or stale coordination
 handle, the dashboard can replace it and restart a safe read once. A
 paginated list starts again at the first page. This recovery keeps the
 login and never repeats a write. If the controller has no room for an
-initial session, project reads that allow an unbound caller remain
-available. In account mode the dashboard checks the current account
-before and after that read. A refused renewal followed by a capacity
-refusal stops the read.
+initial session, the installation dashboard can still read projects in
+token and open modes. After losing a binding, the tab needs a new one
+to continue. Account dashboards always require a binding because another
+tab can change the login cookie during a read.
+
+If capacity is full, wait for a place to become available and refresh
+the project list. Closing a tab can leave a session in use until its
+deadline. An unused session expires after two minutes. Once used, it
+expires after an hour of inactivity or eight hours from opening,
+whichever comes first.
 
 The installation dashboard accepts an installation token in token mode
 and starts without one in open mode. A legacy pairing link cannot open
