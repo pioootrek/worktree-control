@@ -119,10 +119,17 @@ const timeCheck = (column: string) => integerCheck(column, 0, String(COORDINATIO
 /** A NULL, or the check of `column`. */
 const nullable = (column: string, check: string) => `${column} IS NULL OR (${check})`;
 /**
- * Text of exactly `bytes` ASCII bytes. SQLite's text `length` and `GLOB` stop
- * at the first NUL character, so the bytes are counted and searched for NUL as
- * a BLOB, where neither stops, and the character count must equal the byte
- * count; only then does a `GLOB` read the whole value.
+ * Text of `bytes` bytes without NUL, whose character count equals its byte
+ * count. SQLite's text `length` and `GLOB` stop at the first NUL character, so
+ * the bytes are counted and searched for NUL as a BLOB, where neither stops;
+ * with no NUL, the following `GLOB` or equality reads the whole value.
+ *
+ * This alone does not prove ASCII. Equal counts exclude only a lead byte
+ * followed by continuation bytes: SQLite counts a stray continuation byte
+ * (0x80-0xBF) or a lead byte without one (such as 0xFF) as one character each.
+ * Every caller refuses such a byte by its own `GLOB`, which reads it as a
+ * character outside every ASCII class the caller accepts (the byte's value or
+ * U+FFFD), or by equality with a fixed ASCII value.
  */
 const asciiText = (column: string, bytes: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) ${bytes} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column})=length(CAST(${column} AS BLOB))`;
 /** Exactly 64 lower-case hex digits (a SHA-256 or the installation ID). */

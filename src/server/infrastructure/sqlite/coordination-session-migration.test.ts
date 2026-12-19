@@ -53,10 +53,14 @@ const applyStep = (database: Database.Database) => {
 
 const T0 = 1_766_000_000_000;
 let sequence = 0;
-/** A fresh canonical session ID. */
-const sessionId = () => `00000000-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`;
-const INSTALLATION_TOKEN = "11111111-2222-4333-8444-555555555555";
-const AGENT_TOKEN = "0123456789abcdef-0123456789abcdef-01";
+/**
+ * A fresh canonical session ID: a lower-case v4 UUID whose fixed prefix is a
+ * letter, so its upper-case form always differs from it.
+ */
+const sessionId = () => `a0000000-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`;
+/** The fixture token IDs start with lower-case hex letters, so their upper-case forms differ; the installation token is a v4 UUID. */
+const INSTALLATION_TOKEN = "abcdef12-3456-4789-8abc-def012345678";
+const AGENT_TOKEN = "abcdef0123456789-0123456789abcdef-01";
 type Row = Record<string, unknown>;
 /** A valid unused row of `path`, with its first accepted mode and listener. */
 const DEFAULTS: Readonly<Record<CoordinationSessionPath, Row>> = {
@@ -99,8 +103,14 @@ describe("schema step 59: coordination sessions", () => {
     expect(ANONYMOUS_INSTALLATION_CREDENTIAL_ID).toBe("anonymous-installation");
     expect(Object.isFrozen(COORDINATION_SESSION_BINDINGS)).toBe(true);
     expect(Object.isFrozen(M)).toBe(true);
-    expect(COORDINATION_SESSION_ID_PATTERN.test(sessionId())).toBe(true);
-    expect(COORDINATION_SESSION_ID_PATTERN.test(sessionId().toUpperCase())).toBe(false);
+    const canonicalId = sessionId();
+    expect(COORDINATION_SESSION_ID_PATTERN.test(canonicalId)).toBe(true);
+    expect(canonicalId.toUpperCase()).not.toBe(canonicalId);
+    expect(COORDINATION_SESSION_ID_PATTERN.test(canonicalId.toUpperCase())).toBe(false);
+    // The fixture IDs are lower-case v4 UUIDs (and an agent token ID) whose upper-case forms differ.
+    for (const id of [canonicalId, INSTALLATION_TOKEN]) expect(id, id).toMatch(/^[a-f][0-9a-f]{7}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(AGENT_TOKEN).toMatch(/^[a-f][0-9a-f-]{35}$/);
+    for (const id of [INSTALLATION_TOKEN, AGENT_TOKEN]) expect(id.toUpperCase(), id).not.toBe(id);
     expect(COORDINATION_SESSION_IMMUTABLE_COLUMNS.every(column => COORDINATION_SESSION_COLUMNS.includes(column))).toBe(true);
   });
 
@@ -286,6 +296,41 @@ describe("schema step 59: coordination sessions", () => {
     expect(() => validateDatabase(database, 59)).not.toThrow();
   });
 
+  it("refuses a non-ASCII byte in every ASCII column that its byte, NUL and character counts alone admit", () => {
+    const database = at();
+    /** The value written as raw bytes cast to text, so a byte that is not UTF-8 reaches the CHECK as SQLite text. */
+    const raw = (path: CoordinationSessionPath, column: string, bytes: Buffer) =>
+      refusal(() => database.prepare(INSERT.replace(`@${column},`, `CAST(@${column} AS TEXT),`)).run(session(path, { [column]: bytes })));
+    /** Whether the bytes pass the counts of `asciiText` alone: no NUL, as many characters as bytes. */
+    const counted = database.prepare("SELECT instr(@bytes,X'00')=0 AND length(CAST(@bytes AS TEXT))=length(@bytes)").pluck();
+    /** The ASCII value with the byte at `index` replaced. */
+    const replaced = (value: string, index: number, byte: number) => { const bytes = Buffer.from(value, "ascii"); bytes[index] = byte; return bytes; };
+    const columns: Array<[string, CoordinationSessionPath, string, () => string, number]> = [
+      ["session ID", "agent_token", "id", sessionId, 0],
+      ["verifier", "agent_token", "verifier", () => "a".repeat(64), 0],
+      ["installation ID", "agent_token", "installation_id", () => "b".repeat(64), 63],
+      ["account ID", "provider_session", "account_id", () => "ab", 1],
+      ["anonymous credential ID", "anonymous_installation", "credential_id", () => ANONYMOUS_INSTALLATION_CREDENTIAL_ID, 0],
+      ["installation token ID", "installation_token", "credential_id", () => INSTALLATION_TOKEN, 0],
+      ["agent token ID", "agent_token", "credential_id", () => AGENT_TOKEN, 35],
+    ];
+    let accepted = 0;
+    for (const [name, path, column, value, index] of columns) {
+      // The control: the same column, written the same way, with its ASCII value.
+      expect(raw(path, column, Buffer.from(value(), "ascii")), `${name} control`).toBe("accepted");
+      accepted++;
+      // A lead byte without a continuation (0xFF) and a stray continuation byte (0x80).
+      for (const byte of [0xff, 0x80]) {
+        const bytes = replaced(value(), index, byte), label = `${name} 0x${byte.toString(16)}`;
+        expect(counted.get({ bytes }), label).toBe(1);
+        expect(raw(path, column, bytes), label).toMatch(CHECK);
+      }
+    }
+    expect(count(database)).toBe(accepted);
+    expect(coordinationSessionViolation(database)).toBeNull();
+    expect(() => validateDatabase(database, 59)).not.toThrow();
+  });
+
   it("refuses in validation a stored credential ID the CHECK admits but the session queries cannot read: over 512 UTF-16 units or malformed UTF-8", () => {
     const database = at();
     // The ID written as raw bytes cast to text, so malformed UTF-8 reaches the table as SQLite text.
@@ -329,9 +374,9 @@ describe("schema step 59: coordination sessions", () => {
     const database = at();
     const MAX = Number.MAX_SAFE_INTEGER, MAX_TIME = COORDINATION_SESSION_MAX_TIME;
     const cases: Array<[string, Row, boolean]> = [
-      ["upper-case ID", { id: "00000000-0000-4000-8000-00000000000A" }, false],
-      ["ID without dashes", { id: "0".repeat(36) }, false],
-      ["ID with a NUL", { id: "00000000-0000-4000-8000-00000000000\0" }, false],
+      ["upper-case ID", { id: sessionId().toUpperCase() }, false],
+      ["ID without dashes", { id: `a${"0".repeat(35)}` }, false],
+      ["ID with a NUL", { id: `${sessionId().slice(0, 35)}\0` }, false],
       ["generation 1", { generation: 1 }, true],
       ["generation MAX_SAFE", { generation: MAX }, true],
       ["generation 0", { generation: 0 }, false],
@@ -553,6 +598,8 @@ describe("schema step 59: coordination sessions", () => {
       ["a close without receipt", "UPDATE coordination_sessions SET closed_at=last_activity_at"],
       ["a blob credential", "UPDATE coordination_sessions SET credential_id=CAST(credential_id AS BLOB)"],
       ["a NUL in the verifier", `UPDATE coordination_sessions SET verifier=CAST(X'00${"61".repeat(63)}' AS TEXT)`],
+      ["a non-ASCII byte in the verifier", `UPDATE coordination_sessions SET verifier=CAST(X'FF${"61".repeat(63)}' AS TEXT)`],
+      ["a non-ASCII byte in the account ID", "UPDATE coordination_sessions SET account_id=CAST(X'61FF' AS TEXT)"],
     ];
     for (const [name, sql] of corruptions) {
       const database = at();

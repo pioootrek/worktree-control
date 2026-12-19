@@ -313,6 +313,7 @@ describe("the admission at every ordinary entry point", () => {
     ["schema 53 with the marker complete", () => freshAt(53)],
     ["schema 54 with the marker complete", () => freshAt(54)],
     ["schema 55 with the marker complete", () => freshAt(55)],
+    ["schema 57 with the marker complete", () => freshAt(57)],
     ["schema 58 with the marker complete", () => freshAt(58)],
     ["schema 59 with the marker pending", pendingAtTarget],
   ] as Array<[string, () => AppPaths]>)("refuses %s with upgrade_required at every entry, before anything is written", (_name, build) => {
