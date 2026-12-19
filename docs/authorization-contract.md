@@ -921,7 +921,7 @@ row and credential, then writes the SDK response and `Mcp-Session-Id`
 together. A client that loses the response must initialize again. The
 unused session still counts until expiry.
 
-The operation lists a deterministic prefix of at most 500 visible projects,
+`session.describe` lists a deterministic prefix of at most 500 visible projects,
 within a 248 KiB UTF-8 `JSON.stringify` budget for the whole DTO, including its
 fixed fields. `projectsTruncated` is true when either bound omits a visible
 project. The operation owns this budget independently of transports, leaving
@@ -955,11 +955,18 @@ slot is released. Disposal that never settles retains its slot and keeps
 `drain()` pending. Repeated stop and drain are harmless. All reads are awaited;
 no detached provider work exists because cookies are refused.
 
-Public refusals preserve the operations category, reason, retry and effect:
+The adapter rejects duplicate, empty, oversized and cross-surface session
+headers before reading the body. An initialize with a handle also fails
+before mint. For an ordinary POST with a single visible-ASCII handle
+within the size limit, a missing or invalid credential keeps its HTTP 401
+even if the handle fails the session secret grammar. Once the credential
+is valid, a malformed or stale handle still prevents dispatch.
+
+Public refusals preserve the operations category, reason, retry and effect.
 
 | Stage or cause | Wire representation | Reason for mapping |
 | --- | --- | --- |
-| Authenticated request with a valid RPC ID and stale coordination handle | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
+| Authenticated request with a valid RPC ID and a handle refused at mint | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
 | Other refusals before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
 | Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
