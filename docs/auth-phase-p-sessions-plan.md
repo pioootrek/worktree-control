@@ -242,6 +242,60 @@ cancellation stops delivery/waiters where supported; it never invents rollback
 of accepted application work. Reconnecting with the same valid presentation
 may retain ownership; a new session never adopts ownership.
 
+### D1c-2 wire and admission decisions
+
+Start from the reviewed D1c-1 tree merged in `53d81b7c`. Keep the old
+credential selection, origin checks, bounded parsing, admission and final
+release on each surface. The credential authenticates the caller afresh
+on every request. Never pass a coordination secret to the identity provider,
+a log, a discovery response or a tool argument.
+
+API and unix use `POST /api/operations/coordination.open`,
+`coordination.renew` and `coordination.close` under the same prefix, with
+exactly `{}`. The singleton `Coordination-Session` header presents the
+secret on renew, close or a bound application request. Open refuses this
+header. A missing, malformed, duplicate or wrong-listener presentation
+cannot become a successful unbound request. Existing operations that allow
+unbound calls still accept a request with no presentation. Workers and
+offline callers cannot use these bindings.
+
+The unix socket also carries `Coordination-Operator` on a fresh successful
+open and on subsequent bound requests. Its value is the checkpoint
+installation ID, mode and decimal policy generation separated by dots.
+The client stores those facts beside the ID and secret. The server checks
+them against its own current facts under admission. They confer no authority.
+The CLI prints only the ID and the applicable timestamp. A receipt without
+a secret cannot populate the file. The online project commands can present
+the file. The lock-held offline path ignores it, and independent operator
+recovery commands remain available.
+
+On `/mcp/operations` a successful initialize delivers the secret through
+`Mcp-Session-Id` alone. An initialize with a supplied handle is invalid.
+The application verifies the header before forwarding a body to a fresh
+stateless SDK pair. Only a successful SDK negotiation can lead to open,
+and the runner's confirmed release commits both the header and the bounded
+negotiation response. A lost response leaves at most the unused lease.
+A new initialize starts an independent lease. DELETE requires a close
+presentation. A stale handle fails authentication before dispatch. Avoid
+HTTP 404 for this refusal because the measured proxy can resend a write.
+
+A cancellation identifies a live logical session and a typed JSON-RPC
+request ID. A number and its string representation are distinct. Reserve a
+request identity once, refuse an outstanding duplicate and remove the entry
+only for the request that registered it. A cancellation for another session
+or a request that no longer exists has no effect. Keep the existing request
+limit, ten-second deadline and ownership through actual settlement.
+
+Count a logical session once from the start of initialization through its
+last accepted request and response. Live rows survive process restarts.
+An expired, closed or revoked row can cease to authorize work before its
+last handler settles. Until then its owner still consumes a slot. In
+particular, closing a socket cannot release capacity for a replacement
+while an accepted handler continues. Recheck capacity synchronously under
+the sole database admission when converting an initialization reservation
+into a durable row. Rate limits precede allocation and SDK construction.
+Discovery and keepalive alone cannot satisfy first use.
+
 ## Claims and session closure
 
 During the binding's life, auto-renew claims only under current authorization
