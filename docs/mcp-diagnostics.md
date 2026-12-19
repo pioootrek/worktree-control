@@ -108,7 +108,10 @@ The benchmark requires an already available `mcp-remote` 0.8.2 fixture and
 records the proxy entry's SHA-256. It adds no proxy to the production package.
 Like the existing `bench:resources`, `bench:mcp-resources` is a supported finite
 measurement command, not a discovered test preset. Tests, check and build use
-`list_worktrees`, `list_test_presets`, `run_test` and terminal polling.
+worktree discovery, `list_test_presets`, `run_test` and terminal polling.
+On the integration branch the benchmark uses `get_server_capacity` for
+the compatibility-session probe. Earlier measurements used compact project
+status and should be compared only with runs using the same probe.
 This finite measurement uses three sequential isolated controllers,
 three small connect/DELETE cycles per run, an owned SDK client, and the pinned
 `mcp-remote` fixture. There is no production endpoint argument.

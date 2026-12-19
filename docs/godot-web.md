@@ -141,8 +141,8 @@ worktree-control project rebuild-web <project-id>
 HTTP: `POST /api/projects/<id>/godot-web` with `{"config": {...}}` or
 `{"config": null}`, `POST /api/projects/<id>/godot-web/rebuild`, and
 `GET /api/projects/<id>/godot-web`. MCP: `configure_godot_web`,
-`rebuild_web_export` and `get_web_export_status`; `get_project_status` also
-includes `webExport`. Configuration changes require a stopped server,
+`rebuild_web_export` and `get_web_export_status`. Use the latter for
+export status on the integration branch. Configuration changes require a stopped server,
 respect existing reservations and increment the project's configuration
 revision, like other launch settings.
 

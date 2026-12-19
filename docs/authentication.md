@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-19"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -23,7 +23,8 @@ for access. The [upgrade](#owner-accounts-at-upgrade) converts old
 owners to human accounts. The release candidate's instructions for owner
 sessions, issuing agent credentials, Knowledge grants and roles, runtime delegations and provider
 membership commands no longer apply on the integration branch. See the
-[list of retired commands](#retire-owner-sessions-integration-branch).
+[list of retired commands](#retire-owner-sessions-integration-branch) and
+[replacement MCP reads](#project-resources-on-mcp-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -344,8 +345,42 @@ worktree-control projects status example --data-dir /tmp/wtc-example/data --stat
 worktree-control projects worktrees example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 ```
 
-The legacy `project list` command and the legacy MCP and HTTP project routes are
-unchanged until their families are migrated.
+### Project resources on MCP (integration branch)
+
+Point the MCP client at `/mcp/operations` for identity and project reads. The
+old `/mcp` catalogue no longer includes `get_identity`, `list_projects`,
+`get_project_status`, `get_project_status_compact` or `list_worktrees`. Use
+`session_describe` for authority and `project_list` for discovery. Both
+status tools become `project_status`, with `compact: true` for the shorter
+view. Use `project_worktrees` for worktree discovery. The three project
+resource addresses also moved to the operations endpoint.
+
+| Resource URI | JSON in the text of the single content item |
+| --- | --- |
+| `worktree-switcher://projects` | First page of `project.list` |
+| `worktree-switcher://projects/{projectId}/status` | Detailed `project.status` |
+| `worktree-switcher://projects/{projectId}/worktrees` | `project.worktrees` grouped by registration |
+
+Use the project ID from the list verbatim. Each resource read checks current
+access. For example, a saved URI stops working when the reader loses access.
+Resource failures carry the public error in JSON-RPC `error.data`. A tool
+call and a resource read return the same project fields.
+
+`resources/list` includes the root on the first page and two addresses for
+each readable project, including archived projects. Follow `nextCursor`
+until it is absent. To page through the project data itself, pass the
+cursor from `project_list` back to that tool. The resource URI takes no
+query parameters. A registration with a null project ID has no individual
+resource URI.
+
+Claims, test runs, capacity and the test queue still use the original
+`/mcp` session. Its `projectId` argument for a managed server takes the
+**registration ID**. Check the selected registration in the project response.
+For a registration without a parent, an authorized `list_test_presets` call
+can identify exact worktree paths. A stateless project read cannot renew
+or prove ownership of a claim. Use `renew_project_claim` on the session
+that acquired it. The legacy `project list` command and HTTP project reads
+remain until the browser and CLI migration.
 
 ## Write a Knowledge thread through each listener (integration branch)
 

@@ -117,7 +117,11 @@ unless its leading comment lines declare
 A malformed or misplaced marker fails the gate.
 
 When registered-project verification presets are available through MCP, use
-`list_test_presets`, then `run_test` with the exact path from `list_worktrees`.
+`list_test_presets`, then `run_test` with the exact path from `list_worktrees`
+on the released controller. When testing against the integration controller,
+use `project_worktrees` for discovery and the matching registration ID for
+test tools. For an unpaired registration, use the exact checkout returned
+by `list_test_presets`.
 Reuse the idempotency key when retrying one request and poll `get_test_run` to
 a terminal state. Do not bypass the queue with the same direct command. If
 queue tools are unavailable, use supported finite commands within host limits.

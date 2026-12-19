@@ -9,6 +9,14 @@ status: "active"
 
 Decision state: the reservation model and local MCP integration are implemented.
 
+The tool lists below describe the release candidate. On the **authorization
+integration branch**, the five identity and project read tools and the three
+project resources have left `/mcp`. Use the
+[project reads on the operations listener](authentication.md#project-resources-on-mcp-integration-branch).
+The original session still owns reservations. Only calls on that session
+count toward automatic renewal. To keep a claim, use `renew_project_claim`
+there with its registration and reservation IDs.
+
 ## Use an exclusive reservation, not a semaphore
 
 Each project has one managed server slot, so the user-facing primitive is a

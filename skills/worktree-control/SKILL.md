@@ -42,7 +42,23 @@ managed project with `pnpm`, `npm`, `yarn`, `bun`, or a framework CLI.
 
 ## Inspect before acting
 
-Use `list_projects` to find the registered project. Use `list_worktrees` to
+On controllers that expose project resources at the operations endpoint, use the configured
+`/mcp/operations` connection for `session_describe` and `project_list`.
+Follow `nextCursor` as needed. A project may have several registrations
+or none. Use its `projectId` for `project_status` (prefer `compact: true`)
+and `project_worktrees`. Match the registration and exact checkout path.
+If the list is truncated or discovery is incomplete, do not infer that
+a missing worktree is available.
+
+Use the **registration ID** as the `projectId` argument for claims and
+tests on the stateful `/mcp` connection. A registration listed with a null
+parent has no project status or worktrees URI. An authorized
+`list_test_presets` can still identify exact checkout paths. If you cannot
+verify the target, stop and report what is missing. Never switch credentials
+or endpoints to retry an access refusal. A project role does not establish
+permission to use a legacy runtime tool.
+
+On older controllers, use `list_projects` to find the registered project. Use `list_worktrees` to
 match the current checkout to an exact controller-discovered path, then prefer
 `get_project_status_compact`. Fall back to `get_project_status` when the compact
 tool is absent. Fetch full status, storage, presets, worktrees, or bounded
@@ -50,7 +66,7 @@ tool is absent. Fetch full status, storage, presets, worktrees, or bounded
 
 Read-only status requests do not need a claim.
 
-When `get_identity` reports `runtimeAccess`, use scoped runtime tools only for
+On those older controllers, when `get_identity` reports `runtimeAccess`, use scoped runtime tools only for
 the returned project/actions; each action is a separate grant. `projects:read`
 covers project resources, compact status and status waits; `tests:run` covers
 presets and your own test runs; `logs:read`, `storage:read` and `capacity:read`
@@ -69,8 +85,8 @@ starts the selected worktree.
 For work that needs exclusive use of the development server, call
 `claim_project` with:
 
-- the registered project ID;
-- an exact path returned by `list_worktrees`;
+- the registration ID for that managed server;
+- an exact controller-discovered worktree path;
 - a short reason tied to the current task;
 - an idempotency key that is reused when retrying the same claim;
 - an optional TTL between 30 and 1800 seconds.
@@ -82,8 +98,10 @@ authorized and `runtimeAccess` includes both `claims:manage` and
 claims still move or start the managed server when necessary. Do not
 start another copy with `pnpm`, `npm`, `yarn`, `bun`, or a framework CLI.
 
-After claiming, call `get_project_status` and verify the worktree, runtime
-phase, and port. If `claim_project` returns an operation error, the claim is
+After claiming, verify the worktree, runtime phase and port using the
+claim receipt and the matching registration in `project_status` where
+available. Use `get_project_status` on older controllers. If
+`claim_project` returns an operation error, the claim is
 still held. Inspect the returned failure and logs before deciding whether to
 retry or release it.
 
@@ -115,8 +133,9 @@ and should be followed by a current status read.
 
 ## Configure with scoped credentials
 
-Use this workflow only when `get_identity.runtimeAccess` includes the exact
-project and action. Configuration does not require a claim when the project is
+Use this workflow only with explicit access to the exact project and
+action. Older controllers report it in `get_identity.runtimeAccess`.
+Configuration does not require a claim when the project is
 unclaimed, including verification-only projects. If any reservation exists,
 supply `reservationId` from this session's own active claim. A human lock,
 another session using the same token, a rotated credential or a stale claim
@@ -163,16 +182,17 @@ scoped revision fields to an older compatibility controller.
 ## Renew and release
 
 The MCP session renews its claims automatically only while you keep using it.
-Any tool call or resource read counts; listing tools, reconnecting and server
+Only tool calls and resource reads on that stateful session count.
+Stateless project reads, listing tools, reconnecting and server
 renewals do not. Renewal stops 15 minutes after your last call, and the claim
 then expires with its remaining TTL (at most 30 minutes).
 
 During long work without MCP calls, such as editing or a local build, call
-`renew_project_claim` (or another tool such as `get_project_status_compact`) at
+`renew_project_claim` on the session that acquired the claim at
 least every 30 minutes; every 15 minutes keeps renewal continuous. Otherwise
 the claim lapses after at most 45 minutes and another agent may take the
 project. Before relying on the server again after a long pause, check that the
-claim is still yours with `get_project_status_compact`.
+claim is still yours by renewing it with its reservation ID.
 
 Call `release_project_claim` when the task no longer needs exclusive control.
 Release does not stop the development server.
@@ -195,7 +215,7 @@ server termination. Ask a human to review it or wait for expiry.
 
 When `list_test_presets` is available, use it before starting a finite test,
 typecheck, lint, or build command in a registered project. Select the exact
-worktree path returned by `list_worktrees`, then call `run_test` with a stable
+worktree path from discovery and its matching preset, then call `run_test` with a stable
 idempotency key that is reused if the request is retried.
 
 Read `get_test_queue` when capacity or waiting time matters. Poll
@@ -233,7 +253,8 @@ finite verification instructions and host resource policy.
 
 Newer controllers accept `responseMode: compact` for `run_test`. Follow a
 pending project or run cursor with `wait_for_status_change` (10-second default,
-20-second maximum), then verify with `get_project_status_compact` or
+20-second maximum), then verify with `project_status` for the parent
+project (`get_project_status_compact` on older controllers) or
 `get_test_run_status`. Verify both the process outcome and source attribution;
 only `observed_match` supports a verified-source claim.
 On timeout, use `retryAfterMs`; on a lost session, inspect again and never repeat

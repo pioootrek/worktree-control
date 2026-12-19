@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-19"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -786,15 +786,17 @@ loopback, or use `token` or `better-auth` mode before exposing it.
 `operations-path.ts`. The separate loopback MCP listener mounts it before legacy
 routing and authentication. API, unix and worker reserve `/mcp/operations` as
 terminal `operation_not_found` for every method. The MCP port likewise refuses
-`/api/operations/...`: the registry has `session.describe` on MCP, but only the
-explicit `session_describe` descriptor invokes it there.
-The legacy `/mcp` endpoint and its sessions are unchanged.
+`/api/operations/...`. The `session_describe` tool returns the current
+authority. The adapter also uses this read internally for protocol metadata.
+The stateful `/mcp` endpoint still owns claims and queued tests. D3-1e
+moves identity and project reads off that endpoint. A request to
+`/mcp/operations` cannot extend a legacy session or renew a claim.
 
 Each POST owns a fresh SDK `Server` and
 `WebStandardStreamableHTTPServerTransport`, with `sessionIdGenerator: undefined`
 and `enableJsonResponse: true`. Its context is an immutable request closure.
-Initialize, notifications, `tools/list` and `tools/call` each call the composition's
-admitted `mint("mcp", ...)`. Open accepts no credential, token accepts the
+Initialize, notifications, tool requests and resource requests each use
+the composition's admitted `mint("mcp", ...)`. Open accepts no credential, token accepts the
 installation token, and better-auth accepts an agent token. Classification only
 selects the verifier. Supplied session and resumption headers are not forwarded
 to the SDK, confer no authority and bind no session. Cross-request cancellation
@@ -817,8 +819,8 @@ reads and the Knowledge write. Calling a hidden account or role tool gives
 the same answer as calling an unknown tool. Each operation parses its own arguments.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
-initialize, listing and notifications. Only an oversized-DTO refusal writes
-client bytes there.
+initialize, tool listing, static resource templates and notifications. A
+refusal can end the request before SDK dispatch.
 After SDK JSON construction, the adapter buffers the response, then invokes
 `readRelease` again with that witness's canonical value. It recomputes authority,
 grants, directory and clock and refuses a changed projection. Successful SDK
@@ -866,6 +868,7 @@ Public refusals preserve the operations category, reason, retry and effect:
 | --- | --- | --- |
 | Before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status; method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
 | Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
+| Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
 
@@ -1418,6 +1421,24 @@ policy's own refusals (`release_not_eligible`, `release_timed_out`,
 staged a value, and the work never runs again. A delivery combined with
 `expectedCanonical`, or without both functions, is `invalid_request`/`invalid_input`.
 
+**Direct refusal delivery (D3-1e).** HTTP on the API and private socket
+supplies a synchronous `refuse` callback. The runner writes an operation
+refusal under admission after checking the release policy. MCP can also
+supply this callback alongside a buffered refusal. If the fresh decision
+differs from the staged result, only the fresh error can be sent. A changed
+decision never justifies a second discovery or a second SDK dispatch.
+An operation can use the same public reason as a policy failure. The runner
+tracks which check raised the error so that equal reason strings cannot
+change the delivery path.
+
+A delivered refusal counts as `committed`. A failed attempt to write a
+response is terminal, even when the writer threw before sending headers.
+The transport closes the connection without attempting a replacement.
+An in-memory capture of a DTO has not started a network write. A refused
+database admission, a release-policy failure, invalid delivery options or
+a failure to stage the envelope can leave a refusal for the adapter to
+report if the connection is still usable.
+
 #### Mutation release (D2b-1)
 
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
@@ -1795,8 +1816,28 @@ reproduces the same error. A successful read is written only after a fresh
 (`expectedCanonical`); a query re-projects it as described above. When that
 final decision differs, the request answers a JSON-RPC error whose `data` is the
 fresh public error, for example `resource_not_found` after a revocation.
-Initialize, listing, notifications and `session_describe` remain written under
+Initialize, tool listing, notifications and `session_describe` remain written under
 the `session.describe` witness, captured before SDK dispatch.
+
+**Project resources (D3-1e, row 1.R).** The stateless listener advertises
+resources without subscriptions. A page of `resources/list` uses one
+`project.list` page of up to 50 items, with the same cursor. The first page
+includes `worktree-switcher://projects`. Each readable project contributes
+status and worktree URIs. Archived projects participate. An unpaired
+registration contributes no URI. At the end MCP omits `nextCursor`.
+`resources/templates/list` describes the two fixed templates under the
+session witness and discloses no project IDs.
+
+Reading the root returns the default first page. Reading
+`worktree-switcher://projects/{projectId}/status` or
+`worktree-switcher://projects/{projectId}/worktrees` uses the corresponding
+operation with the raw project ID. The adapter does not resolve a
+registration ID to a project, normalize a URI or interpret a query string.
+The SDK must dispatch the request before any project work starts. A targeted
+read depends only on that project. The single `application/json` content
+item carries the request URI and the operation DTO as JSON text. Listing
+and reading repeat the same authorization and projection checks as their
+tools, including the final check after SDK staging.
 
 **CLI.** `projects list|status|worktrees` share `session describe`'s lock-first
 selection: the private socket while a controller owns the lock, otherwise one
@@ -3074,9 +3115,6 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   and D2b-1 defines no delivery for them. The first consumer that needs either
   must define that delivery, apply the pre-effect policy at the admitted
   `commit()` recheck of an idle declared effect, and extend the tests.
-- **Read and query refusals on HTTP.** Reads and queries on HTTP still
-  write their refusals after the runner returns, outside admission. D2b fixes
-  this for mutations only.
 - **Legacy `create_thread`.** The legacy HTTP, MCP and CLI thread writes and
   their `knowledge_idempotency` records remain until the Knowledge family step
   removes them; until then a retry must use the surface family and principal of
@@ -3223,13 +3261,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Coordination-session issuance and storage (`coordination.*`), any
-  transport, and every product operation of the catalogue except
-  `session.describe`, `project.list`, `project.status`, `project.worktrees` and
-  `knowledge.create_thread`.
-  `project.wait` and the removal of the legacy project reads they replace
-  (rows 1.1 to 1.4 and 1.R) are not done. The extensions of slice 4 are exercised by test
-  fixtures only.
+- Coordination-session issuance and storage (`coordination.*`) and
+  `project.wait` remain open. The project resource views in row 1.R moved
+  to the operations listener. The test queue and capacity resources remain
+  on the legacy endpoint until D3-7 and D3-8 respectively.
 - Moving the 204 current operations onto the registry, as decided in the
   accepted [authorization operation dispositions](authorization-operation-dispositions.md).
 - Admin without `secrets` and reader with `logs:read` do not guarantee

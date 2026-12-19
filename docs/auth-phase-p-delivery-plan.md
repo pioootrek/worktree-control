@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-19"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -103,7 +103,16 @@ the common contract; do not make a new scoped-token exception in token mode.
 | D3-1d | Replace provider enrollment and recovery commands with `account.enroll` and `account.recover`. Keep local operator recovery. | Require fresh login, reject a changed subject, preserve or reset factors and recover the last admin. Verify self-recovery commits before the old session loses the answer. Check the [installed evidence](release-packaging.md#installed-acceptance) for both baselines and the MCP catalogues of 18 and 5 tools. |
 | D3-1e | Remove old paths of mounted reads, finish browser migration and family gate/measurement | removed session/project read paths; exact named residuals below; cross-mode installed matrix and two dashboards |
 
-This five-PR cut is a planning hypothesis. Tight code dependencies may require
+On 2026-12-19, D3-1e was split into two PRs (Knowledge reply
+`c9a0bd1e-e98f-409e-80cd-730d5d86e9f6`). The first puts read and query
+refusals under the final access check and moves MCP project resources to
+that same delivery path. It removes the five old MCP tools and three project
+resource views from `/mcp`. The second migrates the two dashboards and
+remaining HTTP and CLI callers, removes the corresponding old reads and
+completes the family measurements. This brings the planned count to six.
+The four mounted reads still count only as cleanups at CP.
+
+The original five-PR cut was a planning hypothesis. Tight code dependencies may require
 splitting a row into two green PRs; record that before dispatch. If the family
 exceeds six PRs, or two calendar weeks from its first implementation assignment,
 hold an early scope checkpoint instead of silently consuming an unbounded
@@ -229,7 +238,7 @@ past this checkpoint is implied by approving P.
 | Vault ciphertext embeds grants | D3-9: retained ciphertext grants have no authorization effect |
 | Open worker listener off loopback | D3-12: explicit operator acknowledgement or refusal; no synthetic test certifies live exposure |
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
-| HTTP read/query refusal outside admission (D2b-1) | D3-1e, mounted reads and all refusal delivery share final admission |
+| HTTP read/query refusal outside admission (D2b-1) | D3-1e part 1, the runner delivers operation refusals inside admission. The adapter handles refused admission and release-policy failures. |
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
 | Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b checks `fenceRecovery.shutdownBeforeCompletion` in [both installed baselines](release-packaging.md). A retry returns the original result or an unknown outcome without duplicating the write. |
