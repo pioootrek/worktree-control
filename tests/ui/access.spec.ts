@@ -1,7 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type { ControllerDashboardResponse } from "../../src/shared/contracts";
-import { installationPermissions } from "../../src/shared/contracts/operations";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
 import { openPreferences } from "./shell-actions";
 
 // Knowledge reads its actor from the fixture's `session.describe`, as the shell does. These tests never refuse
@@ -144,10 +143,7 @@ const registryAnswer = (name: string) => ({
   nextCursor: null,
 });
 /** The description of an open installation (the default fixture has no Knowledge project). */
-const openDescription = () => ({
-  actor: { kind: "installation", accountId: null }, mode: "open", listener: "api", fullAuthority: true, installationPermissions: [...installationPermissions],
-  projects: [], projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
-});
+const openDescription = () => installationSessionDescription("open", []);
 /** An aggregate of the ended token session, distinguishable on screen from every answer of the current one. */
 const staleAggregate = () => {
   const stale = dashboardFixture();

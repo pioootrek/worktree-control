@@ -87,6 +87,19 @@ function registryItems(data: ControllerDashboardResponse, registry: FixtureRegis
 }
 
 /**
+ * The `session.describe` success answer of a full-authority installation session: every installation
+ * permission and, for each listed Knowledge project in the given order, every project permission.
+ */
+export function installationSessionDescription(mode: "open" | "token", projectIds: readonly string[]) {
+  return {
+    actor: { kind: "installation", accountId: null }, mode, listener: "api", fullAuthority: true,
+    installationPermissions: [...installationPermissions],
+    projects: projectIds.map(projectId => ({ projectId, permissions: [...projectPermissions] })),
+    projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
+  };
+}
+
+/**
  * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
  * with the credential rules of the acceptance table: open mode takes no credential, token mode
  * exactly one accepted installation bearer, and a product header or cookie is never accepted.
@@ -106,12 +119,7 @@ function answerOperation(request: Request, operation: string, data: ControllerDa
   const items = registryItems(data, registry);
   if (operation === "session.describe") {
     if (!exactKeys(body, [])) return invalidRequest();
-    return { status: 200, json: {
-      actor: { kind: "installation", accountId: null }, mode: openMode ? "open" : "token", listener: "api", fullAuthority: true,
-      installationPermissions: [...installationPermissions],
-      projects: items.filter(entry => entry.project).map(entry => ({ projectId: entry.item.projectId, permissions: [...projectPermissions] })),
-      projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
-    } };
+    return { status: 200, json: installationSessionDescription(openMode ? "open" : "token", items.flatMap(entry => entry.project ? [entry.project.projectId] : [])) };
   }
   if (operation === "project.list") {
     const input = body as { limit?: unknown; cursor?: unknown };
