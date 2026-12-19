@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-17"
+last_reviewed: "2026-12-18"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -100,7 +100,7 @@ the common contract; do not make a new scoped-token exception in token mode.
 | D3-1a | Convert principals and owner continuity readers. Move account list/get/create/disable and both account data clients. | Reject cancelled requests at re-admission before effects. Protect the last active admin atomically on disable, including the operator exception in section 4.8. Preserve S1 continuity and S2 attribution. Deny disabled identities on live calls and replay. Convert owner accounts explicitly while preserving history. |
 | D3-1b | Replace old role writers and readers. Extend atomic last-admin protection to role revocation. | Use the installed package to create an agent, grant a project role and write via knowledge.create_thread. Revoke the grant and verify denial. Test concurrent last-admin changes. |
 | D3-1c | Token issue/revoke and once-only delivery; delete old owner/worker token issuance and acceptance for this family | lost secret answer gives receipt/no replayed secret, revoked generation fails, no credential fallback or duplicate admin path |
-| D3-1d | Enrolment/recovery and specialized provider integration with local operator recovery | fresh-login requirements, wrong subject, factor changes, last-admin recovery; safe completion after authority changes |
+| D3-1d | Replace provider enrollment and recovery commands with `account.enroll` and `account.recover`. Keep local operator recovery. | Require fresh login, reject a changed subject, preserve or reset factors and recover the last admin. Verify self-recovery commits before the old session loses the answer. Check the [installed evidence](release-packaging.md#installed-acceptance) for both baselines and the MCP catalogues of 18 and 5 tools. |
 | D3-1e | Remove old paths of mounted reads, finish browser migration and family gate/measurement | removed session/project read paths; exact named residuals below; cross-mode installed matrix and two dashboards |
 
 This five-PR cut is a planning hypothesis. Tight code dependencies may require

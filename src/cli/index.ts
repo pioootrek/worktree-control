@@ -472,6 +472,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const operationListeners: { api?: import("node:http").Server; unix?: import("node:http").Server } = {};
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs, retention,
     eligibility: providerAdministration, provider: providerAdministration.operationSessionAuthority(), requestBudget: providerAdministration.requestBudget,
+    // Enrollment and recovery (D3-1d) on this controller's one provider lifetime; shutdown drains it.
+    accountProvider: providerAdministration.accountProviderPort(),
     projectReads: { placement: processes, git }, knowledge: { changed: events.publishKnowledge },
     listeners: { mcp: () => mcp?.server.listening === true, worker: () => remoteVerification?.listenerOpen() === true, api: () => operationListeners.api?.listening === true, unix: () => operationListeners.unix?.listening === true } });
   mcp?.mountOperations(operations);

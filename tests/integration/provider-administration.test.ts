@@ -95,12 +95,47 @@ async function transition(f: ControllerFixture, mode: "better-auth" | "token" | 
   await f.restart(mode === "better-auth" ? ["--public-url", ORIGIN] : []);
   expect(body(await f.cliResult(["auth", "status"]))).toMatchObject({ activeMode: mode, configuredMode: mode, restartRequired: false, generation });
 }
-/** One operator refusal of the built CLI: exit 1, nothing on stdout, the public error body as the last stderr line. */
-async function refusal(f: ControllerFixture, args: string[]) {
-  const result = await f.cliResult(args);
+/**
+ * One operator refusal of the built CLI: exit 1, nothing on stdout, the public error body as the last stderr line.
+ * `input` goes on standard input only; no password is ever echoed.
+ */
+async function refusal(f: ControllerFixture, args: string[], input?: unknown) {
+  const result = await f.cliResult(args, input);
+  // Checked before any message quotes the output.
+  expect(result.stdout + result.stderr).not.toContain(password);
+  expect(result.stdout + result.stderr).not.toContain(replacement);
   expect(result.code, args.join(" ")).toBe(1); expect(result.signal).toBeNull(); expect(result.stdout).toBe("");
   return JSON.parse(result.stderr.trim().split("\n").at(-1)!).error as Record<string, unknown>;
 }
+/** A private JSON input file of the current user (0600) in the fixture's private base directory. */
+async function privateInput(f: ControllerFixture, name: string, value: unknown) {
+  const path = join(f.paths.base, name);
+  await writeFile(path, JSON.stringify(value), { mode: 0o600 });
+  return path;
+}
+type CredentialVerb = "enroll" | "recover";
+/**
+ * One `account enroll|recover ACCOUNT_ID` of the built CLI (D3-1d): the account only as the argument, the JSON object
+ * only from protected input (`--input-stdin`, or `--input-file` of a private file), never an argument and never with
+ * `accountId`. The answer is exactly the receipt `{accountId, revision}` of this account, with a revision of 32
+ * lowercase hex digits, and nothing on stderr; nothing of the input is echoed.
+ */
+async function credential(f: ControllerFixture, verb: CredentialVerb, accountId: string, input: Record<string, unknown>, source: "stdin" | "file" = "stdin") {
+  const result = source === "file"
+    ? await f.cliResult(["account", verb, accountId, "--input-file", await privateInput(f, `private-${verb}.json`, input)])
+    : await f.cliResult(["account", verb, accountId, "--input-stdin"], input);
+  const receipt = body(result);
+  expect(Reflect.ownKeys(receipt).sort()).toEqual(["accountId", "revision"]);
+  expect(receipt).toEqual({ accountId, revision: expect.stringMatching(REVISION) });
+  return receipt as { accountId: string; revision: string };
+}
+/** A refused `account enroll|recover ACCOUNT_ID --input-stdin` with this input: exit 1, no receipt, no echo. */
+const credentialRefusal = (f: ControllerFixture, verb: CredentialVerb, accountId: string, input: Record<string, unknown>) =>
+  refusal(f, ["account", verb, accountId, "--input-stdin"], input);
+/** A refusal of a mutation the runner delivered before its commit point. */
+const notStarted = (category: string, status: number, reason: string) => ({ category, status, reason, retry: "none", effect: "not_started" });
+/** The enrollment object of the one human of each case, as protected input. */
+const ENROLLMENT = Object.freeze({ email: EMAIL, name: "Human", password });
 const accountRefusal = (f: ControllerFixture, args: string[]) => refusal(f, ["account", ...args]);
 /** The operator's role commands of the built CLI (D3-1b): `role list|grant|revoke` and `admin-role grant|revoke`. */
 const role = async (f: ControllerFixture, ...args: string[]) => body(await f.cliResult(["role", ...args]));
@@ -128,23 +163,33 @@ async function createHuman(f: ControllerFixture) {
   expect(grants(f, accountId)).toEqual([]);
   return accountId;
 }
-async function enrollHuman(f: ControllerFixture, id: string) {
-  const path = join(f.paths.base, "private-enrollment.json");
-  await writeFile(path, JSON.stringify({ email: EMAIL, name: "Human", password }), { mode: 0o600 });
-  expect(await provider(f, ["enroll", "--principal-id", id, "--input-file", path])).toEqual({ principalId: id, enrolled: true });
-}
 /**
- * A configured, healthy provider and one enrolled human created by the live operator in active better-auth mode.
- * With `returnTo`, a second real transition boots that mode before enrollment, which then loads the provider there.
+ * The live operator enrolls the human through `account enroll ID --input-file` (D3-1d). It must run in active
+ * better-auth: enrollment is account administration, which loads the provider in this owner.
  */
-async function enroll(f: ControllerFixture, source = entry, returnTo?: "token") {
+async function enrollHuman(f: ControllerFixture, id: string) {
+  expect(body(await f.cliResult(["auth", "status"]))).toMatchObject({ activeMode: "better-auth", restartRequired: false });
+  return credential(f, "enroll", id, ENROLLMENT, "file");
+}
+/** A configured, healthy provider and one enrolled human, created and enrolled by the live operator in active better-auth mode. */
+async function enroll(f: ControllerFixture, source = entry) {
   const { generation } = body(await f.cliResult(["auth", "status"]));
   await configure(f, source);
   await transition(f, "better-auth", generation);
   const id = await createHuman(f);
-  if (returnTo) await transition(f, returnTo, generation);
   await enrollHuman(f, id);
   return id;
+}
+/**
+ * Outside better-auth `account enroll` and `account recover` are `unavailable`/`accounts_not_enabled` before anything
+ * is read, loaded or written, whatever the account.
+ */
+async function assertCredentialsNotEnabled(f: ControllerFixture, accountId: string) {
+  const before = { accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) };
+  for (const [verb, input] of [["enroll", ENROLLMENT], ["recover", { newPassword: replacement }]] as const) {
+    expect(await credentialRefusal(f, verb, accountId, input), verb).toMatchObject({ category: "unavailable", reason: "accounts_not_enabled", effect: "not_started" });
+  }
+  expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(before);
 }
 /** Every human and agent account row, and no retired owner kind. */
 function accounts(f: ControllerFixture) {
@@ -152,6 +197,13 @@ function accounts(f: ControllerFixture) {
 }
 function grants(f: ControllerFixture, accountId: string) {
   return inspect(f, database => database.prepare("SELECT role, scope_kind, project_id FROM account_grants WHERE account_id=?").all(accountId));
+}
+/** Every provider subject mapping and every stored better-auth row, in whichever of those tables this installation has. */
+function providerRows(f: ControllerFixture) {
+  return inspect(f, database => {
+    const tables = database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND (name='authentication_provider_subjects' OR name LIKE 'authentication\\_ba\\_%' ESCAPE '\\') ORDER BY name").all() as Array<{ name: string }>;
+    return Object.fromEntries(tables.map(({ name }) => [name, database.prepare(`SELECT * FROM "${name}"`).all()]));
+  });
 }
 /** A retired provider action (argv after `provider`) and the stdin body it took, if any. */
 type Retired = readonly [args: string[], input?: unknown];
@@ -173,13 +225,30 @@ function retiredAccess(principalId: string, knowledgeId: string, runtimeId: stri
     [["runtime-access", "revoke", "--input-stdin"], { ...runtime, expectedRevision: 1 }],
   ];
 }
-/** The retired provider account writers and access actions are unknown actions on the built CLI, whatever the mode, and write nothing. */
-async function assertRetiredWriters(f: ControllerFixture, retired: readonly Retired[] = [...RETIRED_WRITERS, ...retiredAccess(PROBE, PROBE, PROBE)]) {
-  const before = { accounts: accounts(f), authority: authorityRows(f) };
-  for (const [args, input] of retired) {
+/**
+ * The retired provider enrollment and recovery (D3-1d), each with a valid body on standard input or in a private file
+ * as the retired action accepted it. Nothing aliases them to `account enroll` or `account recover`.
+ */
+async function retiredCredentials(f: ControllerFixture, principalId: string): Promise<Retired[]> {
+  const file = await privateInput(f, "private-retired-enrollment.json", ENROLLMENT);
+  return [
+    [["enroll", "--principal-id", principalId, "--input-stdin"], ENROLLMENT],
+    [["enroll", "--principal-id", principalId, "--input-file", file]],
+    [["recover", "--principal-id", principalId, "--input-stdin"], { newPassword: replacement }],
+    [["recover", "--principal-id", principalId, "--input-stdin"], { newPassword: replacement, factors: "reset" }],
+  ];
+}
+/**
+ * The retired provider account writers, enrollment and recovery and access actions are unknown actions on the built
+ * CLI, whatever the mode, and write nothing: no account, authority row, provider subject or better-auth row.
+ */
+async function assertRetiredWriters(f: ControllerFixture, retired?: readonly Retired[]) {
+  const actions = retired ?? [...RETIRED_WRITERS, ...await retiredCredentials(f, PROBE), ...retiredAccess(PROBE, PROBE, PROBE)];
+  const before = { accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) };
+  for (const [args, input] of actions) {
     expect(await provider(f, args, input, 1), args.join(" ")).toEqual({ code: "invalid_input", error: "Invalid protected provider administration input." });
   }
-  expect({ accounts: accounts(f), authority: authorityRows(f) }).toEqual(before);
+  expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(before);
 }
 async function assertNoSecrets(f: ControllerFixture) {
   const config = JSON.parse(await readFile(join(f.paths.data, "authentication-provider.json"), "utf8"));
@@ -200,6 +269,7 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     expect(await accountRefusal(f, ["create", "human"])).toMatchObject({ category: "unavailable", reason: "accounts_not_enabled", effect: "not_started" });
     await assertRetiredWriters(f);
     await assertRolesNotEnabled(f, PROBE, PROBE);
+    await assertCredentialsNotEnabled(f, PROBE);
     await configure(f);
     const configuration = await readFile(join(f.paths.data, "authentication-provider.json"));
     // Provider readiness alone selects better-auth: no account, enrollment or grant exists, and none is created.
@@ -211,19 +281,35 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     expect(body(await f.cliResult(["auth", "status"]))).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", restartRequired: false, generation: policy.generation });
     const id = await createHuman(f);
     expect(body(await f.cliResult(["account", "list"]))).toMatchObject({ items: [{ accountId: id, kind: "human", status: "active" }], nextCursor: null });
-    await enrollHuman(f, id);
+    // In live better-auth the retired enrollment and recovery are still unknown actions and enroll nothing.
+    await assertRetiredWriters(f, await retiredCredentials(f, id));
+    // The account is named only by the argument: an object that names it too is refused before anything is sent or written.
+    const unenrolled = { accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) };
+    for (const named of [id, PROBE]) {
+      expect(await credentialRefusal(f, "enroll", id, { ...ENROLLMENT, accountId: named })).toMatchObject({ category: "invalid_request", reason: "invalid_input", effect: "not_started" });
+      expect(await credentialRefusal(f, "recover", id, { newPassword: replacement, accountId: named })).toMatchObject({ category: "invalid_request", reason: "invalid_input", effect: "not_started" });
+    }
+    // An unenrolled human has nothing to recover; the provider refuses before its commit point.
+    expect(await credentialRefusal(f, "recover", id, { newPassword: replacement })).toEqual(notStarted("conflict", 409, "not_linked"));
+    expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(unenrolled);
+    expect(await provider(f, ["status", "--principal-id", id])).toMatchObject({ principal: { id, kind: "human", status: "active", enrollment: "absent" } });
+    const enrolled = await enrollHuman(f, id);
     const before = inspect(f, database => database.prepare("SELECT * FROM authentication_ba_account").get()) as { id: string; userId: string; password: string };
-    expect(await provider(f, ["recover", "--principal-id", id, "--input-stdin"], { newPassword: replacement })).toEqual({ principalId: id, recovered: true });
+    const recovered = await credential(f, "recover", id, { newPassword: replacement });
+    expect(recovered.revision).not.toBe(enrolled.revision);
     const after = inspect(f, database => database.prepare("SELECT * FROM authentication_ba_account").get()) as typeof before;
     expect(after.id).toBe(before.id); expect(after.userId).toBe(before.userId); expect(after.password).not.toBe(before.password);
     const status = await provider(f, ["status", "--principal-id", id]);
     expect(status).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", modeRestartRequired: false, maintenance: "ready",
       productionAccountModeAvailable: true, principal: { id, kind: "human", status: "active", enrollment: "active" } });
     expect(status).not.toHaveProperty("owner");
-    expect(await provider(f, ["enroll", "--principal-id", id, "--input-stdin"], { email: EMAIL, name: "Human", password }, 1))
-      .toEqual({ code: "subject_conflict", error: "The principal has provider enrollment history; enrollment is refused." });
+    // A second enrollment of the same human is refused before its commit point and changes nothing.
+    const recoveredRows = { accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) };
+    expect(await credentialRefusal(f, "enroll", id, ENROLLMENT)).toEqual(notStarted("conflict", 409, "subject_conflict"));
+    expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(recoveredRows);
     // With the provider loaded in live better-auth, the retired writers are still unknown and nothing implies a role.
-    await assertRetiredWriters(f, [[["owner", "create"]], [["human", "create"]], [["human", "disable", "--principal-id", id]], ...retiredAccess(id, PROBE, PROBE)]);
+    await assertRetiredWriters(f, [[["owner", "create"]], [["human", "create"]], [["human", "disable", "--principal-id", id]],
+      ...await retiredCredentials(f, id), ...retiredAccess(id, PROBE, PROBE)]);
     expect(accounts(f)).toEqual([{ id, kind: "human", status: "active" }]); expect(grants(f, id)).toEqual([]);
     // The pending return: the running better-auth owner keeps its boot mode until a new boot.
     expect(body(await f.cliResult(["auth", "mode", "set", mode]))).toMatchObject({ activeMode: "better-auth", configuredMode: mode, restartRequired: true });
@@ -241,6 +327,9 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     expect((await f.requestResult("/api/auth/sign-in/email", { method: "POST", body: JSON.stringify({ email: EMAIL, password: replacement }) })).status).toBe(401);
     expect(await accountRefusal(f, ["list"])).toMatchObject({ category: "unavailable", reason: "accounts_not_enabled" });
     await assertRolesNotEnabled(f, PROBE, id);
+    // Back outside better-auth the enrolled human can neither be enrolled again nor recovered; nothing loads the provider.
+    await assertCredentialsNotEnabled(f, id);
+    expect(await provider(f, ["status", "--principal-id", id])).toMatchObject({ activeMode: mode, maintenance: "not_loaded", principal: { id, enrollment: "active" } });
     expect(accounts(f)).toEqual([{ id, kind: "human", status: "active" }]);
     await assertOwners(f, true); await assertNoSecrets(f);
     const pid = f.processState().pid!;
@@ -262,23 +351,28 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     const detail = (roles: { installation: string[]; projects: Array<{ projectId: string; roles: string[] }> }, adminRevision: string) =>
       ({ account: { accountId: id, kind: "human", status: "active", enrollment: "absent", tokens: [], tokensTruncated: false, roles, adminRevision } });
     expect(body(await f.cliResult(["account", "get", id]))).toEqual(detail({ installation: [], projects: [] }, "0"));
-    // With the provider loaded in live better-auth, the retired access actions are unknown and write nothing.
-    await assertRetiredWriters(f, retiredAccess(id, projectId, PROBE));
+    // With the provider loaded in live better-auth, the retired enrollment, recovery and access actions are unknown and write nothing.
+    await assertRetiredWriters(f, [...await retiredCredentials(f, id), ...retiredAccess(id, projectId, PROBE)]);
     expect(grants(f, id)).toEqual([]);
+    expect(body(await f.cliResult(["account", "get", id]))).toEqual(detail({ installation: [], projects: [] }, "0"));
 
     // Local metadata needs no provider: a token boot does not load it, and role administration is not enabled there.
     await transition(f, "token", generation);
     expect(await provider(f, ["status"])).toMatchObject({ configuration: "valid", activeMode: "token", maintenance: "not_loaded" });
     await assertRolesNotEnabled(f, projectId, id);
-    await assertRetiredWriters(f, retiredAccess(id, projectId, PROBE));
+    await assertRetiredWriters(f, [...await retiredCredentials(f, id), ...retiredAccess(id, projectId, PROBE)]);
     expect(await accountRefusal(f, ["get", id])).toMatchObject({ category: "unavailable", reason: "accounts_not_enabled" });
-    expect(await provider(f, ["status"])).toMatchObject({ maintenance: "not_loaded" });
-    // Enrollment is explicit maintenance and grants nothing.
-    await enrollHuman(f, id);
-    expect(grants(f, id)).toEqual([]);
+    // Enrollment is account administration now (D3-1d): a token boot refuses it before any read, load or write.
+    await assertCredentialsNotEnabled(f, id);
+    expect(await provider(f, ["status", "--principal-id", id])).toMatchObject({ maintenance: "not_loaded", principal: { id, enrollment: "absent" } });
 
-    // Back in better-auth the live operator administers the roles, each a compare-and-set on the revision it read.
+    // Back in better-auth the live operator enrolls the human, which grants nothing, then administers the roles,
+    // each a compare-and-set on the revision it read.
     await transition(f, "better-auth", generation);
+    expect(body(await f.cliResult(["account", "get", id]))).toEqual(detail({ installation: [], projects: [] }, "0"));
+    const beforeEnrollment = authorityRows(f);
+    await enrollHuman(f, id);
+    expect(authorityRows(f)).toEqual(beforeEnrollment); expect(grants(f, id)).toEqual([]);
     const enrolled = (roles: Parameters<typeof detail>[0], adminRevision: string) => {
       const value = detail(roles, adminRevision); return { account: { ...value.account, enrollment: "active" } };
     };
@@ -310,8 +404,7 @@ describe("actual built CLI provider administration (isolated controller, zero ma
 
     // Real recovery replaces the password and leaves every role, revision, membership and credential as it was.
     const beforeRecovery = authorityRows(f);
-    expect(await provider(f, ["recover", "--principal-id", id, "--input-stdin"], { newPassword: replacement }))
-      .toEqual({ principalId: id, recovered: true });
+    await credential(f, "recover", id, { newPassword: replacement, factors: "preserve" });
     expect(authorityRows(f)).toEqual(beforeRecovery);
     expect(body(await f.cliResult(["account", "get", id]))).toEqual(held);
 
@@ -335,6 +428,11 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     // A disabled account receives no role.
     const disabledRevision = (await role(f, "list", projectId)).revision as string;
     expect(await refusal(f, ["role", "grant", projectId, id, "reader", "--expected-revision", disabledRevision])).toMatchObject({ effect: "not_started" });
+    // Recovery does not re-enable a disabled account, and a disabled human is never enrolled again.
+    const disabledRows = { accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) };
+    expect(await credentialRefusal(f, "recover", id, { newPassword: password })).toEqual(notStarted("conflict", 409, "account_disabled"));
+    expect(await credentialRefusal(f, "enroll", id, ENROLLMENT)).toEqual(notStarted("conflict", 409, "account_disabled"));
+    expect({ accounts: accounts(f), authority: authorityRows(f), provider: providerRows(f) }).toEqual(disabledRows);
     expect(accounts(f)).toEqual([{ id, kind: "human", status: "revoked" }]); expect(grants(f, id)).toEqual([]);
     expect(inspect(f, db => db.prepare("SELECT count(*) n FROM principal_credentials").get())).toEqual({ n: 0 });
     await assertNoSecrets(f); await assertOwners(f, true);
@@ -393,14 +491,20 @@ describe("actual built CLI provider administration (isolated controller, zero ma
   it("retains the actual restore-failure process and both owners after successful provider disposal then failed SQLite close", async () => {
     const f = fixture = await startControllerFixture(0, [], { backups: true, nodeArguments: ["--import", faultHook] });
     try {
-      // Back in token mode the installation token reaches the backup API; enrollment loads the provider in this owner.
-      await enroll(f, observedEntry, "token");
+      // Account enrollment runs in active better-auth and loads the provider in this owner. The live operator's
+      // admin-socket backup commands act as the local administrator in every mode, so the same better-auth owner takes
+      // the copy and admits the restore whose cleanup fails.
+      await enroll(f, observedEntry);
+      expect(await provider(f, ["status"])).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", modeRestartRequired: false, maintenance: "ready" });
       const disposed = `fixture.provider_disposed pid=${f.processState().pid}`;
-      const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: "provider-restore-copy" }) });
-      await waitFor(async () => (await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "status", idempotencyKey: "provider-restore-copy" }) })).state === "succeeded" || null,
+      expect(f.diagnostics()).not.toContain(disposed);
+      const copy = body(await f.cliResult(["backup", "now", "--idempotency-key", "provider-restore-copy"])) as BackupOperation;
+      expect(copy.backupId).toMatch(/^backup-/);
+      await waitFor(async () => (body(await f.cliResult(["backup", "status", "--idempotency-key", "provider-restore-copy"])) as BackupOperation).state === "succeeded" || null,
         10_000, () => "Pre-fault backup did not complete.");
       await writeFile(join(f.paths.data, "fixture-driver-close-failure"), "armed");
-      await f.request("/api/backups", { method: "POST", body: JSON.stringify({ action: "restore", backupId: copy.backupId, idempotencyKey: "provider-restore-failure", confirmation: "replace-entire-installation" }) });
+      expect(body(await f.cliResult(["backup", "restore", copy.backupId, "--idempotency-key", "provider-restore-failure"])))
+        .toEqual({ operationId: expect.any(String), backupId: copy.backupId, createdAt: expect.any(String), state: "requested" });
       await waitFor(() => f.diagnostics().includes("Restore cleanup is unconfirmed; ownership retained.") || null, 10_000, () => "Actual restore-failure callback did not run.");
       expect(f.diagnostics()).toContain("fixture.driver_close_refused");
       expect(f.diagnostics()).toContain(disposed);

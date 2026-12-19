@@ -22,7 +22,7 @@ export { effectivePermissions, grantAllowed, type EffectivePermissions, type Gra
 export {
   listenerAllowed, MAX_WAIT_TIMEOUT_MS, OperationRegistry,
   type AdmittedCommitScope, type AnyOperation, type EffectOutcome, type EffectScope, type FinalizeScope, type IdleCommitScope, type IdleEffectScope,
-  type Lease, type MutationOperation, type Operation, type OperationEffect, type PhaseScope, type QueryOperation, type ReadOperation, type Receipt,
+  type Lease, type MutationOperation, type Operation, type OperationEffect, type PhaseScope, type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt,
   type ReceiptValue, type StreamOperation, type TransitionResult,
 } from "./operation";
 export { decideForPrincipal, type PrincipalDecisionInput } from "./principal";
@@ -38,7 +38,8 @@ export {
 export { copyResolution, resolveAll, sameRelation, sameResolution, type ResourceResolver } from "./resolver";
 export {
   OperationRunner, receiptValue,
-  type IdempotencyKey, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, type OperationObserver, type OperationRuntime, type RunOptions, type RunResult,
+  type IdempotencyKey, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, type OperationObserver, type OperationRuntime, type ProviderDecisionPhase,
+  type RunOptions, type RunResult,
   type MutationReleaseOptions, type MutationReleaseResult, type ReadReleaseOptions, type ReadReleaseResult, type StreamItem,
 } from "./runner";
 export { MAX_DESCRIBED_BYTES, MAX_DESCRIBED_PROJECTS, sessionDescribe } from "./session-describe";
@@ -58,6 +59,10 @@ export {
   ACCOUNT_TOKEN_DEFAULT_LABEL, ACCOUNT_TOKEN_LABEL_LENGTH, createAccountTokenOperations, isAccountTokenLabel, isReleasedTokenResult, TOKEN_OPERATION_IDS,
   type AccountTokenOperationPorts, type AccountTokenStore, type TokenOperationId,
 } from "./account-tokens";
+export {
+  ACCOUNT_PROVIDER_OPERATION_IDS, assertAccountProviderTarget, createAccountProviderOperations, isAccountProviderInput, isReleasedAccountProviderResult,
+  type AccountProviderHooks, type AccountProviderOperationId, type AccountProviderOperationPorts, type AccountProviderPort, type AccountProviderStore,
+} from "./account-provider";
 export {
   createRoleOperations, isReleasedRoleResult, ROLE_GRANTS_LIMIT, ROLE_OPERATION_IDS,
   type RoleAdministrationStore, type RoleChangeRequest, type RoleOperationId, type RoleOperationPorts,

@@ -1,14 +1,16 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { buildOfflineOperationsRuntime } from "@/server/bootstrap/offline-operations-runtime";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, ProviderKnowledgeApplication, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
+import { IdentityService, OPERATOR_PRINCIPAL_ID, type ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
@@ -22,21 +24,38 @@ let peerSequence = 1;
 const enrollment = { email: HUMAN_EMAIL, name: "Existing human", password: HUMAN_PASSWORD };
 afterEach(() => vi.restoreAllMocks());
 
+/**
+ * The controller lifetime under test starts in better-auth with nothing
+ * enrolled (D3-1d): the existing data, an installation in token mode, then
+ * the operator's offline provider configuration and the selection of
+ * better-auth, all under the controller lock and closed again. Every
+ * enrollment and recovery afterwards is the operator's `account.enroll` or
+ * `account.recover` through the shared runner over this lifetime's
+ * `accountProviderPort()` (`operator`). Without `configure`, the protected
+ * configuration file is removed again after the selection, so the lifetime
+ * starts with none.
+ */
 async function compositionFixture(options: { beforeLoad?(): Promise<void>; afterLoad?(): Promise<void>; faults?: ProofFaultInjection; configure?: boolean } = {}) {
   const files = cliFixture(), peer = `198.18.2.${peerSequence++}`;
-  const lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
-  const existingIdentity = new IdentityService(store);
   // An existing human account and its Knowledge membership, and history authored by an agent bearer, predate provider
   // enrollment. Synthetic schema-58 seeds: no owner exists.
-  seedHuman(store, EXISTING_HUMAN);
-  const project = seedKnowledgeProject(store, "Existing project");
-  seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);
-  const author = seedAgentWithToken(store, "history author"), legacyBearer = existingIdentity.authenticateBearer(author.token);
-  seedAgentKnowledgeGrant(store, author.agentId, project.id, ["knowledge:read", "knowledge:write"]);
-  new KnowledgeService(store, existingIdentity).execute({ operation: "create_task", input: { projectId: project.id,
-    title: "Before enrollment", description: "Preserved history", idempotencyKey: "before-provider" } }, legacyBearer);
-  const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
-  const token = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
+  const seeded = await files.offline(store => {
+    const existingIdentity = new IdentityService(store);
+    seedHuman(store, EXISTING_HUMAN);
+    const project = seedKnowledgeProject(store, "Existing project");
+    seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);
+    const author = seedAgentWithToken(store, "history author"), legacyBearer = existingIdentity.authenticateBearer(author.token);
+    seedAgentKnowledgeGrant(store, author.agentId, project.id, ["knowledge:read", "knowledge:write"]);
+    new KnowledgeService(store, existingIdentity).execute({ operation: "create_task", input: { projectId: project.id,
+      title: "Before enrollment", description: "Preserved history", idempotencyKey: "before-provider" } }, legacyBearer);
+    const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+    const token = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
+    return { project, legacyBearer, token };
+  });
+  const { project, legacyBearer, token } = seeded;
+  await files.configure(); await files.enableAccounts();
+  if (options.configure === false) rmSync(join(files.paths.dataDirectory, "authentication-provider.json"));
+  const lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const authentication = new AuthenticationService(store);
   store.requireAdmission();
   let runtime: AuthenticationProviderRuntime | undefined, maintenance = false;
@@ -54,7 +73,29 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const knowledge = new KnowledgeService(store, composition.identity);
   const app = new ProviderKnowledgeApplication(store.admission, composition.identity, knowledge);
   const run = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
-  const command = (action: "enroll" | "recover", input: unknown = enrollment, principalId = EXISTING_HUMAN) => composition.execute({ command: "auth-provider", action, principalId, input });
+  /**
+   * The trusted local operator's `account.enroll` or `account.recover`, as `account enroll|recover` runs it under the
+   * held controller lock: the offline operations runtime over THIS lifetime's `accountProviderPort()` (its one load,
+   * pinned configuration, guarded borrow and drain), its offline mint, then the shared runner. The result is the
+   * runner's own: the receipt, or the public refusal.
+   */
+  const operator = async (operation: "account.enroll" | "account.recover", input: Record<string, unknown>) => {
+    const operations = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode: authentication.mode(), now: Date.now,
+      logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
+      projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+      accountProvider: composition.accountProviderPort() });
+    if (!operations.supported) throw new Error("The operator needs a supported authentication mode.");
+    const minted = await operations.mintOffline({});
+    if (!minted.ok) throw new Error(`Offline mint refused: ${JSON.stringify(minted.error)}`);
+    const registered = operations.registry.get(operation);
+    if (registered?.kind !== "mutation") throw new Error(`${operation} is not a registered mutation.`);
+    return operations.runner.run(registered, minted.context, input);
+  };
+  const enroll = (accountId = EXISTING_HUMAN, input: Record<string, unknown> = enrollment) => operator("account.enroll", { accountId, ...input });
+  const recover = (newPassword: string, accountId = EXISTING_HUMAN) => operator("account.recover", { accountId, newPassword });
+  /** This account's receipt: exactly the account and a fresh revision. */
+  const receipt = (accountId = EXISTING_HUMAN) => ({ ok: true, value: { accountId, revision: expect.stringMatching(/^[0-9a-f]{32}$/) } });
   const browser = () => composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge });
   const listen = async () => {
     const socket = join(files.root, "composition.sock");
@@ -75,8 +116,8 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     await composition.dispose().catch(() => {});
     await store.closeAfterDrain(); lock.release(); releases.forEach(release => release()); files.remove();
   };
-  if (options.configure !== false) await configure(ORIGIN, "generate");
-  return { ...files, configure, store, lock, legacyBearer, project, authentication, token, composition, knowledge, app, load, run, command, browser, listen, activeRuntime, stop, cleanup };
+  return { ...files, configure, store, lock, legacyBearer, project, authentication, token, composition, knowledge, app, load, run, operator, enroll, recover, receipt,
+    browser, listen, activeRuntime, stop, cleanup };
 }
 type Fixture = Awaited<ReturnType<typeof compositionFixture>>;
 const mutation = (f: Fixture, key = "provider-composition") => ({ operation: "create_task", input: {
@@ -94,7 +135,8 @@ describe("production shared provider composition", () => {
     try {
       const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
-      await expect(f.command("enroll")).resolves.toMatchObject({ principalId: EXISTING_HUMAN, enrolled: true });
+      const mode = await f.run(() => f.authentication.status());
+      const enrolled = await f.enroll(); expect(enrolled).toMatchObject(f.receipt());
       expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
       expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all())).toEqual(history);
       expect(await f.run(() => f.store.listPrincipals("owner"))).toEqual([]);
@@ -105,24 +147,30 @@ describe("production shared provider composition", () => {
       await expect(f.run(() => f.composition.identity.requireOwnerSession(retained))).rejects.toMatchObject({ code: "owner_authentication_required" });
       expect(await http.client.call("/api/knowledge", { body: mutation(f) })).toMatchObject({ status: 200, body: { replayed: false } });
       expect(await f.app.execute(mutation(f), retained)).toMatchObject({ replayed: true });
-      await f.command("recover", { newPassword: "replacement-owner-password-1" });
+      const recovered = await f.recover("replacement-owner-password-1"); expect(recovered).toMatchObject(f.receipt());
       await expect(f.app.execute(mutation(f), retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect(await http.client.session()).toMatchObject({ status: 200, body: { authenticated: false } });
       expect(f.load).toHaveBeenCalledOnce();
-      expect(await f.run(() => f.authentication.status())).toMatchObject({ activeMode: "token", configuredMode: "token", restartRequired: false });
-      expect(await f.run(() => f.authentication.setMode("better-auth", "local-cli"))).toMatchObject({ activeMode: "token", configuredMode: "better-auth", restartRequired: true });
-      expect(await f.run(() => f.authentication.authenticateInstallation(f.token))).not.toBeNull();
+      // Both changes are the operator's, under the lock, each with its own revision in its audit event.
+      const revision = (result: typeof enrolled) => result.ok ? (result.value as { revision: string }).revision : null;
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT event_type,actor,json_extract(details_json,'$.revision') revision,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('authentication.provider.account_provisioned','authentication.provider.password_recovered') ORDER BY rowid").all()))
+        .toEqual([{ event_type: "authentication.provider.account_provisioned", actor: OPERATOR_PRINCIPAL_ID, revision: revision(enrolled), method: "local_lock" },
+          { event_type: "authentication.provider.password_recovered", actor: OPERATOR_PRINCIPAL_ID, revision: revision(recovered), method: "local_lock" }]);
+      // Neither enrollment nor recovery selects a mode: the operator selected better-auth before this start.
+      expect(await f.run(() => f.authentication.status())).toEqual(mode);
+      expect(mode).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", restartRequired: false });
+      expect(await f.run(() => f.authentication.authenticateInstallation(f.token))).toBeNull();
     } finally { await http?.close(); await f.cleanup(); }
   });
 
   it("shares one load and guarded connection when enrollment and browser preparation contend", async () => {
     const entered = gate(), resume = gate(), f = await compositionFixture({ beforeLoad: async () => { entered.open(); await resume.opened; } });
     try {
-      const enrollment = f.command("enroll"), prepared = f.browser();
+      const enrollment = f.enroll(), prepared = f.browser();
       await entered.opened;
       expect(f.load).toHaveBeenCalledOnce();
       expect(await f.run(() => f.store.listPrincipals("human"))).toHaveLength(1);
-      resume.open(); await enrollment; const adapter = await prepared;
+      resume.open(); expect(await enrollment).toMatchObject(f.receipt()); const adapter = await prepared;
       expect(f.load.mock.calls[0]![0]).toMatchObject({ unreleasedSessions: CONTROLLER_AUTHENTICATION_POLICY.unreleasedSessions,
         sessionRows: CONTROLLER_AUTHENTICATION_POLICY.sessionRows, sessionReconcileBatch: CONTROLLER_AUTHENTICATION_POLICY.sessionReconcileBatch });
       expect(f.activeRuntime().issuanceBounded).toBe(true);
@@ -137,7 +185,7 @@ describe("production shared provider composition", () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     const waiting = gate(), resume = gate();
     try {
-      await f.command("enroll"); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
+      expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
       const afterWait = f.run(async () => {
         await f.store.admission.idle(async () => { waiting.open(); await resume.opened; });
         return f.app.executeAdmitted(mutation(f, reason), retained);
@@ -162,7 +210,7 @@ describe("production shared provider composition", () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
       const human = { principal: { id: await f.run(() => seedHuman(f.store)) } };
-      await f.command("enroll", enrollment, human.principal.id); http = await f.listen(); await http.client.authenticated();
+      expect(await f.enroll(human.principal.id)).toMatchObject(f.receipt(human.principal.id)); http = await f.listen(); await http.client.authenticated();
       const retained = await actor(f, http.client);
       expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: { kind: "human" } });
       await expect(f.composition.execute({ command: "auth-provider", action: "human-disable", principalId: human.principal.id })).rejects.toMatchObject({ code: "invalid_input" });
@@ -181,7 +229,9 @@ describe("production shared provider composition", () => {
       await expect(f.composition.prepareBrowserAuthentication({ origin: "http://controller.test", knowledge: f.knowledge })).rejects.toMatchObject({ code: "configuration_invalid" });
       const entry = join(f.root, "incompatible.mjs"); writeFileSync(entry, "export const authenticationProvider = {};", { mode: 0o600 });
       await f.configure(ORIGIN, "preserve", entry);
-      await expect(f.command("enroll")).rejects.toMatchObject({ code: "provider_unavailable" });
+      // The port's fixed refusal, before its commit point: nothing was started or enrolled.
+      expect(await f.enroll()).toMatchObject({ ok: false, error: { category: "unavailable", reason: "provider_unavailable", effect: "not_started" } });
+      expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0);
       await expect(f.browser()).rejects.toMatchObject({ code: "provider_unavailable" }); expect(f.load).toHaveBeenCalledOnce();
       await f.configure(ORIGIN, "preserve");
       await expect(f.browser()).rejects.toMatchObject({ code: "provider_configuration_restart_required" }); expect(f.load).toHaveBeenCalledOnce();
@@ -191,9 +241,10 @@ describe("production shared provider composition", () => {
   it("rechecks changed configuration after initialization before enrollment or browser release", async () => {
     const entered = gate(), resume = gate(), f = await compositionFixture({ afterLoad: async () => { entered.open(); await resume.opened; } });
     try {
-      const enroll = f.command("enroll").catch(error => error), browser = f.browser().catch(error => error);
+      const enroll = f.enroll(), browser = f.browser().catch(error => error);
       await entered.opened; await f.configure("https://changed.invalid", "preserve"); resume.open();
-      expect(await enroll).toMatchObject({ code: "provider_configuration_restart_required" });
+      // The port answers its fixed refusal for the changed configuration (never the provider's code), before its commit point.
+      expect(await enroll).toMatchObject({ ok: false, error: { category: "unavailable", reason: "provider_unavailable", effect: "not_started" } });
       expect(await browser).toMatchObject({ code: "provider_configuration_restart_required" });
       expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0); expect(f.load).toHaveBeenCalledOnce();
     } finally { resume.open(); await f.cleanup(); }
@@ -223,7 +274,7 @@ describe("production shared provider composition", () => {
   it.each(["maintenance", "configuration"] as const)("settles only this runtime's unreleased session during %s and drains once", async fence => {
     const f = await compositionFixture();
     try {
-      await f.command("enroll");
+      expect(await f.enroll()).toMatchObject(f.receipt());
       const execution = f.activeRuntime().browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, {
         method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-worktree-control-client-ip": `198.18.3.${peerSequence++}` },
         body: JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }),
@@ -238,14 +289,16 @@ describe("production shared provider composition", () => {
       await disposal;
       expect(drain).toHaveBeenCalledOnce();
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
-      await expect(f.command("enroll")).rejects.toMatchObject({ code: "maintenance" });
+      // A disposed lifetime refuses before its preflight: nothing is loaded or started again.
+      expect(await f.enroll()).toMatchObject({ ok: false, error: { category: "unavailable", reason: "provider_unavailable", effect: "not_started" } });
+      expect(f.load).toHaveBeenCalledOnce();
     } finally { await f.cleanup(); }
   });
 
   it("refuses restored pending rows before loading, without sweeping them as unpublished", async () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
-      await f.command("enroll"); http = await f.listen(); await http.client.authenticated();
+      expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated();
       const storage = f.store.authenticationProviderStorage(), connection = storage.createProviderConnection();
       try { await storage.borrow(async () => { connection.prepare("UPDATE authentication_session_issuance SET state='pending'").run([]); }); }
       finally { connection.close(); }
@@ -263,7 +316,7 @@ describe("production shared provider composition", () => {
   it("invalid current configuration rejects an already retained actor without relying on notifications", async () => {
     const f = await compositionFixture(); let http: Awaited<ReturnType<Fixture["listen"]>> | undefined;
     try {
-      await f.command("enroll"); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
+      expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
       const path = join(f.paths.dataDirectory, "authentication-provider.json"), material = readFileSync(path);
       writeFileSync(path, "{}", { mode: 0o600 });
       await expect(f.app.describeIdentity(retained)).rejects.toMatchObject({ code: "invalid_credential" });

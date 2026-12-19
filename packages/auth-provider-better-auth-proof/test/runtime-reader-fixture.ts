@@ -18,7 +18,7 @@ import type { ProcessManager } from "@/server/process-manager";
 import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY } from "./fixture";
+import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
 import { legacyMemberships } from "./legacy-memberships";
 
@@ -105,16 +105,67 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const entry = join(files.root, "runtime-provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
   await composition.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
   const peer = `198.19.1.${peers++}`;
+  // One binding: the composition returns its one adapter only for these same references, so `prepare` before and
+  // after `listen` reaches the same adapter, runtime and pinned configuration.
+  const binding = Object.freeze({ origin: ORIGIN, knowledge, runtimeReads: service, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+  const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {
-    const adapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge, runtimeReads: service, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+    const adapter = await prepare();
     http = createServer((request, response) => { void adapter.handle(request, response); });
     const socket = join(files.root, "runtime-reader.sock"); await new Promise<void>(resolve => http!.listen(socket, resolve));
     return { existing: new BrowserClient(socket), human: new BrowserClient(socket), adapter };
   };
+  /*
+   * Test-only sign-in setup and recovery (D3-1d). The retired `auth-provider enroll` and `recover` actions are refused
+   * on the CLI, the socket and the composition, and account.enroll and account.recover need better-auth, which this
+   * token-mode fixture deliberately keeps unselected: neither is used to fake success here, and nothing is added to the
+   * product. These helpers reach the provider runtime of THIS composition's one lifetime instead: `prepare` runs its
+   * guarded `providerRuntime.get` of the pinned configuration (the one `load`), the same runtime that issues, retains and
+   * invalidates every session the tests hold. Its low-level protected `provisionLocal` and `recoverLocal` check the real
+   * account state (an active human, its mapping and linkedAt) and commit in the guarded borrow, whose `assertAvailable`
+   * fences maintenance and changed configuration, as the retired application's call of the same methods did. The
+   * supported status action proves the token mode, the valid unchanged configuration and the enrollment around each
+   * change; the committed rows prove the mapping, the revoked sessions and, for `factors: "reset"`, the real reset.
+   */
+  const FIXTURE_ACTOR = "runtime-reader-fixture";
+  type ProviderStatus = { principal?: { id: string; kind: string; status: string; enrollment: "active" | "revoked" | "absent" } };
+  const status = (principalId: string) => composition.execute({ command: "auth-provider", action: "status", principalId }) as Promise<ProviderStatus>;
+  const committed = <T>(statement: string, principalId: string) => readCommitted(files.paths.databasePath, db => db.prepare(statement).all(principalId) as T[]);
+  const sessionsOf = (principalId: string) => committed<{ n: number }>("SELECT count(*) n FROM authentication_ba_session s JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?", principalId)[0]!.n;
+  const provider = async (principalId: string, enrollment: "absent" | "active") => {
+    expect(await status(principalId)).toMatchObject({ configuration: "valid", activeMode: "token", configuredMode: "token", modeRestartRequired: false,
+      configurationRestartRequired: false, principal: { id: principalId, kind: "human", status: "active", enrollment } });
+    await prepare();
+    expect(load).toHaveBeenCalledOnce(); expect(runtime!.disposed).toBe(false);
+    return runtime!;
+  };
+  /** Enrolls one active human with no provider history on this lifetime's runtime; it issues no session. */
+  const provision = async (principalId: string, email: string, name: string, password = HUMAN_PASSWORD) => {
+    const { subject } = await (await provider(principalId, "absent")).provisionLocal({ principalId, email, name, password, actor: FIXTURE_ACTOR });
+    expect(committed("SELECT subject,status FROM authentication_provider_subjects WHERE principal_id=?", principalId)).toEqual([{ subject, status: "active" }]);
+    expect(sessionsOf(principalId)).toBe(0);
+    expect(await status(principalId)).toMatchObject({ principal: { id: principalId, enrollment: "active" } });
+    return subject;
+  };
+  /**
+   * Replaces the password of one enrolled, signed-in human on this lifetime's runtime, which revokes all of its sessions
+   * there; `factors: "reset"` also runs the real factor reset (these humans hold no TOTP or passkey, so nothing is removed).
+   */
+  const recover = async (principalId: string, newPassword: string, factors?: "reset") => {
+    const current = await provider(principalId, "active"), mapping = committed("SELECT subject,linked_at,status FROM authentication_provider_subjects WHERE principal_id=?", principalId);
+    expect(sessionsOf(principalId)).toBeGreaterThan(0);
+    if (factors) expect(current.supportsLocalFactorReset).toBe(true);
+    const outcome = await current.recoverLocal({ principalId, newPassword, actor: FIXTURE_ACTOR, ...(factors ? { factors } : {}) });
+    if (factors) expect(outcome).toEqual({ totp: false, passkeys: 0 }); else expect(outcome).toBeUndefined();
+    expect(sessionsOf(principalId)).toBe(0);
+    expect(committed("SELECT subject,linked_at,status FROM authentication_provider_subjects WHERE principal_id=?", principalId)).toEqual(mapping);
+    expect(await status(principalId)).toMatchObject({ principal: { id: principalId, enrollment: "active" } });
+    return outcome;
+  };
   const enroll = async () => {
-    await composition.execute({ command: "auth-provider", action: "enroll", principalId: EXISTING_HUMAN, input: { email: HUMAN_EMAIL, name: "Existing human", password: HUMAN_PASSWORD } });
-    await composition.execute({ command: "auth-provider", action: "enroll", principalId: principal.id, input: { email: "runtime-human@fixture.invalid", name: "Human", password: HUMAN_PASSWORD } });
+    await provision(EXISTING_HUMAN, HUMAN_EMAIL, "Existing human");
+    await provision(principal.id, "runtime-human@fixture.invalid", "Human");
   };
   // The deferred human runtime membership through the store's own CAS writer in one admitted phase of the store
   // owner's admission (legacy-memberships.ts); the provider runtime-access actions that wrote it are retired (D3-1b).
@@ -150,5 +201,5 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   };
   const close = async () => { await detach(); files.remove(); };
   return { ...files, store, composition, knowledge, service, app, load, a, b, human: principal.id, legacyBearer, agentActor,
-    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
+    installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, provision, recover, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

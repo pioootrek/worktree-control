@@ -1,6 +1,6 @@
 ---
 audience: "authorization unification implementers and reviewers"
-last_reviewed: "2026-11-20"
+last_reviewed: "2026-12-18"
 source_of_truth: "D1a-10 executable gate inventory; accepted plan in Knowledge task 040062b4"
 status: "active"
 ---
@@ -305,11 +305,14 @@ default too: each uses one small synthetic store and controlled promise barriers
 with no large row load, child process or elapsed-time wait.
 The exceptions are:
 
-- The four 30 s cases in `unmounted.test.ts` (`has exactly the approved importers and no unlisted non-literal specifier`,
-  `allows only the separate MCP listener to mount the request adapter, including indirect production importers`,
-  `allows only controller start and the unmounted offline composition to import the composition`,
-  `allows exactly the session describe command to mount the offline composition`):
-  parse the full repository import graph; retain headroom for this large source scan.
+- Six cases in `unmounted.test.ts` have 30 s each for the repository import
+  scans and checks on individual importers.
+  - `has exactly the approved importers and no unlisted non-literal specifier`
+  - `keeps the narrow D3-1a to D3-1d importers to their listed targets and the browser account client off server paths`
+  - `allows only the separate MCP listener to mount the request adapter, including indirect production importers`
+  - `allows only controller start, the unmounted offline composition and the CLI provider proof fixture to import the composition`
+  - `keeps the CLI provider proof fixture, an approved composition importer, out of production reach`
+  - `allows exactly the session describe command to mount the offline composition`
 - `real legacy startup refuses all mounted operations and CLI with a consistent fence`:
   40 s, real CLI startup, TLS listener and multiple CLI subprocesses.
 

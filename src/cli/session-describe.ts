@@ -1,23 +1,27 @@
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { z } from "zod";
 import { requestAdminSocket, type AdminSocketReply } from "../server/admin-socket";
-import { acquireControllerLock, ControllerAlreadyRunningError } from "../server/controller-lock";
+import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SecurityFenceError, UpgradeError } from "../server/infrastructure/sqlite";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { BackupHandoffPendingError, assertBackupHandoffCompleted } from "../server/modules/backups";
 import { buildOfflineOperationsRuntime } from "../server/bootstrap/offline-operations-runtime";
 import { closeOfflineStore } from "../server/bootstrap/offline-store-ownership";
-import { retainAuthenticationOwnership } from "../server/bootstrap/authentication-administration";
+import { createAuthenticationAdministration, retainAuthenticationOwnership, type AuthenticationAdministrationOptions } from "../server/bootstrap/authentication-administration";
 import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-request-budget";
-import { ProviderAdminError } from "../server/modules/authentication";
+import { AuthenticationService, ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isAccountTokenLabel, isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
-  type AccountOperationId, type AuthenticationContext, type ReadReleaseResult,
+  isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult,
+  OperationError, publicError, releaseError, sessionDescribe,
+  type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
   projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+import { AUTH_CLI_ACTOR } from "./auth-management";
+import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -416,14 +420,24 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
     key: command.idempotencyKey, success: zodValidator(threadResult) }, paths, output, socketTimeoutMs);
 }
 
+/** Trusted composition seams of the offline provider administration, as `auth provider` has them; never parsed from user input. */
+export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "loadProvider" | "onInvalidation" | "drainTimeoutMs">;
+
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: "knowledge.create_thread" | "account.create" | "account.disable" | TokenMutationId | RoleMutationId;
+  operation: "knowledge.create_thread" | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
   /** The strict decoder of a 200 reply on the private socket. */
   success: Validator;
+  /**
+   * Account provider operations only (D3-1d). Offline, the same guarded
+   * provider administration as `auth provider` is composed on this store under
+   * the held lock and given to the runtime as its account provider; every
+   * answer waits until that administration was disposed and the store closed.
+   */
+  provider?: AccountProviderSeams;
 }
 
 /**
@@ -463,6 +477,7 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     try { emit(result); } catch { throw committedOutputFailure(); }
     return;
   }
+  if (mutation.provider !== undefined) return runOfflineProviderMutation(mutation, mutation.provider, paths, lock, output);
   let store: SqliteStateStore | null = null;
   try {
     try { assertBackupHandoffCompleted(paths.databasePath); }
@@ -505,14 +520,107 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   }
 }
 
-// account list, get, create and disable (D3-1a); token issue and revoke (D3-1c)
+/**
+ * The offline path of an account provider operation (D3-1d), under the held
+ * controller lock. It differs from the other mutations in two ways:
+ *
+ * - The provider administration is the one `auth provider` composes (the
+ *   offline `AuthenticationService` and the CLI audit actor on this store),
+ *   built only for these operations, and its account provider port is the
+ *   runtime's. The runner keeps its decision, the key refusal without
+ *   retention, its timeout and its refusals. The work is the runner's provider
+ *   effect, not an admitted one: it runs outside core admission, and the
+ *   provider writes on its exclusive connection borrow, where its `commit()`
+ *   and `recheck()` decide through the runtime's provider decision seam (the
+ *   borrow excludes core admission). Only the runner's delivery, after the
+ *   effect, runs in an admitted phase.
+ * - Nothing is written while the administration and the store are still open.
+ *   The runner's one delivery (`commit` or `refuse`) records the answer; the
+ *   administration is disposed, then the store closed and both owner locks
+ *   released, and only then is the answer written: the DTO to standard
+ *   output, a refusal to standard error. A cleanup that cannot be confirmed
+ *   retains the store, the administration and the lock, writes nothing to
+ *   standard output and reports `disposal_unconfirmed` with
+ *   `cleanupConfirmed: false`, and `committed: true` when the operation had
+ *   committed. When the operation's own effect is uncertain (the runner's
+ *   effect `unknown` or `cleanup_unconfirmed`, or a runner that threw once
+ *   entered), that effect is added as `effect`, so an uncertain changed
+ *   password is never reported as a cleanup failure alone; a definite
+ *   outcome adds nothing. A standard output that fails after a confirmed
+ *   cleanup reports `output_unavailable` with effect `committed`.
+ */
+async function runOfflineProviderMutation(mutation: LockFirstMutation, seams: AccountProviderSeams, paths: AppPaths,
+  lock: ControllerLock, output: ThreadsCreateOutput): Promise<void> {
+  const { operation, input, key } = mutation;
+  let store: SqliteStateStore | null = null;
+  let administration: ReturnType<typeof createAuthenticationAdministration> | undefined;
+  let answer: { value: unknown } | undefined, refusal: PublicOperationError | undefined, failure: { error: unknown } | undefined;
+  // Entered and not settled: the runner threw after it may have begun the provider effect.
+  let runner: "not_entered" | "entered" | "settled" = "not_entered";
+  try {
+    try { assertBackupHandoffCompleted(paths.databasePath); }
+    catch (error) {
+      if (error instanceof BackupHandoffPendingError) throw error;
+      throw localFailure("restore_handoff_unreadable");
+    }
+    store = SqliteStateStore.open(paths.databasePath, lock);
+    // The offline service reads the policy as it is built: it is built inside the admitted read, before any borrow.
+    const [activeMode, authentication] = await store.admission.run(() => [store!.getAuthenticationPolicy().mode,
+      new AuthenticationService(store!, undefined, undefined, undefined, undefined, "offline")] as const);
+    administration = createAuthenticationAdministration({ store, dataDirectory: paths.dataDirectory,
+      authentication, actor: AUTH_CLI_ACTOR, ...seams });
+    // No retention offline: the composition gets no idempotency store and no fingerprint key.
+    const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
+      logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
+      projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+      accountProvider: administration.accountProviderPort() });
+    const minted = await runtime.mintOffline({});
+    if (!minted.ok) throw new SessionDescribeError(minted.error);
+    if (!runtime.supported) throw localFailure("unknown_mode");
+    const registered = runtime.registry.get(operation);
+    if (!registered) throw new SessionDescribeError(publicError(new OperationError("not_found", "operation_not_found")));
+    runner = "entered";
+    const released = await runtime.runner.mutationRelease(registered, minted.context, input, {
+      eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000,
+      ...(key !== undefined ? { idempotencyKey: key } : {}),
+      // The one delivery records the answer inside its admitted phase; it is written after cleanup.
+      commit(value) { answer = { value }; },
+      refuse(error) { refusal = error; },
+    });
+    runner = "settled";
+    if (released.status !== "committed") throw new SessionDescribeError(released.error);
+  } catch (error) {
+    failure = { error: error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
+      || error instanceof SecurityFenceError || error instanceof UpgradeError ? error : localFailure("offline_unavailable") };
+  }
+  try {
+    // The provider lifetime ends before the store it borrows from is closed.
+    await administration?.dispose();
+    await closeOfflineStore(store, lock);
+  } catch {
+    retainAuthenticationOwnership({ store, administration, lock });
+    // The cleanup failure never hides the operation's own outcome: a commit, or an effect (a changed password) that may have happened.
+    const effect = answer !== undefined ? "committed" : refusal !== undefined ? refusal.effect
+      : runner === "entered" ? "unknown" : failure?.error instanceof SessionDescribeError ? failure.error.error.effect : null;
+    throw new ProviderAdminError("disposal_unconfirmed", effect === "committed" ? true : undefined, false,
+      effect === "unknown" || effect === "cleanup_unconfirmed" ? effect : undefined);
+  }
+  if (failure !== undefined) throw failure.error;
+  if (refusal !== undefined) { output.reportError(JSON.stringify({ error: refusal })); return; }
+  if (answer === undefined) throw localFailure("offline_unavailable");
+  try { output.write(JSON.stringify(answer.value, null, 2)); } catch { throw committedOutputFailure(); }
+}
+
+// account list, get, create and disable (D3-1a); token issue and revoke (D3-1c); enroll and recover (D3-1d)
 
 const ACCOUNT_USAGE = "Usage: account list [--limit N] [--cursor ID] | account get ID | account create human|agent [--idempotency-key KEY]"
   + " | account disable ID [--idempotency-key KEY]"
   + " | account token-issue ACCOUNT_ID [--label TEXT] [--expires-at ISO] [--idempotency-key KEY]"
-  + " | account token-revoke ACCOUNT_ID TOKEN_ID [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
+  + " | account token-revoke ACCOUNT_ID TOKEN_ID [--idempotency-key KEY]"
+  + " | account enroll|recover ACCOUNT_ID (--input-stdin | --input-file PATH) [--idempotency-key KEY] [--data-dir PATH] [--state-dir PATH]";
 type TokenMutationId = "account.token_issue" | "account.token_revoke";
-export type AccountCommandOperation = AccountOperationId | TokenMutationId;
+export type AccountCommandOperation = AccountOperationId | TokenMutationId | AccountProviderOperationId;
 /** Per verb: the operation, its positional names in order and the flags beyond the two path options. */
 const ACCOUNT_VERBS: Readonly<Record<string, { operation: AccountCommandOperation; positional: readonly string[]; flags: readonly string[] }>> = Object.freeze({
   list: Object.freeze({ operation: "account.list" as const, positional: Object.freeze([]), flags: Object.freeze(["--limit", "--cursor"]) }),
@@ -527,6 +635,8 @@ const ACCOUNT_VERBS: Readonly<Record<string, { operation: AccountCommandOperatio
 export interface AccountCommand {
   operation: AccountCommandOperation;
   input: Record<string, unknown>;
+  /** `enroll` and `recover` only: where the rest of the input is read from, after the arguments and before the lock. */
+  source?: AccountProviderSource;
   idempotencyKey?: string; dataDir?: string; stateDir?: string;
 }
 
@@ -539,11 +649,17 @@ export interface AccountCommand {
  * `--limit` is 1 to 3 digits; every other value, the kind, the IDs, the label
  * and the expiry included, is validated by the operation itself on every path.
  * No secret is ever an argument: `token-issue` takes none and prints the new
- * token once, on standard output.
+ * token once, on standard output; `enroll` and `recover` take their password
+ * and the other fields from protected input (`parseAccountProviderArguments`):
+ * here only the account ID and the source are parsed, nothing is read.
  */
 export function parseAccountCommand(args: string[]): AccountCommand {
   const usage = () => new Error(ACCOUNT_USAGE);
   const [verb, ...rest] = args;
+  if (isAccountProviderVerb(verb)) {
+    const { operation, accountId, source, ...options } = parseAccountProviderArguments(verb, rest, usage);
+    return { operation, input: { accountId }, source, ...options };
+  }
   if (verb === undefined || !Object.prototype.hasOwnProperty.call(ACCOUNT_VERBS, verb)) throw usage();
   const shape = ACCOUNT_VERBS[verb]!;
   const input: Record<string, unknown> = {};
@@ -580,7 +696,7 @@ export function parseAccountCommand(args: string[]): AccountCommand {
 
 /** Whether `args` (after `account`) name a mutation, so its output reports a failed write as committed. */
 export function isAccountMutation(args: readonly string[]): boolean {
-  return args[0] === "create" || args[0] === "disable" || args[0] === "token-issue" || args[0] === "token-revoke";
+  return args[0] === "create" || args[0] === "disable" || args[0] === "token-issue" || args[0] === "token-revoke" || isAccountProviderVerb(args[0]);
 }
 
 /** A token ID as the operations release it: a lowercase UUID. */
@@ -628,8 +744,58 @@ function answersTokenRequest(operation: TokenMutationId, input: Record<string, u
   return typeof token.value === "string" && new RegExp(`^wts_${tokenId}_[0-9a-f]{64}$`).test(token.value);
 }
 
+/** The administration revision of an account provider answer: 32 lowercase hex digits. */
+const PROVIDER_REVISION_TEXT = /^[0-9a-f]{32}$/;
+
 /**
- * `account list|get|create|disable|token-issue|token-revoke`, lock-first like
+ * Whether a socket reply answers exactly this `enroll` or `recover` request:
+ * a DTO the operation releases (`isReleasedAccountProviderResult`) that is
+ * exactly `{ accountId, revision }`, with the requested account and a revision
+ * of 32 lowercase hex digits, for an input the operation accepts
+ * (`isAccountProviderInput`) and, when one was sent, a key in the runner's
+ * grammar. Nothing of the input (email, name, password, factors) is ever in
+ * an answer. Any other 200 reply is an unknown outcome: never printed, never
+ * retried, never run offline.
+ */
+function answersProviderRequest(operation: AccountProviderOperationId, input: Record<string, unknown>, key: string | undefined, value: unknown): boolean {
+  if (!isReleasedAccountProviderResult(operation, value) || !isAccountProviderInput(operation, input)) return false;
+  if (key !== undefined && !IDEMPOTENCY_KEY_TEXT.test(key)) return false;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const fields = Reflect.ownKeys(value);
+  if (fields.length !== 2 || !fields.includes("accountId") || !fields.includes("revision")) return false;
+  const answer = value as Record<string, unknown>;
+  return answer.accountId === input.accountId && typeof answer.revision === "string" && PROVIDER_REVISION_TEXT.test(answer.revision);
+}
+
+/** Trusted seams of `runAccountCommand`; never parsed from user input. */
+export interface AccountCommandDependencies {
+  /** Standard input of `--input-stdin` (default: the process's). */
+  input?: Readable & { isTTY?: boolean };
+  /** The offline provider administration's composition seams, as `auth provider` has them. */
+  provider?: AccountProviderSeams;
+}
+
+/**
+ * The full input of `enroll` or `recover`, read before the lock. The flags
+ * were validated by the parser; the account ID and the key's header framing
+ * are checked here before anything is read; the protected input is then read
+ * once (`readAccountProviderInput`) and must be an input the operation
+ * accepts. Every refusal is `not_started` and names a reason only: no value,
+ * path or lower error is ever echoed.
+ */
+async function accountProviderInput(command: AccountCommand & { operation: AccountProviderOperationId }, stdin?: Readable & { isTTY?: boolean }): Promise<Record<string, unknown>> {
+  const accountId = command.input.accountId;
+  if (!isAccountIdText(accountId)) throw notSubmitted("invalid_request", "invalid_account_id");
+  if (command.idempotencyKey !== undefined && !/^[\x21-\x7e]*$/.test(command.idempotencyKey)) throw notSubmitted("invalid_request", "invalid_idempotency_key");
+  let input: Record<string, unknown>;
+  try { input = await readAccountProviderInput(accountId, command.source!, stdin); }
+  catch (error) { throw notSubmitted("invalid_request", error instanceof AccountProviderInputError ? error.reason : "input_unreadable"); }
+  if (!isAccountProviderInput(command.operation, input)) throw notSubmitted("invalid_request", "invalid_input");
+  return input;
+}
+
+/**
+ * `account list|get|create|disable|token-issue|token-revoke|enroll|recover`, lock-first like
  * `projects` and `knowledge threads create`: the private socket while a
  * controller owns the lock, otherwise the offline store under the held lock.
  * No credential is read, accepted or sent. A socket reply is accepted only as
@@ -645,11 +811,28 @@ function answersTokenRequest(operation: TokenMutationId, input: Record<string, u
  * answer, never to standard error, and never retries. A failed write after a
  * committed issue is reported as committed without the token: issue again,
  * which replaces it. A keyed replay prints the receipt without the token.
+ *
+ * `enroll` and `recover` (D3-1d) read their JSON object once, from standard
+ * input that is not a terminal or from a private file, after the arguments
+ * and before the lock; no secret is ever an argument, an output or part of an
+ * error. The socket answer must be exactly `answersProviderRequest`'s.
+ * Offline, the provider administration of `auth provider` serves the runner
+ * under the held lock (`runOfflineProviderMutation`), and the answer is
+ * written only after it was disposed and the store closed.
  */
-export async function runAccountCommand(args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
+export async function runAccountCommand(args: string[], output: ThreadsCreateOutput, socketTimeoutMs = 15_000,
+  dependencies: AccountCommandDependencies = {}): Promise<void> {
   const command = parseAccountCommand(args);
   const paths = resolveAppPaths(command.dataDir, command.stateDir);
-  const { operation, input } = command;
+  const { operation } = command;
+  if (operation === "account.enroll" || operation === "account.recover") {
+    const key = command.idempotencyKey;
+    const input = await accountProviderInput({ ...command, operation }, dependencies.input);
+    const success: Validator = value => answersProviderRequest(operation, input, key, value);
+    await runLockFirstMutation({ operation, input, key, success, provider: dependencies.provider ?? {} }, paths, output, socketTimeoutMs);
+    return;
+  }
+  const { input } = command;
   if (operation === "account.token_issue" || operation === "account.token_revoke") {
     const key = command.idempotencyKey;
     const success: Validator = value => answersTokenRequest(operation, input, key, value);

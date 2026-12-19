@@ -3,7 +3,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, JSONRPCRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
-import { ACCOUNT_LIST_LIMIT, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError } from "@/shared/contracts/operations";
+import {
+  ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
+} from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
@@ -37,6 +39,16 @@ const REVISION_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^(?:0
 const PROJECT_ROLE_SCHEMA = Object.freeze({ type: "string" as const, enum: projectRoles });
 const ROLES_NOTE = "Listed for full authority only. Roles are held by better-auth accounts; in open and token mode a valid call answers unavailable/accounts_not_enabled, after the usual input and key refusals.";
 /**
+ * A password of `account_enroll` and `account_recover`. The operation's parse
+ * counts 12 to 256 UTF-16 code units and never trims; JSON Schema lengths
+ * count code points, so only bounds that every accepted password meets are
+ * advertised (256 units are at most 256 code points; 12 units at least 1).
+ */
+const PASSWORD_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1, maxLength: ACCOUNT_PASSWORD_MAX_LENGTH });
+/** Email and name are trimmed before their bound, so only a nonempty string is advertised. */
+const PROVIDER_TEXT_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1 });
+const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an error or a retained record. The answer, and a replay under the same idempotencyKey while it is retained, is the receipt { accountId, revision } alone; revision names this change in the audit history. Without a configured provider a valid call answers unavailable/provider_unavailable. ${ACCOUNTS_NOTE}`;
+/**
  * Explicit descriptors, sorted by operation ID and checked against
  * registry.idsOn("mcp") in conformance. The schema only advertises the input;
  * the registered operation's parse is the one validation on every transport.
@@ -63,6 +75,15 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
       properties: Object.freeze({ accountId: ACCOUNT_ID_SCHEMA, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA }) }),
   }),
   Object.freeze({
+    name: "account_enroll", operation: "account.enroll", fullAuthorityOnly: true as const,
+    description: `Enroll an active human account with the provider: email (trimmed, lowercased, local@domain), name (trimmed) and password. Email and name: 1 to ${ACCOUNT_PROVIDER_TEXT_LENGTH} UTF-16 code units after trimming, without control characters. password: ${ACCOUNT_PASSWORD_MIN_LENGTH} to ${ACCOUNT_PASSWORD_MAX_LENGTH} UTF-16 code units, kept exactly as given. Factor enrollment stays with the provider's own sign-in ceremonies. Requires installation accounts:manage and a fresh login; humans only. ${PROVIDER_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId", "email", "name", "password"]),
+      properties: Object.freeze({
+        accountId: ACCOUNT_ID_SCHEMA, email: PROVIDER_TEXT_SCHEMA, name: PROVIDER_TEXT_SCHEMA, password: PASSWORD_SCHEMA,
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA,
+      }) }),
+  }),
+  Object.freeze({
     name: "account_get", operation: "account.get", fullAuthorityOnly: true as const,
     description: `Read one account with its bounded token metadata and every role it holds. Requires installation accounts:manage; humans only. ${ACCOUNTS_NOTE}`,
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId"]),
@@ -75,6 +96,16 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
       limit: Object.freeze({ type: "integer" as const, minimum: 1, maximum: ACCOUNT_LIST_LIMIT }),
       cursor: ACCOUNT_ID_SCHEMA,
     }) }),
+  }),
+  Object.freeze({
+    name: "account_recover", operation: "account.recover", fullAuthorityOnly: true as const,
+    description: `Give an enrolled human account a new password (${ACCOUNT_PASSWORD_MIN_LENGTH} to ${ACCOUNT_PASSWORD_MAX_LENGTH} UTF-16 code units, kept exactly as given) and end all of its sessions. factors: "preserve" (the default when absent) keeps its TOTP and passkey bindings, "reset" removes them; absent and "preserve" are different requests under one idempotencyKey. It does not re-enable a disabled account. Requires installation accounts:manage and a fresh login; humans only, a human may recover its own account. ${PROVIDER_NOTE}`,
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["accountId", "newPassword"]),
+      properties: Object.freeze({
+        accountId: ACCOUNT_ID_SCHEMA, newPassword: PASSWORD_SCHEMA,
+        factors: Object.freeze({ type: "string" as const, enum: Object.freeze(["preserve", "reset"]) }),
+        [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA,
+      }) }),
   }),
   Object.freeze({
     name: "account_token_issue", operation: "account.token_issue", fullAuthorityOnly: true as const,

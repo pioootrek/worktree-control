@@ -6,8 +6,12 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
+import { buildOfflineOperationsRuntime } from "@/server/bootstrap/offline-operations-runtime";
+import { acquireControllerLock, type ControllerLock } from "@/server/controller-lock";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { AuthenticationService } from "@/server/modules/authentication";
+import type { AccountProviderPort } from "@/server/modules/operations";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { createControllerServer } from "@/server/http-server";
@@ -24,6 +28,26 @@ let peers = 1;
 const humanId = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 const password = "production-finite-password-123";
 const email = "human@fixture.invalid";
+/**
+ * The trusted local operator's `account.enroll` or `account.recover` (D3-1d)
+ * as `account enroll|recover` runs it under the held controller lock: the offline operations runtime over
+ * `accountProviderPort()` of the provider lifetime under test, its offline
+ * mint, then the shared runner. The result is the runner's own.
+ */
+async function operator(lifetime: { store: SqliteStateStore; administration: { accountProviderPort(): AccountProviderPort }; activeMode: string },
+  lock: ControllerLock, operation: "account.enroll" | "account.recover", input: Record<string, unknown>) {
+  const runtime = buildOfflineOperationsRuntime({ store: lifetime.store, controllerLock: lock, activeMode: lifetime.activeMode, now: Date.now,
+    logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
+    eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+    accountProvider: lifetime.administration.accountProviderPort() });
+  if (!runtime.supported) throw new Error("The operator needs a supported authentication mode.");
+  const minted = await runtime.mintOffline({});
+  if (!minted.ok) throw new Error(`Offline mint refused: ${JSON.stringify(minted.error)}`);
+  const registered = runtime.registry.get(operation);
+  if (registered?.kind !== "mutation") throw new Error(`${operation} is not a registered mutation.`);
+  return runtime.runner.run(registered, minted.context, input);
+}
 async function fixture(enrolled = true) {
   const root = mkdtempSync(join(tmpdir(), "rbac-production-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   let store = new SqliteStateStore(join(root, "state.sqlite3"));
@@ -36,7 +60,7 @@ async function fixture(enrolled = true) {
   let composition = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
   const execute = (action: string, input?: unknown) => composition.execute({ command: "auth-provider", action, ...(input ? { input } : {}) });
   await execute("configure", { module: entry, origin: "https://controller.test", signingSecret: { kind: "generate" } });
-  if (enrolled) await composition.execute({ command: "auth-provider", action: "enroll", principalId: humanId, input: { email, name: "Human", password } });
+  // better-auth is selected with nothing enrolled; the human's sign-in comes from account.enroll after the restart (D3-1d).
   const select = authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} });
   if (!enrolled) {
     closes.push(async () => { await composition.dispose(); await store.closeAfterDrain(); });
@@ -59,6 +83,13 @@ async function fixture(enrolled = true) {
     mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
     identity: composition.identity, authentication, publicOrigin: "https://controller.test", browserAuthentication, admission: store.admission });
   closes.push(async () => { await server.close(); await composition.dispose(); await store.closeAfterDrain(); });
+  // The operator enrolls the human on this better-auth lifetime: account.enroll through the runner over its
+  // accountProviderPort(), with the same load the controller's readiness and browser authentication use.
+  const lock = acquireControllerLock(join(root, "controller.lock"));
+  try {
+    expect(await operator({ store, administration: composition, activeMode: authentication.mode() }, lock, "account.enroll",
+      { accountId: humanId, email, name: "Human", password })).toMatchObject({ ok: true, value: { accountId: humanId, revision: expect.stringMatching(/^[0-9a-f]{32}$/) } });
+  } finally { lock.release(); }
   const cookie = new Map<string, string>(), peer = `198.18.10.${peers++}`;
   const call = async (path: string, body?: unknown, headers: Record<string, string> = {}, method = body === undefined ? "GET" : "POST") => {
     const incoming = Object.assign(new PassThrough(), { url: path, method, headers: { host: "controller.test", origin: "https://controller.test", "content-type": "application/json",

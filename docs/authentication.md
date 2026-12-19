@@ -16,7 +16,8 @@ first. Implementation history and internal contracts are kept in the
 
 Sections marked **integration branch** describe the unreleased authorization
 changes. On that branch, use [account administration](#manage-accounts-integration-branch)
-for people and agents, [agent tokens](#manage-agent-tokens-integration-branch)
+for people and agents, [enrollment and recovery](#enroll-or-recover-a-human-account-integration-branch)
+for human sign-in, [agent tokens](#manage-agent-tokens-integration-branch)
 for agent sign-in and [role administration](#manage-roles-integration-branch)
 for access. The [upgrade](#owner-accounts-at-upgrade) converts old
 owners to human accounts. The release candidate's instructions for owner
@@ -439,9 +440,9 @@ its ability to serve production accounts even when the account list is empty.
    `worktree-control auth status` reports `activeMode: better-auth`.
 2. Run `worktree-control account create human` and save the returned
    `account.accountId`.
-3. Use that ID with `worktree-control auth provider enroll --principal-id ID --input-file /private/enroll.json`.
-   Keep the private enrollment file outside the repository and delete it
-   after use. Sign in at the configured origin.
+3. [Enroll the human](#enroll-or-recover-a-human-account-integration-branch)
+   with `worktree-control account enroll ID --input-file /private/enroll.json`.
+   Sign in at the configured origin.
 
 Enrollment enables sign-in. A fresh installation has **no administrator**.
 The local operator can [appoint the first administrator](#manage-roles-integration-branch)
@@ -510,10 +511,101 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-The MCP installation sees `account_list`, `account_get`, `account_create`
-and `account_disable` in those modes and gets the same refusal. In
-`better-auth`, MCP accepts agents only. Agents cannot see or call the
-account tools. The worker listener has no account routes.
+On `/mcp/operations` in those modes, the installation sees 18 tools.
+All eight account tools return the same refusal. They are `account_list`,
+`account_get`, `account_create`, `account_disable`, `account_enroll`,
+`account_recover`, `account_token_issue` and `account_token_revoke`.
+In `better-auth`, MCP accepts agents only. Agents see five tools and
+cannot see or call the account tools. The worker listener has no account
+routes.
+
+## Enroll or recover a human account (integration branch)
+
+In `better-auth`, open **Accounts** and select an active human account.
+You need `accounts:manage` and a fresh login.
+
+- If the account has no enrollment history, choose **Set up sign-in**.
+  Enter the person's email address, name and initial password.
+- If the account has an active enrollment, choose **Set a new password**.
+  Keep the existing sign-in factors unless the person lost access to them.
+  To remove them, choose **Remove them** and type the account ID to confirm.
+- If the sign-in was revoked, neither action is available.
+
+Enter the password twice. Give it to the person through a secure channel.
+Neither action grants roles or starts a session. If the answer is lost,
+**Retry the same request** uses the original input and key while the
+dialog remains open. Editing the password or closing and reopening the
+dialog starts a new request.
+
+The local operator can do both without an existing administrator. Check
+the account ID and enrollment with `worktree-control account get ID`.
+If you just switched a running controller to `better-auth`, restart it
+before submitting the request. A stopped controller uses the saved mode.
+
+```bash
+worktree-control account enroll ID --input-file /private/enroll.json
+worktree-control account recover ID --input-file /private/recover.json
+```
+
+Choose the command for the account's current state. Supply one UTF-8 JSON
+object of at most 8 KiB. Put the account ID only on the command line.
+Keep passwords out of command arguments and shell history.
+
+- With `--input-file`, use an absolute path outside Git working trees.
+  You must own the file and its parent directory. Make both private
+  (for example, file mode `0600` and directory mode `0700`). Avoid links
+  anywhere in the path. Delete the file after use.
+- With `--input-stdin`, pipe the object from a trusted source within ten
+  seconds. The CLI refuses input from an interactive terminal.
+
+| Action | JSON fields |
+| --- | --- |
+| Enroll | `email`, `name` and `password` |
+| Recover | `newPassword` and optionally `factors` |
+
+Use a password of 12 to 256 UTF-16 code units. Recovery ends all sessions
+for that account. It keeps existing factors by default. Choose
+`"factors": "reset"` only when you intend to remove the account's TOTP and
+passkey bindings. The person can enroll new factors after signing in.
+If you recover your own account, the change ends your session before
+the controller can send the receipt. An HTTP 401 with `effect: "committed"`
+means the change was saved. Sign in again with the new password.
+
+If you lose the answer and then see the sign-in screen, the session
+ending alone cannot tell you whether the change succeeded. Try the new
+password first, then the old one if needed. Check the account before
+requesting another reset. Leaving the page clears the password fields
+and closes the dialog. Returning with **Back** never resubmits the change.
+
+If the last administrator loses access, the operator can recover that
+account while it is active. A disabled account stays disabled. In that
+case, create and enroll another human and [grant the administrator
+role](#manage-roles-integration-branch).
+
+A successful request returns `accountId` and `revision`. The revision
+identifies that change in the audit history. A later password change can
+supersede it. With a running controller you can supply
+`--idempotency-key KEY`. If the answer is lost, retry with the same
+identity, key and input. For example, if you omitted `factors`, leave it
+out again. Adding `"factors": "preserve"` changes the request and causes
+a key conflict even though it selects the default. An authorized retry
+returns the receipt while the result is retained. If the original request
+never arrived or the record expired (24 hours after its last write), a
+retry can perform the change. Recovery can replace a newer password, end
+newer sessions and, with `"factors": "reset"`, remove factors added since
+the first attempt.
+
+Offline commands refuse keys. If cleanup fails, the CLI reports
+`disposal_unconfirmed` and keeps the locks for operator recovery.
+`committed: true` confirms the change. An effect of `unknown` or
+`cleanup_unconfirmed` means the password may have changed. Once the
+operator has restored access, check enrollment and try signing in before
+requesting another reset.
+
+The HTTP operations are `POST /api/operations/account.enroll` and
+`POST /api/operations/account.recover`. Include `accountId` alongside the
+JSON fields. The MCP tools `account_enroll` and `account_recover` follow
+the [account tool restrictions](#use-http-and-mcp). Agents cannot use them.
 
 ## Manage agent tokens (integration branch)
 
@@ -723,7 +815,8 @@ Update scripts when moving from the release candidate to the integration branch.
 
 | Former entry point | Action on the integration branch |
 | --- | --- |
-| `auth provider owner create` and `auth provider human create`, `list` or `disable` | Use the shared `account` commands. Provider maintenance still handles enrollment and recovery for active humans. |
+| `auth provider owner create` and `auth provider human create`, `list` or `disable` | Use the shared `account` commands. |
+| `auth provider enroll` and `auth provider recover` | Use [`account enroll` or `account recover`](#enroll-or-recover-a-human-account-integration-branch) in `better-auth`. Only `status` and `configure` remain under `auth provider`. |
 | `identity bootstrap-owner`, `recover-owner`, `renew-owner`, `/api/identity/bootstrap` and the private `identity-admin` socket command | Remove these calls. There is no owner session to issue or renew. |
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
@@ -1200,8 +1293,9 @@ upgrade again.
 
 ### Operation idempotency records and their key (integration branch)
 
-Schema step 53 introduced `operation_idempotency`. The new operations runner
-uses it for `knowledge.create_thread`. The legacy Knowledge write has its own
+Schema step 53 introduced `operation_idempotency`. The operations runner
+uses it for keyed writes including `knowledge.create_thread`, `account.enroll`
+and `account.recover`. The legacy Knowledge write has its own
 records. Retry on the original surface with the original identity and key.
 
 - **The key file.** At each start the controller loads, or on first start
@@ -1214,6 +1308,11 @@ records. Retry on the original surface with the original identity and key.
 - **Backups.** A backup holds the database image, the attachments and the
   manifest only; the key file is not in it. A restore into the same data
   directory keeps the key that is there.
+- **Password changes.** Protect the key separately from database copies.
+  A full directory snapshot can contain both. Someone with the key, a
+  retained request fingerprint and the other input fields can check password
+  guesses much faster than the sign-in provider does. The 24-hour retry
+  limit does not remove fingerprints from earlier backups or snapshots.
 - **A lost or replaced key.** Deleting or replacing the file deletes no record.
   At the next start every record written under the old key becomes
   `unknown`, and a retry of such a key answers `idempotency_conflict` or
@@ -2173,6 +2272,10 @@ automatic fallback.
 
 ### Protected factor-loss recovery (P3a)
 
+This section covers the `0.2.0` release candidate. On the integration
+branch, use [account recovery](#enroll-or-recover-a-human-account-integration-branch)
+instead. The accepted commands, callers and results have changed.
+
 The protected CLI `auth provider recover --principal-id <id>` accepts a private
 JSON input file or stdin containing `newPassword` and optional `factors`.
 Omit `factors`, or choose `"preserve"`, to retain selected protection. Choose
@@ -2320,8 +2423,18 @@ A crash during recovery remains fenced; repeating explicit recovery can only
 quarantine again. The journal and restore-request history are never deleted or
 reclassified. Raw rollback after a successful receipt is fenced again.
 
-In token mode, issue a fresh token through the protected existing command. For
-accounts, restore the separate private provider configuration and use P3a
+**On the integration branch**, finish the explicit upgrade before restoring
+account access. Verify the separate provider configuration and select
+`better-auth`. The operator can [enroll or recover an active human
+account](#enroll-or-recover-a-human-account-integration-branch) even when
+nobody can sign in. Check the restored account's enrollment first. A backup
+can predate the original enrollment. Review roles before granting access
+again and [issue fresh agent tokens](#manage-agent-tokens-integration-branch)
+only for accounts that still need them.
+
+**On the release candidate**, in token mode, issue a fresh token through
+the protected existing command. For accounts, restore the separate private
+provider configuration and use P3a
 `auth provider recover` with a private new-password input for the existing active
 owner or chosen human. Reissue machine credentials and regrant access explicitly.
 Ordinary P3a password recovery still preserves selected factors by default.
@@ -2423,8 +2536,10 @@ Agent token administration requires `better-auth`.
 
 For account mode, restore the provider configuration. The local operator
 can [appoint an administrator](#appoint-an-installation-administrator)
-and use [provider recovery](#protected-operator-workflow) for each returning
-human. Each person must enroll a second factor again. For each returning
+and [restore sign-in](#enroll-or-recover-a-human-account-integration-branch)
+for each returning human. Check the enrollment state before choosing
+`account enroll` or `account recover`. Each person must enroll a second
+factor again. For each returning
 agent, [issue a new token](#manage-agent-tokens-integration-branch).
 The token alone gives no access to projects. Review and
 [grant the required roles](#manage-roles-integration-branch) separately.

@@ -134,6 +134,38 @@ describe("CLI help and version", () => {
     expect(described).not.toMatch(/runtime-credential|no sponsor/);
   });
 
+  it("describes account enroll and recover with protected input only and names the provider forms only as removed, each refused by the parser", () => {
+    const lines = CLI_HELP.split("\n");
+    const start = lines.findIndex((text) => text.startsWith("  account "));
+    const account = lines.slice(start, lines.findIndex((text) => text.startsWith("  role "))).join(" ");
+    for (const text of ["enroll|recover ACCOUNT_ID (--input-stdin | --input-file ABSOLUTE_PATH) [--idempotency-key KEY]", "never arguments or a terminal",
+      "enroll {email, name, password}", "recover {newPassword, factors?:", "preserve|reset", "no accountId", "prints {accountId, revision}",
+      "password 12 to 256 UTF-16 code units (never trimmed)"]) {
+      expect(account).toContain(text);
+    }
+    // The length is counted the way the operation's input parse counts it, never as characters or bytes.
+    expect(account).not.toMatch(/256 (characters|bytes)/);
+    // Parsed forms only: a help-listed verb that the parser refuses would be a broken promise.
+    expect(parseAccountCommand(["enroll", "a", "--input-stdin"])).toEqual({ operation: "account.enroll", input: { accountId: "a" }, source: { kind: "stdin" } });
+    expect(parseAccountCommand(["recover", "a", "--input-file", "/p", "--idempotency-key", "k"]))
+      .toEqual({ operation: "account.recover", input: { accountId: "a" }, source: { kind: "file", path: "/p" }, idempotencyKey: "k" });
+    for (const secret of ["--password", "--new-password", "--email", "--name", "--factors"]) {
+      expect(() => parseAccountCommand(["enroll", "a", "--input-stdin", secret, "x"]), secret).toThrow(/^Usage: account list/);
+    }
+    const usage = (() => { try { parseAccountCommand([]); } catch (error) { return (error as Error).message; } return ""; })();
+    expect(usage).toContain("account enroll|recover ACCOUNT_ID (--input-stdin | --input-file PATH) [--idempotency-key KEY]");
+    // The provider line offers only status and configure; enroll and recover appear only in the removed list.
+    const provider = lines.slice(lines.findIndex((text) => text.startsWith("    provider ")), lines.findIndex((text) => text.startsWith("  session describe "))).join(" ");
+    expect(provider).toContain("status [--principal-id ID], configure");
+    expect(provider).not.toMatch(/\benroll\b|\brecover\b/);
+    const removed = CLI_HELP.slice(CLI_HELP.indexOf("Provider enrollment and recovery commands are removed:"));
+    expect(removed).toContain("auth provider enroll and recover --principal-id");
+    expect(removed).toContain("use account enroll and account recover (better-auth mode)");
+    for (const action of ["enroll", "recover"]) {
+      expect(() => parseProviderArguments(["provider", action, "--principal-id", "p", "--input-stdin"]), action).toThrow();
+    }
+  });
+
   it("names exactly the remote-verification actions the CLI parses", async () => {
     const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
     const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);

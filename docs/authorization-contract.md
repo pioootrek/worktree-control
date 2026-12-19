@@ -7,11 +7,12 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains sixteen operations.
+**Unreleased breaking change.** The registry contains eighteen operations.
 The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
 four [account operations](#account-administration-d3-1a), five
-[role operations](#role-administration-d3-1b) and two
-[agent token operations](#agent-tokens-d3-1c).
+[role operations](#role-administration-d3-1b), two
+[agent token operations](#agent-tokens-d3-1c) and two operations for
+[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d).
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -810,7 +811,7 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
 
-The adapter declares sixteen descriptors. A test compares them one to one
+The adapter declares eighteen descriptors. A test compares them one to one
 with the registry's MCP operation IDs. Agents in account mode see the four
 reads and the Knowledge write. Calling a hidden account or role tool gives
 the same answer as calling an unknown tool. Each operation parses its own arguments.
@@ -1421,9 +1422,9 @@ staged a value, and the work never runs again. A delivery combined with
 
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
 adapter (API and unix) calls it with the direct shape and the MCP adapter with
-the buffered shape. The mounted mutations are
-[`knowledge.create_thread`](#knowledge-thread-write-d2b-2),
-`account.create` and `account.disable`. `run()` keeps its behaviour and still returns a mutation's
+the buffered shape. Mounted mutations cover
+[`knowledge.create_thread`](#knowledge-thread-write-d2b-2), accounts,
+roles, agent tokens and provider credentials. `run()` still returns a mutation's
 value or error without writing anything; it reads `signal` and
 `idempotencyKey` once, before planning, and uses that one snapshot throughout. An error can disclose project state
 (`not_found` against `forbidden`, `project_archived`, `request_in_progress`) or
@@ -1431,7 +1432,9 @@ tell a client whether to repeat a write. A transport therefore writes the
 success and every refusal of a mutation only through this entry point.
 
 **Scope.** It accepts a mutation with an `admitted` effect and no `acquire`,
-with or without `transitions` and `secret`. An operation with `acquire` or an
+with or without `transitions` and `secret`. It also accepts the declared
+[`provider` effect](#human-enrollment-and-recovery-d3-1d) without `acquire`.
+An operation with `acquire` or an
 `idle` effect is `internal`/`invalid_operation` before any reservation, parse
 or handler call (see [Obligations of later slices](#obligations-of-later-slices)).
 A read or query passed to `mutationRelease` is `internal`/`invalid_operation`,
@@ -2200,6 +2203,69 @@ The receipt says nothing about current validity. A caller that lost the
 secret must request a new issue. Replacing or revoking a token invalidates
 its existing authority as well as future authentication with that token.
 
+### Human enrollment and recovery (D3-1d)
+
+In `better-auth`, the local operator or a freshly signed-in human with
+installation `accounts:manage` can enroll or recover an active human.
+The [account commands](authentication.md#enroll-or-recover-a-human-account-integration-branch)
+use the private socket or the offline controller lock. HTTP uses the shared
+operations endpoint. The worker listener serves neither operation. The
+MCP tools follow the same full-authority restriction as `account_create`.
+Agents cannot discover or call them. In `open` and `token`, valid requests
+return `accounts_not_enabled`.
+
+| Operation | Input | Preconditions |
+| --- | --- | --- |
+| `account.enroll` | `accountId`, `email`, `name`, `password` | No provider mapping history, including revoked mappings |
+| `account.recover` | `accountId`, `newPassword`, optional `factors` | The same active subject mapping throughout the change |
+
+Email and name each take 1 to 1024 UTF-16 code units after trimming.
+Email is lowercased. Passwords take 12 to 256 UTF-16 code units without
+trimming. Recovery ends all sessions of the target and preserves factors
+unless `factors` is explicitly `reset`. It cannot enable a disabled account.
+Neither operation grants roles or issues a session. Password change and
+factor ceremonies remain on the specialized provider routes.
+
+The provider must advertise `localAdministration: "v1"` to handle either
+operation. The controller checks that capability before borrowing the
+connection for the change. Explicit factor reset also requires
+`localFactorReset: "v1"`.
+
+The runner suspends core admission while the provider borrows the same
+connection exclusively. The provider hashes the password before opening a
+transaction. The following steps keep credential changes and authorization
+on that connection.
+
+1. After hashing, check the target and configuration. Within the borrow,
+   run the controller's synchronous decision again, including fresh login,
+   current permissions, cancellation and release policy. At the declared
+   commit point a keyed attempt becomes `started` **outside** the provider
+   transaction. A refusal before this point releases the reservation
+   before delivery under a fresh guard.
+2. At transaction entry check authorization again before the first write.
+   Commit the credential, mapping or session and factor changes and the
+   audit together. Verify the resulting mapping and configuration before
+   commit. A caller recovering their own account loses their session as
+   part of the change.
+3. Finish the attempt even if the caller disconnects. After the borrow,
+   revalidate the caller before releasing the answer. Losing the session
+   can produce a refusal with effect `committed`. A failure after the
+   declared point without a confirmed result leaves an unknown outcome.
+
+The response and retained receipt both contain exactly `accountId` and
+`revision`. Each change gets a random 32-character lowercase hexadecimal
+revision recorded in the audit with the trusted author and authentication
+method. An authorized replay identifies the original change even if the
+password has since changed. Neither the receipt nor the request fingerprint
+stores the password, email, name or provider subject in plain text.
+
+The fingerprint covers the whole request, including the password. Its
+confidentiality depends on keeping the fingerprint key separate from
+exported records. Anyone who obtains both the key and a record and knows
+the other input fields can check password guesses without paying the cost
+of the provider's password hash. Expiry ends replay eligibility. It cannot
+erase records already copied into a snapshot.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -2218,6 +2284,8 @@ Decision N. The operation definition fixes the commit point through
   handler settled.
   - For an `admitted` effect, `commit()` is synchronous and runs in the same
     admitted phase as the effect's final decision.
+  - For a `provider` effect, `commit()` is synchronous inside the active
+    exclusive borrow. The transaction has to start after this decision.
   - For an `idle` effect, `commit()` always re-enters admission and takes a
     fresh decision: revalidated authority, current grants, unchanged
     resolution, request not aborted. Only then does it cross. On a denial it
@@ -2892,25 +2960,30 @@ A source file cannot hide an import behind a helper under `tests/`: that
 helper is itself scanned. Negative controls cover direct module and contract
 imports under `tests/`, and a `src/` importer of such a helper.
 
-The approved importers of the module and shared contract are
-`src/server/bootstrap/operations-runtime.ts` (store-owner composition) and
-`src/server/transports/operations-http.ts` (the public wire classifier, error
-serializer and runtime types), plus the mounted
-`src/server/transports/operations-mcp.ts` request adapter. A separate import guard
-permits only `src/server/mcp-http-server.ts` to import that adapter, owning its
-mount, shared Origin policy and shutdown drain. The exact provider proof importer
-`packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts`
-reuses the listener driver and conformance assertions under real production
-bootstrap. It is test-only and mounts no additional operation. The adapter receives the built runtime as a
-value and creates no boundary. Approved entries must exist and really import
-the module or contract. Missing and stale entries fail, with negative controls.
-The offline bootstrap and `src/cli/session-describe.ts` are also approved
-module/contract importers. The CLI test is an explicitly approved test consumer
-of the credential and provider fixtures. A second exact-importer guard permits
-only controller start and the offline composition to import the shared
-composition. A third permits only `src/cli/session-describe.ts` to import the
-offline composition. It still rejects imports from inside the operations module and
-computed composition imports in allowlisted production files.
+`APPROVED_IMPORTERS` in the [guard test](../src/server/modules/operations/unmounted.test.ts)
+names each permitted importer of the module or shared contract and gives
+its reason. Missing files and stale entries fail. For the D3-1a through
+D3-1d entries in `NARROW_IMPORTERS`, the guard also checks the exact files
+that each direct import may reach. For example, the browser account client
+can import only the shared contract from this set. It cannot import Node
+builtins or server or CLI code. The provider lifetime can use the operations
+index and shared contract. The CLI credential input parser uses the index
+for the operation ID type.
+
+Separate guards limit where the application can mount the runtime.
+
+- Only `src/server/mcp-http-server.ts` may import the MCP request adapter
+  in production. It owns the mount, shared Origin policy and shutdown drain.
+  The adapter receives the built runtime.
+- Controller startup and the offline composition import the shared
+  composition. The CLI provider proof also builds it in
+  `cli-provider-fixture.ts` for the private socket. Outside test files,
+  only `runtime-reader-fixture.ts` may import that fixture. Only tests
+  may import the latter. These fixture checks follow imports through
+  test files reachable from production.
+- Only `src/cli/session-describe.ts` may import the offline composition
+  in production. The guard checks the operations module itself and
+  rejects computed composition imports in allowlisted production files.
 
 Within the inventory, the guard does three things:
 

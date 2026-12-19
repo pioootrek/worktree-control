@@ -57,12 +57,12 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
  * imports the module. Each entry covers both the module and the contract, so
- * the narrower D3-1a, D3-1b and D3-1c entries are also held to {@link NARROW_IMPORTERS}.
+ * the narrower D3-1a to D3-1d entries are also held to {@link NARROW_IMPORTERS}.
  */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
   "src/cli/session-describe.ts": "mounts the one offline CLI read and validates private socket DTOs and public failures",
-  "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts": "runs cookie listener proofs through production bootstrap and reuses the mounted boundary driver and exact conformance assertions",
+  "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts": "runs cookie listener proofs through production bootstrap and reuses the mounted boundary driver and exact conformance assertions; since D3-1d it also types the account provider port it reads from the composition",
   "src/server/bootstrap/operations-runtime.ts": "composes the runtime from the store owner's read ports and controller policies",
   "src/server/bootstrap/offline-operations-runtime.ts": "binds the real offline owner lock; offline CLI session describe uses the real owner lock",
   "src/server/bootstrap/operation-retention.ts": "composes the controller's SQLite idempotency store and fingerprint key once per database owner (D1b)",
@@ -80,25 +80,48 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/infrastructure/sqlite/role-administration-queries.test.ts": "D3-1b pins the role administration port's role and scope rules against the shared contract's role definitions; not a production importer",
   "src/cli/help.test.ts": "D3-1b checks that CLI help names every role a project grant accepts, read from the shared contract's projectRoles; not a production importer",
   "src/server/installation-token-transports.test.ts": "D3-1c (OPEN-19) shows that the shared better-auth AgentTokenVerifier, from the module's public index, accepts the account token that token mode refuses; not a production importer",
+  "src/server/bootstrap/authentication-provider-lifetime.ts": "D3-1d provider lifetime implements the account provider port: checks the target and raises operation errors through the module's public index and takes enroll and recover input typed by the shared contract",
+  "src/cli/account-provider-input.ts": "D3-1d parser of the mounted account enroll and recover CLI verbs, a helper of session-describe.ts; names their operation IDs by the module's public AccountProviderOperationId type only",
+  "src/server/bootstrap/account-provider-port.test.ts": "D3-1d checks the provider lifetime's account port with the module's OperationError and provider hooks and the contract's accountId; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts": "D3-1d CLI provider proof fixture reads socket failures by the shared contract's PublicOperationError type; test support, not a production importer",
+  "packages/auth-provider-better-auth-proof/test/cli-provider-administration.test.ts": "D3-1d CLI provider administration proof reads public failures by the shared contract's PublicOperationError type; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle.test.ts": "D3-1d CLI provider lifecycle proof calls the account port with provider hooks and checks its OperationError, the contract's accountId and public failures; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": "D3-1d production composition proof types the account provider port it reads from the offline composition; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": "D3-1d protected recovery proof reads account CLI refusals by the shared contract's PublicOperationError type; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": "D3-1d human account administration proof reads account enroll and recover refusals by the shared contract's PublicOperationError type; not a production importer",
 });
 /**
- * The D3-1a, D3-1b and D3-1c entries of {@link APPROVED_IMPORTERS}, each limited to exactly
- * the files listed here: the shared contract, for the provider proof the
- * test-only boundary driver, and for the token-mode transport test the
- * module's public index only. None may reach the module's implementation
- * (runner, operations, adapters), and the browser client may reach no server
- * or CLI path at all.
+ * The D3-1a to D3-1d entries of {@link APPROVED_IMPORTERS}, and the cookie
+ * proof since D3-1d, each limited to exactly the files listed here: the shared
+ * contract, for the provider proofs the test-only boundary driver, and for the
+ * token-mode transport test, the provider lifetime, the CLI provider input and
+ * the account provider proofs the module's public index. None may reach the
+ * module's implementation (runner, operations, adapters), and the browser
+ * client may reach no server or CLI path at all.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/server/modules/operations/index.ts"],
   "src/features/account-admin/account-admin-client.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/account-upgrade-acts.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/account-id-grammar.test.ts": ["src/shared/contracts/operations.ts"],
   "src/server/infrastructure/sqlite/role-administration-queries.test.ts": ["src/shared/contracts/operations.ts"],
   "src/cli/help.test.ts": ["src/shared/contracts/operations.ts"],
   "src/server/installation-token-transports.test.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/authentication-provider-lifetime.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/cli/account-provider-input.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/account-provider-port.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/cli-provider-administration.test.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": ["src/server/modules/operations/index.ts"],
+  "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": ["src/shared/contracts/operations.ts"],
 });
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
+/** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
+const CLI_PROVIDER_FIXTURE = "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts";
+const RUNTIME_READER_FIXTURE = "packages/auth-provider-better-auth-proof/test/runtime-reader-fixture.ts";
 
 interface Analysis { literals: string[]; dynamic: string[] }
 
@@ -334,7 +357,7 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.invalidImporters(APPROVED_IMPORTERS)).toEqual([]);
   }, 30_000);
 
-  it("keeps the D3-1a importers to their listed targets and the browser account client off server paths", () => {
+  it("keeps the narrow D3-1a to D3-1d importers to their listed targets and the browser account client off server paths", () => {
     for (const name of Object.keys(NARROW_IMPORTERS)) expect(Object.prototype.hasOwnProperty.call(APPROVED_IMPORTERS, name), name).toBe(true);
     expect(narrowViolations(repository, NARROW_IMPORTERS)).toEqual([]);
   }, 30_000);
@@ -413,12 +436,24 @@ describe("authorization contract stays unmounted", () => {
     }
   });
 
-  it("allows only controller start and the unmounted offline composition to import the composition", () => {
+  it("allows only controller start, the unmounted offline composition and the CLI provider proof fixture to import the composition", () => {
     const approved = { "src/cli/index.ts": "controller start constructs the one shared runtime",
-      "src/server/bootstrap/offline-operations-runtime.ts": "unmounted offline composition binds the real owner lock" };
+      "src/server/bootstrap/offline-operations-runtime.ts": "unmounted offline composition binds the real owner lock",
+      [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer" };
     const guard = createGuard(repository, true);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);
     expect(guard.invalidImporters(approved)).toEqual([]);
+  }, 30_000);
+
+  it("keeps the CLI provider proof fixture, an approved composition importer, out of production reach", () => {
+    // Apart from tests, only the runtime reader fixture imports it, and nothing
+    // but tests imports that one, so no production file reaches the
+    // composition or the contract through either.
+    const fixtureImporters = { [RUNTIME_READER_FIXTURE]: "runtime reader proof fixture starts its controllers from the CLI provider fixture; test support" };
+    const fixtureGuard = createGuard(repository, false, CLI_PROVIDER_FIXTURE);
+    expect(fixtureGuard.violations(ALLOWLIST, fixtureImporters)).toEqual([]);
+    expect(fixtureGuard.invalidImporters(fixtureImporters)).toEqual([]);
+    expect(createGuard(repository, false, RUNTIME_READER_FIXTURE).violations(ALLOWLIST)).toEqual([]);
   }, 30_000);
 
   it("allows exactly the session describe command to mount the offline composition", () => {

@@ -29,6 +29,25 @@ const maintainerEmail = "maintainer@fixture.invalid";
 const readerEmail = "reader@fixture.invalid";
 const operatorEmail = "operator@fixture.invalid";
 
+const fixturePasswords = [maintainerPassword, readerPassword, operatorPassword, recoveredPassword];
+const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
+
+/**
+ * One `account enroll|recover ACCOUNT_ID` of the built CLI (D3-1d), with the JSON object from protected input only
+ * (`args` names `--input-stdin` or `--input-file`). The answer is exactly the receipt `{accountId, revision}` of this
+ * account with a revision of 32 lowercase hex digits; no password is ever echoed.
+ */
+async function accountCredential(fixture: ControllerFixture, verb: "enroll" | "recover", accountId: string, args: string[], input?: unknown) {
+  const result = await fixture.cliResult(["account", verb, accountId, ...args], input);
+  // Checked before any message quotes the output.
+  for (const secret of fixturePasswords) expect(result.stdout + result.stderr, `account ${verb} never echoes its input`).not.toContain(secret);
+  expect(result.code, `account ${verb}`).toBe(0); expect(result.signal).toBeNull(); expect(result.stderr).toBe("");
+  const receipt = JSON.parse(result.stdout) as Record<string, unknown>;
+  expect(Reflect.ownKeys(receipt).sort()).toEqual(["accountId", "revision"]);
+  expect(receipt).toEqual({ accountId, revision: expect.stringMatching(PROVIDER_REVISION) });
+  return receipt as { accountId: string; revision: string };
+}
+
 interface RunningProcess { child: ChildProcess; output(): string }
 
 async function freePort(): Promise<number> {
@@ -222,16 +241,29 @@ describe("account GUI against the real controller over HTTPS", () => {
     expect(listed.items.map(({ accountId, kind, status }) => ({ accountId, kind, status })).sort((a, b) => a.accountId.localeCompare(b.accountId)))
       .toEqual([maintainerId, readerId, operatorId].sort((a, b) => a.localeCompare(b)).map(accountId => ({ accountId, kind: "human", status: "active" })));
     expect(listed.nextCursor).toBeNull();
-    const enrollment = join(directory, "enrollment.json");
-    for (const [id, email, password] of [[maintainerId, maintainerEmail, maintainerPassword], [readerId, readerEmail, readerPassword], [operatorId, operatorEmail, operatorPassword]] as const) {
-      await writeFile(enrollment, JSON.stringify({ email, name: email.split("@")[0], password }), { mode: 0o600 });
-      expect(await cli(["auth", "provider", "enroll", "--principal-id", id, "--input-file", enrollment])).toMatchObject({ enrolled: true });
-    }
-    // The retired provider access writers are unknown actions and write nothing (D3-1b, dispositions 11.29 to 11.34).
+    // The retired provider enrollment, recovery and access writers are unknown actions and write nothing
+    // (D3-1b, dispositions 11.29 to 11.34; D3-1d).
     const retired = (args: string[], input?: unknown) => fixture.cliResult(["auth", "provider", ...args], input).then(result => {
+      for (const secret of fixturePasswords) expect(result.stdout + result.stderr).not.toContain(secret);
       expect(result.code, args.join(" ")).toBe(1); expect(result.signal).toBeNull(); expect(result.stdout).toBe("");
       expect(JSON.parse(result.stderr)).toEqual({ code: "invalid_input", error: "Invalid protected provider administration input." });
     });
+    const enrollment = join(directory, "enrollment.json");
+    // With a valid private file and a valid stdin body, neither retired form enrolls or recovers the live better-auth human.
+    await writeFile(enrollment, JSON.stringify({ email: maintainerEmail, name: "maintainer", password: maintainerPassword }), { mode: 0o600 });
+    await retired(["enroll", "--principal-id", maintainerId, "--input-file", enrollment]);
+    await retired(["enroll", "--principal-id", maintainerId, "--input-stdin"], { email: maintainerEmail, name: "maintainer", password: maintainerPassword });
+    await retired(["recover", "--principal-id", maintainerId, "--input-stdin"], { newPassword: recoveredPassword });
+    expect((await cli(["account", "get", maintainerId])).account).toMatchObject({ status: "active", enrollment: "absent" });
+    // The live operator enrolls each human through account enroll ID --input-file: the account only as the argument.
+    const revisions = new Set<string>();
+    for (const [id, email, password] of [[maintainerId, maintainerEmail, maintainerPassword], [readerId, readerEmail, readerPassword], [operatorId, operatorEmail, operatorPassword]] as const) {
+      await writeFile(enrollment, JSON.stringify({ email, name: email.split("@")[0], password }), { mode: 0o600 });
+      revisions.add((await accountCredential(fixture, "enroll", id, ["--input-file", enrollment])).revision);
+      expect((await cli(["account", "get", id])).account).toMatchObject({ status: "active", enrollment: "active" });
+    }
+    // Each enrollment is its own change.
+    expect(revisions.size).toBe(3);
     const runtimeScope = { kind: "runtime-project", id: projectId }, knowledgeScope = { kind: "knowledge-project", id: knowledgeProjectId };
     await retired(["runtime-access", "list", "--principal-id", maintainerId]);
     await retired(["runtime-access", "set", "--input-stdin"], { principalId: maintainerId, scope: runtimeScope, role: "reader", permissions: ["projects:read"], expectedRevision: 0 });
@@ -407,8 +439,11 @@ describe("account GUI against the real controller over HTTPS", () => {
       await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 
       // Recovery replaces the password and revokes every subject session immediately.
-      const recovered = await fixture.cliResult(["auth", "provider", "recover", "--principal-id", operatorId, "--input-stdin"], { newPassword: recoveredPassword });
-      expect(recovered.code, recovered.stderr).toBe(0);
+      // The live owner still runs better-auth; recovery is account recover ID --input-stdin, preserving factors by default.
+      const status = await fixture.cliResult(["auth", "status"]);
+      expect(status.code, "auth status").toBe(0);
+      expect(JSON.parse(status.stdout)).toMatchObject({ activeMode: "better-auth", configuredMode: "better-auth", restartRequired: false });
+      await accountCredential(fixture, "recover", operatorId, ["--input-stdin"], { newPassword: recoveredPassword });
       // The provider's in-memory sign-in rate limit (5/60s per client) is spent by the
       // earlier lifecycle proofs; a restart also proves the recovered password is durable.
       await fixture.restart(["--public-url", publicOrigin]);

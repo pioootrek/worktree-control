@@ -12,8 +12,6 @@ export const providerConfigurationInputSchema = z.object({
   ]),
 }).strict();
 export type ProviderConfigurationInput = z.infer<typeof providerConfigurationInputSchema>;
-export const providerEnrollmentInputSchema = z.object({ email: text, name: text, password: text }).strict();
-export const providerRecoveryInputSchema = z.object({ newPassword: text, factors: z.enum(["preserve", "reset"]).optional() }).strict();
 const command = z.literal("auth-provider");
 /**
  * The protected provider maintenance actions. Owner creation and the human
@@ -21,14 +19,14 @@ const command = z.literal("auth-provider");
  * only by the shared account operations. The Knowledge and runtime access
  * list, set and revoke actions are retired (D3-1b, dispositions 11.29 to
  * 11.34): project roles are administered only by role.list, role.grant and
- * role.revoke. A body naming a retired action is invalid input like any other
- * unknown action, with no alias to its replacement.
+ * role.revoke. The enroll and recover actions are retired (D3-1d): a human
+ * account is enrolled and recovered only by account.enroll and
+ * account.recover. A body naming a retired action is invalid input like any
+ * other unknown action, with no alias to its replacement.
  */
 const commandSchema = z.discriminatedUnion("action", [
   z.object({ command, action: z.literal("status"), principalId: text.optional() }).strict(),
   z.object({ command, action: z.literal("configure"), input: providerConfigurationInputSchema }).strict(),
-  z.object({ command, action: z.literal("enroll"), principalId: text, input: providerEnrollmentInputSchema }).strict(),
-  z.object({ command, action: z.literal("recover"), principalId: text, input: providerRecoveryInputSchema }).strict(),
 ]);
 export type ProviderAdminCommand = z.infer<typeof commandSchema>;
 
@@ -62,8 +60,15 @@ const messages = {
   admin_outcome_unknown: "The protected administration outcome is unknown. Inspect state; no operation was replayed.",
 } as const;
 export type ProviderAdminErrorCode = keyof typeof messages;
+/**
+ * The uncertain effects an unconfirmed cleanup may carry: the operation it
+ * followed may have changed state (a password) without a confirmed outcome.
+ * Set only by the offline account provider path; a definite outcome carries none.
+ */
+export type ProviderAdminUncertainEffect = "unknown" | "cleanup_unconfirmed";
 export class ProviderAdminError extends Error {
-  constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false) {
+  constructor(readonly code: ProviderAdminErrorCode, readonly committed?: true, readonly cleanupConfirmed?: false,
+    readonly effect?: ProviderAdminUncertainEffect) {
     super(messages[code]); this.name = "ProviderAdminError";
   }
 }
@@ -87,5 +92,6 @@ export function providerAdminFailure(error: unknown): ProviderAdminError {
 export function providerAdminErrorBody(error: unknown) {
   const safe = providerAdminFailure(error);
   return { code: safe.code, error: safe.message, ...(safe.committed ? { committed: true as const } : {}),
-    ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}) };
+    ...(safe.cleanupConfirmed === false ? { cleanupConfirmed: false as const } : {}),
+    ...(safe.effect === "unknown" || safe.effect === "cleanup_unconfirmed" ? { effect: safe.effect } : {}) };
 }

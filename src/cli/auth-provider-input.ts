@@ -30,12 +30,14 @@ export function parseProviderArguments(args: readonly string[]) {
   const action = positional.join(" ");
   // Owner creation and human create/list/disable are retired: accounts are managed by `account` (D3-1a).
   // Knowledge and runtime access list/set/revoke are retired: project roles are managed by `role` (D3-1b).
-  if (!["status", "configure", "enroll", "recover"].includes(action)) throw new ProviderAdminError("invalid_input");
-  const sensitive = action !== "status";
+  // Enrollment and recovery are retired: they are `account enroll` and `account recover` (D3-1d). Like every
+  // unknown action they are refused here, before any input is read, with no alias to their replacement.
+  if (action !== "status" && action !== "configure") throw new ProviderAdminError("invalid_input");
+  const sensitive = action === "configure";
   const stdin = values.has("--input-stdin"), file = values.get("--input-file") as string | undefined;
   const principalId = values.get("--principal-id") as string | undefined;
   if (sensitive ? Number(stdin) + Number(Boolean(file)) !== 1 : stdin || file) throw new ProviderAdminError("invalid_input");
-  if ((action === "enroll" || action === "recover") ? !principalId : action !== "status" && principalId) throw new ProviderAdminError("invalid_input");
+  if (sensitive && principalId !== undefined) throw new ProviderAdminError("invalid_input");
   if (principalId && principalId.length > 1024) throw new ProviderAdminError("invalid_input");
   return { action, principalId, stdin, file, dataDir: values.get("--data-dir") as string | undefined,
     stateDir: values.get("--state-dir") as string | undefined };

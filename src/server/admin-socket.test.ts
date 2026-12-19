@@ -58,6 +58,38 @@ describe("admin socket", () => {
     expect(await requestAdminSocket(path, { command: "auth-provider", action: "status" })).toEqual({ ok: true });
     expect(effects).toEqual(["status"]);
   });
+  it("refuses the retired provider enroll and recover bodies (D3-1d) as invalid input before any effect", async () => {
+    const root = directory(), path = join(root, "state", "admin.sock");
+    const effects: string[] = [];
+    // The controller hands every auth-provider body to the provider administration, which parses it with the
+    // shared parser before admission, any read or a provider load.
+    const admin = await listenAdminSocket(path, (body) => {
+      const command = parseProviderAdminCommand(body); effects.push(command.action); return { ok: true };
+    });
+    cleanups.push(() => admin.close());
+    const enrollment = { email: "owner@fixture.invalid", name: "Owner", password: "password-sentinel-123" };
+    const recovery = { newPassword: "fixture-private-recovery-password" };
+    for (const body of [
+      { action: "enroll", principalId: "p", input: enrollment },
+      { action: "recover", principalId: "p", input: recovery },
+      { action: "recover", principalId: "p", input: { ...recovery, factors: "reset" } },
+      { action: "enroll", principalId: "p" },
+      { action: "account.enroll", input: { accountId: "p", ...enrollment } },
+      { action: "account.recover", input: { accountId: "p", ...recovery } },
+    ]) {
+      const refusal = await requestAdminSocket(path, { command: "auth-provider", ...body }).then(() => null, (error: unknown) => error);
+      expect(refusal).toBeInstanceOf(AdminRequestError);
+      expect(refusal).toMatchObject({ code: "invalid_input", message: "Invalid protected provider administration input." });
+      // No supplied secret is echoed back.
+      expect(JSON.stringify(refusal) + String((refusal as Error).message)).not.toMatch(/sentinel|fixture-private/);
+    }
+    expect(effects).toEqual([]);
+    // Positive controls: the same listener and parser still dispatch the retained actions.
+    expect(await requestAdminSocket(path, { command: "auth-provider", action: "status", principalId: "p" })).toEqual({ ok: true });
+    expect(await requestAdminSocket(path, { command: "auth-provider", action: "configure",
+      input: { module: "/opt/provider/better-auth.mjs", origin: "https://controller.test", signingSecret: { kind: "generate" } } })).toEqual({ ok: true });
+    expect(effects).toEqual(["status", "configure"]);
+  });
   it("refuses the removed owner-only identity-admin command before any handler, whatever its credential or shape", async () => {
     const root = directory(), path = join(root, "state", "admin.sock");
     const seen: unknown[] = [];

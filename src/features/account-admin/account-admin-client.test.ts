@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations,
-  deliversToken, installationCredential, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
+  ACCOUNT_LIST_LIMIT, ACCOUNT_TOKENS_LIMIT, AccountOperationError, DEFAULT_TOKEN_LABEL, ENROLLMENT_TEXT_MAX, PASSWORD_MAX, PASSWORD_MIN,
+  ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations, deliversToken, emailProblem, enrollmentEmail, enrollmentName, installationCredential,
+  nameProblem, passwordProblem, providerRefusal, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
   isResourceHidden, isRevisionConflict, isRevocableTokenId, isSensitiveProjectRole, isTokenNotFound, isUnauthenticated, localInstant,
   mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
   type AccountId, type ProjectId,
@@ -305,6 +306,108 @@ describe("account administration client: answers about the request", () => {
     expect(tookEffect(make("not_started"))).toBe(false);
     expect(tookEffect(make(null))).toBe(false);
     expect(tookEffect(new Error("x"))).toBe(false);
+  });
+});
+
+describe("account administration client: errors the controller cannot release", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+  const recoverSelf = () => session().recover({ accountId: id("ada"), newPassword: "correct horse battery staple" }, "k");
+  const valid = { category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect: "committed" };
+  const without = (key: keyof typeof valid) => Object.fromEntries(Object.entries(valid).filter(([name]) => name !== key));
+  /** Each body is impossible as released; the answer's own HTTP status is the second item. */
+  const impossible: Array<[string, number, unknown]> = [
+    // Kimi #24 F2: taken at face value, a lost session with a committed effect would confirm one's own recovery.
+    ["unauthenticated under 403", 403, error("unauthenticated", 403, "invalid_credential", "reauthenticate", "committed")],
+    ["forbidden under 401", 401, error("forbidden", 401, "permission_denied", "none", "committed")],
+    ["login_stale under 401", 401, error("login_stale", 401, "fresh_login_required", "reauthenticate", "committed")],
+    ["unavailable under 409", 409, error("unavailable", 409, "database_unavailable", "none", "committed")],
+    ["outcome_unknown under 503", 503, error("outcome_unknown", 503, "previous_attempt_outcome_unknown", "inspect_first", "unknown")],
+    ["a status as text", 401, error("unauthenticated", "401" as unknown as number, "invalid_credential", "reauthenticate", "committed")],
+    ["retry after a commit", 401, error("unauthenticated", 401, "invalid_credential", "retry", "committed")],
+    ["retry after a cleanup left unconfirmed", 500, error("internal", 500, "unexpected_failure", "retry", "cleanup_unconfirmed")],
+    ["busy after a commit", 503, error("busy", 503, "controller_busy", "none", "committed")],
+    ["busy after a cleanup left unconfirmed", 503, error("busy", 503, "controller_busy", "inspect_first", "cleanup_unconfirmed")],
+    ["an unknown effect outside outcome_unknown", 401, error("unauthenticated", 401, "invalid_credential", "reauthenticate", "unknown")],
+    ["an unknown effect refused as forbidden", 403, error("forbidden", 403, "permission_denied", "inspect_first", "unknown")],
+    ["outcome_unknown with a committed effect", 409, error("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "committed")],
+    ["outcome_unknown with no effect", 409, error("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", null)],
+    ["an unknown effect without inspect_first", 409, error("outcome_unknown", 409, "previous_attempt_outcome_unknown", "none", "unknown")],
+    ["an unconfirmed cleanup without inspect_first", 500, error("internal", 500, "unexpected_failure", "none", "cleanup_unconfirmed")],
+    ["an unknown effect state", 401, error("unauthenticated", 401, "invalid_credential", "reauthenticate", "done")],
+    ["an unknown category", 401, error("teapot", 401, "invalid_credential", "reauthenticate", "committed")],
+    ["an unknown retry disposition", 401, error("unauthenticated", 401, "invalid_credential", "later", "committed")],
+    ["a reason starting with a digit", 401, error("unauthenticated", 401, "1nvalid", "reauthenticate", "committed")],
+    ["a reason starting with an underscore", 401, error("unauthenticated", 401, "_invalid", "reauthenticate", "committed")],
+    ["a reason over 64 characters", 401, error("unauthenticated", 401, `a${"b".repeat(64)}`, "reauthenticate", "committed")],
+    ["a missing effect", 401, { error: without("effect") }],
+    ["a missing retry", 401, { error: without("retry") }],
+    ["a missing status", 401, { error: without("status") }],
+    ["an extra error field", 401, { error: { ...valid, message: "Password changed." } }],
+    ["an inherited-looking extra field", 401, { error: JSON.parse(`{"__proto__":{},${JSON.stringify(valid).slice(1)}`) as unknown }],
+    ["an extra envelope field", 401, { error: valid, detail: "session ended" }],
+    ["an error that is an array", 401, { error: Object.values(valid) }],
+    ["an envelope that is an array", 401, [{ error: valid }]],
+  ];
+
+  it("believes nothing in an impossible error of a mutation: only the answer's status, and the effect stays unknown", async () => {
+    for (const [name, status, body] of impossible) {
+      stub(json(status, body));
+      const cause = await failure(recoverSelf());
+      const lost = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : "outcome_unknown";
+      expect(cause, name).toBeInstanceOf(AccountOperationError);
+      expect(cause, name).toMatchObject({ category: lost, status: lost === "outcome_unknown" ? 409 : status, reason: "malformed_error", retry: "inspect_first", effect: "unknown" });
+      // Never confirmed as saved, never a refusal before effects, never safe to retry.
+      expect(tookEffect(cause), name).toBe(false);
+      expect(mayHaveTakenEffect(cause), name).toBe(true);
+      expect(providerRefusal(cause), name).toBeNull();
+      // A 403 is never a lost session, whatever its body claims: the self-recovery is not confirmed by it.
+      expect(isUnauthenticated(cause), name).toBe(status === 401);
+      expect(isForbidden(cause), name).toBe(status === 403);
+    }
+  });
+
+  it("classifies an impossible error of a read by the answer's status alone, with no effect", async () => {
+    for (const [name, status, body] of impossible) {
+      stub(json(status, body));
+      const cause = await failure(session().list({}));
+      // The statuses here are 401, 403, 409, 500 and 503: the last three are a plain unavailable read.
+      const category = status === 401 ? "unauthenticated" : status === 403 ? "forbidden" : "unavailable";
+      expect(cause, name).toMatchObject({ category, status, reason: "malformed_error", effect: null });
+      expect(mayHaveTakenEffect(cause), name).toBe(false);
+    }
+  });
+
+  it("keeps every released error that the outcome rules allow, unchanged", async () => {
+    const released: Array<[ReturnType<typeof error>, { took: boolean; may: boolean }]> = [
+      // One's own recovery ended this session: the commit is stated, so it is confirmed.
+      [error("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed"), { took: true, may: true }],
+      [error("unauthenticated", 401, "invalid_credential", "reauthenticate", null), { took: false, may: false }],
+      [error("forbidden", 403, "permission_denied", "none", "committed"), { took: true, may: true }],
+      [error("not_found", 404, "resource_not_found", "none", "committed"), { took: true, may: true }],
+      [error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started"), { took: false, may: false }],
+      [error("internal", 500, "unexpected_failure", "inspect_first", "cleanup_unconfirmed"), { took: true, may: true }],
+      [error("internal", 500, "unexpected_failure", "none", "committed"), { took: true, may: true }],
+      [error("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown"), { took: false, may: true }],
+      [error("busy", 503, "controller_busy", "retry", "not_started"), { took: false, may: false }],
+      [error("unavailable", 503, "database_unavailable", "retry", null), { took: false, may: false }],
+      [error("rate_limited", 429, "rate_limited", "retry", "not_started"), { took: false, may: false }],
+      [error("conflict", 409, "request_in_progress", "none", "not_started"), { took: false, may: false }],
+    ];
+    for (const [body, { took, may }] of released) {
+      stub(json(body.error.status, body));
+      const cause = await failure(recoverSelf());
+      expect(cause, JSON.stringify(body)).toBeInstanceOf(AccountOperationError);
+      const { category, status, reason, retry, effect } = cause as AccountOperationError;
+      expect({ category, status, reason, retry, effect }, JSON.stringify(body)).toEqual(body.error);
+      expect(tookEffect(cause), JSON.stringify(body)).toBe(took);
+      expect(mayHaveTakenEffect(cause), JSON.stringify(body)).toBe(may);
+    }
+    // A clean provider refusal before any effect keeps its own wording.
+    stub(json(503, error("unavailable", 503, "provider_unavailable", "retry", "not_started")));
+    expect(providerRefusal(await failure(recoverSelf()))).toBe("provider_unavailable");
+    stub(json(409, error("conflict", 409, "not_linked", "none", "not_started")));
+    expect(providerRefusal(await failure(recoverSelf()))).toBe("not_linked");
   });
 });
 
@@ -807,5 +910,151 @@ describe("agent token client", () => {
     const lost = await failure(session().issueToken({ accountId: id("bot") }, "k"));
     expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
     expect(mayHaveTakenEffect(lost)).toBe(true);
+  });
+});
+
+describe("provider sign-in client", () => {
+  const session = () => accountOperations({ kind: "session" });
+  const failure = (promise: Promise<unknown>) => promise.catch((value: unknown) => value);
+  const PASSWORD = "  correct horse battery staple  ";
+  const enrollment = { accountId: id("ada"), email: "ada@example.test", name: "Ada Lovelace", password: PASSWORD };
+  const receipt = { accountId: "ada", revision: REVISION };
+
+  it("normalizes the email and name as sent and judges them, and the password exactly as typed", () => {
+    expect([ENROLLMENT_TEXT_MAX, PASSWORD_MIN, PASSWORD_MAX]).toEqual([1024, 12, 256]);
+    expect(enrollmentEmail("  Ada.Lovelace@Example.TEST \t")).toBe("ada.lovelace@example.test");
+    expect(enrollmentName("  Ada Lovelace  ")).toBe("Ada Lovelace");
+    expect(emailProblem("  Ada@Example.test  ")).toBeNull();
+    expect(emailProblem("   ")).toBe("required");
+    for (const value of ["ada", "@example.test", "ada@", "ada lovelace@example.test", "a@b@c", "ada@exa mple"]) expect(emailProblem(value), value).toBe("format");
+    expect(emailProblem(`${"a".repeat(1012)}@example.test`)).toBe("length");
+    expect(emailProblem(` ${"a".repeat(1011)}@example.test `)).toBeNull();
+    expect(emailProblem("ada\u0007@example.test")).toBe("control");
+    expect(emailProblem("ada\ud800@example.test")).toBe("control");
+    expect(nameProblem("  Ada  ")).toBeNull();
+    expect(nameProblem(" \t ")).toBe("required");
+    expect(nameProblem("x".repeat(1025))).toBe("length");
+    expect(nameProblem("a\u0085b")).toBe("control");
+    expect(nameProblem("a\udc00b")).toBe("control");
+    // Never trimmed: surrounding spaces count, and an emoji is two code units.
+    expect(passwordProblem(" ".repeat(12))).toBeNull();
+    expect(passwordProblem("x".repeat(11))).toBe("short");
+    expect(passwordProblem(` ${"x".repeat(10)} `)).toBeNull();
+    expect(passwordProblem("😀".repeat(6))).toBeNull();
+    expect(passwordProblem("x".repeat(256))).toBeNull();
+    expect(passwordProblem("x".repeat(257))).toBe("long");
+    expect(passwordProblem(`${"x".repeat(12)}\ud800`)).toBe("surrogate");
+    // Control characters are the user's choice in a password.
+    expect(passwordProblem(`${"x".repeat(12)}\u0007`)).toBeNull();
+  });
+
+  it("enroll sends exactly the four fields under the intent key, the password untouched, and returns the receipt", async () => {
+    const fetch = stub(json(200, receipt));
+    await expect(session().enroll(enrollment, "k-enroll")).resolves.toEqual(receipt);
+    const { path, init, headers, body } = sent(fetch);
+    expect(path).toBe("/api/operations/account.enroll");
+    expect(init.credentials).toBe("same-origin");
+    expect(headers.get("idempotency-key")).toBe("k-enroll");
+    expect(headers.get("authorization")).toBeNull();
+    expect(body).toEqual(enrollment);
+    expect(Object.keys(body as object)).toEqual(["accountId", "email", "name", "password"]);
+    // Extra input fields are never forwarded.
+    const second = stub(json(200, receipt));
+    const extra = { ...enrollment, factors: "reset", role: "admin" } as unknown as typeof enrollment;
+    await session().enroll(extra, "k");
+    expect(sent(second).body).toEqual(enrollment);
+  });
+
+  it("recover sends the new password and the factor choice only when given", async () => {
+    let fetch = stub(json(200, receipt));
+    await expect(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k-recover")).resolves.toEqual(receipt);
+    expect(sent(fetch).path).toBe("/api/operations/account.recover");
+    expect(sent(fetch).body).toEqual({ accountId: "ada", newPassword: PASSWORD });
+    for (const factors of ["preserve", "reset"] as const) {
+      fetch = stub(json(200, receipt));
+      await session().recover({ accountId: id("ada"), newPassword: PASSWORD, factors }, "k");
+      expect(sent(fetch).body).toEqual({ accountId: "ada", newPassword: PASSWORD, factors });
+    }
+  });
+
+  it("rejects invalid input before anything is sent, naming the field and never the secret", async () => {
+    const unsent = stub(json(200, receipt));
+    const enrolls = [
+      { ...enrollment, email: " ada@example.test" }, { ...enrollment, email: "Ada@example.test" }, { ...enrollment, email: "ada" },
+      { ...enrollment, name: " Ada" }, { ...enrollment, name: "" }, { ...enrollment, name: "a\u0000b" },
+      { ...enrollment, password: "short" }, { ...enrollment, password: `${"p".repeat(12)}\udfff` }, { ...enrollment, password: "x".repeat(257) },
+      { ...enrollment, accountId: id("bad id") },
+    ];
+    for (const input of enrolls) {
+      const cause = await failure(session().enroll(input, "k"));
+      expect(cause, JSON.stringify(input)).toBeInstanceOf(TypeError);
+      expect(String(cause)).not.toContain(input.password);
+    }
+    for (const input of [
+      { accountId: id("ada"), newPassword: "short" }, { accountId: id("ada"), newPassword: PASSWORD, factors: "keep" },
+      { accountId: id("bad id"), newPassword: PASSWORD },
+    ]) {
+      const cause = await failure(session().recover(input as Parameters<ReturnType<typeof session>["recover"]>[0], "k"));
+      expect(cause, JSON.stringify(input)).toBeInstanceOf(TypeError);
+      expect(String(cause)).not.toContain(PASSWORD);
+    }
+    await expect(session().enroll(enrollment, "bad key")).rejects.toThrow(TypeError);
+    expect(unsent).not.toHaveBeenCalled();
+  });
+
+  it("accepts only a strict receipt about the requested account: anything else is an unknown outcome without the password", async () => {
+    for (const answer of [
+      { ...receipt, extra: 1 }, { ...receipt, email: "ada@example.test" }, { accountId: "ada" }, { ...receipt, revision: REVISION.toUpperCase() },
+      { ...receipt, revision: REVISION.slice(1) }, { ...receipt, revision: 1 }, { ...receipt, accountId: "operator" }, [receipt],
+    ]) {
+      stub(json(200, answer));
+      const cause = await failure(session().enroll(enrollment, "k"));
+      expect(cause, JSON.stringify(answer)).toMatchObject({ category: "outcome_unknown", reason: "malformed_response", effect: "unknown" });
+      expect(JSON.stringify(cause) + String(cause)).not.toContain(PASSWORD.trim());
+    }
+    stub(json(200, { ...receipt, accountId: "other" }));
+    expect(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"))).toMatchObject({ category: "outcome_unknown", reason: "mismatched_response" });
+    // A lost answer may have taken effect: inspect before any retry, which reuses the key.
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("reset"))));
+    const lost = await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"));
+    expect(lost).toMatchObject({ category: "outcome_unknown", reason: "transport_failed", retry: "inspect_first", effect: "unknown" });
+    expect(mayHaveTakenEffect(lost)).toBe(true);
+    expect(providerRefusal(lost)).toBeNull();
+  });
+
+  it("classifies each released refusal before any effect, and nothing whose effect is not ruled out", async () => {
+    const refusals = [
+      ["invalid_request", 400, "invalid_email"], ["invalid_request", 400, "invalid_name"], ["invalid_request", 400, "invalid_password"],
+      ["invalid_request", 400, "invalid_factors"], ["invalid_request", 400, "invalid_account_id"], ["not_found", 404, "account_not_found"],
+      ["invalid_request", 400, "invalid_account_kind"], ["conflict", 409, "account_disabled"], ["conflict", 409, "subject_conflict"],
+      ["conflict", 409, "email_in_use"], ["conflict", 409, "not_linked"], ["unavailable", 503, "provider_unavailable"],
+      ["unavailable", 503, "recovery_unavailable"],
+    ] as const;
+    for (const [category, status, reason] of refusals) {
+      stub(json(status, error(category, status, reason, status === 503 ? "retry" : "none", "not_started")));
+      const cause = await failure(session().enroll(enrollment, "k"));
+      expect(cause).toBeInstanceOf(AccountOperationError);
+      expect(providerRefusal(cause), reason).toBe(reason);
+      expect(mayHaveTakenEffect(cause)).toBe(false);
+    }
+    // The same reason with an effect not ruled out, or under another status, is not that refusal.
+    stub(json(503, error("unavailable", 503, "provider_unavailable", "inspect_first", "cleanup_unconfirmed")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    stub(json(409, error("outcome_unknown", 409, "provider_unavailable", "inspect_first", "unknown")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    stub(json(400, error("invalid_request", 400, "email_in_use", "none", "not_started")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    stub(json(409, error("conflict", 409, "request_in_progress", "none", "not_started")));
+    expect(providerRefusal(await failure(session().enroll(enrollment, "k")))).toBeNull();
+    expect(providerRefusal(new TypeError("Invalid password."))).toBeNull();
+    // A self-recovery that ended this session before its answer: unauthenticated, with the committed effect stated.
+    stub(json(401, error("unauthenticated", 401, "invalid_credential", "reauthenticate", "committed")));
+    const ended = await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k"));
+    expect(isUnauthenticated(ended)).toBe(true);
+    expect(tookEffect(ended)).toBe(true);
+    stub(json(403, error("login_stale", 403, "fresh_login_required", "reauthenticate", "not_started")));
+    expect(isLoginStale(await failure(session().recover({ accountId: id("ada"), newPassword: PASSWORD }, "k")))).toBe(true);
+    stub(json(403, error("forbidden", 403, "agent_not_allowed", "none", "not_started")));
+    expect(isForbidden(await failure(session().enroll(enrollment, "k")))).toBe(true);
   });
 });

@@ -11,14 +11,17 @@ import {
   type AuthenticationProviderModule,
   type AuthenticationProviderOptions,
   type AuthenticationProviderReadiness,
+  type LocalAdministrationControl,
   type LocalProvisionInput,
   type LocalRecoveryInput,
   type LocalFactorResetSummary,
   type ProviderAccountProtection,
+  type ProviderAuditEvent,
   type ProviderAuthenticationEvidence,
   type ProviderFactorLimits,
   type ProviderInvalidation,
   type ProviderSqliteConnection,
+  type ProviderSqliteStatement,
   type ProviderSubjectMapping,
   type ProviderSubjectRegistry,
   type ProviderSessionEvidence,
@@ -34,7 +37,7 @@ import { SessionIssuance, validateSessionRowPolicy, type SessionIssuanceState, t
 export type AuthenticationProviderErrorCode =
   | "security_fence_owner_running" | "security_fence_establishment_required" | "security_fence_recovery_required" | "security_fence_pending" | "security_fence_preflight_changed" | "security_fence_backup_failed"
   | "security_fence_operator_collision"
-  | "recovery_unavailable" | "provider_unavailable" | "principal_unavailable" | "subject_conflict" | "not_linked"
+  | "recovery_unavailable" | "provider_unavailable" | "principal_unavailable" | "subject_conflict" | "not_linked" | "email_in_use"
   | "invalid_session" | "invalid_input" | "invalidation_failed" | "provider_disposed" | "provider_failed" | "disposal_unconfirmed"
   | "maintenance" | "provider_configuration_restart_required"
   | "authentication_failed" | "rate_limited" | "capacity" | "cancelled" | "outcome_unconfirmed" | "outcome_committed";
@@ -65,6 +68,39 @@ export interface ProviderSubjectStore extends ProviderSubjectRegistry {
   /** The mapped principal when the mapping is active and the principal is a current active human. */
   resolveActivePrincipal(subject: string): string | null;
   revoke(input: { subject: string; actor: string }): ProviderSubjectMapping;
+  /**
+   * Hooked local administration writes its revision and the author's trusted
+   * authentication method beside the IDs. Neither is ever a secret or contact data.
+   */
+  record(event: ProviderAuditEvent, input: { subject: string; principalId: string; actor: string; revision?: string; authenticationMethod?: string }): void;
+  /** The real transaction state of the shared connection. Hooked administration requires it. */
+  inTransaction?(): boolean;
+  /** A native account already uses this normalized email. Hooked enrollment requires it. */
+  emailInUse?(email: string): boolean;
+  /** Any native session row of this subject. Hooked administration requires it. */
+  hasNativeSessions?(subject: string): boolean;
+}
+
+/**
+ * The caller's decision points for one hooked local administration change.
+ * The runtime invokes `commit` and `recheck` synchronously inside the
+ * operation's actual borrow, in `runControllerOperation`, so they may use the
+ * guarded core handle but must never wait for core admission or call back
+ * into this runtime. A throw refuses the change and reaches the caller as
+ * the same error object. `commit` runs once, outside any transaction, after
+ * the provider hashed and immediately before it opens its transaction:
+ * the change crosses there. `recheck` runs once at transaction entry, before
+ * any write. Nothing of the caller runs after that: accepted work finishes.
+ */
+export interface LocalAdministrationHooks {
+  /** Passed to the borrow while queued and checked once more at `commit`. */
+  signal?: AbortSignal;
+  commit(): void;
+  recheck(): void;
+  /** 32 lowercase hex characters, random per change. Written with the audit. */
+  revision: string;
+  /** The author's trusted authentication method label, written with the audit. */
+  authenticationMethod: string;
 }
 
 /** Implemented by the SQLite owner; nothing here opens or closes the database. */
@@ -148,14 +184,159 @@ const ISSUED_SESSION: { readonly [name: string]: ((input: readonly unknown[], re
   settleTotpLogin: ([, sessionId]) => sessionId,
   settlePasskeyLogin: ([, sessionId]) => sessionId,
 };
-function guardedProtection(protection: ProviderAccountProtection & ProviderReleaseProtection, controller: <T>(operation: () => T) => T, issued: (sessionId: string) => void): ProviderAccountProtection {
+function guardedProtection(protection: ProviderAccountProtection & ProviderReleaseProtection, controller: <T>(operation: () => T) => T, issued: (sessionId: string) => void,
+  administration: () => LocalAdministration | undefined): ProviderAccountProtection {
   const methods = Object.fromEntries(PROTECTION_METHODS.map(name => [name, (...input: unknown[]) => {
+    // A local administration change issues no session and touches no ceremony.
+    administration()?.refuse();
     const result = controller(() => (protection[name] as (...value: unknown[]) => unknown).call(protection, ...input));
     const session = ISSUED_SESSION[name]?.(input, result);
     if (typeof session === "string") issued(session);
     return result;
   }]));
-  return Object.freeze({ ...methods, ...(protection.resetLocalFactors ? { resetLocalFactors: (subject: string) => controller(() => protection.resetLocalFactors!(subject)) } : {}), enabled: protection.enabled }) as unknown as ProviderAccountProtection;
+  const resetLocalFactors = (subject: string) => controller(() => {
+    const local = administration();
+    if (local) {
+      local.write();
+      if (local.kind !== "recover" || !local.resetFactors || local.reset || subject !== local.subject) local.refuse();
+    }
+    const summary = protection.resetLocalFactors!(subject);
+    if (local) local.reset = true;
+    return summary;
+  });
+  return Object.freeze({ ...methods, ...(protection.resetLocalFactors ? { resetLocalFactors } : {}), enabled: protection.enabled }) as unknown as ProviderAccountProtection;
+}
+
+type AdministrationPhase = "ready" | "crossed" | "rechecked" | "verified" | "committing" | "committed" | "failed";
+type AdministrationStep = "commit" | "recheck" | "beforeCommit";
+type StatementKind = "read" | "write" | "begin" | "commit" | "rollback";
+const ADMINISTRATION_STEPS: { readonly [step in AdministrationStep]: { from: AdministrationPhase; to: AdministrationPhase } } = {
+  commit: { from: "ready", to: "crossed" }, recheck: { from: "crossed", to: "rechecked" }, beforeCommit: { from: "rechecked", to: "verified" },
+};
+const REVISION = /^[0-9a-f]{32}$/;
+const AUTHENTICATION_METHOD = /^[a-z][a-z0-9_]{0,63}$/;
+/** The pinned proof's own rule, checked again here so a refusal never reaches native code. */
+const LOCAL_EMAIL = /^[^\s@]+@[^\s@]+$/;
+const LOCAL_PASSWORD = { min: 12, max: 256 } as const;
+const isThenable = (value: unknown) => (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+/** Fixed text: the order a provider broke is not something a caller may learn. */
+const orderRefused = () => new AuthenticationProviderError("provider_failed", "The authentication provider operation failed.");
+
+/** Only exact transaction control is told apart. Anything that is not a plain SELECT counts as a write. */
+function statementKind(sql: string): StatementKind {
+  const text = sql.trim().replace(/;$/, "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (/^begin( (deferred|immediate|exclusive))?( transaction)?$/.test(text)) return "begin";
+  if (/^(commit|end)( transaction)?$/.test(text)) return "commit";
+  if (/^rollback( transaction)?$/.test(text)) return "rollback";
+  return /^select\b/.test(text) && !text.includes(";") ? "read" : "write";
+}
+
+/**
+ * One hooked local administration change. It owns the order of its decision
+ * points and gates every statement the provider runs on the borrowed connection
+ * while the change is current: a provider that skips, reorders or delays a
+ * decision point cannot BEGIN, write or COMMIT. Controller-owned writes it makes
+ * through the host (mapping, audit, factor reset) are gated the same way.
+ */
+class LocalAdministration {
+  phase: AdministrationPhase = "ready";
+  /** A provider statement opened the transaction and nothing ended it yet. */
+  open = false;
+  stepping = false;
+  reset = false;
+  subject: string | null = null;
+  linkedAt: string | null = null;
+  /** The first controller or caller refusal, delivered as is once nothing committed. */
+  refusal: { error: unknown } | undefined;
+  readonly recorded = new Set<ProviderAuditEvent>();
+
+  constructor(
+    readonly kind: "provision" | "recover",
+    readonly principalId: string,
+    readonly actor: string,
+    readonly revision: string,
+    readonly authenticationMethod: string,
+    readonly events: ReadonlySet<ProviderAuditEvent>,
+    readonly resetFactors: boolean,
+    readonly email: string | null,
+  ) {}
+
+  /** COMMIT was attempted or succeeded. Nothing after that may say "not started". */
+  get settled(): boolean { return this.phase === "committing" || this.phase === "committed"; }
+
+  halt(error?: unknown): void {
+    if (!this.settled) this.phase = "failed";
+    if (error !== undefined) this.refusal ??= { error };
+  }
+
+  refuse(): never {
+    const error = orderRefused();
+    this.halt();
+    throw error;
+  }
+
+  /** A caller hook: synchronous, and its own error object is what the caller gets back. */
+  call(hook: () => unknown): void {
+    let result: unknown;
+    try { result = hook(); } catch (error) { this.halt(error); throw error; }
+    if (isThenable(result)) {
+      Promise.resolve(result).catch(noop);
+      this.refuse();
+    }
+  }
+
+  /** A controller-owned write joins only the rechecked transaction. */
+  write(): void { if (this.phase !== "rechecked" || !this.open) this.refuse(); }
+
+  statement<T>(kind: StatementKind, work: () => T): T {
+    const allowed = kind === "rollback" || (kind === "read" ? this.phase !== "failed"
+      : kind === "begin" ? this.phase === "crossed" && !this.open
+        : kind === "commit" ? this.phase === "verified" && this.open
+          : this.phase === "rechecked" && this.open);
+    if (!allowed) this.refuse();
+    if (kind === "commit") this.phase = "committing";
+    const result = work();
+    if (kind === "begin") this.open = true;
+    else if (kind === "commit") { this.open = false; this.phase = "committed"; }
+    else if (kind === "rollback") {
+      this.open = false;
+      // A ROLLBACK that succeeded proves a failed COMMIT left nothing behind.
+      if (this.phase === "committing") this.phase = "failed"; else this.halt();
+    }
+    return result;
+  }
+}
+
+/** The borrowed connection the provider receives. Outside hooked administration it adds no rule. */
+function administeredConnection(connection: ProviderSqliteConnection, current: () => LocalAdministration | undefined): ProviderSqliteConnection {
+  return Object.freeze({
+    prepare(sql: string): ProviderSqliteStatement {
+      const statement = connection.prepare(sql);
+      const execute = <T>(work: () => T): T => {
+        const administration = current();
+        return administration ? administration.statement(statementKind(sql), work) : work();
+      };
+      return {
+        reader: statement.reader,
+        all: parameters => execute(() => statement.all(parameters)),
+        run: parameters => execute(() => statement.run(parameters)),
+        iterate: parameters => execute(() => statement.iterate(parameters)),
+      };
+    },
+    close(): void { connection.close(); },
+  });
+}
+
+/** Validated once and frozen: a caller cannot swap a hook after admission. */
+function administrationHooks(hooks: unknown): Readonly<LocalAdministrationHooks> | null {
+  if (!isRecord(hooks)) return null;
+  const { commit, recheck, revision, authenticationMethod, signal } = hooks;
+  if (typeof commit !== "function" || typeof recheck !== "function" || typeof revision !== "string" || !REVISION.test(revision)
+    || typeof authenticationMethod !== "string" || !AUTHENTICATION_METHOD.test(authenticationMethod)
+    || (signal !== undefined && !(signal instanceof AbortSignal))) return null;
+  // The hook's own return value is kept, so a promise is caught and refused.
+  return Object.freeze({ commit: (): void => commit.call(hooks), recheck: (): void => recheck.call(hooks), revision, authenticationMethod,
+    ...(signal instanceof AbortSignal ? { signal } : {}) });
 }
 
 const REQUIRED_METHODS = ["initialize", "handle", "signOut", "resolveSession", "provisionLocal", "recoverLocal", "revokeSession", "revokeSubjectSessions", "dispose"] as const;
@@ -204,28 +385,59 @@ export async function loadAuthenticationProvider(input: LoadAuthenticationProvid
   const url = resolveEntry(input.entry);
   let loaded: unknown;
   try { loaded = await import(/* webpackIgnore: true */ url); } catch { throw unavailable("import"); }
+  return startAuthenticationProvider(loaded, input);
+}
+
+/**
+ * @internal The part of `loadAuthenticationProvider` after the import, with the
+ * same validation. Exported for this module's tests only; not part of the index.
+ */
+export async function startAuthenticationProvider(loaded: unknown, input: LoadAuthenticationProviderInput): Promise<AuthenticationProviderRuntime> {
   const provider = compatibleModule(loaded, input);
   let limits: ProviderFactorLimits | undefined;
   try { limits = input.options.factors ? validateFactorLimits(input.options.factors.limits) : undefined; } catch { throw unavailable("factor limits"); }
   const policy = sessionPolicy(input);
   // A new owner recovers before any issuer exists. This load cannot do it, or skip it.
   if (policy && !input.storage.sessionRecoveryComplete()) throw unavailable("session recovery");
-  const connection = input.storage.createProviderConnection();
   const operations = new AsyncLocalStorage<ProviderOperation>();
+  const administration = () => operations.getStore()?.administration;
+  const connection = administeredConnection(input.storage.createProviderConnection(), administration);
   const subjects = input.storage.subjects(input.providerId);
   const controller = <T>(operation: () => T) => input.storage.runControllerOperation(operation);
   const issuance = new SessionIssuance(input.storage.sessionIssuance(), policy);
   const owned = input.storage.protection(input.providerId, limits, issuance);
-  const protection = guardedProtection(owned, controller, sessionId => { operations.getStore()?.issued?.(sessionId); });
+  const protection = guardedProtection(owned, controller, sessionId => { operations.getStore()?.issued?.(sessionId); }, administration);
   const host: AuthenticationProviderHost = Object.freeze({
     providerId: input.providerId,
     storageRevision: input.storage.storageRevision,
     connection,
     subjects: Object.freeze({
-      link: (value: Parameters<ProviderSubjectRegistry["link"]>[0]) => controller(() => subjects.link(value)),
+      link: (value: Parameters<ProviderSubjectRegistry["link"]>[0]) => controller(() => {
+        const local = administration();
+        if (!local) return subjects.link(value);
+        local.write();
+        if (local.kind !== "provision" || local.subject !== null || value.principalId !== local.principalId || value.actor !== local.actor) local.refuse();
+        const mapping = subjects.link({ subject: value.subject, principalId: value.principalId, actor: value.actor });
+        if (mapping.principalId !== local.principalId || mapping.subject !== value.subject || mapping.status !== "active") local.refuse();
+        local.subject = mapping.subject;
+        local.linkedAt = mapping.linkedAt;
+        return mapping;
+      }),
       find: (subject: string) => controller(() => subjects.find(subject)),
       findByPrincipal: (principalId: string) => controller(() => subjects.findByPrincipal(principalId)),
-      record: (...value: Parameters<ProviderSubjectRegistry["record"]>) => controller(() => subjects.record(...value)),
+      record: (...[event, value]: Parameters<ProviderSubjectRegistry["record"]>) => controller(() => {
+        const local: LocalAdministration | undefined = administration();
+        // Only the IDs the registry names: a provider can never supply a revision or method.
+        if (!local) return subjects.record(event, { subject: value.subject, principalId: value.principalId, actor: value.actor });
+        // Each expected event once, for this change only, with the trusted revision and method.
+        local.write();
+        const subject = local.subject;
+        if (subject === null || !local.events.has(event) || local.recorded.has(event) || value.subject !== subject
+          || value.principalId !== local.principalId || value.actor !== local.actor) return local.refuse();
+        subjects.record(event, { subject, principalId: local.principalId, actor: local.actor,
+          revision: local.revision, authenticationMethod: local.authenticationMethod });
+        local.recorded.add(event);
+      }),
     }),
     protection,
     invalidated(event: ProviderInvalidation) {
@@ -257,7 +469,8 @@ export async function loadAuthenticationProvider(input: LoadAuthenticationProvid
     let readiness: AuthenticationProviderReadiness;
     try { readiness = await input.storage.borrow(() => ready.initialize()); } catch { throw unavailable("initialization"); }
     if (!isRecord(readiness) || readiness.providerId !== input.providerId || readiness.schema !== "verified"
-      || readiness.implementationVersion !== provider.implementationVersion) throw unavailable("readiness");
+      || readiness.implementationVersion !== provider.implementationVersion
+      || (readiness.localAdministration !== undefined && readiness.localAdministration !== "v1")) throw unavailable("readiness");
     return new AuthenticationProviderRuntime(input, provider, ready, connection, subjects, operations, Object.freeze({ ...readiness, library: Object.freeze({ ...readiness.library }) }), owned, limits, issuance);
   } catch (error) {
     try { await instance?.dispose(); } catch { throw new AuthenticationProviderError("disposal_unconfirmed", "Authentication provider disposal was not confirmed.").retainResource(instance); }
@@ -278,6 +491,8 @@ interface ProviderOperation {
   invalidationFailed: boolean;
   /** Set only for an operation that can mint. Other calls own no new session. */
   issued?: ((sessionId: string) => void) | undefined;
+  /** Set only for a hooked local administration change, for exactly its own borrow. */
+  administration?: LocalAdministration | undefined;
 }
 /** A browser operation's claim on its session, kept across every failure path. */
 interface Flight {
@@ -910,31 +1125,91 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
       && this.supportsLocalFactorReset;
   }
 
-  /** Protected local bootstrap: creates a password account and its mapping atomically. */
-  provisionLocal(input: LocalProvisionInput): Promise<{ subject: string }> {
+  /**
+   * Protected local bootstrap: creates a password account and its mapping atomically.
+   * With `hooks` it is a hooked administration change (see `LocalAdministrationHooks`),
+   * which needs readiness `localAdministration: "v1"` and refuses any other provider
+   * before a write. Without `hooks` it keeps the original low-level behaviour.
+   */
+  provisionLocal(input: LocalProvisionInput, hooks?: LocalAdministrationHooks): Promise<{ subject: string }> {
     for (const value of [input.principalId, input.email, input.name, input.password, input.actor]) {
       if (typeof value !== "string" || !value || value.length > 1024) return Promise.reject(new AuthenticationProviderError("invalid_input", "Provisioning input is invalid."));
     }
-    return this.#run(async () => {
-      const state = this.#input.storage.runControllerOperation(() => ({
-        active: this.#subjects.activeAccountKind(input.principalId) === "human", history: this.#subjects.hasSubjectHistory(input.principalId),
-      }));
-      if (!state.active) throw new AuthenticationProviderError("principal_unavailable", "Only an existing active account principal can be linked.");
-      if (state.history) {
-        throw new AuthenticationProviderError("subject_conflict", "The principal already has a provider account.");
+    const { principalId, email, name, password, actor } = input;
+    if (hooks === undefined) {
+      return this.#run(async () => {
+        const state = this.#input.storage.runControllerOperation(() => ({
+          active: this.#subjects.activeAccountKind(principalId) === "human", history: this.#subjects.hasSubjectHistory(principalId),
+        }));
+        if (!state.active) throw new AuthenticationProviderError("principal_unavailable", "Only an existing active account principal can be linked.");
+        if (state.history) {
+          throw new AuthenticationProviderError("subject_conflict", "The principal already has a provider account.");
+        }
+        return this.#instance.provisionLocal({ principalId, email, name, password, actor });
+      });
+    }
+    const caller = administrationHooks(hooks);
+    const normalized = email.trim().toLowerCase();
+    if (!caller || !LOCAL_EMAIL.test(normalized) || password.length < LOCAL_PASSWORD.min || password.length > LOCAL_PASSWORD.max) {
+      return Promise.reject(new AuthenticationProviderError("invalid_input", "Provisioning input is invalid."));
+    }
+    const refused = this.#administrationRefusal(caller);
+    if (refused) return Promise.reject(refused);
+    const state = new LocalAdministration("provision", principalId, actor, caller.revision, caller.authenticationMethod,
+      new Set(["authentication.provider.account_provisioned"]), false, normalized);
+    return this.#administer(state, caller, control => this.#instance.provisionLocal({ principalId, email, name, password, actor, administration: control }), result => {
+      // Enrollment is confirmed only by the mapping it committed.
+      const mapping = this.#subjects.findByPrincipal(principalId);
+      if (!isRecord(result) || result.subject !== state.subject || !mapping || mapping.subject !== state.subject || mapping.linkedAt !== state.linkedAt) {
+        throw failed("outcome_committed", true);
       }
-      return this.#instance.provisionLocal(input);
+      return { subject: mapping.subject };
     });
   }
 
   get supportsLocalFactorReset(): boolean { return this.readiness.localFactorReset === "v1" && typeof this.#instance.recoverLocalWithFactorReset === "function"; }
 
-  /** Protected local recovery: replaces the password and revokes the account's sessions atomically. */
-  recoverLocal(input: LocalRecoveryInput): Promise<void | LocalFactorResetSummary> {
+  /** The explicit capability, and the controller reads that enforce it, for hooked administration. */
+  get supportsLocalAdministration(): boolean {
+    return this.readiness.localAdministration === "v1" && typeof this.#subjects.inTransaction === "function"
+      && typeof this.#subjects.emailInUse === "function" && typeof this.#subjects.hasNativeSessions === "function";
+  }
+
+  /**
+   * Protected local recovery: replaces the password and revokes the account's sessions atomically.
+   * `hooks` works as for `provisionLocal`; without them the original behaviour stays.
+   */
+  recoverLocal(input: LocalRecoveryInput, hooks?: LocalAdministrationHooks): Promise<void | LocalFactorResetSummary> {
     for (const value of [input.principalId, input.newPassword, input.actor]) {
       if (typeof value !== "string" || !value || value.length > 1024) return Promise.reject(new AuthenticationProviderError("invalid_input", "Recovery input is invalid."));
     }
     if (input.factors !== undefined && input.factors !== "preserve" && input.factors !== "reset") return Promise.reject(new AuthenticationProviderError("invalid_input", "Recovery input is invalid."));
+    const { principalId, newPassword, actor, factors } = input;
+    if (hooks === undefined) return this.#recoverLegacy({ principalId, newPassword, actor, ...(factors ? { factors } : {}) });
+    const caller = administrationHooks(hooks);
+    if (!caller || newPassword.length < LOCAL_PASSWORD.min || newPassword.length > LOCAL_PASSWORD.max) {
+      return Promise.reject(new AuthenticationProviderError("invalid_input", "Recovery input is invalid."));
+    }
+    const reset = factors === "reset";
+    if (reset && !this.supportsLocalFactorReset) return Promise.reject(new AuthenticationProviderError("recovery_unavailable", "Explicit factor recovery is unavailable."));
+    const refused = this.#administrationRefusal(caller);
+    if (refused) return Promise.reject(refused);
+    const events = new Set<ProviderAuditEvent>(["authentication.provider.password_recovered", ...(reset ? ["authentication.provider.factors_reset" as const] : [])]);
+    const state = new LocalAdministration("recover", principalId, actor, caller.revision, caller.authenticationMethod, events, reset, null);
+    const request: LocalRecoveryInput = { principalId, newPassword, actor, ...(factors ? { factors } : {}) };
+    return this.#administer(state, caller, control => (reset
+      ? this.#instance.recoverLocalWithFactorReset!({ ...request, administration: control })
+      : this.#instance.recoverLocal({ ...request, administration: control })), summary => {
+      if (!reset) return undefined;
+      const value = record(summary);
+      if (typeof value.totp !== "boolean" || !Number.isSafeInteger(value.passkeys) || (value.passkeys as number) < 0) {
+        throw new AuthenticationProviderError("outcome_committed", "Recovery committed, but its summary was not confirmed.", true);
+      }
+      return { totp: value.totp, passkeys: value.passkeys as number };
+    });
+  }
+
+  #recoverLegacy(input: LocalRecoveryInput): Promise<void | LocalFactorResetSummary> {
     return this.#run(async () => {
       if (input.factors === "reset" && !this.supportsLocalFactorReset) {
         throw new AuthenticationProviderError("recovery_unavailable", "Explicit factor recovery is unavailable.");
@@ -960,6 +1235,98 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
       }
       await this.#instance.recoverLocal(request);
     });
+  }
+
+  /** Refusals that need no borrow. An unsupported provider is refused before anything it could write. */
+  #administrationRefusal(caller: Readonly<LocalAdministrationHooks>): AuthenticationProviderError | null {
+    if (!this.supportsLocalAdministration) return new AuthenticationProviderError("provider_unavailable", "Account administration is unavailable.");
+    if (caller.signal?.aborted) return failed("cancelled");
+    return null;
+  }
+
+  /**
+   * One hooked change in one actual borrow: preflight, the provider's work with
+   * its decision points, then confirmation of what committed. Failures are
+   * reported by phase: after COMMIT never as a refusal, during an uncertain
+   * COMMIT as unconfirmed, and before it as the first controller or caller refusal.
+   */
+  #administer<T>(state: LocalAdministration, caller: Readonly<LocalAdministrationHooks>, work: (control: LocalAdministrationControl) => Promise<unknown>, confirm: (result: unknown) => T): Promise<T> {
+    const control = this.#control(state, caller);
+    const pending = this.#run(async () => {
+      this.#input.storage.runControllerOperation(() => {
+        try { this.#target(state, "preflight"); } catch (error) { state.halt(safeError(error)); throw error; }
+      });
+      const result = await work(control);
+      if (state.phase !== "committed") throw orderRefused();
+      return this.#input.storage.runControllerOperation(() => {
+        if (this.#subjects.inTransaction!()) throw failed("outcome_committed", true);
+        return confirm(result);
+      });
+    }, { signal: caller.signal, administration: state });
+    return pending.catch((error: unknown) => { throw this.#administrationFailure(state, error); });
+  }
+
+  #administrationFailure(state: LocalAdministration, error: unknown): unknown {
+    if (state.phase === "committed") return error instanceof AuthenticationProviderError && error.committed ? error : failed("outcome_committed", true);
+    if (state.phase === "committing") return failed("outcome_unconfirmed");
+    return state.refusal ? state.refusal.error : error;
+  }
+
+  /** The provider-facing decision points. Each runs synchronously in this change's actual borrow. */
+  #control(state: LocalAdministration, caller: Readonly<LocalAdministrationHooks>): LocalAdministrationControl {
+    const step = (name: AdministrationStep) => {
+      const transition = ADMINISTRATION_STEPS[name];
+      if (state.stepping || state.phase !== transition.from || this.#operations.getStore()?.administration !== state || !this.#input.storage.operationActive()) state.refuse();
+      state.stepping = true;
+      try {
+        this.#input.storage.runControllerOperation(() => {
+          const inside = name !== "commit";
+          if (this.#subjects.inTransaction!() !== inside || state.open !== inside) state.refuse();
+          // Cancellation counts until the change crosses, never after.
+          if (name === "commit" && caller.signal?.aborted) throw failed("cancelled");
+          this.#target(state, name);
+          if (name === "beforeCommit") this.#completed(state);
+          // Maintenance and configuration; at COMMIT only configuration, as for legacy recovery.
+          // The guard is trusted controller code, so its own refusal is what the caller gets.
+          const available = this.#input.assertAvailable;
+          if (available) state.call(() => available(name === "beforeCommit" ? "commit" : undefined));
+          if (name === "commit") state.call(caller.commit);
+          else if (name === "recheck") state.call(caller.recheck);
+        });
+      } catch (error) { state.halt(safeError(error)); throw error; } finally { state.stepping = false; }
+      // Nothing may have halted the change meanwhile; a halted change never advances.
+      if (state.phase !== transition.from) state.refuse();
+      state.phase = transition.to;
+    };
+    return Object.freeze({ commit: () => step("commit"), recheck: () => step("recheck"), beforeCommit: () => step("beforeCommit") });
+  }
+
+  /** Current target state, with fixed refusal codes. Recovery keeps the exact subject and linkage it started with. */
+  #target(state: LocalAdministration, step: AdministrationStep | "preflight"): void {
+    const subjects = this.#subjects, principalId = state.principalId;
+    if (subjects.activeAccountKind(principalId) !== "human") throw new AuthenticationProviderError("principal_unavailable", "The active account principal is unavailable.");
+    if (state.kind === "provision") {
+      // The mapping this change wrote is checked by `#completed` instead.
+      if (step === "beforeCommit") return;
+      if (subjects.hasSubjectHistory(principalId)) throw new AuthenticationProviderError("subject_conflict", "The principal already has a provider account.");
+      if (subjects.emailInUse!(state.email!)) throw new AuthenticationProviderError("email_in_use", "The email address is already in use.");
+      return;
+    }
+    const current = subjects.findByPrincipal(principalId);
+    if (!current) throw new AuthenticationProviderError("not_linked", "The principal has no provider account.");
+    if (step === "preflight" && state.subject === null) { state.subject = current.subject; state.linkedAt = current.linkedAt; }
+    if (current.subject !== state.subject || current.linkedAt !== state.linkedAt || subjects.resolveActivePrincipal(current.subject) !== principalId) {
+      throw new AuthenticationProviderError("subject_conflict", "The provider account changed.");
+    }
+  }
+
+  /** Just before COMMIT: every expected audit, the resulting mapping, and no session of the subject left. */
+  #completed(state: LocalAdministration): void {
+    const subjects = this.#subjects;
+    if (state.subject === null || [...state.events].some(event => !state.recorded.has(event)) || state.reset !== state.resetFactors) state.refuse();
+    const mapping = subjects.findByPrincipal(state.principalId);
+    if (!mapping || mapping.subject !== state.subject || mapping.linkedAt !== state.linkedAt || mapping.status !== "active"
+      || subjects.resolveActivePrincipal(state.subject) !== state.principalId || subjects.hasNativeSessions!(state.subject)) state.refuse();
   }
 
   revokeSession(sessionId: string): Promise<void> {
@@ -1037,10 +1404,10 @@ export class AuthenticationProviderRuntime implements ProviderSessionAuthority {
     return { result, settled: pending.then(noop, noop).then(() => execution?.then(noop, noop)) };
   }
 
-  #run<T>(operation: () => Promise<T>, options?: { signal?: AbortSignal | undefined; reserved?: boolean; issued?: ProviderOperation["issued"] }): Promise<T> {
+  #run<T>(operation: () => Promise<T>, options?: { signal?: AbortSignal | undefined; reserved?: boolean; issued?: ProviderOperation["issued"]; administration?: LocalAdministration }): Promise<T> {
     if (this.#disposal) return Promise.reject(new AuthenticationProviderError("provider_disposed", "The authentication provider was disposed."));
-    const { issued, ...admission } = options ?? {};
-    const state: ProviderOperation = { invalidationFailed: false, issued };
+    const { issued, administration, ...admission } = options ?? {};
+    const state: ProviderOperation = { invalidationFailed: false, issued, administration };
     const pending = this.#operations.run(state, async () => {
       let result: T;
       try { result = await this.#input.storage.borrow(operation, admission); } catch (error) {

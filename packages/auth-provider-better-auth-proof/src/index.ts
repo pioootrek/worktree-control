@@ -133,7 +133,9 @@ class BetterAuthProofProvider implements AuthenticationProviderInstance {
       await deleteUserSessions(subject);
       await this.#invalidatePasswordProofs(context.adapter, subject);
     });
-    return { providerId: PROVIDER_ID, implementationVersion: IMPLEMENTATION_VERSION, library: { name: "better-auth", version: BETTER_AUTH_VERSION }, schema: "verified", ...(this.#host.protection.resetLocalFactors ? { localFactorReset: "v1" as const } : {}) };
+    // `localAdministration`: provisioning and recovery call the controller's decision points when it passes them.
+    return { providerId: PROVIDER_ID, implementationVersion: IMPLEMENTATION_VERSION, library: { name: "better-auth", version: BETTER_AUTH_VERSION }, schema: "verified",
+      ...(this.#host.protection.resetLocalFactors ? { localFactorReset: "v1" as const } : {}), localAdministration: "v1" };
   }
 
   /**
@@ -338,12 +340,16 @@ class BetterAuthProofProvider implements AuthenticationProviderInstance {
     this.#assertPassword(context.password.config, input.password);
     // Hash before the transaction to keep the connection borrow short.
     const hash = await context.password.hash(input.password);
+    // The controller decides here, after the slow step and before BEGIN; then at entry and before COMMIT.
+    input.administration?.commit();
     return runWithTransaction(context.adapter, async () => {
+      input.administration?.recheck();
       const user = await context.internalAdapter.createUser({ email, name: input.name, emailVerified: false }, { method: "admin" });
       await this.#options.faultInjection?.afterProvisionedUser?.();
       await context.internalAdapter.linkAccount({ userId: user.id, providerId: "credential", accountId: user.id, password: hash });
       this.#host.subjects.link({ subject: user.id, principalId: input.principalId, actor: input.actor });
       this.#host.subjects.record("authentication.provider.account_provisioned", { subject: user.id, principalId: input.principalId, actor: input.actor });
+      input.administration?.beforeCommit();
       return { subject: user.id };
     });
   }
@@ -354,7 +360,7 @@ class BetterAuthProofProvider implements AuthenticationProviderInstance {
   }
 
   async recoverLocalWithFactorReset(input: LocalRecoveryInput): Promise<LocalFactorResetSummary> {
-    if (input.factors !== "reset" || !this.#host.protection.resetLocalFactors || !input.assertCurrent) throw new Error("Recovery unavailable.");
+    if (input.factors !== "reset" || !this.#host.protection.resetLocalFactors || (!input.assertCurrent && !input.administration)) throw new Error("Recovery unavailable.");
     return (await this.#recover(input, true))!;
   }
 
@@ -366,9 +372,11 @@ class BetterAuthProofProvider implements AuthenticationProviderInstance {
     await this.#options.faultInjection?.beforeRecoveryHash?.();
     const hash = await context.password.hash(input.newPassword);
     input.assertCurrent?.();
+    input.administration?.commit();
     const subject = mapping.subject;
     return runWithTransaction(context.adapter, async () => {
       input.assertCurrent?.();
+      input.administration?.recheck();
       const current = this.#host.subjects.findByPrincipal(input.principalId);
       if (current?.subject !== subject || current.linkedAt !== mapping.linkedAt) throw new Error("Recovery mapping changed.");
       await context.internalAdapter.deleteUserSessions(subject);
@@ -379,6 +387,7 @@ class BetterAuthProofProvider implements AuthenticationProviderInstance {
       if (reset) this.#host.subjects.record("authentication.provider.factors_reset", { subject, principalId: input.principalId, actor: input.actor });
       await this.#options.faultInjection?.beforeRecoveryCommit?.();
       input.assertCurrent?.("commit");
+      input.administration?.beforeCommit();
       return summary;
     });
   }

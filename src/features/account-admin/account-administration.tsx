@@ -16,12 +16,13 @@ import {
   DEFAULT_TOKEN_LABEL, TOKEN_LABEL_MAX, deliversToken, isForbidden, isLastAdmin, isLoginStale, isRequestInProgress, isResourceHidden,
   isRevisionConflict, isTokenNotFound, isUnauthenticated, localInstant, mayHaveTakenEffect, newIntentKey, tokenLabelProblem, tookEffect,
   type AccountAdminCredential, type AccountDetail, type AccountDisableResult, type AccountId, type AccountKind, type AccountOperationError,
-  type AccountTokenIssueInput, type AccountTokenReceipt, type AccountTokenRevokeResult, type AccountTokenSummary, type ProjectId,
-  type RoleChangeResult, type RoleRevision,
+  type AccountProviderReceipt, type AccountTokenIssueInput, type AccountTokenReceipt, type AccountTokenRevokeResult, type AccountTokenSummary, type ProjectId,
+  type RecoveryFactors, type RoleChangeResult, type RoleRevision,
 } from "./account-admin-client";
 import {
   AccountDetailPanel, AccountList, AdminRefusal, AttemptError, describeRoleChangeError, describeTokenError, focusable, formatInstant,
 } from "./account-admin-views";
+import { ProviderCredentialActions, ProviderCredentialDialog, type ProviderAction } from "./provider-credential";
 import { useAccountAdministration, type AccountAdministration as Administration } from "./use-account-administration";
 
 /** Account mode authenticates only with the same-origin HttpOnly session cookie. */
@@ -36,6 +37,8 @@ type TokenDialog =
   | { opening: number; action: "issue"; accountId: AccountId; replacing: boolean }
   | { opening: number; action: "revoke"; accountId: AccountId; token: AccountTokenSummary };
 type TokenDialogRequest = TokenDialog extends infer D ? D extends TokenDialog ? Omit<D, "opening"> : never : never;
+/** The open sign-in dialog of the open human account, by a number unique to each opening. */
+interface ProviderDialog { opening: number; action: ProviderAction; accountId: AccountId }
 
 /**
  * The Accounts view of the account-mode dashboard: a paged list, an explicit
@@ -48,7 +51,8 @@ type TokenDialogRequest = TokenDialog extends infer D ? D extends TokenDialog ? 
  * nothing private or privileged outlives the authority that showed it.
  * The same applies to the token dialogs: a refusal, a restart, another
  * selection, Back or leaving the view closes them, and with them any issued
- * token still on screen.
+ * token still on screen, and to the sign-in dialog of a human account (set up
+ * or recover), which takes any typed password with it.
  */
 export function AccountAdministration({ currentAccountId, onSessionLost, onReauthenticate, onManageProject }: {
   /** The signed-in account; disabling it ends this session. */
@@ -56,9 +60,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   /**
    * The session cookie stopped being valid. The optional notice key is shown
    * on the sign-in screen: a confirmed self-disable, or one whose outcome is
-   * unknown because the session ended before the answer.
+   * unknown because the session ended before the answer; or a session that a
+   * recovery of one's own account ended.
    */
-  onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain") => void;
+  onSessionLost: (notice?: "accountAdmin.selfDisabled" | "accountAdmin.selfDisableUncertain" | "accountAdmin.provider.selfRecovered"
+    | "accountAdmin.provider.selfRecoverUncertain" | "account.sessionLost") => void;
   /** Start the global sign-out so the user can sign in again for a fresh login. */
   onReauthenticate: () => void;
   /** Open the role management of one project named in an account's roles. */
@@ -79,6 +85,9 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const [tokenDialog, setTokenDialog] = useState<TokenDialog | null>(null);
   /** The control that opened the token dialog: the issue button or one token's revoke button. */
   const tokenTrigger = useRef<HTMLElement | null>(null);
+  const [providerDialog, setProviderDialog] = useState<ProviderDialog | null>(null);
+  /** The control that opened the sign-in dialog. */
+  const providerTrigger = useRef<HTMLElement | null>(null);
   /**
    * What this view's own mutation proved before the refusal of its release
    * ended the epoch: `selfRevoked` when it was this session's own
@@ -93,6 +102,15 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const heading = useRef<HTMLHeadingElement>(null);
   /** The session ended: the sign-in screen owns focus from now on. */
   const signInOwnsFocus = useRef(false);
+  /**
+   * The page was hidden while this session's own recovery was running or had
+   * an outcome never learned: it may have committed and ended the session
+   * while the page was stored. One use: the first re-read of the restored page
+   * consumes it, and a lost session that re-read meets is reported as that
+   * recovery's unknown outcome. A refusal or restart clears it. It holds no
+   * account, key or password, and lives only in this mounted view.
+   */
+  const selfRecoveryUnknown = useRef(false);
   const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   // Called synchronously with every refusal and restart: private transient state goes with the rows.
   const reset = useCallback(() => {
@@ -101,8 +119,11 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     setCreating(null);
     setTokenDialog(null);
     tokenTrigger.current = null;
+    setProviderDialog(null);
+    providerTrigger.current = null;
     focusDetail.current = null;
     returnTo.current = null;
+    selfRecoveryUnknown.current = false;
   }, []);
   const admin = useAccountAdministration({ credential: SESSION_CREDENTIAL, onUnauthenticated: lost, onAuthorityReset: reset });
 
@@ -146,8 +167,10 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     (row ?? listHeading.current)?.focus();
   }, [detail]);
 
-  const select = (accountId: AccountId) => { setNotice(null); setTokenDialog(null); focusDetail.current = accountId; admin.select(accountId); };
-  const back = () => { setTokenDialog(null); returnTo.current = detail?.accountId ?? null; admin.closeDetail(); };
+  const select = (accountId: AccountId) => {
+    setNotice(null); setTokenDialog(null); setProviderDialog(null); focusDetail.current = accountId; admin.select(accountId);
+  };
+  const back = () => { setTokenDialog(null); setProviderDialog(null); returnTo.current = detail?.accountId ?? null; admin.closeDetail(); };
 
   const created = (accountId: AccountId) => {
     setNotice(t("accountAdmin.create.done", { id: accountId }));
@@ -182,13 +205,27 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
     closeToken(opening);
     if (unresolved && !signInOwnsFocus.current) admin.revalidate();
   };
-  // A page restored from history may show metadata older than an attempt dropped when it was hidden: re-read it, reads only.
+  /** This session's own recovery ended it: `confirmed` only for a validated receipt or an answer stating the commit. */
+  const selfRecoveryEnded = useCallback((confirmed: boolean) => {
+    // Otherwise the sign-in screen says the outcome is unknown, which is neither a success nor an ordinary expiry.
+    signInOwnsFocus.current = true;
+    onSessionLost(confirmed ? "accountAdmin.provider.selfRecovered" : "accountAdmin.provider.selfRecoverUncertain");
+  }, [onSessionLost]);
+  // A page restored from history may show metadata older than an attempt dropped when it was hidden: re-read it, reads
+  // only, and never on a fresh load. After this session's own recovery was abandoned with an unknown outcome, a lost
+  // session met by this re-read may be that recovery's commit; the hint is consumed here whatever the re-read meets.
   const { revalidate } = admin;
   useEffect(() => {
-    const show = (event: PageTransitionEvent) => { if (event.persisted && !signInOwnsFocus.current) revalidate(); };
+    const show = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      const recovering = selfRecoveryUnknown.current;
+      selfRecoveryUnknown.current = false;
+      if (signInOwnsFocus.current) return;
+      revalidate(recovering ? { onUnauthenticated: () => selfRecoveryEnded(false) } : undefined);
+    };
     window.addEventListener("pageshow", show);
     return () => window.removeEventListener("pageshow", show);
-  }, [revalidate]);
+  }, [revalidate, selfRecoveryEnded]);
   // The notice names only the account and token IDs, never the token.
   const tokenIssued = (receipt: AccountTokenReceipt, delivered: boolean) => {
     setNotice(t(delivered ? "accountAdmin.tokenIssue.issued" : "accountAdmin.tokenIssue.receiptNotice", { id: receipt.accountId, tokenId: receipt.tokenId }));
@@ -197,6 +234,39 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
   const tokenRevoked = (result: AccountTokenRevokeResult) => {
     setNotice(t(result.changed ? "accountAdmin.tokenRevoke.done" : "accountAdmin.tokenRevoke.unchanged", { id: result.accountId, tokenId: result.tokenId }));
     admin.settle(result.accountId);
+  };
+  const openProvider = (action: ProviderAction, accountId: AccountId, trigger: HTMLElement) => {
+    setNotice(null);
+    openings.current += 1;
+    providerTrigger.current = trigger;
+    setProviderDialog({ opening: openings.current, action, accountId });
+  };
+  /**
+   * As for a token dialog: closing after an attempt whose outcome was never
+   * learned re-reads the account, reads only. After a recovery of one's own
+   * account, a lost session met by that re-read may be the recovery's own
+   * commit: the sign-in screen says the outcome is unknown, never that the
+   * password changed. Any other read reports a lost session as usual.
+   */
+  const closeProvider = (opening: number, unresolved: boolean, recoveringSelf: boolean) => {
+    setProviderDialog(current => (current?.opening === opening ? null : current));
+    if (!unresolved || signInOwnsFocus.current) return;
+    admin.revalidate(recoveringSelf ? { onUnauthenticated: () => selfRecoveryEnded(false) } : undefined);
+  };
+  /**
+   * The page was hidden: the dialog already emptied its passwords and abandoned any running attempt. Nothing is sent
+   * or read now; the restored page re-reads. Only this session's own recovery leaves the hint, and only when an attempt
+   * was running or its outcome was never learned: another account's recovery, a setup or no attempt leave none.
+   */
+  const hideProvider = (opening: number, outcomeUnknown: boolean, recoveringSelf: boolean) => {
+    setProviderDialog(current => (current?.opening === opening ? null : current));
+    if (outcomeUnknown && recoveringSelf) selfRecoveryUnknown.current = true;
+  };
+  // The notice names the account only: never the email, the name or the password.
+  const providerDone = (action: ProviderAction, receipt: AccountProviderReceipt, factors: RecoveryFactors | null) => {
+    setNotice(t(action === "enroll" ? "accountAdmin.provider.enrolled" : factors === "reset" ? "accountAdmin.provider.recoveredReset" : "accountAdmin.provider.recovered",
+      { id: receipt.accountId }));
+    admin.settle(receipt.accountId);
   };
   const adminChanged = (result: RoleChangeResult) => {
     const key = result.granted
@@ -259,6 +329,8 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
               onRevokeToken={detail.account?.kind === "agent" ? (token, trigger) => openToken({ action: "revoke", accountId: detail.accountId, token }, trigger) : undefined}
               actions={detail.account ? (
                 <>
+                  <ProviderCredentialActions account={detail.account} isSelf={detail.account.accountId === currentAccountId}
+                    onOpen={(action, trigger) => openProvider(action, detail.accountId, trigger)} />
                   {detail.account.kind === "agent" && (
                     <AgentTokenActions account={detail.account}
                       onIssue={(replacing, trigger) => openToken({ action: "issue", accountId: detail.accountId, replacing }, trigger)} />
@@ -333,6 +405,25 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
           onReauthenticate={onReauthenticate}
         />
       ))}
+      {/* Only while authority holds and the same account is open: anything else unmounts it, and any typed password with it. */}
+      {allowed && providerDialog && detail?.accountId === providerDialog.accountId && (
+        <ProviderCredentialDialog
+          key={providerDialog.opening}
+          action={providerDialog.action}
+          accountId={providerDialog.accountId}
+          isSelf={providerDialog.accountId === currentAccountId}
+          admin={admin}
+          onClose={unresolved => closeProvider(providerDialog.opening, unresolved,
+            providerDialog.action === "recover" && providerDialog.accountId === currentAccountId)}
+          onHidden={outcomeUnknown => hideProvider(providerDialog.opening, outcomeUnknown,
+            providerDialog.action === "recover" && providerDialog.accountId === currentAccountId)}
+          returnFocus={() => restoreFocus(providerTrigger.current, detailHeading.current)}
+          onDone={providerDone}
+          onSelfRecovered={selfRecoveryEnded}
+          onSavedBeforeLoss={() => setLostAfterSave("saved")}
+          onReauthenticate={onReauthenticate}
+        />
+      )}
     </section>
   );
 }

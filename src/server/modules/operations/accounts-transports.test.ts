@@ -44,12 +44,14 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "account_list"];
-/** The other M† tools (D3-1c token delivery, D3-1b role administration), listed in the registry's order around the account tools. */
+/** The other M† tools (D3-1d provider accounts, D3-1c token delivery, D3-1b role administration), listed in the registry's order around the account tools. */
+const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
 const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ADMIN_ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke"], ROLE_TOOLS = ["role_grant", "role_list", "role_revoke"];
 const OTHER_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
 /** Every tool a full-authority caller sees, in the registry's order. */
-const FULL_TOOLS = [...ACCOUNT_TOOLS, ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...OTHER_TOOLS.slice(0, 4), ...ROLE_TOOLS, ...OTHER_TOOLS.slice(4)];
+const FULL_TOOLS = [ACCOUNT_TOOLS[0], ACCOUNT_TOOLS[1], PROVIDER_TOOLS[0], ACCOUNT_TOOLS[2], ACCOUNT_TOOLS[3], PROVIDER_TOOLS[1],
+  ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...OTHER_TOOLS.slice(0, 4), ...ROLE_TOOLS, ...OTHER_TOOLS.slice(4)];
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
 type Listener = "api" | "unix" | "worker";
@@ -167,11 +169,14 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
-  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the token and role tools", async () => {
+  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the provider account, token and role tools", async () => {
     const w = await world("open");
     expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(w.composed.registry.idsOn("mcp"));
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
-      .toEqual([...ACCOUNT_OPERATION_IDS, "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"]);
+      .toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
+        "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"]);
+    expect(FULL_TOOLS).toHaveLength(18);
+    expect(OTHER_TOOLS).toHaveLength(5);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);
     expect(operationsMcpCatalogue(false).map(tool => tool.name)).toEqual(OTHER_TOOLS);
@@ -194,7 +199,8 @@ describe("account operations: routing and the MCP catalogue", () => {
       expect(await w.post("worker", id, inputs[id], { secret: w.f.installationSecret }).reply, id).toMatchObject({ status: 404, body: error("not_found", 404, "operation_not_found", "none", null) });
       expect(w.counts.mint, id).toBe(mints);
     }
-    for (const path of ["account.List", "account.list/", "account.enroll", "account", "accounts.list", "account.list%2f", "account..list"]) {
+    // `account.enroll` is a registered operation (D3-1d); `account.register` names none.
+    for (const path of ["account.List", "account.list/", "account.register", "account", "accounts.list", "account.list%2f", "account..list"]) {
       for (const listener of ["api", "unix"] as const) {
         expect(await w.post(listener, path, {}, { secret: listener === "api" ? w.f.installationSecret : undefined }).reply, `${listener} ${path}`)
           .toMatchObject({ status: 404, body: error("not_found", 404, "operation_not_found", "none", null) });

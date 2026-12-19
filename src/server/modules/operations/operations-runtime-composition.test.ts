@@ -14,7 +14,8 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { VerifiedProviderSession } from "@/server/modules/authentication";
 import { installationPermissions, projectPermissions, roleDefinitions } from "@/shared/contracts/operations";
 import type { AuthenticationContext } from "./authentication-context";
-import { OperationRegistry } from "./operation";
+import { OperationError } from "./errors";
+import { OperationRegistry, type Operation } from "./operation";
 import { sessionDescribe, MAX_DESCRIBED_PROJECTS } from "./session-describe";
 import { hash, iso, token, none, presentedBearer, NOW } from "./adapters/credential-verifier-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
@@ -484,7 +485,8 @@ describe("real operations composition under strict admission", () => {
 
   it("pins the production registry and logs disposal failures without thrown values or credential facts", async () => {
     const f = await fixture("open"), c = f.composition!;
-    const accounts = ["account.create", "account.disable", "account.get", "account.list", "account.token_issue", "account.token_revoke"];
+    const accounts = ["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
+      "account.token_issue", "account.token_revoke"];
     const roles = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
     const all = [...accounts, roles[0], roles[1], "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
       roles[2], roles[3], roles[4], "session.describe"];
@@ -499,8 +501,8 @@ describe("real operations composition under strict admission", () => {
     expect(get("session.another")).toBeUndefined();
     expect(ids()).toEqual(all);
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
-      // Project reads, the thread write, account, token and role administration are HTTP (API and unix), MCP and CLI operations; the
-      // worker listener serves describe only. On MCP the account and role tools are M†: the request adapter lists and dispatches
+      // Project reads, the thread write, account (enrollment and recovery included), token and role administration are HTTP
+      // (API and unix), MCP and CLI operations; the worker listener serves describe only. On MCP the account and role tools are M†: the request adapter lists and dispatches
       // them for full authority only, so the registry does not exclude the listener.
       const expected = listener === "worker" ? ["session.describe"] : all;
       expect([...accounts, ...roles].every(id => all.includes(id))).toBe(true);
@@ -516,6 +518,70 @@ describe("real operations composition under strict admission", () => {
     c.runtime.observer.streamDisposalFailed({ operationId: "session.describe", kind: "timed_out" });
     expect(f.logs.controller).toHaveBeenCalledExactlyOnceWith("operations.stream_disposal_failed", { operationId: "session.describe", kind: "timed_out" });
     expect(CONTROLLER_OPERATION_SESSION_POLICY).toEqual({ stagedCapacity: 16, stagedTtlMs: 5000 });
+  });
+});
+
+describe("provider account operations (D3-1d)", () => {
+  /** The thrown value's `reason`, or the value itself when it is no operation error. */
+  const outcome = (call: () => void): unknown => {
+    try { call(); return "ok"; } catch (error) { return error instanceof OperationError ? error.reason : error; }
+  };
+
+  it("decides on the provider's actual borrow only, outside a transaction at commit and inside one at recheck", async () => {
+    const f = await fixture("better-auth"), decision = f.composition!.runtime.providerDecision!;
+    const storage = f.store.authenticationProviderStorage();
+    // Strict admission refuses this read anywhere but an admitted phase or the borrow's controller operation.
+    const decide = vi.fn(() => { f.store.getAuthenticationPolicy(); });
+    expect(typeof decision).toBe("function");
+    expect(outcome(() => decision("commit", decide))).toBe("provider_borrow_inactive");
+    expect(outcome(() => decision("recheck", decide))).toBe("provider_borrow_inactive");
+    expect(outcome(() => decision("bogus" as never, decide))).toBe("provider_decision_phase");
+    expect(await f.store.admission.run(() => outcome(() => decision("commit", decide)))).toBe("provider_borrow_inactive");
+    expect(decide).not.toHaveBeenCalled();
+    const failure = new Error("synthetic refusal");
+    const seen: unknown[] = [];
+    await storage.borrow(async () => {
+      seen.push(outcome(() => decision("commit", decide)));
+      seen.push(outcome(() => decision("recheck", decide)));
+      storage.runControllerOperation(() => f.database.transaction(() => {
+        seen.push(outcome(() => decision("commit", decide)));
+        seen.push(outcome(() => decision("recheck", decide)));
+      })());
+      // What `decide` throws comes back unchanged.
+      seen.push(outcome(() => decision("commit", () => { throw failure; })));
+    });
+    expect(seen).toEqual(["ok", "provider_transaction_state", "provider_transaction_state", "ok", failure]);
+    expect(seen[4]).toBe(failure);
+    expect(decide).toHaveBeenCalledTimes(2);
+    // After the borrow ended its decisions are closed again.
+    expect(outcome(() => decision("commit", decide))).toBe("provider_borrow_inactive");
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers enrollment and recovery without a provider port, answering provider_unavailable before anything else", async () => {
+    const f = await fixture("better-auth"), c = f.composition!;
+    const context = await f.context(none(), null, "unix");
+    const mutation = (registry: typeof c.registry, id: string) => {
+      const operation = registry.get(id);
+      expect(operation?.kind).toBe("mutation");
+      return operation as unknown as Operation<unknown, unknown, object>;
+    };
+    const enroll = mutation(c.registry, "account.enroll"), recover = mutation(c.registry, "account.recover");
+    const unavailable = { ok: false, error: { category: "unavailable", status: 503, reason: "provider_unavailable", retry: "none", effect: "not_started" } };
+    expect(await c.runner.run(enroll, context, { accountId: "hana", email: "hana@example.org", name: "Hana", password: "Correct horse battery 1" }))
+      .toEqual(unavailable);
+    expect(await c.runner.run(recover, context, { accountId: "hana", newPassword: "Correct horse battery 1" })).toEqual(unavailable);
+    // An explicit null is the same; a port given here is the one both operations call.
+    const port = { enroll: vi.fn(async () => undefined), recover: vi.fn(async () => undefined) };
+    const withNull = f.build({ accountProvider: null });
+    expect(await withNull.runner.run(mutation(withNull.registry, "account.recover"), context, { accountId: "hana", newPassword: "Correct horse battery 1" }))
+      .toEqual(unavailable);
+    const withPort = f.build({ accountProvider: port });
+    const refused = await withPort.runner.run(mutation(withPort.registry, "account.enroll"), context,
+      { accountId: "hana", email: "hana@example.org", name: "Hana", password: "Correct horse battery 1" });
+    // The port resolved without either hook: the handler cannot know what it did.
+    expect(refused).toMatchObject({ ok: false, error: { category: "outcome_unknown", reason: "commit_point_not_declared", effect: "unknown" } });
+    expect(port.enroll).toHaveBeenCalledTimes(1); expect(port.recover).not.toHaveBeenCalled();
   });
 });
 

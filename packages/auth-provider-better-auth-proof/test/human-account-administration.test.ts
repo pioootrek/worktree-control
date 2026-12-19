@@ -1,4 +1,5 @@
 import { AdminRequestError, requestAdminSocket } from "@/server/admin-socket";
+import { SessionDescribeError } from "@/cli/session-describe";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,8 @@ import type { ProviderSessionActor } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { knowledgePermissions } from "@/shared/contracts/authorization";
 import { runtimeActions } from "@/shared/contracts/runtime-access";
+import type { PublicOperationError } from "@/shared/contracts/operations";
+import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { aroundBrowser, BrowserClient, TRANSPORT_LIMITS } from "./browser-authentication-fixture";
 import { cliFixture, onlineCliFixture } from "./cli-provider-fixture";
 import { count, ORIGIN, HUMAN_PASSWORD, readCommitted } from "./fixture";
@@ -35,6 +38,39 @@ async function project(f: Awaited<ReturnType<typeof onlineCliFixture>>, id: stri
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture"));
   return id;
 }
+/** The released receipt of `account enroll` and `account recover` (D3-1d): exactly the account and a fresh revision. */
+const receipt = (accountId: string) => ({ accountId, revision: expect.stringMatching(/^[0-9a-f]{32}$/) });
+/** The public error of an operation refusal; a success or any other failure fails the test. */
+const refusal = (pending: Promise<unknown>): Promise<PublicOperationError> => pending.then(
+  () => { throw new Error("Expected an operation refusal."); },
+  (error: unknown) => { if (!(error instanceof SessionDescribeError)) throw error; return error.error; });
+const notEnabled = { category: "unavailable", reason: "accounts_not_enabled", effect: "not_started" } as const;
+/** One provider audit event type: author, account, the change's revision and the author's method. */
+const providerEvents = (path: string, eventType: string) => readCommitted(path, db => db.prepare("SELECT actor,json_extract(details_json,'$.principalId') account,"
+  + "json_extract(details_json,'$.revision') revision,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type=? ORDER BY id").all(eventType));
+const sessionsOf = (path: string, principalId: string) => readCommitted(path, db => (db.prepare("SELECT count(*) n FROM authentication_ba_session s "
+  + "JOIN authentication_provider_subjects m ON m.subject=s.userId WHERE m.principal_id=?").get(principalId) as { n: number }).n);
+const OPEN_SEED_ACTOR = "human-account-open-seed";
+/**
+ * Sign-ins for an open-boot negative control. account.enroll needs better-auth and is refused here before any
+ * effect (checked first), so the sign-ins are seeded test-only on THIS owner's own provider lifetime: its supported
+ * `prepareBrowserAuthentication` runs the one guarded load of the pinned configuration, and the runtime's low-level
+ * protected `provisionLocal` checks the active human with no provider history and links it in the guarded borrow.
+ * No account operation succeeds in open boot, and nothing is added to the product.
+ */
+async function seedOpenSignIns(f: Awaited<ReturnType<typeof onlineCliFixture>>, humans: ReadonlyArray<readonly [string, number]>) {
+  expect(await f.runCore(() => f.authentication.mode())).toBe("open");
+  for (const [id, n] of humans) expect(await refusal(f.account(["enroll", id, ...f.input(enroll(n))]))).toMatchObject(notEnabled);
+  expect(f.loads()).toBe(0); expect(count(f.paths.databasePath, "authentication_ba_user")).toBe(0);
+  await f.administration.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(f.store, f.administration.identity) });
+  expect(f.loads()).toBe(1);
+  for (const [id, n] of humans) {
+    const { subject } = await f.runtime().provisionLocal({ principalId: id, ...enroll(n), actor: OPEN_SEED_ACTOR });
+    expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT subject,status FROM authentication_provider_subjects WHERE principal_id=?").all(id)))
+      .toEqual([{ subject, status: "active" }]);
+  }
+  expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
+}
 const membership = (principalId: string, id: string, expectedRevision = 0, role = "operator", permissions = ["knowledge:read", "knowledge:write"]) =>
   ({ principalId, scope: { kind: "knowledge-project", id }, expectedRevision, role, permissions });
 /**
@@ -47,8 +83,13 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   let cleanupHttp: ReturnType<typeof createControllerServer> | undefined;
   try {
   const h1 = await create(f), h2 = await create(f), k1 = await project(f, "k1"), k2 = await project(f, "k2");
-  await f.run(["enroll", "--principal-id", h1, ...f.input(enroll(1))]);
-  await f.run(["enroll", "--principal-id", h2, ...f.input(enroll(2))]);
+  if ((options.mode ?? "better-auth") === "better-auth") {
+    // The operator enrolls both sign-ins through account.enroll on the private socket; that issues no session.
+    for (const [id, n] of [[h1, 1], [h2, 2]] as const) expect(await f.account(["enroll", id, ...f.input(enroll(n))])).toEqual(receipt(id));
+    expect(providerEvents(f.paths.databasePath, "authentication.provider.account_provisioned")).toEqual([h1, h2]
+      .map(account => ({ actor: OPERATOR_PRINCIPAL_ID, account, revision: expect.stringMatching(/^[0-9a-f]{32}$/), method: "local_socket" })));
+    expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(0);
+  } else await seedOpenSignIns(f, [[h1, 1], [h2, 2]]);
   const composed = composeIsolatedBrowserAuthentication({ store: f.store, authentication: f.authentication,
     runtime: f.runtime(), origin: ORIGIN, admission: f.store.admission, maxInFlight: 8,
     trustedFixturePeer: `198.18.10.${peer++}`, limits: TRANSPORT_LIMITS });
@@ -294,7 +335,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
   });
 
   it("denies browser recovery and all administrative/runtime/vault/unconverted entry points in open boot", async () => {
-    const f = await setup();
+    const f = await setup({ mode: "open" });
     try {
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a);
       // Protected OS recovery is supported by P3a. An active human cookie still
@@ -303,6 +344,12 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
         expect((await f.a.call(path, { body: { command: "auth-provider", action: "recover", principalId: f.h1,
           input: { newPassword: "fixture-reset-denied-123", factors: "reset" } } })).status).not.toBe(200);
       }
+      // Nor through the operator's account.recover: open boot has no account operations, so nothing changes.
+      const passwords = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account ORDER BY id").all());
+      expect(await refusal(f.account(["recover", f.h1, ...f.input({ newPassword: "fixture-reset-denied-123", factors: "reset" })]))).toMatchObject(notEnabled);
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM authentication_ba_account ORDER BY id").all())).toEqual(passwords);
+      expect(providerEvents(f.paths.databasePath, "authentication.provider.password_recovered")).toEqual([]);
+      expect(await f.a.session()).toMatchObject({ status: 200, body: { principal: { id: f.h1, kind: "human" } } });
       for (const action of runtimeActions) await expect(f.runCore(() => f.identity.authorizeRuntime(actor, f.k1, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
       // The legacy agent token and runtime credential writers are removed (D3-1c); the remaining owner-session entry points refuse the human.
       for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in f.identity, retired).toBe(false);
@@ -325,7 +372,15 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       await set(f, membership(f.h1, f.k1, 0, "reader", ["knowledge:read"]));
       const prior = await legacyMemberships(f.store).knowledge.list({ principalId: f.h1 });
       const actor = await f.actor(f.a), password = "fixture-recovered-human-reader-123";
-      expect(await f.run(["recover", "--principal-id", f.h1, ...f.input({ newPassword: password })])).toMatchObject({ principalId: f.h1, recovered: true });
+      // The operator's account.recover on the private socket: the receipt alone, audited under its revision.
+      const recovered = await f.account(["recover", f.h1, ...f.input({ newPassword: password })]);
+      expect(recovered).toEqual(receipt(f.h1));
+      expect(providerEvents(f.paths.databasePath, "authentication.provider.password_recovered"))
+        .toEqual([{ actor: OPERATOR_PRINCIPAL_ID, account: f.h1, revision: recovered.revision, method: "local_socket" }]);
+      expect(providerEvents(f.paths.databasePath, "authentication.provider.factors_reset")).toEqual([]);
+      // Every session of the recovered human ended; the other human's goes on.
+      expect(sessionsOf(f.paths.databasePath, f.h1)).toBe(0); expect(sessionsOf(f.paths.databasePath, f.h2)).toBe(1);
+      expect(await f.b.session()).toMatchObject({ status: 200, body: { principal: { id: f.h2 } } });
       await expect(f.providerKnowledge.describeIdentity(actor)).rejects.toMatchObject({ code: "invalid_credential" });
       expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 401 });
       const fresh = new BrowserClient(f.a.socketPath);
@@ -339,7 +394,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
   });
 
   it("denies a human cookie at the actual separate MCP listener even in open boot", async () => {
-    const f = await setup();
+    const f = await setup({ mode: "open" });
     const mcp = createMcpControllerServer({ service: { admission: f.store.admission } as unknown as ControlService,
       identity: f.identity, authentication: f.authentication, accessToken: "fixture", port: 0 });
     try {
@@ -374,15 +429,17 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { await f.close(); }
   });
 
-  it("refuses enrollment after disable before the actual borrow and at final native link after hashing", async () => {
+  it("refuses enrollment after disable before the actual borrow and at transaction entry after hashing", async () => {
     const wait = gate(); const first = await onlineCliFixture({ beforeLoad: () => wait.opened });
     try {
       const id = await create(first);
-      const pending = first.run(["enroll", "--principal-id", id, ...first.input(enroll(1))]).catch(error => error);
+      // The preflight saw an active human; the provider's own borrow finds it disabled before the commit point.
+      const pending = refusal(first.account(["enroll", id, ...first.input(enroll(1))])).catch((error: unknown) => error);
       await vi.waitFor(() => expect(first.loads()).toBe(1));
       await disable(first, id); wait.open();
-      expect(await pending).toMatchObject({ code: "principal_unavailable" });
-      expect(count(first.paths.databasePath, "authentication_ba_user")).toBe(0);
+      expect(await pending).toMatchObject({ category: "conflict", reason: "account_disabled", effect: "not_started" });
+      for (const table of ["authentication_ba_user", "authentication_ba_account", "authentication_provider_subjects"]) expect(count(first.paths.databasePath, table)).toBe(0);
+      expect(providerEvents(first.paths.databasePath, "authentication.provider.account_provisioned")).toEqual([]);
     } finally { wait.open(); await first.close(); }
     let disableLate: (() => void) | undefined, calls = 0;
     const provisioned = vi.fn(async () => undefined);
@@ -390,10 +447,13 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     try {
       const id = await create(late);
       disableLate = () => { disableSeededAccount(late.store, id); };
-      await expect(late.run(["enroll", "--principal-id", id, ...late.input(enroll(1))])).rejects.toMatchObject({ code: "principal_unavailable" });
-      expect(calls).toBe(1); expect(provisioned).toHaveBeenCalledOnce();
+      // Disabled after hashing and the commit point, just before the provider's transaction: its SQL-entry recheck
+      // refuses before the first write. Past the declared commit point the outcome is reported as unknown.
+      expect(await refusal(late.account(["enroll", id, ...late.input(enroll(1))]))).toMatchObject({ reason: "account_disabled", effect: "unknown" });
+      expect(calls).toBe(1); expect(provisioned).not.toHaveBeenCalled();
       expect(await late.runCore(() => late.store.getPrincipal(id))).toMatchObject({ status: "revoked" });
       for (const table of ["authentication_ba_user", "authentication_ba_account", "authentication_provider_subjects"]) expect(count(late.paths.databasePath, table)).toBe(0);
+      expect(providerEvents(late.paths.databasePath, "authentication.provider.account_provisioned")).toEqual([]);
     } finally { await late.close(); }
   });
 
