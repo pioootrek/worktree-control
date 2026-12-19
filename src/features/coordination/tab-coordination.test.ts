@@ -1,0 +1,709 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+type Tabs = typeof import("./tab-coordination");
+type Reads = typeof import("@/features/projects/project-reads-client");
+type Credential = import("@/features/projects/project-reads-client").ProjectReadCredential;
+
+const KEY = "worktree-control.coordination.v1";
+const LOCK_PREFIX = "worktree-control.coordination.v1.";
+const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
+const OTHER_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"c".repeat(64)}`;
+const installation: Credential = { kind: "installation", token: INSTALLATION_TOKEN };
+const session: Credential = { kind: "session" };
+const open: Credential = { kind: "open" };
+
+const PROJECT_PERMISSIONS = [
+  "project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write", "profiles:select",
+  "claims:manage", "runtime:control", "runtime:administer", "tests:run", "tests:read", "knowledge:read", "knowledge:write", "knowledge:approve",
+  "knowledge:export", "knowledge:import", "attachments:read", "attachments:write", "secrets:read", "secrets:write", "roles:manage", "worker:execute",
+];
+const INSTALLATION_PERMISSIONS = [
+  "accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write", "backups:manage", "workers:manage",
+  "diagnostics:read", "vault:recover",
+];
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+const refusal = (category: string, status: number, reason: string, retry: string, effect: string | null = null) =>
+  json(status, { error: { category, status, reason, retry, effect } });
+const stale = (reason = "invalid_coordination_session") => refusal("unauthenticated", 401, reason, "reauthenticate");
+
+const fullDescription = (mode: string) => ({
+  actor: { kind: "installation", accountId: null }, mode, listener: "api", fullAuthority: true, installationPermissions: [...INSTALLATION_PERMISSIONS],
+  projects: [{ projectId: "alpha", permissions: [...PROJECT_PERMISSIONS] }], projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
+});
+const humanDescription = (accountId: string) => ({
+  actor: { kind: "human", accountId }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [],
+  projects: [{ projectId: "alpha", permissions: ["project:read"] }], projectsTruncated: false,
+  freshLogin: { state: "satisfied", validUntil: "2030-01-01T00:10:00.000Z" },
+});
+const item = (projectId: string) => ({ projectId, name: `${projectId} project`, status: "active", registrations: [], registrationsTruncated: false });
+const FIRST_PAGE = Array.from({ length: 100 }, (_, index) => item(`p${String(index).padStart(4, "0")}`));
+const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 1, writable: true, compact: false, registrations: [], registrationsTruncated: false };
+const worktreesBody = { projectId: "alpha", registrations: [], registrationsTruncated: false };
+
+const sessionId = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const secretOf = (n: number) => `wcs_${sessionId(n)}_${n.toString(16).padStart(64, "0")}`;
+const EXPIRES = "2030-01-01T00:02:00.000Z";
+
+interface Call { op: string; headers: Headers; init: RequestInit; body: string }
+type Override = (call: Call) => Response | Promise<Response> | undefined;
+
+/** Waits for the request's own signal: a held answer that the client stops ends with its reason. */
+function held(init: RequestInit, gate: Promise<Response> = new Promise<Response>(() => undefined)): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const signal = init.signal;
+    if (signal?.aborted) { reject(signal.reason); return; }
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    gate.then(resolve, reject);
+  });
+}
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+/** A controller double: sessions bound to the current account (cookie) or token, two-page listings when asked. */
+class Server {
+  account = "ada";
+  token: string | null = INSTALLATION_TOKEN;
+  capacity = true;
+  pages = 1;
+  next = 1;
+  readonly sessions = new Map<string, { id: string; owner: string; live: boolean }>();
+  readonly calls: Call[] = [];
+  readonly overrides: Override[] = [];
+  readonly fetch = vi.fn((path: string, init: RequestInit) => this.handle(path, init));
+  constructor(readonly mode: "account" | "token" | "open") {}
+
+  private owner(headers: Headers): string {
+    return this.mode === "account" ? `account:${this.account}` : this.mode === "token" ? `token:${headers.get("authorization") ?? ""}` : "open";
+  }
+  ops() { return this.calls.map(call => call.op); }
+  presented() { return this.calls.map(call => [call.op, call.headers.get("coordination-session")] as const); }
+  invalidate() { for (const entry of this.sessions.values()) entry.live = false; }
+
+  private async handle(path: string, init: RequestInit): Promise<Response> {
+    const call: Call = { op: path.replace("/api/operations/", ""), headers: new Headers(init.headers), init, body: String(init.body) };
+    this.calls.push(call);
+    for (const override of this.overrides) {
+      const answer = override(call);
+      if (answer !== undefined) return answer;
+    }
+    const presented = call.headers.get("coordination-session");
+    const entry = presented === null ? undefined : this.sessions.get(presented);
+    const bound = () => entry !== undefined && entry.live && entry.owner === this.owner(call.headers);
+    switch (call.op) {
+      case "coordination.open": {
+        if (!this.capacity) return refusal("busy", 503, "coordination_capacity", "retry", "not_started");
+        const n = this.next++;
+        this.sessions.set(secretOf(n), { id: sessionId(n), owner: this.owner(call.headers), live: true });
+        return json(200, { sessionId: sessionId(n), secret: secretOf(n), expiresAt: EXPIRES });
+      }
+      case "coordination.renew":
+        return bound() ? json(200, { sessionId: entry!.id, expiresAt: EXPIRES }) : stale("coordination_session_not_live");
+      case "coordination.close":
+        if (entry) entry.live = false;
+        return json(200, { sessionId: entry?.id ?? sessionId(0), closedAt: EXPIRES });
+      default:
+        if (presented !== null && !bound()) return stale();
+    }
+    switch (call.op) {
+      case "session.describe":
+        return json(200, this.mode === "account" ? humanDescription(this.account) : fullDescription(this.mode));
+      case "project.list": {
+        const cursor = (JSON.parse(call.body) as { cursor?: string }).cursor;
+        if (this.pages === 1) return json(200, { items: [item("alpha")], nextCursor: null });
+        return cursor === undefined ? json(200, { items: FIRST_PAGE, nextCursor: "c1" }) : json(200, { items: [item("q0000")], nextCursor: null });
+      }
+      case "project.status": return json(200, statusBody);
+      case "project.worktrees": return json(200, worktreesBody);
+    }
+    return json(404, {});
+  }
+}
+
+function memoryStorage({ refuse = false } = {}) {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { if (refuse) throw new DOMException("Refused.", "QuotaExceededError"); map.set(key, String(value)); },
+    removeItem: (key: string) => { map.delete(key); },
+  };
+}
+/** Exclusive locks of one origin; `held` names locks another tab holds. */
+function fakeLocks() {
+  const held = new Set<string>();
+  const requested: string[] = [];
+  return {
+    held, requested,
+    request(name: string, options: { ifAvailable?: boolean }, callback: (lock: unknown) => unknown) {
+      requested.push(name);
+      if (held.has(name)) return Promise.resolve(callback(null));
+      if (!options.ifAvailable) throw new Error("The client must never wait for a lock.");
+      held.add(name);
+      return Promise.resolve(callback({ name, mode: "exclusive" })).finally(() => held.delete(name));
+    },
+  };
+}
+
+interface Setup {
+  mode: "account" | "token" | "open";
+  storage?: ReturnType<typeof memoryStorage> | null;
+  locks?: ReturnType<typeof fakeLocks> | null;
+  navigation?: string;
+}
+async function setup({ mode, storage = memoryStorage(), locks = fakeLocks(), navigation = "navigate" }: Setup) {
+  const server = new Server(mode);
+  vi.stubGlobal("fetch", server.fetch);
+  vi.stubGlobal("sessionStorage", storage ?? undefined);
+  vi.stubGlobal("navigator", locks ? { locks } : {});
+  vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: navigation }] as unknown as PerformanceEntryList);
+  vi.resetModules();
+  const tabs: Tabs = await import("./tab-coordination");
+  const reads: Reads = await import("@/features/projects/project-reads-client");
+  return { server, storage, locks, tabs, reads };
+}
+
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+async function failure(reads: Reads, promise: Promise<unknown>) {
+  try { await promise; } catch (error) {
+    expect(error).toBeInstanceOf(reads.ProjectReadError);
+    return error as InstanceType<Reads["ProjectReadError"]>;
+  }
+  throw new Error("Expected the read to fail.");
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("tab coordination: binding and presentation", () => {
+  it("opens lazily on the first read and presents the binding with the original credential on every page and read", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.pages = 2;
+    const tab = tabs.beginTabCoordination("token");
+    await flush();
+    expect(server.fetch).not.toHaveBeenCalled();
+    expect(await reads.listAllProjects(installation, undefined, tab)).toHaveLength(101);
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    await reads.projectWorktrees(installation, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["project.list", secretOf(1)], ["project.list", secretOf(1)],
+      ["project.status", secretOf(1)], ["project.worktrees", secretOf(1)],
+    ]);
+    for (const call of server.calls) {
+      expect(call.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+      expect(call.init).toMatchObject({ credentials: "omit", redirect: "error", mode: "same-origin", referrerPolicy: "strict-origin" });
+      expect(call.headers.get("idempotency-key")).toBeNull();
+    }
+    expect(server.calls[0]!.body).toBe("{}");
+  });
+
+  it("keeps the unbound path without a handle and keeps describe unbound", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    tabs.beginTabCoordination("token");
+    await reads.listAllProjects(installation);
+    await reads.projectStatus(installation, "alpha", undefined, undefined);
+    await reads.describeSession(installation);
+    expect(server.presented()).toEqual([["project.list", null], ["project.status", null], ["session.describe", null]]);
+  });
+
+  it("sends the cookie alone in account scope and the open credential alone in open scope", async () => {
+    for (const [mode, credential, init] of [["account", session, "same-origin"], ["open", open, "omit"]] as const) {
+      const { server, tabs, reads } = await setup({ mode });
+      const tab = tabs.beginTabCoordination(mode, "ada");
+      await reads.projectStatus(credential, "alpha", undefined, tab);
+      for (const call of server.calls) {
+        expect(call.init.credentials).toBe(init);
+        expect(call.headers.get("authorization")).toBeNull();
+      }
+      expect(server.ops()).toEqual(mode === "account" ? ["coordination.open", "session.describe", "project.status"] : ["coordination.open", "project.status"]);
+    }
+  });
+
+  it("refuses a credential of another scope, a foreign handle and an account handle without an account, before any request", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, tab))).reason).toBe("coordination_scope_mismatch");
+    const foreign = Object.freeze({ scope: "token", accountId: null }) as import("./tab-coordination").TabCoordination;
+    expect((await failure(reads, reads.projectStatus(installation, "alpha", undefined, foreign))).reason).toBe("invalid_coordination");
+    const nobody = tabs.beginTabCoordination("account");
+    expect((await failure(reads, reads.listAllProjects(session, undefined, nobody))).reason).toBe("invalid_coordination");
+    expect((await failure(reads, reads.projectStatus(installation, "-bad", undefined, tab))).reason).toBe("invalid_project_id");
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("never presents one token's session with another token", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    await reads.projectStatus({ kind: "installation", token: OTHER_TOKEN }, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["project.status", secretOf(1)], ["coordination.open", null], ["project.status", secretOf(2)],
+    ]);
+    expect(server.calls[2]!.headers.get("authorization")).toBe(`Bearer ${OTHER_TOKEN}`);
+  });
+});
+
+describe("tab coordination: lifecycle answers", () => {
+  it("refuses an open answer without the secret of the session it names, and never repeats the open", async () => {
+    const answers = [
+      { sessionId: sessionId(1) },
+      { sessionId: sessionId(1), secret: secretOf(2), expiresAt: EXPIRES },
+      { sessionId: sessionId(1), secret: secretOf(1).toUpperCase(), expiresAt: EXPIRES },
+      { sessionId: sessionId(1), secret: secretOf(1), expiresAt: "2030-01-01T00:02:00Z" },
+      { sessionId: sessionId(1), secret: secretOf(1), expiresAt: EXPIRES, extra: true },
+      { sessionId: "not-a-uuid", secret: `wcs_not-a-uuid_${"0".repeat(64)}`, expiresAt: EXPIRES },
+    ];
+    for (const answer of answers) {
+      const { server, tabs, reads } = await setup({ mode: "token" });
+      server.overrides.push(call => call.op === "coordination.open" ? json(200, answer) : undefined);
+      const tab = tabs.beginTabCoordination("token");
+      const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab));
+      expect(error.status).toBe(0);
+      expect(JSON.stringify({ ...error, message: error.message })).not.toContain("wcs_");
+      expect(server.ops()).toEqual(["coordination.open"]);
+    }
+  });
+
+  it("a lost open answer fails the read and is never retried; the next read opens a new session", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    let first = true;
+    server.overrides.push(call => {
+      if (call.op !== "coordination.open" || !first) return undefined;
+      first = false;
+      return Promise.reject(new TypeError("Failed to fetch"));
+    });
+    const tab = tabs.beginTabCoordination("token");
+    expect((await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab))).reason).toBe("transport_failed");
+    expect(server.ops()).toEqual(["coordination.open"]);
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    expect(server.ops()).toEqual(["coordination.open", "coordination.open", "project.status"]);
+  });
+
+  it("a lifecycle refusal with an effect state is read as released; outcome_unknown only with the unknown effect", async () => {
+    for (const [answer, expected] of [
+      [refusal("unavailable", 503, "store_unavailable", "retry", "not_started"), [503, "store_unavailable"]],
+      [refusal("outcome_unknown", 409, "outcome_unknown", "inspect_first", "unknown"), [409, "outcome_unknown"]],
+      [refusal("internal", 500, "x", "none", "unknown"), [500, "malformed_error"]],
+      [refusal("internal", 500, "x", "none", "done"), [500, "malformed_error"]],
+    ] as const) {
+      const { server, tabs, reads } = await setup({ mode: "token" });
+      server.overrides.push(call => call.op === "coordination.open" ? answer.clone() : undefined);
+      const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tabs.beginTabCoordination("token")));
+      expect([error.status, error.reason]).toEqual(expected);
+    }
+  });
+});
+
+describe("tab coordination: recovery", () => {
+  it("discards a stale binding and restarts the listing once from its first page with a fresh session", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.pages = 2;
+    server.overrides.push(call => {
+      if (call.op === "project.list" && call.headers.get("coordination-session") === secretOf(1) && JSON.parse(call.body).cursor) server.invalidate();
+      return undefined;
+    });
+    const tab = tabs.beginTabCoordination("token");
+    const listed = await reads.listAllProjects(installation, undefined, tab);
+    expect(listed).toHaveLength(101);
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["project.list", secretOf(1)], ["project.list", secretOf(1)],
+      ["coordination.open", null], ["project.list", secretOf(2)], ["project.list", secretOf(2)],
+    ]);
+    expect(JSON.parse(server.calls[4]!.body)).toEqual({ limit: 100 });
+  });
+
+  it("a second stale refusal is coordination_lost: never unbound, never a sign-out status", async () => {
+    for (const reason of ["invalid_coordination_session", "coordination_session_not_live", "coordination_session_changed"]) {
+      const { server, tabs, reads } = await setup({ mode: "token" });
+      server.overrides.push(call => call.op === "project.status" ? stale(reason) : undefined);
+      const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tabs.beginTabCoordination("token")));
+      expect([error.status, error.reason]).toEqual([0, "coordination_lost"]);
+      expect(server.presented()).toEqual([
+        ["coordination.open", null], ["project.status", secretOf(1)], ["coordination.open", null], ["project.status", secretOf(2)],
+      ]);
+    }
+  });
+
+  it("after a presented refusal a capacity refusal is coordination_lost, not an unbound read", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    server.invalidate();
+    server.capacity = false;
+    const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab));
+    expect(error.reason).toBe("coordination_lost");
+    expect(server.presented().slice(2)).toEqual([["project.status", secretOf(1)], ["coordination.open", null]]);
+  });
+
+  it("other coordination refusals are not a lost login and keep the binding", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    let refuse = true;
+    server.overrides.push(call => {
+      if (call.op !== "project.status" || !refuse) return undefined;
+      refuse = false;
+      return refusal("unauthenticated", 401, "coordination_unavailable", "reauthenticate");
+    });
+    const tab = tabs.beginTabCoordination("token");
+    const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab));
+    expect([error.status, error.reason]).toEqual([0, "coordination_unavailable"]);
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([["coordination.open", null], ["project.status", secretOf(1)], ["project.status", secretOf(1)]]);
+  });
+
+  it("a torn or unreleased 401 under a presented binding stays a lost login and triggers no reopen", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.overrides.push(call => call.op === "project.status" ? json(401, { error: { category: "unauthenticated", reason: "invalid_coordination_session" } }) : undefined);
+    const error = await failure(reads, reads.projectStatus(installation, "alpha", undefined, tabs.beginTabCoordination("token")));
+    expect([error.status, error.reason, error.retry]).toEqual([401, "malformed_error", "reauthenticate"]);
+    expect(server.ops()).toEqual(["coordination.open", "project.status"]);
+  });
+
+  it("a first open refused for capacity leaves reads unbound and does not reopen within the cool-down", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.capacity = false;
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    await reads.projectWorktrees(installation, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([["coordination.open", null], ["project.status", null], ["project.worktrees", null]]);
+  });
+});
+
+describe("tab coordination: account scope", () => {
+  it("shows a new binding belongs to the handle's account with a bound describe before any read", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    await reads.listAllProjects(session, undefined, tabs.beginTabCoordination("account", "ada"));
+    expect(server.presented()).toEqual([["coordination.open", null], ["session.describe", secretOf(1)], ["project.list", secretOf(1)]]);
+  });
+
+  it("a cookie switched to another account before the open is a session loss: nothing is read, closed or signed out", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    server.account = "bob";
+    const error = await failure(reads, reads.listAllProjects(session, undefined, tabs.beginTabCoordination("account", "ada")));
+    expect([error.status, error.reason, error.category]).toEqual([401, "account_changed", "unauthenticated"]);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe"]);
+  });
+
+  it("a cookie switched after the binding: the stale refusal reopens once, the other account is refused and its reads never run", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    const tab = tabs.beginTabCoordination("account", "ada");
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    server.account = "bob";
+    const error = await failure(reads, reads.projectStatus(session, "alpha", undefined, tab));
+    expect(error.reason).toBe("account_changed");
+    expect(server.presented().slice(3)).toEqual([["project.status", secretOf(1)], ["coordination.open", null], ["session.describe", secretOf(2)]]);
+    expect(server.ops()).not.toContain("coordination.close");
+  });
+
+  it("the capacity fallback reads unbound only between two unbound describes of the same account", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    server.capacity = false;
+    const tab = tabs.beginTabCoordination("account", "ada");
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([["coordination.open", null], ["session.describe", null], ["project.status", null], ["session.describe", null]]);
+    server.account = "bob";
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, tab))).reason).toBe("account_changed");
+    expect(server.ops().slice(4)).toEqual(["session.describe"]);
+  });
+
+  it("a cookie switched during an unbound fallback read returns nothing of that read", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    server.capacity = false;
+    server.pages = 2;
+    server.overrides.push(call => {
+      // The other tab signs in as another account while the second page is in flight.
+      if (call.op === "project.list" && JSON.parse(call.body).cursor) server.account = "bob";
+      return undefined;
+    });
+    const error = await failure(reads, reads.listAllProjects(session, undefined, tabs.beginTabCoordination("account", "ada")));
+    expect([error.status, error.reason]).toEqual([401, "account_changed"]);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "project.list", "session.describe"]);
+  });
+
+  it("another account's handle never inherits the first one's binding or cool-down", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    server.capacity = false;
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    server.capacity = true;
+    server.account = "bob";
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "bob"));
+    expect(server.presented().slice(4)).toEqual([["coordination.open", null], ["session.describe", secretOf(1)], ["project.status", secretOf(1)]]);
+  });
+});
+
+describe("tab coordination: concurrency and cancellation", () => {
+  it("concurrent reads share one open; a cancelled waiter neither cancels it nor loses the binding", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const gate = deferred<void>();
+    let opens = 0;
+    server.overrides.push(call => {
+      if (call.op !== "coordination.open" || opens++ > 0) return undefined;
+      return held(call.init, gate.promise.then(() => json(200, { sessionId: sessionId(9), secret: secretOf(9), expiresAt: EXPIRES })));
+    });
+    server.sessions.set(secretOf(9), { id: sessionId(9), owner: `token:Bearer ${INSTALLATION_TOKEN}`, live: true });
+    const tab = tabs.beginTabCoordination("token");
+    const cancel = new AbortController();
+    const reason = new Error("custom reason");
+    const first = reads.projectStatus(installation, "alpha", cancel.signal, tab);
+    const second = reads.projectWorktrees(installation, "alpha", undefined, tab);
+    await flush();
+    cancel.abort(reason);
+    await expect(first).rejects.toBe(reason);
+    gate.resolve();
+    await second;
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([["coordination.open", null], ["project.worktrees", secretOf(9)], ["project.status", secretOf(9)]]);
+    expect(server.calls[0]!.init.signal?.aborted).toBe(false);
+  });
+
+  it("a sibling's lost login stops a held reopen at once and rejects its waiter with that refusal", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    const gate = deferred<Response>();
+    server.overrides.push(call => {
+      if (call.op === "project.worktrees") return gate.promise;
+      if (call.op === "project.list") return stale();
+      if (call.op === "coordination.open") return held(call.init);
+      return undefined;
+    });
+    const sibling = reads.projectWorktrees(installation, "alpha", undefined, tab);
+    await flush();
+    const reader = reads.listAllProjects(installation, undefined, tab);
+    const readerSettled = { done: false };
+    reader.catch(() => undefined).finally(() => { readerSettled.done = true; });
+    for (let i = 0; i < 50 && !server.ops().includes("coordination.open", 1); i++) await flush();
+    const reopen = server.calls.at(-1)!;
+    expect(reopen.op).toBe("coordination.open");
+    expect(readerSettled.done).toBe(false);
+    gate.resolve(refusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
+    const lost = await failure(reads, sibling);
+    expect([lost.status, lost.reason]).toEqual([401, "invalid_credential"]);
+    await expect(reader).rejects.toBe(lost);
+    expect(reopen.init.signal?.aborted).toBe(true);
+  });
+
+  it("a held lifecycle request is stopped by its deadline as a transport failure", async () => {
+    vi.useFakeTimers();
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.overrides.push(call => call.op === "coordination.open" ? held(call.init) : undefined);
+    const read = reads.projectStatus(installation, "alpha", undefined, tabs.beginTabCoordination("token"));
+    const outcome = failure(reads, read);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await outcome).reason).toBe("transport_failed");
+    expect(server.calls[0]!.init.signal?.aborted).toBe(true);
+  });
+});
+
+describe("tab coordination: end and close", () => {
+  it("an end rejects waiting reads at once and drops a late open answer without using or closing it", async () => {
+    const { server, storage, tabs, reads } = await setup({ mode: "token" });
+    const gate = deferred<Response>();
+    server.overrides.push(call => call.op === "coordination.open" ? gate.promise : undefined);
+    const tab = tabs.beginTabCoordination("token");
+    const read = reads.projectStatus(installation, "alpha", undefined, tab);
+    await flush();
+    tabs.endTabCoordination({ close: true });
+    expect((await failure(reads, read)).reason).toBe("coordination_ended");
+    gate.resolve(json(200, { sessionId: sessionId(1), secret: secretOf(1), expiresAt: EXPIRES }));
+    await flush();
+    expect(server.ops()).toEqual(["coordination.open"]);
+    expect(storage!.map.size).toBe(0);
+    expect((await failure(reads, reads.projectStatus(installation, "alpha", undefined, tab))).reason).toBe("coordination_ended");
+    expect(server.ops()).toEqual(["coordination.open"]);
+  });
+
+  it("an explicit close is dispatched synchronously with the last credential, bounded, and never awaited", async () => {
+    const { server, storage, locks, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    await flush();
+    expect(storage!.map.has(KEY)).toBe(true);
+    server.overrides.push(call => call.op === "coordination.close" ? new Promise<Response>(() => undefined) : undefined);
+    tabs.endTabCoordination({ close: true });
+    const close = server.calls.at(-1)!;
+    expect(close.op).toBe("coordination.close");
+    expect(close.body).toBe("{}");
+    expect(close.headers.get("coordination-session")).toBe(secretOf(1));
+    expect(close.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+    expect(close.init).toMatchObject({ keepalive: true, credentials: "omit", redirect: "error", method: "POST" });
+    expect(close.init.signal).toBeInstanceOf(AbortSignal);
+    expect(storage!.map.size).toBe(0);
+    await flush();
+    expect(locks!.held.size).toBe(0);
+  });
+
+  it("an end without close sends nothing; the same identity reuses the handle and another identity ends it", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    const first = tabs.beginTabCoordination("account", "ada");
+    expect(tabs.beginTabCoordination("account", "ada")).toBe(first);
+    await reads.projectStatus(session, "alpha", undefined, first);
+    const other = tabs.beginTabCoordination("account", "bob");
+    expect(other).not.toBe(first);
+    expect((await failure(reads, reads.projectStatus(session, "alpha", undefined, first))).reason).toBe("coordination_ended");
+    tabs.endTabCoordination();
+    expect(server.ops()).not.toContain("coordination.close");
+  });
+
+  it("a read that settles after an end reports the end, not its data", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    const gate = deferred<Response>();
+    server.overrides.push(call => call.op === "project.worktrees" ? gate.promise : undefined);
+    const read = reads.projectWorktrees(installation, "alpha", undefined, tab);
+    await flush();
+    tabs.endTabCoordination();
+    gate.resolve(json(200, worktreesBody));
+    expect((await failure(reads, read)).reason).toBe("coordination_ended");
+  });
+});
+
+describe("tab coordination: tab storage and Web Locks", () => {
+  it("stores only the binding under its key once its lock is held; the lock name carries no secret or ID", async () => {
+    const { storage, locks, tabs, reads } = await setup({ mode: "account" });
+    const local = { setItem: vi.fn(), getItem: vi.fn(), removeItem: vi.fn() };
+    vi.stubGlobal("localStorage", local);
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    await flush();
+    expect([...storage!.map.keys()]).toEqual([KEY]);
+    const record = JSON.parse(storage!.map.get(KEY)!) as Record<string, unknown>;
+    expect(Object.keys(record).sort()).toEqual(["accountId", "lock", "scope", "secret", "sessionId", "v"]);
+    expect(record).toMatchObject({ v: 1, scope: "account", accountId: "ada", sessionId: sessionId(1), secret: secretOf(1) });
+    expect(locks!.requested).toEqual([`${LOCK_PREFIX}${record.lock as string}`]);
+    expect(locks!.requested[0]).not.toContain(sessionId(1));
+    expect(locks!.requested[0]).not.toContain(secretOf(1).slice(41));
+    expect(local.setItem).not.toHaveBeenCalled();
+  });
+
+  it("a refused tab storage or missing Web Locks leave a working memory-only binding", async () => {
+    for (const environment of [{ storage: memoryStorage({ refuse: true }) }, { locks: null }, { storage: null }] as const) {
+      const { server, storage, tabs, reads } = await setup({ mode: "token", ...environment });
+      const tab = tabs.beginTabCoordination("token");
+      await reads.projectStatus(installation, "alpha", undefined, tab);
+      await reads.projectWorktrees(installation, "alpha", undefined, tab);
+      await flush();
+      expect(server.presented()).toEqual([["coordination.open", null], ["project.status", secretOf(1)], ["project.worktrees", secretOf(1)]]);
+      expect(storage?.map.size ?? 0).toBe(0);
+    }
+  });
+
+  const storedRecord = (overrides: Record<string, unknown> = {}) =>
+    JSON.stringify({ v: 1, scope: "account", accountId: "ada", sessionId: sessionId(7), secret: secretOf(7), lock: "0".repeat(32), ...overrides });
+  const reloadSetup = async (options: { record?: string; held?: boolean; navigation?: string; locks?: boolean } = {}) => {
+    const storage = memoryStorage();
+    storage.map.set(KEY, options.record ?? storedRecord());
+    const locks = fakeLocks();
+    if (options.held) locks.held.add(`${LOCK_PREFIX}${"0".repeat(32)}`);
+    const context = await setup({ mode: "account", storage, locks: options.locks === false ? null : locks, navigation: options.navigation ?? "reload" });
+    context.server.sessions.set(secretOf(7), { id: sessionId(7), owner: "account:ada", live: true });
+    context.server.next = 8;
+    return context;
+  };
+
+  it("a reload adopts the stored binding under its exclusive lock by one renew, and keeps it stored", async () => {
+    const { server, storage, tabs, reads } = await reloadSetup();
+    const tab = tabs.beginTabCoordination("account", "ada");
+    await flush();
+    expect(server.fetch).not.toHaveBeenCalled();
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    await reads.projectWorktrees(session, "alpha", undefined, tab);
+    expect(server.presented()).toEqual([
+      ["coordination.renew", secretOf(7)], ["session.describe", secretOf(7)], ["project.status", secretOf(7)], ["project.worktrees", secretOf(7)],
+    ]);
+    expect(server.calls[0]!.body).toBe("{}");
+    expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ sessionId: sessionId(7) });
+  });
+
+  it("a stale adopted binding followed by a capacity refusal never reads unbound, for any waiter", async () => {
+    const { server, tabs, reads } = await reloadSetup();
+    server.invalidate();
+    server.capacity = false;
+    const tab = tabs.beginTabCoordination("account", "ada");
+    const results = await Promise.allSettled([
+      reads.projectStatus(session, "alpha", undefined, tab), reads.projectWorktrees(session, "alpha", undefined, tab),
+      reads.listAllProjects(session, undefined, tab),
+    ]);
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      expect((result as PromiseRejectedResult).reason).toMatchObject({ status: 0, reason: "coordination_lost" });
+    }
+    expect(server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.open", null]]);
+  });
+
+  it("a stale adopted binding is replaced by a fresh open", async () => {
+    const { server, tabs, reads } = await reloadSetup();
+    server.invalidate();
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    expect(server.presented()).toEqual([
+      ["coordination.renew", secretOf(7)], ["coordination.open", null], ["session.describe", secretOf(8)], ["project.status", secretOf(8)],
+    ]);
+  });
+
+  it("a duplicated tab discards its inherited copy without sending or closing the original's secret", async () => {
+    const { server, storage, tabs, reads } = await reloadSetup({ held: true });
+    const tab = tabs.beginTabCoordination("account", "ada");
+    await flush();
+    expect(storage!.map.has(KEY)).toBe(false);
+    tabs.endTabCoordination({ close: true });
+    const again = tabs.beginTabCoordination("account", "ada");
+    await reads.projectStatus(session, "alpha", undefined, again);
+    tabs.endTabCoordination({ close: true });
+    expect(tab).not.toBe(again);
+    for (const call of server.calls) expect(call.headers.get("coordination-session")).not.toBe(secretOf(7));
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["session.describe", secretOf(8)], ["project.status", secretOf(8)], ["coordination.close", secretOf(8)],
+    ]);
+  });
+
+  it("a duplicate's first read opens its own session instead of the inherited one", async () => {
+    const { server, tabs, reads } = await reloadSetup({ held: true });
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    expect(server.ops()[0]).toBe("coordination.open");
+    expect(server.presented().map(([, secret]) => secret)).not.toContain(secretOf(7));
+  });
+
+  it("adopts nothing without a reload, without Web Locks, for another identity or a malformed record", async () => {
+    const cases = [
+      { navigation: "navigate" }, { navigation: "back_forward" }, { locks: false },
+      { record: storedRecord({ accountId: "bob" }) }, { record: storedRecord({ scope: "token", accountId: null }) },
+      { record: storedRecord({ secret: secretOf(6) }) }, { record: storedRecord({ extra: 1 }) }, { record: storedRecord({ lock: "x" }) },
+      { record: "{" },
+    ];
+    for (const options of cases) {
+      const { server, storage, tabs, reads } = await reloadSetup(options);
+      const tab = tabs.beginTabCoordination("account", "ada");
+      expect(storage!.map.has(KEY)).toBe(false);
+      await reads.projectStatus(session, "alpha", undefined, tab);
+      expect(server.ops()[0]).toBe("coordination.open");
+      expect(server.presented().map(([, secret]) => secret)).not.toContain(secretOf(7));
+    }
+  });
+
+  it("only the document's first handle may adopt; a sign-out clears the entry for the next sign-in", async () => {
+    const { server, storage, tabs, reads } = await reloadSetup();
+    tabs.beginTabCoordination("account", "bob");
+    tabs.endTabCoordination();
+    storage!.map.set(KEY, storedRecord());
+    await reads.projectStatus(session, "alpha", undefined, tabs.beginTabCoordination("account", "ada"));
+    expect(server.ops()[0]).toBe("coordination.open");
+    expect(storage!.map.has(KEY)).toBe(true);
+    expect(JSON.parse(storage!.map.get(KEY)!)).toMatchObject({ sessionId: sessionId(8) });
+  });
+
+  it("an explicit close of an adopted binding before any read uses the implied cookie credential", async () => {
+    const { server, tabs } = await reloadSetup();
+    tabs.beginTabCoordination("account", "ada");
+    await flush();
+    tabs.endTabCoordination({ close: true });
+    expect(server.presented()).toEqual([["coordination.close", secretOf(7)]]);
+    expect(server.calls[0]!.init.credentials).toBe("same-origin");
+    expect(server.calls[0]!.headers.get("authorization")).toBeNull();
+  });
+});

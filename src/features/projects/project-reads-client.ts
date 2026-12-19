@@ -1,5 +1,9 @@
 import {
-  errorCategories, errorCategoryStatus, installationPermissions as contractInstallationPermissions, projectId as parseProjectId,
+  coordinationPort, TabCoordinationEnded, validCoordinationSecret,
+  type CoordinationEstablish, type CoordinationOutcome, type CoordinationPort, type CoordinationSecret, type TabCoordination,
+} from "@/features/coordination/tab-coordination";
+import {
+  effectStates, errorCategories, errorCategoryStatus, installationPermissions as contractInstallationPermissions, projectId as parseProjectId,
   projectPermissions as contractProjectPermissions, registrationId as parseRegistrationId, accountId as parseAccountId, retryDispositions,
   type AccountId, type ActorKind, type AuthenticationMode, type ClaimHolder, type ClaimRelation, type DiscoveredWorktree, type ErrorCategory,
   type FreshLoginState, type InstallationPermission, type ProjectId, type ProjectListItem, type ProjectPermission, type ProjectStatusResult,
@@ -30,6 +34,36 @@ import {
  * and a fixed reason, never a body, a token or a cause. Cancellation rejects
  * with the signal's reason. A 401 refuses by its status: its body, which only
  * names the reason, is awaited for at most one second from the headers.
+ *
+ * Tab coordination (D1c-2). `listAllProjects`, `projectStatus` and
+ * `projectWorktrees` take an optional last `tab` (from `beginTabCoordination`);
+ * without it they are the unbound reads above. With it, each read acquires
+ * the tab's binding on its first actual request, after its own input checks,
+ * and every request of the read, every list page included, carries the
+ * original credential and `Coordination-Session`. The binding is opened with
+ * `POST coordination.open` (exactly `{}`, no secret, no idempotency key) or,
+ * for a binding adopted on reload, renewed once with `coordination.renew`.
+ * Its answer must name a valid session and, for an open, carry the secret
+ * for that session ID. Concurrent reads share one lifecycle request; their
+ * own signals cancel only their own wait. No lifecycle request is ever
+ * repeated. In `account` scope the new or renewed binding is shown to belong
+ * to the handle's account by a bound `session.describe` (which records no
+ * use) before any read presents it; another account is `account_changed`,
+ * a 401 session loss, and nothing is read for it.
+ *
+ * Only a released, exactly validated coordination refusal of a stale binding
+ * (`invalid_coordination_session`, `coordination_session_not_live`,
+ * `coordination_session_changed`) discards it; the read then starts once more
+ * from scratch (all pages) with a fresh session, and a second such refusal is
+ * `coordination_lost` (status 0), never an unbound retry and never a sign-out.
+ * Another coordination refusal is `coordination_unavailable` (status 0). Any
+ * other 401, including a torn or late refusal body, is a lost login: it stops
+ * a pending lifecycle request at once. A first open refused for capacity
+ * leaves the read unbound (in `account` scope only between two unbound
+ * describes that show the same account, the second after the complete read);
+ * after any presented refusal, a refused renew of an adopted binding
+ * included, it is `coordination_lost`. A read through an ended handle is
+ * `coordination_ended`.
  */
 
 export type {
@@ -44,6 +78,7 @@ export type ProjectReadCredential =
   | { kind: "agent"; token: string };
 
 export type ProjectReadOperationId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
+type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
 /** `project.status` as this client requests it: never compact, so every registration is a detail entry. */
 export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: RegistrationStatus[] };
@@ -233,14 +268,17 @@ const has = (value: Record<string, unknown>, key: string) => Object.prototype.ha
  * The released error of a refusal, or null when the body is not one the
  * controller can release for a read: the exact envelope and fields, closed
  * vocabularies, the category's own status equal to the answer's, and no
- * effect (reads report `null`).
+ * effect (reads report `null`). A lifecycle mutation's refusal may also report
+ * an effect state, and `outcome_unknown` only with the `unknown` effect.
  */
-function releasedError(body: unknown, httpStatus: number): ProjectReadError | null {
+function releasedError(body: unknown, httpStatus: number, mutation = false): ProjectReadError | null {
   try {
     const error = exact(exact(body, ["error"]).error, ["category", "status", "reason", "retry", "effect"]);
     const { category, status, reason, retry, effect } = error;
     if (typeof category !== "string" || !(errorCategories as readonly string[]).includes(category)) return null;
-    if (category === "outcome_unknown" || effect !== null) return null;
+    if (!mutation && (category === "outcome_unknown" || effect !== null)) return null;
+    if (mutation && effect !== null && !(typeof effect === "string" && (effectStates as readonly string[]).includes(effect))) return null;
+    if (mutation && (category === "outcome_unknown") !== (effect === "unknown")) return null;
     if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
     if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
     if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
@@ -257,8 +295,16 @@ function derivedError(status: number): ProjectReadError {
   return new ProjectReadError(Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : 0, "malformed_error", category, retry);
 }
 
-/** One POST of one read. Resolves with the parsed JSON of a 200 answer; never follows a redirect. */
-async function post(prepared: Prepared, operation: ProjectReadOperationId, input: object, signal: AbortSignal | undefined): Promise<unknown> {
+/** The singleton request header that presents a coordination secret. */
+const COORDINATION_HEADER = "Coordination-Session";
+
+/**
+ * One POST of one read or lifecycle request. Resolves with the parsed JSON of a 200 answer; never follows a
+ * redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a lifecycle
+ * refusal's effect state.
+ */
+async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId, input: object, signal: AbortSignal | undefined,
+  options: { presentation?: string; mutation?: boolean } = {}): Promise<unknown> {
   checkAborted(signal);
   let response: Response;
   try {
@@ -273,7 +319,7 @@ async function post(prepared: Prepared, operation: ProjectReadOperationId, input
       // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
       // any Referer to the origin alone, never a path or query.
       referrerPolicy: "strict-origin",
-      headers: { ...prepared.headers },
+      headers: options.presentation === undefined ? { ...prepared.headers } : { ...prepared.headers, [COORDINATION_HEADER]: options.presentation },
       body: JSON.stringify(input),
       signal,
     });
@@ -288,7 +334,7 @@ async function post(prepared: Prepared, operation: ProjectReadOperationId, input
     throw localError(redirect ? "redirected" : "malformed_response");
   }
   const body = await jsonBody(response, signal);
-  if (response.status !== 200) throw releasedError(body, response.status) ?? derivedError(response.status);
+  if (response.status !== 200) throw releasedError(body, response.status, options.mutation === true) ?? derivedError(response.status);
   return body === undefined ? fail() : body;
 }
 
@@ -371,6 +417,160 @@ export async function describeSession(credential: ProjectReadCredential, signal?
   return parseDescription(await post(prepared, "session.describe", {}, signal), prepared.expected);
 }
 
+// Tab coordination -------------------------------------------------------------
+
+/** The stale-binding refusals: only these discard a binding and let a read start once more with a fresh one. */
+const STALE_COORDINATION: ReadonlySet<string> = new Set(["invalid_coordination_session", "coordination_session_not_live", "coordination_session_changed"]);
+/** Every released refusal that concerns the presentation rather than the login. */
+const COORDINATION_REFUSALS: ReadonlySet<string> = new Set([
+  ...STALE_COORDINATION, "coordination_unavailable", "coordination_purpose_mismatch", "invalid_coordination_presentation", "coordination_listener_excluded",
+]);
+/** The credential kind each scope reads with. */
+const SCOPE_CREDENTIAL: Readonly<Record<TabCoordination["scope"], ProjectReadCredential["kind"]>> = Object.freeze({
+  open: "open", token: "installation", account: "session",
+});
+
+const unauthenticatedRefusal = (error: unknown): error is ProjectReadError =>
+  error instanceof ProjectReadError && error.status === 401 && error.category === "unauthenticated";
+const staleBinding = (error: unknown) => unauthenticatedRefusal(error) && STALE_COORDINATION.has(error.reason);
+const coordinationRefusal = (error: unknown) => unauthenticatedRefusal(error) && COORDINATION_REFUSALS.has(error.reason);
+/** Any other 401 (a released one, a torn or late body, `account_changed`): the login is gone. */
+const lostLogin = (error: unknown) => error instanceof ProjectReadError && error.status === 401 && !coordinationRefusal(error);
+const capacityRefusal = (error: unknown) =>
+  error instanceof ProjectReadError && error.status === 503 && error.category === "busy" && error.reason === "coordination_capacity";
+const accountChanged = () => new ProjectReadError(401, "account_changed", "unauthenticated", "reauthenticate");
+
+/** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
+function coordinationFailure(error: unknown): unknown {
+  if (staleBinding(error)) return localError("coordination_lost");
+  if (coordinationRefusal(error)) return localError("coordination_unavailable");
+  return error;
+}
+
+/** `coordination.open`: exactly `{}` and no presentation; the answer must carry the secret of the session it names. */
+async function openCoordination(prepared: Prepared, signal: AbortSignal): Promise<CoordinationSecret> {
+  const body = exact(await post(prepared, "coordination.open", {}, signal, { mutation: true }), ["sessionId", "secret", "expiresAt"]);
+  if (!validCoordinationSecret(body.sessionId, body.secret)) throw malformed();
+  canonicalInstant(body.expiresAt);
+  return { sessionId: body.sessionId as string, secret: body.secret as string };
+}
+
+/** `coordination.renew` of an adopted binding: the answer must name the same session. */
+async function renewCoordination(prepared: Prepared, binding: CoordinationSecret, signal: AbortSignal): Promise<void> {
+  const body = exact(await post(prepared, "coordination.renew", {}, signal, { mutation: true, presentation: binding.secret }), ["sessionId", "expiresAt"]);
+  if (body.sessionId !== binding.sessionId) throw mismatched();
+  canonicalInstant(body.expiresAt);
+}
+
+/** The account the session cookie, and the binding when presented, belong to must be the handle's. */
+async function confirmAccount(prepared: Prepared, accountId: string | null, presentation: string | undefined, signal: AbortSignal | undefined): Promise<void> {
+  const answer = await post(prepared, "session.describe", {}, signal, presentation === undefined ? {} : { presentation });
+  if (parseDescription(answer, prepared.expected).actor.accountId !== accountId) throw accountChanged();
+}
+
+/**
+ * The tab's one lifecycle request: renew an adopted binding (a stale one is
+ * replaced by an open), or open. Nothing is repeated, also after a lost
+ * answer. Only an open without any presentation may end in `capacity`: after
+ * a refused renew it is `coordination_lost` for every waiter, so none of them
+ * reads unbound. A stopped request (its deadline, an end or an interruption)
+ * is a transport failure; the port reports an end or an interruption itself.
+ */
+function establisher(prepared: Prepared, port: CoordinationPort): CoordinationEstablish {
+  return async ({ candidate, signal }) => {
+    try {
+      let binding: CoordinationSecret | null = null;
+      if (candidate) {
+        try { await renewCoordination(prepared, candidate, signal); binding = candidate; } catch (error) {
+          if (!staleBinding(error)) throw error;
+        }
+      }
+      if (!binding) {
+        try { binding = await openCoordination(prepared, signal); } catch (error) {
+          if (capacityRefusal(error)) {
+            if (candidate) throw localError("coordination_lost");
+            return { kind: "capacity" };
+          }
+          throw error;
+        }
+      }
+      if (port.scope === "account") await confirmAccount(prepared, port.accountId, binding.secret, signal);
+      return { kind: "bound", binding };
+    } catch (error) {
+      if (signal.aborted) throw localError("transport_failed");
+      throw error;
+    }
+  };
+}
+
+/** The port of a handle the read may use with this credential. */
+function portFor(tab: TabCoordination, prepared: Prepared): CoordinationPort {
+  const port = coordinationPort(tab);
+  if (!port) throw localError("invalid_coordination");
+  if (!port.live) throw localError("coordination_ended");
+  if (SCOPE_CREDENTIAL[port.scope] !== prepared.kind) throw localError("coordination_scope_mismatch");
+  if (port.scope === "account" && port.accountId === null) throw localError("invalid_coordination");
+  return port;
+}
+
+/**
+ * Runs one whole read with the tab's binding (`run` gets the secret to
+ * present), or unbound without a handle. See the module comment for the
+ * recovery rules; `run` is called at most twice, each time from scratch.
+ */
+async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefined, signal: AbortSignal | undefined,
+  run: (presentation: string | undefined) => Promise<T>): Promise<T> {
+  if (tab === undefined) return run(undefined);
+  const port = portFor(tab, prepared);
+  const establish = establisher(prepared, port);
+  const credential = { headers: prepared.headers, credentials: prepared.credentials };
+  /** Whether this read has presented a binding that was refused: from then on it is never unbound. */
+  let presented = false;
+  const settled = (value: T): T => { if (!port.live) throw localError("coordination_ended"); return value; };
+  for (let attempt = 0; ; attempt++) {
+    checkAborted(signal);
+    let outcome: CoordinationOutcome;
+    try { outcome = await port.acquire(credential, establish, signal); } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof TabCoordinationEnded) throw localError("coordination_ended");
+      if (!(error instanceof ProjectReadError)) throw localError("coordination_unavailable");
+      // The bound describe of a new session presented it.
+      if (staleBinding(error) && attempt === 0) { presented = true; continue; }
+      throw coordinationFailure(error);
+    }
+    if (outcome.kind === "capacity") {
+      if (presented) throw localError("coordination_lost");
+      try {
+        // The cookie may change during an unbound read: its account is shown before and again after the
+        // complete read, and nothing of it is returned otherwise.
+        const account = port.scope === "account";
+        if (account) await confirmAccount(prepared, port.accountId, undefined, signal);
+        const value = await run(undefined);
+        if (account) await confirmAccount(prepared, port.accountId, undefined, signal);
+        return settled(value);
+      } catch (error) {
+        if (lostLogin(error)) port.interrupt(error);
+        throw error;
+      }
+    }
+    const { binding } = outcome;
+    try {
+      return settled(await run(binding.secret));
+    } catch (error) {
+      if (staleBinding(error)) {
+        port.discard(binding);
+        presented = true;
+        if (attempt === 0 && port.live) continue;
+        throw localError(port.live ? "coordination_lost" : "coordination_ended");
+      }
+      if (coordinationRefusal(error)) throw localError("coordination_unavailable");
+      // A held lifecycle request never delays a sibling's lost login.
+      if (lostLogin(error)) port.interrupt(error);
+      throw error;
+    }
+  }
+}
+
 // Registrations ------------------------------------------------------------
 
 const SUMMARY_KEYS = ["registrationId", "name", "port", "phase", "worktreePath", "claim"];
@@ -445,8 +645,14 @@ function parseListPage(value: unknown, limit: number, fullAuthority: boolean): {
  * within the catalogue's bounds; a page the transport refuses as too large is
  * asked for again, at the same cursor, with half the page size.
  */
-export async function listAllProjects(credential: ProjectReadCredential, signal?: AbortSignal): Promise<ProjectListItem[]> {
+export async function listAllProjects(credential: ProjectReadCredential, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectListItem[]> {
   const prepared = prepare(credential);
+  return coordinated(prepared, tab, signal, presentation => listPages(prepared, signal, presentation));
+}
+
+/** Every page from the first, each one presenting `presentation` when given. */
+async function listPages(prepared: Prepared, signal: AbortSignal | undefined, presentation: string | undefined): Promise<ProjectListItem[]> {
+  const options = presentation === undefined ? {} : { presentation };
   const result: ProjectListItem[] = [];
   const cursors = new Set<string>();
   const registrations = new Set<string>();
@@ -455,7 +661,7 @@ export async function listAllProjects(credential: ProjectReadCredential, signal?
     if (requests >= MAX_LIST_REQUESTS) throw localError("too_many_pages");
     let answer: unknown;
     try {
-      answer = await post(prepared, "project.list", cursor === null ? { limit } : { limit, cursor }, signal);
+      answer = await post(prepared, "project.list", cursor === null ? { limit } : { limit, cursor }, signal, options);
     } catch (error) {
       if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
         limit = Math.max(1, Math.floor(limit / 2));
@@ -510,10 +716,12 @@ function parseStatus(value: unknown, requested: ProjectId, fullAuthority: boolea
 }
 
 /** The detailed status of one project; never compact. */
-export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal): Promise<ProjectStatusDetail> {
+export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusDetail> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
-  return parseStatus(await post(prepared, "project.status", { projectId: requested, compact: false }, signal), requested, prepared.expected.fullAuthority);
+  return coordinated(prepared, tab, signal, async presentation => parseStatus(
+    await post(prepared, "project.status", { projectId: requested, compact: false }, signal, presentation === undefined ? {} : { presentation }),
+    requested, prepared.expected.fullAuthority));
 }
 
 // project.worktrees ----------------------------------------------------------
@@ -554,8 +762,9 @@ function parseWorktrees(value: unknown, requested: ProjectId): ProjectWorktreesR
 }
 
 /** The discovered worktrees of one project's registrations; every call discovers. */
-export async function projectWorktrees(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal): Promise<ProjectWorktreesResult> {
+export async function projectWorktrees(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectWorktreesResult> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
-  return parseWorktrees(await post(prepared, "project.worktrees", { projectId: requested }, signal), requested);
+  return coordinated(prepared, tab, signal, async presentation => parseWorktrees(
+    await post(prepared, "project.worktrees", { projectId: requested }, signal, presentation === undefined ? {} : { presentation }), requested));
 }
