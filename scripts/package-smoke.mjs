@@ -479,6 +479,13 @@ async function main() {
     check(listed.items.length === 1 && registration?.name === "Portable fixture" && registration.port === fixturePort, "Live CLI did not forward to the singleton controller.");
     // With a token that would reach the HTTP API, the removed command is still refused before any gateway.
     await refuseRemovedProjectList({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token });
+    // The token-aware HTTP gateway stays exercised through doctor: in token mode a supplied token selects the
+    // controller's recorded local endpoint (/api/dashboard), not the private socket, and it sees the one registration.
+    const doctor = await run(cliCommand, ["doctor", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } });
+    const doctorLines = doctor.stdout.split("\n").map(line => line.trimEnd());
+    check(doctorLines.includes("OK  Application state (controller); registered projects: 1") && doctorLines.includes("Worktree Control is ready."),
+      `Installed doctor did not read one registered project from the running controller over HTTP: ${redact(doctor.stdout)}`);
+    check(!`${doctor.stdout}${doctor.stderr}`.includes(token) && !/wsi_/.test(`${doctor.stdout}${doctor.stderr}`), "Installed doctor output exposed the installation token.");
   });
 
   await step("installation-backup-verifier", async () => {
