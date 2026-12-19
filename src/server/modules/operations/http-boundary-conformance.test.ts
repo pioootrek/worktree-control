@@ -2594,11 +2594,16 @@ describe("knowledge.create_thread over the mounted cookie POST (D2b-2)", () => {
  * prepended one-shot request hook; the production dispatcher is unchanged.
  */
 type WriteFault = "before headers" | "after partial body";
-/** The server's view of the faulted response: each writeHead status, each end and destroy call, and how it closed. */
-interface FaultedResponse { heads: number[]; ends: number; destroys: number; bodyReads: number; closed: Promise<{ finished: boolean }> }
+/**
+ * The server's view of the faulted response: each writeHead status, the byte
+ * length of each body chunk submitted to write (the injected partial chunk
+ * included), each end and destroy call, and how it closed.
+ */
+interface FaultedResponse { heads: number[]; writes: number[]; ends: number; destroys: number; bodyReads: number; closed: Promise<{ finished: boolean }> }
+const chunkBytes = (chunk: unknown) => typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk instanceof Uint8Array ? chunk.byteLength : 0;
 function faultNextResponse(server: Server, fault: WriteFault): FaultedResponse {
   let close!: (value: { finished: boolean }) => void;
-  const seen: FaultedResponse = { heads: [], ends: 0, destroys: 0, bodyReads: 0, closed: new Promise(resolve => { close = resolve; }) };
+  const seen: FaultedResponse = { heads: [], writes: [], ends: 0, destroys: 0, bodyReads: 0, closed: new Promise(resolve => { close = resolve; }) };
   server.prependOnceListener("request", (request: IncomingMessage, response: ServerResponse) => {
     request.on("newListener", event => { if (event === "data" || event === "readable") seen.bodyReads++; });
     const head = response.writeHead.bind(response) as (...args: unknown[]) => ServerResponse;
@@ -2610,11 +2615,16 @@ function faultNextResponse(server: Server, fault: WriteFault): FaultedResponse {
       if (fault === "before headers") throw new Error("network write failed before headers");
       return head(...args);
     }) as ServerResponse["writeHead"];
+    response.write = ((...args: unknown[]) => { seen.writes.push(chunkBytes(args[0])); return write(...args); }) as ServerResponse["write"];
     response.end = ((...args: unknown[]) => {
       seen.ends++;
       if (fault === "after partial body") {
-        // The headers and eight bytes of the body reach the socket, then the write fails.
-        write(String(args[0]).slice(0, 8));
+        // The headers and the body's first eight bytes are submitted to the socket, then the write fails.
+        // Submitted is not delivered: the termination that follows destroys the socket at once and may
+        // discard those queued bytes before the client reads any, so the client may see no response at all.
+        const partial = Buffer.from(String(args[0])).subarray(0, 8);
+        seen.writes.push(partial.byteLength);
+        write(partial);
         throw new Error("network write failed after partial output");
       }
       return end(...args);
@@ -2623,6 +2633,25 @@ function faultNextResponse(server: Server, fault: WriteFault): FaultedResponse {
     response.once("close", () => { close({ finished: response.writableFinished }); });
   });
   return seen;
+}
+/**
+ * The client's view of one request, separate from what the server attempted:
+ * no response head (`status: null`, so no body bytes), or a status with the
+ * body bytes that arrived and whether the response completed. Settles once, at
+ * the request's close when no head arrived, otherwise at the response's close
+ * (Node closes the request first, while the response may still be delivering).
+ */
+interface ClientView { status: number | null; bytes: number; complete: boolean }
+function observeClient(call: ReturnType<BoundaryDriver["send"]>["call"]): Promise<ClientView> {
+  return new Promise(resolve => {
+    let status: number | null = null, bytes = 0;
+    call.once("response", (response: IncomingMessage) => {
+      status = response.statusCode ?? null;
+      response.on("data", (chunk: Buffer) => { bytes += chunk.length; });
+      response.once("close", () => { resolve({ status, bytes, complete: response.complete }); });
+    });
+    call.once("close", () => { if (status === null) resolve({ status: null, bytes, complete: false }); });
+  });
 }
 /** Records every unhandled rejection and uncaught exception until the test ends; `escaped` settles on the first one. */
 function watchEscapes() {
@@ -2701,22 +2730,31 @@ describe("one write attempt for listener refusals outside the operations adapter
         const idle = target.work();
         const seen = faultNextResponse(target.server, fault);
         const pending = target.refused();
-        const client = { status: null as number | null, bytes: 0 };
-        pending.call.once("response", (response: IncomingMessage) => {
-          client.status = response.statusCode ?? null;
-          response.on("data", (chunk: Buffer) => { client.bytes += chunk.length; });
-        });
+        const client = observeClient(pending.call);
         const answered = pending.reply.then(() => "answered" as const, () => "torn" as const);
-        // Settles once the client and the server both saw the end, or at the first escaped error, never on a timer.
-        const outcome = await Promise.race([Promise.all([answered, seen.closed]).then(([view]) => view), escapes.escaped]);
+        // Settles once the client's reply, the client's own observation and the server's close have all
+        // ended, or at the first escaped error, never on a timer.
+        const outcome = await Promise.race([Promise.all([answered, client, seen.closed]).then(([reply]) => reply), escapes.escaped]);
         expect(escapes.errors).toEqual([]);
         expect(outcome).toBe("torn");
-        // One write attempt: the refusal's own writeHead, and its end only when that head succeeded. No replacement.
+        // The server's attempt. One write attempt: the refusal's own writeHead, and its end only when that
+        // head succeeded, with exactly the eight injected body bytes submitted. No replacement; terminated.
         expect(seen.heads).toEqual([target.status]);
         expect(seen.ends).toBe(fault === "before headers" ? 0 : 1);
+        expect(seen.writes).toEqual(fault === "before headers" ? [] : [8]);
+        expect(seen.destroys).toBeGreaterThanOrEqual(1);
         expect(await seen.closed).toEqual({ finished: false });
-        if (fault === "before headers") expect(client.status).toBeNull();
-        else { expect(client.status).toBe(target.status); expect(client.bytes).toBeLessThanOrEqual(8); }
+        // The client's observation, which need not include what was submitted: never a complete response.
+        // No head means no body bytes (possible for either fault); a head appears only after a partial body,
+        // with the refusal's exact status and at most the eight submitted bytes.
+        const view = await client;
+        expect(view.complete).toBe(false);
+        if (view.status === null) expect(view.bytes).toBe(0);
+        else {
+          expect(fault).toBe("after partial body");
+          expect(view.status).toBe(target.status);
+          expect(view.bytes).toBeLessThanOrEqual(8);
+        }
         expect(seen.bodyReads).toBe(0);
         expect(target.work()).toEqual(idle);
       } finally { await target.release(); }
