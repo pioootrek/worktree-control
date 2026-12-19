@@ -275,7 +275,9 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
     accessEpoch.current += 1;
     setStatus(null);
     setStatusFailure(null);
-    setDiscovery(NO_DISCOVERY);
+    // Hide the result immediately. A scan already in flight still owns the
+    // single discovery slot if access returns before that scan settles.
+    setDiscovery({ ...NO_DISCOVERY, loading: discovering.current });
     setAccessLost(true);
     onAccessLost();
   }, [onAccessLost]);
@@ -332,7 +334,8 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
     discovering.current = false;
     if (!outcome) return;
     if (epoch !== accessEpoch.current) {
-      // Access was lost meanwhile; only a session loss still matters.
+      // Free the slot without displaying the pre-loss answer.
+      setDiscovery(NO_DISCOVERY);
       if (!outcome.ok && outcome.failure === "session") onSessionLost();
       return;
     }

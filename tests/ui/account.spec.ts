@@ -1895,6 +1895,35 @@ for (const [status, category, reason] of [[403, "forbidden", "permission_denied"
   });
 }
 
+test("Projects: restored access keeps the worktree button busy until the previous scan settles", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+  const button = loadWorktreesButton(page);
+  await expect(button).toBeEnabled();
+  await pauseClock(page);
+  fixture.holds.add(WORKTREES_READ);
+  try {
+    await button.click();
+    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
+    fixture.projectReadOverride = call => call.operation === "project.status" ? publicRefusal(403, "forbidden", "permission_denied") : null;
+    await page.clock.fastForward(10_000);
+    await expect(page.locator("[data-project-access-lost]")).toBeVisible();
+    fixture.projectReadOverride = null;
+    await page.clock.fastForward(10_000);
+    await expect(registrationItem(page, "web")).toBeVisible();
+    await expect(button).toBeDisabled();
+    await expect(button).toHaveAttribute("aria-busy", "true");
+  } finally {
+    fixture.holds.delete(WORKTREES_READ);
+    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
+  }
+  await expect(button).toBeEnabled();
+  await expect(worktreeList(page, "web")).toHaveCount(0);
+  await button.click();
+  await expect(worktreeList(page, "web")).toBeVisible();
+  expect(readCount(fixture, "project.worktrees")).toBe(2);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("Projects: a project the list no longer releases is dropped with a notice, and the next one is shown", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, projects: twoProjects() });
   await expect(projectHeading(page, "Fixture Web")).toBeVisible();
