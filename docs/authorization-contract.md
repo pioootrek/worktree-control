@@ -1843,6 +1843,13 @@ item carries the request URI and the operation DTO as JSON text. Listing
 and reading repeat the same authorization and projection checks as their
 tools, including the final check after SDK staging.
 
+An operation refusal on a resource request goes directly through
+`refuse` in the admitted phase. The JSON-RPC error has code `-32000`,
+the public reason as its message and the public error as its data.
+An unrecognized URI returns `resource_not_found` under the session witness.
+For a matching view, the operation validates the raw project ID and can
+return `invalid_project_id`. Neither case runs worktree discovery.
+
 **CLI.** `projects list|status|worktrees` share `session describe`'s lock-first
 selection: the private socket while a controller owns the lock, otherwise one
 offline store under the lock. The CLI validates socket replies against strict
