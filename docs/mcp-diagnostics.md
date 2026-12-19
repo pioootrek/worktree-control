@@ -128,6 +128,20 @@ then starts a separate session and closes it with DELETE. Check the
 cleanup and secret scan results before sharing evidence. These checks
 apply to the pinned proxy with `--silent` and debug logging disabled.
 
+On 2026-12-20 the trial passed on `b6376463` with Node 24.19.0, MCP SDK
+1.30.0 and `mcp-remote` 0.8.2. Each of the three writes produced one HTTP
+attempt. The control created one thread. When the relay discarded the
+successful reply, the client reported an error and the controller still
+held exactly one thread for that write. The proxy kept the same session.
+After 123 seconds without first use, the server returned a JSON-RPC
+refusal over HTTP 200 and created no thread. The proxy neither resent
+the write nor initialized a replacement session in either failure case.
+The direct SDK client opened an independent session and closed it with
+DELETE. A subsequent call using that handle failed.
+
+Record the result before running the browser suite, which clears
+`test-results`. Other clients and proxy versions may retry differently.
+
 ## Reproduction
 
 Build the source through its verification queue, then run

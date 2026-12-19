@@ -233,7 +233,8 @@ The isolated trial must use `--silent` with debug logging off, capture no
 raw handle in evidence and check the number of requests and committed effects
 separately. Exercise expiry before dispatch and a lost answer after commit.
 Do not treat successful reconnection as proof that a write was safe to retry.
-This is a source observation about that fixture, before a transport trial.
+The [D1c-2 trial](mcp-diagnostics.md#coordination-transport-trial)
+records the observed attempts and durable effects for these cases.
 
 Cross-request cancellation keys include the authenticated coordination ID and
 request identity, with bounded registration and lifetime. One caller cannot
