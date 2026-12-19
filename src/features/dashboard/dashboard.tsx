@@ -35,7 +35,7 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, error, notice, dismissNotice, mutate, setError, runningCount, knowledgeToken, knowledgeAccess, knowledgeSessionVersion, changeKnowledgeToken, knowledgeChange } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, error, notice, dismissNotice, mutate, setError, runningCount, knowledgeToken, knowledgeAccess, knowledgeSessionVersion, changeKnowledgeToken, knowledgeChange } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -155,6 +155,13 @@ export function Dashboard() {
           </Alert>
         )}
 
+        {!accessRequired && !loading && section !== "knowledge" && incompleteProjects.length > 0 && (
+          <Alert className="mb-5" data-projects-incomplete>
+            <AlertTriangle aria-hidden />
+            <AlertDescription>{t("aggregate.refreshFailed", { projects: incompleteProjects.join(", ") })}</AlertDescription>
+          </Alert>
+        )}
+
         {accessRequired ? (
           <AccessTokenForm invalid={accessRequired === "invalid"} onSubmit={signIn} />
         ) : loading ? (
@@ -165,7 +172,8 @@ export function Dashboard() {
         ) : section === "knowledge" ? (
           <KnowledgeDashboard key={knowledgeSessionVersion} token={knowledgeToken} setToken={changeKnowledgeToken} access={knowledgeAccess} change={knowledgeChange} />
         ) : data.projects.length === 0 && section !== "resources" ? (
-          <EmptyState buttonRef={emptyAddTrigger} onAdd={() => setDialogOpen(true)} />
+          // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
+          projectsUnavailable || incompleteProjects.length > 0 ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => setDialogOpen(true)} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
             {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} />)}

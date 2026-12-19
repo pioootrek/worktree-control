@@ -1,11 +1,153 @@
 import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
-import type { Page } from "@playwright/test";
-import type { ControllerDashboardResponse, TestRun } from "../../src/shared/contracts";
+import type { Page, Request } from "@playwright/test";
+import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
+import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
+
+/** The default installation bearer of the fixture, in the controller's exact 105-character grammar. */
+export const FIXTURE_INSTALLATION_TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
+
+/** A Knowledge project of the fixture registry; registrations of no project are parentless items. */
+export interface FixtureRegistryProject {
+  projectId: string;
+  name: string;
+  status?: "active" | "archived";
+  /** Snapshot (registration) IDs of the project; an empty list is a project without registrations. */
+  registrationIds: string[];
+}
+
+/** How the fixture registry (`project.list`, `project.status`) relates to the aggregate snapshots. */
+export interface FixtureRegistry {
+  projects?: FixtureRegistryProject[];
+  /** Registration names the registry releases instead of the snapshot's name. */
+  names?: Record<string, string>;
+  /** Registration ports the registry releases instead of the snapshot's port. */
+  ports?: Record<string, number>;
+  /** Snapshots the registry does not list (the aggregate still returns them). */
+  unlisted?: string[];
+  /** Listed registrations the aggregate does not return. */
+  withoutSnapshot?: string[];
+  /** A `project.list` page larger than this is refused as `payload_too_large` / `response_too_large`. */
+  maxPageItems?: number;
+}
+
+/** One request to `/api/operations/*`, as the fixture received it. */
+export interface FixtureOperationCall {
+  operation: string;
+  method: string;
+  body: unknown;
+  authorization: string | null;
+  productToken: string | null;
+  cookie: string | null;
+  contentType: string | null;
+  accept: string | null;
+}
+
+const MAX_PROJECT_REGISTRATIONS = 16;
+const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
+const unauthenticated = (reason: string) => operationError("unauthenticated", 401, reason, "reauthenticate");
+const invalidRequest = () => operationError("invalid_request", 400, "invalid_input", "none");
+const exactKeys = (value: unknown, keys: string[]) => typeof value === "object" && value !== null && !Array.isArray(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistry) {
+  const id = snapshot.project.id;
+  const live = ["starting", "running", "stopping"].includes(snapshot.runtime.phase);
+  return {
+    registrationId: id, name: registry.names?.[id] ?? snapshot.project.name, port: registry.ports?.[id] ?? snapshot.project.port,
+    phase: snapshot.runtime.phase, worktreePath: live ? snapshot.runtime.worktreePath ?? snapshot.project.selectedWorktreePath : snapshot.project.selectedWorktreePath,
+    claim: snapshot.reservation ? "other" : "none",
+  };
+}
+
+/** Every `project.list` item in the controller's key order (`p:<project>` before `r:<registration>`). */
+function registryItems(data: ControllerDashboardResponse, registry: FixtureRegistry) {
+  const unlisted = new Set(registry.unlisted ?? []);
+  const snapshots = data.projects.filter(snapshot => !unlisted.has(snapshot.project.id));
+  const parented = new Set((registry.projects ?? []).flatMap(project => project.registrationIds));
+  const byId = (a: { registrationId: string }, b: { registrationId: string }) => a.registrationId < b.registrationId ? -1 : 1;
+  const items = [
+    ...(registry.projects ?? []).map(project => {
+      const registrations = snapshots.filter(snapshot => project.registrationIds.includes(snapshot.project.id)).map(snapshot => registrationSummary(snapshot, registry)).sort(byId);
+      return { key: `p:${project.projectId}`, project, item: {
+        projectId: project.projectId, name: project.name, status: project.status ?? "active",
+        registrations: registrations.slice(0, MAX_PROJECT_REGISTRATIONS), registrationsTruncated: registrations.length > MAX_PROJECT_REGISTRATIONS,
+      } };
+    }),
+    ...snapshots.filter(snapshot => !parented.has(snapshot.project.id)).map(snapshot => {
+      const registration = registrationSummary(snapshot, registry);
+      return { key: `r:${registration.registrationId}`, project: null, item: { projectId: null, name: registration.name, status: null, registrations: [registration], registrationsTruncated: false } };
+    }),
+  ];
+  return items.sort((a, b) => a.key < b.key ? -1 : 1);
+}
+
+/**
+ * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
+ * with the credential rules of the acceptance table: open mode takes no credential, token mode
+ * exactly one accepted installation bearer, and a product header or cookie is never accepted.
+ */
+function answerOperation(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean, accepted: readonly string[]) {
+  const headers = request.headers();
+  if (request.method() !== "POST") return operationError("invalid_request", 405, "method_not_allowed", "none");
+  if (headers["x-worktree-control-token"] !== undefined) return unauthenticated("legacy_credential");
+  if (headers.cookie !== undefined) return unauthenticated(openMode ? "credential_in_open_mode" : "credential_not_accepted_here");
+  const authorization = headers.authorization;
+  if (openMode && authorization !== undefined) return unauthenticated("credential_in_open_mode");
+  if (!openMode && authorization === undefined) return unauthenticated("credential_required");
+  if (!openMode && !accepted.some(token => authorization === `Bearer ${token}`)) return unauthenticated("invalid_credential");
+  if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
+  let body: unknown;
+  try { body = request.postDataJSON(); } catch { return invalidRequest(); }
+  const items = registryItems(data, registry);
+  if (operation === "session.describe") {
+    if (!exactKeys(body, [])) return invalidRequest();
+    return { status: 200, json: {
+      actor: { kind: "installation", accountId: null }, mode: openMode ? "open" : "token", listener: "api", fullAuthority: true,
+      installationPermissions: [...installationPermissions],
+      projects: items.filter(entry => entry.project).map(entry => ({ projectId: entry.item.projectId, permissions: [...projectPermissions] })),
+      projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
+    } };
+  }
+  if (operation === "project.list") {
+    const input = body as { limit?: unknown; cursor?: unknown };
+    if (!(exactKeys(body, ["limit"]) || exactKeys(body, ["limit", "cursor"])) || typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100) return invalidRequest();
+    if (registry.maxPageItems !== undefined && input.limit > registry.maxPageItems) return operationError("payload_too_large", 413, "response_too_large", "none");
+    let start = 0;
+    if (input.cursor !== undefined) {
+      if (typeof input.cursor !== "string" || !input.cursor.startsWith("after:")) return operationError("invalid_request", 400, "invalid_cursor", "none");
+      const after = input.cursor.slice("after:".length);
+      start = items.findIndex(entry => entry.key > after);
+      if (start < 0) start = items.length;
+    }
+    const page = items.slice(start, start + input.limit);
+    const more = start + input.limit < items.length;
+    return { status: 200, json: { items: page.map(entry => entry.item), nextCursor: more ? `after:${page.at(-1)!.key}` : null } };
+  }
+  if (operation === "project.status") {
+    const input = body as { projectId?: unknown; compact?: unknown };
+    if (!exactKeys(body, ["projectId", "compact"]) || typeof input.projectId !== "string" || input.compact !== false) return invalidRequest();
+    const entry = items.find(candidate => candidate.project?.projectId === input.projectId);
+    if (!entry?.project) return operationError("not_found", 404, "project_not_found", "none");
+    const registrations = entry.item.registrations.map(registration => {
+      const snapshot = data.projects.find(candidate => candidate.project.id === registration.registrationId)!;
+      return {
+        ...registration, selectedWorktreePath: snapshot.project.selectedWorktreePath, startedAt: snapshot.runtime.startedAt,
+        managedServer: snapshot.project.launchPreset !== "none", launch: { executable: snapshot.project.executable, args: [...snapshot.project.args] },
+        ...(snapshot.reservation ? { claimHolder: { kind: snapshot.reservation.kind === "agent" ? "agent" : "human", accountId: null } } : {}),
+      };
+    });
+    return { status: 200, json: {
+      projectId: entry.project.projectId, name: entry.project.name, status: entry.project.status ?? "active", revision: 1, writable: true,
+      compact: false, registrations, registrationsTruncated: entry.item.registrationsTruncated,
+    } };
+  }
+  return operationError("not_found", 404, "unknown_operation", "none");
+}
 
 export function dashboardFixture(): ControllerDashboardResponse {
   return {
@@ -39,14 +181,26 @@ export function dashboardFixture(): ControllerDashboardResponse {
 /** Optional extra GET routes, such as verification history; return null for the default 404. */
 export type FixtureReadApi = (url: URL) => Promise<{ status?: number; json: unknown } | null> | { status?: number; json: unknown } | null;
 
-/** Loads the real static export into Chromium; no HTTP listener or controller is started. */
+/**
+ * Loads the real static export into Chromium; no HTTP listener or controller is started.
+ * Routes a test registers afterwards take precedence; `route.fallback()` reaches this fixture.
+ */
 export async function mountDashboard(
   page: Page,
   data = dashboardFixture(),
-  options: { failDashboardRefreshAfterProjectRemoval?: boolean; metadataRefreshFailures?: number; accessToken?: string; openWithToken?: boolean; openMode?: boolean; readApi?: FixtureReadApi; origin?: string } = {},
+  options: {
+    failDashboardRefreshAfterProjectRemoval?: boolean; metadataRefreshFailures?: number; accessToken?: string; openWithToken?: boolean; openMode?: boolean;
+    readApi?: FixtureReadApi; origin?: string;
+    /** Installation bearers the fixture accepts in token mode; the access token alone by default. */
+    acceptedTokens?: string[];
+    registry?: FixtureRegistry;
+  } = {},
 ) {
-  const accessToken = options.accessToken ?? "ui-fixture-token";
+  const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
+  const acceptedTokens = options.acceptedTokens ?? [accessToken];
+  const registry = options.registry ?? {};
   const openMode = options.openMode ?? false;
+  const operations: FixtureOperationCall[] = [];
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
   const webRoot = resolve("out");
@@ -55,7 +209,7 @@ export async function mountDashboard(
   let metadataRefreshFailures = options.metadataRefreshFailures ?? 0;
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(({ accessToken, openMode }) => {
+  await page.addInitScript(({ acceptedTokens, openMode }) => {
     // The fixture owns event delivery; count subscriptions to catch accidental duplication.
     const nativeFetch = window.fetch.bind(window);
     const encoder = new TextEncoder();
@@ -80,7 +234,7 @@ export async function mountDashboard(
       events.lastUrl = `${url.pathname}${url.search}`;
       events.lastToken = new Headers(init?.headers).get("X-Worktree-Control-Token") ?? "";
       events.lastKnowledgeToken = new Headers(init?.headers).get("Authorization") ?? "";
-      if (!openMode && events.lastToken !== accessToken) return new Response("Unauthorized", { status: 401 });
+      if (!openMode && !acceptedTokens.includes(events.lastToken)) return new Response("Unauthorized", { status: 401 });
       let streamController: ReadableStreamDefaultController<Uint8Array>;
       let connected = true;
       const cleanup = () => {
@@ -114,7 +268,7 @@ export async function mountDashboard(
       }, { once: true });
       return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
-  }, { accessToken, openMode });
+  }, { acceptedTokens, openMode });
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
@@ -124,7 +278,21 @@ export async function mountDashboard(
       if (url.pathname === "/api/auth/status") {
         return route.fulfill({ json: { mode: openMode ? "open" : "token", loginAvailable: false } });
       }
-      if (!openMode && request.headers()["x-worktree-control-token"] !== accessToken) {
+      // The shared operations surface has its own credential rules and never reads the product header.
+      if (url.pathname.startsWith("/api/operations/")) {
+        const headers = request.headers();
+        const operation = url.pathname.slice("/api/operations/".length);
+        let body: unknown = null;
+        try { body = request.postDataJSON(); } catch { body = request.postData(); }
+        operations.push({
+          operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
+          cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
+        });
+        const answer = answerOperation(request, operation, data, registry, openMode, acceptedTokens);
+        // The browser may abort a superseded read before the fixture answers.
+        return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+      }
+      if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
         return route.fulfill({ status: 401, json: { error: "Missing fixture session" } });
       }
       if (request.method() === "GET") {
@@ -132,7 +300,8 @@ export async function mountDashboard(
           if (options.failDashboardRefreshAfterProjectRemoval && !data.projects.some(({ project }) => project.id === "web")) {
             return route.fulfill({ status: 503, json: { error: "Fixture dashboard refresh failed" } });
           }
-          return route.fulfill({ json: data });
+          const withoutSnapshot = new Set(registry.withoutSnapshot ?? []);
+          return route.fulfill({ json: { ...data, projects: data.projects.filter(({ project }) => !withoutSnapshot.has(project.id)) } });
         }
         if (url.pathname === "/api/dashboard/live") {
           const sections = new Set(url.searchParams.getAll("section"));
@@ -210,7 +379,7 @@ export async function mountDashboard(
     return route.fulfill({ path: file });
   });
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors };
+  return { requests, errors, operations };
 }
 
 export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {

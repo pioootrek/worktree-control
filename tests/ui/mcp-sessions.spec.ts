@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
 import { translate } from "../../src/i18n/messages";
@@ -231,17 +231,24 @@ test("runtime metrics keep their request lifetime outside Sessions", async ({ pa
 
 test("a new credential can read diagnostics after the previous credential was denied", async ({ page }) => {
   await page.clock.install();
-  const { errors } = await mountDashboard(page, dashboardFixture(), { accessToken: "denied-owner", openMode: true });
-  await page.route("**/api/mcp/diagnostics", route => route.fulfill(route.request().headers()["x-worktree-control-token"] === "denied-owner"
+  const denied = FIXTURE_INSTALLATION_TOKEN;
+  const allowed = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
+  const { errors, operations } = await mountDashboard(page, dashboardFixture(), { accessToken: denied, acceptedTokens: [denied, allowed] });
+  await page.route("**/api/mcp/diagnostics", route => route.fulfill(route.request().headers()["x-worktree-control-token"] === denied
     ? { status: 403, json: { error: "Denied" } } : { json: mcpDiagnosticsFixture() }));
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
   await expect(page.locator("[data-mcp-sessions]")).toContainText("This view requires owner or installation authority");
   await openPreferences(page);
   await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
-  await page.getByLabel("Access token", { exact: true }).fill("allowed-owner");
+  await page.getByLabel("Access token", { exact: true }).fill(allowed);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator("[data-mcp-sessions]")).toContainText("5 / 128");
+  // The new session is described with the new bearer alone.
+  const firstAllowed = operations.findIndex(call => call.authorization === `Bearer ${allowed}`);
+  expect(firstAllowed).toBeGreaterThan(0);
+  expect(operations.slice(0, firstAllowed).every(call => call.authorization === `Bearer ${denied}`)).toBe(true);
+  expect(operations.slice(firstAllowed).every(call => call.authorization === `Bearer ${allowed}` && call.productToken === null)).toBe(true);
   expect(errors).toEqual([]);
 });
 

@@ -5,6 +5,7 @@ import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
+import { describeSession, listAllProjects, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import type {
@@ -18,19 +19,32 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
 import { EMPTY_CAPACITY, EMPTY_MCP_STATUS, EMPTY_TEST_QUEUE } from "./defaults";
+import { aggregateMatchesSession, installationCredential, joinRegistry, OPEN_ACCESS } from "./installation-session";
 
 interface PendingRefresh {
   bootstrap: boolean;
   projectIds: Set<string>;
   sections: Set<DashboardSection>;
+  /** A description the open-mode probe just read, used once instead of describing again. */
+  session: SessionDescription | null;
 }
 
-const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new Set(), sections: new Set() });
+const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new Set(), sections: new Set(), session: null });
+const emptyData = (): ControllerDashboardResponse => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
 const KNOWLEDGE_TOKEN_KEY = "knowledge-token";
 
-/** Placeholder credential in open mode, where the controller ignores credentials entirely. */
-export const OPEN_ACCESS = "open-mode";
+export { OPEN_ACCESS };
+
+/** The aggregate refused the session's credential. */
+class AggregateUnauthorized extends Error {}
+
+const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
+/** A registry answer that is not a transport failure: a refusal, or an answer the client could not trust. */
+const isRegistryRefusal = (cause: unknown): cause is ProjectReadError => cause instanceof ProjectReadError && cause.reason !== "transport_failed";
+/** The controller refused the credential itself (401 from the registry or the aggregate), or it is not one this dashboard may send. */
+const refusesCredential = (cause: unknown) => cause instanceof AggregateUnauthorized
+  || (cause instanceof ProjectReadError && (cause.status === 401 || (cause.status === 0 && cause.reason === "invalid_credential")));
 
 /** The installation token (or open mode) authorizes runtime and knowledge alike: no second sign-in. */
 export function isInstallationToken(token: string): boolean {
@@ -45,7 +59,11 @@ function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResou
 
 export function useDashboard(sessionsActive = false) {
   const { locale, t } = useI18n();
-  const [data, setData] = useState<ControllerDashboardResponse>({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
+  const [data, setData] = useState<ControllerDashboardResponse>(emptyData);
+  /** The registry refused the session or answered untrustworthily: nothing is known about projects, which is not "no projects". */
+  const [projectsUnavailable, setProjectsUnavailable] = useState(false);
+  /** Projects or registrations the joined view cannot show completely. */
+  const [incompleteProjects, setIncompleteProjects] = useState<string[]>([]);
   const [token, setToken] = useState("");
   const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsRead & { credential: string }>({ credential: "", body: null, receivedAt: 0, loading: false, error: null });
   const refreshDiagnostics = useRef<(() => void) | null>(null);
@@ -72,36 +90,95 @@ export function useDashboard(sessionsActive = false) {
   const inFlight = useRef<Promise<void> | null>(null);
   const requestAbort = useRef<AbortController | null>(null);
 
-  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; projectIds?: string[]; sections?: DashboardSection[] } = {}) => {
+  /** Starts an open-mode session; assigned once `start` exists. */
+  const openModeSession = useRef<() => void>(() => undefined);
+
+  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}) => {
     if (request.bootstrap) pending.current.bootstrap = true;
+    if (request.session) pending.current.session = request.session;
     for (const id of request.projectIds ?? []) pending.current.projectIds.add(id);
     for (const section of request.sections ?? []) pending.current.sections.add(section);
     if (inFlight.current) return inFlight.current;
     const activeGeneration = generation.current;
+    // Ends this session: nothing read with the refused credential stays on screen.
+    const refuseCredential = () => {
+      generation.current += 1;
+      removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
+      setToken("");
+      setData(emptyData());
+      setProjectsUnavailable(false);
+      setIncompleteProjects([]);
+      setLoading(false);
+      setAccessRequired(accessToken === OPEN_ACCESS ? "missing" : "invalid");
+    };
+    const readAggregate = async (signal: AbortSignal) => {
+      const response = await fetch("/api/dashboard", {
+        cache: "no-store",
+        signal,
+        headers: { "Accept-Language": locale, "X-Worktree-Control-Token": accessToken },
+      });
+      if (response.status === 401) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new AggregateUnauthorized();
+      }
+      return parseResponse<ControllerDashboardResponse>(response, t("http.error", { status: response.status }));
+    };
+    /**
+     * The authenticated bootstrap: the session description first, then the
+     * registry and the aggregate together. Resolves null when a newer session
+     * replaced this one.
+     */
+    const readBootstrap = async (session: SessionDescription | null, signal: AbortSignal) => {
+      const credential = installationCredential(accessToken);
+      // `start` never lets such a token reach this point; it is refused, not sent.
+      if (!credential) throw new ProjectReadError(0, "invalid_credential");
+      // The client accepts only the credential's own mode on the API listener with full installation authority.
+      const described = session ?? await describeSession(credential, signal);
+      if (generation.current !== activeGeneration) return null;
+      const [listed, aggregate] = await Promise.allSettled([listAllProjects(credential, signal), readAggregate(signal)]);
+      if (generation.current !== activeGeneration) return null;
+      // A refused credential outranks every other failure of the same bootstrap.
+      for (const result of [listed, aggregate]) {
+        if (result.status === "rejected" && refusesCredential(result.reason)) throw result.reason;
+      }
+      if (listed.status === "rejected") throw listed.reason;
+      if (aggregate.status === "rejected") throw aggregate.reason;
+      if (!aggregateMatchesSession(described, aggregate.value)) throw new ProjectReadError(0, "mismatched_response");
+      return { items: listed.value, dashboard: aggregate.value };
+    };
     const operation = (async () => {
-      while (pending.current.bootstrap || pending.current.sections.size > 0) {
+      // A replaced session's loop stops: it never sends a newer session's requests with its own credential.
+      while (generation.current === activeGeneration && (pending.current.bootstrap || pending.current.sections.size > 0)) {
         const next = pending.current;
         pending.current = emptyPending();
         const controller = new AbortController();
         requestAbort.current = controller;
         try {
           if (next.bootstrap) {
-            const response = await fetch("/api/dashboard", {
-              cache: "no-store",
-              signal: controller.signal,
-              headers: { "Accept-Language": locale, "X-Worktree-Control-Token": accessToken },
+            const result = await readBootstrap(next.session, controller.signal).catch((cause: unknown) => {
+              if (generation.current !== activeGeneration || isAbort(cause)) throw cause;
+              if (refusesCredential(cause)) {
+                const openMode = cause instanceof ProjectReadError && cause.reason === "credential_in_open_mode" && accessToken !== OPEN_ACCESS;
+                // A rotated or mistyped token cannot recover by retrying; ask for the current one.
+                refuseCredential();
+                // The installation now runs in open mode: the refused token is discarded, and the new session sends no credential.
+                if (openMode) openModeSession.current();
+                return null;
+              }
+              // Without a trustworthy registry answer nothing is known about the projects: show none, and not as an empty installation.
+              // Installation status (mode banner, MCP, queue) of this same session stays; project data and holder names go.
+              if (isRegistryRefusal(cause)) {
+                setData(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
+                setIncompleteProjects([]);
+                setProjectsUnavailable(true);
+              }
+              throw cause;
             });
-            if (response.status === 401) {
-              if (generation.current !== activeGeneration) return;
-              // A rotated or mistyped token cannot recover by retrying; ask for the current one.
-              generation.current += 1;
-              removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
-              setToken("");
-              setAccessRequired("invalid");
-              return;
-            }
-            const dashboard = await parseResponse<ControllerDashboardResponse>(response, t("http.error", { status: response.status }));
-            if (generation.current !== activeGeneration) return;
+            if (result === null || generation.current !== activeGeneration) return;
+            const joined = joinRegistry(result.items, result.dashboard.projects);
+            const dashboard = result.dashboard;
+            setProjectsUnavailable(false);
+            setIncompleteProjects(joined.incomplete);
             setData((current) => {
               const resources = new Map(current.projects.map((project) => [project.project.id, project.runtime.resources]));
               return {
@@ -109,7 +186,7 @@ export function useDashboard(sessionsActive = false) {
                 capacity: dashboard.capacity ?? EMPTY_CAPACITY,
                 testQueue: dashboard.testQueue ?? EMPTY_TEST_QUEUE,
                 mcp: dashboard.mcp ?? EMPTY_MCP_STATUS,
-                projects: dashboard.projects.map((project) => ({
+                projects: joined.projects.map((project) => ({
                   ...project,
                   runtime: {
                     ...project.runtime,
@@ -127,6 +204,12 @@ export function useDashboard(sessionsActive = false) {
               signal: controller.signal,
               headers: { "Accept-Language": locale, "X-Worktree-Control-Token": accessToken },
             });
+            if (response.status === 401) {
+              await response.body?.cancel().catch(() => undefined);
+              // A refused live refresh ends the session like a refused bootstrap: no data of it stays.
+              if (generation.current === activeGeneration) refuseCredential();
+              return;
+            }
             const live = await parseResponse<DashboardLiveResponse>(response, t("http.error", { status: response.status }));
             if (generation.current !== activeGeneration) return;
             const updates = new Map(live.projects.map((project) => [project.projectId, project]));
@@ -179,22 +262,50 @@ export function useDashboard(sessionsActive = false) {
     inFlight.current = null;
   }, []);
 
-  const signIn = useCallback((value: string, persist = true) => {
-    const accessToken = value.trim();
-    if (!accessToken) return;
+  /**
+   * Starts a session for one credential. Everything shown for the previous
+   * session is cleared first. A token of another kind than the installation
+   * bearer is refused here and never sent.
+   */
+  const start = useCallback((accessToken: string, persist: boolean, session: SessionDescription | null = null) => {
     resetRequests();
+    setData(emptyData());
+    setProjectsUnavailable(false);
+    setIncompleteProjects([]);
+    if (!installationCredential(accessToken)) {
+      removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
+      setToken("");
+      setLoading(false);
+      setAccessRequired("invalid");
+      return;
+    }
     if (persist) writeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY, accessToken);
     setAccessRequired(null);
     setLoading(true);
     setToken(accessToken);
-    void reconcile(accessToken, { bootstrap: true });
+    void reconcile(accessToken, session ? { bootstrap: true, session } : { bootstrap: true });
   }, [reconcile, resetRequests]);
+
+  useEffect(() => {
+    openModeSession.current = () => start(OPEN_ACCESS, false);
+  }, [start]);
+
+  /** Signs in with a typed or linked installation token. The open-mode marker is not a token. */
+  const signIn = useCallback((value: string) => {
+    const accessToken = value.trim();
+    if (!accessToken) return;
+    start(accessToken === OPEN_ACCESS ? "" : accessToken, true);
+  }, [start]);
 
   const signOut = useCallback(() => {
     resetRequests();
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
     removeStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY);
     setToken("");
+    setData(emptyData());
+    setProjectsUnavailable(false);
+    setIncompleteProjects([]);
+    setLoading(false);
     setKnowledgeToken("");
     setKnowledgeSessionVersion(current => current + 1);
     setAccessRequired("missing");
@@ -208,13 +319,15 @@ export function useDashboard(sessionsActive = false) {
       if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
       setKnowledgeToken(readStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY) ?? "");
       if (accessToken) {
-        signIn(accessToken);
+        // A linked or stored value is external input like a typed one: the open-mode marker is not a token,
+        // so it is refused locally, never persisted and never sent.
+        const external = accessToken.trim();
+        start(external === OPEN_ACCESS ? "" : external, true);
         return;
       }
-      // Open mode accepts requests without credentials; anything else asks for a token.
-      void fetch("/api/dashboard", { cache: "no-store", signal: probe.signal }).then((response) => {
-        if (response.ok) signIn(OPEN_ACCESS, false);
-        else throw new Error("Credentials required");
+      // Open mode accepts a request without any credential; any other mode asks for a token.
+      void describeSession({ kind: "open" }, probe.signal).then((session) => {
+        if (!probe.signal.aborted) start(OPEN_ACCESS, false, session);
       }).catch(() => {
         if (probe.signal.aborted) return;
         setLoading(false);
@@ -226,7 +339,7 @@ export function useDashboard(sessionsActive = false) {
       probe.abort();
       resetRequests();
     };
-  }, [resetRequests, signIn]);
+  }, [resetRequests, start]);
 
   useEffect(() => {
     if (!token) return;
@@ -392,5 +505,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledgeToken, knowledgeAccess, knowledgeSessionVersion,
-    changeKnowledgeToken, knowledgeChange, loading, error: connectionError ?? error, notice, dismissNotice: () => setNotice(null), mutate, setError, runningCount };
+    changeKnowledgeToken, knowledgeChange, loading, projectsUnavailable, incompleteProjects, error: connectionError ?? error, notice, dismissNotice: () => setNotice(null), mutate, setError, runningCount };
 }
