@@ -93,6 +93,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/features/projects/project-reads-client.ts": "D3-1e browser project reads client validates session.describe and project list, status and worktrees requests and replies against the shared contract only; never the module or a server path",
   "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": "D3-1e provider proof drives the project reads on the mounted operations surface through the test-only boundary driver and its cookie assertions; not a production importer",
   "tests/ui/dashboard-fixture.ts": "test-only full installation session description fixture",
+  "src/cli/coordination-file.ts": "D1c-2 private CLI session file validates the stored authentication mode against the shared contract's authenticationModes only",
+  "src/cli/coordination-command.ts": "D1c-2 online CLI session open, renew and close raise and serialize failures through the module's public OperationError and publicError and type them by the shared contract's ErrorCategory",
+  "src/cli/coordination-command.test.ts": "D1c-2 checks the CLI session command's failures with the module's public OperationError and publicError; not a production importer",
+  "src/server/admin-socket.ts": "D1c-2 unix listener validates the Coordination-Operator mode against the shared contract's authenticationModes only",
+  "src/server/bootstrap/coordination-runtime.ts": "D1c-2 bootstrap revocation and presentation checks of the shared coordination budget use the module's public index and the shared contract's AuthenticationMode",
+  "src/server/bootstrap/coordination-runtime.test.ts": "D1c-2 drives the coordination runtime and the real composition with the module's public index, its credential verifier fixture and the shared contract; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -104,6 +110,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * for accounts and roles (D3-1a) and for project reads (D3-1e), reach only the
  * shared contract and no server or CLI path at all; every browser importer
  * must be listed here.
+ *
+ * D1c-2 adds every new importer here as well: the CLI session file and the
+ * unix listener reach the contract alone; the online CLI session command and
+ * the bootstrap coordination runtime the public index and the contract; their
+ * tests the public index and, for the runtime test only, the credential
+ * verifier test fixture (no implementation file).
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -126,7 +138,16 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/features/projects/project-reads-client.ts": ["src/shared/contracts/operations.ts"],
   "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": ["src/server/modules/operations/http-boundary-driver.ts"],
   "tests/ui/dashboard-fixture.ts": ["src/shared/contracts/operations.ts"],
+  "src/cli/coordination-file.ts": ["src/shared/contracts/operations.ts"],
+  "src/cli/coordination-command.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/cli/coordination-command.test.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/admin-socket.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/bootstrap/coordination-runtime.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/server/bootstrap/coordination-runtime.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/index.ts",
+    "src/shared/contracts/operations.ts"],
 });
+/** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
+const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
 const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
 const CLI_PROVIDER_FIXTURE = "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts";
@@ -371,6 +392,8 @@ describe("authorization contract stays unmounted", () => {
     // A browser importer cannot escape the narrow check by being approved only.
     for (const name of Object.keys(APPROVED_IMPORTERS)) if (BROWSER.test(name)) expect(Object.prototype.hasOwnProperty.call(NARROW_IMPORTERS, name), name).toBe(true);
     expect(narrowViolations(repository, NARROW_IMPORTERS)).toEqual([]);
+    // The tab coordination helper is browser code outside both lists because it imports nothing at all.
+    expect(analyse(join(repository, TAB_COORDINATION), readFileSync(join(repository, TAB_COORDINATION), "utf8"))).toEqual({ literals: [], dynamic: [] });
   }, 30_000);
 
   it("would catch a narrow importer reaching the module, browser code importing a server path, and a missing or unused entry", () => {

@@ -142,6 +142,14 @@ describe("project reads over every transport (D2a)", () => {
       expect(viaMcp.structuredContent).toEqual(api.body);
       expect(await f.post("worker", operation, input)).toEqual({ status: 404, body: refusal("not_found", 404, "operation_not_found") });
     }
+    // D1c-2: the coordination lifecycle is routed on API but never on the worker listener, and MCP lists no tool for it.
+    for (const id of ["coordination.close", "coordination.open", "coordination.renew"]) {
+      expect(f.built.supported && f.built.registry.availableOn(id, "api"), id).toBe(true);
+      expect(f.built.supported && f.built.registry.availableOn(id, "worker"), id).toBe(false);
+      expect(await f.post("worker", id, {}), id).toEqual({ status: 404, body: refusal("not_found", 404, "operation_not_found") });
+    }
+    expect((await f.post("api", "coordination.open", {})).status).not.toBe(404);
+    expect((await c.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("coordination"))).toEqual([]);
     // Full authority sees the parentless registration as its own item.
     const listed = (await f.post("api", "project.list", {})).body as { items: { projectId: string | null; registrations: { registrationId: string }[] }[] };
     expect(listed.items.map(item => [item.projectId, item.registrations.map(r => r.registrationId)])).toEqual([["project-a", [f.ids.a]], ["project-b", [f.ids.b]], [null, [f.ids.loose]]]);
@@ -324,7 +332,7 @@ describe("project reads over every transport (D2a)", () => {
   it.each(["open", "better-auth"] as const)("%s: targeted MCP reads and refusals need neither the global project list nor session.describe", async mode => {
     // One project above the resolver's bound: session.describe and project.list fail on every transport.
     const f = await fixture(mode, { extraProjects: 999 });
-    // Stateless raw calls: initialize itself answers under the describe witness, which fails here.
+    // Raw unbound calls: a targeted read needs neither initialize (which opens a coordination session since D1c-2) nor a binding.
     const tool = async (name: string, args: unknown) => {
       const reply = await f.rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
       expect(reply.status, name).toBe(200);

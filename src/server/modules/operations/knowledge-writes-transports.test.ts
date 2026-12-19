@@ -624,8 +624,11 @@ describe("knowledge.create_thread on MCP", () => {
       "account.token_revoke": { accountId: "acc-1", tokenId: "00000000-0000-4000-8000-000000000000" },
       "admin_role.grant": { accountId: "acc-1", expectedRevision: "0" }, "admin_role.revoke": { accountId: "acc-1", expectedRevision: "0" }, "knowledge.create_thread": input(),
       "role.grant": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" },
-      "role.revoke": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" } };
+      "role.revoke": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" },
+      // D1c-2: the coordination lifecycle is registered on MCP for initialize, DELETE and renewal; exactly `{}` is its input.
+      "coordination.close": {}, "coordination.open": {}, "coordination.renew": {} };
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
+    for (const id of ["coordination.close", "coordination.open", "coordination.renew"]) expect(mutations, id).toContain(id);
     expect(Object.keys(valid).sort()).toEqual(mutations);
     for (const id of mutations) {
       const operation = t.built.registry.get(id)!;

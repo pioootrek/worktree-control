@@ -63,6 +63,19 @@ const inputs: Record<string, Record<string, unknown>> = {
 };
 const toolOf = (id: string) => OPERATIONS_MCP_TOOLS.find(tool => tool.operation === id)!.name;
 
+/**
+ * D1c-2: the coordination lifecycle is MCP protocol only (initialize opens, DELETE closes, an empty request renews) and
+ * never a tool. These exact three IDs, each present on `mcp`, are the only registry entries without a descriptor; no
+ * descriptor names a `coordination.*` operation or a `coordination` tool.
+ */
+const PROTOCOL_ONLY_ON_MCP = Object.freeze(["coordination.close", "coordination.open", "coordination.renew"]);
+function expectCatalogueIsRegistryWithoutProtocol(onMcp: readonly string[]): void {
+  for (const id of PROTOCOL_ONLY_ON_MCP) expect(onMcp, id).toContain(id);
+  expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("coordination.") || tool.name.startsWith("coordination"))).toEqual([]);
+  expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(onMcp.filter(id => !PROTOCOL_ONLY_ON_MCP.includes(id)));
+  expect(onMcp).toHaveLength(OPERATIONS_MCP_TOOLS.length + PROTOCOL_ONLY_ON_MCP.length);
+}
+
 async function world(mode: Mode) {
   const f = await knowledgeFixture(mode, { humans: mode === "better-auth", grants }); fixtures.push(f);
   const composed = buildOperationsRuntime(f.runtimeOptions());
@@ -167,7 +180,7 @@ function databaseBytes(f: KnowledgeFixture): string {
 describe("token operations: routing and the MCP catalogue", () => {
   it("declares one M† descriptor per token operation, in the registry's order, each with the reserved key and exactly the operation's fields", async () => {
     const w = await world("open");
-    expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(w.composed.registry.idsOn("mcp"));
+    expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect([...TOKEN_OPERATION_IDS]).toEqual(["account.token_issue", "account.token_revoke"]);
     expect(TOKEN_OPERATION_IDS.map(toolOf)).toEqual(TOKEN_TOOLS);
     const fields: Record<string, string[]> = { "account.token_issue": ["accountId", "expiresAt", "label"], "account.token_revoke": ["accountId", "tokenId"] };

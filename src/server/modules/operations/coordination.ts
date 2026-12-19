@@ -17,8 +17,9 @@ import { absorb, isThenable } from "./synchronous";
 /**
  * Coordination session operations (D1c-1): `coordination.open`,
  * `coordination.renew` and `coordination.close` (contract "Coordination
- * authority", dispositions 3.1 and 4.3). Unmounted: no route, tool or command
- * registers them yet.
+ * authority", dispositions 3.1 and 4.3). Mounted since D1c-2 on the API and
+ * unix operations paths and as MCP protocol (initialize, a bound ping and
+ * DELETE), never as an MCP tool.
  *
  * Each is an admitted mutation that requires `authenticated` alone, takes
  * exactly `{}`, names no resource and is never on the worker or offline
