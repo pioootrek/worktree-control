@@ -785,3 +785,55 @@ describe("project resources on the request-scoped MCP adapter", () => {
     expect(calls).toEqual(["writeHead", "end"]);
   });
 });
+
+// handle's two refusals precede every admitted phase: a throwing write terminates the response, and handle still resolves.
+describe("early MCP adapter refusals outside admission", () => {
+  const points = ["before output", "after partial output"] as const;
+  /** Faults the next response's network write through `writes`, and records the probes that would show adapter work. */
+  const faulted = (f: Fixture, point: (typeof points)[number]) => {
+    const calls = writes(f, point), install = f.hooks.beforeHandle!, seen: { response?: ServerResponse } = {};
+    f.hooks.beforeHandle = (request, response) => { seen.response = response; install(request, response); };
+    const unhandled = vi.fn(); process.on("unhandledRejection", unhandled);
+    cleanups.push(() => { process.off("unhandledRejection", unhandled); });
+    return { calls, seen, unhandled, connect: vi.spyOn(Server.prototype, "connect"), run: vi.spyOn(f.admission, "run") };
+  };
+  const oneAttempt = (point: (typeof points)[number]) => point === "before output" ? ["writeHead"] : ["writeHead", "end"];
+
+  it.each(points)("the provider-cookie refusal failing %s terminates its one attempt before any SDK work or slot", async point => {
+    const f = await fixture("open", { maxInFlight: 1 }), probe = faulted(f, point);
+    expect(await f.send(call, undefined, { Cookie: `${SESSION_COOKIE}=opaque` }).reply.then(() => "answered", () => "torn")).toBe("torn");
+    // A synchronous throw from handle would leave no handle recorded; a rejection would reach `unhandled`.
+    expect(f.handles).toHaveLength(1); await expect(f.handles[0]).resolves.toBeUndefined();
+    expect(probe.calls).toEqual(oneAttempt(point)); expect(probe.seen.response?.destroyed).toBe(true);
+    expect(f.minted).not.toHaveBeenCalled(); expect(probe.run).not.toHaveBeenCalled(); expect(probe.connect).not.toHaveBeenCalled();
+    // The only slot is free: the refusal never entered the adapter's accepted work.
+    f.hooks.beforeHandle = undefined; await f.adapter.drain();
+    expect((await f.send(list).reply).status).toBe(200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(probe.unhandled).not.toHaveBeenCalled();
+  });
+
+  it.each(points)("listener_capacity failing %s on a saturated adapter terminates its one attempt, and the held request still drains", async point => {
+    const f = await fixture("open", { maxInFlight: 1 }), intercepted = pause();
+    let finish!: () => void;
+    // The held request owns the only slot until its real Node response completes.
+    f.server.prependOnceListener("request", (_request, response) => {
+      const end = response.end.bind(response);
+      response.end = ((...args: Parameters<ServerResponse["end"]>) => { finish = () => { end(...args); }; intercepted.done(); return response; }) as ServerResponse["end"];
+    });
+    const held = f.send(call); await intercepted.promise;
+    const mints = f.minted.mock.calls.length, probe = faulted(f, point);
+    try {
+      expect(await f.send(list).reply.then(() => "answered", () => "torn")).toBe("torn");
+      expect(f.handles).toHaveLength(2); await expect(f.handles[1]).resolves.toBeUndefined();
+      expect(probe.calls).toEqual(oneAttempt(point)); expect(probe.seen.response?.destroyed).toBe(true);
+      expect(f.minted).toHaveBeenCalledTimes(mints); expect(probe.run).not.toHaveBeenCalled(); expect(probe.connect).not.toHaveBeenCalled();
+    } finally { finish(); }
+    expect((await held.reply).body.result.structuredContent.listener).toBe("mcp");
+    await expect(f.handles[0]).resolves.toBeUndefined();
+    f.hooks.beforeHandle = undefined; await f.adapter.drain();
+    expect((await f.send(list).reply).status).toBe(200);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(probe.unhandled).not.toHaveBeenCalled();
+  });
+});

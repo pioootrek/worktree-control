@@ -74,10 +74,13 @@ export function presentedCredentials(request: IncomingMessage, legacyHeaders: "t
 
 /**
  * A refusal written outside any admitted phase (the transport's own refusals,
- * the runner's undelivered ones). A write that throws, before its headers or
- * after part of its output, is not replaced: the response is terminated.
+ * the runner's undelivered ones, an outer listener's early refusals of the
+ * operations namespace). A write that throws, before its headers or after part
+ * of its output, is not replaced: the response is terminated. Never throws.
+ * Inside an admitted phase use `operationsFailure`, whose throw is the
+ * release's failed delivery.
  */
-function fallbackFailure(response: ServerResponse, error: PublicOperationError): void {
+export function fallbackFailure(response: ServerResponse, error: PublicOperationError): void {
   try { operationsFailure(response, error); } catch { terminateOperationsResponse(response); }
 }
 

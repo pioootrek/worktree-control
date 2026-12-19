@@ -1,5 +1,5 @@
 import { createOperationsMcp } from "./transports/operations-mcp";
-import { operationsFailure, type OperationsHttpRuntime } from "./transports/operations-http";
+import { fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 import { containsProviderCookie } from "@/shared/contracts/authentication";
 import type { DevVaultOperations } from "./modules/dev-vault";
 import type { McpDiagnosticsSnapshot } from "@/shared/contracts/mcp-diagnostics";
@@ -137,7 +137,8 @@ export function createMcpControllerServer(options: {
       // neighbour's Origin check and the adapter's stricter check both apply.
       if (operations?.claims(request)) {
         if (!validOrigin(request, options.port)) {
-          operationsFailure(response, { category: "forbidden", status: 403, reason: "origin_forbidden", retry: "none", effect: null });
+          // Outside admission: a write that throws terminates the response instead of rejecting this handler.
+          fallbackFailure(response, { category: "forbidden", status: 403, reason: "origin_forbidden", retry: "none", effect: null });
           return;
         }
         await operations.handle(request, response); return;

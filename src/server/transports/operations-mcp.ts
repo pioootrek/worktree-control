@@ -8,7 +8,7 @@ import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
-import { OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
+import { fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
   writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
 import { parseOperationsPath } from "./operations-path";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
@@ -702,11 +702,12 @@ export function createOperationsMcp(options: {
     claims(request: IncomingMessage) { return path(request).claimed; },
     handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
       // Match HTTP's fixed preflight: before path/method, slot, body or admission.
+      // Both early refusals are outside admission: a write that throws terminates the response, never rejects.
       if (presentedCredentials(request, "refuse").providerSession) {
-        operationsFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return Promise.resolve();
+        fallbackFailure(response, failure("unauthenticated", "provider_cookie_not_supported")); return Promise.resolve();
       }
       if (closing || accepted.size >= limits.maxInFlight) {
-        operationsFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
+        fallbackFailure(response, failure("busy", "listener_capacity")); return Promise.resolve();
       }
       const work = execute(request, response); accepted.add(work);
       const forget = () => { accepted.delete(work); }; void work.then(forget, forget);
