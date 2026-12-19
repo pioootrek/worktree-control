@@ -23,7 +23,7 @@ vi.mock("../server/bootstrap/upgrade-maintenance", async original => {
 });
 const inspectUpgrade = vi.mocked(composition.inspectUpgrade), applyUpgrade = vi.mocked(composition.applyUpgrade);
 
-const TARGET = 58;
+const TARGET = 59;
 const HASH = "a".repeat(64);
 const roots: string[] = [];
 beforeEach(() => { inspectUpgrade.mockClear(); applyUpgrade.mockClear(); });
