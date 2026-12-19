@@ -1771,7 +1771,7 @@ deadlines and the separate transport and capacity checks due before mounting.
 ### Agent token replacement (integration branch only)
 
 The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
-reuse `principal_credentials` at schema 58. The operation generates a
+reuse the existing `principal_credentials` table. The operation generates a
 fresh credential ID and 32 random bytes. It passes only the SHA-256
 verifier of the complete bearer string to the account writer. The public
 prefix derives from the ID. The plaintext is needed only for the first

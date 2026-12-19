@@ -382,7 +382,7 @@ directories:
    file with the keys `links`, `bindings` and `isolate` and run
    `upgrade inspect --decisions <file>` again.
 6. Review it, then `worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>`.
-   It writes `pre-upgrade-v58-<UUID>` and completes the marker.
+   It writes `pre-upgrade-v59-<UUID>` and completes the marker.
 7. Check the [replacements for retired identity commands](authentication.md#retire-owner-sessions-integration-branch).
    In account mode, enroll or recover the converted human through the provider.
    Use the local operator for account administration. An old owner session
