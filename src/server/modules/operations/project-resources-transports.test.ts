@@ -105,10 +105,12 @@ async function fixture(mode: "open" | "better-auth", setup: Setup = {}) {
     worktreeDirty: vi.fn(async () => false),
   };
   const placement = { statusSummary: vi.fn(() => ({ phase: "stopped", worktreePath: null, startedAt: null })) };
-  const eligibility = createControllerOperationEligibility({ maintenance: () => false, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined });
+  // Maintenance and the MCP listener are switchable; every other listener stays open.
+  const state = { maintenance: false, mcpOpen: true };
+  const eligibility = createControllerOperationEligibility({ maintenance: () => state.maintenance, stopping: () => false, configurationRestartRequired: () => false, runtime: () => undefined });
   const built = buildOperationsRuntime({ store, activeMode: mode, now: Date.now, logs: { controller() {} }, provider: null, eligibility,
     projectReads: { placement, git },
-    requestBudget: new AuthenticationRequestBudget(16, 4), listeners: { api: () => true, unix: () => true, worker: () => true, mcp: () => true } });
+    requestBudget: new AuthenticationRequestBudget(16, 4), listeners: { api: () => true, unix: () => true, worker: () => true, mcp: () => state.mcpOpen } });
   if (!built.supported) throw new Error("unsupported");
   const serve = async (handler: Parameters<typeof createServer>[1], stop: () => Promise<void>) => {
     const server = createServer(handler);
@@ -182,7 +184,7 @@ async function fixture(mode: "open" | "better-auth", setup: Setup = {}) {
   const reads = vi.spyOn(built.runner, "readRelease"), queries = vi.spyOn(built.runner, "queryRelease");
   const released = () => [...reads.mock.calls, ...queries.mock.calls].map(([operation]) => operation.id);
   const clearReleases = () => { reads.mockClear(); queries.mockClear(); };
-  return { built, ids, git, gates, placement, admission, api, rpc, tool, toolText, exact, client, mcp,
+  return { built, ids, git, gates, placement, admission, state, api, rpc, tool, toolText, exact, client, mcp,
     grant, revoke, reparent, grantNow, revokeNow, reparentNow, released, clearReleases };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -458,6 +460,33 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
       .toEqual({ projectId: "project-b", registrations: [], registrationsTruncated: false });
     expect((await f.rpc(read(view("project-a", "worktrees")))).body).toEqual(rpcError(7, MISSING));
     expect(f.git.listTrees.mock.calls.map(([path]) => path).filter(path => path === "/repo/beta-repo")).toHaveLength(2);
+  });
+
+  it.each(["maintenance", "the MCP listener closing alone"] as const)("better-auth: %s while a worktrees resource read discovers answers only listener_closed after one discovery, then the read recovers", async closure => {
+    const f = await fixture("better-auth");
+    await f.grant("reader", "project-a");
+    f.clearReleases();
+    // The read's one discovery signals its start and waits; nothing polls for it.
+    const discovering = deferred<void>(), gate = deferred<unknown[]>();
+    f.git.listTrees.mockImplementationOnce(() => { discovering.resolve(); return gate.promise; });
+    const pending = f.rpc(read(view("project-a", "worktrees"), "closed"));
+    await discovering.promise;
+    // Maintenance closes every listener boundary and the release policy with it; the listener alone leaves the policy eligible.
+    if (closure === "maintenance") f.state.maintenance = true; else f.state.mcpOpen = false;
+    gate.resolve([tree("/repo/alpha")]);
+    const reply = await pending;
+    expect(reply.status).toBe(200);
+    expect(reply.body).toEqual(rpcError("closed", answer("unauthenticated", 401, "listener_closed", "reauthenticate")));
+    // The refusal alone: no contents, no discovered tree, no registration.
+    expect(reply.body).not.toHaveProperty("result");
+    for (const stale of ["\"result\"", "contents", "/repo/alpha", f.ids.a]) expect(reply.text).not.toContain(stale);
+    expect(f.git.listTrees.mock.calls.map(([path]) => path)).toEqual(["/repo/alpha"]);
+    expect(f.released()).toEqual(["project.worktrees"]);
+    // Reopened, the same read answers the current worktrees, discovering once more for the read and once for the tool.
+    if (closure === "maintenance") f.state.maintenance = false; else f.state.mcpOpen = true;
+    const text = await f.exact(view("project-a", "worktrees"), "project_worktrees", { projectId: "project-a" });
+    expect(JSON.parse(text)).toMatchObject({ projectId: "project-a", registrations: [{ registrationId: f.ids.a, discovery: "complete" }] });
+    expect(f.git.listTrees).toHaveBeenCalledTimes(3);
   });
 
   type Staged = "status" | "worktrees" | "root" | "listing";
