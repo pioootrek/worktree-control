@@ -626,17 +626,19 @@ describe("account GUI against the real controller over HTTPS", () => {
   };
 
   it("runs the password session lifecycle with real cookies and binds each tab's project reads", async () => {
-    const page = await browser!.newPage();
-    const context = page.context();
-    const sent = recordRequests(context);
-    await noteInheritedEntry(context);
-    const seen = recordRuntimeRequests(page);
-    // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
-    let direct = 0;
-    const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
-    const main = fixture.projects[0]!.main;
-    const noProjects = { items: [], nextCursor: null };
+    // The test owns one context, so the second tab and the `window.open` copy share the first tab's cookies. The context
+    // `browser.newPage()` makes belongs to its single page and refuses `context.newPage()`.
+    const context = await browser!.newContext();
     try {
+      const page = await context.newPage();
+      const sent = recordRequests(context);
+      await noteInheritedEntry(context);
+      const seen = recordRuntimeRequests(page);
+      // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
+      let direct = 0;
+      const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
+      const main = fixture.projects[0]!.main;
+      const noProjects = { items: [], nextCursor: null };
       await page.goto(publicOrigin);
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 
@@ -858,7 +860,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(lifecycleOf(sent.slice(mark), page).map(entry => entry.path)).toEqual([]);
       expect(await tabStorage(page, maintainerId)).toEqual(STORES_NOTHING);
     } finally {
-      await page.close();
+      // Closing the context also closes any tab of it a failure left open.
+      await context.close();
     }
   }, 120_000);
 
