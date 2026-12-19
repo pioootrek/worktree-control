@@ -423,11 +423,20 @@ using the new reads. If the controller explicitly reports
 `credential_in_open_mode`, the dashboard discards the stored token and
 starts a new session without credentials.
 
+When the dashboard refreshes the project list and the server snapshots
+together, a 401 from either request ends the session and clears the stored
+installation token without waiting for the other request. A late reply
+cannot refresh the next session. If you started an action before losing
+access, check its outcome after signing in again. The controller may
+have completed it even if the dashboard showed no confirmation.
+
 The installation dashboard shows only registrations returned by
 `project.list`, up to 16 per project. If the list is incomplete, the
 dashboard names the affected projects. You cannot start or stop omitted
 registrations from this view. The dashboard hides the project cards when
 the controller refuses the list, including during temporary unavailability.
+If the connection fails before the dashboard receives an answer, it can
+keep the last successful view of the same session with a warning.
 Reload the page or return to the window to request a fresh list.
 
 Knowledge shares the installation session. Its view gets the actor and
