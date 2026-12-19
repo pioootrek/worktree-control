@@ -92,13 +92,18 @@ export function Dashboard() {
   /** The generation on screen, read by a discarded dialog's focus return after its unmount. */
   const currentSession = useRef(sessionGeneration);
   useEffect(() => { currentSession.current = sessionGeneration; }, [sessionGeneration]);
-  const returnFocusTo = (target: () => HTMLElement | null) => () => {
+  /** Read when a dialog closes, never during render. */
+  const shouldReturnFocus = () => {
     // A dialog discarded with its session leaves focus where the next view put it, such as the sign-in field.
     const focused = document.activeElement;
-    if (currentSession.current !== sessionGeneration && focused && focused !== document.body) return;
-    target()?.focus();
+    return currentSession.current === sessionGeneration || !focused || focused === document.body;
   };
-  const returnToSystem = returnFocusTo(() => systemTrigger.current);
+  const returnToSystem = () => {
+    if (shouldReturnFocus()) systemTrigger.current?.focus();
+  };
+  const returnToProject = () => {
+    if (shouldReturnFocus()) (projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)?.focus();
+  };
   const { dark, toggle: toggleTheme } = useTheme();
   const { selectedProjectId, selectProject } = useProjectSelection();
   const allProjects = selectedProjectId === ALL_PROJECTS;
@@ -181,7 +186,7 @@ export function Dashboard() {
           mutate={mutate}
           token={token}
           showTrigger={false}
-          returnFocus={returnFocusTo(() => projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)}
+          returnFocus={returnToProject}
         />
         {data.authentication?.mode === "open" && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("access.openMode", { listen: data.authentication.listen })}</p>}
         {!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown") && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("layout.mcpUnavailable", { state: t(`mcp.phase.${data.mcp.phase}`) })}</p>}
