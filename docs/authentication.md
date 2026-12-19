@@ -482,14 +482,19 @@ requests the project list. It sends the handle in `Coordination-Session`
 on the list, status and worktree requests. The handle is a secret and
 works only alongside the original login or open-mode identity. Reloading
 can continue a session if the tab can establish exclusive use. A second
-tab starts its own session.
+tab starts its own session. The dashboard keeps the secret in tab storage
+only while holding an exclusive Web Lock. If either facility is unavailable,
+the session lives in memory and a reload opens a new one. Signing out
+discards the local session and attempts to close it on the controller.
 
 If the controller explicitly refuses an expired or stale coordination
 handle, the dashboard can replace it and restart a safe read once. A
 paginated list starts again at the first page. This recovery keeps the
 login and never repeats a write. If the controller has no room for an
 initial session, project reads that allow an unbound caller remain
-available.
+available. In account mode the dashboard checks the current account
+before and after that read. A refused renewal followed by a capacity
+refusal stops the read.
 
 The installation dashboard accepts an installation token in token mode
 and starts without one in open mode. A legacy pairing link cannot open

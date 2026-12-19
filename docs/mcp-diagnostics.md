@@ -108,6 +108,26 @@ clears it and pauses automatic diagnostics polling until a manual retry. No
 session-close action, new collector, background sampler, history storage or
 server lifecycle operation is introduced.
 
+## Coordination transport trial
+
+On Linux, point `node_modules/.wtc-coordination-proxy` at a local
+`mcp-remote` 0.8.2 package directory with its dependencies installed.
+The [trial](../scripts/coordination-proxy.mjs) checks the hashes of the
+proxy entry and its bundled code, and requires MCP SDK 1.30.0. Use the
+verification queue to run `node:build` followed by
+`node:test:coordination-proxy` on the same clean worktree. Allow six
+minutes for the run, including cleanup. The trial uses an isolated
+controller and a temporary Knowledge project.
+
+Read `test-results/coordination-proxy.json` for the HTTP attempts and
+the number of threads created in each scenario. The positive control and
+the write whose successful reply was discarded should each create one
+thread. A write after the two-minute first-use deadline should create
+none. Check for a single attempt in each case. The direct SDK client
+then starts a separate session and closes it with DELETE. Check the
+cleanup and secret scan results before sharing evidence. These checks
+apply to the pinned proxy with `--silent` and debug logging disabled.
+
 ## Reproduction
 
 Build the source through its verification queue, then run
