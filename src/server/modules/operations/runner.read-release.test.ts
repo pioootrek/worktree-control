@@ -7,7 +7,7 @@ import { admissionRefusal, P } from "./operations-fixture";
 import { canonicalJson, MAX_RELEASE_DEPTH, MAX_RELEASE_NODES } from "./release";
 import { authenticated, onProject } from "./requirements";
 import { OperationRunner, type ReadReleaseOptions, type RunOptions } from "./runner";
-import { fakeStart, fakeStream, gatedAdmission, projectA, REGISTRATION, setup } from "./runner-fixture";
+import { fakeStart, fakeStream, gatedAdmission, projectA, projectB, REGISTRATION, setup } from "./runner-fixture";
 import { sessionDescribe } from "./session-describe";
 
 type Value = { value: number; nested: { a: number; b: number } };
@@ -426,5 +426,331 @@ describe("staged refusal delivery (D2a)", () => {
     expect(await f.runner.readRelease(f.read, f.bob.context, { projectId: "project-a" }, options(vi.fn(), { refusal })))
       .toMatchObject({ status: "refused", error: { reason: "response_too_large" } });
     expect(committed).not.toHaveBeenCalled();
+  });
+});
+
+describe("direct refusal delivery (D3-1e)", () => {
+  type ProjectRead = ReadOperation<{ projectId: string }, Value, Value>;
+  const project = { projectId: "project-a" };
+  const notFound = publicError("not_found", 404, "resource_not_found");
+  function projectFixture() {
+    const f = fixture();
+    const reads = { count: 0 };
+    const read: ProjectRead = {
+      id: "fixture.project_read_direct", kind: "read", requirement: { require: onProject("project:read", "project") },
+      parse: raw => {
+        const projectId = (raw as { projectId?: unknown } | null)?.projectId;
+        if (typeof projectId !== "string") throw new OperationError("invalid_request", "invalid_project_id");
+        return { projectId };
+      },
+      resources: input => ({ project: { kind: "project", id: input.projectId } }),
+      read: () => { reads.count++; return { value: 1, nested: { a: 2, b: 3 } }; }, project: value => value, publicKeys: ["value", "nested"],
+    };
+    return { ...f, read, reads, bob: f.world.human("bob") };
+  }
+  type Kind = "stage" | "staged" | "refuse" | "commit";
+  /** Every callback of one call, in order, with whether it ran inside admission. */
+  function writes(world: Fixture["world"]) {
+    const log: { kind: Kind; value: unknown; admitted: boolean }[] = [];
+    const record = (kind: Kind) => (value: unknown) => { log.push({ kind, value, admitted: world.admission.admitted }); };
+    const kinds = () => log.map(entry => entry.kind);
+    return {
+      log, kinds, commit: record("commit"), refuse: record("refuse"),
+      refusal: (during: () => void = () => undefined) => ({ async stage(error: unknown) { record("stage")(error); during(); }, commit: record("staged") }),
+    };
+  }
+
+  it("writes a refusal of the admitted read in that phase, once, without a second read or admission", async () => {
+    const hidden = projectFixture(), w = writes(hidden.world);
+    expect(await hidden.runner.readRelease(hidden.read, hidden.bob.context, project, options(w.commit, { refuse: w.refuse }))).toEqual({ status: "committed" });
+    expect(w.log).toEqual([{ kind: "refuse", value: notFound, admitted: true }]);
+    expect(hidden.world.admission.events).toHaveLength(1);
+
+    const failing = projectFixture(), other = writes(failing.world);
+    failing.read.read = () => { failing.reads.count++; throw new OperationError("gone", "fixture_gone"); };
+    const normal = await failing.runner.run(failing.read, failing.alice.context, project);
+    if (normal.ok) throw new Error("expected refusal");
+    failing.reads.count = 0;
+    const before = failing.world.admission.events.length;
+    expect(await failing.runner.readRelease(failing.read, failing.alice.context, project, options(other.commit, { refuse: other.refuse })))
+      .toEqual({ status: "committed" });
+    expect(other.log).toEqual([{ kind: "refuse", value: normal.error, admitted: true }]);
+    expect(failing.reads.count).toBe(1);
+    expect(failing.world.admission.events.length - before).toBe(1);
+  });
+
+  // A refused admission, an aborted request and a broken clock (no fresh policy answer) are only returned.
+  const returnedOnly = new Set(["admission busy", "admission unavailable", "aborted admission"]);
+  it.each(refusals)("direct parity: $name", async row => {
+    const f = fixture();
+    row.change(f);
+    const normal = await f.runner.run(f.operation, f.alice.context, row.raw ?? {}, row.options);
+    if (normal.ok) throw new Error("expected refusal");
+    const w = writes(f.world);
+    const result = await f.runner.readRelease(f.operation, f.alice.context, row.raw ?? {}, options(w.commit, { ...row.options, refuse: w.refuse }));
+    if (returnedOnly.has(row.name)) {
+      expect(result).toEqual({ status: "refused", error: normal.error });
+      expect(w.log).toEqual([]);
+    } else if (row.name === "clock throws") {
+      expect(result).toEqual({ status: "refused", error: publicError("unavailable", 503, "release_timed_out", "retry") });
+      expect(w.log).toEqual([]);
+    } else {
+      expect(result).toEqual({ status: "committed" });
+      expect(w.log).toEqual([{ kind: "refuse", value: normal.error, admitted: true }]);
+    }
+  });
+
+  it("writes an input refusal only after fresh authority, listener and policy checks, and their own refusal instead", async () => {
+    const f = projectFixture(), w = writes(f.world);
+    expect(await f.runner.readRelease(f.read, f.bob.context, {}, options(w.commit, { refuse: w.refuse }))).toEqual({ status: "committed" });
+    expect(w.log).toEqual([{ kind: "refuse", value: publicError("invalid_request", 400, "invalid_project_id"), admitted: true }]);
+
+    const revoked = projectFixture(), fresh = writes(revoked.world);
+    const gated = gatedAdmission(revoked.world);
+    const releasing = new OperationRunner({ ...revoked.world.runtime(), admission: gated.admission });
+    const pending = releasing.readRelease(revoked.read, revoked.bob.context, {}, options(fresh.commit, { refuse: fresh.refuse }));
+    revoked.world.verifier.revoke("provider_session", revoked.bob.credentialId);
+    gated.open();
+    expect(await pending).toEqual({ status: "committed" });
+    expect(fresh.log).toEqual([{ kind: "refuse", value: publicError("unauthenticated", 401, "credential_no_longer_valid", "reauthenticate"), admitted: true }]);
+    expect(revoked.reads.count).toBe(0);
+
+    for (const extra of [{ eligible: () => false }, { connected: () => false }, { deadline: f.world.clock.now }]) {
+      const policy = writes(f.world);
+      const result = await f.runner.readRelease(f.read, f.bob.context, {}, options(policy.commit, { ...extra, refuse: policy.refuse }));
+      expect(result.status).toBe("refused");
+      expect(policy.log).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["release_not_eligible", "none"], ["release_timed_out", "retry"], ["request_cancelled", "retry"],
+  ] as const)("tells the operation's own %s from the release policy's by origin, never by reason", async (reason, retry) => {
+    const own = () => new OperationError("unavailable", reason, retry === "retry" ? { retry } : {});
+    const policy = (f: ReturnType<typeof projectFixture>): Partial<ReadReleaseOptions<Value>> => reason === "release_not_eligible"
+      ? { eligible: () => false } : reason === "release_timed_out" ? { deadline: f.world.clock.now } : { connected: () => false };
+
+    // The release policy's own refusal: returned, never staged or written, by either delivery.
+    const refusedByPolicy = projectFixture(), quiet = writes(refusedByPolicy.world);
+    const returned = await refusedByPolicy.runner.readRelease(refusedByPolicy.read, refusedByPolicy.alice.context, project,
+      options(quiet.commit, { ...policy(refusedByPolicy), refuse: quiet.refuse, refusal: quiet.refusal() }));
+    expect(returned).toEqual({ status: "refused", error: publicError("unavailable", 503, reason, retry) });
+    expect(quiet.log).toEqual([]);
+
+    // The same public error thrown by the read: written directly, and staged then committed when buffered.
+    const direct = projectFixture(), written = writes(direct.world);
+    direct.read.read = () => { throw own(); };
+    expect(await direct.runner.readRelease(direct.read, direct.alice.context, project, options(written.commit, { refuse: written.refuse })))
+      .toEqual({ status: "committed" });
+    expect(written.log).toEqual([{ kind: "refuse", value: returned.status === "refused" ? returned.error : null, admitted: true }]);
+
+    const buffered = projectFixture(), staged = writes(buffered.world);
+    buffered.read.read = () => { throw own(); };
+    expect(await buffered.runner.readRelease(buffered.read, buffered.alice.context, project,
+      options(staged.commit, { refuse: staged.refuse, refusal: staged.refusal() }))).toEqual({ status: "committed" });
+    expect(staged.kinds()).toEqual(["stage", "staged"]);
+  });
+
+  it("commits nothing when the fresh phase answers with the policy's identical refusal", async () => {
+    const f = projectFixture(), w = writes(f.world);
+    let eligible = true;
+    f.read.read = () => { throw new OperationError("unavailable", "release_not_eligible"); };
+    expect(await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+      eligible: () => eligible, refuse: w.refuse, refusal: w.refusal(() => { eligible = false; }),
+    }))).toEqual({ status: "refused", error: publicError("unavailable", 503, "release_not_eligible") });
+    expect(w.kinds()).toEqual(["stage"]);
+  });
+
+  describe("staged refusal with a direct write for every other fresh answer", () => {
+    const run = async (f: ReturnType<typeof projectFixture>, who: "alice" | "bob", during: () => void) => {
+      const w = writes(f.world);
+      const result = await f.runner.readRelease(f.read, f[who].context, project, options(w.commit, { refuse: w.refuse, refusal: w.refusal(during) }));
+      return { result, w };
+    };
+
+    it("commits the staged refusal when the fresh one is identical", async () => {
+      const f = projectFixture();
+      const { result, w } = await run(f, "bob", () => { f.world.grants.grant({ accountId: f.bob.id, role: "reader", scope: { kind: "project", projectId: projectB } }); });
+      expect(result).toEqual({ status: "committed" });
+      expect(w.log).toEqual([{ kind: "stage", value: notFound, admitted: false }, { kind: "staged", value: notFound, admitted: true }]);
+    });
+
+    it("writes a changed denial, never the staged one", async () => {
+      const f = projectFixture();
+      const { result, w } = await run(f, "bob", () => { f.world.grants.grant({ accountId: f.bob.id, role: "secrets", scope: { kind: "project", projectId: projectA } }); });
+      expect(result).toEqual({ status: "committed" });
+      expect(w.log).toEqual([{ kind: "stage", value: notFound, admitted: false }, { kind: "refuse", value: publicError("forbidden", 403, "permission_denied"), admitted: true }]);
+    });
+
+    it("writes the fresh denial of a stale role", async () => {
+      const f = projectFixture();
+      f.read.requirement = { require: onProject("config:write", "project") };
+      const { result, w } = await run(f, "alice", () => { f.world.grants.revokeAll(f.alice.id); });
+      expect(result).toEqual({ status: "committed" });
+      expect(w.log).toEqual([{ kind: "stage", value: publicError("forbidden", 403, "permission_denied"), admitted: false }, { kind: "refuse", value: notFound, admitted: true }]);
+    });
+
+    it("writes release_payload_changed when the read would now succeed, and never reads past the fresh phase", async () => {
+      const f = projectFixture();
+      const { result, w } = await run(f, "bob", () => { f.world.grants.grant({ accountId: f.bob.id, role: "reader", scope: { kind: "project", projectId: projectA } }); });
+      expect(result).toEqual({ status: "committed" });
+      expect(w.kinds()).toEqual(["stage", "refuse"]);
+      expect(w.log[1]).toEqual({ kind: "refuse", value: publicError("conflict", 409, "release_payload_changed"), admitted: true });
+      expect(f.reads.count).toBe(1);
+    });
+
+    it.each(["eligibility", "connection", "deadline", "abort"] as const)(
+      "writes no changed denial raised before the policy once %s is lost", async change => {
+        const f = projectFixture(), w = writes(f.world), controller = new AbortController();
+        f.read.requirement = { require: onProject("config:write", "project") };
+        let eligible = true, connected = true;
+        const deadline = f.world.clock.now + 10;
+        const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+          eligible: () => eligible, connected: () => connected, deadline, signal: controller.signal, refuse: w.refuse,
+          refusal: w.refusal(() => {
+            // A revoked credential refuses in `live`, before the release policy is reached.
+            f.world.verifier.revoke("provider_session", f.alice.credentialId);
+            if (change === "eligibility") eligible = false;
+            if (change === "connection") connected = false;
+            if (change === "deadline") f.world.clock.now = deadline;
+            if (change === "abort") controller.abort();
+          }),
+        }));
+        expect(result).toEqual({ status: "refused", error: change === "eligibility" ? publicError("unavailable", 503, "release_not_eligible")
+          : change === "deadline" ? publicError("unavailable", 503, "release_timed_out", "retry") : publicError("unavailable", 503, "request_cancelled", "retry") });
+        expect(w.kinds()).toEqual(["stage"]);
+      });
+
+    it.each(["throw", "promise", "thenable"] as const)("a %s from refuse is commit_failed, with no second write", async kind => {
+      const f = projectFixture(), w = writes(f.world);
+      const refuse = vi.fn((error: unknown) => {
+        w.refuse(error);
+        if (kind === "throw") throw new Error("partial write");
+        if (kind === "promise") return Promise.reject(new Error("late"));
+        return { then(_resolve: unknown, reject: (error: unknown) => void) { reject(new Error("late")); } };
+      });
+      f.read.requirement = { require: onProject("config:write", "project") };
+      const result = await f.runner.readRelease(f.read, f.alice.context, project, options(w.commit, {
+        refuse: refuse as never, refusal: w.refusal(() => { f.world.grants.revokeAll(f.alice.id); }),
+      }));
+      expect(result).toEqual({ status: "commit_failed", error: publicError("internal", 500, "release_commit_failed") });
+      expect(refuse).toHaveBeenCalledTimes(1);
+      expect(w.kinds()).toEqual(["stage", "refuse"]);
+    });
+
+    it("returns a failed stage and a cancellation while staging, writing nothing", async () => {
+      const f = projectFixture(), w = writes(f.world);
+      const failing = { stage: async () => { throw new OperationError("payload_too_large", "response_too_large"); }, commit: w.refusal().commit };
+      expect(await f.runner.readRelease(f.read, f.bob.context, project, options(w.commit, { refuse: w.refuse, refusal: failing })))
+        .toMatchObject({ status: "refused", error: { reason: "response_too_large" } });
+      expect(w.log).toEqual([]);
+      const controller = new AbortController(), cancelledRun = writes(f.world);
+      expect(await f.runner.readRelease(f.read, f.bob.context, project, options(cancelledRun.commit, {
+        signal: controller.signal, refuse: cancelledRun.refuse, refusal: cancelledRun.refusal(() => controller.abort()),
+      }))).toEqual({ status: "refused", error: publicError("unavailable", 503, "request_cancelled", "retry") });
+      expect(cancelledRun.kinds()).toEqual(["stage"]);
+    });
+
+    it("never stages a refused admission and returns a refused re-admission", async () => {
+      const f = projectFixture(), w = writes(f.world);
+      f.world.admission.onAdmit = () => { throw admissionRefusal("busy"); };
+      expect(await f.runner.readRelease(f.read, f.bob.context, project, options(w.commit, { refuse: w.refuse, refusal: w.refusal() })))
+        .toMatchObject({ status: "refused", error: { reason: "admission_refused" } });
+      expect(w.log).toEqual([]);
+
+      const nested = projectFixture(), inside = writes(nested.world);
+      nested.world.admission.onAdmit = event => { if (event.kind === "readmit") throw admissionRefusal("busy"); };
+      const result = await nested.world.admission.run(() => nested.runner.readRelease(nested.read, nested.bob.context, project,
+        options(inside.commit, { refuse: inside.refuse, refusal: inside.refusal() })));
+      expect(result).toMatchObject({ status: "refused", error: { reason: "admission_refused" } });
+      expect(inside.kinds()).toEqual(["stage"]);
+    });
+  });
+
+  it("writes a fresh denial of a validated buffered payload, or its change, instead of returning it", async () => {
+    const f = projectFixture();
+    const earlier = await f.runner.run(f.read, f.alice.context, project);
+    if (!earlier.ok) throw new Error("fixture read failed");
+    const expectedCanonical = canonicalJson(earlier.value);
+
+    const gated = gatedAdmission(f.world), denied = writes(f.world);
+    const releasing = new OperationRunner({ ...f.world.runtime(), admission: gated.admission });
+    const pending = releasing.readRelease(f.read, f.alice.context, project, options(denied.commit, { expectedCanonical, refuse: denied.refuse }));
+    f.world.grants.revokeAll(f.alice.id);
+    gated.open();
+    expect(await pending).toEqual({ status: "committed" });
+    expect(denied.log).toEqual([{ kind: "refuse", value: notFound, admitted: true }]);
+
+    const changed = projectFixture(), payload = writes(changed.world);
+    changed.read.read = () => ({ value: 2, nested: { a: 2, b: 3 } });
+    expect(await changed.runner.readRelease(changed.read, changed.alice.context, project, options(payload.commit, { expectedCanonical, refuse: payload.refuse })))
+      .toEqual({ status: "committed" });
+    expect(payload.log).toEqual([{ kind: "refuse", value: publicError("conflict", 409, "release_payload_changed"), admitted: true }]);
+  });
+
+  it.each(["eligibility", "connection", "deadline", "abort"] as const)("writes no direct denial raised before the policy once %s is lost", async change => {
+    const f = projectFixture(), w = writes(f.world), controller = new AbortController();
+    let eligible = true, connected = true;
+    const deadline = f.world.clock.now + 10;
+    const gated = gatedAdmission(f.world);
+    const releasing = new OperationRunner({ ...f.world.runtime(), admission: gated.admission });
+    const pending = releasing.readRelease(f.read, f.alice.context, project, options(w.commit, {
+      eligible: () => eligible, connected: () => connected, deadline, signal: controller.signal, refuse: w.refuse,
+    }));
+    f.world.verifier.revoke("provider_session", f.alice.credentialId);
+    if (change === "eligibility") eligible = false;
+    if (change === "connection") connected = false;
+    if (change === "deadline") f.world.clock.now = deadline;
+    gated.open();
+    // Aborted once the phase is admitted: the read is refused by its credential, then the guard sees the abort.
+    if (change === "abort") f.world.admission.onAdmit = () => controller.abort();
+    const result = await pending;
+    expect(result.status).toBe("refused");
+    expect(result).toMatchObject({ error: { reason: change === "eligibility" ? "release_not_eligible" : change === "deadline" ? "release_timed_out" : "request_cancelled" } });
+    expect(w.log).toEqual([]);
+    expect(f.reads.count).toBe(0);
+  });
+
+  it.each(["throw", "promise", "thenable"] as const)("a direct refuse %s is commit_failed and never retried or followed by another write", async kind => {
+    const f = projectFixture(), w = writes(f.world);
+    const refuse = vi.fn((error: unknown) => {
+      w.refuse(error);
+      if (kind === "throw") throw new OperationError("forbidden", "secret_reason");
+      if (kind === "promise") return Promise.reject(new Error("late"));
+      return { then(_resolve: unknown, reject: (error: unknown) => void) { reject(new Error("late")); } };
+    });
+    expect(await f.runner.readRelease(f.read, f.bob.context, project, options(w.commit, { refuse: refuse as never })))
+      .toEqual({ status: "commit_failed", error: publicError("internal", 500, "release_commit_failed") });
+    expect(refuse).toHaveBeenCalledTimes(1);
+    expect(w.kinds()).toEqual(["refuse"]);
+  });
+
+  it("returns a refused admission of the fresh phase for an input refusal, writing nothing", async () => {
+    const f = projectFixture(), w = writes(f.world);
+    f.world.admission.onAdmit = () => { throw admissionRefusal("closed"); };
+    expect(await f.runner.readRelease(f.read, f.bob.context, {}, options(w.commit, { refuse: w.refuse })))
+      .toMatchObject({ status: "refused", error: { reason: "database_unavailable" } });
+    expect(w.log).toEqual([]);
+  });
+
+  it("calls refuse with the options object as receiver and refuses a malformed refuse before any phase", async () => {
+    const f = projectFixture();
+    const receivers: unknown[] = [];
+    const release = options<Value>(vi.fn(), { refuse(this: unknown) { receivers.push(this); } });
+    expect(await f.runner.readRelease(f.read, f.bob.context, project, release)).toEqual({ status: "committed" });
+    expect(receivers).toHaveLength(1);
+    expect(receivers[0]).toBe(release);
+    const before = f.world.admission.events.length;
+    for (const refuse of [17, "write", {}]) {
+      const commit = vi.fn();
+      expect(await f.runner.readRelease(f.read, f.bob.context, project, options(commit, { refuse: refuse as never })))
+        .toEqual({ status: "refused", error: publicError("invalid_request", 400, "invalid_input") });
+      expect(commit).not.toHaveBeenCalled();
+    }
+    const refuse = vi.fn();
+    expect(await f.runner.readRelease(f.read, f.bob.context, project, options(vi.fn(), { refuse, eligible: undefined } as never)))
+      .toEqual({ status: "refused", error: publicError("invalid_request", 400, "invalid_input") });
+    expect(refuse).not.toHaveBeenCalled();
+    expect(f.world.admission.events.length).toBe(before);
   });
 });

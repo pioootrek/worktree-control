@@ -2,10 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { ProjectId } from "@/shared/contracts/operations";
 import { OperationError } from "./errors";
 import { OperationRegistry, type QueryOperation, type StreamOperation } from "./operation";
-import { createWorld, P } from "./operations-fixture";
+import { admissionRefusal, createWorld, P } from "./operations-fixture";
 import { onProject } from "./requirements";
 import { OperationRunner, type StreamItem } from "./runner";
-import { collect, deferred, tick, unhandledDuring } from "./runner-fixture";
+import { collect, deferred, gatedAdmission, tick, unhandledDuring } from "./runner-fixture";
 
 /**
  * Kind `query` and bounded one-event waits (`29cf8fa5` delta 1, review
@@ -314,5 +314,227 @@ describe("waits: bounded one-event streams", () => {
     for (const bad of [{ maxWaiters: 0, timeoutMs: () => 1 }, { maxWaiters: 1 }, { maxWaiters: 1.5, timeoutMs: () => 1 }]) {
       expect(() => new OperationRegistry().register({ ...operation, wait: bad } as unknown as WaitOperation)).toThrow(TypeError);
     }
+  });
+});
+
+describe("direct query refusal delivery (D3-1e)", () => {
+  type Kind = "stage" | "staged" | "refuse" | "commit" | "value";
+  /** A release whose every callback is logged in order, with whether it ran inside admission. */
+  const delivery = (fixture: ReturnType<typeof createWorld>, extra: object = {}) => {
+    const log: { kind: Kind; value: unknown; admitted: boolean }[] = [];
+    const record = (kind: Kind) => (value: unknown) => { log.push({ kind, value, admitted: fixture.admission.admitted }); };
+    const hooks = { during: undefined as (() => void) | undefined };
+    const refusal = { async stage(error: unknown) { record("stage")(error); hooks.during?.(); }, commit: record("staged") };
+    const options = { eligible: () => true, connected: () => true, deadline: fixture.clock.now + 60_000, commit: record("commit"), refuse: record("refuse"), ...extra };
+    return { log, options, refusal, hooks, record, kinds: () => log.map(entry => entry.kind) };
+  };
+  const runs = (fixture: ReturnType<typeof createWorld>) => fixture.admission.events.filter(event => event.kind === "run").length;
+  const answer = (category: string, status: number, reason: string, retry = "none") => ({ category, status, reason, retry, effect: null });
+  const unauthenticated = answer("unauthenticated", 401, "credential_no_longer_valid", "reauthenticate");
+  const payloadChanged = answer("conflict", 409, "release_payload_changed");
+  const timedOut = answer("unavailable", 503, "query_timed_out", "retry");
+  const untilAborted = (signal: AbortSignal) => new Promise<void>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("aborted /secret")), { once: true });
+  });
+
+  it("writes a refusal of step 3 in that phase; the work runs once and no third phase follows", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture, async () => { fixture.grants.revokeAll(alice.id); });
+    const d = delivery(fixture);
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options)).toEqual({ status: "committed" });
+    expect(d.log).toEqual([{ kind: "refuse", value: notFound, admitted: true }]);
+    expect(work).toMatchObject({ plans: 1, works: 1, projected: 0 });
+    expect(runs(fixture)).toBe(2);
+  });
+
+  it("writes a refusal of step 1 in that phase without planning or working", async () => {
+    const { world: fixture } = world();
+    const stranger = fixture.human("stranger");
+    const { operation, log: work } = worktrees(fixture), d = delivery(fixture);
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, stranger.context, { registrationId: REG.id }, d.options)).toEqual({ status: "committed" });
+    expect(d.log).toEqual([{ kind: "refuse", value: notFound, admitted: true }]);
+    expect(work).toMatchObject({ plans: 0, works: 0 });
+    expect(runs(fixture)).toBe(1);
+  });
+
+  it("writes a timed-out work after a fresh decision on the same resolution, or that decision's denial instead", async () => {
+    const { world: fixture, alice } = world();
+    const slow = worktrees(fixture, untilAborted), d = delivery(fixture);
+    expect(await new OperationRunner(fixture.runtime({ queryDeadlineMs: 20 })).queryRelease(slow.operation, alice.context, { registrationId: REG.id }, d.options))
+      .toEqual({ status: "committed" });
+    expect(d.log).toEqual([{ kind: "refuse", value: timedOut, admitted: true }]);
+    expect(slow.log.works).toBe(1);
+
+    const { world: other, alice: caller } = world();
+    const revoked = worktrees(other, signal => { other.grants.revokeAll(caller.id); return untilAborted(signal); }), fresh = delivery(other);
+    expect(await new OperationRunner(other.runtime({ queryDeadlineMs: 20 })).queryRelease(revoked.operation, caller.context, { registrationId: REG.id }, fresh.options))
+      .toEqual({ status: "committed" });
+    expect(fresh.log).toEqual([{ kind: "refuse", value: notFound, admitted: true }]);
+    expect(revoked.log).toMatchObject({ works: 1, projected: 0 });
+  });
+
+  it("writes an input refusal after fresh authority checks, and their own refusal instead", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture), d = delivery(fixture, { idempotencyKey: "k-1" });
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options)).toEqual({ status: "committed" });
+    expect(d.log).toEqual([{ kind: "refuse", value: answer("invalid_request", 400, "idempotency_not_supported"), admitted: true }]);
+
+    const gated = gatedAdmission(fixture), fresh = delivery(fixture);
+    const broken = { ...operation, parse: () => { throw new OperationError("invalid_request", "invalid_registration"); } };
+    const pending = new OperationRunner({ ...fixture.runtime(), admission: gated.admission }).queryRelease(broken, alice.context, {}, fresh.options);
+    fixture.verifier.revoke("provider_session", alice.credentialId);
+    gated.open();
+    expect(await pending).toEqual({ status: "committed" });
+    expect(fresh.log).toEqual([{ kind: "refuse", value: unauthenticated, admitted: true }]);
+    expect(work.works).toBe(0);
+  });
+
+  it("writes a denial of the final phase after a staged success, and a changed payload, never the staged value", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture);
+    const denied = delivery(fixture);
+    const options = { ...denied.options, async stage(value: unknown) { denied.record("value")(value); fixture.grants.revokeAll(alice.id); } };
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, options)).toEqual({ status: "committed" });
+    expect(denied.log).toEqual([
+      { kind: "value", value: { projectId: projectA, paths: ["/w/main"] }, admitted: false },
+      { kind: "refuse", value: notFound, admitted: true },
+    ]);
+    expect(work.works).toBe(1);
+
+    const { world: other, alice: caller } = world();
+    let suffix = "first";
+    const base = worktrees(other);
+    const changing: WorktreeQuery = { ...base.operation, project: result => ({ projectId: result.projectId, paths: [...result.paths, suffix] }) };
+    const changed = delivery(other);
+    const stageChanging = { ...changed.options, async stage(value: unknown) { changed.record("value")(value); suffix = "second"; } };
+    expect(await new OperationRunner(other.runtime()).queryRelease(changing, caller.context, { registrationId: REG.id }, stageChanging)).toEqual({ status: "committed" });
+    expect(changed.kinds()).toEqual(["value", "refuse"]);
+    expect(changed.log[1]).toEqual({ kind: "refuse", value: payloadChanged, admitted: true });
+    expect(base.log.works).toBe(1);
+  });
+
+  describe("staged refusal with a direct write for every other fresh answer (MCP)", () => {
+    const staged = (change: (fixture: ReturnType<typeof createWorld>, alice: ReturnType<typeof world>["alice"]) => void) => {
+      const { world: fixture, alice } = world();
+      const { operation, log: work } = worktrees(fixture, async () => { fixture.grants.revokeAll(alice.id); });
+      const d = delivery(fixture);
+      d.hooks.during = () => change(fixture, alice);
+      return { run: () => new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, { ...d.options, refusal: d.refusal }), d, work };
+    };
+
+    it("commits a reproduced refusal through the staged delivery", async () => {
+      const { run, d, work } = staged(() => undefined);
+      expect(await run()).toEqual({ status: "committed" });
+      expect(d.log).toEqual([{ kind: "stage", value: notFound, admitted: false }, { kind: "staged", value: notFound, admitted: true }]);
+      expect(work.works).toBe(1);
+    });
+
+    it("writes a changed denial directly and commits nothing staged", async () => {
+      const { run, d, work } = staged((fixture, alice) => fixture.verifier.revoke("provider_session", alice.credentialId));
+      expect(await run()).toEqual({ status: "committed" });
+      expect(d.log).toEqual([{ kind: "stage", value: notFound, admitted: false }, { kind: "refuse", value: unauthenticated, admitted: true }]);
+      expect(work.works).toBe(1);
+    });
+
+    it("writes release_payload_changed when the query would now succeed", async () => {
+      const { run, d, work } = staged((fixture, alice) => fixture.grants.grant({ accountId: alice.id, role: "reader", scope: { kind: "project", projectId: projectA } }));
+      expect(await run()).toEqual({ status: "committed" });
+      expect(d.kinds()).toEqual(["stage", "refuse"]);
+      expect(d.log[1].value).toEqual(payloadChanged);
+      expect(work).toMatchObject({ works: 1, projected: 1 });
+    });
+  });
+
+  it("tells the work's own release-policy reasons from the policy's by origin", async () => {
+    for (const [reason, retry] of [["release_not_eligible", "none"], ["release_timed_out", "retry"], ["request_cancelled", "retry"]] as const) {
+      const own = () => new OperationError("unavailable", reason, retry === "retry" ? { retry } : {});
+      const { world: fixture, alice } = world();
+      const failing = worktrees(fixture, async () => { throw own(); }), direct = delivery(fixture);
+      expect(await new OperationRunner(fixture.runtime()).queryRelease(failing.operation, alice.context, { registrationId: REG.id }, direct.options), reason)
+        .toEqual({ status: "committed" });
+      expect(direct.log).toEqual([{ kind: "refuse", value: answer("unavailable", 503, reason, retry), admitted: true }]);
+
+      const buffered = delivery(fixture);
+      expect(await new OperationRunner(fixture.runtime()).queryRelease(failing.operation, alice.context, { registrationId: REG.id },
+        { ...buffered.options, refusal: buffered.refusal }), reason).toEqual({ status: "committed" });
+      expect(buffered.kinds()).toEqual(["stage", "staged"]);
+      expect(failing.log.works).toBe(2);
+    }
+    // The policy's own refusals with the same public fields: returned, never staged or written, the work run once each.
+    const policies: [string, (fixture: ReturnType<typeof createWorld>, flags: { eligible: boolean; connected: boolean }, deadline: number) => void][] = [
+      ["release_not_eligible", (_fixture, flags) => { flags.eligible = false; }],
+      ["release_timed_out", (fixture, _flags, deadline) => { fixture.clock.now = deadline; }],
+      ["request_cancelled", (_fixture, flags) => { flags.connected = false; }],
+    ];
+    for (const [reason, change] of policies) {
+      const { world: fixture, alice } = world();
+      const flags = { eligible: true, connected: true };
+      const deadline = fixture.clock.now + 60_000;
+      const { operation, log: work } = worktrees(fixture, async () => change(fixture, flags, deadline));
+      const d = delivery(fixture, { eligible: () => flags.eligible, connected: () => flags.connected, deadline });
+      const result = await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, { ...d.options, refusal: d.refusal });
+      expect(result, reason).toMatchObject({ status: "refused", error: { category: "unavailable", reason } });
+      expect(d.log).toEqual([]);
+      expect(work.works).toBe(1);
+    }
+  });
+
+  it("returns a refused admission of step 3 and a refused re-admission after the work, writing nothing", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture), d = delivery(fixture);
+    let admissions = 0;
+    fixture.admission.onAdmit = event => { if (event.kind === "run" && ++admissions === 2) throw admissionRefusal("busy"); };
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, { ...d.options, refusal: d.refusal }))
+      .toMatchObject({ status: "refused", error: { reason: "admission_refused" } });
+    expect(d.log).toEqual([]);
+    expect(work.works).toBe(1);
+
+    const { world: other, alice: caller } = world();
+    const nested = worktrees(other), inside = delivery(other);
+    other.admission.onAdmit = event => { if (event.kind === "readmit") throw admissionRefusal("busy"); };
+    const runner = new OperationRunner(other.runtime());
+    expect(await other.admission.run(() => runner.queryRelease(nested.operation, caller.context, { registrationId: REG.id }, inside.options)))
+      .toMatchObject({ status: "refused", error: { reason: "admission_refused" } });
+    expect(inside.log).toEqual([]);
+    expect(nested.log.works).toBe(1);
+  });
+
+  it("returns a cancellation or a deadline during the work, writing nothing", async () => {
+    const { world: fixture, alice } = world();
+    const controller = new AbortController();
+    const cancelledWork = worktrees(fixture, untilAborted), d = delivery(fixture, { signal: controller.signal });
+    const pending = new OperationRunner(fixture.runtime()).queryRelease(cancelledWork.operation, alice.context, { registrationId: REG.id }, d.options);
+    await tick();
+    controller.abort();
+    expect(await pending).toEqual({ status: "refused", error: answer("unavailable", 503, "request_cancelled", "retry") });
+    expect(d.log).toEqual([]);
+
+    const late = delivery(fixture);
+    const expiring = worktrees(fixture, async () => { fixture.clock.now = late.options.deadline; });
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(expiring.operation, alice.context, { registrationId: REG.id }, late.options))
+      .toEqual({ status: "refused", error: answer("unavailable", 503, "release_timed_out", "retry") });
+    expect(late.log).toEqual([]);
+    expect(expiring.log.works).toBe(1);
+  });
+
+  it("a throwing refuse is commit_failed, attempted once, with no other write", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture, async () => { fixture.grants.revokeAll(alice.id); });
+    const d = delivery(fixture);
+    const refuse = vi.fn((error: unknown) => { d.record("refuse")(error); throw new Error("partial write"); });
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, { ...d.options, refuse }))
+      .toEqual({ status: "commit_failed", error: answer("internal", 500, "release_commit_failed") });
+    expect(refuse).toHaveBeenCalledTimes(1);
+    expect(d.kinds()).toEqual(["refuse"]);
+    expect(work.works).toBe(1);
+  });
+
+  it("refuses a malformed refuse before any phase", async () => {
+    const { world: fixture, alice } = world();
+    const { operation, log: work } = worktrees(fixture), d = delivery(fixture, { refuse: "write" });
+    expect(await new OperationRunner(fixture.runtime()).queryRelease(operation, alice.context, { registrationId: REG.id }, d.options as never))
+      .toEqual({ status: "refused", error: answer("invalid_request", 400, "invalid_input") });
+    expect(fixture.admission.events).toEqual([]);
+    expect(work.plans).toBe(0);
   });
 });
