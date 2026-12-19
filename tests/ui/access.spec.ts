@@ -160,24 +160,30 @@ const staleAggregate = () => {
 
 /**
  * One request the test holds: `present` settles once it is held; `release` answers it once, waits
- * until the browser received the whole answer, and resolves whether the answer was sent.
+ * until the browser received the whole answer, records its `status`, and resolves whether the
+ * answer was sent. With `"headers"` it waits for the status and headers only, for an answer whose
+ * body the page cancels unread: the browser never finishes such a body.
  */
 function hold() {
   let signal!: () => void;
   const state = {
     route: null as Route | null,
     taken: false,
+    status: null as number | null,
     present: new Promise<void>(resolve => { signal = resolve; }),
     capture(route: Route) { state.taken = true; state.route = route; signal(); },
-    async release(answer: (route: Route) => Promise<void>): Promise<boolean> {
+    async release(answer: (route: Route) => Promise<void>, until: "body" | "headers" = "body"): Promise<boolean> {
       const route = state.route;
       if (!route) return false;
       state.route = null;
-      // Settles with the whole answer received, or at once when the request was aborted first.
-      const delivered = route.request().response().then(response => response?.finished());
+      // Settles with the status and headers received, or with null at once when the request was aborted first.
+      const received = route.request().response();
+      // With "body", settles only once the whole answer was received as well.
+      const delivered = until === "body" ? received.then(response => response?.finished()) : received;
       // Only the cleanup in `finally` may meet an aborted request; the tests check the result.
       const sent = await answer(route).then(() => true, () => false);
       await delivered;
+      state.status = (await received)?.status() ?? null;
       return sent;
     },
   };
@@ -451,8 +457,10 @@ test("an aggregate refusal that arrives after a registry failure ends the sessio
     await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
     await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
 
-    // Only then does the aggregate refuse the credential: the refusal outranks the earlier failure.
-    expect(await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }))).toBe(true);
+    // Only then does the aggregate refuse the credential: the refusal outranks the earlier failure. The page
+    // cancels the refusal's body unread and ends the session on its status, so only the headers are awaited.
+    expect(await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }), "headers")).toBe(true);
+    expect(aggregate.status).toBe(401);
     await expectEndedSession(page);
 
     // The next session starts clean, without the ended session's failure.
@@ -462,7 +470,7 @@ test("an aggregate refusal that arrives after a registry failure ends the sessio
     await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
     expect(await storedToken(page)).toBe(SECOND_TOKEN);
   } finally {
-    await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }));
+    await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }), "headers");
   }
   expect(f.errors).toEqual([]);
 });
