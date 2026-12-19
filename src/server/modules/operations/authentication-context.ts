@@ -1,26 +1,20 @@
 import { authenticationModes, listenerKinds, type AccountId, type AuthenticationMode, type ListenerKind } from "@/shared/contracts/operations";
 import { pathActorKind, resolveAcceptance, type AcceptedPath, type PresentedCredentials } from "./acceptance";
+import { copySession, sameSession, type CoordinationSessionRef } from "./coordination-binding";
+import {
+  beginCoordination, claimCoordinationIssuer, coordinationOption, parseCoordinationPresentation,
+  type CoordinationKind, type CoordinationPresentation, type CoordinationStore,
+} from "./coordination-authority";
+import type { Actor, CredentialIdentity, CurrentAuthority, ProviderEvidence } from "./authority-types";
 import { OperationError } from "./errors";
 import { absorb, holds, isThenable } from "./synchronous";
 
-/** The four actor kinds. A worker is an installation (open/token) or an agent holding `executor`. */
-export type Actor =
-  | { readonly kind: "installation" }
-  | { readonly kind: "operator"; readonly via: "unix" | "offline" }
-  | { readonly kind: "human"; readonly accountId: AccountId }
-  | { readonly kind: "agent"; readonly accountId: AccountId };
+// Shared type definitions live in `authority-types.ts`, so this module and
+// `coordination-authority.ts` do not import each other; re-exported here under
+// their existing names.
+export type { Actor, CredentialIdentity, CurrentAuthority, ProviderEvidence } from "./authority-types";
 
-/**
- * Current provider evidence for a human session, re-read on every revalidation.
- * Milliseconds since the epoch of the session's original authentication.
- */
-export interface ProviderEvidence { readonly authenticatedAt: number }
-
-/** Server-issued coordination session (MCP session, bounded browser or CLI session). Never caller-supplied. */
-export interface CoordinationSessionRef { readonly id: string; readonly generation: number; readonly credentialId: string }
-
-/** Identity and generation of the credential a context was minted from. */
-export interface CredentialIdentity { readonly path: AcceptedPath; readonly credentialId: string; readonly generation: number }
+export type { CoordinationBinding, CoordinationSessionRef, CredentialBindingPath } from "./coordination-binding";
 
 export interface VerifiedCredential {
   identity: CredentialIdentity;
@@ -40,15 +34,6 @@ export interface CredentialVerifier {
   verify(path: AcceptedPath, secret: string | null): VerifiedCredential | null;
   /** Current state of a previously verified credential. `null` when revoked, rotated, expired or unknown. */
   current(identity: CredentialIdentity): VerifiedCredential | null;
-}
-
-/** What one admitted phase may rely on. Obtained only through revalidation; always a fresh, deeply frozen copy. */
-export interface CurrentAuthority {
-  readonly actor: Actor;
-  readonly mode: AuthenticationMode;
-  readonly listener: ListenerKind;
-  readonly evidence: ProviderEvidence | null;
-  readonly coordinationSession: CoordinationSessionRef | null;
 }
 
 /** Type-level brand only. There is no runtime symbol: membership is checked against a module-private registry. */
@@ -101,6 +86,45 @@ const minted = new WeakMap<object, () => CurrentAuthority>();
 const credentials = new WeakMap<object, CredentialRef | null>();
 /** Listener of each minted context, for listener-level checks before input is parsed. */
 const listeners = new WeakMap<object, ListenerKind>();
+/**
+ * Coordination presentation of each context minted with one. A context
+ * without an entry presented none. `open` and `close` contexts are dedicated
+ * to their purpose; `active` serves ordinary work and renewal.
+ */
+const presentations = new WeakMap<object, CoordinationKind>();
+/** The only writer of the coordination facts registry, claimed while this module loads. */
+const issueCoordinationFacts = claimCoordinationIssuer();
+
+/**
+ * The trusted purpose of a coordination operation, set by the runner from
+ * the operation's identity, never from a request.
+ */
+export type CoordinationPurpose = "open" | "renew" | "close";
+
+/**
+ * Whether a context's presentation fits a purpose: without a purpose (an
+ * ordinary operation) only a context without a presentation or with an
+ * `active` one; `open` needs an `open` presentation, `renew` an `active` one
+ * and `close` a `close` one. Anything else fits nothing.
+ */
+function fitsPurpose(kind: CoordinationKind | undefined, purpose: unknown): boolean {
+  if (purpose === undefined) return kind === undefined || kind === "active";
+  if (purpose === "open") return kind === "open";
+  if (purpose === "renew") return kind === "active";
+  if (purpose === "close") return kind === "close";
+  return false;
+}
+
+/**
+ * Pre-parse guard for the runner: whether a minted context's presentation
+ * fits `purpose`, from private metadata alone, without revalidation. A value
+ * not minted here answers `true` and is refused by revalidation, as
+ * `mintedListener` defers. Every revalidation enforces the purpose again.
+ */
+export function matchesCoordinationPurpose(context: unknown, purpose?: CoordinationPurpose): boolean {
+  if (typeof context !== "object" || context === null || !minted.has(context)) return true;
+  return fitsPurpose(presentations.get(context), purpose);
+}
 
 /** The credential a context was minted from: identity and generation, never the secret. */
 export interface CredentialRef { readonly credentialId: string; readonly generation: number }
@@ -108,10 +132,12 @@ export interface CredentialRef { readonly credentialId: string; readonly generat
 /**
  * Current authority plus the credential it was minted from, in one
  * revalidation. Throws exactly as `currentAuthority`. Used by decisions that
- * bind to the original credential (`intent_origin`).
+ * bind to the original credential (`intent_origin`). With a `purpose` (a
+ * coordination operation), the context must carry the matching presentation;
+ * without one it must carry none or an `active` one.
  */
-export function currentAuthorityWithCredential(context: unknown): { authority: CurrentAuthority; credential: CredentialRef | null } {
-  const authority = currentAuthority(context);
+export function currentAuthorityWithCredential(context: unknown, purpose?: CoordinationPurpose): { authority: CurrentAuthority; credential: CredentialRef | null } {
+  const authority = revalidated(context, purpose);
   const credential = credentials.get(context as object) ?? null;
   return { authority, credential: credential ? Object.freeze({ credentialId: credential.credentialId, generation: credential.generation }) : null };
 }
@@ -124,11 +150,19 @@ export function mintedListener(context: unknown): ListenerKind | null {
 /**
  * The only way a consumer of this module obtains authority from a context.
  * Anything not minted here (including a structurally identical object) is
- * `unauthenticated`; the object's own `revalidate` is never called.
+ * `unauthenticated`; the object's own `revalidate` is never called. A context
+ * dedicated to `coordination.open` or `coordination.close` is refused here:
+ * only its own operation, through `currentAuthorityWithCredential` with that
+ * purpose, can use it.
  */
 export function currentAuthority(context: unknown): CurrentAuthority {
+  return revalidated(context, undefined);
+}
+
+function revalidated(context: unknown, purpose: unknown): CurrentAuthority {
   const current = typeof context === "object" && context !== null ? minted.get(context) : undefined;
   if (!current) throw unauthenticated("unrecognized_context");
+  if (!fitsPurpose(presentations.get(context as object), purpose)) throw unauthenticated("coordination_purpose_mismatch");
   return current();
 }
 
@@ -149,11 +183,13 @@ class MintedAuthenticationContext {
 }
 Object.freeze(MintedAuthenticationContext.prototype);
 
-function mint(mode: AuthenticationMode, listener: ListenerKind, current: () => CurrentAuthority, credential: CredentialRef | null = null): AuthenticationContext {
+function mint(mode: AuthenticationMode, listener: ListenerKind, current: () => CurrentAuthority, credential: CredentialRef | null = null,
+  presentation?: CoordinationKind): AuthenticationContext {
   const context = Object.freeze(new MintedAuthenticationContext(mode, listener));
   minted.set(context, current);
   credentials.set(context, credential ? Object.freeze({ credentialId: credential.credentialId, generation: credential.generation }) : null);
   listeners.set(context, listener);
+  if (presentation !== undefined) presentations.set(context, presentation);
   return context as unknown as AuthenticationContext;
 }
 
@@ -176,15 +212,6 @@ function copyActor(value: unknown): Actor | null {
     return isString(accountId) ? Object.freeze({ kind, accountId: accountId as AccountId }) : null;
   }
   return null;
-}
-
-function copySession(value: unknown): CoordinationSessionRef | null | undefined {
-  if (value === null) return null;
-  if (typeof value !== "object" || value === undefined) return undefined;
-  const source = value as Record<string, unknown>;
-  const id = source.id, generation = source.generation, credentialId = source.credentialId;
-  if (!isString(id) || !isGeneration(generation) || !isString(credentialId)) return undefined;
-  return Object.freeze({ id, generation, credentialId });
 }
 
 function copyEvidence(value: unknown): ProviderEvidence | null | undefined {
@@ -226,8 +253,9 @@ function copyVerification(path: AcceptedPath, value: VerifiedCredential | null):
   if (!identity || !actor || evidence === undefined || session === undefined) return null;
   if (identity.path !== path || actor.kind !== pathActorKind[path]) return null;
   if (path !== "provider_session" && evidence !== null) return null;
-  // A coordination session is bound to the credential that opened it.
-  if (session && session.credentialId !== identity.credentialId) return null;
+  // A verified credential's session is bound to exactly this credential: its path, ID and generation.
+  // A local-operator binding never comes from a credential verifier.
+  if (session && !boundTo(session, identity)) return null;
   return { identity, actor, evidence, session };
 }
 
@@ -242,25 +270,32 @@ function sameIdentity(left: CredentialIdentity, right: CredentialIdentity): bool
   return left.path === right.path && left.credentialId === right.credentialId && left.generation === right.generation;
 }
 
-function sameSession(left: CoordinationSessionRef | null, right: CoordinationSessionRef | null): boolean {
-  if (!left || !right) return left === right;
-  return left.id === right.id && left.generation === right.generation && left.credentialId === right.credentialId;
+function boundTo(session: CoordinationSessionRef, identity: CredentialIdentity): boolean {
+  const binding = session.binding;
+  return binding.kind === "credential" && binding.path === identity.path
+    && binding.credentialId === identity.credentialId && binding.generation === identity.generation;
 }
 
 function authority(actor: Actor, mode: AuthenticationMode, listener: ListenerKind, evidence: ProviderEvidence | null, session: CoordinationSessionRef | null): CurrentAuthority {
   // Fresh frozen copies on every call: a caller mutating or retaining one result affects nothing else.
+  const coordinationSession = copySession(session);
+  if (coordinationSession === undefined) throw unauthenticated("coordination_session_changed");
   return Object.freeze({
     actor: copyActor(actor)!, mode, listener,
     evidence: evidence ? Object.freeze({ authenticatedAt: evidence.authenticatedAt }) : null,
-    coordinationSession: session ? Object.freeze({ id: session.id, generation: session.generation, credentialId: session.credentialId }) : null,
+    coordinationSession,
   });
 }
 
 export interface ListenerBoundary {
   readonly mode: AuthenticationMode;
   readonly listener: Exclude<ListenerKind, "offline">;
-  /** Throws `unauthenticated` for a rejected combination or an invalid credential. */
-  mint(presented: PresentedCredentials): AuthenticationContext;
+  /**
+   * Throws `unauthenticated` for a rejected combination or an invalid
+   * credential. A `presentation` is additional evidence checked against the
+   * coordination store; without one, minting is unchanged.
+   */
+  mint(presented: PresentedCredentials, presentation?: CoordinationPresentation): AuthenticationContext;
 }
 
 /**
@@ -268,20 +303,77 @@ export interface ListenerBoundary {
  * `open()` reports whether this listener is still serving (a closed unix
  * listener must not keep operator authority alive). Only a synchronous `true`
  * means open; anything else, a promise included, is closed (decision W).
+ * `coordination` configures session presentations; a boundary without it,
+ * and the worker listener's in any case, refuses every presentation.
  */
 export function createListenerBoundary(options: {
   mode: AuthenticationMode;
   listener: Exclude<ListenerKind, "offline">;
   verifier: CredentialVerifier;
   open: () => boolean;
+  coordination?: { store: CoordinationStore; now: () => number };
 }): ListenerBoundary {
   const { mode, listener, verifier, open } = options;
   if (!(authenticationModes as readonly string[]).includes(mode) || !(listenerKinds as readonly string[]).includes(listener) || listener === ("offline" as string)) {
     throw new TypeError("Invalid listener boundary.");
   }
+  const coordination = coordinationOption(options.coordination);
+
+  /**
+   * A context minted with a coordination presentation. The credential is
+   * verified exactly as without one and is never replaced by the session; a
+   * verifier answer that already carries a session conflicts with the
+   * presentation. Every phase, the first one at mint included, checks the
+   * listener, the credential (or the live unix boundary), the live policy and
+   * the stored row against the mint baseline.
+   */
+  const mintPresented = (presented: PresentedCredentials, presentation: unknown): AuthenticationContext => {
+    if (!coordination) throw unauthenticated("coordination_unavailable");
+    if (listener === "worker") throw unauthenticated("coordination_listener_excluded");
+    const acceptance = resolveAcceptance(mode, listener, presented);
+    if (!acceptance.accepted) throw unauthenticated(acceptance.reason);
+    const { path } = acceptance;
+    const parsed = parseCoordinationPresentation(presentation, presentedSecrets(presented));
+    if (path === "operator_unix") {
+      const actor: Actor = { kind: "operator", via: "unix" };
+      const admission = beginCoordination(coordination, parsed, { mode, listener, actor, identity: null });
+      const current = (): CurrentAuthority => {
+        if (!holds(open())) throw listenerClosed();
+        const { session, facts } = admission.phase();
+        const result = authority(actor, mode, listener, null, session);
+        issueCoordinationFacts(result, facts);
+        return result;
+      };
+      current();
+      return mint(mode, listener, current, null, admission.kind);
+    }
+    if (path === "operator_offline") throw unauthenticated("coordination_listener_excluded");
+    const secret = path === "provider_session" ? presented.providerSession?.secret ?? null
+      : path === "anonymous_installation" ? null : presented.bearers[0]?.secret ?? null;
+    const baseline = ask(path, () => verifier.verify(path, secret));
+    if (!baseline) throw unauthenticated("invalid_credential");
+    if (baseline.session !== null) throw unauthenticated("coordination_session_conflict");
+    const admission = beginCoordination(coordination, parsed, { mode, listener, actor: baseline.actor, identity: baseline.identity });
+    const current = (): CurrentAuthority => {
+      if (!holds(open())) throw listenerClosed();
+      const now = ask(path, () => verifier.current({ ...baseline.identity }));
+      if (!now || !sameIdentity(baseline.identity, now.identity) || !sameActor(baseline.actor, now.actor)) {
+        throw unauthenticated("credential_no_longer_valid");
+      }
+      if (now.session !== null) throw unauthenticated("coordination_session_changed");
+      const { session, facts } = admission.phase();
+      const result = authority(baseline.actor, mode, listener, now.evidence, session);
+      issueCoordinationFacts(result, facts);
+      return result;
+    };
+    current();
+    return mint(mode, listener, current, baseline.identity, admission.kind);
+  };
+
   return Object.freeze({
     mode, listener,
-    mint(presented: PresentedCredentials): AuthenticationContext {
+    mint(presented: PresentedCredentials, presentation?: CoordinationPresentation): AuthenticationContext {
+      if (presentation !== undefined) return mintPresented(presented, presentation);
       const acceptance = resolveAcceptance(mode, listener, presented);
       if (!acceptance.accepted) throw unauthenticated(acceptance.reason);
       const { path } = acceptance;
@@ -313,7 +405,22 @@ export function createListenerBoundary(options: {
   });
 }
 
-/** An offline CLI invocation: operator authority only while the exclusive lock is held. */
+/**
+ * Every secret a request presented beside a coordination presentation, read
+ * once; an unreadable value counts as a coordination secret, so it fails as
+ * duplicate evidence.
+ */
+function presentedSecrets(presented: PresentedCredentials): readonly unknown[] {
+  try {
+    const secrets: unknown[] = presented.bearers.map(bearer => bearer.secret);
+    if (presented.providerSession) secrets.push(presented.providerSession.secret);
+    return secrets;
+  } catch {
+    return ["wcs_"];
+  }
+}
+
+/** An offline CLI invocation: operator authority only while the exclusive lock is held. Never presents a coordination session. */
 export function mintOfflineContext(options: { mode: AuthenticationMode; lockHeld: () => boolean }): AuthenticationContext {
   const { mode, lockHeld } = options;
   const none: PresentedCredentials = { bearers: [], providerSession: null, legacySecret: false, browserHeaders: false };

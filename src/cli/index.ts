@@ -2,6 +2,7 @@
 import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, runAccountCommand, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
+import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
 import { projectAdminHandler } from "../server/bootstrap/project-administration";
 import { TEST_RUN_ADMIN_COMMAND, testRunAdminHandler } from "../server/bootstrap/test-run-administration";
@@ -318,6 +319,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // Fresh startup or protected quarantine may issue new material; restored verifiers never return.
     if (!retainedLock) bootstrapInstallationToken(authentication, { terminal: process.stdout, locale, serviceMode });
     if (authentication.mode() !== "better-auth") authentication.assertStartupPolicy();
+    // Every start and handoff reopen, once the active mode is known and any first-run token is issued, and
+    // before services, schedules, jobs or listeners: sessions the activated mode cannot use are deleted
+    // durably. A refusal fails startup here, with the store closed and the lock released.
+    await activateCoordinationSessions(store, authentication.mode());
     logs = new FileLogWriter(paths.logDirectory);
   } catch (error) {
     store.close();

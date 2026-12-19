@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectId } from "@/shared/contracts/operations";
+import type { Actor, CoordinationSessionRef, CurrentAuthority } from "./authentication-context";
+import { effectivePermissions } from "./grants";
 import type { ReadOperation } from "./operation";
-import { createWorld, P } from "./operations-fixture";
-import { canonicalJson, pick, releaseError, releaseValue, serializeRelease, MAX_RELEASE_DEPTH, MAX_RELEASE_NODES, type Page } from "./release";
+import { createWorld, credentialSession, InMemoryGrants, localOperatorSession, P } from "./operations-fixture";
+import { canonicalJson, createReleaseContext, pick, releaseError, releaseValue, serializeRelease, MAX_RELEASE_DEPTH, MAX_RELEASE_NODES, type Page } from "./release";
 import { allOf, collection } from "./requirements";
 import { OperationRunner, type RunResult } from "./runner";
 
@@ -84,6 +86,78 @@ describe("collection release", () => {
     for (const id of ["a", "b", "c"].map(P)) world.resolver.addProject(id);
     const result = await new OperationRunner(world.runtime()).run(listFixture, world.installation().context, { limit: 10 });
     expect(result).toMatchObject({ ok: true, value: { items: [{ projectId: "a" }, { projectId: "b" }, { projectId: "c" }], nextCursor: null } });
+  });
+});
+
+describe("own-session projection", () => {
+  const release = (actor: Actor, session: CoordinationSessionRef | null) => {
+    const authority: CurrentAuthority = { actor, mode: "better-auth", listener: "api", evidence: null, coordinationSession: session };
+    return createReleaseContext(authority, effectivePermissions(actor, new InMemoryGrants()), Object.freeze(Object.create(null)));
+  };
+
+  it("owns only the caller's exact session: ID, generation and complete credential binding", () => {
+    const mine = credentialSession("s-1", "installation_token", "c-1");
+    const context = release({ kind: "installation" }, mine);
+    expect(context.ownsSession(credentialSession("s-1", "installation_token", "c-1"))).toBe(true);
+    for (const other of [
+      credentialSession("s-2", "installation_token", "c-1"),
+      credentialSession("s-1", "installation_token", "c-1", { generation: 2 }),
+      credentialSession("s-1", "installation_token", "c-1", { credentialGeneration: 2 }),
+      credentialSession("s-1", "installation_token", "c-2"),
+      credentialSession("s-1", "anonymous_installation", "c-1"),
+      localOperatorSession("s-1"),
+      null,
+    ]) expect(context.ownsSession(other)).toBe(false);
+    // The legacy shape is no session at all, even under the caller's IDs.
+    expect(context.ownsSession({ id: "s-1", generation: 1, credentialId: "c-1" } as never)).toBe(false);
+    // A caller without a session owns nothing, not even a missing session.
+    expect(release({ kind: "installation" }, null).ownsSession(null)).toBe(false);
+  });
+
+  it("gives the online unix operator its own local-operator session only", () => {
+    const context = release({ kind: "operator", via: "unix" }, localOperatorSession("s-unix"));
+    expect(context.ownsSession(localOperatorSession("s-unix"))).toBe(true);
+    for (const other of [
+      localOperatorSession("s-unix-2"),
+      localOperatorSession("s-unix", { generation: 2 }),
+      localOperatorSession("s-unix", { installationId: "b".repeat(64) }),
+      localOperatorSession("s-unix", { mode: "open" }),
+      localOperatorSession("s-unix", { policyGeneration: 1 }),
+      credentialSession("s-unix", "installation_token", "c-1"),
+      { ...localOperatorSession("s-unix"), binding: { ...localOperatorSession("s-unix").binding, installationId: "A".repeat(64) } },
+    ]) expect(context.ownsSession(other)).toBe(false);
+  });
+
+  it("owns nothing under a zero session generation, not even an identical forged reference, on either branch", () => {
+    for (const [actor, forged] of [
+      [{ kind: "installation" }, credentialSession("s-1", "installation_token", "c-1", { generation: 0 })],
+      [{ kind: "installation" }, credentialSession("s-1", "installation_token", "c-1", { generation: 0, credentialGeneration: 0 })],
+      [{ kind: "operator", via: "unix" }, localOperatorSession("s-unix", { generation: 0 })],
+    ] as [Actor, CoordinationSessionRef][]) {
+      const context = release(actor, forged);
+      for (const other of [forged, { ...forged, binding: { ...forged.binding } }, { ...forged, generation: 1 }, null]) {
+        expect(context.ownsSession(other)).toBe(false);
+      }
+      // A valid caller session does not own the forged reference either.
+      expect(release(actor, { ...forged, generation: 1 }).ownsSession(forged)).toBe(false);
+      expect(release(actor, { ...forged, generation: 1 }).ownsSession({ ...forged, generation: 1 })).toBe(true);
+    }
+  });
+
+  it("owns its own session with zero credential and policy generations, under any positive session generation", () => {
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const zeroCredential = credentialSession("s-0", "installation_token", "c-1", { generation, credentialGeneration: 0 });
+      const zeroPolicy = localOperatorSession("s-unix", { generation, policyGeneration: 0 });
+      const credentialCaller = release({ kind: "installation" }, zeroCredential);
+      const unixCaller = release({ kind: "operator", via: "unix" }, zeroPolicy);
+      expect(credentialCaller.ownsSession({ ...zeroCredential, binding: { ...zeroCredential.binding } })).toBe(true);
+      expect(unixCaller.ownsSession({ ...zeroPolicy, binding: { ...zeroPolicy.binding } })).toBe(true);
+      const differing = generation === 1 ? 2 : 1;
+      expect(credentialCaller.ownsSession({ ...zeroCredential, generation: differing })).toBe(false);
+      expect(unixCaller.ownsSession({ ...zeroPolicy, generation: differing })).toBe(false);
+      expect(credentialCaller.ownsSession(credentialSession("s-0", "installation_token", "c-1", { generation }))).toBe(false);
+      expect(unixCaller.ownsSession(localOperatorSession("s-unix", { generation, policyGeneration: 1 }))).toBe(false);
+    }
   });
 });
 

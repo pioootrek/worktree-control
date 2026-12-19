@@ -1,13 +1,16 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
-import { currentAuthorityWithCredential, isListenerClosure, mintedListener, type AuthenticationContext, type CredentialRef, type CurrentAuthority } from "./authentication-context";
+import {
+  currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener,
+  type AuthenticationContext, type CoordinationPurpose, type CredentialRef, type CurrentAuthority,
+} from "./authentication-context";
 import { decideWith } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import {
-  listenerAllowed, MAX_WAIT_TIMEOUT_MS,
-  type AnyOperation, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
+  coordinationTrustOf, listenerAllowed, MAX_WAIT_TIMEOUT_MS,
+  type AnyOperation, type CoordinationTrust, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
   type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt, type StreamOperation, type TransitionResult,
 } from "./operation";
 import { decideForPrincipal } from "./principal";
@@ -328,12 +331,26 @@ interface PhaseGuard { passed: boolean; check(now: number): void }
 /**
  * What every decision point of one operation checks besides its resources.
  * `accounts`: the operation administers better-auth accounts (OPEN-19).
+ * `coordination`: the trust of a genuine coordination definition (D1c-1),
+ * looked up by the operation object's identity, never from its ID or a flag;
+ * its purpose is the one every revalidation of this operation uses.
  */
-interface Gate { requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined; accounts: boolean }
+interface Gate {
+  requirement: OperationRequirement; excluded: readonly ListenerKind[] | undefined; accounts: boolean;
+  coordination: CoordinationTrust | undefined;
+}
 
 function gateOf(operation: { requirement: OperationRequirement; excludedListeners?: readonly ListenerKind[]; requiresAccounts?: true }): Gate {
   // Anything but the literal `true` (which `sealed` alone lets through) is no account operation.
-  return { requirement: operation.requirement, excluded: operation.excludedListeners, accounts: operation.requiresAccounts === true };
+  return {
+    requirement: operation.requirement, excluded: operation.excludedListeners, accounts: operation.requiresAccounts === true,
+    coordination: coordinationTrustOf(operation),
+  };
+}
+
+/** The trusted coordination purpose of an operation; `undefined` for every ordinary one. Never throws. */
+function purposeOf(operation: unknown): CoordinationPurpose | undefined {
+  return coordinationTrustOf(operation)?.purpose;
 }
 
 /** OPEN-19: an account operation outside better-auth mode. */
@@ -448,6 +465,8 @@ const RECORD_STATES: readonly string[] = Object.freeze(["reserved", "started", "
 
 function cancelled(): OperationError { return new OperationError("unavailable", "request_cancelled", { retry: "retry" }); }
 const notRegistered = () => new OperationError("not_found", "operation_not_registered");
+/** The context's coordination presentation does not fit the operation (the same reason a revalidation gives). */
+const purposeMismatch = () => new OperationError("unauthenticated", "coordination_purpose_mismatch");
 const phaseClosed = () => new OperationError("internal", "phase_closed");
 const RECEIPT_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}$/;
 const RECEIPT_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -675,6 +694,22 @@ export class OperationRunner {
     return FINGERPRINT_VERSION + createHmac("sha256", key).update(operationId, "utf8").update("\u0000", "utf8").update(canonical, "utf8").digest("hex");
   }
 
+  /**
+   * The fingerprint a keyed request is reserved and compared under. Unchanged
+   * for every operation without a trusted admission binding; for
+   * `coordination.open`, the keyed digest of the input's fingerprint and the
+   * canonical admission facts of this phase's verified authority (D1c-1). A
+   * throw, a thenable or anything but non-empty text refuses the admission.
+   * Must run inside an admitted phase.
+   */
+  private boundPrint(operationId: string, print: string, trust: CoordinationTrust | undefined, authority: CurrentAuthority): string {
+    const admission = trust?.admission;
+    if (!admission) return print;
+    const facts: unknown = synchronous(Reflect.apply(admission, trust, [authority]), "admission_not_synchronous");
+    if (typeof facts !== "string" || facts.length === 0) throw new OperationError("internal", "invalid_admission_facts");
+    return this.fingerprint(operationId, `${print}\u0000${facts}`);
+  }
+
   /** Every current project, validated and frozen. Must run inside an admitted phase. */
   private projects(): readonly ProjectId[] {
     const list: unknown = synchronous(this.runtime.resolver.listProjects(), "resolver_not_synchronous");
@@ -691,7 +726,9 @@ export class OperationRunner {
    * the operation decides on. Must run inside an admitted phase.
    */
   private live(context: AuthenticationContext, gate: Gate, check?: (now: number) => void) {
-    const { authority, credential } = currentAuthorityWithCredential(context);
+    // A coordination operation's trusted purpose, in every phase: its presentation must fit, and the
+    // fresh authority carries that phase's coordination facts. An ordinary operation passes none.
+    const { authority, credential } = currentAuthorityWithCredential(context, gate.coordination?.purpose);
     if (!listenerAllowed({ excludedListeners: gate.excluded }, authority.listener)) throw notRegistered();
     const now = synchronous(this.runtime.now(), "runtime_not_synchronous");
     check?.(now);
@@ -811,6 +848,18 @@ export class OperationRunner {
     return listener === null || listenerAllowed(operation, listener);
   }
 
+  /**
+   * The coordination presentation check before any input is parsed, after the
+   * listener exclusion (D1c-1): a context dedicated to `coordination.open` or
+   * `coordination.close` reaches only that operation's genuine definition, and
+   * a coordination operation only a context with its presentation. Private
+   * metadata alone, no revalidation; a context not minted here passes and is
+   * refused by the first phase. Every phase enforces the purpose again.
+   */
+  private presentationFits(operation: unknown, context: AuthenticationContext): boolean {
+    return matchesCoordinationPurpose(context, purposeOf(operation));
+  }
+
   /** The retained result released through the projector, or a secret-bearing operation's receipt through its own. */
   private projectRetained<I, R, P extends object>(operation: MutationOperation<I, R, P>, retained: unknown, release: ReleaseContext): P {
     const secret = secretOf(operation);
@@ -917,6 +966,7 @@ export class OperationRunner {
   async run<I, R, P extends object>(operation: Operation<I, R, P>, context: AuthenticationContext, raw: unknown, options: RunOptions = {}): Promise<RunResult<P>> {
     try {
       if (!this.registeredFor(operation, context)) return { ok: false, error: failure(notRegistered(), operation.kind === "mutation" ? "not_started" : null, undefined) };
+      if (!this.presentationFits(operation, context)) return { ok: false, error: failure(purposeMismatch(), operation.kind === "mutation" ? "not_started" : null, undefined) };
       if (operation.kind === "read") return await this.read(operation, context, raw, options);
       if (operation.kind === "query") return await this.query(operation, context, raw, options);
       return await this.mutate(operation, context, raw, options);
@@ -956,6 +1006,7 @@ export class OperationRunner {
       delivery = readDelivery(options, eligible, connected, deadline, signal, refuse);
       gate = gateOf(read);
       if (!this.registeredFor(read, context)) throw notRegistered();
+      if (!this.presentationFits(read, context)) throw purposeMismatch();
       this.idempotency(false, idempotencyKey);
       planned = this.planned(read, raw, gate);
       const ready = planned, active = delivery;
@@ -1014,6 +1065,7 @@ export class OperationRunner {
     const { signal } = options;
     try {
       if (!this.registeredFor(operation, context)) throw notRegistered();
+      if (!this.presentationFits(operation, context)) throw purposeMismatch();
       this.idempotency(false, options.idempotencyKey);
       const planned = this.planned(operation, raw, gateOf(operation));
       const value = await this.runtime.admission.run(() => finish(this.readPhase(operation, context, planned, signal, check)), { signal });
@@ -1265,6 +1317,7 @@ export class OperationRunner {
       refusal = refusalOf(options.refusal, undefined);
       delivery = readDelivery(options, eligible, connected, deadline, signal, refuse);
       if (!this.registeredFor(query, context)) throw notRegistered();
+      if (!this.presentationFits(query, context)) throw purposeMismatch();
       this.idempotency(false, idempotencyKey);
       const active = delivery, { admission } = this.runtime;
       // Without a staged delivery, the refusal of steps 1 and 3 is written in that phase.
@@ -1423,6 +1476,8 @@ export class OperationRunner {
     const input = this.parse(operation.parse, source);
     const refs = this.references(operation, input);
     const transitions = transitionSlots(operation.transitions, refs);
+    // A trusted coordination definition is an admitted effect without a wait or transitions (checked when it was made).
+    if (gate.coordination && (plan.mode !== "admitted" || operation.acquire !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
     return { plan, gate, store, print, secret, input, refs, transitions, decision };
   }
 
@@ -1548,10 +1603,13 @@ export class OperationRunner {
       /** Phase 1 after `prepare`: the reservation, or an answer from an existing record. Must run inside an admitted phase. */
       const admitFirst = (prepared: Prepared): First => {
         if (store && idempotencyKey !== undefined) {
+          // The principal namespace is unchanged; `coordination.open` also binds the fingerprint to this phase's
+          // verified admission facts, so another binding under the same key is an idempotency conflict.
+          const bound = this.boundPrint(operation.id, print, gate.coordination, prepared.authority);
           const key: IdempotencyKey = Object.freeze({ operationId: operation.id, principal: principalKey(prepared.authority), idempotencyKey });
           const lookup = () => readRecord(synchronous(store.get({ ...key }), "idempotency_store_not_synchronous"));
           const existing = (record: IdempotencyRecord, replay: () => P): never | P => {
-            if (record.fingerprint !== print) throw new OperationError("conflict", "idempotency_conflict");
+            if (record.fingerprint !== bound) throw new OperationError("conflict", "idempotency_conflict");
             if (record.state === "completed") return replay();
             if (record.state === "unknown") throw new OperationError("outcome_unknown", "previous_attempt_outcome_unknown", { effect: "unknown" });
             throw new OperationError("conflict", "request_in_progress");
@@ -1585,8 +1643,8 @@ export class OperationRunner {
           }
           const attempt = randomUUID();
           // Owned before the write: a write that lands and then throws is still given back in `finally`.
-          state.reservation = { store, key, attempt, fingerprint: print };
-          synchronous(store.put({ ...key }, { attempt, fingerprint: print, resources: phase.resources, state: "reserved" }), "idempotency_store_not_synchronous");
+          state.reservation = { store, key, attempt, fingerprint: bound };
+          synchronous(store.put({ ...key }, { attempt, fingerprint: bound, resources: phase.resources, state: "reserved" }), "idempotency_store_not_synchronous");
           return { kind: "fresh" as const, phase };
         }
         return { kind: "fresh" as const, phase: this.decideOn(prepared, gate, refs) };
@@ -1982,6 +2040,10 @@ export class OperationRunner {
         if (!sameResolution(effectResources, phase.resources)) throw new OperationError("conflict", "resource_changed");
         if (state.effect === "cleanup_unconfirmed") throw new OperationError("unavailable", "finalization_unconfirmed", { effect: state.effect });
         if (!settled.ok) throw settled.error;
+        // D1c-1: a coordination operation's own confirmation, under this phase's fresh authority, immediately
+        // before the fresh projection (every release phase, a staged one included; never a receipt's replay).
+        const trust = gate.coordination;
+        if (trust) synchronous(Reflect.apply(trust.confirm, trust, [phase.authority, released!.value, phase.now]), "confirmation_not_synchronous");
         return releaseValue<P>(synchronous(operation.project(released!.value, phase.release), "projection_not_synchronous"), operation.publicKeys);
       };
       if (!delivery) {
@@ -2084,6 +2146,7 @@ export class OperationRunner {
       if (operation.kind !== "mutation") throw new OperationError("internal", "invalid_operation");
       // The listener exclusion before the input is parsed, as in `run()`.
       if (!this.registeredFor(mutation, context)) throw notRegistered();
+      if (!this.presentationFits(mutation, context)) throw purposeMismatch();
       planned = this.mutationPlan(mutation, raw, idempotencyKey, true);
     } catch (error) {
       return this.earlyRefusal(delivery, context, operation, error);
@@ -2105,12 +2168,15 @@ export class OperationRunner {
     let excluded: unknown;
     // An unreadable exclusion fails closed: the operation is registered nowhere.
     try { excluded = (operation as { excludedListeners?: unknown }).excludedListeners; } catch { excluded = null; }
+    // The trusted purpose of a genuine coordination definition, by identity: its early refusals revalidate
+    // with it like every other phase, and anything else revalidates as an ordinary operation.
+    const purpose = purposeOf(operation);
     try {
       await this.runtime.admission.run(() => {
         const guard = this.guard(delivery);
         let answer: unknown = error;
         try {
-          const { authority } = currentAuthorityWithCredential(context);
+          const { authority } = currentAuthorityWithCredential(context, purpose);
           if (!listenerAllowed({ excludedListeners: excluded as readonly ListenerKind[] | undefined }, authority.listener)) throw notRegistered();
           guard.check(this.policyClock());
         } catch (thrown) { answer = thrown; }
@@ -2347,6 +2413,7 @@ export class OperationRunner {
     };
     try {
       if (!this.registeredFor(operation, context)) throw notRegistered();
+      if (!this.presentationFits(operation, context)) throw purposeMismatch();
       this.idempotency(false, options.idempotencyKey);
       const wait: unknown = operation.wait;
       const input = this.parse(operation.parse, raw);

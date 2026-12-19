@@ -4,7 +4,7 @@ import { authenticationModes, listenerKinds, type AuthenticationMode, type Liste
 import { acceptanceTable, classifyBearer, credentialClasses, resolveAcceptance, unregisteredRouteClasses, type CredentialClass, type PresentedCredentials } from "./acceptance";
 import { createListenerBoundary, mintOfflineContext, type CredentialVerifier, type VerifiedCredential } from "./authentication-context";
 import { OperationError } from "./errors";
-import { A, createWorld, FakeVerifier, presented } from "./operations-fixture";
+import { A, createWorld, credentialSession, FakeVerifier, localOperatorSession, presented } from "./operations-fixture";
 
 /** Independently written: every accepted mode/listener/credential combination and its path. */
 const ACCEPTED = new Map<string, string>([
@@ -122,7 +122,7 @@ describe("authentication context", () => {
     verifier.register("token", "agent_token", "c", { kind: "installation" });
     verifier.register("cookie", "provider_session", "h", { kind: "agent", accountId: A("bot") });
     verifier.register("token2", "agent_token", "e", { kind: "agent", accountId: A("bot") }, { evidence: { authenticatedAt: 1 } });
-    verifier.register("token3", "agent_token", "s", { kind: "agent", accountId: A("bot") }, { session: { id: "x", generation: 1, credentialId: "someone-else" } });
+    verifier.register("token3", "agent_token", "s", { kind: "agent", accountId: A("bot") }, { session: credentialSession("x", "agent_token", "someone-else") });
     const boundary = createListenerBoundary({ mode: "better-auth", listener: "api", verifier, open: () => true });
     expect(failure(() => boundary.mint(presented({ bearers: [{ class: "agent_token", secret: "token" }] })))).toBe("unauthenticated:invalid_credential");
     expect(failure(() => boundary.mint(presented({ providerSession: { secret: "cookie" } })))).toBe("unauthenticated:invalid_credential");
@@ -204,7 +204,7 @@ describe("authority values are immutable copies", () => {
       identity: { path: "provider_session" as const, credentialId: "c-alice", generation: 1 },
       actor: { kind: "human" as const, accountId: A("alice") },
       evidence: { authenticatedAt: 1_000 },
-      coordinationSession: { id: "s-1", generation: 1, credentialId: "c-alice" },
+      coordinationSession: { id: "s-1", generation: 1, binding: { kind: "credential" as const, path: "provider_session" as const, credentialId: "c-alice", generation: 1 } },
     };
     const verifier: CredentialVerifier = { verify: () => stored, current: () => stored };
     const context = createListenerBoundary({ mode: "better-auth", listener: "api", verifier, open: () => true })
@@ -215,26 +215,36 @@ describe("authority values are immutable copies", () => {
   it("returns a fresh deeply frozen copy on every revalidation", () => {
     const { context } = sharingVerifier();
     const first = context.revalidate();
-    for (const value of [first, first.actor, first.evidence, first.coordinationSession]) expect(Object.isFrozen(value)).toBe(true);
+    for (const value of [first, first.actor, first.evidence, first.coordinationSession, first.coordinationSession!.binding]) expect(Object.isFrozen(value)).toBe(true);
     expect(Reflect.set(first.actor, "accountId", "mallory")).toBe(false);
     expect(Reflect.set(first.coordinationSession!, "id", "adopted")).toBe(false);
+    expect(Reflect.set(first.coordinationSession!.binding, "credentialId", "c-mallory")).toBe(false);
     expect(Reflect.set(first.evidence!, "authenticatedAt", 999_999)).toBe(false);
     const second = context.revalidate();
     expect(second).not.toBe(first);
     expect(second.actor).not.toBe(first.actor);
+    expect(second.coordinationSession).not.toBe(first.coordinationSession);
+    expect(second.coordinationSession!.binding).not.toBe(first.coordinationSession!.binding);
     expect(second).toEqual({ actor: { kind: "human", accountId: "alice" }, mode: "better-auth", listener: "api",
-      evidence: { authenticatedAt: 1_000 }, coordinationSession: { id: "s-1", generation: 1, credentialId: "c-alice" } });
+      evidence: { authenticatedAt: 1_000 },
+      coordinationSession: { id: "s-1", generation: 1, binding: { kind: "credential", path: "provider_session", credentialId: "c-alice", generation: 1 } } });
   });
 
   it("keeps the baseline when the verifier mutates the objects it returned", () => {
-    for (const change of ["actor", "generation", "session", "credential"] as const) {
+    for (const change of ["actor", "generation", "session", "session-generation", "session-generation-zero", "binding", "credential"] as const) {
       const { stored, context } = sharingVerifier();
       if (change === "actor") stored.actor.accountId = A("mallory");
       if (change === "generation") stored.identity.generation = 2;
       if (change === "session") stored.coordinationSession.id = "adopted";
+      if (change === "session-generation") stored.coordinationSession.generation = 2;
+      // A zero session generation is malformed: the whole answer is invalid, never a session-less authority.
+      if (change === "session-generation-zero") stored.coordinationSession.generation = 0;
+      // A binding that no longer fits the verified credential makes the whole answer invalid.
+      if (change === "binding") stored.coordinationSession.binding.generation = 2;
       if (change === "credential") stored.identity.credentialId = "c-mallory";
       // In place, on the very objects returned at mint: the baseline must not follow.
-      expect(failure(() => context.revalidate())).toBe(change === "session" ? "unauthenticated:coordination_session_changed" : "unauthenticated:credential_no_longer_valid");
+      expect(failure(() => context.revalidate())).toBe(change === "session" || change === "session-generation"
+        ? "unauthenticated:coordination_session_changed" : "unauthenticated:credential_no_longer_valid");
     }
   });
 
@@ -255,6 +265,107 @@ describe("authority values are immutable copies", () => {
   });
 });
 
+describe("coordination session binding at the credential boundary", () => {
+  const failure = (call: () => unknown) => {
+    try { call(); } catch (error) { return error instanceof OperationError ? `${error.category}:${error.reason}` : String(error); }
+    return "ok";
+  };
+  const bot = { kind: "agent" as const, accountId: A("bot") };
+  const mintWith = (session: unknown) => {
+    const verifier = new FakeVerifier();
+    verifier.register("token", "agent_token", "c-bot", bot, { session: session as never });
+    return () => createListenerBoundary({ mode: "better-auth", listener: "mcp", verifier, open: () => true })
+      .mint(presented({ bearers: [{ class: "agent_token", secret: "token" }] }));
+  };
+
+  /** A verifier whose credential has `credentialGeneration` and answers `session`. */
+  const mintAt = (credentialGeneration: number, session: unknown) => {
+    const verifier = new FakeVerifier();
+    verifier.register("token", "agent_token", "c-bot", bot);
+    verifier.update("agent_token", "c-bot", current => ({
+      ...current, identity: { ...current.identity, generation: credentialGeneration }, coordinationSession: session as never,
+    }));
+    return createListenerBoundary({ mode: "better-auth", listener: "mcp", verifier, open: () => true })
+      .mint(presented({ bearers: [{ class: "agent_token", secret: "token" }] }));
+  };
+
+  it("accepts only a session bound to exactly the verified path, credential and generation", () => {
+    expect(failure(mintWith(credentialSession("s", "agent_token", "c-bot")))).toBe("ok");
+    for (const generation of [2, Number.MAX_SAFE_INTEGER]) {
+      expect(failure(mintWith(credentialSession("s", "agent_token", "c-bot", { generation })))).toBe("ok");
+    }
+    for (const session of [
+      credentialSession("s", "installation_token", "c-bot"),
+      credentialSession("s", "agent_token", "c-other"),
+      credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 2 }),
+      credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 0 }),
+    ]) expect(failure(mintWith(session))).toBe("unauthenticated:invalid_credential");
+  });
+
+  it("refuses a zero session generation at mint instead of minting without the session", () => {
+    for (const session of [
+      credentialSession("s", "agent_token", "c-bot", { generation: 0 }),
+      { ...credentialSession("s", "agent_token", "c-bot"), generation: -0 },
+      localOperatorSession("s", { generation: 0 }),
+    ]) expect(failure(mintWith(session))).toBe("unauthenticated:invalid_credential");
+    expect(failure(() => mintAt(0, credentialSession("s", "agent_token", "c-bot", { generation: 0, credentialGeneration: 0 }))))
+      .toBe("unauthenticated:invalid_credential");
+  });
+
+  it("accepts a zero credential generation only when the verifier answers zero, with any positive session generation", () => {
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const session = credentialSession("s", "agent_token", "c-bot", { generation, credentialGeneration: 0 });
+      const context = mintAt(0, session);
+      expect(context.revalidate().coordinationSession).toEqual(session);
+      expect(context.revalidate().coordinationSession).toEqual(session);
+    }
+    // Zero is still a generation of its own: a binding of 1 under a credential of 0 is not bound to it.
+    expect(failure(() => mintAt(0, credentialSession("s", "agent_token", "c-bot")))).toBe("unauthenticated:invalid_credential");
+    expect(failure(() => mintAt(1, credentialSession("s", "agent_token", "c-bot", { credentialGeneration: 0 })))).toBe("unauthenticated:invalid_credential");
+  });
+
+  it("never accepts a local-operator binding from a credential verifier", () => {
+    expect(failure(mintWith(localOperatorSession("s")))).toBe("unauthenticated:invalid_credential");
+  });
+
+  it("refuses legacy and malformed session shapes without a fallback", () => {
+    const binding = credentialSession("s", "agent_token", "c-bot").binding;
+    for (const session of [
+      { id: "s", generation: 1, credentialId: "c-bot" },
+      { id: "s", generation: 1, credentialId: "c-bot", binding },
+      { id: "s", generation: 1, binding: { ...binding, extra: true } },
+      { id: "s", generation: 1, binding: { kind: "credential", credentialId: "c-bot", generation: 1 } },
+      { id: "s", generation: -1, binding },
+      { id: "s", generation: 0, binding },
+      { id: "s", generation: 1.5, binding },
+      { id: "", generation: 1, binding },
+      { id: "s", generation: 1, binding: { ...binding, generation: Number.MAX_SAFE_INTEGER + 1 } },
+      { id: "s", generation: 1, get binding() { return binding; } },
+      "s",
+    ]) expect(failure(mintWith(session))).toBe("unauthenticated:invalid_credential");
+  });
+
+  it("fails revalidation when the current session keeps its ID but changes generation or binding", () => {
+    const world = createWorld();
+    const cases: [string, (session: ReturnType<typeof credentialSession>) => unknown][] = [
+      ["unauthenticated:coordination_session_changed", session => ({ ...session, generation: session.generation + 1 })],
+      // A zero session generation never downgrades the context to one without a session: the answer is invalid.
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, generation: 0 })],
+      ["unauthenticated:coordination_session_changed", () => null],
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, generation: 2 } })],
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, credentialId: "agent-other" } })],
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: { ...session.binding, path: "installation_token" } })],
+      ["unauthenticated:credential_no_longer_valid", session => ({ ...session, binding: localOperatorSession(session.id).binding })],
+      ["unauthenticated:credential_no_longer_valid", session => ({ id: session.id, generation: session.generation, credentialId: "agent-x" })],
+    ];
+    cases.forEach(([expected, change], index) => {
+      const agent = world.agent(`bot${index}`);
+      expect(failure(() => agent.context.revalidate())).toBe("ok");
+      world.verifier.update("agent_token", agent.credentialId, current => ({ ...current, coordinationSession: change(credentialSession(agent.session.id, "agent_token", agent.credentialId)) as never }));
+      expect(failure(() => agent.context.revalidate())).toBe(expected);
+    });
+  });
+});
 
 describe("bearer wire classification (candidate only, never authority)", () => {
   const wire = (prefix: string) => `${prefix}_${randomUUID()}_${randomBytes(32).toString("hex")}`;

@@ -1,5 +1,5 @@
 import { listenerKinds, type ListenerKind, type ProjectId } from "@/shared/contracts/operations";
-import type { CurrentAuthority } from "./authentication-context";
+import type { CoordinationPurpose, CurrentAuthority } from "./authentication-context";
 import type { Decision } from "./decide";
 import type { ReleaseContext } from "./release";
 import {
@@ -360,7 +360,111 @@ function sealed<T extends AnyOperation>(operation: T): T {
     if (operation.retain !== undefined && operation.retain !== true) throw new TypeError("`retain` is either absent or true.");
     fields.effect = Object.freeze({ ...(effect as object) });
   }
-  return Object.freeze(Object.assign(Object.create(Object.getPrototypeOf(operation) as object | null) as T, operation, fields));
+  const copy = Object.freeze(Object.assign(Object.create(Object.getPrototypeOf(operation) as object | null) as T, operation, fields));
+  // A genuine trusted coordination definition keeps its trust in its sealed copy; nothing else gains any.
+  const trust = coordinationTrusts.get(operation);
+  if (trust) coordinationTrusts.set(copy, trust);
+  return copy;
+}
+
+// ---------------------------------------------------------------------------
+// Trusted coordination operations (D1c-1)
+
+/**
+ * The narrowly trusted hooks of a coordination operation, read by the runner
+ * only. The runner derives the purpose it revalidates every phase with from
+ * this trust, never from an operation's ID, a flag or a request, so a look-alike
+ * definition, a copy or a proxy of a trusted one gets none: it is an ordinary
+ * operation, which a dedicated `open` or `close` presentation cannot reach.
+ */
+export interface CoordinationTrust {
+  readonly purpose: CoordinationPurpose;
+  /**
+   * `open` only: canonical text of the verified facts of this phase's
+   * authority (actor, listener, mode, installation, policy generation and the
+   * complete binding). The runner binds a keyed request's fingerprint to it at
+   * its first admission, so the same key in the same principal namespace under
+   * a different binding is `conflict`/`idempotency_conflict`. Synchronous; a
+   * throw refuses the admission.
+   */
+  readonly admission?: (authority: CurrentAuthority) => string;
+  /**
+   * The final confirmation of a fresh release: called synchronously
+   * immediately before the projection of the effect's own result, in every
+   * release phase (a staged one included), after every ordinary check; never
+   * for a retained receipt's replay. Throws a typed refusal when the stored
+   * session no longer confirms `result` under this phase's authority.
+   */
+  readonly confirm: (authority: CurrentAuthority, result: unknown, now: number) => void;
+}
+
+const coordinationTrusts = new WeakMap<object, CoordinationTrust>();
+let brandingClaimed = false;
+const COORDINATION_PURPOSES: readonly unknown[] = Object.freeze(["open", "renew", "close"]);
+
+/**
+ * The trust of a coordination operation definition: the exact frozen object
+ * the trusted factory produced, or the registry's sealed copy of it.
+ * `undefined` for anything else, a copy, a derived object or a proxy included.
+ * A lookup by identity; it reads nothing of the value. Never throws.
+ * @internal
+ */
+export function coordinationTrustOf(operation: unknown): CoordinationTrust | undefined {
+  return typeof operation === "object" && operation !== null ? coordinationTrusts.get(operation) : undefined;
+}
+
+/** Whether the frozen requirement is exactly `authenticated`, with no agent or fresh-login flag. */
+function authenticatedOnly(requirement: OperationRequirement): boolean {
+  const keys = Object.keys(requirement);
+  return keys.length === 1 && keys[0] === "require" && requirement.require.kind === "authenticated";
+}
+
+/**
+ * Validates one coordination definition against its purpose and returns a
+ * sealed, frozen copy carrying the trust. Exactly `coordination.<purpose>`, a
+ * mutation with an admitted effect (`open` and `renew` declare their commit
+ * point, `close` commits at entry), `authenticated` alone, no resources,
+ * excluded from the worker and offline listeners, without `acquire`,
+ * finalization, transitions or account gate; `open` alone retains and is
+ * secret-bearing and binds its fingerprint (`admission`). Throws `TypeError`.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function trustedCoordination<T extends MutationOperation<any, any, any>>(operation: T, trust: CoordinationTrust): T {
+  const copy = sealed(operation);
+  if (typeof trust !== "object" || trust === null) throw new TypeError("Invalid coordination trust.");
+  const { purpose, admission, confirm } = trust;
+  if (!COORDINATION_PURPOSES.includes(purpose) || typeof confirm !== "function") throw new TypeError("Invalid coordination trust.");
+  const opening = purpose === "open";
+  if (opening ? typeof admission !== "function" : admission !== undefined) throw new TypeError("Only coordination.open binds its admission.");
+  if (copy.kind !== "mutation" || copy.id !== `coordination.${purpose}`) throw new TypeError("Invalid coordination operation.");
+  const { mode, commitPoint } = copy.effect as { mode: unknown; commitPoint?: unknown };
+  if (mode !== "admitted" || (purpose === "close" ? commitPoint !== undefined && commitPoint !== "entry" : commitPoint !== "declared")) {
+    throw new TypeError("Invalid coordination effect.");
+  }
+  if (copy.acquire !== undefined || copy.finalize !== undefined || copy.transitions !== undefined || copy.requiresAccounts !== undefined) {
+    throw new TypeError("Invalid coordination operation.");
+  }
+  if (!authenticatedOnly(copy.requirement)) throw new TypeError("Invalid coordination requirement.");
+  const excluded = copy.excludedListeners;
+  if (!excluded || excluded.length !== 2 || !excluded.includes("worker") || !excluded.includes("offline")) throw new TypeError("Invalid coordination listeners.");
+  if (opening ? copy.retain !== true || copy.secret === undefined : copy.retain !== undefined || copy.secret !== undefined) {
+    throw new TypeError("Invalid coordination retention.");
+  }
+  coordinationTrusts.set(copy, Object.freeze({ purpose, ...(opening ? { admission } : {}), confirm }));
+  return copy;
+}
+
+/**
+ * The only way to create a trusted coordination definition, handed out once.
+ * The coordination operations module claims it while it loads; any later
+ * claim throws, and a claim made before it makes that module fail to load
+ * rather than share it.
+ * @internal
+ */
+export function claimCoordinationBranding(): typeof trustedCoordination {
+  if (brandingClaimed) throw new Error("Coordination branding is already claimed.");
+  brandingClaimed = true;
+  return trustedCoordination;
 }
 
 /** Validated, frozen copy of a listener exclusion list; `undefined` when absent. */

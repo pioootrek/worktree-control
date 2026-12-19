@@ -15,6 +15,7 @@ import { IDEMPOTENCY_FENCE_VERSION, idempotencyFenceChecksum, idempotencyFenceMi
 import { OPERATOR_PRINCIPAL_VERSION, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
 import { OWNER_CONTINUITY_VERSION, ownerContinuityChecksum, ownerContinuityMigration } from "./owner-continuity-migration";
 import { ROLE_REVISION_VERSION, roleRevisionChecksum, roleRevisionMigration } from "./role-revision-migration";
+import { COORDINATION_SESSION_VERSION, coordinationSessionChecksum, coordinationSessionMigration } from "./coordination-session-migration";
 import { MAPPING_ACT_DOMAIN } from "./mapping-upgrade-acts";
 import { AUTHORITY_ACT_DOMAIN } from "./authority-upgrade-acts";
 import { OPERATOR_ACT_DOMAIN } from "./operator-upgrade-acts";
@@ -69,6 +70,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [OPERATOR_PRINCIPAL_VERSION, { name: operatorPrincipalMigration.name, checksum: operatorPrincipalChecksum }],
   [OWNER_CONTINUITY_VERSION, { name: ownerContinuityMigration.name, checksum: ownerContinuityChecksum }],
   [ROLE_REVISION_VERSION, { name: roleRevisionMigration.name, checksum: roleRevisionChecksum }],
+  [COORDINATION_SESSION_VERSION, { name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.

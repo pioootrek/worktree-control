@@ -495,3 +495,25 @@ export interface RoleChangeResult {
   changed: boolean;
   revision: RoleRevision;
 }
+
+/**
+ * Coordination sessions (D1c-1; dispositions 3.1 and 4.3). Unmounted. Each
+ * operation takes exactly `{}`: the listener presents the session separately,
+ * and no payload names an owner. Times are canonical UTC instants
+ * (`YYYY-MM-DDTHH:mm:ss.sssZ`); a session ID is a lowercase version-4 UUID.
+ */
+export const COORDINATION_OPERATION_IDS = Object.freeze(["coordination.close", "coordination.open", "coordination.renew"] as const);
+export type CoordinationOperationId = typeof COORDINATION_OPERATION_IDS[number];
+
+/** What `coordination.open` retains and a replay of its key returns, also after the session expired: never the secret. */
+export interface CoordinationOpenReceipt { sessionId: string }
+/**
+ * The first response carries the secret (`wcs_<sessionId>_<64 hex>`) and the
+ * first-use deadline, once. A replay returns the receipt alone. A lost first
+ * response is repaired by opening a new session under a new key.
+ */
+export type CoordinationOpenResult = (CoordinationOpenReceipt & { secret: string; expiresAt: string }) | CoordinationOpenReceipt;
+/** The renewed deadline; the session's identity and generation are unchanged. */
+export interface CoordinationRenewResult { sessionId: string; expiresAt: string }
+/** The original terminal result; a repeat close during the receipt's retention returns the same one. */
+export interface CoordinationCloseResult { sessionId: string; closedAt: string }

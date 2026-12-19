@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FRESH_LOGIN_WINDOW_MS } from "@/shared/contracts/operations";
 import type { Actor, CoordinationSessionRef, CurrentAuthority, ProviderEvidence } from "./authentication-context";
 import { decide, freshLoginState } from "./decide";
-import { A, InMemoryGrants, P } from "./operations-fixture";
+import { A, credentialSession, InMemoryGrants, localOperatorSession, P } from "./operations-fixture";
 import {
   allOf, authenticated, claimHolder, installation, onProject, runOriginatingSession, workerAssignment,
   type OperationRequirement, type ResolvedResource, type ResourceRelation,
@@ -13,8 +13,26 @@ const alice = A("alice");
 const bot = A("bot");
 const projectA = P("project-a");
 const projectB = P("project-b");
-const mySession: CoordinationSessionRef = { id: "s-1", generation: 1, credentialId: "c-1" };
-const otherSession: CoordinationSessionRef = { id: "s-2", generation: 1, credentialId: "c-2" };
+const mySession: CoordinationSessionRef = credentialSession("s-1", "agent_token", "c-1");
+const otherSession: CoordinationSessionRef = credentialSession("s-2", "agent_token", "c-2");
+/** The same session ID as `mySession`, differing in one other fact each: none of them is the caller's session. */
+const nearMisses: readonly [string, CoordinationSessionRef][] = [
+  ["session generation", credentialSession("s-1", "agent_token", "c-1", { generation: 2 })],
+  ["binding path", credentialSession("s-1", "installation_token", "c-1")],
+  ["binding credential", credentialSession("s-1", "agent_token", "c-2")],
+  ["binding generation", credentialSession("s-1", "agent_token", "c-1", { credentialGeneration: 2 })],
+  ["binding kind", localOperatorSession("s-1")],
+];
+const unixSession = localOperatorSession("s-unix");
+/** Another unix operator session, or the same ID under different local-operator facts. */
+const otherUnixSessions: readonly [string, CoordinationSessionRef][] = [
+  ["another session", localOperatorSession("s-unix-2")],
+  ["session generation", localOperatorSession("s-unix", { generation: 2 })],
+  ["installation", localOperatorSession("s-unix", { installationId: "b".repeat(64) })],
+  ["mode", localOperatorSession("s-unix", { mode: "token" })],
+  ["policy generation", localOperatorSession("s-unix", { policyGeneration: 1 })],
+  ["credential binding", credentialSession("s-unix", "installation_token", "c-1")],
+];
 
 function authority(actor: Actor, extra: { evidence?: ProviderEvidence | null; session?: CoordinationSessionRef | null } = {}): CurrentAuthority {
   return { actor, mode: "better-auth", listener: "api", evidence: extra.evidence ?? null, coordinationSession: extra.session === undefined ? mySession : extra.session };
@@ -132,6 +150,7 @@ describe("decision", () => {
     expect(verdict(check(human(), requirement, claim(mySession), operatorGrants))).toBe("allowed");
     expect(verdict(check(human(), requirement, claim(otherSession), operatorGrants))).toBe("claim_held:claim_held_by_another_session");
     expect(verdict(check(human(), requirement, claim({ ...mySession, generation: 2 }), operatorGrants))).toBe("claim_held:claim_held_by_another_session");
+    for (const [, holder] of nearMisses) expect(verdict(check(human(), requirement, claim(holder), operatorGrants))).toBe("claim_held:claim_held_by_another_session");
     expect(verdict(check(human(), requirement, claim(null), operatorGrants))).toBe("conflict:claim_not_held");
     expect(verdict(check(installationActor(), requirement, claim(otherSession)))).toBe("claim_held:claim_held_by_another_session");
     expect(verdict(check(authority({ kind: "installation" }, { session: null }), requirement, claim(mySession)))).toBe("claim_held:claim_held_by_another_session");
@@ -140,28 +159,111 @@ describe("decision", () => {
   });
 
   it("allows ordinary cancel only from the originating session", () => {
-    const run = (origin: { sessionId: string; credentialId: string } | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
+    const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
     const requirement = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
-    expect(verdict(check(installationActor(), requirement, run({ sessionId: mySession.id, credentialId: mySession.credentialId })))).toBe("allowed");
-    expect(verdict(check(installationActor(), requirement, run({ sessionId: otherSession.id, credentialId: otherSession.credentialId })))).toBe("forbidden:not_originating_session");
-    expect(verdict(check(installationActor(), requirement, run({ sessionId: mySession.id, credentialId: "other-credential" })))).toBe("forbidden:not_originating_session");
+    expect(verdict(check(installationActor(), requirement, run(mySession)))).toBe("allowed");
+    expect(verdict(check(installationActor(), requirement, run(otherSession)))).toBe("forbidden:not_originating_session");
+    for (const [, origin] of nearMisses) expect(verdict(check(installationActor(), requirement, run(origin)))).toBe("forbidden:not_originating_session");
     expect(verdict(check(installationActor(), requirement, run(null)))).toBe("forbidden:not_originating_session");
+    expect(verdict(check(authority({ kind: "installation" }, { session: null }), requirement, run(mySession)))).toBe("forbidden:not_originating_session");
   });
 
   it("binds worker reports to the exact assignment", () => {
-    const attempt = (assignee: { accountId: typeof bot | null; sessionId: string } | null) =>
+    const attempt = (assignee: { accountId: typeof bot | null; session: CoordinationSessionRef } | null) =>
       ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee }) });
     const requirement = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
     const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } })
       .grant({ accountId: bot, role: "reader", scope: { kind: "project", projectId: projectA } });
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, sessionId: mySession.id }), executor))).toBe("allowed");
-    expect(verdict(check(agent(), requirement, attempt({ accountId: A("other-bot"), sessionId: mySession.id }), executor))).toBe("forbidden:not_assigned");
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, sessionId: otherSession.id }), executor))).toBe("forbidden:not_assigned");
-    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, sessionId: mySession.id })))).toBe("allowed");
-    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, sessionId: otherSession.id })))).toBe("forbidden:not_assigned");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: mySession }), executor))).toBe("allowed");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: A("other-bot"), session: mySession }), executor))).toBe("forbidden:not_assigned");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: null, session: mySession }), executor))).toBe("forbidden:not_assigned");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: otherSession }), executor))).toBe("forbidden:not_assigned");
+    for (const [, session] of nearMisses) expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session }), executor))).toBe("forbidden:not_assigned");
+    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, session: mySession })))).toBe("allowed");
+    expect(verdict(check(installationActor(), requirement, attempt({ accountId: null, session: otherSession })))).toBe("forbidden:not_assigned");
+    // Full authority holds only an assignment of no account, even with its own session.
+    expect(verdict(check(installationActor(), requirement, attempt({ accountId: bot, session: mySession })))).toBe("forbidden:not_assigned");
+    expect(verdict(check(authority({ kind: "installation" }, { session: null }), requirement, attempt({ accountId: null, session: mySession })))).toBe("forbidden:not_assigned");
     // Without executor on the attempt's project the agent is refused before the predicate.
     const readerOnly = grants().grant({ accountId: bot, role: "reader", scope: { kind: "project", projectId: projectA } });
-    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, sessionId: mySession.id }), readerOnly))).toBe("forbidden:permission_denied");
+    expect(verdict(check(agent(), requirement, attempt({ accountId: bot, session: mySession }), readerOnly))).toBe("forbidden:permission_denied");
+  });
+
+  it("gives the online unix operator ownership of its own local-operator session only", () => {
+    const unix = authority({ kind: "operator", via: "unix" }, { session: unixSession });
+    const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
+    const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
+    const attempt = (session: CoordinationSessionRef) =>
+      ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee: { accountId: null, session } }) });
+    const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
+    const cancel = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
+    const report = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
+    expect(verdict(check(unix, holder, claim(localOperatorSession("s-unix"))))).toBe("allowed");
+    expect(verdict(check(unix, cancel, run(localOperatorSession("s-unix"))))).toBe("allowed");
+    expect(verdict(check(unix, report, attempt(localOperatorSession("s-unix"))))).toBe("allowed");
+    for (const [, other] of otherUnixSessions) {
+      expect(verdict(check(unix, holder, claim(other)))).toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(unix, cancel, run(other)))).toBe("forbidden:not_originating_session");
+      expect(verdict(check(unix, report, attempt(other)))).toBe("forbidden:not_assigned");
+    }
+    // Full authority with a credential-bound session or no session owns no local-operator session.
+    expect(verdict(check(operatorActor(), holder, claim(unixSession)))).toBe("claim_held:claim_held_by_another_session");
+    expect(verdict(check(authority({ kind: "operator", via: "unix" }, { session: null }), holder, claim(unixSession)))).toBe("claim_held:claim_held_by_another_session");
+  });
+
+  it("denies every ownership predicate to a malformed caller session, even against an identical malformed owner", () => {
+    const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
+    const run = (origin: CoordinationSessionRef | null) => ({ r: resource("test_run", "run-1", projectA, { kind: "test_run", origin }) });
+    const attempt = (accountId: typeof bot | null, session: CoordinationSessionRef) =>
+      ({ a: resource("worker_attempt", "attempt-1", projectA, { kind: "worker_attempt", assignee: { accountId, session } }) });
+    const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
+    const cancel = { require: allOf(onProject("tests:run", "r"), runOriginatingSession("r")) };
+    const report = { require: allOf(onProject("worker:execute", "a"), workerAssignment("a")) };
+    const executor = grants().grant({ accountId: bot, role: "executor", scope: { kind: "project", projectId: projectA } })
+      .grant({ accountId: bot, role: "operator", scope: { kind: "project", projectId: projectA } });
+    for (const forged of [
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0 }),
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0, credentialGeneration: 0 }),
+      localOperatorSession("s-unix", { generation: 0 }),
+    ]) {
+      const caller = forged.binding.kind === "local_operator"
+        ? authority({ kind: "operator", via: "unix" }, { session: forged }) : authority({ kind: "agent", accountId: bot }, { session: forged });
+      const accountId = forged.binding.kind === "local_operator" ? null : bot;
+      // A positive control first: the same facts at generation one are the caller's own under a valid session.
+      const valid = { ...forged, generation: 1 };
+      const validCaller = { ...caller, coordinationSession: valid };
+      expect(verdict(check(validCaller, holder, claim(valid), executor))).toBe("allowed");
+      expect(verdict(check(validCaller, cancel, run(valid), executor))).toBe("allowed");
+      expect(verdict(check(validCaller, report, attempt(accountId, valid), executor))).toBe("allowed");
+      for (const owner of [forged, { ...forged, binding: { ...forged.binding } }, valid]) {
+        expect(verdict(check(caller, holder, claim(owner), executor))).toBe("claim_held:claim_held_by_another_session");
+        expect(verdict(check(caller, cancel, run(owner), executor))).toBe("forbidden:not_originating_session");
+        expect(verdict(check(caller, report, attempt(accountId, owner), executor))).toBe("forbidden:not_assigned");
+      }
+    }
+  });
+
+  it("lets zero credential and policy generations own their own sessions, under any positive session generation", () => {
+    const claim = (holder: CoordinationSessionRef | null) => ({ c: resource("claim", "claim-1", projectA, { kind: "claim", holder }) });
+    const holder = { require: allOf(onProject("runtime:control", "c"), claimHolder("c")) };
+    const operatorGrants = grants().grant({ accountId: bot, role: "operator", scope: { kind: "project", projectId: projectA } });
+    for (const generation of [1, 2, Number.MAX_SAFE_INTEGER]) {
+      const zeroCredential = credentialSession("s-0", "agent_token", "c-1", { generation, credentialGeneration: 0 });
+      const zeroPolicy = localOperatorSession("s-unix", { generation, policyGeneration: 0 });
+      const agentCaller = authority({ kind: "agent", accountId: bot }, { session: zeroCredential });
+      const unixCaller = authority({ kind: "operator", via: "unix" }, { session: zeroPolicy });
+      expect(verdict(check(agentCaller, holder, claim({ ...zeroCredential, binding: { ...zeroCredential.binding } }), operatorGrants))).toBe("allowed");
+      expect(verdict(check(unixCaller, holder, claim({ ...zeroPolicy, binding: { ...zeroPolicy.binding } })))).toBe("allowed");
+      // A differing valid session generation is another session.
+      expect(verdict(check(agentCaller, holder, claim({ ...zeroCredential, generation: generation === 1 ? 2 : 1 }), operatorGrants)))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(unixCaller, holder, claim({ ...zeroPolicy, generation: generation === 1 ? 2 : 1 }))))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(agentCaller, holder, claim(credentialSession("s-0", "agent_token", "c-1", { generation })), operatorGrants)))
+        .toBe("claim_held:claim_held_by_another_session");
+      expect(verdict(check(unixCaller, holder, claim(localOperatorSession("s-unix", { generation, policyGeneration: 1 })))))
+        .toBe("claim_held:claim_held_by_another_session");
+    }
   });
 
   it("refuses a predicate on a resource of the wrong kind", () => {

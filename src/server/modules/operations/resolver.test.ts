@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { OperationError } from "./errors";
-import { InMemoryResolver, P } from "./operations-fixture";
-import { copyResolution, resolveAll, sameResolution, type ResourceResolver } from "./resolver";
-import type { ResolvedResources } from "./requirements";
+import { credentialSession, InMemoryResolver, localOperatorSession, P } from "./operations-fixture";
+import { copyRelation, copyResolution, resolveAll, sameRelation, sameResolution, type ResourceResolver } from "./resolver";
+import type { ResolvedResources, ResourceRelation } from "./requirements";
 
 const projectA = P("project-a");
 const projectB = P("project-b");
@@ -142,5 +142,109 @@ describe("three passes over references (decision X)", () => {
         }
       }
     }
+  });
+});
+
+describe("session relations: complete references, copied and compared whole", () => {
+  const mine = credentialSession("s-1", "agent_token", "c-1");
+  /** The same session ID with one other fact changed each. */
+  const nearMisses = [
+    credentialSession("s-1", "agent_token", "c-1", { generation: 2 }),
+    credentialSession("s-1", "agent_token", "c-1", { generation: Number.MAX_SAFE_INTEGER }),
+    credentialSession("s-1", "agent_token", "c-1", { credentialGeneration: 0 }),
+    credentialSession("s-1", "agent_token", "c-2"),
+    credentialSession("s-1", "provider_session", "c-1"),
+    localOperatorSession("s-1"),
+  ];
+  const relations = (session: typeof mine): ResourceRelation[] => [
+    { kind: "claim", holder: session },
+    { kind: "test_run", origin: session },
+    { kind: "worker_attempt", assignee: { accountId: null, session } },
+  ];
+
+  it("copies each session relation as a fresh deeply frozen value", () => {
+    for (const relation of [...relations(mine), ...relations(localOperatorSession("s-unix"))]) {
+      const copy = copyRelation(relation)!;
+      expect(copy).toEqual(relation);
+      const session = copy.kind === "claim" ? copy.holder! : copy.kind === "test_run" ? copy.origin! : copy.kind === "worker_attempt" ? copy.assignee!.session : null;
+      for (const value of [copy, session, session!.binding]) expect(Object.isFrozen(value)).toBe(true);
+      expect(session).not.toBe(mine);
+      expect(copyRelation(relation)).not.toBe(copy);
+    }
+  });
+
+  it("equals only the same complete session: same ID with another generation or binding differs", () => {
+    relations(mine).forEach((relation, index) => {
+      expect(sameRelation(relation, relations(credentialSession("s-1", "agent_token", "c-1"))[index])).toBe(true);
+      for (const other of nearMisses) expect(sameRelation(relation, relations(other)[index])).toBe(false);
+    });
+    expect(sameRelation({ kind: "worker_attempt", assignee: { accountId: null, session: mine } },
+      { kind: "worker_attempt", assignee: { accountId: "bot" as never, session: mine } })).toBe(false);
+    expect(sameRelation({ kind: "claim", holder: null }, { kind: "claim", holder: mine })).toBe(false);
+    expect(sameRelation({ kind: "test_run", origin: null }, { kind: "test_run", origin: null })).toBe(true);
+  });
+
+  it("keeps zero credential and policy generations valid, and equal only to themselves", () => {
+    const zeroCredential = credentialSession("s-0", "agent_token", "c-1", { generation: 3, credentialGeneration: 0 });
+    const zeroPolicy = localOperatorSession("s-unix", { generation: 3, policyGeneration: 0 });
+    for (const session of [zeroCredential, zeroPolicy]) {
+      relations(session).forEach((relation, index) => {
+        expect(copyRelation(relation)).toEqual(relation);
+        expect(sameRelation(relation, relations({ ...session, binding: { ...session.binding } })[index])).toBe(true);
+      });
+    }
+    relations(zeroCredential).forEach((relation, index) => {
+      expect(sameRelation(relation, relations(credentialSession("s-0", "agent_token", "c-1", { generation: 3 }))[index])).toBe(false);
+    });
+    relations(zeroPolicy).forEach((relation, index) => {
+      expect(sameRelation(relation, relations(localOperatorSession("s-unix", { generation: 3, policyGeneration: 1 }))[index])).toBe(false);
+    });
+  });
+
+  it("refuses a session generation of zero in a claim holder, run origin or worker assignment on both branches", () => {
+    for (const session of [
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0 }),
+      credentialSession("s-1", "agent_token", "c-1", { generation: 0, credentialGeneration: 0 }),
+      localOperatorSession("s-unix", { generation: 0 }),
+      { ...mine, generation: -0 },
+    ]) {
+      for (const relation of relations(session)) expect(copyRelation(relation)).toBeUndefined();
+      // Never equal, not even to an identical malformed relation.
+      relations(session).forEach((relation, index) => expect(sameRelation(relation, relations(session)[index])).toBe(false));
+      const resolver: ResourceResolver = {
+        resolve: ref => ({ ref: { ...ref }, projectId: projectA, version: 1, relation: { kind: "claim", holder: session } }),
+        listProjects: () => [projectA],
+      };
+      expect(reason(() => resolveAll(resolver, { c: { kind: "claim", id: "claim-1" } }))).toBe("not_found:resource_not_found");
+    }
+  });
+
+  it("refuses legacy and partial session shapes without a fallback", () => {
+    const legacySession = { id: "s-1", generation: 1, credentialId: "c-1" };
+    for (const relation of [
+      { kind: "claim", holder: legacySession },
+      { kind: "claim", holder: { ...mine, credentialId: "c-1" } },
+      { kind: "claim", holder: { id: "s-1", binding: mine.binding } },
+      { kind: "test_run", origin: { sessionId: "s-1", credentialId: "c-1" } },
+      { kind: "test_run", origin: legacySession },
+      { kind: "test_run" },
+      { kind: "worker_attempt", assignee: { accountId: null, sessionId: "s-1" } },
+      { kind: "worker_attempt", assignee: { accountId: null, session: legacySession } },
+      { kind: "worker_attempt", assignee: { accountId: null, session: mine, sessionId: "s-1" } },
+      { kind: "worker_attempt", assignee: { session: mine } },
+      { kind: "claim", holder: { ...mine, binding: { ...mine.binding, path: "operator_unix" } } },
+      { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, installationId: "abc" } } },
+      { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, via: "offline" } } },
+      { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, mode: "none" } } },
+      { kind: "claim", holder: { ...mine, binding: { ...localOperatorSession("s-1").binding, policyGeneration: -1 } } },
+    ]) expect(copyRelation(relation)).toBeUndefined();
+  });
+
+  it("refuses a resolved resource whose session relation is legacy, as not found", () => {
+    const resolver: ResourceResolver = {
+      resolve: ref => ({ ref: { ...ref }, projectId: projectA, version: 1, relation: { kind: "claim", holder: { id: "s-1", generation: 1, credentialId: "c-1" } } as never }),
+      listProjects: () => [projectA],
+    };
+    expect(reason(() => resolveAll(resolver, { c: { kind: "claim", id: "claim-1" } }))).toBe("not_found:resource_not_found");
   });
 });
