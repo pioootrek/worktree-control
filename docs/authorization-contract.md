@@ -398,8 +398,9 @@ and ownership projections compare the complete reference. Worker assignments
 also require the recorded account. Original-intent lookup still needs the
 original credential.
 
-The first successful `coordination.open` release carries the secret once.
-A completed keyed replay supplies the identifier alone. The key stays in
+Only the initial execution of `coordination.open` can attempt to deliver
+`{sessionId, secret, expiresAt}`. A failed or partial write consumes that
+attempt. A completed keyed replay supplies only `{sessionId}`. The key stays in
 the ordinary principal namespace. The fingerprint also covers the verified
 actor, original binding, issuing listener, installation, active mode and
 policy generation. A different binding using the same key in that namespace
@@ -407,8 +408,10 @@ gets an idempotency conflict. A caller that lost the first answer
 can open an independent session with a new key. The first session expires
 under its own deadlines and keeps any ownership it already acquired.
 
-`coordination.renew` requires a live session. Neither renewal nor discovery
-counts as qualifying activity. `coordination.close` can authenticate the
+`coordination.renew` requires a live session and returns
+`{sessionId, expiresAt}`. Retrying later can extend the deadline again.
+Neither renewal nor discovery counts as qualifying activity.
+`coordination.close` returns `{sessionId, closedAt}` and can authenticate the
 original presentation during the bounded retention of its close receipt.
 Only that operation can use the receipt, and it can only return the original
 terminal result. Fresh authorization and the delivery policy apply again
