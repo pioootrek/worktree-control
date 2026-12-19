@@ -121,14 +121,20 @@ test("rejected shared Knowledge access keeps the Worktree Control session and of
 // One credential refusal of the two parallel bootstrap reads ends the session at once (#45). The
 // registry and the aggregate are read together; the session ends on the refusal of either one
 // without waiting for the other, which the test holds, and what the held read returns afterwards
-// reaches neither the next session nor the screen. Each hold is answered in `finally`, and every
-// step waits on an observed request or a rendered state, never on a delay.
+// reaches neither the next session nor the screen. A refusal that arrives after an ordinary
+// failure of the other read still ends the session, and the failure leaves nothing behind. Each
+// hold is answered in `finally`, and every step waits on an observed request, an observed state
+// of the page or a rendered state, never on a delay.
 
 const SECOND_TOKEN = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
 /** The dashboard's in-memory open-mode marker: its event stream and aggregate carry it, its operations never do. */
 const OPEN_MARKER = "open-mode";
 const SIGN_IN = "Sign in to Worktree Control";
 const unauthenticated = (reason: string) => ({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } } });
+/** An ordinary, retryable registry failure as the controller releases it. */
+const registryUnavailable = () => ({ status: 503, json: { error: { category: "unavailable", status: 503, reason: "temporarily_unavailable", retry: "retry", effect: null } } });
+/** An ordinary aggregate failure; its message is never shown. */
+const AGGREGATE_FAILURE = "Fixture dashboard unavailable";
 const emitChange = (page: Page, kinds: string[], revision: number) => page.evaluate(({ kinds, revision }) => {
   (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
     "changed", { epoch: "fixture", revision, kinds, projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
@@ -152,7 +158,10 @@ const staleAggregate = () => {
   return stale;
 };
 
-/** One request the test holds: `present` settles once it is held; `release` answers it once and waits until the page received the answer. */
+/**
+ * One request the test holds: `present` settles once it is held; `release` answers it once, waits
+ * until the browser received the whole answer, and resolves whether the answer was sent.
+ */
 function hold() {
   let signal!: () => void;
   const state = {
@@ -160,18 +169,81 @@ function hold() {
     taken: false,
     present: new Promise<void>(resolve => { signal = resolve; }),
     capture(route: Route) { state.taken = true; state.route = route; signal(); },
-    async release(answer: (route: Route) => Promise<void>) {
+    async release(answer: (route: Route) => Promise<void>): Promise<boolean> {
       const route = state.route;
-      if (!route) return;
+      if (!route) return false;
       state.route = null;
-      // Settles with the whole answer received, or at once when the page aborted the request first.
+      // Settles with the whole answer received, or at once when the request was aborted first.
       const delivered = route.request().response().then(response => response?.finished());
-      // A request the page aborted cannot be answered; that is not what these tests check.
-      await answer(route).catch(() => undefined);
+      // Only the cleanup in `finally` may meet an aborted request; the tests check the result.
+      const sent = await answer(route).then(() => true, () => false);
       await delivered;
+      return sent;
     },
   };
   return state;
+}
+
+/** One bootstrap read the fetch probe watches: its path and the credential header that identifies it. */
+interface ProbeTarget { path: string; header: string; value: string; ignoreAbort: boolean }
+/** What the probe observed of its read, from the page's side of `fetch`. */
+interface ProbeState { matched: boolean; callerAborted: boolean; status: number | null; consumed: boolean }
+const REGISTRY_READ = { path: "/api/operations/project.list", header: "Authorization", value: `Bearer ${INSTALLATION_TOKEN}` };
+const AGGREGATE_READ = { path: "/api/dashboard", header: "X-Worktree-Control-Token", value: INSTALLATION_TOKEN };
+
+/**
+ * A test-only wrapper of the page's `fetch`, installed before the fixture mounts. Every request
+ * passes through unchanged except the first one that matches the armed target. For that one it
+ * records whether the caller aborted it and hands the caller the complete answer (status,
+ * headers and body, buffered first), marking `consumed` once the caller has read the body to its
+ * end. With `ignoreAbort` the network request does not carry the caller's signal, so the held
+ * answer really reaches the page after the session that sent it ended, as a fetch that lost the
+ * race with its abort would; the page's own checks are what must then discard it. The fixture
+ * wraps `fetch` for its event stream only, so the two wrappers compose in either order.
+ */
+async function installFetchProbe(page: Page) {
+  await page.addInitScript(() => {
+    const previous = window.fetch.bind(window);
+    const probe = { armed: null as ProbeTarget | null, matched: false, callerAborted: false, status: null as number | null, consumed: false };
+    Object.assign(window, { fetchProbe: probe });
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const armed = probe.armed;
+      if (!armed || probe.matched || typeof input !== "string") return previous(input, init);
+      if (new URL(input, window.location.href).pathname !== armed.path || new Headers(init?.headers).get(armed.header) !== armed.value) return previous(input, init);
+      probe.matched = true;
+      init?.signal?.addEventListener("abort", () => { probe.callerAborted = true; }, { once: true });
+      const response = await previous(input, armed.ignoreAbort ? { ...init, signal: null } : init);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) { sent = true; controller.enqueue(bytes); return; }
+          controller.close();
+          probe.consumed = true;
+        },
+      }, { highWaterMark: 0 });
+      probe.status = response.status;
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }) as typeof fetch;
+  });
+}
+const armProbe = (page: Page, target: ProbeTarget) => page.evaluate((target) => {
+  Object.assign((window as unknown as { fetchProbe: object }).fetchProbe, { armed: target, matched: false, callerAborted: false, status: null, consumed: false });
+}, target);
+const probeState = (page: Page) => page.evaluate((): ProbeState => {
+  const { matched, callerAborted, status, consumed } = (window as unknown as { fetchProbe: ProbeState }).fetchProbe;
+  return { matched, callerAborted, status, consumed };
+});
+
+/** The refused session is gone: sign-in, no token, no stream, and nothing of its projects or failures on screen. */
+async function expectEndedSession(page: Page) {
+  await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
+  await expect(page.getByText("The token is invalid or has been rotated.", { exact: false })).toBeVisible();
+  await expect(page.locator('[data-project-id="web"]')).toHaveCount(0);
+  await expect(page.getByText("Fixture Web")).toHaveCount(0);
+  await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+  expect(await storedToken(page)).toBeNull();
+  await expect.poll(() => activeStreams(page)).toBe(0);
 }
 
 /**
@@ -191,12 +263,14 @@ async function applyLiveUpdate(page: Page, data: ControllerDashboardResponse, re
 }
 
 test("a registry refusal ends the session while the parallel aggregate read is still held", async ({ page }) => {
+  await installFetchProbe(page);
   const data = dashboardFixture();
   const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, SECOND_TOKEN] });
   const card = page.locator('[data-project-id="web"]');
   await expect(card).toBeVisible();
   const aggregate = hold();
   try {
+    await armProbe(page, { ...AGGREGATE_READ, ignoreAbort: true });
     await page.route("**/api/dashboard", route => {
       if (!aggregate.taken && route.request().headers()["x-worktree-control-token"] === INSTALLATION_TOKEN) return aggregate.capture(route);
       return route.fallback();
@@ -216,14 +290,17 @@ test("a registry refusal ends the session while the parallel aggregate read is s
     await expect(card).toHaveCount(0);
     expect(await storedToken(page)).toBeNull();
     await expect.poll(() => activeStreams(page)).toBe(0);
+    // The page aborted the held read when the session ended; the probe kept its network request open.
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: null, consumed: false });
 
     await page.getByLabel("Access token", { exact: true }).fill(SECOND_TOKEN);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
     await expect.poll(() => activeStreams(page)).toBe(1);
 
-    // The ended session's aggregate arrives late; it neither replaces nor clears the new session's data.
-    await aggregate.release(route => route.fulfill({ json: staleAggregate() }));
+    // The ended session's aggregate arrives late and the page reads all of it; it neither replaces nor clears the new session's data.
+    expect(await aggregate.release(route => route.fulfill({ json: staleAggregate() }))).toBe(true);
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: 200, consumed: true });
     await applyLiveUpdate(page, data, 2);
     expect(await storedToken(page)).toBe(SECOND_TOKEN);
     expect(await activeStreams(page)).toBe(1);
@@ -234,12 +311,14 @@ test("a registry refusal ends the session while the parallel aggregate read is s
 });
 
 test("an aggregate refusal ends the session while the parallel registry read is still held", async ({ page }) => {
+  await installFetchProbe(page);
   const data = dashboardFixture();
   const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, SECOND_TOKEN] });
   const card = page.locator('[data-project-id="web"]');
   await expect(card).toBeVisible();
   const registry = hold();
   try {
+    await armProbe(page, { ...REGISTRY_READ, ignoreAbort: true });
     await page.route("**/api/operations/project.list", route => {
       if (!registry.taken && route.request().headers().authorization === `Bearer ${INSTALLATION_TOKEN}`) return registry.capture(route);
       return route.fallback();
@@ -259,14 +338,18 @@ test("an aggregate refusal ends the session while the parallel registry read is 
     await expect(card).toHaveCount(0);
     expect(await storedToken(page)).toBeNull();
     await expect.poll(() => activeStreams(page)).toBe(0);
+    // The page aborted the held read when the session ended; the probe kept its network request open.
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: null, consumed: false });
 
     await page.getByLabel("Access token", { exact: true }).fill(SECOND_TOKEN);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
     await expect.poll(() => activeStreams(page)).toBe(1);
 
-    // The ended session's registry answer arrives late; it neither renames nor clears the new session's projects.
-    await registry.release(route => route.fulfill({ json: registryAnswer("Stale Web") }));
+    // The ended session's registry answer arrives late and reaches the page whole (whether the page then reads the
+    // body is its own choice); it neither renames nor clears the new session's projects.
+    expect(await registry.release(route => route.fulfill({ json: registryAnswer("Stale Web") }))).toBe(true);
+    await expect.poll(() => probeState(page)).toMatchObject({ matched: true, callerAborted: true, status: 200 });
     await applyLiveUpdate(page, data, 2);
     expect(await storedToken(page)).toBe(SECOND_TOKEN);
     expect(await activeStreams(page)).toBe(1);
@@ -277,6 +360,7 @@ test("an aggregate refusal ends the session while the parallel registry read is 
 });
 
 test("a registry refusal for open mode discards the token and starts an open session while the aggregate is held", async ({ page }) => {
+  await installFetchProbe(page);
   const data = dashboardFixture();
   // The fixture's catch-all accepts the open session's marker for the event stream and the aggregate only;
   // this test answers its operations, which must carry no credential.
@@ -286,6 +370,7 @@ test("a registry refusal for open mode discards the token and starts an open ses
   const aggregate = hold();
   const openCalls: Array<{ operation: string; authorization: string | null; cookie: string | null; productToken: string | null }> = [];
   try {
+    await armProbe(page, { ...AGGREGATE_READ, ignoreAbort: true });
     await page.route("**/api/dashboard", route => {
       if (!aggregate.taken && route.request().headers()["x-worktree-control-token"] === INSTALLATION_TOKEN) return aggregate.capture(route);
       return route.fallback();
@@ -318,18 +403,112 @@ test("a registry refusal for open mode discards the token and starts an open ses
     expect(openCalls.slice(0, 2).map(call => call.operation)).toEqual(["session.describe", "project.list"]);
     expect(openCalls.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
     await expect.poll(() => activeStreams(page)).toBe(1);
+    // The page aborted the held read when the token session ended; the probe kept its network request open.
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: null, consumed: false });
     await openPreferences(page);
     await expect(page.getByRole("menuitem", { name: "Sign out", exact: true })).toHaveCount(0);
     await page.keyboard.press("Escape");
 
-    // The token session's aggregate arrives late; it neither replaces the open session's data nor its mode.
-    await aggregate.release(route => route.fulfill({ json: staleAggregate() }));
+    // The token session's aggregate arrives late and the page reads all of it; it neither replaces the open session's data nor its mode.
+    expect(await aggregate.release(route => route.fulfill({ json: staleAggregate() }))).toBe(true);
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: 200, consumed: true });
     await applyLiveUpdate(page, data, 2);
     await expect(page.getByText("Open mode — no authentication (127.0.0.1:47831)")).toBeVisible();
     expect(await storedToken(page)).toBeNull();
     expect(openCalls.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
   } finally {
     await aggregate.release(route => route.fulfill({ json: staleAggregate() }));
+  }
+  expect(f.errors).toEqual([]);
+});
+
+test("an aggregate refusal that arrives after a registry failure ends the session and leaves no warning", async ({ page }) => {
+  await installFetchProbe(page);
+  const f = await mountDashboard(page, dashboardFixture(), { acceptedTokens: [INSTALLATION_TOKEN, SECOND_TOKEN] });
+  const card = page.locator('[data-project-id="web"]');
+  await expect(card).toBeVisible();
+  const aggregate = hold();
+  let failed = false;
+  try {
+    await armProbe(page, { ...REGISTRY_READ, ignoreAbort: false });
+    await page.route("**/api/dashboard", route => {
+      if (!aggregate.taken && route.request().headers()["x-worktree-control-token"] === INSTALLATION_TOKEN) return aggregate.capture(route);
+      return route.fallback();
+    });
+    await page.route("**/api/operations/project.list", async route => {
+      if (failed || route.request().headers().authorization !== `Bearer ${INSTALLATION_TOKEN}`) return route.fallback();
+      failed = true;
+      // Fails only once the sibling aggregate request is present and held, so both reads are in flight.
+      await aggregate.present;
+      return route.fulfill(registryUnavailable());
+    });
+    await emitChange(page, ["topology"], 1);
+    await aggregate.present;
+
+    // The registry's failure reached the page and was read to its end while the aggregate is still held;
+    // nothing aborted it, and it is not reported before the other read settles.
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: false, status: 503, consumed: true });
+    await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+
+    // Only then does the aggregate refuse the credential: the refusal outranks the earlier failure.
+    expect(await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }))).toBe(true);
+    await expectEndedSession(page);
+
+    // The next session starts clean, without the ended session's failure.
+    await page.getByLabel("Access token", { exact: true }).fill(SECOND_TOKEN);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    expect(await storedToken(page)).toBe(SECOND_TOKEN);
+  } finally {
+    await aggregate.release(route => route.fulfill({ status: 401, json: { error: "Missing fixture session" } }));
+  }
+  expect(f.errors).toEqual([]);
+});
+
+test("a registry refusal that arrives after an aggregate failure ends the session and leaves no warning", async ({ page }) => {
+  await installFetchProbe(page);
+  const f = await mountDashboard(page, dashboardFixture(), { acceptedTokens: [INSTALLATION_TOKEN, SECOND_TOKEN] });
+  const card = page.locator('[data-project-id="web"]');
+  await expect(card).toBeVisible();
+  const registry = hold();
+  let failed = false;
+  try {
+    await armProbe(page, { ...AGGREGATE_READ, ignoreAbort: false });
+    await page.route("**/api/operations/project.list", route => {
+      if (!registry.taken && route.request().headers().authorization === `Bearer ${INSTALLATION_TOKEN}`) return registry.capture(route);
+      return route.fallback();
+    });
+    await page.route("**/api/dashboard", async route => {
+      if (failed || route.request().headers()["x-worktree-control-token"] !== INSTALLATION_TOKEN) return route.fallback();
+      failed = true;
+      // Fails only once the sibling registry request is present and held, so both reads are in flight.
+      await registry.present;
+      return route.fulfill({ status: 503, json: { error: AGGREGATE_FAILURE } });
+    });
+    await emitChange(page, ["topology"], 1);
+    await registry.present;
+
+    // The aggregate's failure reached the page and was read to its end while the registry read is still held;
+    // nothing aborted it, and it is not reported before the other read settles.
+    await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: false, status: 503, consumed: true });
+    await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+
+    // Only then does the registry refuse the credential: the refusal outranks the earlier failure.
+    expect(await registry.release(route => route.fulfill(unauthenticated("invalid_credential")))).toBe(true);
+    await expectEndedSession(page);
+    await expect(page.getByText(AGGREGATE_FAILURE)).toHaveCount(0);
+
+    // The next session starts clean, without the ended session's failure.
+    await page.getByLabel("Access token", { exact: true }).fill(SECOND_TOKEN);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
+    await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
+    expect(await storedToken(page)).toBe(SECOND_TOKEN);
+  } finally {
+    await registry.release(route => route.fulfill(unauthenticated("invalid_credential")));
   }
   expect(f.errors).toEqual([]);
 });
