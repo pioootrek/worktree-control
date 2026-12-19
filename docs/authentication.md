@@ -423,6 +423,13 @@ using the new reads. If the controller explicitly reports
 `credential_in_open_mode`, the dashboard discards the stored token and
 starts a new session without credentials.
 
+The installation dashboard shows only registrations returned by
+`project.list`, up to 16 per project. If the list is incomplete, the
+dashboard names the affected projects. You cannot start or stop omitted
+registrations from this view. The dashboard hides the project cards when
+the controller refuses the list, including during temporary unavailability.
+Reload the page or return to the window to request a fresh list.
+
 Knowledge shares the installation session. Its view gets the actor and
 installation authority from `session.describe`. In account mode it keeps
 the current provider session through `/api/auth/get-session`. The Knowledge

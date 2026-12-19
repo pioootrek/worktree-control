@@ -175,7 +175,10 @@ does not issue a status request or a Git scan per project. The aggregate
 still supplies the following fields.
 
 - D3-3 owns the registration mapping, including registrations without a
-  parent. Keep worktree metadata used by `worktree-insights.ts` until a
+  parent. Address access to registrations beyond the 16 released per
+  project before relying on the dashboard for all registration actions.
+  The dashboard cannot infer visibility from an aggregate snapshot.
+  Keep worktree metadata used by `worktree-insights.ts` until a
   replacement preserves default-branch protection, merge state and age.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
 - D3-4 owns reservation details. D3-5 owns runtime details and resource
