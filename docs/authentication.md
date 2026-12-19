@@ -231,6 +231,22 @@ authenticates independently. A successful initialize returns a secret
 use DELETE on the same endpoint to close the session. Keep the header out
 of debug logs. A disconnect alone leaves the session open.
 
+Use a tool or read a project resource within two minutes. Listing tools,
+listing resources and sending pings leave that first deadline unchanged.
+After first use, a qualifying request or a bound ping can extend the
+deadline to one hour from now, up to eight hours from initialization.
+After expiry, initialize again. If a write lost its reply, check the
+outcome before deciding whether to submit another write.
+
+The two MCP endpoints share 64 places, with up to 32 per account in
+account mode. In token and open modes, all callers share one installation
+allowance of 32. Initialization also has a burst limit of eight per owner
+and sixteen overall. The controller restores one attempt every ten seconds
+per owner and one every five seconds overall. Follow `Retry-After` on
+refusal. A closed or revoked session can still occupy a place while its
+last request finishes. The [diagnostic list](mcp-diagnostics.md) covers
+only the older endpoint.
+
 The following raw requests demonstrate that listing tools and describing
 authority also work without presenting the handle. They discard the
 initialize header, so the unused session expires after two minutes.

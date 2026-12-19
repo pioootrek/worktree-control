@@ -317,6 +317,15 @@ the sole database admission when converting an initialization reservation
 into a durable row. Rate limits precede allocation and SDK construction.
 Discovery and keepalive alone cannot satisfy first use.
 
+Separate the owner used for admission from the identity checked for
+revocation. A scoped credential on the older MCP endpoint in token mode
+uses the installation allowance. Keep its verified principal and
+credential IDs to detect revocation. An installation or anonymous identity
+has no machine credential to look up. During admission, invalidate durable
+rows only on proof of revocation, and tell the older endpoint to stop
+accepting work for revoked credentials. A caller may have to retry while
+that endpoint finishes outstanding work and releases its place.
+
 ## Claims and session closure
 
 During the binding's life, auto-renew claims only under current authorization

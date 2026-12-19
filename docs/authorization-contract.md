@@ -3145,6 +3145,12 @@ builtins or server or CLI code. The provider lifetime can use the operations
 index and shared contract. The CLI credential input parser uses the index
 for the operation ID type.
 
+For D1c-2 the CLI session file uses the mode values from the shared contract.
+The online session command and the bootstrap revocation checks use the
+operations public index and the shared contract. Only the bootstrap test
+needs the credential verifier fixture. The tab lifecycle keeps its own
+browser state. The project reads client supplies the wire requests.
+
 Separate guards limit where the application can mount the runtime.
 
 - Only `src/server/mcp-http-server.ts` may import the MCP request adapter
