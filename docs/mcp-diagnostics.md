@@ -12,6 +12,14 @@ claim renewal policy are implemented in the `mcp-sessions` application module an
 described in [session liveness, cleanup and admission](reservations-and-mcp.md#session-liveness-cleanup-and-admission);
 this read reports their outcomes and never decides them.
 
+On the authorization integration branch, `/mcp` and `/mcp/operations`
+share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
+The diagnostic session list and admission counts cover the legacy `/mcp`
+governor. They cannot tell you how many additional sessions the installation
+can open. Durable operations sessions and pending initializations can use
+the remaining capacity. A client receiving `Retry-After` should wait for
+that interval before attempting a new initialize.
+
 ## Local administrative read
 
 Run `worktree-control mcp diagnostics` against a running controller. For an

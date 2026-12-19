@@ -893,13 +893,16 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares eighteen descriptors. A test compares them one to one
-with the registry's MCP operation IDs. Agents in account mode see the four
+The adapter declares eighteen tool descriptors. Three additional operations
+in the MCP registry serve protocol messages. Initialize calls
+`coordination.open`, a bound ping calls `coordination.renew`, and DELETE
+calls `coordination.close`. They have no tool descriptors.
+Agents in account mode see the four
 reads and the Knowledge write. Calling a hidden account or role tool gives
 the same answer as calling an unknown tool. Each operation parses its own arguments.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
-initialize, tool listing, static resource templates and notifications. A
+tool listing, static resource templates and notifications. A
 refusal can end the request before SDK dispatch.
 After SDK JSON construction, the adapter buffers the response, then invokes
 `readRelease` again with that witness's canonical value. It recomputes authority,
@@ -907,6 +910,13 @@ grants, directory and clock and refuses a changed projection. Successful SDK
 output is written only by the final synchronous commit to the real Node response. This can
 conservatively refuse metadata responses when grants change too. Admission spans
 neither SDK work nor response drain.
+
+Initialize buffers the SDK negotiation before creating a session. Its
+successful response contains no personalized project list or grants.
+The final admitted release of `coordination.open` confirms the new live
+row and credential, then writes the SDK response and `Mcp-Session-Id`
+together. A client that loses the response must initialize again. The
+unused session still counts until expiry.
 
 The operation lists a deterministic prefix of at most 500 visible projects,
 within a 248 KiB UTF-8 `JSON.stringify` budget for the whole DTO, including its
@@ -946,13 +956,15 @@ Public refusals preserve the operations category, reason, retry and effect:
 
 | Stage or cause | Wire representation | Reason for mapping |
 | --- | --- | --- |
-| Before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status; method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
+| Authenticated request with a valid RPC ID and stale coordination handle | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
+| Other refusals before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
 | Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
 
-Retryable public failures also set `Retry-After: 1`. Maintenance at final
+An initialize refusal from the shared budget sets `Retry-After` in whole
+seconds. Other retryable public failures set `Retry-After: 1`. Maintenance at final
 revalidation keeps `listener_closed` (the runner checks authority first);
 maintenance before work uses `release_not_eligible`. Adapter stop aborts admission
 with `request_cancelled`. Stopping during an unfinished body read returns the
