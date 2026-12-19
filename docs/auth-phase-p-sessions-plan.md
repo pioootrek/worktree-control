@@ -179,10 +179,20 @@ cost must be stated and tested before enabling it; initial implementation uses
 explicit durable renewals, without reviving `last_used_at` on every auth check.
 
 Expiry is enforced at verification/admission even if the bounded sweeper has
-not deleted the row. Restart reconstructs live rows and admission counts, not
-new deadlines. Tombstones/expired rows have bounded retention; durable claim,
-job and audit references outlive session storage without becoming orphaned
-foreign keys. Deleting a session row cannot delete claims or accepted jobs.
+not deleted the row. Activation sweeps elapsed deadlines before listeners
+start. When a matching authenticated presentation reaches its expiry, remove
+that exact row under the fence. Apply the same rule to the retention deadline
+of a close receipt. This makes an observed expiry final across reconnect and
+restart once cleanup commits. A valid read performs no such write. A wrong
+secret or a different binding cannot cause this cleanup.
+
+Deadlines use the controller's wall clock in epoch milliseconds. Refuse a
+clock reading earlier than the row's creation, recorded activity or close.
+The controller cannot detect time that passed during an outage if the clock
+was then set back before it observed expiry. A restart preserves all
+remaining deadlines. Tombstones and expired rows have bounded retention.
+Claim, job and audit references outlive session storage. Deleting a session
+row cannot delete claims or accepted jobs.
 
 ## Transport binding
 
@@ -262,7 +272,15 @@ logical sessions and new durable MCP bindings together; two independent
 64-slot pools would double the intended protection. Non-MCP browser/CLI
 coordination storage also needs an explicit bounded budget, proposed 64 per
 installation with 16 per account/operator, separate from the MCP logical pool.
-These are proposed capacity values to test, not enabled settings.
+The unix operator shares that pool. Recovery and other ordinary operator
+commands continue to work without opening a session.
+
+D1c-1 also limits the space reserved by one owner for live sessions and
+retained close receipts together. At creation, allow at most 64 such rows
+per owner in the MCP pool and 32 in the browser/CLI pool, within 512 rows
+across both pools. Close always reuses its row. Reaching a limit refuses
+new sessions and preserves every existing receipt until its deadline.
+These limits still need transport acceptance.
 
 In better-auth, aggregate MCP capacity and initialization rate by stable
 account across its credentials, as well as by credential and global budget.
@@ -277,6 +295,13 @@ buckets (candidate 256); expire only idle fully replenished entries, refuse
 new entries at the cap rather than evicting active limiter state. Rate-limit
 before SDK construction/session persistence/reclaim, with safe Retry-After;
 failed attempts consume budget. Validate normal multi-connection client startup.
+
+Before mounting creation in D1c-2, account for credential revocation in
+the shared budget. A revoked token, a removed provider session or a disabled
+account already fails authentication. Without cleanup its rows can still
+consume slots until expiry. Prove that replacement credentials regain slots
+after invalidation while accepted work retains its slot through settlement.
+Include a full owner budget at rotation and a second owner as a control.
 
 Only after client acceptance consider reclaiming the oldest never-used MCP
 binding of the same budget owner, age at least 60 seconds, with initialization
