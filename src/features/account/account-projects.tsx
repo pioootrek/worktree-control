@@ -28,9 +28,17 @@ import {
  *
  * A 401 on any read ends the session. A 403 or 404 on the selected project
  * clears what was shown for it and refreshes the list once; the next status
- * poll is the only retry, so a lasting refusal never loops. Every read belongs
- * to the mounted view: leaving a project, the tab or the session aborts it, so
- * no answer can land in a later view or session. Nothing is stored.
+ * poll is the only retry, so a lasting refusal never loops. A read asked
+ * before that loss shows nothing when it answers, whatever it says; only its
+ * 401 still ends the session. Every read belongs to the mounted view: leaving
+ * a project, the tab or the session aborts it, so no answer can land in a
+ * later view or session. Nothing is stored.
+ *
+ * Discovered worktrees belong to the registrations the status showed when
+ * they were found. A status that shows other registrations drops them for
+ * good, even if a later status shows the first ones again, and so does a
+ * discovery that was running while it arrived: only a new request shows
+ * worktrees again.
  */
 
 const SESSION = { kind: "session" } as const;
@@ -233,10 +241,9 @@ interface Discovery {
 }
 const NO_DISCOVERY: Discovery = { result: null, failure: null, loading: false };
 
-/** The worktrees answer still describes the registrations the status shows. */
-function sameRegistrations(worktrees: ProjectWorktreesResult, status: ProjectStatusDetail): boolean {
-  return worktrees.registrations.length === status.registrations.length
-    && worktrees.registrations.every((entry, index) => entry.registrationId === status.registrations[index]!.registrationId);
+/** The registrations an answer describes, in order, as one comparable value. */
+function registrationsOf(answer: ProjectStatusDetail | ProjectWorktreesResult): string {
+  return JSON.stringify(answer.registrations.map(entry => entry.registrationId));
 }
 
 function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
@@ -256,8 +263,12 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
   const [accessLost, setAccessLost] = useState(false);
   const [discovery, setDiscovery] = useState<Discovery>(NO_DISCOVERY);
   const discovering = useRef(false);
-  /** Advanced by every access loss: a discovery that started before one never shows its answer. */
+  /** Advanced by every access loss: a read that started before one never shows its answer. */
   const accessEpoch = useRef(0);
+  /** The registrations of the last status shown, kept across an access loss. */
+  const shownRegistrations = useRef<string | null>(null);
+  /** Advanced whenever a status shows other registrations than the one before it (a remap or move). */
+  const registrationEpoch = useRef(0);
 
   /** Clears everything shown for the project and lets the panel re-read what the account may see. */
   const loseAccess = useCallback(() => {
@@ -270,14 +281,28 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
   }, [onAccessLost]);
 
   const readStatus = useCallback(async () => {
+    const epoch = accessEpoch.current;
     const outcome = await read(signal => projectStatus(SESSION, projectId, signal));
     if (!outcome) return;
+    if (epoch !== accessEpoch.current) {
+      // Asked before access was lost: its answer, success or failure, predates the loss and shows nothing.
+      // Only a session loss still matters; a poll asked after the loss shows the project again.
+      if (!outcome.ok && outcome.failure === "session") onSessionLost();
+      return;
+    }
     if (!outcome.ok) {
       if (outcome.failure === "session") onSessionLost();
       else if (outcome.failure === "access") loseAccess();
       else setStatusFailure(outcome.failure);
       return;
     }
+    const registrations = registrationsOf(outcome.value);
+    if (shownRegistrations.current !== null && registrations !== shownRegistrations.current) {
+      registrationEpoch.current += 1;
+      // The worktrees shown were found for registrations that no longer stand: they never show again.
+      setDiscovery(current => (current.result ? { ...current, result: null, failure: "changed" } : current));
+    }
+    shownRegistrations.current = registrations;
     setStatus(outcome.value);
     setStatusFailure(null);
     setAccessLost(false);
@@ -301,6 +326,7 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
     if (discovering.current) return;
     discovering.current = true;
     const epoch = accessEpoch.current;
+    const registrations = registrationEpoch.current;
     setDiscovery(current => ({ ...current, failure: null, loading: true }));
     const outcome = await read(signal => projectWorktrees(SESSION, projectId, signal));
     discovering.current = false;
@@ -318,15 +344,22 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
       if (outcome.failure === "changed") void loadStatus();
       return;
     }
+    // A remap was shown while discovery ran, or the answer describes other registrations than the status shows:
+    // its worktrees may belong to registrations that no longer stand, so it is never shown.
+    const mismatched = registrationsOf(outcome.value) !== shownRegistrations.current;
+    if (mismatched || registrations !== registrationEpoch.current) {
+      setDiscovery({ result: null, failure: "changed", loading: false });
+      // The discovery saw registrations the status does not show yet: read their current state, as after a conflict.
+      if (mismatched) void loadStatus();
+      return;
+    }
     setDiscovery({ result: outcome.value, failure: null, loading: false });
   };
 
   const name = status?.name ?? project.name;
   const archived = (status?.status ?? project.status) === "archived";
-  // A status that shows other registrations than the discovery makes its answer stale (a remap or move).
-  const remapped = discovery.result !== null && status !== null && !sameRegistrations(discovery.result, status);
-  const worktrees = remapped ? null : discovery.result;
-  const worktreesFailure: Failure | null = remapped ? "changed" : discovery.failure;
+  const worktrees = discovery.result;
+  const worktreesFailure = discovery.failure;
 
   return (
     <section aria-labelledby={headingId} className="grid min-w-0 gap-4 rounded-xl border border-border bg-card/30 p-4 sm:p-5" data-project-detail={projectId}>

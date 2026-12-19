@@ -1610,22 +1610,22 @@ test("installation dashboard: open mode sends no credential, not even the open-m
   expect(open.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a legacy token never reaches an operation, even when the shell refuses it at sign-in", async ({ page }) => {
+test("installation dashboard: a legacy token is refused at sign-in, never stored, and never reaches an operation", async ({ page }) => {
   const LEGACY_TOKEN = "ui-fixture-token";
   const legacy = await mountInstallationAccounts(page, { accessToken: LEGACY_TOKEN }, { awaitShell: false });
-  const system = page.getByRole("button", { name: en("layout.system"), exact: true });
-  const signIn = page.getByRole("heading", { name: en("access.title"), exact: true });
-  await expect(system.or(signIn).first()).toBeVisible();
+  // Not the installation bearer: the shell refuses it locally and asks for one.
+  await expect(page.getByRole("heading", { name: en("access.title"), exact: true })).toBeVisible();
+  await expect(page.getByText(en("access.invalid"))).toBeVisible();
   await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
-  if (await system.isVisible()) {
-    // A shell that still opens with it explains the refusal and sends nothing.
-    await openSystemDialog(page, "accountAdmin.title");
-    await expect(page.getByRole("dialog").locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
-  }
-  // No account operation was called, and no operation of any kind carried the legacy token or any other credential.
+  // The System menu still explains that account administration needs the installation bearer.
+  await openSystemDialog(page, "accountAdmin.title");
+  await expect(page.getByRole("dialog").locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
+  // Nothing was sent: no account operation, no shared read (no session was opened), no other request carrying it.
   expect(legacy.ops.calls).toEqual([]);
-  for (const read of legacy.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
-  expect(JSON.stringify(legacy.reads)).not.toContain(LEGACY_TOKEN);
+  expect(legacy.reads).toEqual([]);
+  expect(JSON.stringify(legacy.shell.requests)).not.toContain(LEGACY_TOKEN);
+  // The link's token is neither kept in the address nor stored.
+  expect(await page.evaluate(() => JSON.stringify([location.href, Object.entries(sessionStorage), Object.entries(localStorage)]))).not.toContain(LEGACY_TOKEN);
   expect(legacy.shell.errors).toEqual([]);
 });
 
@@ -1957,6 +1957,186 @@ test("Projects: a remap makes loaded worktrees stale, and a discovery conflict o
   await loadWorktreesButton(page).click();
   await expect(page.locator('[data-worktrees-failure="busy"]')).toHaveText(`${en("accountProjects.worktreesFailed")} ${en("accountProjects.busy")}`);
   await expect(registrationItem(page, "web-next")).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+/** Nothing of the selected project is shown: the access-lost notice only, no status, failure or worktrees. */
+async function expectProjectHidden(page: Page) {
+  await expect(page.locator("[data-project-access-lost]")).toHaveText(en("accountProjects.accessLost"));
+  await expect(page.locator("[data-project-registration]")).toHaveCount(0);
+  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+  await expect(page.getByText("/fixture/web")).toHaveCount(0);
+  await expect(page.getByText(en("accountProjects.statusFailed"))).toHaveCount(0);
+  await expect(loadWorktreesButton(page)).toHaveCount(0);
+}
+const statusAnswer = (fixture: AccountFixture) => answerProjectRead(fixture.projects, "acct-1", "project.status", { projectId: FIXTURE_PROJECT_ID, compact: false })!;
+
+for (const [answer, list] of [["successful", "after"], ["successful", "before"], ["failed", "after"]] as const) {
+  test(`Projects: a ${answer} status asked before a discovery refusal and answered ${list} the list refresh shows nothing; a later poll does`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+    await expect(registrationItem(page, "web")).toBeVisible();
+    await pauseClock(page);
+    // What the project looked like when the old status was asked; the list renames it afterwards.
+    const old = answer === "successful" ? statusAnswer(fixture) : publicRefusal(503, "unavailable", "service_unavailable", "retry");
+    try {
+      // A status read held in flight; the manual refresh's own list read answers at once.
+      const statuses = readCount(fixture, "project.status"), lists = readCount(fixture, "project.list");
+      fixture.holds.add(STATUS_READ);
+      await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+      await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
+      await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
+
+      // Still listed, but its discovery is refused: access is lost, and the panel refreshes its list once.
+      fixture.projects[0]!.name = "Fixture Web renamed";
+      if (list === "before") fixture.holds.add(LIST_READ);
+      fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(403, "forbidden", "permission_denied") : null);
+      await loadWorktreesButton(page).click();
+      await expectProjectHidden(page);
+      await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 2);
+      fixture.projectReadOverride = null;
+      // The list answered and was applied: the heading now comes from it.
+      if (list === "after") await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
+
+      // A poll asked meanwhile waits behind the old read, so it is sent only once the old answer has been handled.
+      await page.clock.fastForward(10_000);
+      await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === STATUS_READ),
+        fixture.releaseHeld(STATUS_READ, old),
+      ]);
+      await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 2);
+      await expectProjectHidden(page);
+      await expect(projectHeading(page, list === "after" ? "Fixture Web renamed" : "Fixture Web")).toBeVisible();
+
+      if (list === "before") {
+        // The list refresh answers after the old status: it shows the project's name, and still none of its data.
+        fixture.holds.delete(LIST_READ);
+        await fixture.releaseHeld(LIST_READ, answerProjectRead(fixture.projects, "acct-1", "project.list", { limit: 100 })!);
+        await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
+        await expectProjectHidden(page);
+      }
+
+      // Control: the poll asked after the loss is authorized and shows the project again; worktrees wait for a request.
+      fixture.holds.delete(STATUS_READ);
+      await fixture.releaseHeld(STATUS_READ, statusAnswer(fixture));
+      await expect(registrationItem(page, "web")).toBeVisible();
+      await expect(page.locator("[data-project-access-lost]")).toHaveCount(0);
+      await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
+      await expect(worktreeList(page, "web")).toHaveCount(0);
+      expect([readCount(fixture, "project.status"), readCount(fixture, "project.list"), readCount(fixture, "project.worktrees")]).toEqual([statuses + 2, lists + 2, 1]);
+      expect(fixture.errors).toEqual([]);
+    } finally {
+      fixture.holds.clear();
+      await fixture.releaseHeld();
+    }
+  });
+}
+
+test("Projects: a 401 answering a status asked before an access loss still ends the session", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+  await expect(registrationItem(page, "web")).toBeVisible();
+  await pauseClock(page);
+  try {
+    const statuses = readCount(fixture, "project.status"), lists = readCount(fixture, "project.list");
+    fixture.holds.add(STATUS_READ);
+    await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+    await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
+    await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
+    fixture.projects[0]!.name = "Fixture Web renamed";
+    fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(404, "not_found", "resource_not_found") : null);
+    await loadWorktreesButton(page).click();
+    await expectProjectHidden(page);
+    // The list refresh has answered while the session was live, so the held status is the only read left to refuse it.
+    await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
+
+    fixture.session = null;
+    await fixture.releaseHeld(STATUS_READ, unauthenticatedRead);
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
+    await expect(projectHeading(page, "Fixture Web renamed")).toHaveCount(0);
+    expect(readCount(fixture, "project.list")).toBe(lists + 2);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
+test("Projects: worktrees a remap dropped stay dropped when the registrations return, and a discovery spanning a remap is never shown", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
+  await expect(registrationItem(page, "web")).toBeVisible();
+  await pauseClock(page);
+  const project = fixture.projects[0]!;
+  const original = project.registrations;
+  const moved = [fixtureRegistration("web-next", { port: 3200 })];
+  const refresh = page.getByRole("button", { name: en("accountProjects.refresh"), exact: true });
+  const changed = page.locator('[data-worktrees-failure="changed"]');
+  const discoveries = () => readCount(fixture, "project.worktrees");
+
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web")).toBeVisible();
+  expect(discoveries()).toBe(1);
+
+  // A to B: the worktrees shown were found for a registration that no longer stands.
+  project.registrations = moved;
+  await refresh.click();
+  await expect(registrationItem(page, "web-next")).toBeVisible();
+  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+  await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
+
+  // B to A: the first registration again, rendered in the same update that would bring its old worktrees back.
+  project.registrations = original;
+  await refresh.click();
+  await expect(registrationItem(page, "web")).toBeVisible();
+  await expect(registrationItem(page, "web-next")).toHaveCount(0);
+  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+  await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
+  expect(discoveries()).toBe(1);
+  // Only an explicit request discovers again.
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web")).toBeVisible();
+  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
+  expect(discoveries()).toBe(2);
+
+  try {
+    // A discovery asked under A, still running while the status shows B and then A again.
+    fixture.holds.add(WORKTREES_READ);
+    await loadWorktreesButton(page).click();
+    await expect.poll(discoveries).toBe(3);
+    project.registrations = moved;
+    await refresh.click();
+    await expect(registrationItem(page, "web-next")).toBeVisible();
+    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+    project.registrations = original;
+    await refresh.click();
+    await expect(registrationItem(page, "web")).toBeVisible();
+    // Its answer names the registrations shown now, yet it may have been found before the remap: it is not shown.
+    fixture.holds.delete(WORKTREES_READ);
+    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
+    await expect(loadWorktreesButton(page)).toBeEnabled();
+    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+    await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
+    expect(discoveries()).toBe(3);
+
+    // A discovery that sees a remap the status has not shown yet: not shown, and the status is read once to catch up.
+    fixture.holds.add(WORKTREES_READ);
+    await loadWorktreesButton(page).click();
+    await expect.poll(discoveries).toBe(4);
+    project.registrations = moved;
+    const statuses = readCount(fixture, "project.status");
+    fixture.holds.delete(WORKTREES_READ);
+    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
+    await expect(registrationItem(page, "web-next")).toBeVisible();
+    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
+    await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
+    expect(readCount(fixture, "project.status")).toBe(statuses + 1);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+  await loadWorktreesButton(page).click();
+  await expect(worktreeList(page, "web-next")).toBeVisible();
+  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
+  expect(discoveries()).toBe(5);
   expect(fixture.errors).toEqual([]);
 });
 

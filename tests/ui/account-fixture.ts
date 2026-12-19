@@ -88,7 +88,7 @@ export interface AccountFixture {
   accountOperations: AccountOperationsFixture;
   /** What the account may read now; a test revokes, remaps or adds projects by changing it. */
   projects: FixtureProject[];
-  /** Every project read with the credential headers it carried. */
+  /** Every project read with the credential headers it carried, recorded as it arrives (a held one included). */
   projectCalls: ProjectReadCall[];
   /** Checked first for every project read; null falls through to the store's answer. */
   projectReadOverride: ((call: ProjectReadCall) => { status: number; json: unknown } | null) | null;
@@ -312,6 +312,13 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
       const request = route.request();
       const body = request.method() === "POST" ? request.postDataJSON() : null;
       fixture.requests.push({ path: url.pathname, method: request.method(), body, authorization: request.headers()["authorization"] ?? null });
+      const operation = url.pathname.startsWith("/api/operations/") ? url.pathname.slice("/api/operations/".length) : null;
+      const headers = request.headers();
+      // A project read counts when it is sent, so a test can wait for one it holds.
+      const projectCall: ProjectReadCall | null = operation !== null && PROJECT_READS.has(operation)
+        ? { operation, body: body ?? {}, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null }
+        : null;
+      if (projectCall) fixture.projectCalls.push(projectCall);
       const holdKey = url.pathname === "/api/knowledge" && fixture.holds.has(`${url.pathname}:${body?.operation}`)
         ? `${url.pathname}:${body?.operation}` : url.pathname;
       if (fixture.holds.has(holdKey)) { held.push({ path: holdKey, route }); return; }
@@ -394,20 +401,16 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           return route.fulfill({ status: answer.status ?? 200, json: answer.json });
         }
         default: {
-          if (url.pathname.startsWith("/api/operations/")) {
-            const headers = request.headers();
-            const operation = url.pathname.slice("/api/operations/".length);
-            if (PROJECT_READS.has(operation)) {
-              const call: ProjectReadCall = { operation, body: body ?? {}, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null };
-              fixture.projectCalls.push(call);
+          if (operation !== null) {
+            if (projectCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
               // A session read carries the cookie only: any bearer or product token is a leak.
-              if (call.authorization !== null || call.productToken !== null) {
+              if (projectCall.authorization !== null || projectCall.productToken !== null) {
                 fixture.errors.push(`Project read ${operation} carried a credential header`);
                 return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
               }
               if (!fixture.session) return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
-              const answer = fixture.projectReadOverride?.(call) ?? answerProjectRead(fixture.projects, fixture.session.principal.id, operation, call.body);
+              const answer = fixture.projectReadOverride?.(projectCall) ?? answerProjectRead(fixture.projects, fixture.session.principal.id, operation, projectCall.body);
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
             }
             if (!fixture.session) {
