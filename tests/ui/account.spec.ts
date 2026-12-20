@@ -9,7 +9,7 @@ import {
 } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
-import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } from "./coordination-fixture";
+import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
@@ -235,8 +235,6 @@ const answeredAt = (response: Response, path: string, status: number) => new URL
 const knowledgeRefusal = (name: string, category: string, status: number, reason: string, retry: string) =>
   publicError(category, status, reason, retry, isKnowledgeWrite(name) ? "not_started" : null);
 const legacyKnowledgeRequests = (fixture: AccountFixture) => fixture.requests.filter(request => request.path === "/api/knowledge");
-/** The auth route's own refusal of an ended session. */
-const authSessionLost = { status: 401, json: { code: "invalid_credential", error: "Fixture invalid_credential" } };
 const FRESH_LOGIN = { state: "satisfied", validUntil: "2030-01-01T00:00:00.000Z" } as const;
 /** Lets the page process whatever it would still send; a request that arrives meanwhile is counted by the caller. */
 const pause = (page: Page, ms = 300) => page.evaluate(delay => new Promise(resolve => setTimeout(resolve, delay)), ms);
@@ -256,25 +254,41 @@ async function expectLatestTabBinding(page: Page, fixture: AccountFixture): Prom
 test("Knowledge runs on the operations surface with the session cookie and the tab's binding, never a bearer or the legacy route", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  const live = fixture.coordination.sessions.filter(session => session.state === "live");
+  expect(live).toHaveLength(1);
+  const secret = live[0]!.secret;
+  const presented = (reads: CoordinationReadCall[], operation: string) => reads.filter(read => read.operation === operation).map(read => read.session);
+
+  // The Projects panel acquired the tab's binding: acquiring it confirms the account with one `session.describe` that
+  // presents the new binding, and the panel shows its list only after that. It never reads unbound.
+  const projectsPhase = fixture.coordination.reads.length;
+  const beforeKnowledge = fixture.coordination.reads.slice(0, projectsPhase);
+  expect(presented(beforeKnowledge, "session.describe")).toEqual([secret]);
+  expect(beforeKnowledge.every(read => read.session === secret && read.outcome === "bound")).toBe(true);
 
   await page.getByRole("tab", { name: "Knowledge" }).click();
   // Knowledge discovers the projects the session may read; there is no separate Knowledge project list.
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(FIXTURE_PROJECT_ID);
   await expect.poll(() => knowledgeCalls(fixture, "tasks").length).toBeGreaterThan(0);
   expect(knowledgeCalls(fixture, "tasks")[0]!.input).toMatchObject({ projectId: FIXTURE_PROJECT_ID, offset: 0 });
-  const live = fixture.coordination.sessions.filter(session => session.state === "live");
-  expect(live).toHaveLength(1);
+  const knowledgePhase = () => fixture.coordination.reads.slice(projectsPhase);
+  for (const operation of ["session.describe", "project.list", "project.status"]) {
+    await expect.poll(() => presented(knowledgePhase(), operation).length).toBeGreaterThan(0);
+  }
   for (const call of fixture.knowledgeCalls) {
-    expect(call).toMatchObject({ authorization: null, productToken: null, idempotencyKey: null, coordination: live[0]!.secret });
+    expect(call).toMatchObject({ authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
   }
-  // The identity is read unbound; discovery and the project header present the same tab binding as the Projects panel.
-  const presented = (operation: string) => fixture.coordination.reads.filter(read => read.operation === operation).map(read => read.session);
-  expect(presented("session.describe").length).toBeGreaterThan(0);
-  expect(presented("session.describe").every(session => session === null)).toBe(true);
+  // After the switch the identity is read unbound, and it is the only unbound read; discovery, the project header and
+  // the content present the binding the Projects panel acquired, never another secret.
+  const afterSwitch = knowledgePhase();
+  expect(presented(afterSwitch, "session.describe").every(session => session === null)).toBe(true);
   for (const operation of ["project.list", "project.status"]) {
-    expect(presented(operation).length).toBeGreaterThan(0);
-    expect(presented(operation).every(session => session === live[0]!.secret)).toBe(true);
+    expect(presented(afterSwitch, operation).every(session => session === secret)).toBe(true);
   }
+  expect(afterSwitch.filter(read => read.session === null).every(read => read.operation === "session.describe" && read.outcome === "unbound")).toBe(true);
+  expect(afterSwitch.filter(read => read.session !== null).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
+  // The switch neither opened nor replaced a binding.
+  expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
   expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
   expect(legacyKnowledgeRequests(fixture)).toEqual([]);
   await expectOnlyTabBinding(page, fixture);
@@ -406,25 +420,30 @@ const KNOWLEDGE_READS = [
   ...["tasks", "task", "threads", "thread", "replies", "relations", "task_state", "task_context", "search", "memory", "history"].map(knowledgePath),
 ];
 
-for (const source of ["/api/auth/get-session", knowledgePath("tasks")]) {
+// A refresh sends the identity (`session.describe`, unbound) and the content reads together; it never asks the auth
+// route, so either read's 401 alone ends the session while `get-session` is held and not sent.
+for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
   test(`Knowledge refresh 401 from ${source} clears the account view and permits sign-in`, async ({ page }) => {
     const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
     try {
       await expectLinkedTask(page);
       const reads = (path: string) => fixture.requests.filter(request => request.path === path).length;
-      const before = reads(source);
+      const refreshReads = [DESCRIBE_READ, knowledgePath("tasks")];
+      const before = refreshReads.map(reads);
+      const sessionProbes = reads("/api/auth/get-session");
       fixture.holds.add("/api/auth/get-session");
       for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
       await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
-      await expect.poll(() => reads(source)).toBeGreaterThan(before);
+      // The identity and the task list are both in flight before either is answered.
+      for (const [index, path] of refreshReads.entries()) await expect.poll(() => reads(path)).toBeGreaterThan(before[index]!);
       fixture.session = null;
-      const answer = source === "/api/auth/get-session" ? authSessionLost : unauthenticatedRead;
       const [expired] = await Promise.all([
         page.waitForResponse(response => answeredAt(response, source, 401)),
-        fixture.releaseHeld(source, answer),
+        fixture.releaseHeld(source, unauthenticatedRead),
       ]);
-      expect(await expired.json()).toEqual(answer.json);
+      expect(await expired.json()).toEqual(unauthenticatedRead.json);
       await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+      expect(reads("/api/auth/get-session")).toBe(sessionProbes);
       await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
       await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
       await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
@@ -448,7 +467,45 @@ for (const source of ["/api/auth/get-session", knowledgePath("tasks")]) {
   });
 }
 
-// The identity read is the account view's only `session.describe`; the Projects panel never describes the session.
+// Only an actual reload (or a sign-in) asks the auth route again. A session ended server-side while Knowledge was
+// shown is then answered as the server answers an ended cookie, `{authenticated:false}`, without any 401: the view
+// is cleared, the tab keeps no binding and sends nothing more, and the deep link survives the sign-in that follows.
+test("an actual reload after the session ended server-side asks get-session once, clears Knowledge and keeps its deep link for sign-in", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
+  await expectLinkedTask(page);
+  const ended = fixture.coordination.sessions.filter(session => session.state === "live");
+  expect(ended).toHaveLength(1);
+  const probes = () => fixture.requests.filter(request => request.path === "/api/auth/get-session").length;
+  const sessionProbes = probes();
+  fixture.session = null;
+  const [probe] = await Promise.all([
+    page.waitForResponse(response => answeredAt(response, "/api/auth/get-session", 200)),
+    page.reload(),
+  ]);
+  expect(await probe.json()).toEqual({ authenticated: false });
+  const probed = fixture.requests.findLastIndex(request => request.path === "/api/auth/get-session");
+  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+  await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  expect(probes()).toBe(sessionProbes + 1);
+  // Nothing follows the anonymous answer: no Knowledge, discovery or lifecycle request, and the ended binding is gone.
+  expect(fixture.requests.slice(probed + 1)).toEqual([]);
+  expect((await secretPlacement(page, ended[0]!.secret)).holders).toEqual([]);
+
+  await page.getByLabel("Email address").fill("user@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("fixture-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expectLinkedTask(page);
+  expect(new URL(page.url()).search).toBe(linkedSearch);
+  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
+  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
+  await expectLatestTabBinding(page, fixture);
+  expect(fixture.errors).toEqual([]);
+});
+
+// The tab's binding confirms its account with a bound `session.describe` once, when it is acquired (here by the
+// deep link's first bound read); a refresh with the binding held sends only the identity, unbound.
 for (const denial of ["session.describe", "tasks"] as const) {
   test(`Knowledge ${denial} 403 retains the account session, is not repeated and can recover`, async ({ page }) => {
     let denied = false;
