@@ -774,7 +774,11 @@ describe("K6b Hub import execution",()=>{
     const f=fixture(),source=plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
     expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"x".repeat(161),targetProjectName:"Target"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
     expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:"target",targetProjectName:"x".repeat(121)})).toThrowError(expect.objectContaining({code:"invalid_request"}));
-    const padded=` ${"x".repeat(160)} `;execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:padded,targetProjectName:"Padded"});expect(f.store.getKnowledgeProject(padded)).toBeNull();expect(f.store.getKnowledgeProject(padded.trim())?.id).toBe(padded.trim());f.store.close();
+    // A padded ID is refused, not trimmed: the 160-character ID inside it is stored only when given exactly.
+    const exact="x".repeat(160),padded=` ${exact} `;
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:padded,targetProjectName:"Padded"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(f.store.getKnowledgeProject(padded)).toBeNull();expect(f.store.getKnowledgeProject(exact)).toBeNull();
+    execute(f.store,f.identity,f.installation,{plan:source,targetProjectId:exact,targetProjectName:"Exact"});expect(f.store.getKnowledgeProject(exact)?.id).toBe(exact);f.store.close();
   });
 
   it.each([
@@ -871,5 +875,70 @@ describe("K6b Hub import execution",()=>{
     const attachment:HubImportMapping={sourcePath:"docs/backlog/notes/NOTE-one/proof.txt",sourceKind:"attachment",targetKind:"attachment",legacyId:null,disposition:"mapped",sourceSha256:hash,size:bytes.byteLength,mappedFields:[],sourceOnlyFields:[]},orphan=mapping("docs/backlog/feature/missing.json#notes/0","task_note","historical_comment",{id:"missing:note:0",text:"Orphan"});orphan.legacyId="missing:note:0";
     const report=plan([note,attachment,orphan]),directory=join(f.root,"attachments");expect(()=>executeHubImport(f.store,f.identity,f.installation,{plan:report,targetProjectId:"rollback-files",targetProjectName:"Rollback",attachmentDirectory:directory},()=>NOW,value=>value,()=>bytes)).toThrow();
     expect(f.store.getKnowledgeProject("rollback-files")).toBeNull();expect(existsSync(join(directory,hash.slice(0,2),hash))).toBe(true);f.store.close();
+  });
+});
+
+describe("the target project ID grammar of the Hub import", () => {
+  const source=()=>plan([mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"})]);
+  const rows=(f:ReturnType<typeof fixture>)=>{const db=ownedFixtureDatabase(f.store);try{return {
+    projects:db.prepare("SELECT id,name,status,revision,created_at,updated_at FROM knowledge_projects ORDER BY id").all(),
+    grants:db.prepare("SELECT principal_id,project_id FROM knowledge_project_grants ORDER BY project_id").all(),
+    batches:db.prepare("SELECT * FROM knowledge_import_batches ORDER BY id").all(),
+    staging:db.prepare("SELECT count(*) count FROM knowledge_import_staging").get(),
+  };}finally{db.close();}};
+  /** Outside `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$` as given; several conform after trimming, which never happens. */
+  const nonConforming=["", " target", "target ", "\ttarget", "target\n", "-target", ".target", "_target", ":target", "a/b", "a b", "a\\b", "ą", "target\u0000", "x".repeat(161), ` ${"x".repeat(160)}`];
+
+  it.each([["one character","a"],["a digit first","9-lives"],["every allowed punctuation","a.b_c:d-e"],["the 160-character limit","x".repeat(160)],["a UUID","00000000-0000-4000-8000-0000000000ff"]])
+  ("creates the project under an explicit ID with %s, exactly as given",(_label,id)=>{
+    const f=fixture();execute(f.store,f.identity,f.installation,{plan:source(),targetProjectId:id,targetProjectName:"Target"});
+    expect(f.store.getKnowledgeProject(id)).toMatchObject({id,name:"Target",status:"active"});expect(f.store.listTasks(id,25,0).items).toHaveLength(1);f.store.close();
+  });
+
+  it.each(nonConforming.map(id=>[JSON.stringify(id),id]))("refuses the explicit ID %s before it plans, looks up or writes anything",(_label,id)=>{
+    const f=fixture(),verifyPlan=vi.fn((value:HubImportPlan)=>value),find=vi.spyOn(f.store,"findHubImport"),begin=vi.spyOn(f.store,"beginHubImport"),before=rows(f);
+    expect(()=>executeHubImport(f.store,f.identity,f.installation,{plan:source(),targetProjectId:id,targetProjectName:"Target"},()=>NOW,verifyPlan)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(verifyPlan).not.toHaveBeenCalled();expect(find).not.toHaveBeenCalled();expect(begin).not.toHaveBeenCalled();
+    expect(rows(f)).toEqual(before);expect(f.store.getKnowledgeProject(id.trim())).toBeNull();f.store.close();
+  });
+
+  it("refuses an existing non-conforming project as the target and leaves it, and its grant, untouched",()=>{
+    const f=fixture(),legacy="legacy project";
+    // Legacy data as an earlier release could store it, written through the store, not a creation path.
+    f.store.saveKnowledgeProject({id:legacy,name:"Legacy",status:"active",revision:1,createdAt:NOW,updatedAt:NOW},"fixture");
+    f.store.saveKnowledgeProjectGrant({principalId:f.installation.principalId,projectId:legacy,permissions:["knowledge:read"],revokedAt:null},"fixture");
+    const before=rows(f);
+    for(const expectedTargetRevision of [1,undefined]) expect(()=>execute(f.store,f.identity,f.installation,{plan:source(),targetProjectId:legacy,targetProjectName:"Legacy",expectedTargetRevision})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(rows(f)).toEqual(before);expect(f.store.getKnowledgeProject(legacy)).toMatchObject({id:legacy,name:"Legacy",revision:1});f.store.close();
+  });
+
+  it("refuses to resume or replay a stored batch with a non-conforming target and leaves the batch as it is",()=>{
+    const f=fixture(),value=source(),legacy=" legacy";
+    const db=ownedFixtureDatabase(f.store);
+    try{const insert=db.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,expected_target_revision,actor_principal_id,authentication_method,status,cursor,total_items,created_at,updated_at,published_at)
+      VALUES (?,?,?,?,?,?,?,?,NULL,?,'legacy_unknown',?,0,1,?,?,?)`);
+      insert.run("legacy-staging",value.planId,value.planHash,value.source.sourceId,value.source.repository,value.source.commit,legacy,"Legacy",f.installation.principalId,"staging",NOW,NOW,null);
+      insert.run("legacy-published",value.planId,value.planHash,value.source.sourceId,value.source.repository,value.source.commit,"legacy published","Legacy",f.installation.principalId,"published",NOW,NOW,NOW);
+    }finally{db.close();}
+    const before=rows(f);
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:value,targetProjectId:legacy,targetProjectName:"Legacy",batchId:"legacy-staging"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(()=>execute(f.store,f.identity,f.installation,{plan:value,targetProjectId:"legacy published",targetProjectName:"Legacy",batchId:"legacy-published"})).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(rows(f)).toEqual(before);f.store.close();
+  });
+
+  it("is enforced by the store too: no new batch and no new project outside the grammar",()=>{
+    const f=fixture(),value=source(),legacy="legacy/target";
+    const batch={id:"direct",planId:value.planId,planHash:value.planHash,sourceId:value.source.sourceId,sourceRepository:value.source.repository,sourceCommit:value.source.commit,
+      targetProjectName:"Direct",expectedTargetRevision:null,actorPrincipalId:f.installation.principalId,authenticationMethod:f.installation.authenticationMethod,totalItems:0};
+    const before=rows(f);
+    expect(()=>f.store.beginHubImport({...batch,targetProjectId:legacy},NOW)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(rows(f)).toEqual(before);
+    // A staged batch written before prevention existed does not create its project on publication.
+    const db=ownedFixtureDatabase(f.store);
+    try{db.prepare(`INSERT INTO knowledge_import_batches(id,plan_id,plan_hash,source_id,source_repository,source_commit,target_project_id,target_project_name,expected_target_revision,actor_principal_id,authentication_method,status,cursor,total_items,created_at,updated_at)
+      VALUES ('legacy-empty',?,?,?,?,?,?,'Legacy',NULL,?,'legacy_unknown','staging',0,0,?,?)`).run(value.planId,value.planHash,value.source.sourceId,value.source.repository,value.source.commit,legacy,f.installation.principalId,NOW,NOW);}finally{db.close();}
+    expect(()=>f.store.publishHubImport("legacy-empty",NOW)).toThrowError(expect.objectContaining({code:"invalid_request"}));
+    expect(f.store.getKnowledgeProject(legacy)).toBeNull();expect(rows(f).grants).toEqual(before.grants);
+    expect(f.store.beginHubImport({...batch,targetProjectId:"direct-target"},NOW)).toMatchObject({id:"direct",targetProjectId:"direct-target",status:"staging"});f.store.close();
   });
 });

@@ -49,6 +49,7 @@ import type {
   PrincipalCredential,
   RuntimeAccessStore,
 } from "@/server/modules/identity";
+import { isKnowledgeProjectId } from "@/server/modules/identity";
 import type { RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
 import { RuntimeAccessQueries } from "./runtime-access-queries";
 import { AccountProtection, recoverIssuedSessions, validateSessionRowPolicy, type AuthenticationPolicy, type AuthenticationProviderStorage, type AuthenticationStore, type SessionRowPolicy } from "@/server/modules/authentication";
@@ -220,6 +221,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return this.database.transaction(() => {
       const existing = this.findHubImport(input);
       if (existing) return existing;
+      // A new batch only for a target ID inside the contract's grammar, checked before any write; stored batches stay as they are.
+      if (!isKnowledgeProjectId(input.targetProjectId)) throw new KnowledgeError("invalid_request", "Import target project ID is outside the project ID grammar.");
       const target=this.database.prepare("SELECT name,revision FROM knowledge_projects WHERE id = ?").get(input.targetProjectId) as {name:string;revision:number}|undefined;
       if(input.expectedTargetRevision===null ? Boolean(target) : !target||target.revision!==input.expectedTargetRevision||target.name!==input.targetProjectName) throw new KnowledgeError("revision_conflict", "Import target revision or identity changed.");
       this.database.prepare(`INSERT INTO knowledge_import_batches
@@ -271,6 +274,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       for(let ordinal=0;ordinal<batch.totalItems;ordinal++){const parsed=readMapping(ordinal);const {originalPayload,...metadata}=parsed;void originalPayload;mappings.push(metadata);}
       const stagedCount=(this.database.prepare("SELECT count(*) count FROM knowledge_import_staging WHERE batch_id=?").get(batchId) as {count:number}).count;
       if(stagedCount!==batch.totalItems) throw new KnowledgeError("invalid_request","Import staging is incomplete.");
+      if(batch.expectedTargetRevision===null&&!isKnowledgeProjectId(batch.targetProjectId)) throw new KnowledgeError("invalid_request","Import target project ID is outside the project ID grammar.");
       if(batch.expectedTargetRevision===null){this.database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES (?,?,'active',1,?,?)").run(batch.targetProjectId,batch.targetProjectName,now,now);
         this.database.prepare("INSERT INTO knowledge_project_grants(principal_id,project_id,permissions_json,revoked_at) VALUES (?,?,?,NULL)").run(batch.actorPrincipalId,batch.targetProjectId,JSON.stringify(["attachments:read","attachments:write","knowledge:approve","knowledge:export","knowledge:import","knowledge:read","knowledge:write"]));
       }else this.database.prepare("UPDATE knowledge_projects SET revision=revision+1,updated_at=? WHERE id=? AND revision=?").run(now,batch.targetProjectId,batch.expectedTargetRevision);

@@ -48,6 +48,11 @@ describe("knowledge execute-import CLI",()=>{
   it("rejects unknown flags before opening the controller database",()=>{
     expect(()=>runHubImportExecuteCommand(["execute-import","--unknown","x"],{} as never)).toThrow("Usage: knowledge execute-import");
   });
+
+  it.each([" target","target ","-target","a/b","a b","ą","x".repeat(161)])("refuses the raw target ID %j before reading the plan or opening the controller database",target=>{
+    // No paths and no plan file exist: reaching either would fail differently.
+    expect(()=>runHubImportExecuteCommand(["execute-import","--plan-file","/nonexistent/plan.json","--target-id",target,"--target-name","Target"],{} as never)).toThrow(/^invalid_request: Target project ID/);
+  });
 });
 
 describe("knowledge execute-import CLI authentication", () => {

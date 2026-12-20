@@ -1,4 +1,5 @@
 import type { RuntimeMembershipStore } from "./runtime-membership-service";
+import { isKnowledgeProjectId } from "./project-id";
 import { effectiveKnowledgePermissions, effectiveRuntimeActions, effectiveHumanRuntimeActions, isAuthorized, type AuthorizationSubject, type RuntimeAuthority } from "@/server/modules/authorization";
 import type { AuthorizationAction, AuthorizationResource, SubjectKind } from "@/shared/contracts/authorization";
 import type { RuntimeAccessEntry, RuntimeAction } from "@/shared/contracts/runtime-access";
@@ -250,9 +251,12 @@ export class IdentityService {
     if (!name || name.length > 120) {
       throw new IdentityError("invalid_request", "Nazwa projektu wiedzy musi mieć od 1 do 120 znaków.");
     }
+    const id = this.id();
+    // A generated ID is stored exactly as generated: one outside the contract's grammar is a fault, never renamed.
+    if (!isKnowledgeProjectId(id)) throw new Error("Generated Knowledge project ID is outside the project ID grammar.");
     const now = this.clock();
     const project: KnowledgeProject = {
-      id: this.id(), name, status: "active", revision: 1, createdAt: now, updatedAt: now,
+      id, name, status: "active", revision: 1, createdAt: now, updatedAt: now,
     };
     this.store.saveKnowledgeProject(project, actor.principalId);
     return project;

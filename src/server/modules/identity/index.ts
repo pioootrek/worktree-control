@@ -50,3 +50,5 @@ export { HumanAccountError, type HumanAccountStore } from "./human-account-servi
 export type { RuntimeMembershipStore } from "./runtime-membership-service";
 
 export { identityAdministration } from "./identity-administration";
+
+export { isKnowledgeProjectId, KNOWLEDGE_PROJECT_ID_GRAMMAR } from "./project-id";

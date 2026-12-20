@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
-import type { AuthenticatedPrincipal, AuthenticationMethod, IdentityService } from "@/server/modules/identity";
+import { isKnowledgeProjectId, type AuthenticatedPrincipal, type AuthenticationMethod, type IdentityService } from "@/server/modules/identity";
 import { calculateHubImportPlanHash, planHubImport, type HubImportMapping, type HubImportPlan } from "./hub-import-plan";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { DEFAULT_ATTACHMENT_LIMITS, attachmentLimits, assertAttachmentCapacity } from "./attachment-policy";
@@ -66,9 +66,19 @@ function assertBatchIdentity(batch: HubImportBatch, requested: NewHubImportBatch
   }
 }
 
+/**
+ * The target project ID exactly as the caller gave it, before any trimming,
+ * hashing, lookup or write. It must match the contract's project ID grammar;
+ * an ID outside it is refused, never trimmed or renamed, also when it names
+ * an existing project or a stored batch (that data stays untouched).
+ */
+function assertHubImportTargetProjectId(value: unknown): asserts value is string {
+  if (!isKnowledgeProjectId(value)) throw new KnowledgeError("invalid_request", "Target project ID must be 1 to 160 characters: a letter or digit, then letters, digits, '.', '_', ':' or '-'.");
+}
+
 function validate(input: ExecuteHubImportInput): void {
+  assertHubImportTargetProjectId(input.targetProjectId);
   if (input.plan.mappingVersion !== 2) throw new KnowledgeError("invalid_request", "Hub import plan uses an unsupported mapping version; create a fresh plan before reimporting.");
-  if (!input.targetProjectId.trim() || input.targetProjectId.trim().length > 160) throw new KnowledgeError("invalid_request", "Target project ID is required and must not exceed 160 characters.");
   if (!input.targetProjectName.trim() || input.targetProjectName.trim().length > 120) throw new KnowledgeError("invalid_request", "Target project name is required and must not exceed 120 characters.");
   if (input.expectedTargetRevision !== undefined && input.expectedTargetRevision !== null && (!Number.isInteger(input.expectedTargetRevision) || input.expectedTargetRevision < 1)) throw new KnowledgeError("invalid_request", "Expected target revision must be positive.");
   if(!input.plan.source.sourceId.trim()||input.plan.source.sourceId!==input.plan.source.sourceId.trim()||input.plan.source.sourceId.length>160) throw new KnowledgeError("invalid_request","Import source ID must be normalized and must not exceed 160 characters.");
@@ -106,7 +116,7 @@ export function executeHubImport(
   identity.requireOwnerSession(actor);
   validate(input);
   const limits = attachmentLimits(input.limits ?? DEFAULT_ATTACHMENT_LIMITS);
-  const targetProjectId=input.targetProjectId.trim();
+  const targetProjectId=input.targetProjectId;
   const stableId = `hub-import:${createHash("sha256").update(`${input.plan.planId}\0${targetProjectId}`).digest("hex").slice(0, 24)}`;
   const requested: NewHubImportBatch = {
     id: input.batchId ?? stableId,
