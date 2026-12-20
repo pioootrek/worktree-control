@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { COORDINATION_LIMITS } from "../infrastructure/sqlite/coordination-session-queries";
-import { McpInitializeLimiter } from "../modules/mcp-sessions";
+import { COORDINATION_FIRST_USE_MS, COORDINATION_LIMITS } from "../infrastructure/sqlite/coordination-session-queries";
+import { defaultMcpInitializeLimits, McpInitializeLimiter } from "../modules/mcp-sessions";
 import {
-  COORDINATION_BUDGET_LIMITS, COORDINATION_BUDGET_RETRY_SECONDS, CoordinationBudget, CoordinationBudgetExhausted,
+  COORDINATION_BUDGET_FIRST_USE_SECONDS, COORDINATION_BUDGET_LIMITS, COORDINATION_BUDGET_RETRY_SECONDS, CoordinationBudget,
+  CoordinationBudgetDiagnosticsUnavailable, CoordinationBudgetExhausted,
   type CoordinationBudgetDecision, type CoordinationBudgetPort, type CoordinationBudgetRow, type CoordinationTicket,
 } from "./coordination-budget";
 
@@ -29,6 +30,7 @@ class FakeSessions {
   readonly rows = new Map<string, Row>();
   readonly invalidated: string[] = [];
   storeRoom = true;
+  inventoryFails = false;
   capacityCalls = 0;
   inventoryCalls = 0;
   readonly port: Port = {
@@ -51,6 +53,7 @@ class FakeSessions {
     counts: () => ({ mcp: 0, other: 0 }),
     inventory: now => {
       this.inventoryCalls += 1;
+      if (this.inventoryFails) throw new Error("disk detail /var/lib/secret account-a");
       return [...this.rows.values()].filter(row => row.closedAt === null && now < row.expiresAt).map(row => ({ ...row }));
     },
     invalidate: rows => {
@@ -536,5 +539,237 @@ describe("coordination budget", () => {
     const second = harness();
     expect(available(first, null).free).toBe(0);
     expect(available(second, null).free).toBe(32);
+  });
+});
+
+describe("coordination budget diagnostics", () => {
+  const ATTEMPTS_NONE = { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 };
+  const PERMISSIVE = { ownerBurst: 100_000, ownerRefillMs: 1, globalBurst: 100_000, globalRefillMs: 1 };
+
+  it("reports an empty pool with the store's first-use deadline, the actual limits and no attempts", () => {
+    const h = harness({ limiter: new McpInitializeLimiter() });
+    expect(COORDINATION_BUDGET_FIRST_USE_SECONDS * 1000).toBe(COORDINATION_FIRST_USE_MS);
+    const { owner, global, maxOwners } = defaultMcpInitializeLimits;
+    expect(h.budget.diagnostics()).toEqual({
+      observedAt: new Date(T0).toISOString(),
+      slots: 0, limit: 64, ownerLimit: 32, largestOwnerSlots: 0,
+      legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
+      limiter: { trackedOwners: 0, maxOwners, ownerBurst: owner.burst, ownerRefillMs: owner.refillMs, globalBurst: global.burst, globalRefillMs: global.refillMs },
+      attempts: ATTEMPTS_NONE,
+    });
+    expect(h.fake.inventoryCalls).toBe(1);
+  });
+
+  it("counts each MCP slot once by its holder, the largest owner across credentials, as admission does", () => {
+    const h = harness();
+    let signals = 0;
+    // Legacy: a scoped lease that will be signalled to drain, and two installation leases.
+    const signalled = h.budget.legacy(null, "old-credential", () => { signals += 1; }, "scoped-principal");
+    if (!signalled.allowed) throw new Error("refused");
+    leases(h, null, 2);
+    h.revokedLegacy.add("old-credential");
+    // Live: account-a holds six rows over two credentials, one of them used.
+    const rowsA = [...durable(h, "account-a", 4, randomUUID()), ...durable(h, "account-a", 2, randomUUID())];
+    expect(signals).toBe(1);
+    h.fake.port.use(rowsA[0]!, T0);
+    // Pending: two admitted initializes of account-b without rows.
+    const pendingTickets = [h.budget.request(), h.budget.request()];
+    for (const ticket of pendingTickets) expect(ticket.initialize("account-b")).toEqual({ allowed: true });
+    // A live row held by its ticket counts once, as live.
+    const heldLive = openMcp(h, null);
+    // A closed row pinned by two tickets counts once, as draining.
+    const drained = openMcp(h, null);
+    const second = h.budget.request();
+    second.pin(drained.row!);
+    h.fake.port.close(drained.row!, T0);
+    // API and unix bindings, live or draining, are outside the MCP pool.
+    expect(openOther(h, "unix", null)).toBe(true);
+    expect(openOther(h, "unix", null)).toBe(true);
+    expect(openOther(h, "api", "account-a")).toBe(true);
+    const apiTicket = h.budget.request();
+    const apiRow = session("api", "account-a", T0);
+    apiTicket.store.create(apiRow, T0);
+    h.fake.port.close(apiRow, T0);
+
+    h.clock.time = T0 + COORDINATION_FIRST_USE_MS - 1;
+    expect(h.budget.diagnostics()).toEqual({
+      observedAt: new Date(T0 + COORDINATION_FIRST_USE_MS - 1).toISOString(),
+      slots: 13, limit: 64, ownerLimit: 32, largestOwnerSlots: 6,
+      legacy: 3, pending: 2, live: 7, unused: 6, draining: 1, oldestUnusedSeconds: 119, firstUseSeconds: 120,
+      limiter: { trackedOwners: 2, maxOwners: 256, ...PERMISSIVE },
+      // Thirteen initial decisions; the eight capacity and create rechecks and the API and unix opens count nothing.
+      attempts: { ...ATTEMPTS_NONE, admitted: 13 },
+    });
+    // Admission counts the same slots: account-a has 6 of 32, the installation 5, the pool 13 of 64.
+    expect(available(h, "account-a")).toEqual({ free: 26, refusal: full("credential") });
+    expect(available(h, null)).toEqual({ free: 27, refusal: full("credential") });
+    expect(h.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, admitted: 13 + 26 + 27, ownerRefused: 2 });
+
+    // At the first-use deadline the unused rows expire; the held one is draining until its ticket settles.
+    h.clock.time = T0 + COORDINATION_FIRST_USE_MS;
+    expect(h.budget.diagnostics()).toMatchObject({
+      slots: 8, largestOwnerSlots: 5, legacy: 3, pending: 2, live: 1, unused: 0, draining: 2, oldestUnusedSeconds: null,
+    });
+    second.release();
+    expect(h.budget.diagnostics()).toMatchObject({ slots: 8, draining: 2 });
+    drained.ticket!.release();
+    heldLive.ticket!.release();
+    for (const ticket of pendingTickets) ticket.release();
+    signalled.release();
+    expect(h.budget.diagnostics()).toMatchObject({ slots: 3, largestOwnerSlots: 2, legacy: 2, pending: 0, live: 1, unused: 0, draining: 0 });
+    expect(available(h, null).free).toBe(30);
+    apiTicket.release();
+  });
+
+  it("observes without admitting: no revocation check, deletion, signal, limiter charge or clock mark", () => {
+    const run = (observe: boolean) => {
+      const h = harness({ limiter: new McpInitializeLimiter() });
+      let revokedCalls = 0, signals = 0;
+      const revoked = h.hooks.revoked;
+      h.hooks.revoked = row => { revokedCalls += 1; return revoked(row); };
+      const old = randomUUID();
+      durable(h, "account-a", 2, old);
+      const lease = h.budget.legacy(null, "old-legacy", () => { signals += 1; }, "scoped-principal");
+      expect(lease.allowed).toBe(true);
+      leases(h, null, 7); // the installation's burst of 8 is spent at T0
+      h.revokedCredentials.add(old);
+      h.revokedLegacy.add("old-legacy");
+      if (observe) {
+        const calls = { inventory: h.fake.inventoryCalls, revoked: revokedCalls, asked: h.asked.length };
+        for (const at of [T0 + 50_000, T0 + 5_000, T0 + 50_000]) {
+          h.clock.time = at;
+          // The revoked rows stay counted until an admission deletes them.
+          expect(h.budget.diagnostics()).toMatchObject({ slots: 10, live: 2, unused: 2, legacy: 8, oldestUnusedSeconds: (at - T0) / 1000 });
+        }
+        expect(h.fake.inventoryCalls).toBe(calls.inventory + 3);
+        expect(revokedCalls).toBe(calls.revoked);
+        expect(h.asked).toHaveLength(calls.asked);
+        expect(signals).toBe(0);
+        expect(h.fake.invalidated).toEqual([]);
+        expect(h.fake.rows.size).toBe(2);
+      }
+      h.clock.time = T0 + 1_000;
+      // Had a read moved the limiter's clock mark to T0 + 50 s, this would be admitted.
+      const decisions = [h.budget.request().initialize(null), h.budget.request().initialize("account-b")];
+      return { decisions, diagnostics: h.budget.diagnostics(), invalidated: h.fake.invalidated.length, signals };
+    };
+    const observed = run(true);
+    expect(observed).toEqual(run(false));
+    expect(observed.decisions).toEqual([{ allowed: false, scope: "rate", retryAfterSeconds: 9 }, { allowed: true }]);
+    expect(observed).toMatchObject({ invalidated: 2, signals: 1 });
+    expect(observed.diagnostics).toMatchObject({
+      slots: 9, live: 0, legacy: 8, pending: 1, limiter: { trackedOwners: 2 }, attempts: { ...ATTEMPTS_NONE, admitted: 11, rateRefused: 1 },
+    });
+  });
+
+  it("fails with a fixed error when the clock, the inventory or a row cannot be read, changing nothing", () => {
+    const h = harness();
+    durable(h, "account-a", 1);
+    const before = h.budget.diagnostics();
+    const unavailable = () => {
+      let caught: unknown;
+      try { h.budget.diagnostics(); } catch (error) { caught = error; }
+      expect(caught).toBeInstanceOf(CoordinationBudgetDiagnosticsUnavailable);
+      const error = caught as Error;
+      expect(error.message).toBe("Coordination budget diagnostics are unavailable.");
+      expect(error.cause).toBeUndefined();
+      expect(String(error)).not.toMatch(/disk|secret|account|ftp/);
+    };
+    h.fake.inventoryFails = true;
+    unavailable();
+    h.fake.inventoryFails = false;
+    h.clock.time = Number.NaN;
+    unavailable();
+    h.clock.time = T0;
+    const bad = { ...session("mcp", null, T0), listener: "ftp" };
+    h.fake.rows.set(bad.id, bad);
+    unavailable();
+    h.fake.rows.delete(bad.id);
+    expect(h.budget.diagnostics()).toEqual(before);
+    expect(h.fake.invalidated).toEqual([]);
+    expect(openMcp(h, "account-a").decision).toEqual({ allowed: true });
+  });
+
+  it("carries no identifier and keeps a fixed bounded shape for many owners", () => {
+    const h = harness();
+    const credential = randomUUID();
+    const accounts = Array.from({ length: 40 }, () => `account-${randomUUID()}`);
+    const rows = accounts.flatMap(account => durable(h, account, 1, credential));
+    const lease = h.budget.legacy(null, "legacy-credential-value", noop, "scoped-principal-value");
+    expect(lease.allowed).toBe(true);
+    const diagnostics = h.budget.diagnostics();
+    expect(diagnostics).toMatchObject({ slots: 41, largestOwnerSlots: 1, live: 40, legacy: 1, limiter: { trackedOwners: 40 } });
+    const json = JSON.stringify(diagnostics);
+    for (const value of [...rows.map(row => row.id), ...accounts, credential, INSTALLATION, "a".repeat(64), "legacy-credential-value", "scoped-principal-value", "account", "installation"]) {
+      expect(json).not.toContain(value);
+    }
+    expect(json.length).toBeLessThan(1024);
+    expect(Object.keys(diagnostics).sort()).toEqual([
+      "attempts", "draining", "firstUseSeconds", "largestOwnerSlots", "legacy", "limit", "limiter", "live", "observedAt",
+      "oldestUnusedSeconds", "ownerLimit", "pending", "slots", "unused",
+    ]);
+    expect(Object.keys(diagnostics.limiter).sort()).toEqual(["globalBurst", "globalRefillMs", "maxOwners", "ownerBurst", "ownerRefillMs", "trackedOwners"]);
+    expect(Object.keys(diagnostics.attempts).sort()).toEqual(["admitted", "globalRefused", "ownerRefused", "rateRefused"]);
+    const { observedAt, oldestUnusedSeconds, limiter, attempts, ...counts } = diagnostics;
+    expect(Number.isNaN(Date.parse(observedAt))).toBe(false);
+    expect(oldestUnusedSeconds).toBe(0);
+    for (const value of [...Object.values(counts), ...Object.values(limiter), ...Object.values(attempts)]) expect(Number.isSafeInteger(value)).toBe(true);
+  });
+
+  it("counts each initial decision once by its outcome, never a capacity or create recheck or a failed admission", () => {
+    const fake = new FakeSessions();
+    for (let index = 0; index < 32; index += 1) {
+      const row = session("mcp", null, T0);
+      fake.rows.set(row.id, row);
+    }
+    const r = harness({ fake, limiter: new McpInitializeLimiter() });
+    for (let index = 0; index < 8; index += 1) expect(r.budget.request().initialize(null)).toEqual(full("credential"));
+    expect(r.budget.request().initialize(null)).toMatchObject({ allowed: false, scope: "rate" });
+    expect(r.budget.legacy(null, "legacy-credential", noop)).toMatchObject({ allowed: false, scope: "rate" });
+    expect(r.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, rateRefused: 2, ownerRefused: 8 });
+
+    const g = harness();
+    durable(g, "account-a", 32);
+    durable(g, "account-b", 32);
+    expect(g.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, admitted: 64 });
+    const unreserved = g.budget.request();
+    expect(unreserved.store.capacity(session("mcp", "account-c", g.clock.time), g.clock.time)).toBe(false);
+    expect(openOther(g, "unix", null)).toBe(true);
+    expect(g.budget.request().initialize("account-c")).toEqual(full("global"));
+    expect(g.budget.legacy("account-c", "legacy-credential", noop)).toEqual(full("global"));
+    g.hooks.revoked = () => { throw new Error("provider detail"); };
+    expect(() => g.budget.request().initialize("account-c")).toThrow(/could not verify/);
+    expect(() => g.budget.legacy("account-c", "legacy-credential", noop)).toThrow(/could not verify/);
+    g.hooks.revoked = () => false;
+    expect(() => g.budget.legacy("account-a", "legacy-credential", noop, "account-b")).toThrow(TypeError);
+    expect(g.budget.diagnostics().attempts).toEqual({ ...ATTEMPTS_NONE, admitted: 64, globalRefused: 2 });
+  });
+
+  it("starts from the stored live rows after a restart, with no leases, reservations or attempts", () => {
+    const first = harness();
+    durable(first, null, 3);
+    leases(first, null, 2);
+    expect(first.budget.request().initialize(null)).toEqual({ allowed: true });
+    const restarted = harness({ fake: first.fake });
+    expect(restarted.budget.diagnostics()).toMatchObject({
+      slots: 3, largestOwnerSlots: 3, legacy: 0, pending: 0, live: 3, unused: 3, draining: 0, oldestUnusedSeconds: 0,
+      limiter: { trackedOwners: 0 }, attempts: ATTEMPTS_NONE,
+    });
+    expect(first.budget.diagnostics()).toMatchObject({ slots: 6, legacy: 2, pending: 1, attempts: { ...ATTEMPTS_NONE, admitted: 6 } });
+  });
+
+  it("reports the limiter's actual configuration and its bounded owner cap", () => {
+    const limiter = new McpInitializeLimiter({ owner: { burst: 1, refillMs: 1_000 }, global: { burst: 100, refillMs: 1 }, maxOwners: 2 });
+    const h = harness({ limiter });
+    expect(h.budget.request().initialize("account-a")).toEqual({ allowed: true });
+    expect(h.budget.request().initialize("account-b")).toEqual({ allowed: true });
+    expect(h.budget.request().initialize("account-c")).toMatchObject({ allowed: false, scope: "rate" });
+    expect(h.budget.request().initialize(null)).toEqual({ allowed: true });
+    expect(h.budget.diagnostics()).toMatchObject({
+      pending: 3, slots: 3,
+      limiter: { trackedOwners: 2, maxOwners: 2, ownerBurst: 1, ownerRefillMs: 1_000, globalBurst: 100, globalRefillMs: 1 },
+      attempts: { ...ATTEMPTS_NONE, admitted: 3, rateRefused: 1 },
+    });
+    expect(limiter.diagnostics()).toEqual({ trackedOwners: 2, maxOwners: 2 });
   });
 });

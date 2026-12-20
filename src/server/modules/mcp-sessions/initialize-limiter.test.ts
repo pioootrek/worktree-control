@@ -224,6 +224,26 @@ describe("MCP initialize limiter", () => {
     expect(JSON.stringify(limiter.diagnostics())).not.toContain("account");
   });
 
+  it("reads its configured limits as a frozen copy that charges nothing and keeps the old diagnostics shape", () => {
+    expect(new McpInitializeLimiter().limits()).toEqual(defaultMcpInitializeLimits);
+    const custom = { owner: { burst: 2, refillMs: 3_000 }, global: { burst: 5, refillMs: 700 }, maxOwners: 4 };
+    const limiter = new McpInitializeLimiter(custom);
+    const control = new McpInitializeLimiter(custom);
+    custom.owner.burst = 99;
+    const limits = limiter.limits();
+    expect(limits).toEqual({ owner: { burst: 2, refillMs: 3_000 }, global: { burst: 5, refillMs: 700 }, maxOwners: 4 });
+    expect(Object.isFrozen(limits) && Object.isFrozen(limits.owner) && Object.isFrozen(limits.global)).toBe(true);
+    expect(limiter.limits()).not.toBe(limits);
+    // Reads between attempts, also after a step back, change no decision and no clock mark.
+    for (const [owner, now] of [["account-a", START], ["account-a", START], ["account-b", START + 5_000], ["account-a", START + 1_000], ["account-a", START + 6_000]] as const) {
+      limiter.limits();
+      limiter.diagnostics();
+      expect(limiter.take(owner, now)).toEqual(control.take(owner, now));
+    }
+    expect(limiter.diagnostics()).toEqual(control.diagnostics());
+    expect(Object.keys(limiter.diagnostics()).sort()).toEqual(["maxOwners", "trackedOwners"]);
+  });
+
   it("rejects unusable configuration", () => {
     const limits = defaultMcpInitializeLimits;
     expect(() => new McpInitializeLimiter({ ...limits, maxOwners: 0 })).toThrow("maxOwners");

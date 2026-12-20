@@ -25,7 +25,8 @@
  * returns with a full bucket). Owners that still have charged attempts are
  * never evicted; if none can be dropped, the new owner is refused.
  *
- * Diagnostics expose counts only, never an account ID.
+ * Diagnostics expose counts and the configured limits only, never an
+ * account ID.
  */
 
 export interface McpInitializeBucketLimits {
@@ -153,6 +154,15 @@ export class McpInitializeLimiter {
 
   diagnostics(): McpInitializeLimiterDiagnostics {
     return { trackedOwners: this.owners.size, maxOwners: this.maxOwners };
+  }
+
+  /**
+   * The configured limits, as a frozen copy. A pure read: it takes no time,
+   * charges nothing and moves no clock mark.
+   */
+  limits(): Readonly<McpInitializeLimits> {
+    const bucket = (rate: CellRate) => Object.freeze({ burst: rate.limits.burst, refillMs: rate.limits.refillMs });
+    return Object.freeze({ owner: bucket(this.ownerRate), global: bucket(this.globalRate), maxOwners: this.maxOwners });
   }
 
   /** Drop owners whose buckets are full. Bounded by `maxOwners`. */
