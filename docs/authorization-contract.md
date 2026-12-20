@@ -2294,7 +2294,8 @@ Only `knowledge.update_task_state` needs a larger field allowance on API,
 unix and MCP. A state update can cite 60 sources and exceed the usual 128
 object fields. Its input admits up to 4,096 fields in eight levels of
 containers. A memory write fits the usual limit even with 20 five-field
-sources, nine input fields, the MCP key and 16 envelope fields (126 in all).
+sources, nine input fields, the MCP key, the `arguments` field itself and
+16 other envelope fields (127 in all).
 When a message exceeds the default JSON limits, MCP checks
 that it is a qualifying tool call and accounts for its arguments separately.
 It allows two extra container levels for the envelope and up to 16 fields
