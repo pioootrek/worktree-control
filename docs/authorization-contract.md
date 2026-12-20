@@ -2306,6 +2306,14 @@ through current authorization and projection without another transaction or
 notification. The operations runner owns retention. A legacy
 `knowledge_idempotency` entry cannot deduplicate a request on this surface.
 
+For example, approving a legacy memory returns its entire body. Escaped
+control characters can take that result over the retention limit even
+when the stored text fits the old character limit. In that case the caller
+gets `payload_too_large` / `result_too_large` before the write. No approval
+or history event is stored. The key is available again. An editor can
+replace the body with a smaller one and submit the new revision for
+approval.
+
 **Context time.** On MCP the two reads that stage and release one answer
 share the display time in `generatedAt`. Each phase still checks access,
 session deadlines and content again. A new request gets a new display time.
