@@ -1,6 +1,6 @@
 ---
 audience: "operators and contributors measuring MCP resources"
-last_reviewed: "2026-10-08"
+last_reviewed: "2026-12-20"
 source_of_truth: "implemented diagnostic read, session policy observations and measurements"
 status: "active"
 ---
@@ -14,11 +14,10 @@ this read reports their outcomes and never decides them.
 
 On the authorization integration branch, `/mcp` and `/mcp/operations`
 share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
-The diagnostic session list and admission counts cover the legacy `/mcp`
-governor. They cannot tell you how many additional sessions the installation
-can open. Durable operations sessions and pending initializations can use
-the remaining capacity. A client receiving `Retry-After` should wait for
-that interval before attempting a new initialize.
+Read [shared capacity](#shared-mcp-capacity) to find out why a new connection
+might be refused. The session list and the older `admission` counts cover
+only the legacy `/mcp` governor. A client receiving `Retry-After` should
+wait for that interval before attempting a new initialize.
 
 ## Local administrative read
 
@@ -70,6 +69,58 @@ sampled on demand at most once per five seconds, with a timestamp and age. The
 first CPU sample is unknown; subsequent percentages are elapsed CPU time as a
 percentage of one logical core. The process sample is the controller alone,
 not descendants, managed servers or proxies.
+
+## Shared MCP capacity
+
+On the integration branch, inspect `mcp.coordination` in the CLI or HTTP
+reply. The field is absent when the controller has no shared budget read.
+A value of `null` means the read was unavailable, for example during
+maintenance. Treat both cases as unknown. An empty legacy session list
+can coexist with live operations sessions after a controller restart.
+
+At `coordination.observedAt`, `slots` is the sum of four counts.
+
+| Field | What occupies a place |
+| --- | --- |
+| `legacy` | All shared places held by `/mcp`, including initialization and unfinished work after closure. |
+| `pending` | Accepted `/mcp/operations` initializations awaiting a stored session. |
+| `live` | Unexpired, open MCP bindings for the current installation and policy. |
+| `draining` | Operations sessions that have closed, expired or been invalidated while accepted work is still finishing. |
+
+Several concurrent requests on one binding occupy one place. A pending
+initialization becomes live when the controller creates the row. Each
+count already includes the work it represents. Do not add the older
+`logicalSessions` or `drainingSessions` totals. The controller samples
+those separately. Browser and CLI sessions use a different pool.
+
+Compare `slots` with `limit` (64), and `largestOwnerSlots` with
+`ownerLimit` (32). In account mode the controller counts an account across
+its credentials. In open and token modes the installation shares one
+allowance. The busiest owner's count is anonymous. Even below both limits,
+credential limits, retained close receipts or the initialize rate can
+prevent a new session. The read never rechecks revocations, deletes rows
+or charges an attempt. A revoked credential can still occupy a place
+until an admission checks it.
+
+`unused` is the subset of `live` awaiting its first tool call or resource
+read. Compare `oldestUnusedSeconds` (whole seconds, null when none) with
+`firstUseSeconds` (120). Discovery and ping leave this deadline unchanged.
+An expired row drops out of the live count even before physical cleanup.
+
+Use the change in `attempts` between two readings to distinguish rate
+refusals (`rateRefused`) from a full owner allowance (`ownerRefused`) or
+pool (`globalRefused`). `admitted` counts successful initial budget checks.
+The SDK, storage or delivery can still fail afterwards. Only completed
+budget decisions on the two paths increment these counters. They saturate
+at the largest safe integer and reset with the controller.
+
+`limiter` reports the owner and global burst sizes and the milliseconds
+needed to regain one attempt. A full owner bucket allows eight attempts
+and regains one every ten seconds. The global bucket allows sixteen and
+regains one every five seconds. `trackedOwners` counts retained account
+buckets, including idle ones, up to `maxOwners` (256). The installation
+bucket is separate. Neither the bucket count nor the number of sessions
+identifies how many agents are running.
 
 ## Dashboard Sessions
 

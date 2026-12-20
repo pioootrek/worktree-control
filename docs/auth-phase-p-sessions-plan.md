@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of coordination and MCP lifecycle"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "P(a) D1c proposal and reconciliation of task 48284853 with auth revision 5"
 status: "reference"
 ---
@@ -373,7 +373,9 @@ retained close receipts together. At creation, allow at most 64 such rows
 per owner in the MCP pool and 32 in the browser/CLI pool, within 512 rows
 across both pools. Close always reuses its row. Reaching a limit refuses
 new sessions and preserves every existing receipt until its deadline.
-These limits still need transport acceptance.
+The [shared observations](mcp-diagnostics.md#shared-mcp-capacity) cover
+the logical MCP pool. Receipt retention and the physical row limit remain
+separate checks during creation.
 
 In better-auth, aggregate MCP capacity and initialization rate by stable
 account across its credentials, as well as by credential and global budget.
@@ -405,6 +407,36 @@ only after actual cleanup and a fresh capacity check. If cleanup is pending,
 return bounded retry guidance. Do not queue an unbounded waiter or evict used
 sessions to guarantee availability. Pressure reclamation can be deferred
 without holding up the basic timeouts and limiter.
+
+## D1c-3 diagnostics and client acceptance
+
+The two MCP endpoints share the admission limits mounted in D1c-2.
+Read the current occupancy from the same enumeration used for admission.
+An operations session held by several requests contributes one place.
+When the row stops being live, count it as draining until the last hold
+ends. Legacy sessions stay in the legacy count throughout their own drain.
+For each pool or owner limit, race the two paths for the last place and
+require exactly one successful admission.
+
+Expose only aggregates through the existing administrative snapshot.
+Take one bounded inventory under database admission, including before
+the first request after a restart. Skip credential reconciliation on this
+read. Observing an expired row must never delete it or advance the
+security checkpoint. Record one outcome per initial budget decision.
+Rechecking capacity when the operation commits consumes no second attempt.
+The [operator guide](mcp-diagnostics.md#shared-mcp-capacity) defines
+the counts and unavailable states.
+
+The two-minute first-use deadline applies to durable operations sessions.
+The legacy endpoint retains its [own idle and reconnect
+policy](reservations-and-mcp.md#session-liveness-cleanup-and-admission).
+The ten-second operations request deadline stays in force. Test clients
+that initialize multiple times per launch under one token. A refused
+start must leave established clients usable. After a stale operations
+request, start a fresh client explicitly and confirm that the original
+write has no effect. Count requests and effects again with a successful
+write whose reply is lost. No scenario may assume that the proxy can
+safely resend a write.
 
 ## Cut and acceptance
 
