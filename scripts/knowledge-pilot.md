@@ -4,9 +4,12 @@
 trial with a revision from before the [retirement of owner sessions](../docs/authentication.md#retire-owner-sessions-integration-branch).
 The historical live script uses `identity list-agents` and `identity create-agent`.
 Both commands are gone at schema 57. The live script also checks
-`get_identity`, which left the legacy MCP catalogue in D3-1e. On the
-integration branch, the offline credential
-probe still works in token mode, but creating an agent requires `better-auth`.
+`get_identity`, which left the legacy MCP catalogue in D3-1e. D3-2b moves
+Knowledge content tools to `/mcp/operations` and runs the content CLI as
+the local operator. The historical live script expects the old endpoint
+and an agent credential on the CLI. On the integration branch, the offline
+credential probe still works in token mode, but creating an agent requires
+`better-auth`.
 Keep the pilot isolated and leave the running controller's mode unchanged.
 
 This historical procedure rehearses the knowledge import, a human/two-agent
@@ -56,7 +59,7 @@ checkout must be a clean checkout of the importer's pinned revision. The script:
 1. checks that the offline identity CLI rejects a missing or wrong credential
    and accepts the installation token;
 2. imports committed source bytes into a separate SQLite database under the
-   singleton lock as the installation principal, reopening the database between
+   singleton lock as the local operator, reopening the database between
    batches and checking that staging stays invisible;
 3. compares counts, original payloads, source hashes and attachment bytes with
    the plan; checks every item's title/status/priority, the exact set of
@@ -78,7 +81,10 @@ directory; use a fresh destination for the next attempt.
 ### Import attribution
 
 `knowledge_import_batches` stores the principal and authentication method at
-batch creation. The report expects `installation` and `installation_token`.
+batch creation. On the integration branch the offline report expects
+`operator` and `local_lock`. The installation token still authenticates
+the identity probe and logical transfer. Older reports can record
+`installation` and `installation_token` for the import itself.
 Existing batches created before the field was added read as `legacy_unknown`;
 their methods cannot be inferred. Imported records get `created_by` without
 history rows. Records written after import (GUI, MCP, CLI) carry an
