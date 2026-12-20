@@ -535,13 +535,20 @@ export function createOperationsMcp(options: {
     // Set just before the presented mint of a strict JSON-RPC notification (no ID) with a supplied handle, so header
     // faults and an initialize carrying a handle, refused before mint, keep their 401.
     let boundNotification = false;
+    // Set at the same point: the typed ID of a strict JSON-RPC request with a supplied handle, `undefined` otherwise.
+    let boundRequestId: string | number | undefined;
     /**
      * A refusal's bytes: the HTTP envelope before engagement, afterwards a JSON-RPC error with the request's ID.
      * `retryAfterSeconds`: a mint refusal's bounded guidance; otherwise a retryable error keeps `Retry-After: 1`.
-     * A bound notification's binding refusal, at mint or at any later admitted phase, is the 409 conflict instead.
+     * A bound request's exact binding refusal before engagement (after a successful mint, at the initial describe
+     * witness of a listing, `session_describe` or an `M†` gate) is the JSON-RPC error for its typed ID, as at mint,
+     * so that no proxy reauthorizes and resends. A bound notification's binding refusal, at mint or at any later
+     * admitted phase, is the 409 conflict instead. Both hold for an in-phase and for an adapter-written refusal.
      */
     const writeRefusal = (error: PublicOperationError, retryAfterSeconds?: number) => {
-      if (!engaged || rpcId === undefined) {
+      const id = engaged && rpcId !== undefined ? rpcId
+        : boundRequestId !== undefined && isCoordinationBindingRefusal(error) ? boundRequestId : undefined;
+      if (id === undefined) {
         if (boundNotification && isCoordinationBindingRefusal(error)) { operationsFailure(response, notificationBindingConflict(error)); return; }
         operationsFailure(response, error, retryAfterSeconds); return;
       }
@@ -550,7 +557,7 @@ export function createOperationsMcp(options: {
       const retryAfter = retryAfterOf(retryAfterSeconds);
       if (retryAfter !== undefined) response.setHeader("Retry-After", String(retryAfter));
       else if (error.retry === "retry") response.setHeader("Retry-After", "1");
-      writeOperationsResponse(response, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId,
+      writeOperationsResponse(response, 200, JSON.stringify({ jsonrpc: "2.0", id,
         error: { code: -32000, message: error.reason, data: error } }));
     };
     /**
@@ -702,6 +709,8 @@ export function createOperationsMcp(options: {
         : opening ? Object.freeze({ kind: "open" as const }) : undefined;
       // A bound notification: a binding refusal from here on answers 409, never 401 (reauthorization) or 404 (resend).
       boundNotification = handle !== undefined && JSONRPCNotificationSchema.safeParse(message).success;
+      // A bound request: an exact binding refusal from here on, also before engagement, answers its typed ID over HTTP 200.
+      boundRequestId = handle !== undefined ? validId : undefined;
       // An open mint also passes the initialize limiter and the shared budget, before any SDK construction.
       const minted = await mint(presented, presentation);
       if (!minted.ok) {

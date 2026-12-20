@@ -26,9 +26,11 @@ import { knowledgeFixture, type KnowledgeFixture } from "./knowledge-writes-fixt
  * Controlled hooks, never sleeps: a recording wrapper around the real mint
  * (presentation kind, presented secret, each lease's `activity` and
  * `release`), and armed holds in front of the real runner. A `final` hold
- * waits before a read release's reproducing phase (`expectedCanonical`); a
- * `stage` hold wraps a mutation's buffered `stage`, which the runner calls
- * only after the effect committed and its record completed. Each hold
+ * waits before a read release's reproducing phase (`expectedCanonical`), an
+ * `initial` hold before a read release without one (the initial describe
+ * witness), only while one is armed; a `stage` hold wraps a mutation's
+ * buffered `stage`, which the runner calls only after the effect committed
+ * and its record completed. Each hold
  * exposes whether the held request's own signal was aborted. Neither changes
  * an answer: the real release runs unchanged once the hold resumes.
  */
@@ -66,7 +68,7 @@ type Reply = { status: number; headers: IncomingMessage["headers"]; text: string
 type Row = Record<string, unknown>;
 type Supported = Extract<OperationsHttpRuntime, { supported: true }>;
 type MintArgs = Parameters<Supported["mint"]>;
-type Point = "final" | "stage";
+type Point = "initial" | "final" | "stage";
 interface SendOptions {
   /** The presented handle; absent for an unbound request. */
   handle?: string;
@@ -109,6 +111,7 @@ async function world(mode: "token" | "better-auth" = "token") {
   const runner = {
     readRelease: async (operation: { id: string }, context: unknown, input: unknown, options: Released) => {
       if (options.expectedCanonical !== undefined) await take(operation.id, "final", options.signal);
+      else if (armed.some(held => held.operation === operation.id && held.point === "initial")) await take(operation.id, "initial", options.signal);
       return Reflect.apply(composed.runner.readRelease, composed.runner, [operation, context, input, options]) as Promise<unknown>;
     },
     queryRelease: composed.runner.queryRelease.bind(composed.runner),
@@ -378,6 +381,51 @@ describe("coordination handle on /mcp/operations (D1c-2)", () => {
     expect((await w.exchange(ping(10), { handle: secret })).body).toEqual(coordinationRefusal(10, "invalid_coordination_session"));
     expect(connect).not.toHaveBeenCalled();
     expect(w.activities()).toEqual([]);
+  });
+
+  it("a binding that expires after a successful mint, at the initial describe witness, is the JSON-RPC refusal of listing, session_describe and the M† gate; a notification keeps 409", async () => {
+    const w = await world();
+    const connect = vi.spyOn(Server.prototype, "connect");
+    const cases: [string, Record<string, unknown>, Record<string, unknown>][] = [
+      ["tools/list", list(11), coordinationRefusal(11, "coordination_session_not_live")],
+      ["session_describe", describeCall("describe-12"), coordinationRefusal("describe-12", "coordination_session_not_live")],
+      ["M† gate", call("account_list", {}, 13), coordinationRefusal(13, "coordination_session_not_live")],
+      ["notification", initialized, notificationConflict("coordination_session_not_live")],
+    ];
+    for (const [index, [label, body, expected]] of cases.entries()) {
+      // A fresh session per case, each later than the last: every earlier row was removed by its observed expiry.
+      const at = NOW + index * 2 * FIRST_USE_MS;
+      w.f.clock.now = at;
+      const { secret, sessionId } = await w.open();
+      const mints = w.mints.length, pairs = connect.mock.calls.length;
+      const witness = w.arm("session.describe", "initial");
+      const sent = w.send(body, { handle: secret, label });
+      await witness.reached;
+      // The bound mint succeeded; only then does the first-use deadline pass, before the witness's admitted phase.
+      expect(w.mints.slice(mints), label).toEqual([{ kind: "active", secret, refusal: null }]);
+      w.f.clock.now = at + FIRST_USE_MS;
+      witness.resume();
+      const reply = await sent.reply;
+      await sent.settled();
+      // One write: the exact answer, never the 401 that starts a proxy's reauthorization, with no retry and no handle.
+      expect(reply.status, label).toBe("id" in body ? 200 : 409);
+      expect(reply.body, label).toEqual(expected);
+      expect(reply.headers["retry-after"], label).toBeUndefined(); expect(reply.headers[MCP_SESSION_HEADER], label).toBeUndefined();
+      expect(witness.aborted(), label).toBe(false);
+      expect(w.mints, label).toHaveLength(mints + 1);
+      expect((await w.rows()).filter(row => row.id === sessionId), label).toEqual([]);
+      // The witness precedes SDK dispatch: no pair was constructed for the refused request.
+      expect(connect.mock.calls.length, label).toBe(pairs);
+    }
+    // Nothing recorded qualifying use.
+    expect(w.activities()).toEqual([]);
+    // Controls: a live bound listing still answers, and a bad credential beside a handle keeps the ordinary 401.
+    w.f.clock.now = NOW + cases.length * 2 * FIRST_USE_MS;
+    const { secret } = await w.open();
+    expect((await w.exchange(list(14), { handle: secret })).body.result.tools.length).toBeGreaterThan(0);
+    const wrong = await w.exchange(list(15), { handle: secret, credential: token("wsi") });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body).toEqual(httpRefusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
   });
 
   it("another account's valid token cannot use a handle: a coordination refusal before dispatch; the owner's session is intact", async () => {
