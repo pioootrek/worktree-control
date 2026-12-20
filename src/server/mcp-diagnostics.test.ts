@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { McpDiagnostics } from "./mcp-diagnostics";
 import { mcpDiagnosticsAdminHandler } from "./mcp-diagnostics-admin";
+import type { McpCloseReason, McpCoordinationDiagnostics, McpDiagnosticsResponse, McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 afterEach(() => vi.useRealTimers());
 it("bounds details/history independently of exact aggregate counts and prunes history", () => {
   vi.useFakeTimers();
@@ -57,4 +58,51 @@ it("orders bounded details by claims, open responses and recent activity, and re
   expect(snapshot.sessions.map(entry => entry.label)).toEqual([6, 4, 2, 1, ...Array.from({ length: 28 }, (_, index) => 40 - index)]);
   expect(snapshot).toMatchObject({ truncated: 8, omittedSessions: 8, renewalsSkippedByPolicy: 1, closeReasons: { "admission-refused": 1 }, logicalSessions: 40 });
   expect(snapshot.sessions[1]).toMatchObject({ renewalsSkippedByPolicy: 1, lastQualifyingActivityAt: "2026-10-07T12:03:00.000Z" });
+});
+it("keeps the whole owner CLI reply within its 64 KiB socket bound with every detail, the full history and the shared budget at their widest", async () => {
+  // The collector's own bounds, from real observations: 32 retained details and 64 recent closures.
+  const d = new McpDiagnostics();
+  const entries = Array.from({ length: 100 }, () => d.create());
+  for (const entry of entries) d.initialize(entry);
+  for (const entry of entries.slice(0, 64)) d.close(entry, "authentication-policy");
+  const base = d.snapshot();
+  expect(base.sessions).toHaveLength(32);
+  expect(base.recentClosures).toHaveLength(64);
+  // Then every field at its widest JSON: the largest safe integer, the longest Date string, the longest value of each enumeration.
+  const n = Number.MAX_SAFE_INTEGER, at = new Date(8.64e15).toISOString(), reason: McpCloseReason = "authentication-policy";
+  expect(at).toHaveLength(27);
+  const waits = { waiters: n, waiterTimers: n, targets: n, samplerTimers: n };
+  const sessions = base.sessions.map((): McpSessionDiagnostics => ({
+    label: n, createdAt: at, initialized: false, closed: false,
+    lastClientMessageAt: at, lastClientRequestAt: at, lastQualifyingActivityAt: at, lastTransportEndedAt: at, lastAutomaticRenewalAt: at, closeReason: reason,
+    openResponses: n, sseResponses: n, operations: n, claims: n, renewalTimers: n, lifetimeTimers: n, drainTimers: n, renewalsSkippedByPolicy: n,
+    agentState: "unknown", transportState: "no-open-response", state: "draining", transportPhase: "request-only", renewalPolicyState: "stopped-idle",
+    closeDueAt: at, closeDueReason: reason, statusWaits: waits,
+  }));
+  const coordination: McpCoordinationDiagnostics = {
+    observedAt: at, slots: n, limit: n, ownerLimit: n, largestOwnerSlots: n, legacy: n, pending: n, live: n, unused: n, draining: n,
+    oldestUnusedSeconds: n, firstUseSeconds: n,
+    limiter: { trackedOwners: n, maxOwners: n, ownerBurst: n, ownerRefillMs: n, globalBurst: n, globalRefillMs: n },
+    attempts: { admitted: n, rateRefused: n, ownerRefused: n, globalRefused: n },
+  };
+  // Typed literals: a field added to the contract must be filled here too.
+  const mcp: McpDiagnosticsSnapshot = {
+    schemaVersion: base.schemaVersion, observedAt: at, logicalSessions: n, initializingSessions: n, drainingSessions: n, connections: n,
+    openResponses: n, sseResponses: n, operations: n, claims: n, renewalTimers: n, lifetimeTimers: n, drainTimers: n, runtimeRetryEntries: n,
+    resourceSubscriptions: n, sdkInternalResources: base.sdkInternalResources, clientProcesses: base.clientProcesses, proxyProcesses: base.proxyProcesses,
+    automaticRenewals: n, automaticRenewalFailures: n, renewalsSkippedByPolicy: n,
+    closeReasons: Object.fromEntries(Object.keys(base.closeReasons).map(key => [key, n])) as Record<McpCloseReason, number>,
+    recentClosures: base.recentClosures.map(() => ({ at, reason, operationsAtClose: n })),
+    sessions, truncated: n, omittedSessions: n, sessionOrder: base.sessionOrder,
+    controllerProcess: { sampledAt: at, rssBytes: n, heapUsedBytes: n, cpuPercent: -Number.MAX_VALUE },
+    processSampleAgeMs: n, processSampleIntervalMs: n, claimScope: base.claimScope, operationScope: base.operationScope,
+    admission: { admittedSessions: n, credentials: n, largestCredentialSessions: n, limit: n, perCredentialLimit: n },
+    policy: { claimRenewalIdleSeconds: n, sessionIdleSeconds: n, openSessionIdleSeconds: n, reconnectGraceSeconds: n, drainSeconds: n, absoluteLifetimeSeconds: n },
+    coordination,
+  };
+  expect(Object.keys(mcp.closeReasons)).toHaveLength(9);
+  const response: McpDiagnosticsResponse = { mcp, status: "enabled", statusWaits: waits };
+  const result = await mcpDiagnosticsAdminHandler(async () => response)({ command: "mcp-diagnostics" });
+  // The admin socket answers `{ result }`; `mcp diagnostics` refuses more than 64 KiB of it (src/cli/index.ts).
+  expect(Buffer.byteLength(JSON.stringify({ result }))).toBeLessThanOrEqual(64 * 1024);
 });
