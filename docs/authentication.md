@@ -26,7 +26,8 @@ membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch) and
 [replacement MCP reads](#project-resources-on-mcp-integration-branch).
 For browser and CLI changes, see
-[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch).
+[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch)
+and [Knowledge content](#use-knowledge-content-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -273,7 +274,8 @@ JSON
 
 Replies retain JSON-RPC `id`. Initialize returns `result.protocolVersion` and
 server capabilities. The list includes `session_describe`, the three project
-reads and `knowledge_create_thread`. The installation also sees four
+reads and the [Knowledge content tools](#use-knowledge-content-integration-branch)
+available to the caller. The installation also sees
 [account tools](#manage-accounts-integration-branch).
 Call returns the DTO in `result.structuredContent`, plus its JSON text in
 `result.content`, with `listener: "mcp"`. Missing credentials refuse
@@ -536,10 +538,10 @@ If the connection fails before the dashboard receives an answer, it can
 keep the last successful view of the same session with a warning.
 Reload the page or return to the window to request a fresh list.
 
-Knowledge shares the installation session. Its view gets the actor and
-installation authority from `session.describe`. In account mode it keeps
-the current provider session through `/api/auth/get-session`. The Knowledge
-service still checks access to the content and decides each approval.
+Knowledge shares the current dashboard session. In account mode the browser
+uses the provider cookie. In token mode it sends the installation token.
+In open mode it sends no credential. There is no separate Knowledge sign-in.
+The controller checks access to the content and decides each approval.
 
 In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
@@ -550,8 +552,8 @@ controller requires sign-in when you reload an open dashboard, the 401
 ends that draft session. A temporary connection failure preserves it.
 
 When the installation session ends, the dashboard closes its dialogs,
-discards unsent form edits and forgets the separate credentials for
-Knowledge and user backup schedules. Enter the schedule credential again
+discards unsent form edits and forgets the separate credential for
+user backup schedules. Enter the schedule credential again
 to reconnect. A submitted backup or schedule request can outlive the
 session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
@@ -570,6 +572,34 @@ never created. Those actions return with their respective
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
 The installation dashboard still uses its existing snapshots for reservation
 details, test results and worktree metadata such as default-branch protection.
+
+## Use Knowledge content (integration branch)
+
+Use the [content operations](authorization-contract.md#knowledge-content-and-approvals-d3-2a)
+for memories, search, context, threads, replies, tasks, relations and history.
+Use `project.list` to discover projects and `project.status` for one project's
+revision and write access. For example, to read a task, send the same input
+object through one of these entry points.
+
+| Client | Entry point |
+| --- | --- |
+| API | `POST /api/operations/knowledge.task` with `{"projectId":"example","taskId":"task-1"}` |
+| MCP | `knowledge_task` with those arguments on `/mcp/operations` |
+| Local CLI | `worktree-control knowledge task --json '{"projectId":"example","taskId":"task-1"}'` |
+
+Move content clients off `/api/knowledge` and the old `/mcp` catalogue.
+Reconcile any write whose result you lost before switching. The new
+operations cannot replay a write from the old idempotency table. Pass
+an optional key as the HTTP `Idempotency-Key` header, the MCP
+`idempotencyKey` argument or the online CLI `--idempotency-key` option.
+Omit it from the JSON input for the API and CLI.
+
+Readers can browse content. Operators can also write. Maintainers can
+export context and approve memories. An account approval needs a human
+who signed in less than ten minutes ago. MCP exposes `knowledge_approve_memory`
+only to full authority. An approval from a provider session or a local
+operator records who approved that revision. It does not establish owner
+consent in the task assessment.
 
 ## Write a Knowledge thread through each listener (integration branch)
 
@@ -593,9 +623,7 @@ The answer is `{"thread":{...}}` with `id`, `projectId`, `title`, `body`,
 same key from the same caller returns the same answer and writes nothing; the
 same key with a different request refuses `idempotency_conflict` (409). Keys are
 1 to 128 characters of `A-Z a-z 0-9 . _ : -`. Keys are separate per caller and
-per surface family: a key used here never matches one used with the legacy
-`knowledge create_thread` command or tool. A human, an agent or the installation is
-recorded as the author as on the legacy write.
+operation. The controller records the authenticated caller as the author.
 
 From schema 56, a local write returns `createdBy: "operator"`. The thread
 and its creation event record the same author. History shows `local_socket`
@@ -645,8 +673,8 @@ If the socket breaks after the request was sent, the CLI answers
 `admin_outcome_unknown` and never retries offline: check the project's threads
 before repeating the write. If standard output fails after the thread was
 written, the CLI exits 1 with an error whose `effect` is `committed`: the thread
-exists, so do not repeat the write. The legacy `knowledge create_thread` command, tool and
-route are unchanged.
+exists, so do not repeat the write. The generic `knowledge create_thread`
+command uses the same operation as `knowledge threads create`.
 
 ## Manage accounts (integration branch)
 
@@ -1008,7 +1036,7 @@ leaves its read access intact. Installation administrators have maintainer
 permissions on every project. Access to secrets always requires a separate
 `secrets` grant. Check the [permission table](authorization-contract.md#permissions-and-roles)
 when deciding which roles to assign. The shared operations, including
-`knowledge.create_thread`, apply these grants. Assigning a role creates
+the Knowledge content operations, apply these grants. Assigning a role creates
 no legacy Knowledge grant, provider membership or runtime delegation.
 Commands that still check those older permissions may therefore deny
 the same account.
@@ -1029,8 +1057,10 @@ the original author IDs on historical records.
 Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
 `WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
 The legacy identity CLI still selects the owner variable before
-`WORKTREE_CONTROL_TOKEN`. The Knowledge CLI first checks
-`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. In protected modes a rejected credential
+`WORKTREE_CONTROL_TOKEN`. The remaining legacy Knowledge commands for
+attachments and project management first check
+`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. Local content commands use operator
+authority through the socket or the offline lock. In protected modes a rejected credential
 ends the request without trying another variable. In `open`, legacy identity
 commands run as the anonymous installation even if a credential is present.
 The shared operations reject credentials in that mode.
@@ -1523,8 +1553,9 @@ upgrade again.
 
 Schema step 53 introduced `operation_idempotency`. The operations runner
 uses it for keyed writes including `knowledge.create_thread`, `account.enroll`
-and `account.recover`. The legacy Knowledge write has its own
-records. Retry on the original surface with the original identity and key.
+and `account.recover`. Earlier Knowledge writes have their own
+records. A key from the earlier service cannot prevent a second write
+through a shared operation.
 
 - **The key file.** At each start the controller loads, or on first start
   creates, `state.sqlite3.operation-key` beside the database: 32 random bytes,

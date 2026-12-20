@@ -1581,7 +1581,7 @@ the listener boundary itself. Both cases leave the delivery callback unused.
 `OperationRunner.mutationRelease` releases a mutation inside admission. The HTTP
 adapter (API and unix) calls it with the direct shape and the MCP adapter with
 the buffered shape. Mounted mutations cover
-[`knowledge.create_thread`](#knowledge-thread-write-d2b-2), accounts,
+[Knowledge content](#knowledge-content-and-approvals-d3-2a), accounts,
 roles, agent tokens and provider credentials. `run()` still returns a mutation's
 value or error without writing anything; it reads `signal` and
 `idempotencyKey` once, before planning, and uses that one snapshot throughout. An error can disclose project state
@@ -2013,11 +2013,10 @@ page at the same cursor. A targeted read must return the requested project ID.
 (`src/server/modules/operations/knowledge-writes.ts`, dispositions section 3.8,
 row 7.23). Bootstrap builds it over three ports: the store's thread writer
 (`SqliteStateStore.knowledgeThreadWriter()`), a total change notification and
-an ID generator (`randomUUID`). It imports nothing from the Knowledge module and
-shares no code with the legacy `create_thread`. Both paths write the same thread
-and history tables. They do not share idempotency: this path never reads or
-writes `knowledge_idempotency`, so a retry must use the same surface family and
-principal as the first attempt.
+an ID generator (`randomUUID`). It imports nothing from the Knowledge module.
+The thread and history tables retain old entries. The operation never reads
+or writes `knowledge_idempotency`. Reconcile any uncertain legacy write
+before switching clients.
 
 | Field | Value |
 | --- | --- |
@@ -2112,8 +2111,8 @@ validates only its own framing:
   fields (a duplicate is `invalid_request`), passed to the runner for every
   kind, so a key on a read answers `idempotency_not_supported`. The body
   ceiling is chosen from the validated raw path before the body is read:
-  262,144 bytes for `knowledge.create_thread` on API and unix, the existing
-  ceilings (65,536 on API, 16,384 on unix) for every other operation. The
+  262,144 bytes for Knowledge content writes on API and unix, with default
+  ceilings of 65,536 on API and 16,384 on unix. The
   worker listener answers `operation_not_found`.
 - MCP: the tool `knowledge_create_thread` with the reserved top-level argument
   `idempotencyKey`, advertised as an optional string. The adapter removes that
@@ -2246,12 +2245,12 @@ these rows over the real store and its content tables:
 
 ### Knowledge content and approvals (D3-2a)
 
-This step prepares the content definitions in isolation. Until the
-[client switch](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries),
-`knowledge.create_thread` remains the only mounted Knowledge operation.
+D3-2a prepared the content definitions in isolation. The D3-2b
+[client switch](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries)
+registers them alongside [thread creation](#knowledge-thread-write-d2b-2).
 The [dispositions](authorization-operation-dispositions.md#38-knowledge)
-specify the grants for each operation. The new definitions cover the
-following suffixes under `knowledge.`.
+specify the grants for each operation. The table lists the additional
+suffixes under `knowledge.`.
 
 | Group | Reads | Retained mutations |
 | --- | --- | --- |
@@ -2289,8 +2288,8 @@ Writing to one gives `conflict` / `project_archived`.
 The new `knowledge.task_state` result carries `replyThreadIds` as a list
 of `{ replyId, threadId }` pairs. Each cited reply with a known parent
 appears once, up to 60 distinct sources. Imported reply IDs such as
-`__proto__` and `toJSON` travel as string values. The existing dashboard
-still receives a map from the legacy service until the client switch.
+`__proto__` and `toJSON` travel as string values. Both dashboards use
+this list to navigate from a citation to its discussion.
 
 On `knowledge.history`, `previousJson` is the original stored string or
 `null`. JSON escaping of a legacy memory and its repository citations can
@@ -2342,8 +2341,7 @@ document. Decode it once to recover the stored ID. The same rule covers
 supersession history. Generated links encode parentheses in record IDs
 so that a closing parenthesis cannot end a link early. A memory link
 must identify the record displayed beside it, including in supersession
-history. The JSON export keeps the original IDs. Both the existing
-Knowledge service and the new operations use this export format.
+history. The JSON export keeps the original IDs.
 
 ### Account administration (D3-1a)
 
@@ -3388,10 +3386,6 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   and D2b-1 defines no delivery for them. The first consumer that needs either
   must define that delivery, apply the pre-effect policy at the admitted
   `commit()` recheck of an idle declared effect, and extend the tests.
-- **Legacy `create_thread`.** The legacy HTTP, MCP and CLI thread writes and
-  their `knowledge_idempotency` records remain until the Knowledge family step
-  removes them; until then a retry must use the surface family and principal of
-  its first attempt.
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
   closure over a request.
@@ -3432,7 +3426,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   `buildOperationsRuntime` composes those adapters, one clock, the store's own
   admission, a fresh grants factory, disposal diagnostics and a registry pinned
   to `session.describe`, the three [project reads](#project-reads-d2a),
-  [`knowledge.create_thread`](#knowledge-thread-write-d2b-2) and
+  [thread creation](#knowledge-thread-write-d2b-2),
+  [Knowledge content](#knowledge-content-and-approvals-d3-2a) and
   [account administration](#account-administration-d3-1a), exposed through a frozen read-only view with bound read
   methods and no registration method. Its explicit active mode fixes both
   installation verification and each served listener boundary. Unknown modes, including
@@ -3504,7 +3499,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   Capacity is retained through response completion and work settlement. Close
   fences and aborts requests synchronously and drains before storage release.
   Body ceilings are 65536 bytes on API and 16384 on unix (262144 on both for
-  `knowledge.create_thread`); the response ceiling
+  Knowledge content writes); the response ceiling
   is 262144 bytes. The total deadline is 10000 ms, including body and admission.
   The error envelope is `{ error: { category, status, reason, retry, effect } }`,
   with HTTP status taken from the public error and `Retry-After: 1` when its

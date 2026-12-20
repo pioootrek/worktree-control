@@ -487,8 +487,12 @@ the original `requiredPrincipals` list omits them. The list retains its
 original meaning across formats, and the database transaction rechecks its
 entries. Both export and import reject a task-state writer ID with leading
 or trailing whitespace because reading that state would change the ID.
-Import creates no accounts or credentials. A memory
-approval or an approval event attributed to the reserved author is invalid.
+Import creates no accounts or credentials. Format 2 can carry a local
+operator's memory approval. Its history must identify the same project,
+memory, revision, author and approval time in one unambiguous event.
+The method must be `local_socket` or `local_lock`. Later edits and
+supersession can leave an earlier approval in history. A local approval
+records attribution and cannot establish owner consent.
 Only `owner_session` and `installation_token` remain eligible methods for
 owner consent. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
 
