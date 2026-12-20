@@ -13,9 +13,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, KnowledgeService, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
+import { knowledgeContent } from "./fixtures/knowledge-content-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { KnowledgeQueries, replyReadSql } from "./knowledge-queries";
@@ -633,14 +634,15 @@ describe("K6b Hub import execution",()=>{
     expect(hits.items).toHaveLength(2);expect(hits.nextOffset).toBe(2);
     expect(hits.items.every(item=>item.reading?.kind==="imported-note")).toBe(true);
     expect(f.store.searchKnowledge("reading",10,0,{query:"Actual summary"}).items[0]).toMatchObject({id:metadata.id,reading:metadata.reading});
-    const service=new KnowledgeService(f.store,f.identity,()=>NOW,()=>"native-json");
-    const native=service.execute({operation:"create_memory",input:{projectId:"reading",title:"Native",body:'{"summary":"Native JSON"}',category:"note",tags:[],legacyId:"NOTE-native",sources:metadata.sources,idempotencyKey:"native"}},f.installation) as {value:{id:string}};
+    // The installation that ran the import writes and approves, as the runner would hand it to the domain.
+    const content=knowledgeContent(f.store,{author:{principalId:f.installation.principalId,authenticationMethod:"installation_token"},clock:()=>NOW,id:()=>"native-json"});
+    const native=content.run<{value:{id:string}}>("create_memory",{projectId:"reading",title:"Native",body:'{"summary":"Native JSON"}',category:"note",tags:[],legacyId:"NOTE-native",sources:metadata.sources});
     expect(f.store.getMemory("reading",native.value.id)?.reading).toBeUndefined();
-    const changed=service.execute({operation:"update_memory",input:{projectId:"reading",memoryId:metadata.id,expectedRevision:metadata.revision,title:metadata.title,body:"Locally revised",category:metadata.category,tags:metadata.tags,legacyId:metadata.legacyId,sources:metadata.sources,idempotencyKey:"changed"}},f.installation) as {value:{reading?:unknown}};
+    const changed=content.run<{value:{reading?:unknown}}>("update_memory",{projectId:"reading",memoryId:metadata.id,expectedRevision:metadata.revision,title:metadata.title,body:"Locally revised",category:metadata.category,tags:metadata.tags,legacyId:metadata.legacyId,sources:metadata.sources});
     expect(changed.value.reading).toBeUndefined();
     expect(f.store.getMemory("reading",metadata.id)?.reading).toBeUndefined();
     expect(JSON.parse(f.store.listHistory("reading","memory",metadata.id,10,0).items[0]!.previousJson!)).not.toHaveProperty("reading");
-    const approved=service.execute({operation:"approve_memory",input:{projectId:"reading",memoryId:text.id,expectedRevision:text.revision,idempotencyKey:"approved"}},f.installation) as {value:{reading?:unknown}};
+    const approved=content.run<{value:{reading?:unknown}}>("approve_memory",{projectId:"reading",memoryId:text.id,expectedRevision:text.revision});
     expect(approved.value.reading).toBeUndefined();
     expect(f.store.getMemory("reading",text.id)?.reading?.bodyFormat).toBe("text");
     const snapshot=f.store.exportKnowledgeProject("reading")!;
