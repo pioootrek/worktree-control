@@ -557,6 +557,12 @@ again. If the memory panel still offers a retry, it sends the original
 request with the same idempotency key. A failure to open a session before
 the dashboard sent the write leaves the record unchanged.
 
+If the browser runs out of session storage, the editor still lets you
+save. Copy your latest edits before closing the editor or reloading the
+tab. A recovered draft can contain an earlier version of your text.
+If you see a retry conflict, check the saved record and its history
+before submitting another change.
+
 In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
 Save your work before signing out, following a new sign-in link or switching
