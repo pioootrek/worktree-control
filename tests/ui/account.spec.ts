@@ -9,7 +9,7 @@ import {
 } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
-import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
+import { COORDINATION_HEADER, COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
@@ -420,23 +420,37 @@ const KNOWLEDGE_READS = [
   ...["tasks", "task", "threads", "thread", "replies", "relations", "task_state", "task_context", "search", "memory", "history"].map(knowledgePath),
 ];
 
-// A refresh sends the identity (`session.describe`, unbound) and the content reads together; it never asks the auth
-// route, so either read's 401 alone ends the session while `get-session` is held and not sent.
+/** A read of the account's Knowledge session: the identity, discovery, a project header or any Knowledge content read. */
+const isSessionRead = (path: string) => path === DESCRIBE_READ || path === LIST_READ || path === STATUS_READ || path.startsWith("/api/operations/knowledge.");
+
+// A refresh sends the identity (`session.describe`, unbound) and then the content reads, one at a time in the order it
+// called them; it never asks the auth route. The 401 of either read alone ends the session while `get-session` is held
+// and not sent: the reads called before it were answered as the server answers them, and none called after it is sent.
 for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
   test(`Knowledge refresh 401 from ${source} clears the account view and permits sign-in`, async ({ page }) => {
     const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
     try {
       await expectLinkedTask(page);
       const reads = (path: string) => fixture.requests.filter(request => request.path === path).length;
-      const refreshReads = [DESCRIBE_READ, knowledgePath("tasks")];
-      const before = refreshReads.map(reads);
+      const before = reads(source);
       const sessionProbes = reads("/api/auth/get-session");
+      const clicked = fixture.requests.length;
       fixture.holds.add("/api/auth/get-session");
-      for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
+      fixture.holds.add(source);
       await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
-      // The identity and the task list are both in flight before either is answered.
-      for (const [index, path] of refreshReads.entries()) await expect.poll(() => reads(path)).toBeGreaterThan(before[index]!);
+      // Only the refused read is held. For the task list the identity and the listing it waited behind were answered.
+      await expect.poll(() => reads(source)).toBe(before + 1);
+      const refreshed = fixture.requests.slice(clicked).map(request => request.path).filter(isSessionRead);
+      expect(refreshed.filter(path => path === source)).toHaveLength(1);
+      if (source !== DESCRIBE_READ) {
+        expect(refreshed.indexOf(DESCRIBE_READ)).toBeGreaterThanOrEqual(0);
+        expect(refreshed.indexOf(LIST_READ)).toBeGreaterThan(refreshed.indexOf(DESCRIBE_READ));
+        expect(refreshed.indexOf(source)).toBeGreaterThan(refreshed.indexOf(LIST_READ));
+      }
+      // Anything sent from here on is held and counted: the refused read is the only one answered under the ended session.
+      for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
       fixture.session = null;
+      const answered = fixture.requests.length;
       const [expired] = await Promise.all([
         page.waitForResponse(response => answeredAt(response, source, 401)),
         fixture.releaseHeld(source, unauthenticatedRead),
@@ -444,6 +458,8 @@ for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
       expect(await expired.json()).toEqual(unauthenticatedRead.json);
       await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
       expect(reads("/api/auth/get-session")).toBe(sessionProbes);
+      // The reads the refresh called after the refused one were never sent: the lost login ended them, without a retry.
+      expect(fixture.requests.slice(answered).filter(request => isSessionRead(request.path))).toEqual([]);
       await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
       await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
       await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
@@ -605,7 +621,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     await expect(alerts).toHaveCount(1);
     await expect(alerts).toHaveText(en("knowledge.loadFailed"));
     await expect(help).toHaveCount(0);
-    // The refresh sent the identity and the listing together, each once.
+    // The refresh sent the identity and then the listing, each once.
     await expect.poll(() => [identityReads(), listReads()]).toEqual([identities + 1, lists + 1]);
     await knowledgeTab("knowledge.memory").click();
     await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
@@ -662,6 +678,75 @@ for (const failing of ["session.describe", "project.list"] as const) {
   });
 }
 
+// The controller admits one read of a coordination session at a time and refuses a concurrent one as
+// `busy`/`admission_refused`: a refresh after a first role grant that sent the bound listing beside the unbound
+// identity lost the listing. The view therefore sends its reads one at a time in the order it called them. Each is held
+// here until it is answered, as the fixture answers it, and nothing else is sent while it is out.
+test("the manual refresh after a first role grant sends one Knowledge read at a time and then shows the granted project", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
+  const workspace = page.locator("[data-knowledge-workspace]");
+  const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
+  const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
+  try {
+    await expect(help).toHaveCount(1);
+    const live = fixture.coordination.sessions.filter(session => session.state === "live");
+    expect(live).toHaveLength(1);
+    const secret = live[0]!.secret;
+    fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
+
+    // What the page sent and received, in the order Chromium reported it, with the binding each read presented.
+    const events: string[] = [];
+    const presented: Array<{ path: string; session: string | null }> = [];
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (!isSessionRead(path)) return;
+      events.push(`sent ${path}`);
+      presented.push({ path, session: request.headers()[COORDINATION_HEADER] ?? null });
+    });
+    page.on("response", response => {
+      const path = new URL(response.url()).pathname;
+      if (isSessionRead(path)) events.push(`answered ${path}`);
+    });
+    const start = fixture.requests.length;
+    const sent = () => fixture.requests.slice(start).filter(request => isSessionRead(request.path));
+    for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
+    await refresh.click();
+
+    // The identity, the listing, then the granted project's backlog and header, as the view called them.
+    const expected = [DESCRIBE_READ, LIST_READ, knowledgePath("tasks"), STATUS_READ];
+    for (const [step, path] of expected.entries()) {
+      await expect.poll(() => sent().map(request => request.path)).toEqual(expected.slice(0, step + 1));
+      const body = (sent()[step]!.body ?? {}) as Record<string, unknown>;
+      const answer = path === knowledgePath("tasks")
+        ? accountKnowledge(fixture.knowledgeCalls.at(-1)!)
+        : answerProjectRead(fixture.projects, "acct-1", path.slice("/api/operations/".length), body, fixture.freshLogin)!;
+      await fixture.releaseHeld(path, { status: answer.status ?? 200, json: answer.json });
+    }
+
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(linkedProject.id);
+    await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
+    await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
+    await expect(workspace.getByRole("alert")).toHaveCount(0);
+    await expect(help).toHaveCount(0);
+    // Each read was answered before the next was sent, and none was repeated.
+    expect(sent().map(request => request.path)).toEqual(expected);
+    expect(events).toEqual(expected.flatMap(path => [`sent ${path}`, `answered ${path}`]));
+    // The identity is read unbound; the listing, the backlog and the header present the tab's original binding.
+    expect(presented).toEqual(expected.map(path => ({ path, session: path === DESCRIBE_READ ? null : secret })));
+    expect(fixture.knowledgeCalls.at(-1)).toMatchObject({ operation: "tasks", input: { projectId: linkedProject.id, offset: 0 }, authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
+    expect(fixture.projectCalls.filter(call => call.operation === "project.status").map(call => call.body.projectId)).toEqual([linkedProject.id]);
+    expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
+    await expectOnlyTabBinding(page, fixture);
+    expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
+    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.holds.clear();
+    await fixture.releaseHeld();
+  }
+});
+
 const linkedMemory ={ id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], legacyId: null, sources: [], supersededBy: null, approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
 const memorySearch = knowledgeSourceHref(linkedProject.id, { kind: "memory", id: linkedMemory.id, revision: 1 });
 const independentOperations = ["task_context", "export_context", "search", "memory", "history", "task_state", "archive_memory"] as const;
@@ -676,8 +761,12 @@ function independentKnowledge(call: KnowledgeCall): KnowledgeAnswer {
   return accountKnowledge(call);
 }
 
+/**
+ * Holds every other read once `operation` is held in flight. The session sends its reads one at a time in the order
+ * called, so whatever the trigger called before `operation` was answered already, and anything called after it waits
+ * behind it: what the test releases to `operation` is then the only answer the page receives.
+ */
 function holdOtherKnowledge(fixture: AccountFixture, operation: IndependentOperation) {
-  fixture.holds.add("/api/auth/get-session");
   for (const path of [DESCRIBE_READ, LIST_READ, STATUS_READ]) fixture.holds.add(path);
   for (const other of ["tasks", "task", "threads", "thread", "replies", "relations", ...independentOperations]) {
     if (other !== operation) fixture.holds.add(knowledgePath(other));
@@ -711,15 +800,19 @@ for (const operation of independentOperations) for (const status of [401, 403]) 
     try {
       await expect(page.getByRole("heading", { name: memory ? linkedMemory.title : linkedTask.title, exact: true })).toBeVisible();
       if (operation === "task_state") await expect(page.getByText("The current state could not be loaded.")).toBeVisible();
-      holdOtherKnowledge(fixture, operation);
+      fixture.holds.add("/api/auth/get-session");
+      fixture.holds.add(knowledgePath(operation));
       stateUnavailable = false;
       denied = true;
-      // The cookie session itself ends for a 401: the fixture refuses the call before the Knowledge answer.
-      if (status === 401) fixture.session = null;
       const before = knowledgeCalls(fixture, operation).length;
+      await triggerIndependentKnowledge(page, operation);
+      await expect.poll(() => knowledgeCalls(fixture, operation).length).toBe(before + 1);
+      holdOtherKnowledge(fixture, operation);
+      // The cookie session itself ends for a 401, and the answer is the fixture's refusal of the ended cookie.
+      if (status === 401) fixture.session = null;
       await Promise.all([
         page.waitForResponse(response => answeredAt(response, knowledgePath(operation), status)),
-        triggerIndependentKnowledge(page, operation),
+        fixture.releaseHeld(knowledgePath(operation), status === 401 ? unauthenticatedRead : knowledgeRefusal(operation, "forbidden", 403, "permission_denied", "none")),
       ]);
       // No finished(): a 401 unmounts Knowledge and aborts the body read, and an aborted response never resolves finished().
       if (status === 401) {
@@ -770,6 +863,7 @@ for (const operation of ["task_context", "export_context"] as const) {
       await page.getByLabel("Email address").fill("user@example.com");
       await page.getByLabel("Password", { exact: true }).fill("fixture-password");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      // The new session's reads do not wait behind the ended session's read, which the fixture still holds unanswered.
       await expectLinkedTask(page);
       // task_context is cancelled on unmount; export_context has no AbortSignal and really arrives late, on an ended tab handle.
       const late = operation === "export_context" ? page.waitForResponse(response => answeredAt(response, knowledgePath(operation), 401)) : null;
