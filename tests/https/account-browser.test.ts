@@ -194,6 +194,14 @@ async function onProjects(page: Page, timeout?: number): Promise<void> {
   await pwExpect(page.getByRole("tab", { name: "Projects" })).toHaveAttribute("aria-selected", "true", { timeout });
   await pwExpect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }
+/**
+ * The Projects view this visit mounted has shown its empty list. It shows that only after its own first list answered
+ * successfully, and that list follows the tab binding's open and confirmation, so none of them is still in flight to
+ * contend with a read the test sends next.
+ */
+async function listsNoProject(page: Page, timeout?: number): Promise<void> {
+  await pwExpect(page.getByText("No project is available to this account.", { exact: true })).toBeVisible({ timeout });
+}
 
 interface PageAnswer { status: number; body: unknown }
 /**
@@ -399,19 +407,90 @@ const presentHeld = (page: Page, id: ReadId, input: object, tamper = false) => p
   return { status: response.status, category: error?.category ?? null, reason: error?.reason ?? null };
 }, { target: `${OPERATIONS}${id}`, payload: input, change: tamper });
 
+/** Where each document keeps its copies of the dashboard's project read answers (`observeGuiReads`). */
+const GUI_READ_OBSERVER = "__guiReadObserver";
+interface ObservedEntry { seq: number; path: string; input: string | null; status: number | null; text: string | null; failed: boolean; done: Promise<void> }
+interface GuiReadObserver { document: string; seq: number; entries: ObservedEntry[] }
+interface ObserverMark { document: string; seq: number }
+/**
+ * Before the dashboard's own scripts, every document of `target` copies the answer of each project read it sends
+ * (`BOUND_READS`, POST only) with `Response.clone()`. The page still gets the very promise and response `fetch`
+ * returned, and no request is added or changed. The dashboard reads every answer as a stream, and Playwright asks
+ * Chromium for a body (`Network.getResponseBody`) only after the request settles, when Chromium may no longer hold it
+ * ("No data found for resource with given identifier"); the copy does not depend on that. Each copy keeps the request
+ * body (never a header, so no credential), the status and the answer text; a document keeps its newest 64.
+ */
+async function observeGuiReads(target: Page | BrowserContext): Promise<void> {
+  await target.addInitScript(({ key, paths, keep }) => {
+    const original = window.fetch;
+    const observer: GuiReadObserver = { document: `${performance.timeOrigin}:${Math.random()}`, seq: 0, entries: [] };
+    (window as unknown as Record<string, unknown>)[key] = observer;
+    window.fetch = function (this: unknown, ...args: [RequestInfo | URL, RequestInit?]): Promise<Response> {
+      const answer = Reflect.apply(original, this, args) as Promise<Response>;
+      try {
+        const [input, init] = args;
+        // The page's own Request; this file's `Request` is Playwright's type.
+        const request = input instanceof globalThis.Request ? input : null;
+        const url = new URL(request ? request.url : String(input), location.href);
+        if ((init?.method ?? request?.method ?? "GET").toUpperCase() === "POST" && url.origin === location.origin && paths.includes(url.pathname)) {
+          const entry: ObservedEntry = { seq: ++observer.seq, path: url.pathname, input: typeof init?.body === "string" ? init.body : null,
+            status: null, text: null, failed: false, done: Promise.resolve() };
+          // Registered before the page's own continuation, so the clone is taken before the page reads the body.
+          entry.done = answer.then(response => { entry.status = response.status; return response.clone().text(); })
+            .then(text => { entry.text = text; }, () => { entry.failed = true; });
+          observer.entries.push(entry);
+          if (observer.entries.length > keep) observer.entries.shift();
+        }
+      } catch { /* The observer never changes what the page sees. */ }
+      return answer;
+    };
+  }, { key: GUI_READ_OBSERVER, paths: [...BOUND_READS], keep: 64 });
+}
+/** The current document and how many project reads it has sent, or null before the observer runs. */
+const observerMark = (page: Page): Promise<ObserverMark | null> => page.evaluate(key => {
+  const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
+  return observer ? { document: observer.document, seq: observer.seq } : null;
+}, GUI_READ_OBSERVER);
+/**
+ * The page's copy of the first `path` read its current document sent after `mark` (in a document that started after
+ * the mark, its first), once that copy is complete.
+ */
+const observedRead = (page: Page, path: string, mark: ObserverMark | null) => page.evaluate(async ({ key, target, after }) => {
+  const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
+  if (!observer) return null;
+  const since = after !== null && after.document === observer.document ? after.seq : 0;
+  const entry = observer.entries.find(candidate => candidate.path === target && candidate.seq > since);
+  if (!entry) return null;
+  await entry.done;
+  return { input: entry.input, status: entry.status, text: entry.text, failed: entry.failed };
+}, { key: GUI_READ_OBSERVER, target: path, after: mark });
+/** Every project read the page's current document has sent so far is complete. */
+const guiReadsSettled = (page: Page) => page.evaluate(async key => {
+  const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
+  await Promise.all((observer?.entries ?? []).map(entry => entry.done));
+}, GUI_READ_OBSERVER);
+
 interface GuiRead { status: number; body: unknown; origin: string | null; referer: string | null; session: Presentation }
 /**
  * The first request the dashboard itself sends for each operation after the action starts, with its answer, the
  * request's own Origin and Referer as the browser sent them and its coordination presentation, reduced to a binding at
- * once. No other header is read, so no credential is captured.
+ * once. No other header is read, so no credential is captured. The answer is the page's own copy of that request's
+ * answer (`observeGuiReads`, which `page` must carry), and its input and status must be the request's.
  */
 async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promise<unknown>): Promise<GuiRead[]> {
+  const mark = await observerMark(page);
   const waits = ids.map(id => page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === `/api/operations/${id}`, { timeout: 20_000 }));
   const requests = (await Promise.all([action(), ...waits])).slice(1) as Request[];
   return Promise.all(requests.map(async (request, index) => {
     const response = await request.response();
     if (!response) throw new Error(`The dashboard's ${ids[index]} request had no response.`);
-    return { status: response.status(), body: await response.json(), origin: await request.headerValue("origin"), referer: await request.headerValue("referer"),
+    await response.finished();
+    const failure = request.failure();
+    if (failure) throw new Error(`The dashboard's ${ids[index]} request failed after its answer began: ${failure.errorText}`);
+    const observed = await observedRead(page, new URL(request.url()).pathname, mark);
+    if (!observed || observed.failed || observed.text === null) throw new Error(`The page kept no complete copy of the dashboard's ${ids[index]} answer.`);
+    expect([observed.input, observed.status], `the page's copy is of the dashboard's ${ids[index]} request`).toEqual([request.postData(), response.status()]);
+    return { status: response.status(), body: JSON.parse(observed.text) as unknown, origin: await request.headerValue("origin"), referer: await request.headerValue("referer"),
       session: presentationOf(await request.headerValue(COORDINATION_HEADER)) };
   }));
 }
@@ -633,6 +712,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       const page = await context.newPage();
       const sent = recordRequests(context);
       await noteInheritedEntry(context);
+      await observeGuiReads(context);
       const seen = recordRuntimeRequests(page);
       // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
       let direct = 0;
@@ -873,6 +953,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     const status = () => operation(page, "project.status", { projectId: runtimeProjectId, compact: false });
     const worktrees = () => operation(page, "project.worktrees", { projectId: runtimeProjectId });
     try {
+      await observeGuiReads(page);
       await page.goto(publicOrigin);
       // Before any grant the legacy reader membership shows nothing.
       const before = await guiRead(page, "project.list", () => signIn(page, readerEmail, readerPassword));
@@ -951,6 +1032,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toHaveCount(0);
       await pwExpect(page.getByRole("button", { name: "Load worktrees" })).toHaveCount(0);
       await pwExpect(page.getByText(alternate)).toHaveCount(0);
+      // A status refusal seen while that list ran asks for one more list; the direct reads below wait for it.
+      await guiReadsSettled(page);
       // No stale read survives: the same cookie is refused exactly as for a project that does not exist.
       expect(await status()).toMatchObject({ status: 404, body: NOT_FOUND });
       expect(await worktrees()).toMatchObject({ status: 404, body: NOT_FOUND });
@@ -1005,6 +1088,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true");
       await page.getByRole("tab", { name: "Projects" }).click();
       await onProjects(page);
+      await listsNoProject(page);
       // Neither the legacy runtime operator membership nor the Knowledge membership is a project role: no project,
       // no configuration panel.
       await seesNoProject(page, operatorId);
@@ -1032,6 +1116,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true", { timeout: 20_000 });
       await page.getByRole("tab", { name: "Projects" }).click();
       await onProjects(page, 20_000);
+      // The CLI below shares the controller with the dashboard's first list of this visit.
+      await listsNoProject(page);
       await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 
       // Recovery replaces the password and revokes every subject session immediately.
@@ -1057,6 +1143,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await fillFreshTotp(page, secret!);
       await page.getByRole("button", { name: "Verify" }).click();
       await onProjects(page);
+      await listsNoProject(page);
       expect(await operation(page, "session.describe")).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, projects: [] } });
     } finally {
       await page.close();
