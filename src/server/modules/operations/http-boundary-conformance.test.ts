@@ -32,6 +32,7 @@ import { createControllerServer } from "@/server/http-server";
 import { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
@@ -2750,6 +2751,349 @@ describe("D1c-2 mixed legacy and operations MCP budget", () => {
     const legacyUnknown = await initializeOn(f, "/mcp", "unrecognized", false);
     expect(legacyUnknown.status).toBe(401); expect(legacyUnknown.headers["mcp-session-id"]).toBeUndefined();
     await callWithBinding(f, opened[0].handle, c);
+  });
+});
+
+/**
+ * D1c-3 shared MCP capacity diagnostics through the same real composition as
+ * the D1c-2 cases: `mcp.coordination` of the mounted server's snapshot, read
+ * through the operations runtime's `coordinationDiagnostics()`. Every count
+ * is checked against a real decision of the budget at a real initialize on
+ * either endpoint, and, once nothing is held, against the stored live rows
+ * and the legacy governor. The limiter is refilled only by the manual
+ * runtime clock, never while a request is in flight; nothing sleeps.
+ */
+type Coordination = McpCoordinationDiagnostics;
+/** The snapshot's shared budget; fails unless it was read, and checks the slot identity of every reading. */
+async function coordination(f: McpFixture): Promise<Coordination> {
+  const read = (await f.mcp.diagnosticsSnapshot()).coordination;
+  if (!read) throw new Error(`coordination diagnostics were ${read === null ? "unavailable" : "absent"}`);
+  expect(read.slots).toBe(read.legacy + read.pending + read.live + read.draining);
+  expect(read.largestOwnerSlots).toBeLessThanOrEqual(read.slots);
+  expect(read.unused).toBeLessThanOrEqual(read.live);
+  return read;
+}
+const slotsOf = ({ slots, largestOwnerSlots, legacy, pending, live, unused, draining }: Coordination) => ({ slots, largestOwnerSlots, legacy, pending, live, unused, draining });
+/** A reading without the fields real elapsed time moves: the instant and the age of the oldest unused binding. */
+const stable = ({ observedAt: _instant, oldestUnusedSeconds: _age, ...rest }: Coordination) => rest;
+/**
+ * Every stored machine credential read (the revocation question reads them
+ * through one cached reader per budget, so a spy on the store's factory would
+ * see none): the reader's own prototype method.
+ */
+const credentialReads = (f: Pick<Fixture, "store">) =>
+  vi.spyOn(Object.getPrototypeOf(f.store.machineCredentialReader()) as { credential(id: string): unknown }, "credential");
+const attemptsSince = (from: Coordination, to: Coordination) => ({
+  admitted: to.attempts.admitted - from.attempts.admitted, rateRefused: to.attempts.rateRefused - from.attempts.rateRefused,
+  ownerRefused: to.attempts.ownerRefused - from.attempts.ownerRefused, globalRefused: to.attempts.globalRefused - from.attempts.globalRefused,
+});
+/** With nothing held: the read equals the stored live rows and the legacy governor's admitted sessions. */
+async function converged(f: McpFixture): Promise<Coordination> {
+  const read = await coordination(f), live = Object.values(await liveBindings(f)).reduce((sum, n) => sum + n, 0);
+  expect({ live: read.live, legacy: read.legacy, pending: read.pending, draining: read.draining }).toEqual({ live, legacy: await legacyAdmitted(f), pending: 0, draining: 0 });
+  return read;
+}
+
+type Contender = { path: "/mcp" | "/mcp/operations"; secret: string };
+/**
+ * Every contender's initialize at once, after one full refill of every
+ * bucket; the clock then stays still until all of them answered. Which one
+ * reaches core admission first is not assumed.
+ */
+async function raceForLastPlace(f: McpFixture, contenders: Contender[]) {
+  f.clock.offset += 8 * RATE_STEP_MS;
+  const replies = await Promise.all(contenders.map(contender => initializeOn(f, contender.path, contender.secret, false)));
+  return contenders.map((contender, i) => ({ ...contender, reply: replies[i] }));
+}
+/** Exactly one contender won, on either path; every other has its path's refusal at `scope`. Never prints a handle. */
+function oneWinner(results: Awaited<ReturnType<typeof raceForLastPlace>>, scope: "credential" | "global") {
+  const winners = results.filter(result => result.reply.status === 200);
+  if (winners.length !== 1) throw new Error(`expected one winner, got ${winners.length}: ${results.map(result => `${result.path} ${result.reply.status}`).join(", ")}`);
+  for (const result of results) {
+    if (result === winners[0]) {
+      const id = result.reply.headers["mcp-session-id"];
+      expect(typeof id === "string" && (result.path === "/mcp" || SESSION_SECRET.test(id))).toBe(true);
+    } else if (result.path === "/mcp") expectLegacyRefused(result.reply, scope);
+    else expectBindingRefused(result.reply, "coordination_capacity");
+  }
+  return winners[0];
+}
+
+/**
+ * Holds the first `coordination.open` mutation release before it runs: its
+ * initialize was admitted at mint and its durable row is not created yet.
+ */
+function holdOpenCreate(f: Fixture) {
+  if (!f.built.supported) throw new Error("supported fixture");
+  const runner = f.built.runner, real = runner.mutationRelease.bind(runner), entered = pause(), release = pause();
+  let holding = true;
+  vi.spyOn(runner, "mutationRelease").mockImplementation(async (operation, context, raw, options) => {
+    if (holding && operation.id === "coordination.open") { holding = false; entered.done(); await release.promise; }
+    return real(operation, context, raw, options);
+  });
+  return { entered: entered.promise, release: release.done };
+}
+/**
+ * Defers the budget release of the first successful lease of `kind`: the
+ * adapter's call after the request's real settlement is `requested`;
+ * `release` hands it to the real lease and resolves once it ran.
+ */
+function holdLeaseRelease(f: Fixture, kind: "open" | "active" | "close") {
+  const real = f.runtime.mint, requested = pause(), gate = pause(), released = pause();
+  let holding = true;
+  vi.spyOn(f.runtime, "mint").mockImplementation(async (...args: Parameters<Fixture["runtime"]["mint"]>) => {
+    const minted = await real(...args);
+    if (!holding || !minted.ok || !minted.coordination || args[4]?.kind !== kind) return minted;
+    holding = false;
+    const lease = minted.coordination;
+    return { ok: true as const, context: minted.context, coordination: Object.freeze({
+      sessionId: lease.sessionId, generation: lease.generation, operatorBinding: lease.operatorBinding,
+      activity: (signal?: AbortSignal) => lease.activity(signal),
+      release: () => { requested.done(); void gate.promise.then(() => { lease.release(); released.done(); }); },
+    }) };
+  });
+  return { requested: requested.promise, release: () => { gate.done(); return released.promise; } };
+}
+/** A bound session_describe call on `handle` whose final release waits for `hold`, with the lease its mint took. */
+async function heldCall(f: McpFixture, leases: ReturnType<typeof traceLeases>, held: { handle: string; sessionId: string }, secret?: string) {
+  const hold = holdFinalRelease(f), from = leases.length;
+  const pending = f.driver.send({ headers: { ...mcpHeaders(secret), "Mcp-Session-Id": held.handle }, body: JSON.stringify(mcpCall) });
+  await hold.entered;
+  const lease = leases.slice(from).find(candidate => candidate.sessionId === held.sessionId && candidate.kind === "active");
+  if (!lease) { hold.release(); throw new Error("held call has no lease"); }
+  return { pending, lease, release: hold.release };
+}
+
+describe("D1c-3 shared MCP capacity diagnostics", () => {
+  it("one winner of the last owner place across both paths and two tokens, whichever reaches admission first; diagnostics before and after", async () => {
+    const f = await mcpFixture("better-auth", undefined, undefined, { sessionLimits: {} });
+    const a2 = await agentToken(f, "agent", true), b = await agentToken(f, "acct-b");
+    const template = await usedBinding(f, f.agent);
+    await seedBindings(f, template.sessionId, 29);
+    await legacySession(f, a2);
+    const before = await converged(f);
+    expect(slotsOf(before)).toEqual({ slots: 31, largestOwnerSlots: 31, legacy: 1, pending: 0, live: 30, unused: 0, draining: 0 });
+    expect(before).toMatchObject({ limit: 64, ownerLimit: 32, oldestUnusedSeconds: null });
+    const results = await raceForLastPlace(f, [
+      { path: "/mcp", secret: f.agent }, { path: "/mcp/operations", secret: f.agent },
+      { path: "/mcp", secret: a2 }, { path: "/mcp/operations", secret: a2 },
+    ]);
+    const winner = oneWinner(results, "credential"), legacyWon = winner.path === "/mcp";
+    const after = await converged(f);
+    expect(slotsOf(after)).toEqual({ slots: 32, largestOwnerSlots: 32, legacy: legacyWon ? 2 : 1, pending: 0, live: legacyWon ? 30 : 31, unused: legacyWon ? 0 : 1, draining: 0 });
+    expect(attemptsSince(before, after)).toEqual({ admitted: 1, rateRefused: 0, ownerRefused: 3, globalRefused: 0 });
+    // The shared budget refused, not the store's own bounds or the governor's per-credential limit.
+    expect(await storeAdmits(f, template.sessionId)).toBe(true);
+    expect((await f.mcp.diagnosticsSnapshot()).admission).toMatchObject({ largestCredentialSessions: legacyWon && winner.secret === a2 ? 2 : 1, perCredentialLimit: 32 });
+    // The place stays taken on both paths; another account still opens.
+    expectLegacyRefused(await initializeOn(f, "/mcp", f.agent, false), "credential");
+    expectBindingRefused(await initializeOn(f, "/mcp/operations", a2, false), "coordination_capacity");
+    await openBinding(f, b, false);
+    const control = await converged(f);
+    expect(slotsOf(control)).toMatchObject({ slots: 33, largestOwnerSlots: 32 });
+    expect(attemptsSince(after, control)).toEqual({ admitted: 1, rateRefused: 0, ownerRefused: 2, globalRefused: 0 });
+  });
+
+  it("one winner of the last pool place across both paths and two accounts with room; every further owner meets the global bound", async () => {
+    const f = await mcpFixture("better-auth", undefined, undefined, { sessionLimits: {} });
+    const b = await agentToken(f, "acct-b"), c = await agentToken(f, "acct-c"), d = await agentToken(f, "acct-d");
+    const full = await usedBinding(f, f.agent), near = await usedBinding(f, b);
+    await seedBindings(f, full.sessionId, 30); await seedBindings(f, near.sessionId, 29);
+    await legacySession(f, f.agent); await legacySession(f, b);
+    const before = await converged(f);
+    expect(slotsOf(before)).toEqual({ slots: 63, largestOwnerSlots: 32, legacy: 2, pending: 0, live: 61, unused: 0, draining: 0 });
+    const results = await raceForLastPlace(f, [
+      { path: "/mcp/operations", secret: c }, { path: "/mcp", secret: c },
+      { path: "/mcp/operations", secret: d }, { path: "/mcp", secret: d },
+    ]);
+    const winner = oneWinner(results, "global"), legacyWon = winner.path === "/mcp";
+    const after = await converged(f);
+    expect(slotsOf(after)).toEqual({ slots: 64, largestOwnerSlots: 32, legacy: legacyWon ? 3 : 2, pending: 0, live: legacyWon ? 61 : 62, unused: legacyWon ? 0 : 1, draining: 0 });
+    expect(attemptsSince(before, after)).toEqual({ admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 3 });
+    expect(await storeAdmits(f, near.sessionId)).toBe(true);
+    // An owner below its own bound meets the pool's on both paths.
+    expectLegacyRefused(await initializeOn(f, "/mcp", b, false), "global");
+    expectBindingRefused(await initializeOn(f, "/mcp/operations", b, false), "coordination_capacity");
+    const refused = await converged(f);
+    expect(slotsOf(refused)).toEqual(slotsOf(after));
+    expect(attemptsSince(after, refused)).toEqual({ admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 2 });
+  });
+
+  it("negative control: without the shared legacy admission all four contenders win the last owner place and the read counts no legacy session", async () => {
+    const base = await fixture("better-auth");
+    // One mutation: the legacy runtime no longer reaches the shared budget; the operations path keeps it.
+    expect(typeof (base.runtime as { legacyCoordination?: unknown }).legacyCoordination).toBe("function");
+    Reflect.deleteProperty(base.runtime, "legacyCoordination");
+    expect("legacyCoordination" in base.runtime).toBe(false);
+    const f = await mcpFixture("better-auth", undefined, base, { sessionLimits: {} });
+    const a2 = await agentToken(f, "agent", true), template = await usedBinding(f, f.agent);
+    await seedBindings(f, template.sessionId, 29);
+    await legacySession(f, a2);
+    const before = await coordination(f);
+    expect(slotsOf(before)).toEqual({ slots: 30, largestOwnerSlots: 30, legacy: 0, pending: 0, live: 30, unused: 0, draining: 0 });
+    const results = await raceForLastPlace(f, [
+      { path: "/mcp", secret: f.agent }, { path: "/mcp/operations", secret: f.agent },
+      { path: "/mcp", secret: a2 }, { path: "/mcp/operations", secret: a2 },
+    ]);
+    expect(() => oneWinner(results, "credential")).toThrow("expected one winner, got 4");
+    // 35 logical sessions for one account, of which the read sees only the bindings.
+    expect(await legacyAdmitted(f)).toBe(3);
+    expect(slotsOf(await coordination(f))).toEqual({ slots: 32, largestOwnerSlots: 32, legacy: 0, pending: 0, live: 32, unused: 2, draining: 0 });
+  });
+
+  it("an admitted initialize held before its durable create holds the last owner place once: replacements are refused while it is pending, creation moves it to live", async () => {
+    const f = await mcpFixture("better-auth", undefined, undefined, { sessionLimits: {} });
+    const a2 = await agentToken(f, "agent", true), template = await usedBinding(f, f.agent);
+    await seedBindings(f, template.sessionId, 29);
+    await legacySession(f, a2);
+    const before = await converged(f);
+    expect(slotsOf(before)).toEqual({ slots: 31, largestOwnerSlots: 31, legacy: 1, pending: 0, live: 30, unused: 0, draining: 0 });
+    const create = holdOpenCreate(f), lease = holdLeaseRelease(f, "open");
+    f.clock.offset += 8 * RATE_STEP_MS;
+    const opening = initializeOn(f, "/mcp/operations", a2, false);
+    let refused!: Coordination;
+    try {
+      await create.entered;
+      const held = await coordination(f);
+      // The reservation is the place; no durable row exists for it yet.
+      expect(slotsOf(held)).toEqual({ slots: 32, largestOwnerSlots: 32, legacy: 1, pending: 1, live: 30, unused: 0, draining: 0 });
+      expect(attemptsSince(before, held)).toEqual({ admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 0 });
+      expect(await liveBindings(f)).toEqual({ agent: 30 });
+      for (const secret of [f.agent, a2]) {
+        expectBindingRefused(await initializeOn(f, "/mcp/operations", secret, false), "coordination_capacity");
+        expectLegacyRefused(await initializeOn(f, "/mcp", secret, false), "credential");
+      }
+      refused = await coordination(f);
+      expect(slotsOf(refused)).toEqual(slotsOf(held));
+      expect(attemptsSince(held, refused)).toEqual({ admitted: 0, rateRefused: 0, ownerRefused: 4, globalRefused: 0 });
+      expect(await storeAdmits(f, template.sessionId)).toBe(true);
+      expect(await legacyAdmitted(f)).toBe(1);
+    } finally { create.release(); }
+    const opened = await opening;
+    expect(opened.status).toBe(200); expect(SESSION_SECRET.test(String(opened.headers["mcp-session-id"]))).toBe(true);
+    await lease.requested;
+    try {
+      // Created: the stored row and the ticket's pin of it are one place, and the reservation is gone.
+      const created = await coordination(f);
+      expect(slotsOf(created)).toEqual({ slots: 32, largestOwnerSlots: 32, legacy: 1, pending: 0, live: 31, unused: 1, draining: 0 });
+      expect(created.oldestUnusedSeconds).toEqual(expect.any(Number));
+      expect(created.oldestUnusedSeconds).toBeLessThan(created.firstUseSeconds);
+      // The create's recheck is no decision.
+      expect(created.attempts).toEqual(refused.attempts);
+      expect(await liveBindings(f)).toEqual({ agent: 31 });
+    } finally { await lease.release(); }
+    const settled = await converged(f);
+    expect(slotsOf(settled)).toEqual({ slots: 32, largestOwnerSlots: 32, legacy: 1, pending: 0, live: 31, unused: 1, draining: 0 });
+    expectBindingRefused(await initializeOn(f, "/mcp/operations", f.agent, false), "coordination_capacity");
+  });
+
+  it("a close during held accepted work keeps the binding's one place as draining until the work settles", async () => {
+    const f = await mcpFixture("token", undefined, undefined, { sessionLimits: {} }), leases = traceLeases(f);
+    const other = await usedBinding(f, f.installation), held = await usedBinding(f, f.installation);
+    await legacySession(f, f.agent);
+    const before = await converged(f);
+    // Token mode: one installation owner across both endpoints and every credential.
+    expect(slotsOf(before)).toEqual({ slots: 3, largestOwnerSlots: 3, legacy: 1, pending: 0, live: 2, unused: 0, draining: 0 });
+    const call = await heldCall(f, leases, held, f.installation);
+    try {
+      // The held call's pin of a live row adds no place.
+      expect(slotsOf(await coordination(f))).toEqual(slotsOf(before));
+      const closing = leases.length, closed = await bindingClose(f, held.handle, f.installation);
+      expect(closed.status).toBe(200);
+      await Promise.all(leases.slice(closing).map(lease => lease.released));
+      expect(await liveBindings(f)).toEqual({ installation: 1 });
+      expect(slotsOf(await coordination(f))).toEqual({ slots: 3, largestOwnerSlots: 3, legacy: 1, pending: 0, live: 1, unused: 0, draining: 1 });
+    } finally { call.release(); }
+    const answered = await call.pending.reply;
+    expect(answered.status).toBe(200); expect(mcpError(answered).reason).toBe("coordination_session_not_live");
+    await call.lease.released;
+    const settled = await converged(f);
+    expect(slotsOf(settled)).toEqual({ slots: 2, largestOwnerSlots: 2, legacy: 1, pending: 0, live: 1, unused: 0, draining: 0 });
+    await callWithBinding(f, other.handle, f.installation);
+  });
+
+  it("revocation alone changes no count; the next admission deletes the rows, held work keeps one draining place until settlement, then the counts converge", async () => {
+    const f = await mcpFixture("better-auth", undefined, undefined, { sessionLimits: {} }), leases = traceLeases(f);
+    const replacementToken = await agentToken(f, "agent", true);
+    const template = await usedBinding(f, f.agent), held = await usedBinding(f, f.agent);
+    await seedBindings(f, template.sessionId, 3);
+    await legacySession(f, f.agent);
+    const before = await converged(f);
+    expect(slotsOf(before)).toEqual({ slots: 6, largestOwnerSlots: 6, legacy: 1, pending: 0, live: 5, unused: 0, draining: 0 });
+    f.clock.offset += 8 * RATE_STEP_MS;
+    const call = await heldCall(f, leases, held, f.agent);
+    try {
+      await f.store.admission.run(() => f.db.prepare("UPDATE principal_credentials SET status='revoked' WHERE id=?").run(f.credentialId));
+      const rows = await sessionRows(f), reader = credentialReads(f);
+      // The read asks no revocation question: the revoked token's rows and legacy session keep their places.
+      const unchecked = await coordination(f);
+      expect(stable(await coordination(f))).toEqual(stable(unchecked));
+      expect(slotsOf(unchecked)).toEqual(slotsOf(before));
+      expect(attemptsSince(before, unchecked)).toEqual({ admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 });
+      expect(reader).not.toHaveBeenCalled();
+      expect(await sessionRows(f)).toEqual(rows);
+      expect(await legacyAdmitted(f)).toBe(1);
+      expect((await f.mcp.diagnosticsSnapshot()).closeReasons["authentication-policy"]).toBe(0);
+      // The pool's next admission proves it: the five rows are deleted and the legacy session drains.
+      await openBinding(f, replacementToken, false);
+      expect(reader).toHaveBeenCalled();
+      expect(await liveBindings(f)).toEqual({ agent: 1 });
+      expect((await sessionRows(f)).filter(row => row.credentialId === f.credentialId)).toEqual([]);
+      await expect.poll(() => legacyAdmitted(f)).toBe(0);
+      // The held call's deleted row stays counted once, as draining.
+      expect(slotsOf(await coordination(f))).toEqual({ slots: 2, largestOwnerSlots: 2, legacy: 0, pending: 0, live: 1, unused: 1, draining: 1 });
+    } finally { call.release(); }
+    const answered = await call.pending.reply;
+    expect(answered.status).toBe(200); expect(mcpError(answered).reason).toBe("credential_no_longer_valid");
+    await call.lease.released;
+    const settled = await converged(f);
+    expect(slotsOf(settled)).toEqual({ slots: 1, largestOwnerSlots: 1, legacy: 0, pending: 0, live: 1, unused: 1, draining: 0 });
+    expect(attemptsSince(before, settled)).toEqual({ admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 0 });
+  });
+
+  it("counts each initial decision once on both paths, never a recheck or a read; reads change no row, limiter, usage or session; maintenance answers null", async () => {
+    const f = await mcpFixture("better-auth", undefined, undefined, { sessionLimits: {} });
+    const b = await agentToken(f, "acct-b");
+    const start = await coordination(f);
+    expect(start).toMatchObject({ slots: 0, limit: 64, ownerLimit: 32, largestOwnerSlots: 0, legacy: 0, pending: 0, live: 0, unused: 0, draining: 0,
+      oldestUnusedSeconds: null, firstUseSeconds: 120,
+      limiter: { trackedOwners: 0, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+      attempts: { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 } });
+    // The account's burst of eight, spent on both paths at one clock reading; each binding is one decision, not initialize plus create.
+    for (let i = 0; i < 4; i++) { await legacySession(f, f.agent, false); await openBinding(f, f.agent, false); }
+    const spent = await coordination(f);
+    expect(attemptsSince(start, spent)).toEqual({ admitted: 8, rateRefused: 0, ownerRefused: 0, globalRefused: 0 });
+    expectBindingRefused(await initializeOn(f, "/mcp/operations", f.agent, false), "coordination_initialize_rate");
+    expectLegacyRefused(await initializeOn(f, "/mcp", f.agent, false), "rate");
+    await openBinding(f, b, false); await legacySession(f, b, false);
+    const decided = await converged(f);
+    expect(attemptsSince(spent, decided)).toEqual({ admitted: 2, rateRefused: 2, ownerRefused: 0, globalRefused: 0 });
+    expect(slotsOf(decided)).toEqual({ slots: 10, largestOwnerSlots: 8, legacy: 5, pending: 0, live: 5, unused: 5, draining: 0 });
+    expect(decided.limiter.trackedOwners).toBe(2);
+    // Unused bindings age with the runtime clock and stay live before their first-use deadline.
+    f.clock.offset += 30_000;
+    const aged = await coordination(f);
+    expect(slotsOf(aged)).toEqual(slotsOf(decided));
+    expect(aged.oldestUnusedSeconds).toBeGreaterThanOrEqual(30); expect(aged.oldestUnusedSeconds).toBeLessThan(aged.firstUseSeconds);
+    // Reads are side-effect free: equal observations, no row, usage, revocation read, legacy session or limiter change.
+    const rows = await sessionRows(f), sessions = (await f.mcp.diagnosticsSnapshot()).admission, reader = credentialReads(f);
+    f.usage.mockClear();
+    const reads = [await coordination(f), await coordination(f), await coordination(f)];
+    for (const read of reads) {
+      expect(stable(read)).toEqual(stable(aged));
+      expect(read.oldestUnusedSeconds).toBeGreaterThanOrEqual(aged.oldestUnusedSeconds!); expect(read.oldestUnusedSeconds).toBeLessThan(read.firstUseSeconds);
+    }
+    expect(reader).not.toHaveBeenCalled(); expect(f.usage).not.toHaveBeenCalled();
+    expect(await sessionRows(f)).toEqual(rows);
+    expect((await f.mcp.diagnosticsSnapshot()).admission).toEqual(sessions);
+    // Maintenance: the read is unavailable, not zero, and records nothing.
+    f.state.maintenance = true;
+    try { expect((await f.mcp.diagnosticsSnapshot()).coordination).toBeNull(); } finally { f.state.maintenance = false; }
+    expect(stable(await coordination(f))).toEqual(stable(aged));
+    // The limiter was charged by decisions only: the account's bucket regained three attempts in 30 s, and no read spent one.
+    for (let i = 0; i < 3; i++) await openBinding(f, f.agent, false);
+    expectBindingRefused(await initializeOn(f, "/mcp/operations", f.agent, false), "coordination_initialize_rate");
+    expect(attemptsSince(aged, await coordination(f))).toEqual({ admitted: 3, rateRefused: 1, ownerRefused: 0, globalRefused: 0 });
   });
 });
 
