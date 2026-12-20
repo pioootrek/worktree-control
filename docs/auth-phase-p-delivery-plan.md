@@ -168,6 +168,13 @@ operations and five attachment operations. The work has three steps.
    old entry points in the same change, including the old thread creation
    path. Rows 7.13 and 7.14 use `project.status` and `project.list`. The two
    dashboards lose the separate Knowledge credential and disconnect controls.
+   Before enabling CLI approval, update the format 2 transfer checks for
+   local approvals. A current approval must match its history event by
+   project, memory, revision, author and time. Require the reserved author
+   and a local method together. Preserve earlier approval events after
+   edits and supersession. Refuse ambiguous evidence before any file or
+   database write. Test a round trip through both local methods and verify
+   that neither establishes owner consent. Format 1 remains unchanged.
 3. **D3-2c, attachment effects and limits.** Move rows 7.33–7.37 together.
    Verify manifest and file limits separately, including a refusal before a
    file write and an authority change at admission. Keep large request and
@@ -181,7 +188,7 @@ operations and five attachment operations. The work has three steps.
 | `knowledge-client.ts`, editors, memory, task, export and attachment views in both dashboards | Operation calls under the current installation, open or account session. No separate bearer or automatic retry of an uncertain write. |
 | Package smoke and authorization checks, proxy trial, provider proofs, browser fixtures and integration clients | Exercise the replacement routes and retain explicit refusal probes on the retired paths. |
 | Project archive, restore and runtime links (7.30–7.32) | D3-3 replaces archive and restore and removes linking. Until then only these cases may remain on the old routers after D3-2. |
-| Offline project transfer (7.38–7.39) | D3-10 owns logical transfer and destination validation, including project IDs on import. |
+| Offline project transfer (7.38–7.39) | D3-2b covers the local approval provenance change above. D3-10 owns the transport switch and destination validation, including project IDs on import. |
 
 Legacy idempotency records cannot answer a retry through the operations
 registry. Reconcile any uncertain legacy write before switching clients.
