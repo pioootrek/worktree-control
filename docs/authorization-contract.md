@@ -2286,6 +2286,11 @@ to the task. The read of a task state resolves reply parents and assesses
 sources within that project. Reading an archived project is allowed.
 Writing to one gives `conflict` / `project_archived`.
 
+A memory or task at revision 9,007,199,254,740,991 can still be read or
+cited. A mutation that would increment it returns `invalid_request` /
+`invalid_input` before the commit point. A stale expected revision still
+gives `revision_conflict`.
+
 **Approval.** The caller needs both `knowledge:approve` and `knowledge:read`.
 Agents cannot approve. A human must present a fresh provider login.
 Installation and local operator authority have the usual exemption. The
@@ -2323,8 +2328,10 @@ The context fingerprint excludes that time.
 percent encoding for characters that could change the structure of the
 document. Decode it once to recover the stored ID. The same rule covers
 supersession history. Generated links encode parentheses in record IDs
-so that a closing parenthesis cannot end a link early. The JSON export
-keeps the original IDs.
+so that a closing parenthesis cannot end a link early. A memory link
+must identify the record displayed beside it, including in supersession
+history. The JSON export keeps the original IDs. Both the existing
+Knowledge service and the new operations use this export format.
 
 ### Account administration (D3-1a)
 

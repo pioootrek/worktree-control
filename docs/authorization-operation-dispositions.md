@@ -394,8 +394,8 @@ still requires an accepted method.
 | `knowledge.supersede_memory` | mutation | `project`, `knowledge_record` as `record` and `replacement` | `allOf(knowledge:write on project, knowledge:read on project)` | - | - | declared: as above | yes | H M C | Check both revisions before the write. |
 | `knowledge.search` | read | `project` | `knowledge:read on project` | - | - | - | no | H M C | |
 | `knowledge.task_context` | read | `project`, `knowledge_record` | `knowledge:read on project` | - | - | - | no | H M C | Bounded depth 8, 50 predecessors, 32 KiB history. |
-| `knowledge.check_context_export` | read | `project` | `knowledge:read on project` | - | - | - | no | H M C | |
-| `knowledge.export_context` | read | `project` | `allOf(knowledge:export on project, knowledge:read on project)` | - | - | - | no | H M C | Response capped at 256 KiB. |
+| `knowledge.check_context_export` | read | `project`, `knowledge_record` | `knowledge:read on project` | - | - | - | no | H M C | Resolve the task before comparing fingerprints. |
+| `knowledge.export_context` | read | `project`, `knowledge_record` | `allOf(knowledge:export on project, knowledge:read on project)` | - | - | - | no | H M C | Resolve the task. Response capped at 256 KiB. |
 | `knowledge.threads` | read | `project` | `knowledge:read on project` | - | - | - | no | H M C | |
 | `knowledge.reply` | read | `project`, `knowledge_record` | `knowledge:read on project` | - | - | - | no | H M C | |
 | `knowledge.thread` | read | `project`, `knowledge_record` | `knowledge:read on project` | - | - | - | no | H M C | |
