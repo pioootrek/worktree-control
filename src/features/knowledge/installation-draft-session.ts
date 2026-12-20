@@ -26,13 +26,15 @@ const SCOPE_PATTERN = /^[0-9a-f]{32}$/;
 let epoch = 0;
 
 /**
- * The value each storage key last received from a store of this page, and
- * that store. Only a store whose own write is still in storage may treat it
- * as its superseded draft (`discardSaved`). A reload starts empty: no request
- * of the earlier page can answer there. An entry ends with its key's removal,
- * and installation entries also with their session.
+ * A fresh marker for every value a store of this page stored under a key; no
+ * draft text. A store remembers the marker current when it last read or wrote
+ * the key, so an unchanged marker shows that no store wrote the key since
+ * (`discardSaved`). Reads share the marker and never change it. A reload
+ * starts empty, where no marker means no write of this page. A marker ends
+ * with its key's removal, and installation markers also with their session;
+ * every later write creates a new one.
  */
-const lastStored = new Map<string, { owner: object; value: string }>();
+const lastWrite = new Map<string, object>();
 
 /** Session storage of this tab, or null when the browser refuses it. */
 function storage(): Storage | null {
@@ -58,7 +60,7 @@ function purgeEntries(store: Storage): void {
       try { store.removeItem(key); } catch { /* The scope marker is already gone; the entry is unreachable. */ }
     }
   } catch { /* Storage refused the scan; entries of an ended scope stay unreachable. */ }
-  for (const key of Array.from(lastStored.keys())) if (key.startsWith(ENTRY_PREFIX)) lastStored.delete(key);
+  for (const key of Array.from(lastWrite.keys())) if (key.startsWith(ENTRY_PREFIX)) lastWrite.delete(key);
 }
 
 function createScope(store: Storage): string | null {
@@ -142,10 +144,13 @@ export interface KnowledgeDraftStore {
    *
    * When storage refused to store `saved` (a full quota), the entry still
    * holds the editor's earlier draft under the same retry key, which the
-   * confirmed save supersedes. It is removed too, but only while it is the
-   * value this store itself wrote last, no store wrote the key since, and
-   * `saved` is exactly the value this store last failed to write. A newer
-   * draft that any other store wrote stays.
+   * confirmed save supersedes. It is removed too, but only while `saved` is
+   * exactly the value this store last failed to write, the entry is exactly
+   * the value this store last read or stored, no store wrote the key since
+   * that read or write, and both carry the same nonempty retry key. A store
+   * opened again, or after a reload, therefore supersedes the draft it
+   * restored. A draft that any other store wrote stays, even byte for byte
+   * the same; another store's read changes nothing.
    */
   discardSaved(saved: unknown): void;
   /** False after the draft session ended: results of requests started before must not reach the dashboard. */
@@ -159,18 +164,25 @@ function storedRetryKey(value: unknown): unknown {
 }
 
 function slot(resolve: (create: boolean) => { store: Storage; key: string } | null, live: () => boolean): KnowledgeDraftStore {
-  const owner: object = {};
   /** The serialized value storage last refused from this store; null after a stored write. */
   let refused: string | null = null;
+  /** The entry this store last read or stored, with the write marker current then. */
+  let observed: { key: string; text: string; mark: object | undefined } | null = null;
   const remove = (target: { store: Storage; key: string }) => {
     target.store.removeItem(target.key);
-    lastStored.delete(target.key);
+    lastWrite.delete(target.key);
+    observed = null;
   };
   return {
     read() {
       const target = resolve(false);
       if (!target) return null;
-      try { return JSON.parse(target.store.getItem(target.key) ?? "null") as unknown; } catch { return null; }
+      try {
+        const text = target.store.getItem(target.key);
+        const value = JSON.parse(text ?? "null") as unknown;
+        observed = text === null ? null : { key: target.key, text, mark: lastWrite.get(target.key) };
+        return value;
+      } catch { return null; }
     },
     write(value) {
       let serialized: string | null = null;
@@ -179,7 +191,9 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
       if (!target || serialized === null) { refused = null; return; }
       try {
         target.store.setItem(target.key, serialized);
-        lastStored.set(target.key, { owner, value: serialized });
+        const mark = {};
+        lastWrite.set(target.key, mark);
+        observed = { key: target.key, text: serialized, mark };
         refused = null;
       } catch {
         // The in-memory draft remains usable when storage is full; the entry keeps this store's earlier value.
@@ -207,9 +221,12 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
         // `write` stores `JSON.stringify(value)`, so an unchanged draft is the same string.
         const serialized = JSON.stringify(saved);
         if (stored === serialized) { remove(target); return; }
-        // Storage refused `saved` and still holds this store's own earlier draft, untouched since.
-        const last = lastStored.get(target.key);
-        if (refused !== null && refused === serialized && last !== undefined && last.owner === owner && last.value === stored) remove(target);
+        // Storage refused `saved` and still holds the draft this store last read or stored, untouched since.
+        if (refused === null || refused !== serialized) return;
+        if (observed === null || observed.key !== target.key || observed.text !== stored || lastWrite.get(target.key) !== observed.mark) return;
+        const retryKey = storedRetryKey(saved);
+        if (typeof retryKey !== "string" || retryKey === "" || storedRetryKey(JSON.parse(stored)) !== retryKey) return;
+        remove(target);
       } catch { /* The draft stays; its retry key makes a resubmission idempotent. */ }
     },
     live,
