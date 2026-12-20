@@ -648,9 +648,12 @@ worktree-control knowledge execute-import --plan-file plan.json \
 For an existing project, also supply `--expected-target-revision` with its
 current revision and keep the project name unchanged. If the result says
 `staging`, repeat the command with the same plan and target until it says
-`published`. A batch created under another identity cannot be resumed or
-replayed by the local operator. Inspect its state before planning another
-import. The batch records `operator` and `local_lock`. Publication grants
+`published`. The local operator cannot resume or replay a batch created
+under another identity. A new batch ID still finds the original batch
+when the source ID, commit, plan hash and target project all match.
+Inspect its state before planning another import.
+
+New batches record `operator` and `local_lock`. Publication grants
 no project role to the operator. [Assign roles](#manage-roles-integration-branch)
 to the people and agents who need access to the new project.
 
@@ -1305,21 +1308,21 @@ On the integration branch, an open browser or MCP client writes Knowledge as
 writes as `operator` with method `local_socket` or `local_lock` in every mode.
 [Hub import](#import-a-hub-plan-locally) records `operator` and `local_lock`.
 
-The following rules describe the 0.2.0 release candidate.
+#### CLI behaviour in the 0.2.0 release candidate
 
-CLI commands need no token environment variable in `open` mode. The online
-knowledge CLI and identity administration omit the `Authorization` header and
-the controller applies the active mode. Offline identity administration, Hub
+In `open` mode the CLI ignores token environment variables. The online
+Knowledge CLI and identity administration omit the `Authorization` header.
+The controller applies the active mode. Offline identity administration, Hub
 `knowledge execute-import` and logical `backup export-project` /
 `import-project` read the persisted mode after acquiring the singleton lock.
-Every such caller acts as the anonymous installation authority. New runtime
-delegation/credential administration rejects that authority, even if an owner
-token variable is set; use `token`, `legacy` or `better-auth` mode with an owner session. Knowledge
-history records it as `authenticationMethod: none`; Hub import batches record
-only the `installation` principal. A token variable set in
-`open` mode is ignored. In `token` and `legacy` modes the same commands still
-reject a missing, invalid or revoked credential, and scoped agent tokens keep
-their grants.
+Every such caller acts as the anonymous installation authority. Knowledge
+history records `authenticationMethod: none`. Hub import batches from this
+release record the `installation` principal in open mode.
+
+Runtime delegation and credential administration reject anonymous authority.
+Use `token`, `legacy` or `better-auth` mode with an owner session. In `token`
+and `legacy` modes the commands above reject a missing, invalid or revoked
+credential, and scoped agent tokens keep their grants.
 
 ## Move a legacy installation to token mode
 
