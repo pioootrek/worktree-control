@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import type { SessionDescription } from "@/shared/contracts/operations";
+import type { AccountId, SessionDescription } from "@/features/projects/project-reads-client";
 import type { KnowledgeCredential, KnowledgeIdentity } from "./knowledge-client";
 import { approvalHint, credentialKey, exportHint, sameKnowledgeIdentity } from "./knowledge-hints";
 
 function description(patch: Partial<SessionDescription> = {}): SessionDescription {
   return {
-    actor: { kind: "human", accountId: "account-1" }, mode: "better-auth", listener: "api", fullAuthority: false,
+    actor: { kind: "human", accountId: "account-1" as AccountId }, mode: "better-auth", listener: "api", fullAuthority: false,
     installationPermissions: [],
     projects: [{ projectId: "p", permissions: ["knowledge:read", "knowledge:write", "knowledge:approve", "knowledge:export"] }],
     projectsTruncated: false, freshLogin: { state: "satisfied", validUntil: "2026-12-20T12:00:00.000Z" },
@@ -32,7 +32,7 @@ describe("knowledge view hints", () => {
   });
 
   it("refuses approval to agents and to listed projects without approve and read", () => {
-    expect(approvalHint(identity({ actor: { kind: "agent", accountId: "agent-1" }, freshLogin: { state: "unavailable", validUntil: null } }), "p")).toBe("denied");
+    expect(approvalHint(identity({ actor: { kind: "agent", accountId: "agent-1" as AccountId }, freshLogin: { state: "unavailable", validUntil: null } }), "p")).toBe("denied");
     expect(approvalHint(identity({ projects: reader }), "p")).toBe("denied");
     expect(approvalHint(identity({ projects: [{ projectId: "p", permissions: ["knowledge:approve"] }] as SessionDescription["projects"] }), "p")).toBe("denied");
     expect(approvalHint(identity({ projects: reader, freshLogin: { state: "stale", validUntil: null } }), "p")).toBe("denied");

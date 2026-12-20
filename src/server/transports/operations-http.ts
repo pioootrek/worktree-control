@@ -198,7 +198,8 @@ export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, 
  * The strict JSON ceiling of one validated operation path on an HTTP listener:
  * a declared shape, never below the default in either dimension, or the default.
  */
-export function operationsJsonLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "json" | "operationJson">, operation: string): OperationsJsonCeiling {
+export function operationsJsonLimit(limits: { readonly json: OperationsJsonCeiling; readonly operationJson: Readonly<Record<string, OperationsJsonCeiling>> },
+  operation: string): OperationsJsonCeiling {
   if (!Object.prototype.hasOwnProperty.call(limits.operationJson, operation)) return limits.json;
   const declared = limits.operationJson[operation];
   return { maxDepth: Math.max(limits.json.maxDepth, declared.maxDepth), maxFields: Math.max(limits.json.maxFields, declared.maxFields) };

@@ -1,4 +1,4 @@
-import type { SessionDescription } from "@/shared/contracts/operations";
+import type { SessionDescription } from "@/features/projects/project-reads-client";
 import type { KnowledgeCredential, KnowledgeIdentity } from "./knowledge-client";
 
 /**

@@ -112,6 +112,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/bootstrap/coordination-runtime.ts": "D1c-2 bootstrap revocation and presentation checks of the shared coordination budget use the module's public index and the shared contract's AuthenticationMode",
   "src/server/bootstrap/coordination-runtime.test.ts": "D1c-2 drives the coordination runtime and the real composition with the module's public index, its credential verifier fixture and the shared contract; not a production importer",
   [KNOWLEDGE_CONTENT_PORTS]: "D3-2a ports of the Knowledge content operations over the store, mounted by the composition since D3-2b: the module's public OperationError and KnowledgeContentPorts type only",
+  "src/server/transports/operations-http-knowledge-limits.test.ts": "D3-2b HTTP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -133,6 +136,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * D3-2a adds the Knowledge content ports (mounted by the composition since
  * D3-2b): the public index only, never the operation definitions or the
  * runner behind it.
+ *
+ * D3-2b adds test-only importers: the HTTP and MCP request allowance tests
+ * reach the public index alone, the account UI fixture the contract alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -163,6 +169,9 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/bootstrap/coordination-runtime.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/index.ts",
     "src/shared/contracts/operations.ts"],
   [KNOWLEDGE_CONTENT_PORTS]: ["src/server/modules/operations/index.ts"],
+  "src/server/transports/operations-http-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/transports/operations-mcp-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
+  "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";

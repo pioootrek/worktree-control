@@ -152,11 +152,13 @@ describe("knowledge <name> socket answers (D3-2b)", () => {
   const at = "2026-12-20T10:00:00.000Z";
   const task = { id: "task-1", projectId: "project-a", title: "Task", status: "open", priority: "next", revision: 1, createdBy: "operator", createdAt: at, updatedAt: at, description: "Body" };
   const input = { projectId: "project-a", taskId: "task-1" };
+  /** A copy of a record without one field, for the summary and missing-field answers. */
+  const without = (record: Record<string, unknown>, key: string) => Object.fromEntries(Object.entries(record).filter(([each]) => each !== key));
 
   it("accepts exactly the DTO the operation's own projection and allowlist release for this request", () => {
     expect(answersKnowledgeRequest("task", input, task)).toBe(true);
     expect(answersKnowledgeRequest("create_task", { projectId: "project-a", title: "Task", description: "Body" }, { value: task })).toBe(true);
-    const { description: _description, ...summary } = task;
+    const summary = without(task, "description");
     expect(answersKnowledgeRequest("tasks", { projectId: "project-a" }, { items: [summary], nextOffset: null,
       counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 }, total: 1 })).toBe(true);
   });
@@ -165,7 +167,7 @@ describe("knowledge <name> socket answers (D3-2b)", () => {
     expect(answersKnowledgeRequest("task", { ...input, taskId: "task-2" }, task)).toBe(false);
     expect(answersKnowledgeRequest("task", { ...input, projectId: "project-b" }, task)).toBe(false);
     expect(answersKnowledgeRequest("task", input, { ...task, extra: true })).toBe(false);
-    const { createdBy: _createdBy, ...missing } = task;
+    const missing = without(task, "createdBy");
     expect(answersKnowledgeRequest("task", input, missing)).toBe(false);
     expect(answersKnowledgeRequest("create_task", { projectId: "project-a", title: "Task", description: "Body" }, { value: task, replayed: true })).toBe(false);
     expect(answersKnowledgeRequest("create_task", { projectId: "project-a", title: "Task", description: "Body" }, task)).toBe(false);
@@ -189,7 +191,7 @@ describe("knowledge <name> socket answers (D3-2b)", () => {
     expect(answersKnowledgeRequest("task", input, { ...task, id: "task-2" })).toBe(false);
     expect(answersKnowledgeRequest("create_task", { projectId: "project-a", title: "Task", description: "Body" }, { value: { ...task, projectId: "project-b" } })).toBe(false);
     // The same row answered for a list in another project.
-    const { description: _description, ...summary } = task;
+    const summary = without(task, "description");
     expect(answersKnowledgeRequest("tasks", { projectId: "project-b" }, { items: [summary], nextOffset: null,
       counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 }, total: 1 })).toBe(false);
     // Names that are not content operations are never accepted, whatever the value.
