@@ -276,7 +276,7 @@ describe("knowledge client: routing", () => {
     for (const key of [undefined, "", "x".repeat(129), "has space", "zażółć", 7]) {
       expect(await rejection(write(key))).toMatchObject({ status: 0, failure: { code: "invalid_idempotency_key" } });
     }
-    await expect(write("k".repeat(128))).resolves.toEqual({ value: replyOf({ projectId: "alpha", threadId: "t1" }) });
+    await expect(write("k".repeat(128))).resolves.toEqual({ value: replyOf({ projectId: "alpha", threadId: "t1", body: "B" }) });
     expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t", idempotencyKey: KEY } as never)))
       .toMatchObject({ status: 0, failure: { code: "invalid_idempotency_key" } });
     expect(server.ops().filter(op => op.startsWith("knowledge."))).toEqual(["knowledge.create_reply"]);
