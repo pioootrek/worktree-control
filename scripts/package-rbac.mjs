@@ -3877,7 +3877,7 @@ try {
    * socket. Only public operations change a role here.
    */
   const knowledgeAdmin = cookieJar();
-  await step("knowledge-content-agent-human-and-operator-authority", async () => {
+  await step("knowledge-agent-human-and-operator-authority", async () => {
     const login = await knowledgeAdmin.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password }); assert.equal(login.status, 200);
     const described = await knowledgeAdmin.call("/api/operations/session.describe", {});
     assert.deepEqual([described.body.actor, described.body.freshLogin.state], [{ kind: "human", accountId: humanId }, "satisfied"]);

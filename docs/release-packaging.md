@@ -177,7 +177,7 @@ until the attachment and project changes land.
   history entry. Verify the local operator's author and method for CLI
   writes both with and without a running controller.
 - `agent` records the role changes in
-  `knowledge-content-agent-human-and-operator-authority`. An agent with
+  `knowledge-agent-human-and-operator-authority`. An agent with
   the project operator role can write a memory. Approval requires a fresh
   human session or full authority. After revocation, the agent must lose
   both read and replay access while the retained result stays unchanged.
