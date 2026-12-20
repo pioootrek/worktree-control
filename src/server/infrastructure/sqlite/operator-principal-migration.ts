@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS } from "@/shared/contracts/operator-provenance";
+import { OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND, OPERATOR_PROVENANCE_METHODS, type OperatorProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import { schemaTarget } from "./migration-registry";
 
 /**
@@ -17,15 +17,25 @@ import { schemaTarget } from "./migration-registry";
  * - `knowledge_history` is rebuilt with the two local provenance methods
  *   allowed exactly for the reserved author:
  *   `CHECK((authentication_method IN ('local_socket','local_lock'))=(principal_id='operator'))`.
+ * - `knowledge_import_batches` is rebuilt with the offline method allowed
+ *   exactly for the reserved author: Hub import runs under the offline
+ *   controller lock, never through the socket, so `local_lock` joins the
+ *   method list (before the historical default `legacy_unknown`, which stays
+ *   last and stays the default) and
+ *   `CHECK((authentication_method='local_lock')=(actor_principal_id='operator'))`;
+ *   `local_socket` is not a batch method at all.
  * - Guard triggers keep the reserved row single, immutable and undeletable,
  *   and refuse it as the principal of every credential, grant, role, runtime,
  *   worker, lease, requester and provider-subject row ({@link OPERATOR_AUTHORITY_COLUMNS}).
  *
- * Both rebuilds keep every row (with its rowid), every foreign key, every
- * index and trigger of the table and every trigger elsewhere that names it,
- * re-created from their stored text, and the exact AUTOINCREMENT watermark of
- * `knowledge_history`, even when its highest rows were deleted. Old
- * `installation` / `none` history keeps its labels: the step relabels nothing.
+ * The rebuilds keep every row (with its rowid), every column in its order,
+ * every key and foreign key (the staging rows and import sources keep
+ * referring to their batches), every index and trigger of the table and every
+ * trigger elsewhere that names it, re-created from their stored text, and the
+ * exact AUTOINCREMENT watermark of `knowledge_history`, even when its highest
+ * rows were deleted. Old `installation` / `none` history and old batch methods
+ * (`legacy_unknown` included) keep their labels: the step relabels nothing,
+ * and creates no grant for the reserved author.
  *
  * The reserved row itself is written by two separate, explicit
  * initializations only, never by an ordinary opening of an existing database:
@@ -54,16 +64,22 @@ if (!/^[a-z_]+$/.test(OPERATOR_PRINCIPAL_ID) || !/^[a-z_]+$/.test(OPERATOR_PRINC
 const ID = `'${OPERATOR_PRINCIPAL_ID}'`;
 const KIND = `'${OPERATOR_PRINCIPAL_KIND}'`;
 const LOCAL_METHODS = OPERATOR_PROVENANCE_METHODS.map(method => `'${method}'`).join(", ");
+/** The one method a Hub import batch by the reserved author records: the offline controller lock. */
+export const OPERATOR_IMPORT_METHOD: OperatorProvenanceMethod = "local_lock";
+if (!OPERATOR_PROVENANCE_METHODS.includes(OPERATOR_IMPORT_METHOD)) throw new Error("The import method must be a provenance method of the reserved operator.");
+const IMPORT_METHOD = `'${OPERATOR_IMPORT_METHOD}'`;
 
-/** The two tables the step rebuilds, in the order it rebuilds them. */
-export const OPERATOR_REBUILT_TABLES = Object.freeze(["remote_principals", "knowledge_history"] as const);
+/** The tables the step rebuilds, in the order it rebuilds them. */
+export const OPERATOR_REBUILT_TABLES = Object.freeze(["remote_principals", "knowledge_history", "knowledge_import_batches"] as const);
 export type OperatorRebuiltTable = typeof OPERATOR_REBUILT_TABLES[number];
 type RebuiltTable = OperatorRebuiltTable;
 
 /**
  * The column definitions of each rebuilt table at step 56, after its name.
- * The columns, their order, types, keys and foreign keys are those of step 55;
- * only the constraints named in the module comment are new.
+ * The columns, their order, types, defaults, keys and foreign keys are those
+ * of step 55; only the constraints named in the module comment are new.
+ * `knowledge_import_batches` keeps the column step 26 appended last and its
+ * unique key after it, where SQLite's ADD COLUMN placed it.
  */
 export const OPERATOR_TABLE_DEFINITIONS: Readonly<Record<RebuiltTable, string>> = Object.freeze({
   remote_principals: `(
@@ -86,16 +102,42 @@ export const OPERATOR_TABLE_DEFINITIONS: Readonly<Record<RebuiltTable, string>> 
   created_at TEXT NOT NULL,
   CHECK((authentication_method IN (${LOCAL_METHODS})) = (principal_id = ${ID}))
 )`,
+  knowledge_import_batches: `(
+  id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  plan_hash TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  source_repository TEXT NOT NULL,
+  source_commit TEXT NOT NULL CHECK(length(source_commit) = 40),
+  target_project_id TEXT NOT NULL,
+  target_project_name TEXT NOT NULL,
+  expected_target_revision INTEGER CHECK(expected_target_revision > 0),
+  actor_principal_id TEXT NOT NULL REFERENCES remote_principals(id),
+  status TEXT NOT NULL CHECK(status IN ('staging','published','failed')),
+  cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor >= 0),
+  total_items INTEGER NOT NULL CHECK(total_items >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  published_at TEXT,
+  error TEXT,
+  authentication_method TEXT NOT NULL DEFAULT 'legacy_unknown' CHECK(authentication_method IN ('owner_session', 'agent_token', 'worker_token', 'installation_token', 'none', ${IMPORT_METHOD}, 'legacy_unknown')),
+  UNIQUE(source_id, source_commit, plan_hash, target_project_id),
+  CHECK((authentication_method = ${IMPORT_METHOD}) = (actor_principal_id = ${ID}))
+)`,
 });
 /**
  * The columns of each rebuilt table, in their order; the copy names them all.
- * `remote_principals` has a text key, so its implicit rowid is copied too;
- * `knowledge_history.id` is its rowid.
+ * `remote_principals` and `knowledge_import_batches` have a text key, so
+ * their implicit rowid is copied too; `knowledge_history.id` is its rowid.
+ * The step refuses a table whose columns are not exactly these.
  */
 const COLUMNS: Readonly<Record<RebuiltTable, readonly string[]>> = Object.freeze({
   remote_principals: ["id", "kind", "status"],
   knowledge_history: ["id", "project_id", "record_kind", "record_id", "operation", "previous_json", "principal_id", "authentication_method", "revision", "created_at"],
+  knowledge_import_batches: ["id", "plan_id", "plan_hash", "source_id", "source_repository", "source_commit", "target_project_id", "target_project_name", "expected_target_revision",
+    "actor_principal_id", "status", "cursor", "total_items", "created_at", "updated_at", "published_at", "error", "authentication_method"],
 });
+const IMPLICIT_ROWID: ReadonlySet<RebuiltTable> = new Set(["remote_principals", "knowledge_import_batches"]);
 const replacement = (table: RebuiltTable) => `${table}_s56`;
 
 /**
@@ -103,7 +145,8 @@ const replacement = (table: RebuiltTable) => `${table}_s56`;
  * role, delegation, membership, worker, lease, requester or provider
  * subject), with the columns that name the principal. From step 56 none of
  * them may name the reserved author; attribution columns (`created_by`,
- * history, imports, Knowledge idempotency) are not listed and may. The legacy
+ * history, import batches' `actor_principal_id`, Knowledge idempotency) are
+ * not listed and may. The legacy
  * remote request's `requested_by` is its requester, the authority its replay
  * key and cancellation compare, as `test_run_requesters.principal_id` is.
  */
@@ -167,7 +210,7 @@ export const OPERATOR_PRINCIPAL_INSERT = `INSERT INTO remote_principals(id,kind,
 
 /** The statements of one table's rebuild, in order; its indexes and triggers are then re-created from their stored text. */
 const rebuildStatements = (table: RebuiltTable, definition: string = OPERATOR_TABLE_DEFINITIONS[table], where = "") => {
-  const columns = [...(table === "remote_principals" ? ["rowid"] : []), ...COLUMNS[table]].join(",");
+  const columns = [...(IMPLICIT_ROWID.has(table) ? ["rowid"] : []), ...COLUMNS[table]].join(",");
   return [
     `CREATE TABLE ${replacement(table)} ${definition}`,
     `INSERT INTO ${replacement(table)}(${columns}) SELECT ${columns} FROM ${table}${where ? ` WHERE ${where}` : ""}`,
@@ -234,7 +277,7 @@ type SchemaObject = { name: string; sql: string };
 const byName = (a: SchemaObject, b: SchemaObject) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 
 /**
- * Rebuilds both tables with `definitions`, in the one schema transaction with
+ * Rebuilds the tables with `definitions`, in the one schema transaction with
  * foreign keys off, keeping everything else: every row (`where` may leave
  * rows out; only the synthetic rewind uses it), the rowids, the explicit
  * indexes, the tables' own triggers and every trigger elsewhere whose text
@@ -242,8 +285,11 @@ const byName = (a: SchemaObject, b: SchemaObject) => a.name < b.name ? -1 : a.na
  * the RENAME fail), all re-created from their stored text in creation order,
  * and the exact `knowledge_history` watermark (the copy alone would leave the
  * highest copied ID, not the highest ever issued, and none for an empty
- * table), with its value and storage class as stored, above 2^53 too. `beforeTriggers` runs after the copy and before any trigger on the
- * tables exists again. Afterwards the indexes and those triggers must be
+ * table), with its value and storage class as stored, above 2^53 too.
+ * Each table must hold exactly the columns of step 55 before it is rebuilt;
+ * the copy names them, so the rebuilt table has the definition's column
+ * order whatever order a lineage stored. `beforeTriggers` runs after the copy and before any
+ * trigger on the tables exists again. Afterwards the indexes and those triggers must be
  * exactly what they were, by name and text. Exported for the synthetic rewind.
  */
 export function rebuildOperatorTables(database: Database.Database, definitions: Readonly<Record<RebuiltTable, string>>,

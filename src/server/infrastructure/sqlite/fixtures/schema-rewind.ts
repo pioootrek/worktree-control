@@ -84,15 +84,17 @@ export function rewindOwnerContinuity(database: Database.Database): void {
 /**
  * Removes step 56 (and 57 above it) from a synthetic fixture; a no-op below it. Its guards are
  * dropped, the reserved operator row is left out of the copy (a DELETE would
- * fire the table's fence trigger) and both tables get their step-55 text
- * back, with every other row, index, trigger and the watermark kept by the
- * same rebuild the step uses. A fixture whose history or content names the
- * reserved author cannot be rewound and is refused.
+ * fire the table's fence trigger) and the rebuilt tables get their step-55
+ * text back, with every other row, index, trigger and the watermark kept by
+ * the same rebuild the step uses. A fixture whose history, import batches or
+ * content names the reserved author cannot be rewound and is refused.
  */
 export function rewindOperatorPrincipal(database: Database.Database): void {
   rewindOwnerContinuity(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=56").get()) return;
   if (database.prepare("SELECT 1 FROM knowledge_history WHERE principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator history cannot be rewound below step 56.");
+  // A batch by the reserved author records local_lock, which the step-55 table refuses.
+  if (database.prepare("SELECT 1 FROM knowledge_import_batches WHERE actor_principal_id='operator' LIMIT 1").get()) throw new Error("A fixture with operator import batches cannot be rewound below step 56.");
   const definitions = step55Definitions();
   const rewind = () => {
     for (const guard of operatorPrincipalTriggers) database.exec(`DROP TRIGGER IF EXISTS ${guard.name}`);
