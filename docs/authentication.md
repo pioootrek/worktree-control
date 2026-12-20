@@ -493,10 +493,11 @@ If the controller explicitly refuses an expired or stale coordination
 handle, the dashboard can replace it and restart a safe read once. A
 paginated list starts again at the first page. This recovery keeps the
 login and never repeats a write. If the controller has no room for an
-initial session, the installation dashboard can still read projects in
-token and open modes. After losing a binding, the tab needs a new one
-to continue. Account dashboards always require a binding because another
-tab can change the login cookie during a read.
+initial session, the installation dashboard can still read projects and
+use Knowledge in token and open modes. After losing a binding, the tab
+needs a new one to continue. Account dashboards always require a binding
+for project reads and Knowledge content because another tab can change
+the login cookie during a request.
 
 If the replacement binding also fails, the installation dashboard hides
 the projects and reports that they are unavailable. The account dashboard
@@ -542,6 +543,11 @@ Knowledge shares the current dashboard session. In account mode the browser
 uses the provider cookie. In token mode it sends the installation token.
 In open mode it sends no credential. There is no separate Knowledge sign-in.
 The controller checks access to the content and decides each approval.
+
+If a session expires while the controller is saving a change, the write
+can finish before the controller refuses to return the result. Check the
+record and its history before editing again. When retrying an unchanged
+request, keep the same idempotency key.
 
 In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
