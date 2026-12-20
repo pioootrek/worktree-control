@@ -157,7 +157,11 @@ describe("operator provenance in project transfer",()=>{
     record:"on a history event that names no memory of the project with a local method; the evidence is inconsistent",
     revision:"at a revision its memory never reached by an approval; the evidence is inconsistent",
     unrecorded:"whose memory does not carry the approval of its last write; the evidence is inconsistent",
-  }).map(([reason,text])=>[reason,`Knowledge export records an approval by the reserved operator author ${text}.`])) as Record<"missing"|"ambiguous"|"mismatch"|"future"|"lifetime"|"record"|"revision"|"unrecorded",string>;
+    stale:"that its memory no longer holds after a later edit, archive or supersession; the evidence is stale",
+    supersession:"kept by a supersession that its replacement and history do not show; the evidence is inconsistent",
+    dropped:"whose superseded memory does not keep the approval its supersession preserved; the evidence is inconsistent",
+    rewritten:"whose memory records another write at the approval's revision; the evidence is ambiguous",
+  }).map(([reason,text])=>[reason,`Knowledge export records an approval by the reserved operator author ${text}.`])) as Record<"missing"|"ambiguous"|"mismatch"|"future"|"lifetime"|"record"|"revision"|"unrecorded"|"stale"|"supersession"|"dropped"|"rewritten",string>;
   /** Rewrites the data and manifest of an export, recomputing the data's size and hash. */
   const rewrite=(directory:string,change:(snapshot:Snapshot,manifest:Row&{counts:Record<string,number>})=>void)=>{
     const dataPath=join(directory,"project.json"),manifestPath=join(directory,"manifest.json"),snapshot=JSON.parse(readFileSync(dataPath,"utf8")) as Snapshot,manifest=JSON.parse(readFileSync(manifestPath,"utf8"));
@@ -480,6 +484,99 @@ describe("operator provenance in project transfer",()=>{
     expect(w.store.listHistory(projectId,"memory","memory-1",25,0).items.map(entry=>[entry.operation,entry.revision,entry.principalId,entry.authenticationMethod])).toContainEqual(["approved",2,OPERATOR,"local_socket"]);
     // The edit invalidated the approval: its record remains and gives no consent.
     expect(consent(w.store,3)).toMatchObject({ownerConsent:"approval_invalidated"});
+    expect(w.principals()).toEqual(w.before);
+    w.store.close();
+  });
+
+  /**
+   * The regression of review #28: an operator approval at revision 2, cleared
+   * by an edit at revision 3, restored into the export's `approval_json`
+   * with the data's size and hash corrected. The memory writer never leaves
+   * such an approval, so neither the import nor the export admits it.
+   */
+  it("refuses an operator approval the memory writer had cleared or never kept, and keeps the real ones",()=>{
+    const sourceRoot=mkdtempSync(join(tmpdir(),"operator-approval-stale-source-")),targetRoot=mkdtempSync(join(tmpdir(),"operator-approval-stale-target-")); roots.push(sourceRoot,targetRoot);
+    const source=approvedSource(sourceRoot,"local_socket"), projectId=source.project.id, lock:Actor={principalId:OPERATOR,authenticationMethod:"local_lock"}, socket:Actor={principalId:OPERATOR,authenticationMethod:"local_socket"};
+    const create=(id:string,title:string,at:string)=>operate(source.store,"create_memory",{projectId,title,body:`${title} body`,category:"decision",tags:[],legacyId:null,sources:cited(source.store)},writerActor,at,id);
+    const change=(id:string,expectedRevision:number)=>({projectId,memoryId:id,expectedRevision});
+    // memory-1: approved at revision 2 (T1), then edited at revision 3 (T2): its approval is cleared.
+    operate(source.store,"update_memory",{...change("memory-1",2),title:"Boundary",body:"No runtime state, edited",category:"decision",tags:["k5"],legacyId:null,sources:cited(source.store)},writerActor,T2);
+    // memory-2: approved at revision 2 (T2) and superseded at revision 3 (T3) by memory-3, keeping that approval.
+    create("memory-2","Old rule",T1); operate(source.store,"approve_memory",change("memory-2",1),lock,T2);
+    create("memory-3","New rule",T2);
+    operate(source.store,"supersede_memory",{...change("memory-2",2),replacementId:"memory-3",replacementRevision:1},writerActor,T3);
+    // memory-4: approved at revision 2 (T1), archived at revision 3 (T2): its approval is cleared.
+    create("memory-4","Archived rule",T1); operate(source.store,"approve_memory",change("memory-4",1),socket,T1); operate(source.store,"archive_memory",change("memory-4",2),writerActor,T2);
+    // memory-5: approved at revision 2 (T1), edited at revision 3 (T2), superseded at revision 4 (T3): the edit cleared the approval, so the supersession keeps none.
+    create("memory-5","Edited rule",T1); operate(source.store,"approve_memory",change("memory-5",1),lock,T1);
+    operate(source.store,"update_memory",{...change("memory-5",2),title:"Edited rule",body:"Edited rule body, changed",category:"decision",tags:[],legacyId:null,sources:cited(source.store)},writerActor,T2);
+    operate(source.store,"supersede_memory",{...change("memory-5",3),replacementId:"memory-3",replacementRevision:1},writerActor,T3);
+    // Later approvals: memory-3 after it replaced two memories, and memory-6 again after an edit cleared its first approval.
+    operate(source.store,"approve_memory",change("memory-3",1),socket,T3);
+    create("memory-6","Reapproved rule",T1); operate(source.store,"approve_memory",change("memory-6",1),socket,T1);
+    operate(source.store,"update_memory",{...change("memory-6",2),title:"Reapproved rule",body:"Reapproved rule body, changed",category:"decision",tags:[],legacyId:null,sources:cited(source.store)},writerActor,T2);
+    operate(source.store,"approve_memory",change("memory-6",3),lock,T3);
+    const snapshot=source.store.exportKnowledgeProject(projectId)!, row=(rows:Row[],id:string)=>rows.find(each=>each.id===id)!;
+    const held=(id:string)=>{const memory=row(snapshot.memories,id); return [memory.status,memory.revision,memory.approval_json===null?null:JSON.parse(String(memory.approval_json))];};
+    // What the real writer stored: approvals held only by an active memory at its last write, or kept by the supersession straight after it.
+    expect(["memory-1","memory-2","memory-3","memory-4","memory-5","memory-6"].map(held)).toEqual([
+      ["active",3,null],["superseded",3,{revision:2,principalId:OPERATOR,approvedAt:T2}],["active",2,{revision:2,principalId:OPERATOR,approvedAt:T3}],
+      ["archived",3,null],["superseded",4,null],["active",4,{revision:4,principalId:OPERATOR,approvedAt:T3}]]);
+    expect(approvals(snapshot)).toEqual([["memory-1",2,OPERATOR,"local_socket",T1],["memory-2",2,OPERATOR,"local_lock",T2],["memory-4",2,OPERATOR,"local_socket",T1],
+      ["memory-5",2,OPERATOR,"local_lock",T1],["memory-3",2,OPERATOR,"local_socket",T3],["memory-6",2,OPERATOR,"local_socket",T1],["memory-6",4,OPERATOR,"local_lock",T3]]);
+    // The supersession event the store recorded, which the rule reads: the memory one revision earlier, active and holding the approval.
+    const superseded=snapshot.history.find(entry=>entry.record_id==="memory-2"&&entry.operation==="superseded")!;
+    expect([superseded.revision,superseded.created_at,JSON.parse(String(superseded.previous_json))]).toEqual([3,T3,expect.objectContaining({revision:2,status:"active",supersededBy:null,approval:{revision:2,principalId:OPERATOR,approvedAt:T2},updatedAt:T2})]);
+    const restore=(id:string,revision:number,approvedAt:string)=>(snapshot:Snapshot)=>{row(snapshot.memories,id).approval_json=JSON.stringify({revision,principalId:OPERATOR,approvedAt});};
+    const event=(snapshot:Snapshot,id:string,operation:string)=>snapshot.history.find(entry=>entry.record_kind==="memory"&&entry.record_id===id&&entry.operation===operation)!;
+    /** memory-1, edited after its approval, relabelled as superseded by memory-3 with its approval of revision 2 restored. */
+    const relabelled=(snapshot:Snapshot)=>{const memory=row(snapshot.memories,"memory-1"); memory.status="superseded"; memory.superseded_by_json=JSON.stringify({id:"memory-3",revision:1}); restore("memory-1",2,T1)(snapshot);};
+    const cases:Array<[string,(snapshot:Snapshot,manifest:Row&{counts:Record<string,number>})=>void,string]>=[
+      // The reported case, then the same on an archive and on an edit before a supersession.
+      ["an edit's cleared approval restored",restore("memory-1",2,T1),approvalRefused.stale],
+      ["an archive's cleared approval restored",restore("memory-4",2,T1),approvalRefused.stale],
+      ["an approval an edit cleared before the supersession",restore("memory-5",2,T1),approvalRefused.stale],
+      ["a later re-approval's predecessor restored",restore("memory-6",2,T1),approvalRefused.stale],
+      // A current approval claimed by a superseded memory: beside its supersession, or in place of it.
+      ["a superseded memory's own approval beside its supersession",(snapshot,manifest)=>{restore("memory-2",3,T3)(snapshot);
+        snapshot.history.push({...event(snapshot,"memory-2","approved"),ordinal:snapshot.history.length+1,revision:3,created_at:T3}); manifest.counts.history=snapshot.history.length;},approvalRefused.rewritten],
+      ["a superseded memory's supersession relabelled as its approval",snapshot=>{restore("memory-2",3,T3)(snapshot);
+        Object.assign(event(snapshot,"memory-2","superseded"),{operation:"approved",principal_id:OPERATOR,authentication_method:"local_lock"});},approvalRefused.stale],
+      // A supersession the history and replacement do not show.
+      ["an edit relabelled as a supersession in the memory only",relabelled,approvalRefused.supersession],
+      ["an edit relabelled as a supersession in its history too",snapshot=>{relabelled(snapshot); event(snapshot,"memory-1","updated").operation="superseded";},approvalRefused.supersession],
+      ["a memory superseded by itself",snapshot=>{row(snapshot.memories,"memory-2").superseded_by_json=JSON.stringify({id:"memory-2",revision:1});},approvalRefused.supersession],
+      ["a replacement revision never reached",snapshot=>{row(snapshot.memories,"memory-2").superseded_by_json=JSON.stringify({id:"memory-3",revision:9});},approvalRefused.supersession],
+      ["a supersession recorded as an edit",snapshot=>{event(snapshot,"memory-2","superseded").operation="updated";},approvalRefused.supersession],
+      ["a supersession event at another time",snapshot=>{event(snapshot,"memory-2","superseded").created_at=T2;},approvalRefused.supersession],
+      ["a supersession from another approval",snapshot=>{const entry=event(snapshot,"memory-2","superseded"); entry.previous_json=JSON.stringify({...JSON.parse(String(entry.previous_json)),approval:{revision:2,principalId:WRITER,approvedAt:T2}});},approvalRefused.supersession],
+      // A kept approval dropped, and another write at a current approval's revision.
+      ["a supersession's kept approval dropped",snapshot=>{row(snapshot.memories,"memory-2").approval_json=null;},approvalRefused.dropped],
+      ["an edit beside a current approval",(snapshot,manifest)=>{snapshot.history.push({...event(snapshot,"memory-6","updated"),ordinal:snapshot.history.length+1,revision:4,created_at:T3}); manifest.counts.history=snapshot.history.length;},approvalRefused.rewritten],
+    ];
+    // The export refuses the reported case, an approval cleared before a supersession and a dropped kept approval before any file is written, by the same rule.
+    const changed=(change:(snapshot:Snapshot)=>void)=>({schemaVersion:()=>source.store.schemaVersion(),exportKnowledgeProject:(id:string)=>{const value=source.store.exportKnowledgeProject(id)!; change(value as unknown as Snapshot); return value;}});
+    for (const index of [0,2,13]) {
+      const [name,change,message]=cases[index]!, destination=join(sourceRoot,`refused-${index}`);
+      expect(()=>exportKnowledgeProject(changed(snapshot=>change(snapshot,{counts:{}})),source.identity,projectId,destination,source.attachmentDirectory,source.writer,{applicationVersion:"test"}),name)
+        .toThrowError(expect.objectContaining({code:"invalid_request",message}));
+      expect(existsSync(destination),name).toBe(false);
+      expect(readdirSync(sourceRoot).filter(entry=>entry.includes(".partial-")),name).toEqual([]);
+    }
+    const {destination,manifest}=exported(source,sourceRoot); source.store.close();
+    expect(manifest.formatVersion).toBe(2);
+    const w=world(targetRoot), pristine=["project.json","manifest.json"].map(file=>[join(destination,file),readFileSync(join(destination,file))] as const);
+    const reset=()=>{for (const [file,bytes] of pristine) writeFileSync(file,bytes);};
+    for (const [name,change,message] of cases) {
+      reset(); rewrite(destination,change);
+      expect(()=>w.run(destination),name).toThrowError(expect.objectContaining({code:"invalid_request",message}));
+      // No project, attachment or principal change.
+      w.refused(destination,message);
+    }
+    // Positive control: the untouched export, with every real approval, cleared approval and kept one, imports unchanged.
+    reset();
+    expect(w.run(destination).formatVersion).toBe(2);
+    expect(w.store.exportKnowledgeProject(projectId)).toEqual(snapshot);
     expect(w.principals()).toEqual(w.before);
     w.store.close();
   });

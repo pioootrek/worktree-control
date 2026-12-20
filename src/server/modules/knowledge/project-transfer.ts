@@ -111,6 +111,45 @@ function storedApproval(stored: string): { revision: number; principalId: string
 const time = (value: unknown) => typeof value === "string" ? Date.parse(value) : Number.NaN;
 const approvalRefusal = (reason: string) => new KnowledgeError("invalid_request", `Knowledge export records an approval by the reserved operator author ${reason}.`);
 
+/** A JSON object stored as text, or null when the value is not one. */
+function storedObject(stored: unknown): Record<string, unknown> | null {
+  if (typeof stored !== "string") return null;
+  let value: unknown;
+  try { value = JSON.parse(stored); } catch { return null; }
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/**
+ * Whether `memory`, superseded at its current revision, shows the one
+ * supersession the memory writer (`knowledge-memory-service.ts`) records:
+ * a different memory of the project as its replacement, at a revision that
+ * replacement reached by then; the memory's only history event at its
+ * current revision, `superseded`, of the project and at the memory's last
+ * update; and that event's previous state, as the store records it, is the
+ * same memory one revision earlier, active, unchanged in content and
+ * holding `approval`, which was its last write. Read only for a memory that
+ * carries an approval by the reserved author.
+ */
+function realSupersession(memory: Record<string, unknown>, approval: { revision: number; principalId: string; approvedAt: string }, projectId: unknown,
+  memories: ReadonlyMap<unknown, Record<string, unknown>>, writes: (memoryId: unknown, revision: unknown) => ReadonlyArray<Record<string, unknown>>): boolean {
+  const current = memory.revision, replacedBy = storedObject(memory.superseded_by_json);
+  const replacement = replacedBy ? memories.get(replacedBy.id) : undefined;
+  const replacedAt = replacedBy?.revision, reached = replacement?.revision;
+  if (typeof current !== "number" || !replacement || replacement.id === memory.id || replacement.project_id !== projectId
+    || typeof replacedAt !== "number" || !Number.isSafeInteger(replacedAt) || replacedAt < 1 || typeof reached !== "number" || replacedAt > reached
+    || !(time(replacement.created_at) <= time(memory.updated_at))) return false;
+  const found = writes(memory.id, current), event = found[0];
+  if (found.length !== 1 || !event || event.operation !== "superseded" || event.project_id !== projectId || event.created_at !== memory.updated_at) return false;
+  const previous = storedObject(event.previous_json);
+  if (!previous) return false;
+  let tags: unknown, sources: unknown;
+  try { tags = JSON.parse(String(memory.tags_json)); sources = JSON.parse(String(memory.sources_json)); } catch { return false; }
+  return previous.id === memory.id && previous.projectId === projectId && previous.status === "active" && previous.supersededBy === null && previous.revision === current - 1
+    && previous.title === memory.title && previous.body === memory.body && previous.category === memory.category && previous.legacyId === memory.legacy_id
+    && previous.createdBy === memory.created_by && previous.createdAt === memory.created_at && previous.updatedAt === approval.approvedAt
+    && canonical(previous.tags) === canonical(tags) && canonical(previous.sources) === canonical(sources) && canonical(previous.approval) === canonical(approval);
+}
+
 /**
  * The approvals of the reserved operator author, checked after
  * {@link validateProvenance} (so every history row already pairs the
@@ -120,16 +159,31 @@ const approvalRefusal = (reason: string) => new KnowledgeError("invalid_request"
  * import also the importer's clock. It is read only for an operator
  * approval, so a project without one is checked as before.
  *
+ * The memory writer (`knowledge-memory-service.ts`) records one history
+ * event per memory revision. An approval sets the memory's approval at the
+ * new revision; a supersession, from an active memory, keeps the approval
+ * the memory held; every other write (edit, archive, restore) clears it. So
+ * a memory holds an approval only while it is active and the approval was
+ * its last write, or once superseded straight after that approval.
+ *
  * - A current approval by the reserved author has exactly one `approved`
  *   history event of its memory at its revision, and that event matches it by
  *   project, memory, revision, author and time and records a local method.
- *   No event is missing evidence; more than one, by any author, is ambiguous.
+ *   No event is missing evidence; more than one, by any author, is ambiguous,
+ *   and so is another write of the memory at that revision.
+ * - That approval is held by an active memory at its revision, or by a
+ *   memory superseded at the next revision through a real supersession
+ *   ({@link realSupersession}). An archived memory, an active memory written
+ *   again since, or a memory edited between the approval and its
+ *   supersession holds none: such an approval is stale.
  * - Every `approved` event by the reserved author is one approval of a memory
- *   of this project, the only one at its revision, at a revision the memory
- *   reached after its creation (2 or later, at most the current revision).
- *   When that is the current revision the approval was the memory's last
- *   write, so the memory carries it. An earlier event stays valid after a
- *   later edit, archive, approval or supersession: history is preserved.
+ *   of this project, the only write of the memory at its revision, at a
+ *   revision the memory reached after its creation (2 or later, at most the
+ *   current revision). When that is the current revision the approval was the
+ *   memory's last write, so the memory carries it; when the memory was
+ *   superseded at the next revision, it keeps it. An earlier event stays valid
+ *   after a later edit, archive, restore, approval or supersession: history
+ *   is preserved.
  * - Approval times lie between the memory's creation and its last update,
  *   and none is later than `latest`.
  *
@@ -140,17 +194,24 @@ const approvalRefusal = (reason: string) => new KnowledgeError("invalid_request"
 function validateOperatorApprovals(snapshot: KnowledgeProjectSnapshot, latest: () => number): void {
   const projectId = snapshot.project.id;
   const key = (memoryId: unknown, revision: unknown) => JSON.stringify([memoryId, revision]);
-  const events = new Map<string, Array<Record<string, unknown>>>();
+  // Every memory history event by revision, and the `approved` events among them.
+  const events = new Map<string, Array<Record<string, unknown>>>(), written = new Map<string, Array<Record<string, unknown>>>();
+  const add = (map: Map<string, Array<Record<string, unknown>>>, at: string, entry: Record<string, unknown>) => { const list = map.get(at); if (list) list.push(entry); else map.set(at, [entry]); };
   for (const entry of snapshot.history) {
-    if (entry.operation !== "approved" || entry.record_kind !== "memory") continue;
-    const at = key(entry.record_id, entry.revision), list = events.get(at);
-    if (list) list.push(entry); else events.set(at, [entry]);
+    if (entry.record_kind !== "memory") continue;
+    const at = key(entry.record_id, entry.revision);
+    add(written, at, entry);
+    if (entry.operation === "approved") add(events, at, entry);
   }
+  const writes = (memoryId: unknown, revision: unknown) => written.get(key(memoryId, revision)) ?? [];
   const memories = new Map<unknown, Record<string, unknown>>(snapshot.memories.map(memory => [memory.id, memory]));
   const withinMemory = (memory: Record<string, unknown>, at: unknown) => {
     const moment = time(at);
     if (Number.isNaN(moment) || moment > latest()) throw approvalRefusal("dated after the export or the import; the evidence is from the future");
     if (!(time(memory.created_at) <= moment && moment <= time(memory.updated_at))) throw approvalRefusal("outside the life of its memory; the evidence is inconsistent");
+  };
+  const soleWrite = (memoryId: unknown, revision: unknown) => {
+    if (writes(memoryId, revision).length !== 1) throw approvalRefusal("whose memory records another write at the approval's revision; the evidence is ambiguous");
   };
   for (const memory of snapshot.memories) {
     if (typeof memory.approval_json !== "string") continue;
@@ -166,6 +227,15 @@ function validateOperatorApprovals(snapshot: KnowledgeProjectSnapshot, latest: (
       || event.created_at !== approval.approvedAt || typeof current !== "number" || approval.revision < 2 || approval.revision > current) {
       throw approvalRefusal("that does not match its history event by project, memory, revision, author, method and time; the evidence is inconsistent");
     }
+    soleWrite(memory.id, approval.revision);
+    // Held by the active memory it was the last write of, or kept by a supersession straight after it.
+    if (memory.status === "superseded" && approval.revision === current - 1) {
+      if (!realSupersession(memory, approval, projectId, memories, writes)) {
+        throw approvalRefusal("kept by a supersession that its replacement and history do not show; the evidence is inconsistent");
+      }
+    } else if (memory.status !== "active" || approval.revision !== current) {
+      throw approvalRefusal("that its memory no longer holds after a later edit, archive or supersession; the evidence is stale");
+    }
     withinMemory(memory, approval.approvedAt);
   }
   for (const entry of snapshot.history) {
@@ -179,9 +249,15 @@ function validateOperatorApprovals(snapshot: KnowledgeProjectSnapshot, latest: (
     if (typeof revision !== "number" || typeof current !== "number" || revision < 2 || revision > current) {
       throw approvalRefusal("at a revision its memory never reached by an approval; the evidence is inconsistent");
     }
+    soleWrite(entry.record_id, revision);
+    const carried = typeof memory.approval_json === "string" && storedApproval(memory.approval_json)?.revision === revision;
     // The approval was the memory's last write: the memory must carry it, matched above.
-    if (revision === current && (typeof memory.approval_json !== "string" || storedApproval(memory.approval_json)?.revision !== revision)) {
+    if (revision === current && !carried) {
       throw approvalRefusal("whose memory does not carry the approval of its last write; the evidence is inconsistent");
+    }
+    // A supersession straight after the approval keeps it, so the superseded memory carries it too.
+    if (revision === current - 1 && memory.status === "superseded" && writes(entry.record_id, current).some(write => write.operation === "superseded") && !carried) {
+      throw approvalRefusal("whose superseded memory does not keep the approval its supersession preserved; the evidence is inconsistent");
     }
     withinMemory(memory, entry.created_at);
   }
