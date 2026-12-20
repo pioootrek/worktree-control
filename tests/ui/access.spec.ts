@@ -2,25 +2,27 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import type { ControllerDashboardResponse } from "../../src/shared/contracts";
 import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } from "./coordination-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
+import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
 
-// Knowledge reads its actor from the fixture's `session.describe`, as the shell does. These tests never refuse
-// that operation (the shell would end the session); Knowledge denials come from `/api/knowledge` itself.
+// Knowledge runs on the dashboard session (D3-2b): it describes the session as the shell does, discovers its projects
+// in the registry (`project.list`, `project.status`) and reads its content on `/api/operations/knowledge.*`. Its
+// discovery reads are the shell's operations, so a test refuses one of them only once, right before Knowledge reads.
+
+/** An empty backlog for the one shared Knowledge project; any other content read is a fixture violation. */
+function sharedKnowledge(): KnowledgeOperationsFixture {
+  const knowledge = createKnowledgeOperations();
+  knowledge.handle(({ name }) => name === "tasks"
+    ? { result: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } }
+    : undefined);
+  return knowledge;
+}
+const sharedRegistry = () => ({ projects: [knowledgeRegistryProject("shared", "Shared knowledge")] });
 
 test("signs in with the installation token once for the dashboard and knowledge", async ({ page }) => {
-  // Routes registered after the fixture take precedence over its catch-all API handler.
-  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN, openWithToken: false });
+  const f = await mountKnowledgeDashboard(page, dashboardFixture(), { accessToken: INSTALLATION_TOKEN, openWithToken: false, registry: sharedRegistry() }, sharedKnowledge());
   const retired: string[] = [];
   page.on("request", request => { if (new URL(request.url()).pathname === "/api/identity") retired.push(request.url()); });
-  const knowledgeHeaders: string[] = [];
-  await page.route("**/api/knowledge", route => {
-    knowledgeHeaders.push(route.request().headers().authorization ?? "");
-    const { operation } = route.request().postDataJSON();
-    const project = { id: "shared", name: "Shared knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-    if (operation === "projects") return route.fulfill({ json: { items: [project], nextOffset: null } });
-    if (operation === "project") return route.fulfill({ json: project });
-    return route.fulfill({ json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } });
-  });
 
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
   await page.getByLabel("Access token", { exact: true }).fill(`${INSTALLATION_TOKEN.slice(0, -1)}b`);
@@ -43,8 +45,11 @@ test("signs in with the installation token once for the dashboard and knowledge"
   const describes = f.operations.slice(signedIn).filter(call => call.operation === "session.describe");
   expect(describes.length).toBeGreaterThan(shellDescribes);
   expect(describes.every(call => call.authorization === `Bearer ${INSTALLATION_TOKEN}` && call.cookie === null && call.productToken === null)).toBe(true);
-  expect(knowledgeHeaders.length).toBeGreaterThan(0);
-  expect(knowledgeHeaders.every(header => header === `Bearer ${INSTALLATION_TOKEN}`)).toBe(true);
+  // Its content went to the operations surface with the same bearer and the tab's binding; nothing used the legacy route.
+  expect(f.knowledge.calls.map(call => call.name)).toContain("tasks");
+  expect(f.knowledge.calls.every(call => call.authorization === `Bearer ${INSTALLATION_TOKEN}` && call.cookie === null && call.productToken === null && call.coordination !== null)).toBe(true);
+  expect(f.knowledge.calls.find(call => call.name === "tasks")!.input).toMatchObject({ projectId: "shared" });
+  expect(f.knowledge.legacy).toEqual([]);
   expect(retired).toEqual([]);
 
   await openPreferences(page);
@@ -58,16 +63,7 @@ test("signs in with the installation token once for the dashboard and knowledge"
 test("open mode needs no sign-in and shows that authentication is off", async ({ page }) => {
   const data = dashboardFixture();
   data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
-  const f = await mountDashboard(page, data, { openMode: true, openWithToken: false });
-  let denied = false;
-  await page.route("**/api/knowledge", route => {
-    const project = { id: "shared", name: "Shared knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-    const { operation } = route.request().postDataJSON();
-    if (denied && operation === "projects") return route.fulfill({ status: 401, json: { code: "invalid_credential", error: "Denied" } });
-    if (operation === "projects") return route.fulfill({ json: { items: [project], nextOffset: null } });
-    if (operation === "project") return route.fulfill({ json: project });
-    return route.fulfill({ json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } });
-  });
+  const f = await mountKnowledgeDashboard(page, data, { openMode: true, openWithToken: false, registry: sharedRegistry() }, sharedKnowledge());
 
   await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
@@ -81,11 +77,17 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
   const describes = f.operations.filter(call => call.operation === "session.describe");
   expect(describes.length).toBeGreaterThanOrEqual(2);
   expect(describes.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
-  denied = true;
+  expect(f.knowledge.calls.length).toBeGreaterThan(0);
+  expect(f.knowledge.calls.every(call => call.authorization === null && call.cookie === null && call.productToken === null && call.coordination !== null)).toBe(true);
+  // A 401 of Knowledge's discovery reports a lost login; the dashboard's new bootstrap finds the open session still there.
+  const before = describes.length;
+  const refusal = answerOnce(f.knowledge, "project.list", knowledgeRefusal.unauthenticated("credential_required"));
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByText("Could not access Knowledge in the current open session.", { exact: false })).toBeVisible();
+  expect(refusal.consumed()).toBe(true);
+  await expect.poll(() => f.operations.filter(call => call.operation === "session.describe").length).toBeGreaterThanOrEqual(before + 2);
+  await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
-  denied = false;
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
@@ -93,27 +95,21 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
 });
 
 test("rejected shared Knowledge access keeps the Worktree Control session and offers retry", async ({ page }) => {
-  const f = await mountDashboard(page, undefined, { accessToken: INSTALLATION_TOKEN, openWithToken: false });
-  let denied = true;
-  await page.route("**/api/knowledge", route => {
-    const project = { id: "shared", name: "Shared knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-    const { operation } = route.request().postDataJSON();
-    if (denied && operation === "projects") return route.fulfill({ status: 403, json: { code: "knowledge_forbidden", error: "Denied" } });
-    if (operation === "projects") return route.fulfill({ json: { items: [project], nextOffset: null } });
-    if (operation === "project") return route.fulfill({ json: project });
-    return route.fulfill({ json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } });
-  });
+  const f = await mountKnowledgeDashboard(page, dashboardFixture(), { accessToken: INSTALLATION_TOKEN, openWithToken: false, registry: sharedRegistry() }, sharedKnowledge());
   await page.getByLabel("Access token", { exact: true }).fill(INSTALLATION_TOKEN);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("Fixture Web").first()).toBeVisible();
+  // The shell has read the registry; Knowledge's own discovery read is refused once.
+  const refusal = answerOnce(f.knowledge, "project.list", knowledgeRefusal.forbidden());
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
   await expect(page.getByText("Knowledge rejected the current Worktree Control session.", { exact: false })).toBeVisible();
+  expect(refusal.consumed()).toBe(true);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(INSTALLATION_TOKEN);
   await openPreferences(page);
   await expect(page.getByRole("menuitem", { name: "Sign out", exact: true })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: "Disconnect Knowledge access" })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  denied = false;
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
   expect(f.errors).toEqual([]);
@@ -585,6 +581,8 @@ const seedMarkers = (page: Page, values: Record<string, string>) => page.evaluat
   for (const [key, value] of Object.entries(values)) sessionStorage.setItem(key, value);
 }, values);
 const readMarkers = (page: Page, keys: string[]) => page.evaluate(keys => Object.fromEntries(keys.map(key => [key, sessionStorage.getItem(key)])), keys);
+/** The obsolete separate Knowledge credential under both prefixes: every start of the dashboard removes it, whatever happens next. */
+const OBSOLETE_KNOWLEDGE_CREDENTIALS = { "worktree-control-knowledge-token": null, "worktree-switcher-knowledge-token": null };
 /** The session's markers removed, every kept marker unchanged. */
 const endedMarkers = (access: "open" | "installation") => ({
   ...Object.fromEntries(Object.keys(sessionMarkers(access)).map(key => [key, null])),
@@ -606,11 +604,12 @@ test("an open reload keeps the session through a 503 and ends it on a 401, and a
   const keys = Object.keys(seeded);
   await seedMarkers(page, seeded);
 
-  // A temporary failure of the initial description proves nothing about the credential: every value stays.
+  // A temporary failure of the initial description proves nothing about the credential: the session's drafts and
+  // schedule credentials stay. The obsolete Knowledge credential is gone all the same; no session uses it any more.
   describe = "unavailable";
   await page.reload();
   await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
-  expect(await readMarkers(page, keys)).toEqual(seeded);
+  expect(await readMarkers(page, keys)).toEqual({ ...seeded, ...OBSOLETE_KNOWLEDGE_CREDENTIALS });
 
   // The controller now requires sign-in: the open session's drafts and separate credentials end, under both prefixes.
   describe = "refused";

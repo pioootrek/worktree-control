@@ -1,9 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
 
-const project = { id: "knowledge-only", name: "Knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
+const project = { id: "knowledge-only", name: "Knowledge" };
 const note = { id: "memory-1", projectId: project.id, title: "Storage decision", body: "Read the plan attached to this note.", category: "decision", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "owner", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
 const markdown = "# Storage plan\n\n| Stage | Result |\n| --- | --- |\n| One | SQLite |\n\n```ts\nconst owner = true;\n```\n\n[Portability](./database-portability.md)\n\n[Jump](#storage-plan)\n\n![Diagram](../assets/diagram.png)\n\n[Unsafe](javascript:alert(1))\n\n<img src=x onerror=alert(1)>\n\n![Remote](https://tracker.example/remote.png)"
   + Array.from({ length: 80 }, (_, index) => `\n\nParagraph ${index + 1}: a document remains readable during routine refreshes.`).join("");
@@ -21,45 +22,44 @@ const files = [
   { id: "huge", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "huge.md", relativePath: "notes/huge.md", mediaType: "text/markdown", size: 256 * 1024 + 1, sha256: "t", createdBy: "owner", createdAt: "2026-01-01" },
 ];
 
-// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
+// The installation session is shared with Knowledge: the fixture describes it and the registry lists the project. The
+// note's content is read on `/api/operations/knowledge.*`; its documents are the attachment family, which stays on the
+// legacy `/api/knowledge` route (`knowledge-operations-fixture` refuses any other name there).
 async function mountDocuments(page: Page) {
   const data = dashboardFixture(); data.projects = [];
-  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
-  const requests: Array<{ operation: string; input: Record<string, unknown>; token: string }> = [];
+  const knowledge = createKnowledgeOperations();
   let denied = false;
   let denyListing = false;
   let listedFiles = files;
   let listingGate: Promise<void> | null = null;
   let completedListings = 0;
   let pendingListings = 0;
-  await page.route("**/api/knowledge", async route => {
-    const { operation, input } = route.request().postDataJSON();
-    requests.push({ operation, input, token: route.request().headers().authorization ?? "" });
-    const result = (items: unknown[]) => ({ items, nextOffset: null });
-    if (operation === "projects") return route.fulfill({ json: result([project]) });
-    if (operation === "project") return route.fulfill({ json: project });
-    if (operation === "search") return route.fulfill({ json: result([{ ...note, kind: "memory", excerpt: note.body, threadId: null }]) });
-    if (operation === "memory") return route.fulfill({ json: note });
-    if (operation === "history") return route.fulfill({ json: result([]) });
+  knowledge.handle(({ name }) => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
+    const result = (items: unknown[]) => ({ result: { items, nextOffset: null } });
+    if (name === "search") return result([{ ...note, kind: "memory", excerpt: note.body, threadId: null }]);
+    if (name === "memory") return { result: note };
+    if (name === "history") return result([]);
+    return undefined;
+  });
+  knowledge.handleLegacy(async ({ operation, input }) => {
+    const result = (items: unknown[]) => ({ json: { items, nextOffset: null } });
     if (operation === "attachments") {
       pendingListings += 1;
-      try {
-        if (listingGate) await listingGate;
-        if (denyListing) await route.fulfill({ status: 403, json: { code: "forbidden", error: "Denied" } });
-        else await route.fulfill({ json: result(listedFiles) });
-        completedListings += 1;
-      } catch { /* A newer refresh may abort an earlier listing request. */ }
-      finally { pendingListings -= 1; }
-      return;
+      if (listingGate) await listingGate;
+      // A listing counts once its answer reached the page; a newer refresh may abort an earlier listing request.
+      const settled = (delivered: boolean) => { if (delivered) completedListings += 1; pendingListings -= 1; };
+      return { ...(denyListing ? { status: 403, json: { code: "forbidden", error: "Denied" } } : result(listedFiles)), settled };
     }
     if (operation === "attachment") {
-      if (denied) return route.fulfill({ status: 403, json: { code: "forbidden", error: "Denied" } });
+      if (denied) return { status: 403, json: { code: "forbidden", error: "Denied" } };
       const file = listedFiles.find(item => item.id === input.attachmentId);
-      if (!file) return route.fulfill({ status: 404, json: { code: "not_found", error: "Not found" } });
-      return route.fulfill({ json: { attachment: file, dataBase64: bytesById[file.id]?.toString("base64") ?? "" } });
+      if (!file) return { status: 404, json: { code: "not_found", error: "Not found" } };
+      return { json: { attachment: file, dataBase64: bytesById[file.id]?.toString("base64") ?? "" } };
     }
-    return route.fulfill({ status: 404, json: { code: "not_found", error: "Not found" } });
+    return undefined;
   });
+  const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(project.id, project.name)] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
@@ -67,6 +67,8 @@ async function mountDocuments(page: Page) {
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
   await page.getByRole("link", { name: note.title, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
+  /** The attachment family's requests on the legacy route. */
+  const requests = knowledge.legacy;
   return { ...fixture, requests, deny: (value: boolean) => { denied = value; }, denyListing: (value: boolean) => { denyListing = value; },
     setListing: (value: typeof files) => { listedFiles = value; }, completedListings: () => completedListings, pendingListings: () => pendingListings,
     holdListings: () => { let release!: () => void; listingGate = new Promise<void>(resolve => { release = resolve; }); return () => { listingGate = null; release(); }; } };
@@ -162,7 +164,10 @@ test("signing out clears an open document before the next session can read it", 
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
   await expect.poll(() => fixture.requests.filter(call => call.operation === "attachment").length).toBeGreaterThan(reads);
   await expect(page.getByRole("heading", { name: "Storage plan" })).toHaveCount(0);
-  expect(fixture.requests.every(call => call.token === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toBe(true);
+  // Both surfaces carried the installation bearer alone; only the operations surface presented the tab's binding.
+  expect(fixture.requests.every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.coordination === null)).toBe(true);
+  expect(fixture.knowledge.calls.length).toBeGreaterThan(0);
+  expect(fixture.knowledge.calls.every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.coordination !== null)).toBe(true);
   expect(fixture.errors).toEqual([]);
 });
 

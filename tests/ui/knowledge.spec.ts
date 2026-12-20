@@ -1,6 +1,10 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { isCoordinationOperation, type CoordinationFixture } from "./coordination-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureRegistryAnswer, type FixtureRegistry } from "./dashboard-fixture";
+import {
+  answerOnce, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject,
+  mountKnowledgeDashboard, type KnowledgeOutcome,
+} from "./knowledge-operations-fixture";
 import type { TaskStateInput, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
 import { openPreferences, selectLanguage } from "./shell-actions";
 
@@ -16,40 +20,48 @@ async function signIn(page: Page) {
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
-// The fixture describes the installation actor for the shell and Knowledge alike. Tests never refuse
-// `session.describe`: the shell would end the whole session. Knowledge denials come from its own route.
+/** The editor's message for a refused save, and for a sent save whose outcome the client cannot rule out. */
+const SAVE_FAILED = "Saving failed.";
+const OUTCOME_UNKNOWN = "It is not known whether the save succeeded.";
+/** The runner's idempotency key as the editors make it: 24 random bytes in hex. */
+const EDITOR_KEY = /^[0-9a-f]{48}$/;
+const FIXTURE_AT = "2026-01-01T00:00:00.000Z";
+
+// Knowledge runs on the installation session itself (D3-2b): its identity is the fixture's `session.describe`, its
+// projects the registry's `project.list` and `project.status`, and its content `/api/operations/knowledge.*`
+// (`knowledge-operations-fixture`). Tests refuse a shared read only once, right after a Knowledge action, while the
+// shell is idle; the shell's own reads keep the fixture's answer.
 /** `acceptedTokens` adds bearers the fixture accepts, such as the open-mode marker of a session that switches to open mode. */
 interface KnowledgeMountOptions { withRuntimeProject?: boolean; acceptedTokens?: string[] }
+
+type FixtureRecord = { id: string; projectId: string; title: string; body?: string; description?: string; priority?: string; status?: string; revision: number; createdBy: string; createdAt?: string; updatedAt?: string; presentation?: { displayTitle: string; preview: string; imported: boolean; replyCount: number } };
 
 async function mountKnowledge(page: Page, { withRuntimeProject = false, acceptedTokens }: KnowledgeMountOptions = {}) {
   const data = dashboardFixture();
   if (!withRuntimeProject) data.projects = [];
-  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, ...(acceptedTokens ? { acceptedTokens } : {}) });
-  const project = { id: "knowledge-only", name: "Knowledge without server", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-  const records: Array<{ id: string; projectId: string; title: string; body?: string; description?: string; priority?: string; status?: string; revision: number; createdBy: string; presentation?: { displayTitle: string; preview: string; imported: boolean; replyCount: number } }> = [];
+  const project = knowledgeRegistryProject("knowledge-only", "Knowledge without server");
+  const registry: FixtureRegistry = { projects: [project] };
+  const knowledge = createKnowledgeOperations();
+  const records: FixtureRecord[] = [];
   const replies: Array<{ id: string; threadId: string; body: string; revision: number; createdBy: string; createdAt?: string; historicalImport?: { sourceAttribution: "verified" | "unverified"; sourceAuthor: string | null; sourceDate: string | null; sourceDateStatus: "valid" | "missing" | "invalid" | "unverified"; sourceOrder: "verified" | "unverified" } }> = [];
-  const calls: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const taskStates = new Map<string, unknown>();
-  const saved = new Map<string, unknown>();
-  const savedInputs = new Map<string, string>();
   let failSave = false;
-  let loseResponse = false;
-  await page.route("**/api/knowledge", async route => {
-    const request = route.request().postDataJSON(); calls.push(request);
-    const { operation, input } = request;
-    const pageResult = (items: unknown[]) => ({ items, nextOffset: null });
-    if (operation === "projects") return route.fulfill({ json: pageResult([project]) });
-    if (operation === "project") return route.fulfill({ json: project });
-    if (operation === "tasks" || operation === "threads") {
-      const matching = records.filter(record => (operation === "tasks" ? "description" in record : "body" in record) && (!input.query || [record.presentation?.displayTitle,record.title,record.id].some(value=>value?.toLowerCase().includes(input.query.toLowerCase()))));
+  knowledge.handle(({ name, input }): KnowledgeOutcome => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
+    const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+    if (name === "tasks" || name === "threads") {
+      const matching = records.filter(record => (name === "tasks" ? "description" in record : "body" in record) && (!query || [record.presentation?.displayTitle, record.title, record.id].some(value => value?.toLowerCase().includes(query))));
       const active = matching.filter(record => record.status !== "done" && record.status !== "archived");
       const filtered = matching.filter(record => (!input.activeOnly || (record.status !== "done" && record.status !== "archived")) && (!input.status || record.status === input.status) && (!input.priority || record.priority === input.priority));
-      const offset = input.offset ?? 0, limit = input.limit ?? 25;
-      return route.fulfill({ json: { items: filtered.slice(offset, offset + limit), nextOffset: filtered.length > offset + limit ? offset + limit : null, ...(operation === "tasks" ? { total: filtered.length, counts: { active: active.length, now: active.filter(r => r.priority === "now").length, next: active.filter(r => r.priority === "next").length, blocked: active.filter(r => r.status === "blocked").length, done: matching.filter(r => r.status === "done").length, all: matching.length } } : {}) } });
+      const offset = typeof input.offset === "number" ? input.offset : 0, limit = typeof input.limit === "number" ? input.limit : 25;
+      return { result: { items: filtered.slice(offset, offset + limit), nextOffset: filtered.length > offset + limit ? offset + limit : null, ...(name === "tasks" ? { total: filtered.length, counts: { active: active.length, now: active.filter(r => r.priority === "now").length, next: active.filter(r => r.priority === "next").length, blocked: active.filter(r => r.status === "blocked").length, done: matching.filter(r => r.status === "done").length, all: matching.length } } : {}) } };
     }
-    if (operation === "task" || operation === "thread") return route.fulfill({ json: records.find(record => record.id === (input.taskId ?? input.threadId)) });
-    if (operation === "relations") return route.fulfill({ json: pageResult([]) });
-    if (operation === "replies") {
+    if (name === "task" || name === "thread") {
+      const record = records.find(candidate => candidate.id === (input.taskId ?? input.threadId));
+      return record ? { result: record } : knowledgeRefusal.notFound();
+    }
+    if (name === "relations") return { result: { items: [], nextOffset: null } };
+    if (name === "replies") {
       const limit = typeof input.limit === "number" ? input.limit : 25;
       const threadReplies = replies.filter(reply => reply.threadId === input.threadId);
       let offset = typeof input.offset === "number" ? input.offset : 0;
@@ -59,42 +71,58 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
         target = { targetFound: index >= 0 };
         if (index >= 0) offset = Math.floor(index / limit) * limit;
       }
-      return route.fulfill({ json: { items: threadReplies.slice(offset, offset + limit), nextOffset: threadReplies.length > offset + limit ? offset + limit : null, offset, ...target } });
+      return { result: { items: threadReplies.slice(offset, offset + limit), nextOffset: threadReplies.length > offset + limit ? offset + limit : null, offset, ...target } };
     }
-    if (operation === "task_state") return route.fulfill({ json: taskStates.get(input.taskId) ?? { task: records.find(record => record.id === input.taskId), state: null, stateUnreadable: false, replyThreadIds: {},
+    if (name === "task_state") return { result: taskStates.get(String(input.taskId)) ?? { task: records.find(record => record.id === input.taskId), state: null, stateUnreadable: false, replyThreadIds: [],
       assessment: { freshness: "missing", changes: { taskRevisions: 0, statusChanged: false, descriptionChanged: false, memoriesChanged: 0, attachmentsAdded: 0, repliesAdded: 0, staleSources: 0, inactiveSources: 0 }, changeCount: 0, findings: [], ownerConsent: "unknown", approvalMethod: null, evidence: null },
-      systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } });
-    if (failSave) return route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
-    if (saved.has(input.idempotencyKey)) {
-      if (savedInputs.get(input.idempotencyKey) !== JSON.stringify(input)) return route.fulfill({ status: 409, json: { code: "idempotency_conflict", error: "Different committed input" } });
-      return route.fulfill({ json: { value: saved.get(input.idempotencyKey), replayed: true } });
+      systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } };
+    if (!["create_thread", "create_reply", "create_task", "task_from_thread", "update_task"].includes(name)) return undefined;
+    if (failSave) return knowledgeRefusal.unavailable("not_started");
+    if (name === "create_reply") {
+      const reply = { id: `r${replies.length}`, threadId: String(input.threadId), body: String(input.body), revision: 1, createdBy: "installation" };
+      replies.push(reply);
+      return { result: reply };
     }
-    savedInputs.set(input.idempotencyKey, JSON.stringify(input));
-    if (operation === "create_reply") {
-      const reply = { id: `r${replies.length}`, threadId: input.threadId, body: input.body, revision: 1, createdBy: "installation" }; replies.push(reply); saved.set(input.idempotencyKey, reply);
-      return route.fulfill({ json: { value: reply, replayed: false } });
+    if (name === "update_task") {
+      const record = records.find(candidate => candidate.id === input.taskId);
+      if (!record) return knowledgeRefusal.notFound();
+      if (record.revision !== input.expectedRevision) return knowledgeRefusal.revisionConflict();
+      Object.assign(record, { title: input.title, description: input.description, priority: input.priority, status: input.status, revision: record.revision + 1 });
+      return { result: record };
     }
-    if (operation === "update_task") {
-      const record = records.find(record => record.id === input.taskId)!;
-      if (record.revision !== input.expectedRevision) return route.fulfill({ status: 409, json: { code: "revision_conflict", currentRevision: record.revision, error: "Conflict" } });
-      Object.assign(record, { title: input.title, description: input.description, priority: input.priority, status: input.status, revision: record.revision + 1 }); saved.set(input.idempotencyKey, record);
-      return route.fulfill({ json: { value: record, replayed: false } });
-    }
-    const record = { id: `k${records.length}`, projectId: project.id, title: input.title, ...(operation === "create_thread" ? { body: input.body } : { description: input.description, status: "open", priority: input.priority ?? "later" }), revision: 1, createdBy: "installation" };
+    // Thread creation answers the thread in exactly its released fields.
+    const record: FixtureRecord = name === "create_thread"
+      ? { id: `k${records.length}`, projectId: project.projectId, title: String(input.title), body: String(input.body), revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT }
+      : { id: `k${records.length}`, projectId: project.projectId, title: String(input.title), description: String(input.description), status: "open", priority: typeof input.priority === "string" ? input.priority : "later", revision: 1, createdBy: "installation" };
     records.push(record);
-    const value = operation === "task_from_thread" ? { task: record, relation: { targetId: input.threadId } } : record;
-    saved.set(input.idempotencyKey, value);
-    if (loseResponse) { loseResponse = false; return route.abort("failed"); }
-    return route.fulfill({ json: { value, replayed: false } });
+    return { result: name === "task_from_thread" ? { task: record, relation: { targetId: input.threadId } } : record };
   });
+  const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry, ...(acceptedTokens ? { acceptedTokens } : {}) }, knowledge);
   const knowledgeNavigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await knowledgeNavigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await knowledgeNavigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.id);
-  return { ...fixture, records, replies, calls, taskStates, setFailure: (value: boolean) => { failSave = value; }, loseNextResponse: () => { loseResponse = true; } };
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.projectId);
+  return { ...fixture, project, records, replies, calls: knowledge.calls, taskStates, setFailure: (value: boolean) => { failSave = value; }, loseNextResponse: () => knowledge.loseNextWrite() };
 }
 
-function currentStateView(taskId: string, patch: { freshness?: "current" | "changed_since"; consent?: string; approvalMethod?: string | null; blockers?: TaskStateInput["blockers"]; ownerDecision?: TaskStateInput["ownerDecision"]; review?: TaskStateInput["delivery"]["review"]; outcomeSources?: TaskStateSource[]; replyThreadIds?: Record<string, string> } = {}) {
+/** Every Knowledge request was a bound POST of the installation bearer alone, with its key in the header exactly when it writes. */
+function expectKnowledgeTransport(f: Awaited<ReturnType<typeof mountKnowledge>>) {
+  const sent = f.operations.filter(call => call.operation.startsWith("knowledge."));
+  expect(sent.length).toBeGreaterThan(0);
+  for (const call of sent) {
+    expect(call).toMatchObject({ method: "POST", authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, cookie: null, productToken: null });
+    expect(call.contentType).toMatch(/^application\/json/);
+    expect(call.coordination).not.toBeNull();
+    const name = call.operation.slice("knowledge.".length);
+    if (isKnowledgeWriteName(name)) expect(call.idempotencyKey).toMatch(EDITOR_KEY);
+    else expect(call.idempotencyKey).toBeNull();
+    expect(call.body).not.toHaveProperty("idempotencyKey");
+  }
+  // Only the deferred attachment family may still reach the legacy route.
+  expect(f.knowledge.legacy.filter(call => !["attachments", "attachment", "attachment_policy"].includes(call.operation))).toEqual([]);
+}
+
+function currentStateView(taskId: string, patch: { freshness?: "current" | "changed_since"; consent?: string; approvalMethod?: string | null; blockers?: TaskStateInput["blockers"]; ownerDecision?: TaskStateInput["ownerDecision"]; review?: TaskStateInput["delivery"]["review"]; outcomeSources?: TaskStateSource[]; replyThreadIds?: Array<{ replyId: string; threadId: string }> } = {}) {
   const at = "2026-10-27T10:00:00.000Z", head = "a31f92c5e0d1b7f4c2a9e8d6b5c4a3f2e1d0c9b8", main = "c672be1a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c";
   const pr = { kind: "external", label: "PR #112", url: "https://example.invalid/pr/112" };
   const changed = patch.freshness === "changed_since";
@@ -110,7 +138,7 @@ function currentStateView(taskId: string, patch: { freshness?: "current" | "chan
       delivery: { merge: { applies: true, state: "merged", commit: head, resultCommit: main, observedAt: at, sources: [pr] }, ci: { applies: true, state: "passed", commit: head, observedAt: at, sources: [pr] },
         review: patch.review ?? { known: false }, evidence: { applies: true, state: "stored", attachments: ["att-1"], observedAt: at, sources: [] }, deploy: { applies: true, state: "failed", target: "staging", commit: main, observedAt: at, sources: [] } } },
     stateUnreadable: false,
-    replyThreadIds: patch.replyThreadIds ?? {},
+    replyThreadIds: patch.replyThreadIds ?? [],
     assessment: { freshness: patch.freshness ?? "current", changes: { taskRevisions: changed ? 2 : 0, statusChanged: false, descriptionChanged: changed, memoriesChanged: 0, attachmentsAdded: 0, repliesAdded: changed ? 1 : 0, staleSources: 0, inactiveSources: 0 },
       changeCount: changed ? 3 : 0, findings: patch.consent === "proposal_only" ? [{ code: "consent_missing", severity: "attention", fields: ["ownerDecision"], values: {} }] : [],
       ownerConsent: patch.consent ?? "approved", approvalMethod: patch.approvalMethod === undefined ? "installation_token" : patch.approvalMethod, evidence: { listed: 1, present: 1, missing: [] } },
@@ -254,8 +282,11 @@ test("a cited reply source links into its discussion and focuses the exact reply
   f.records.push({ id: "reply-task", projectId: "knowledge-only", title: "Reply source task", description: "Task citing a discussion reply", status: "blocked", priority: "now", revision: 7, createdBy: "owner" });
   f.records.push({ id: "decision-thread", projectId: "knowledge-only", title: "Staging decision", body: "Redeploy context", revision: 1, createdBy: "owner" });
   f.replies.push({ id: "decision-reply", threadId: "decision-thread", body: "Approved the staging redeploy", revision: 3, createdBy: "owner" });
-  const outcomeSources: TaskStateSource[] = [{ kind: "reply", id: "decision-reply", revision: 3 }, { kind: "reply", id: "missing-reply", revision: 2 }];
-  f.taskStates.set("reply-task", currentStateView("reply-task", { outcomeSources, replyThreadIds: { "decision-reply": "decision-thread" } }));
+  const outcomeSources: TaskStateSource[] = [{ kind: "reply", id: "decision-reply", revision: 3 }, { kind: "reply", id: "missing-reply", revision: 2 }, { kind: "reply", id: "__proto__", revision: 5 }];
+  // `knowledge.task_state` releases the parents as a list; an imported ID such as `__proto__` is an ordinary entry.
+  f.taskStates.set("reply-task", currentStateView("reply-task", { outcomeSources, replyThreadIds: [
+    { replyId: "decision-reply", threadId: "decision-thread" }, { replyId: "__proto__", threadId: "imported-thread" },
+  ] }));
   await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
   await page.getByRole("link", { name: "Reply source task", exact: true }).click();
   const panel = page.getByRole("region", { name: "Current state", exact: true });
@@ -264,6 +295,8 @@ test("a cited reply source links into its discussion and focuses the exact reply
   // A cited reply without a resolved parent stays honest text instead of a guessed route.
   await expect(panel.getByText("reply · r2", { exact: true })).toBeVisible();
   await expect(panel.getByRole("link", { name: "reply · r2", exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("link", { name: "reply · r5", exact: true })).toHaveAttribute("href", /&record=imported-thread&reply=__proto__$/);
+  expect(f.calls.filter(call => call.name === "task_state").map(call => call.input)).toContainEqual({ projectId: "knowledge-only", taskId: "reply-task" });
   await source.click();
   await expect(page).toHaveURL(/knowledgeTab=discussions&record=decision-thread&reply=decision-reply/);
   const reader = page.locator("[data-knowledge-detail]");
@@ -278,13 +311,13 @@ test("a cited reply source links into its discussion and focuses the exact reply
 test("attachment capacity shows WinPath logical usage, refresh, exceeded and denied states in EN/PL", async ({ page }) => {
   const f = await mountKnowledge(page);
   let used = { bytes: 183705590, files: 1300 }, denied = false;
-  await page.route("**/api/knowledge", async route => {
-    const { operation } = route.request().postDataJSON();
-    if (operation !== "attachment_policy") return route.fallback();
-    if (denied) return route.fulfill({ status: 403, json: { code: "knowledge_forbidden", error: "Denied" } });
-    return route.fulfill({ json: { projectId: "knowledge-only", limits: { fileBytes: 10485760, projectBytes: 536870912, projectFiles: 5000 },
+  // The attachment family stays on the legacy route until D3-2c.
+  f.knowledge.handleLegacy(({ operation }) => {
+    if (operation !== "attachment_policy") return undefined;
+    if (denied) return { status: 403, json: { code: "knowledge_forbidden", error: "Denied" } };
+    return { json: { projectId: "knowledge-only", limits: { fileBytes: 10485760, projectBytes: 536870912, projectFiles: 5000 },
       used, largestFileBytes: 1755023, remaining: { bytes: Math.max(0, 536870912 - used.bytes), files: Math.max(0, 5000 - used.files) },
-      exceeded: used.files > 5000 ? [{ constraint: "projectFiles", unit: "records", used: used.files, limit: 5000, incoming: 0, remaining: 0 }] : [], accounting: "logical_attachment_records", physicalDiskUsage: null } });
+      exceeded: used.files > 5000 ? [{ constraint: "projectFiles", unit: "records", used: used.files, limit: 5000, incoming: 0, remaining: 0 }] : [], accounting: "logical_attachment_records", physicalDiskUsage: null } };
   });
   const summary = page.getByText("Attachment capacity", { exact: true });
   await summary.focus(); await page.keyboard.press("Enter");
@@ -306,6 +339,10 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await page.getByRole("button", { name: "Odśwież", exact: true }).click();
   await expect(page.getByText("Brak uprawnienia do odczytu wykorzystania załączników.", { exact: true })).toBeVisible();
   await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeHidden();
+  // The legacy route carries the session's bearer alone, never the coordination binding or a key.
+  const policies = f.knowledge.legacy.filter(call => call.operation === "attachment_policy");
+  expect(policies.length).toBeGreaterThan(0);
+  for (const call of policies) expect(call).toMatchObject({ input: { projectId: "knowledge-only" }, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, cookie: null, coordination: null, idempotencyKey: null });
   expect(f.errors).toEqual([]);
 });
 
@@ -470,13 +507,14 @@ test("browser Back before a mobile record loads returns focus to its link", asyn
   let settled = false;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/api/knowledge", async route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation !== "thread" || input.threadId !== "pending-thread") return route.fallback();
+  f.knowledge.handle(async ({ name, input }) => {
+    if (name !== "thread" || input.threadId !== "pending-thread") return undefined;
     requested = true;
-    await gate;
-    try { await route.abort(); } catch { /* Back already aborted the read. */ }
-    settled = true;
+    try {
+      await gate;
+      // Back has already abandoned the read; the fixture's abort of it is harmless.
+      return "abort";
+    } finally { settled = true; }
   });
   const link = page.getByRole("link", { name: "Pending decision", exact: true });
   try {
@@ -504,22 +542,20 @@ test("changing Knowledge tabs or projects does not return focus to an old mobile
   await expect(page.getByRole("link", { name: "Old task", exact: true })).toBeVisible();
   await expect(backlogTab).toBeFocused();
 
-  const otherProject = { id: "knowledge-other", name: "Other knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-  await page.route("**/api/knowledge", route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation === "projects") return route.fulfill({ json: { items: [{ ...otherProject, id: "knowledge-only", name: "Knowledge without server" }, otherProject], nextOffset: null } });
-    if (operation === "project" && input.projectId === otherProject.id) return route.fulfill({ json: otherProject });
-    return route.fallback();
-  });
+  // A second project appears in the registry; Knowledge discovers it with `project.list`.
+  const otherProject = knowledgeRegistryProject("knowledge-other", "Other knowledge");
+  f.registry.projects!.push(otherProject);
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await page.getByRole("link", { name: "Old task", exact: true }).click();
   const projectSelect = page.getByLabel("Knowledge project", { exact: true });
-  await projectSelect.selectOption(otherProject.id);
+  await projectSelect.selectOption(otherProject.projectId);
   await projectSelect.focus();
   await expect(projectSelect).toBeFocused();
   await projectSelect.selectOption("knowledge-only");
   await expect(page.getByRole("link", { name: "Old task", exact: true })).toBeVisible();
   await expect(projectSelect).toBeFocused();
+  // The other project's header came from its detailed status, never from a Knowledge route.
+  expect(f.operations.some(call => call.operation === "project.status" && (call.body as { projectId?: string }).projectId === otherProject.projectId)).toBe(true);
   expect(f.errors).toEqual([]);
 });
 
@@ -528,10 +564,7 @@ test("a failed selected-record read reports failure and can be retried", async (
   f.records.push({ id: "unavailable-task", projectId: "knowledge-only", title: "Unavailable task", description: "Recovered body", status: "open", priority: "next", revision: 1, createdBy: "owner" });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   let failRead = true;
-  await page.route("**/api/knowledge", route => {
-    if (route.request().postDataJSON().operation === "task" && failRead) return route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
-    return route.fallback();
-  });
+  f.knowledge.handle(({ name }) => name === "task" && failRead ? knowledgeRefusal.unavailable() : undefined);
   await page.getByRole("link", { name: "Unavailable task", exact: true }).click();
   const reader = page.locator("[data-knowledge-detail]");
   await expect(reader.getByRole("alert")).toContainText("Could not read knowledge.");
@@ -542,14 +575,13 @@ test("a failed selected-record read reports failure and can be retried", async (
   expect(f.errors).toEqual([]);
 });
 
-test("reading a project without write access keeps mutation controls disabled", async ({ page }) => {
+// Full authority writes everywhere, so `project.status` never reports it a read-only project; an archived project limits writes.
+test("an archived project stays readable and keeps mutation controls disabled", async ({ page }) => {
   const f = await mountKnowledge(page);
   f.records.push({ id: "shared-task", projectId: "knowledge-only", title: "Shared task", description: "Readable evidence", status: "open", priority: "next", revision: 1, createdBy: "owner" });
-  await page.route("**/api/knowledge", route => {
-    if (route.request().postDataJSON().operation === "project") return route.fulfill({ json: { id: "knowledge-only", name: "Knowledge without server", status: "active", writable: false, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" } });
-    return route.fallback();
-  });
+  f.project.status = "archived";
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByLabel("Knowledge project", { exact: true }).locator("option:checked")).toHaveText("Knowledge without server · Archived");
   await page.getByRole("link", { name: "Shared task", exact: true }).click();
   await expect(page.getByText("Readable evidence", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
@@ -575,7 +607,16 @@ test("knowledge without runtime: discussion, reply, task, filters and static dee
   await page.screenshot({ path: test.info().outputPath("knowledge-desktop.png"), fullPage: true });
   await page.getByLabel("Search titles").fill("Absent"); await page.getByRole("button", { name: "Filter", exact: true }).click();
   await expect(page.getByText("No entries match these filters.")).toBeVisible();
-  expect(f.calls.some(call => call.operation === "tasks" && call.input.query === "Absent")).toBe(true);
+  expect(f.calls.some(call => call.name === "tasks" && call.input.query === "Absent")).toBe(true);
+  // Each write went out once, with its input as the body and its key in the header alone.
+  const writes = f.calls.filter(call => isKnowledgeWriteName(call.name));
+  expect(writes.map(call => [call.name, call.input])).toEqual([
+    ["create_thread", { projectId: "knowledge-only", title: "Finding", body: "Evidence" }],
+    ["create_reply", { projectId: "knowledge-only", threadId: "k0", body: "Confirmed" }],
+    ["task_from_thread", { projectId: "knowledge-only", threadId: "k0", title: "Fix finding", description: "Evidence", priority: "later" }],
+  ]);
+  expect(new Set(writes.map(call => call.idempotencyKey)).size).toBe(3);
+  expectKnowledgeTransport(f);
   expect(f.requests).toEqual([]); expect(f.errors).toEqual([]);
   expect(await page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
 });
@@ -597,12 +638,18 @@ test("conflict and failed save keep drafts after reload; knowledge events avoid 
   await page.getByRole("button", { name: "Keep draft and use current revision" }).click();
   f.setFailure(true);
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saving failed.", { exact: false })).toBeVisible();
-  const failedKey = f.calls.filter(call => call.operation === "update_task").at(-1)!.input.idempotencyKey;
-  await page.reload(); await expect(page.getByText("Saving failed.", { exact: false })).toBeVisible();
+  await expect(page.getByText(SAVE_FAILED, { exact: false })).toBeVisible();
+  const updates = () => f.calls.filter(call => call.name === "update_task");
+  const failedKey = updates().at(-1)!.idempotencyKey;
+  expect(failedKey).toMatch(EDITOR_KEY);
+  expect(updates().at(-1)!.input).toMatchObject({ projectId: "knowledge-only", taskId: "k0", expectedRevision: 2, description: "Local draft" });
+  await page.reload(); await expect(page.getByText(SAVE_FAILED, { exact: false })).toBeVisible();
+  // A refused save is not repeated by itself: only the next Save sends it again.
+  const refused = updates().length;
   f.setFailure(false); await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
-  expect(f.calls.filter(call => call.operation === "update_task").at(-1)!.input.idempotencyKey).toBe(failedKey);
+  expect(updates()).toHaveLength(refused + 1);
+  expect(updates().at(-1)!.idempotencyKey).toBe(failedKey);
   let dashboardReads = 0;
   page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/dashboard")) dashboardReads++; });
   f.records[0].description = "Live update"; f.records[0].revision = 4;
@@ -637,12 +684,13 @@ test("signing out and in again clears the previous session's visible knowledge b
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let requested = false;
-  // The next session no longer lists the project and is refused its records.
-  await page.route("**/api/knowledge", async route => {
+  // The next session no longer lists the project and is refused its records, which answer only after the gate.
+  f.registry.projects!.splice(0);
+  f.knowledge.handle(async ({ name }) => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
     requested = true;
     await gate;
-    if (route.request().postDataJSON().operation === "projects") return route.fulfill({ json: { items: [], nextOffset: null } });
-    return route.fulfill({ status: 403, json: { code: "knowledge_forbidden", error: "Denied" } });
+    return knowledgeRefusal.forbidden();
   });
   try {
     await signIn(page);
@@ -664,20 +712,72 @@ test("a committed save with a lost response keeps its retry key through edits an
   await page.getByLabel("Body", { exact: true }).fill("Evidence");
   f.loseNextResponse();
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saving failed.", { exact: false })).toBeVisible();
-  const firstKey = f.calls.filter(call => call.operation === "create_task").at(-1)!.input.idempotencyKey;
+  // Nothing trustworthy came back after the write was sent: its outcome is open, so the draft keeps its key.
+  await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
+  const creates = () => f.calls.filter(call => call.name === "create_task");
+  expect(creates()).toHaveLength(1);
+  const firstKey = creates()[0].idempotencyKey!;
+  expect(firstKey).toMatch(EDITOR_KEY);
+  expect(f.knowledge.committed.get(firstKey)?.name).toBe("create_task");
   expect(f.records).toHaveLength(1);
   await page.getByLabel("Title", { exact: true }).fill("Edited after lost response");
   await page.reload();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Edited after lost response");
+  // The reload never sent the write again.
+  expect(creates()).toHaveLength(1);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("This draft was already saved with different content.", { exact: false })).toBeVisible();
-  expect(f.calls.filter(call => call.operation === "create_task").at(-1)!.input.idempotencyKey).toBe(firstKey);
+  expect(creates()).toHaveLength(2);
+  expect(creates().at(-1)!.idempotencyKey).toBe(firstKey);
   expect(f.records).toHaveLength(1);
   await page.getByLabel("Title", { exact: true }).fill("Original title");
   await page.getByRole("button", { name: "Save", exact: true }).click();
+  // The same key with the first input replays the committed task instead of writing again.
   await expect(page.getByRole("heading", { name: "Original title", exact: true })).toBeVisible();
+  expect(creates()).toHaveLength(3);
+  expect(creates().every(call => call.idempotencyKey === firstKey)).toBe(true);
   expect(f.records).toHaveLength(1);
+  expect(f.errors).toEqual([]);
+});
+
+test("a save refused as stale after its commit keeps its key, keeps the session and is not sent again", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Committed under a closing binding");
+  await page.getByLabel("Body", { exact: true }).fill("Evidence");
+  // The controller commits the task, then refuses the final phase because the tab's binding closed meanwhile.
+  const closing = f.knowledge.handle(async (call, request) => {
+    if (call.name !== "create_task") return undefined;
+    closing();
+    const session = f.coordination.bySecret(request.headers()["coordination-session"]);
+    if (session) f.coordination.expire(session.sessionId);
+    f.records.push({ id: "k-committed", projectId: "knowledge-only", title: String(call.input.title), description: String(call.input.description), status: "open", priority: "later", revision: 1, createdBy: "installation" });
+    return knowledgeRefusal.coordinationClosedAfterCommit();
+  });
+  const describes = () => f.operations.filter(call => call.operation === "session.describe").length;
+  const described = describes();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
+  const creates = () => f.calls.filter(call => call.name === "create_task");
+  expect(creates()).toHaveLength(1);
+  const key = creates()[0].idempotencyKey;
+  // A coordination refusal is not a lost login: the session stays and nothing re-reads it.
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
+  expect(describes()).toBe(described);
+  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
+  await page.reload();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Committed under a closing binding");
+  expect(creates()).toHaveLength(1);
+  // Only the person's retry sends it again, with the same key under a new binding; the fixture answers it as written.
+  f.knowledge.handle(call => call.name === "create_task" && call.idempotencyKey === key
+    ? { status: 200, json: { value: f.records.find(record => record.id === "k-committed") } } : undefined);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Committed under a closing binding", exact: true })).toBeVisible();
+  expect(creates()).toHaveLength(2);
+  expect(creates()[1].idempotencyKey).toBe(key);
+  expect(creates()[1].coordination).not.toBe(creates()[0].coordination);
+  expect(f.records.filter(record => record.title === "Committed under a closing binding")).toHaveLength(1);
+  expect(f.errors).toEqual([]);
 });
 
 test("a transient identity error preserves the session and draft and offers retry", async ({ page }) => {
@@ -685,15 +785,10 @@ test("a transient identity error preserves the session and draft and offers retr
   await page.getByRole("button", { name: "Add task", exact: true }).click();
   await page.getByLabel("Title", { exact: true }).fill("Unsaved draft");
   // One answer only: the Knowledge refresh reads the description while the shell is idle, and the shell's own reads keep the fixture's answer.
-  let failures = 1;
-  await page.route("**/api/operations/session.describe", route => {
-    if (failures <= 0) return route.fallback();
-    failures -= 1;
-    return route.fulfill({ status: 503, json: { error: { category: "unavailable", status: 503, reason: "unavailable", retry: "retry", effect: null } } });
-  });
+  const failure = answerOnce(f.knowledge, "session.describe", knowledgeRefusal.unavailable());
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toBeVisible();
-  expect(failures).toBe(0);
+  expect(failure.consumed()).toBe(true);
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Unsaved draft");
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Knowledge rejected the current Worktree Control session.", { exact: false })).toHaveCount(0);
@@ -704,53 +799,82 @@ test("a transient identity error preserves the session and draft and offers retr
   expect(f.errors).toEqual([]);
 });
 
-test("transient projects errors preserve the session and draft and offer retry after reload", async ({ page }) => {
+test("a transient project discovery failure preserves the session and draft and offers retry", async ({ page }) => {
   const f = await mountKnowledge(page);
   await page.getByRole("button", { name: "Add task", exact: true }).click();
   await page.getByLabel("Title", { exact: true }).fill("Unsaved draft");
-  let fail = true;
-  await page.route("**/api/knowledge", async route => {
-    if (!fail || route.request().postDataJSON().operation !== "projects") return route.fallback();
-    return route.abort("failed");
-  });
+  // Discovery is `project.list`, which the shell reads too: the connection of the Knowledge refresh's read drops, once.
+  const failure = answerOnce(f.knowledge, "project.list", "abort");
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toBeVisible();
+  expect(failure.consumed()).toBe(true);
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Unsaved draft");
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
   await page.reload();
-  await expect(page.getByText("Could not read knowledge.", { exact: false })).toBeVisible();
-  await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
-  fail = false;
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Unsaved draft");
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toHaveCount(0);
+  await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
   expect(f.errors).toEqual([]);
 });
 
-for (const status of [401, 403]) {
-  test(`shared Knowledge discovery HTTP ${status} removes its data and offers retry without a separate sign-in`, async ({ page }) => {
+for (const status of [401, 403] as const) {
+  test(`a Knowledge discovery refusal (HTTP ${status}) removes its data and offers a refresh without a separate sign-in`, async ({ page }) => {
+    let aggregateReads = 0;
+    page.on("request", request => { if (new URL(request.url()).pathname === "/api/dashboard") aggregateReads++; });
     const f = await mountKnowledge(page);
     f.records.push({ id: "visible", projectId: "knowledge-only", title: "Visible task", description: "Visible content", status: "open", priority: "now", revision: 1, createdBy: "owner" });
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await page.getByRole("link", { name: "Visible task", exact: true }).click();
     await expect(page.getByText("Visible content", { exact: true })).toBeVisible();
-    let denied = true;
-    await page.route("**/api/knowledge", route => denied && route.request().postDataJSON().operation === "projects"
-      ? route.fulfill({ status, json: { code: status === 401 ? "invalid_credential" : "knowledge_forbidden", error: "Denied" } })
-      : route.fallback());
+    const before = aggregateReads;
+    const refusal = answerOnce(f.knowledge, "project.list", status === 401 ? knowledgeRefusal.unauthenticated() : knowledgeRefusal.forbidden());
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.getByText("Knowledge rejected the current Worktree Control session.", { exact: false })).toBeVisible();
+    expect(refusal.consumed()).toBe(true);
     await expect(page.getByText("Visible content", { exact: true })).toHaveCount(0);
     await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Sign in to knowledge", exact: true })).toHaveCount(0);
+    // A 401 reports a lost login: the dashboard reads its bootstrap again, which the same token still passes. A 403 reports nothing.
+    if (status === 401) await expect.poll(() => aggregateReads).toBeGreaterThan(before);
+    else expect(aggregateReads).toBe(before);
+    await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
-    denied = false;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
     await expect(page.getByText("Visible content", { exact: true })).toBeVisible();
     expect(f.errors).toEqual([]);
   });
 }
+
+test("a Knowledge read refused for a revoked token ends the dashboard session and leaves no Knowledge content", async ({ page }) => {
+  const accepted = [FIXTURE_INSTALLATION_TOKEN];
+  const f = await mountKnowledge(page, { acceptedTokens: accepted });
+  f.records.push(
+    { id: "seen", projectId: "knowledge-only", title: "Seen task", description: "Seen content", status: "open", priority: "now", revision: 1, createdBy: "owner" },
+    { id: "next", projectId: "knowledge-only", title: "Next task", description: "Next content", status: "open", priority: "now", revision: 1, createdBy: "owner" },
+  );
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("link", { name: "Seen task", exact: true }).click();
+  await expect(page.getByText("Seen content", { exact: true })).toBeVisible();
+  const sent = f.operations.length, admitted = f.calls.length;
+  // The token is rotated: every request with it is now refused, the shell's and Knowledge's alike.
+  accepted.length = 0;
+  await page.getByRole("link", { name: "Next task", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
+  await expect(page.getByText("The token is invalid or has been rotated.", { exact: false })).toBeVisible();
+  // Knowledge's own read met the refusal first and reported the lost login; the bootstrap it started confirmed it.
+  expect(f.operations[sent]?.operation).toMatch(/^(knowledge\.|project\.status$)/);
+  expect(f.operations.slice(sent).some(call => call.operation === "session.describe")).toBe(true);
+  expect(f.calls).toHaveLength(admitted);
+  await expect(page.getByText("Seen content", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Next content", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
+  expect(f.errors).toEqual([]);
+});
 
 test("Knowledge shares the installation session's one stream; sign-out closes it and sign-in reopens exactly one", async ({ page }) => {
   let dashboardReads = 0;
@@ -815,10 +939,9 @@ test("Back and Forward never initialize an editor from the previous record", asy
   let requested = false;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/api/knowledge", async route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation === "task" && input.taskId === "b") { requested = true; await gate; }
-    return route.fallback();
+  f.knowledge.handle(async ({ name, input }) => {
+    if (name === "task" && input.taskId === "b") { requested = true; await gate; }
+    return undefined;
   });
   try {
     await page.goForward();
@@ -833,7 +956,7 @@ test("Back and Forward never initialize an editor from the previous record", asy
   await page.getByLabel("Body", { exact: true }).fill("Updated B");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
-  expect(f.calls.filter(call => call.operation === "update_task").at(-1)!.input.taskId).toBe("b");
+  expect(f.calls.filter(call => call.name === "update_task").at(-1)!.input.taskId).toBe("b");
   expect(f.records[0].description).toBe("Body A");
   expect(f.records[1].description).toBe("Updated B");
   expect(f.errors).toEqual([]);
@@ -842,54 +965,51 @@ test("Back and Forward never initialize an editor from the previous record", asy
 async function mountMemory(page: Page, options: Pick<KnowledgeMountOptions, "acceptedTokens"> = {}) {
   const fixture = await mountKnowledge(page, options);
   const memories: import("../../src/shared/contracts/knowledge-memory").KnowledgeMemory[] = [];
-  const saved = new Map<string, unknown>();
-  const requestHashes = new Map<string, string>();
   const entries: import("../../src/shared/contracts/knowledge").KnowledgeHistoryEntry[] = [];
-  let loseResponse = false;
-  await page.route("**/api/knowledge", async route => {
-    const { operation, input } = route.request().postDataJSON();
+  const memoryWrites = ["create_memory", "update_memory", "approve_memory", "archive_memory", "restore_memory", "supersede_memory"];
+  fixture.knowledge.handle(({ name, input }): KnowledgeOutcome => {
     const record = memories.find(item => item.id === input.memoryId);
     const pageResult = (items: unknown[]) => ({ items, nextOffset: null });
-    if (operation === "search") return route.fulfill({ json: pageResult(memories.filter(item => (input.includeInactive || item.status === "active") && (!input.query || `${item.title} ${item.body}`.includes(input.query))).map(item => ({ ...item, kind: "memory", excerpt: item.body.slice(0, 300), threadId: null }))) });
-    if (operation === "memory") return route.fulfill({ json: record });
-    if (operation === "history") { const matching = entries.filter(entry => entry.recordId === input.recordId); const offset = input.offset ?? 0; return route.fulfill({ json: { items: matching.slice(offset, offset + 25), nextOffset: matching.length > offset + 25 ? offset + 25 : null } }); }
-    if (operation === "task_context" || operation === "export_context") {
-      const task = fixture.records.find(item => item.id === input.taskId)!;
+    const query = typeof input.query === "string" ? input.query : "";
+    if (name === "search") return { result: pageResult(memories.filter(item => (input.includeInactive || item.status === "active") && (!query || `${item.title} ${item.body}`.includes(query))).map(item => ({ ...item, kind: "memory", excerpt: item.body.slice(0, 300), threadId: null }))) };
+    if (name === "memory") return record ? { result: record } : knowledgeRefusal.notFound();
+    if (name === "history") {
+      const matching = entries.filter(entry => entry.recordId === input.recordId);
+      const offset = typeof input.offset === "number" ? input.offset : 0;
+      return { result: { items: matching.slice(offset, offset + 25), nextOffset: matching.length > offset + 25 ? offset + 25 : null } };
+    }
+    if (name === "task_context" || name === "export_context") {
+      const task = fixture.records.find(item => item.id === input.taskId);
+      if (!task) return knowledgeRefusal.notFound();
       const items = memories.filter(item => item.status === "active").map(item => ({ ...item, excerpt: item.body, bodyTruncated: false, sourceStates: item.sources.map(source => ({ source, currentRevision: 1, stale: false, inactive: false })) }));
       const context = { formatVersion: 1, generatedAt: "2026-09-14", projectId: input.projectId, task, scope: task.description, scopeTruncated: false, decisions: items.filter(item => item.category === "decision" && item.approval), proposals: items.filter(item => item.category !== "question" && !item.approval), openQuestions: items.filter(item => item.category === "question"), evidence: [], nextOffset: null, fingerprint: `version-${memories.map(item => item.revision).join("-")}` };
-      if (operation === "task_context") return route.fulfill({ json: context });
-      return route.fulfill({ json: { ...context, format: input.format, content: JSON.stringify(context) } });
+      if (name === "task_context") return { result: context };
+      return { result: { ...context, format: input.format, content: JSON.stringify(context) } };
     }
-    if (!["create_memory", "update_memory", "approve_memory", "archive_memory", "restore_memory", "supersede_memory"].includes(operation)) return route.fallback();
-    if (saved.has(input.idempotencyKey)) {
-      if (requestHashes.get(input.idempotencyKey) !== JSON.stringify(input)) return route.fulfill({ status: 409, json: { code: "idempotency_conflict", error: "Different request" } });
-      return route.fulfill({ json: { value: saved.get(input.idempotencyKey), replayed: true } });
-    }
-    if (operation !== "create_memory" && record?.revision !== input.expectedRevision) return route.fulfill({ status: 409, json: { code: "revision_conflict", currentRevision: record?.revision, error: "Conflict" } });
+    if (!memoryWrites.includes(name)) return undefined;
+    if (name !== "create_memory" && !record) return knowledgeRefusal.notFound();
+    if (name !== "create_memory" && record!.revision !== input.expectedRevision) return knowledgeRefusal.revisionConflict();
     let value = record;
-    if (operation === "create_memory") {
-      value = { ...input, id: `memory-${memories.length}`, revision: 1, status: "active", approval: null, supersededBy: null, createdBy: "installation", createdAt: "2026-09-14", updatedAt: "2026-09-14" };
-      memories.push(value!);
+    if (name === "create_memory") {
+      value = { ...input, id: `memory-${memories.length}`, revision: 1, status: "active", approval: null, supersededBy: null, createdBy: "installation", createdAt: "2026-09-14", updatedAt: "2026-09-14" } as unknown as typeof memories[number];
+      memories.push(value);
     } else {
       const before = structuredClone(record!);
-      Object.assign(record!, { revision: record!.revision + 1, approval: operation === "supersede_memory" ? record!.approval : null });
-      if (operation === "update_memory") Object.assign(record!, { title: input.title, body: input.body, category: input.category, tags: input.tags, legacyId: input.legacyId, sources: input.sources });
-      if (operation === "approve_memory") record!.approval = { revision: record!.revision, principalId: "installation", approvedAt: "2026-09-14" };
-      if (operation === "archive_memory") record!.status = "archived";
-      if (operation === "restore_memory") record!.status = "active";
-      if (operation === "supersede_memory") { record!.status = "superseded"; record!.supersededBy = { id: input.replacementId, revision: input.replacementRevision }; }
+      Object.assign(record!, { revision: record!.revision + 1, approval: name === "supersede_memory" ? record!.approval : null });
+      if (name === "update_memory") Object.assign(record!, { title: input.title, body: input.body, category: input.category, tags: input.tags, legacyId: input.legacyId, sources: input.sources });
+      if (name === "approve_memory") record!.approval = { revision: record!.revision, principalId: "installation", approvedAt: "2026-09-14" };
+      if (name === "archive_memory") record!.status = "archived";
+      if (name === "restore_memory") record!.status = "active";
+      if (name === "supersede_memory") { record!.status = "superseded"; record!.supersededBy = { id: String(input.replacementId), revision: Number(input.replacementRevision) }; }
       entries.push({ id: entries.length + 1, projectId: record!.projectId, recordKind: "memory", recordId: record!.id,
-        operation: operation === "approve_memory" ? "approved" : operation === "archive_memory" ? "archived" : operation === "supersede_memory" ? "superseded" : "updated",
+        operation: name === "approve_memory" ? "approved" : name === "archive_memory" ? "archived" : name === "supersede_memory" ? "superseded" : "updated",
         revision: record!.revision, previousJson: JSON.stringify(before), principalId: "installation", authenticationMethod: "installation_token", createdAt: "2026-09-14T12:00:00Z",
         comparison: { before: before as import("../../src/shared/contracts/knowledge-memory").KnowledgeMemory, after: structuredClone(record!) } });
     }
-    if (operation === "create_memory") entries.push({ id: entries.length + 1, projectId: value!.projectId, recordKind: "memory", recordId: value!.id,
+    if (name === "create_memory") entries.push({ id: entries.length + 1, projectId: value!.projectId, recordKind: "memory", recordId: value!.id,
       operation: "created", revision: 1, previousJson: null, principalId: "installation", authenticationMethod: "installation_token", createdAt: "2026-09-14T12:00:00Z",
       comparison: { before: null, after: structuredClone(value!) } });
-    saved.set(input.idempotencyKey, structuredClone(value));
-    requestHashes.set(input.idempotencyKey, JSON.stringify(input));
-    if (loseResponse) { loseResponse = false; return route.abort("failed"); }
-    return route.fulfill({ json: { value, replayed: false } });
+    return { result: structuredClone(value) };
   });
   await page.getByRole("button", { name: "Add task", exact: true }).click();
   await page.getByLabel("Title", { exact: true }).fill("K4 task");
@@ -897,7 +1017,7 @@ async function mountMemory(page: Page, options: Pick<KnowledgeMountOptions, "acc
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("heading", { name: "K4 task", exact: true })).toBeVisible();
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
-  return { ...fixture, memories, loseResponse: () => { loseResponse = true; } };
+  return { ...fixture, memories, loseResponse: () => fixture.knowledge.loseNextWrite() };
 }
 
 async function addMemory(page: Page, title: string, category = "decision") {
@@ -979,14 +1099,11 @@ test("memory stays readable when history fails and history can retry", async ({ 
   await addMemory(page, "History-safe memory");
   await page.goBack();
   let failHistory = true;
-  await page.route("**/api/knowledge", route => {
-    if (route.request().postDataJSON().operation === "history" && failHistory) return route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
-    return route.fallback();
-  });
+  f.knowledge.handle(({ name }) => name === "history" && failHistory ? knowledgeRefusal.unavailable() : undefined);
   await page.getByRole("link", { name: "History-safe memory", exact: true }).click();
   await expect(page.locator("[data-memory-detail]").getByText("Use one SQLite owner", { exact: true })).toBeVisible();
   const history = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: "Revision history" }) });
-  expect(f.calls.filter(call => call.operation === "history")).toHaveLength(0);
+  expect(f.calls.filter(call => call.name === "history")).toHaveLength(0);
   await history.locator("summary").click();
   await expect(history.getByRole("alert")).toContainText("Could not load history.");
   failHistory = false;
@@ -995,7 +1112,7 @@ test("memory stays readable when history fails and history can retry", async ({ 
   await expect(history.locator("summary").first()).toBeFocused();
   await history.getByText("Show changes").click();
   await expect(history.getByText("Use one SQLite owner", { exact: true })).toBeVisible();
-  expect(f.calls.filter(call => call.operation === "history").every(call => call.input.includeComparison === true)).toBe(true);
+  expect(f.calls.filter(call => call.name === "history").every(call => call.input.includeComparison === true && call.input.recordId === "memory-0")).toBe(true);
   expect(f.errors).toEqual([]);
 });
 
@@ -1008,12 +1125,11 @@ test("delayed history keeps the Memory reader usable and pagination focuses the 
     revision: index + 1, createdAt: "2026-09-29T12:00:00Z", comparison: null }));
   let releaseHistory!: () => void;
   const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
-  await page.route("**/api/knowledge", async route => {
-    const request = route.request().postDataJSON();
-    if (request.operation !== "history") return route.fallback();
+  f.knowledge.handle(async ({ name, input }) => {
+    if (name !== "history") return undefined;
     await historyGate;
-    const offset = request.input.offset ?? 0;
-    return route.fulfill({ json: { items: events.slice(offset, offset + 25), nextOffset: offset === 0 ? 25 : null } });
+    const offset = typeof input.offset === "number" ? input.offset : 0;
+    return { result: { items: events.slice(offset, offset + 25), nextOffset: offset === 0 ? 25 : null } };
   });
   await page.getByRole("link", { name: "Readable history", exact: true }).click();
   const reader = page.locator("[data-memory-detail]");
@@ -1040,11 +1156,10 @@ test("a delayed Memory read cannot replace a newly selected record or mutation t
   await page.getByRole("button", { name: "Back to list" }).click();
   let releaseFirst!: () => void;
   const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
-  await page.route("**/api/knowledge", async route => {
-    const request = route.request().postDataJSON();
-    if (request.operation !== "memory" || request.input.memoryId !== "memory-0") return route.fallback();
-    await firstGate;
-    try { await route.fallback(); } catch { /* Selection aborted the old request. */ }
+  // The answer goes on to the memory model once released; selection has abandoned the request by then.
+  f.knowledge.handle(async ({ name, input }) => {
+    if (name === "memory" && input.memoryId === "memory-0") await firstGate;
+    return undefined;
   });
   await page.getByRole("link", { name: "First memory", exact: true }).click();
   await expect(page.locator("[data-memory-detail]").getByText("Loading knowledge…")).toBeVisible();
@@ -1063,10 +1178,7 @@ test("a failed memory read shows a retry instead of a permanent loading state", 
   await addMemory(page, "Recoverable memory");
   await page.goBack();
   let failRead = true;
-  await page.route("**/api/knowledge", route => {
-    if (route.request().postDataJSON().operation === "memory" && failRead) return route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
-    return route.fallback();
-  });
+  f.knowledge.handle(({ name }) => name === "memory" && failRead ? knowledgeRefusal.unavailable() : undefined);
   await page.getByRole("link", { name: "Recoverable memory", exact: true }).click();
   const reader = page.locator("[data-memory-detail]");
   await expect(reader.getByRole("alert")).toContainText("Could not read knowledge.");
@@ -1133,25 +1245,31 @@ test("memory draft retries a lost response after reload without duplicating the 
   await page.getByLabel("Source record ID", { exact: true }).fill("k0");
   f.loseResponse();
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saving failed.", { exact: false })).toBeVisible();
+  await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
+  const creates = () => f.calls.filter(call => call.name === "create_memory");
+  expect(creates()).toHaveLength(1);
+  expect(creates()[0].input).toMatchObject({ projectId: "knowledge-only", title: "Recovered memory", body: "Evidence", sources: [{ kind: "task", id: "k0", revision: 1 }] });
   expect(f.memories).toHaveLength(1);
   await page.reload();
   await page.getByRole("button", { name: "Add memory", exact: true }).click();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Recovered memory");
+  expect(creates()).toHaveLength(1);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Recovered memory", exact: true })).toBeVisible();
+  // The retry carried the kept key, so the controller replayed the first write.
+  expect(creates()).toHaveLength(2);
+  expect(creates()[1].idempotencyKey).toBe(creates()[0].idempotencyKey);
   expect(f.memories).toHaveLength(1);
   expect(f.errors).toEqual([]);
 });
 
 test("context pagination returns to the actual preceding page after a byte-limited page", async ({ page }) => {
   const f = await mountMemory(page);
-  const offsets: number[] = [];
-  await page.route("**/api/knowledge", route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation !== "task_context") return route.fallback();
+  const offsets: unknown[] = [];
+  f.knowledge.handle(({ name, input }) => {
+    if (name !== "task_context") return undefined;
     offsets.push(input.offset);
-    return route.fulfill({ json: { formatVersion: 1, projectId: input.projectId, task: f.records[0], scope: `Context page ${input.offset}`, decisions: [], proposals: [], openQuestions: [], evidence: [], nextOffset: input.offset === 0 ? 7 : input.offset === 7 ? 14 : null, fingerprint: "test", scopeTruncated: false } });
+    return { result: { formatVersion: 1, projectId: input.projectId, task: f.records[0], scope: `Context page ${input.offset}`, decisions: [], proposals: [], openQuestions: [], evidence: [], nextOffset: input.offset === 0 ? 7 : input.offset === 7 ? 14 : null, fingerprint: "test", scopeTruncated: false } };
   });
   await page.getByRole("tab", { name: "Backlog", exact: true }).click();
   await page.getByRole("link", { name: "K4 task", exact: true }).click();
@@ -1173,11 +1291,7 @@ test("context pagination returns to the actual preceding page after a byte-limit
 test("dashboard Refresh retries failed memory reads and clears their error", async ({ page }) => {
   const f = await mountMemory(page);
   let failed = true;
-  await page.route("**/api/knowledge", route => {
-    const { operation } = route.request().postDataJSON();
-    if (operation === "search" && failed) return route.fulfill({ status: 503, json: { code: "unavailable", error: "Retry" } });
-    return route.fallback();
-  });
+  f.knowledge.handle(({ name }) => name === "search" && failed ? knowledgeRefusal.unavailable() : undefined);
   await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toBeVisible();
   failed = false;
@@ -1195,7 +1309,7 @@ test("an edited retry can discard its conflicting draft and open the committed m
   await page.getByLabel("Source record ID", { exact: true }).fill("k0");
   f.loseResponse();
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saving failed.", { exact: false })).toBeVisible();
+  await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
   await page.getByLabel("Body", { exact: true }).fill("Edited after lost response");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("button", { name: "Discard local draft", exact: true })).toBeVisible();
@@ -1216,12 +1330,11 @@ test("memory selection and browser Back preserve filters and a later results pag
   await addMemory(page, "Private A");
   await addMemory(page, "Private B");
   const searches: Record<string, unknown>[] = [];
-  await page.route("**/api/knowledge", route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation !== "search") return route.fallback();
+  f.knowledge.handle(({ name, input }) => {
+    if (name !== "search") return undefined;
     searches.push(input);
     const items = f.memories.map(item => ({ ...item, kind: "memory", excerpt: item.body, threadId: null }));
-    return route.fulfill({ json: { items, nextOffset: input.offset === 0 ? 25 : null } });
+    return { result: { items, nextOffset: input.offset === 0 ? 25 : null } };
   });
   await page.getByLabel("Search titles, content and memory", { exact: true }).fill("Private");
   await page.getByRole("button", { name: "More filters" }).click();
@@ -1260,13 +1373,12 @@ test("Memory resets list scroll for a new search or page and restores it after r
   for (const group of ["Alpha", "Beta"]) for (let index = 0; index < 60; index++) {
     f.memories.push({ ...seed, id: `${group}-${index}`, title: `${group} ${index}`, body: `${group} content ${index}` });
   }
-  await page.route("**/api/knowledge", route => {
-    const { operation, input } = route.request().postDataJSON();
-    if (operation !== "search") return route.fallback();
+  f.knowledge.handle(({ name, input }) => {
+    if (name !== "search") return undefined;
     const query = String(input.query ?? "");
     const offset = Number(input.offset ?? 0);
     const matching = f.memories.filter(item => item.title.includes(query));
-    return route.fulfill({ json: { items: matching.slice(offset, offset + 25).map(item => ({ ...item, kind: "memory", excerpt: item.body, threadId: null })), nextOffset: matching.length > offset + 25 ? offset + 25 : null } });
+    return { result: { items: matching.slice(offset, offset + 25).map(item => ({ ...item, kind: "memory", excerpt: item.body, threadId: null })), nextOffset: matching.length > offset + 25 ? offset + 25 : null } };
   });
   const list = page.locator("[data-memory-list]");
   const scroll = list.getByRole("region", { name: "Results list" });
@@ -1346,11 +1458,15 @@ test("agent context remains copyable when clipboard access is denied", async ({ 
   await page.reload();
   await page.getByRole("tab", { name: "Backlog", exact: true }).click();
   await page.getByRole("link", { name: "K4 task", exact: true }).click();
-  const exported = page.waitForRequest(request => request.url().endsWith("/api/knowledge") && request.postDataJSON()?.operation === "export_context");
+  const exported = page.waitForRequest(request => new URL(request.url()).pathname === "/api/operations/knowledge.export_context");
   await page.getByRole("button", { name: "Copy context for agent", exact: true }).click();
   await expect(page.getByLabel("Context to copy", { exact: true })).not.toHaveValue("");
   await expect(page.getByText("The export contains this context page", { exact: false })).toBeVisible();
-  expect((await exported).postDataJSON().input.format).toBe("markdown");
+  const request = await exported;
+  // The export is a read: its input is the body, and it carries no idempotency key.
+  expect(request.method()).toBe("POST");
+  expect(request.postDataJSON()).toMatchObject({ projectId: "knowledge-only", taskId: "k0", format: "markdown" });
+  expect(request.headers()["idempotency-key"]).toBeUndefined();
   expect(f.errors).toEqual([]);
 });
 
@@ -1358,12 +1474,12 @@ test("an entry exposes authorized attachments and downloads their bytes", async 
   const f = await mountKnowledge(page);
   f.records.push({ id: "attached", projectId: "knowledge-only", title: "With evidence", description: "Inspect the file", status: "open", priority: "now", revision: 1, createdBy: "owner" });
   const requests: string[] = [];
-  await page.route("**/api/knowledge", route => {
-    const { operation } = route.request().postDataJSON();
+  // The attachment family stays on the legacy route until D3-2c.
+  f.knowledge.handleLegacy(({ operation }) => {
     const attachment = { id: "file-1", projectId: "knowledge-only", recordKind: "task", recordId: "attached", filename: "evidence.txt", mediaType: "text/plain", size: 8, sha256: "fixture", createdBy: "owner", createdAt: "2026-01-01" };
-    if (operation === "attachments") return route.fulfill({ json: { items: [attachment], nextOffset: null } });
-    if (operation === "attachment") { requests.push(operation); return route.fulfill({ json: { attachment, dataBase64: "ZXZpZGVuY2U=" } }); }
-    return route.fallback();
+    if (operation === "attachments") return { json: { items: [attachment], nextOffset: null } };
+    if (operation === "attachment") { requests.push(operation); return { json: { attachment, dataBase64: "ZXZpZGVuY2U=" } }; }
+    return undefined;
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await page.getByRole("link", { name: "With evidence", exact: true }).click();
@@ -1375,6 +1491,9 @@ test("an entry exposes authorized attachments and downloads their bytes", async 
   const { readFile } = await import("node:fs/promises");
   expect(await readFile((await download.path())!, "utf8")).toBe("evidence");
   expect(requests).toEqual(["attachment"]);
+  expect(f.knowledge.legacy.find(call => call.operation === "attachment")).toMatchObject({
+    input: { projectId: "knowledge-only", attachmentId: "file-1" }, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, coordination: null, idempotencyKey: null,
+  });
   expect(f.errors).toEqual([]);
 });
 
@@ -1408,10 +1527,8 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     await page.getByRole("button", { name: task ? "Edit task" : mode === "reply" ? "Reply" : "Create task from thread", exact: true }).click();
     await page.getByLabel("Body", { exact: true }).fill("Unsaved record draft");
     let fail = true;
-    await page.route("**/api/knowledge", route => {
-      if (fail && route.request().postDataJSON().operation === (task ? "task" : "thread")) return route.fulfill({ status: 503, json: { error: "Unavailable" } });
-      return route.fallback();
-    });
+    // A 503 without the released error envelope, as a proxy may answer.
+    f.knowledge.handle(({ name }) => fail && name === (task ? "task" : "thread") ? { status: 503, json: { error: "Unavailable" } } : undefined);
     await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ["knowledge-only"] }));
     await expect(page.getByRole("alert").filter({ hasText: "Could not read knowledge." })).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1423,7 +1540,7 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     await expect(page.getByRole("alert").filter({ hasText: "Could not read knowledge." })).toHaveCount(0);
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
-    const saved = f.calls.findLast(call => call.operation === (task ? "update_task" : mode === "reply" ? "create_reply" : "task_from_thread"));
+    const saved = f.calls.findLast(call => call.name === (task ? "update_task" : mode === "reply" ? "create_reply" : "task_from_thread"));
     expect(saved?.input[task ? "taskId" : "threadId"]).toBe("existing");
     expect(saved?.input[mode === "reply" ? "body" : "description"]).toBe("Unsaved record draft");
     expect(f.errors).toEqual([]);
@@ -1441,7 +1558,8 @@ const OPEN_BANNER = "Open mode — no authentication (127.0.0.1:47831)";
 const BOUNDARIES = ["sign-out and sign-in", "token to open mode"] as const;
 const LATE_OUTCOMES = ["success", "error"] as const;
 type LateOutcome = typeof LATE_OUTCOMES[number];
-const operationRefusal = (reason: string) => ({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } } });
+const operationRefusal = (reason: string) => knowledgeRefusal.unauthenticated(reason);
+type KnowledgeMount = Awaited<ReturnType<typeof mountKnowledge>>;
 
 /** Rendered text with every form field's value, and every value in this tab's session storage. */
 const traces = (page: Page) => page.evaluate(() => ({
@@ -1465,33 +1583,29 @@ async function closeEditor(page: Page) {
 
 /**
  * Holds the first `operation` request whose title is `title` until `release`, which answers it once
- * and waits until the page received the answer. Every request of `operation` records its retry key.
+ * and waits until the page received the answer. `keys` lists the title and retry key of every admitted
+ * request of `operation`, so a save the page sent again by itself would show.
  */
-async function holdSave(page: Page, operation: string, title: string, committed: Record<string, unknown>) {
+function holdSave(f: KnowledgeMount, operation: string, title: string, committed: Record<string, unknown>) {
   let signal!: () => void;
   const present = new Promise<void>(resolve => { signal = resolve; });
-  let held: Route | null = null;
+  let held: { answer: (outcome: KnowledgeOutcome) => void; request: import("@playwright/test").Request } | null = null;
   let taken = false;
-  const keys: Array<{ title: string; key: string }> = [];
-  await page.route("**/api/knowledge", route => {
-    const { operation: name, input } = route.request().postDataJSON();
-    if (name !== operation) return route.fallback();
-    keys.push({ title: input.title, key: input.idempotencyKey });
-    if (taken || input.title !== title) return route.fallback();
-    taken = true; held = route; signal();
+  f.knowledge.handle((call, request) => {
+    if (call.name !== operation || taken || call.input.title !== title) return undefined;
+    taken = true;
+    return new Promise<KnowledgeOutcome>(answer => { held = { answer, request }; signal(); });
   });
   return {
     present,
-    keys,
+    keys: () => f.calls.filter(call => call.name === operation).map(call => ({ title: String(call.input.title), key: call.idempotencyKey })),
     async release(outcome: LateOutcome) {
-      const route = held as Route | null;
-      if (!route) return;
+      const entry = held as { answer: (outcome: KnowledgeOutcome) => void; request: import("@playwright/test").Request } | null;
+      if (!entry) return;
       held = null;
-      const delivered = route.request().response().then(response => response?.finished());
-      const answer = outcome === "success"
-        ? route.fulfill({ json: { value: committed, replayed: false } })
-        : route.fulfill({ status: 503, json: { code: "unavailable", error: "Unavailable" } });
-      await answer.catch(() => undefined);
+      const delivered = entry.request.response().then(response => response?.finished());
+      // The late answer is the controller's: a committed value, or a write refused before its effect.
+      entry.answer(outcome === "success" ? { status: 200, json: { value: committed } } : knowledgeRefusal.unavailable("not_started"));
       await delivered;
     },
   };
@@ -1505,7 +1619,8 @@ async function holdSave(page: Page, operation: string, title: string, committed:
  * Coordination follows the same mode: once open, a credentialed lifecycle call is refused and an
  * uncredentialed one belongs to the open installation, whose reads admit only its own handles.
  */
-async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], coordination: CoordinationFixture) {
+async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], f: KnowledgeMount) {
+  const coordination: CoordinationFixture = f.coordination;
   if (boundary === "sign-out and sign-in") return async () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1516,7 +1631,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
   };
   let open = false;
-  await page.route("**/api/operations/*", route => {
+  await page.route("**/api/operations/*", async route => {
     if (!open) return route.fallback();
     const headers = route.request().headers();
     const operation = new URL(route.request().url()).pathname.slice("/api/operations/".length);
@@ -1528,9 +1643,12 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     if (credentialed) return route.fulfill(operationRefusal("credential_in_open_mode"));
     const refused = coordination.admit(route.request(), operation, { identity: "open" });
     if (refused) return route.fulfill(refused);
-    if (operation === "session.describe") return route.fulfill({ json: installationSessionDescription("open", []) });
-    if (operation === "project.list") return route.fulfill({ json: { items: [], nextCursor: null } });
-    return route.fallback();
+    // The open installation serves the same Knowledge and registry to requests without any credential.
+    const answer = await f.knowledge.serve(route.request(), operation)
+      ?? fixtureRegistryAnswer(route.request(), operation, { ...dashboardFixture(), projects: [] }, f.registry, true);
+    // The page may abandon a request (reload, sign-out) before the fixture answers.
+    if (answer === "abort") return route.abort("failed").catch(() => undefined);
+    return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
   });
   await page.route("**/api/dashboard", route => open && route.request().headers()["x-worktree-control-token"] === OPEN_MARKER
     ? route.fulfill({ json: { ...dashboardFixture(), projects: [], authentication: { mode: "open", listen: "127.0.0.1:47831" } } })
@@ -1558,7 +1676,8 @@ async function expectNoResumedEditor(page: Page) {
   }
   await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue("");
   await expect(dialog.getByLabel("Body", { exact: true })).toHaveValue("");
-  await expect(dialog.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+  await expect(dialog.getByText(SAVE_FAILED, { exact: false })).toHaveCount(0);
+  await expect(dialog.getByText(OUTCOME_UNKNOWN, { exact: false })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
   await closeEditor(page);
 }
@@ -1571,8 +1690,8 @@ const OLD_TASK = { title: "Old in-flight task", body: "Old in-flight body" };
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`task and discussion drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
     const f = await mountKnowledge(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
-    const cross = await prepareBoundary(page, boundary, f.coordination);
-    const save = await holdSave(page, "create_task", OLD_TASK.title,
+    const cross = await prepareBoundary(page, boundary, f);
+    const save = holdSave(f, "create_task", OLD_TASK.title,
       { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation" });
     const old = [OLD_THREAD.title, OLD_THREAD.body, OLD_EDIT_BODY, OLD_TASK.title, OLD_TASK.body];
     try {
@@ -1628,7 +1747,8 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
       await expect(page.getByRole("link", { name: "Fresh read task", exact: true })).toBeVisible();
       await expect(page.getByText("Saved task body", { exact: true })).toBeVisible();
       await expect(page.getByText("Saved.", { exact: true })).toHaveCount(0);
-      await expect(page.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+      await expect(page.getByText(SAVE_FAILED, { exact: false })).toHaveCount(0);
+      await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toHaveCount(0);
       await expect(page.getByText("Late committed task")).toHaveCount(0);
       expect(new URL(page.url()).searchParams.get("record")).toBe(selected);
       await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1658,10 +1778,10 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Fresh task draft", exact: true })).toBeVisible();
       await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
-      const fresh = save.keys.filter(entry => entry.title === "Fresh task draft");
+      const fresh = save.keys().filter(entry => entry.title === "Fresh task draft");
       expect(fresh).toHaveLength(1);
-      expect(save.keys.filter(entry => entry.title === OLD_TASK.title)).toHaveLength(1);
-      expect(fresh[0].key).not.toBe(save.keys.find(entry => entry.title === OLD_TASK.title)!.key);
+      expect(save.keys().filter(entry => entry.title === OLD_TASK.title)).toHaveLength(1);
+      expect(fresh[0].key).not.toBe(save.keys().find(entry => entry.title === OLD_TASK.title)!.key);
       expect(f.records.some(record => record.title === OLD_TASK.title)).toBe(false);
       await expectNoTrace(page, old);
     } finally {
@@ -1678,8 +1798,8 @@ const OLD_MEMORY = { title: "Old in-flight memory", body: "Old in-flight memory 
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`memory drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
     const f = await mountMemory(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
-    const cross = await prepareBoundary(page, boundary, f.coordination);
-    const save = await holdSave(page, "create_memory", OLD_MEMORY.title, { id: "late-memory" });
+    const cross = await prepareBoundary(page, boundary, f);
+    const save = holdSave(f, "create_memory", OLD_MEMORY.title, { id: "late-memory" });
     const old = [OLD_MEMORY_EDIT_BODY, OLD_MEMORY.title, OLD_MEMORY.body];
     try {
       // A memory draft stored under the principal alone, before drafts had a session, is never resumed.
@@ -1723,7 +1843,8 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
       await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
       await expect(page.getByRole("link", { name: "Fresh read memory", exact: true })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Session memory", exact: true })).toBeVisible();
-      await expect(page.getByText("Saving failed.", { exact: false })).toHaveCount(0);
+      await expect(page.getByText(SAVE_FAILED, { exact: false })).toHaveCount(0);
+      await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toHaveCount(0);
       expect(new URL(page.url()).searchParams.get("record")).toBe(selected);
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expectNoTrace(page, old);
@@ -1746,10 +1867,10 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
       await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Fresh memory body");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Fresh memory draft", exact: true })).toBeVisible();
-      const fresh = save.keys.filter(entry => entry.title === "Fresh memory draft");
+      const fresh = save.keys().filter(entry => entry.title === "Fresh memory draft");
       expect(fresh).toHaveLength(1);
-      expect(save.keys.filter(entry => entry.title === OLD_MEMORY.title)).toHaveLength(1);
-      expect(fresh[0].key).not.toBe(save.keys.find(entry => entry.title === OLD_MEMORY.title)!.key);
+      expect(save.keys().filter(entry => entry.title === OLD_MEMORY.title)).toHaveLength(1);
+      expect(fresh[0].key).not.toBe(save.keys().find(entry => entry.title === OLD_MEMORY.title)!.key);
       expect(f.memories.some(memory => memory.title === OLD_MEMORY.title)).toBe(false);
       await expectNoTrace(page, old);
     } finally {
