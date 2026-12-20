@@ -332,11 +332,9 @@ const EXECUTION = "src/server/modules/knowledge/hub-import-execution.ts";
 const INDEX = "src/server/modules/knowledge/index.ts";
 const HISTORY_FIXTURE = "src/server/modules/knowledge/hub-import-history-fixture.ts";
 const THIS_FILE = "src/server/infrastructure/sqlite/hub-import-local-lock.test.ts";
-/** The six suites and the crash worker that still create batches of earlier authors and methods. */
+/** The four suites that still create batches of earlier authors and methods. */
 const HISTORY_CONSUMERS = [
   "src/server/attachment-backup.test.ts",
-  "src/server/infrastructure/sqlite/durable-attachments.test.ts",
-  "src/server/infrastructure/sqlite/fixtures/attachment-crash-worker.ts",
   "src/server/infrastructure/sqlite/hub-import-execution.test.ts",
   THIS_FILE,
   "src/server/modules/operations/adapters/sqlite-resolver.test.ts",
