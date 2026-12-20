@@ -60,17 +60,27 @@ const SOURCE = { kind: "external", label: "Spec", url: "https://example.invalid/
 /** The eleven retained content writes, as the contract lists them. */
 const CONTENT_WRITES: readonly string[] = knowledgeContentNames.filter(name => isKnowledgeContentWrite(name));
 const nextRevision = (input: Input) => Number(input.expectedRevision) + 1;
+/**
+ * The content the controller stores from an input, as its services do: trimmed texts and each tag once. A field
+ * the input does not carry (an approval, archive or task state write) keeps the record's own, from `kept`.
+ */
+const stored = (input: Input, kept: Input): Input => Object.fromEntries(Object.entries(kept).map(([key, own]) => {
+  const value = input[key];
+  if (value === undefined) return [key, own];
+  if (typeof value === "string") return [key, value.trim()];
+  return [key, key === "tags" && Array.isArray(value) ? [...new Set(value.map(tag => String(tag).trim()))] : value];
+}));
 const memoryOf = (input: Input, patch: Input = {}) => ({
-  id: "m1", projectId: input.projectId, title: "Title", body: "Body", category: "decision", tags: ["tag"], legacyId: null, sources: [SOURCE],
+  id: "m1", projectId: input.projectId, ...stored(input, memoryContent),
   status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "installation", createdAt: AT, updatedAt: AT, ...patch,
 });
 const changedMemory = (input: Input, patch: Input = {}) => memoryOf(input, { id: input.memoryId, revision: nextRevision(input), updatedAt: LATER, ...patch });
 const taskOf = (input: Input, patch: Input = {}) => ({
-  id: "k1", projectId: input.projectId, title: "Title", description: "Description", status: "open", priority: input.priority ?? "later",
+  id: "k1", projectId: input.projectId, ...stored(input, taskContent), status: "open", priority: input.priority ?? "later",
   revision: 1, createdBy: "installation", createdAt: AT, updatedAt: AT, ...patch,
 });
 const changedTask = (input: Input, patch: Input = {}) => taskOf(input, { id: input.taskId, revision: nextRevision(input), updatedAt: LATER, ...patch });
-const replyOf = (input: Input) => ({ id: "r1", projectId: input.projectId, threadId: input.threadId, body: "Body", revision: 1, createdBy: "installation", createdAt: AT, updatedAt: AT });
+const replyOf = (input: Input) => ({ id: "r1", projectId: input.projectId, threadId: input.threadId, ...stored(input, { body: "Body" }), revision: 1, createdBy: "installation", createdAt: AT, updatedAt: AT });
 
 /** The `value` the controller releases for a content write's input (without its key), as its services build it. */
 function confirmation(name: string, input: Input): Input {
@@ -167,7 +177,7 @@ class Server {
     if (call.op === "session.describe") return json(200, this.mode === "account" ? humanDescription(this.account) : fullDescription(this.mode));
     if (call.op === "project.list") return json(200, { items: this.items, nextCursor: null });
     if (call.op === "project.status") return json(200, statusBody);
-    if (call.op === "knowledge.create_thread") return json(200, { thread });
+    if (call.op === "knowledge.create_thread") return json(200, { thread: { ...thread, ...stored(JSON.parse(call.body) as Input, { title: thread.title, body: thread.body }) } });
     const name = call.op.slice("knowledge.".length);
     if (call.op.startsWith("knowledge.") && CONTENT_WRITES.includes(name)) return json(200, { value: confirmation(name, JSON.parse(call.body) as Input) });
     if (call.op.startsWith("knowledge.")) return json(200, { items: [], nextOffset: null });
@@ -243,7 +253,7 @@ describe("knowledge client: routing", () => {
   it("moves a write's idempotency key to the Idempotency-Key header only", async () => {
     const { server, client, token } = await setup("token");
     const result = await client.knowledgeRequest<{ value: { id: string } }>(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" });
-    expect(result).toEqual({ value: confirmation("create_task", { projectId: "alpha", priority: "now" }) });
+    expect(result).toEqual({ value: confirmation("create_task", { projectId: "alpha", title: "T", description: "D", priority: "now" }) });
     const call = server.calls.find(entry => entry.op === "knowledge.create_task")!;
     expect(call.headers.get("idempotency-key")).toBe(KEY);
     expect(JSON.parse(call.body)).toEqual({ projectId: "alpha", title: "T", description: "D", priority: "now" });
@@ -426,7 +436,7 @@ describe("knowledge client: tab coordination", () => {
       client.knowledgeProject(token, "alpha"),
       client.knowledgeProjects(token, 0),
     ]);
-    await client.knowledgeRequest(token, "create_memory", { projectId: "alpha", idempotencyKey: KEY, title: "T", body: "B", category: "decision", tags: [], legacyId: null, sources: [] } as never);
+    await client.knowledgeRequest(token, "create_memory", { projectId: "alpha", idempotencyKey: KEY, title: "T", body: "B", category: "decision", tags: [], legacyId: null, sources: [SOURCE] } as never);
     expect(server.ops().filter(op => op === "coordination.open")).toHaveLength(1);
     for (const call of server.calls.slice(1)) expect(call.headers.get("coordination-session")).toBe(secretOf(1));
   });
@@ -447,7 +457,7 @@ describe("knowledge client: tab coordination", () => {
     server.overrides.push(call => {
       if (call.op !== "knowledge.create_reply") return undefined;
       tabs.endTabCoordination();
-      return json(200, { value: replyOf({ projectId: "alpha", threadId: "t" }) });
+      return json(200, { value: replyOf({ projectId: "alpha", threadId: "t", body: "B" }) });
     });
     const error = await rejection(client.knowledgeRequest(token, "create_reply", { projectId: "alpha", threadId: "t", body: "B", idempotencyKey: KEY }));
     expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
@@ -846,10 +856,15 @@ describe("knowledge client: write confirmations", () => {
       ["another project", patch(BETA), "mismatched_response"], ["a later revision", patch({ revision: 2 }), "mismatched_response"],
       ["an archived memory", patch({ status: "archived" }), "mismatched_response"], ["an approval", patch({ approval: { revision: 1, principalId: "p", approvedAt: AT } }), "mismatched_response"],
       ["no ID", without("id"), "malformed_response"], ["no sources", without("sources"), "malformed_response"],
+      ["another title", patch({ title: "Other" }), "mismatched_response"], ["another category", patch({ category: "note" }), "mismatched_response"],
+      ["other tags", patch({ tags: ["other"] }), "mismatched_response"], ["a legacy ID", patch({ legacyId: "L-1" }), "mismatched_response"],
+      ["another source", patch({ sources: [{ ...SOURCE, label: "Other" }] }), "mismatched_response"], ["no source", patch({ sources: [] }), "mismatched_response"],
     ],
     update_memory: [
       ["another memory", patch({ id: "m9" }), "mismatched_response"], ["the expected revision", patch({ revision: 2 }), "mismatched_response"],
       ["another project", patch(BETA), "mismatched_response"], ["no update time", without("updatedAt"), "malformed_response"],
+      ["another body", patch({ body: "Other" }), "mismatched_response"], ["no tags", patch({ tags: [] }), "mismatched_response"],
+      ["a source with another field", patch({ sources: [{ ...SOURCE, extra: 1 }] }), "mismatched_response"],
     ],
     approve_memory: [
       ["no approval", patch({ approval: null }), "mismatched_response"],
@@ -866,11 +881,13 @@ describe("knowledge client: write confirmations", () => {
     create_reply: [
       ["another thread", patch({ threadId: "t9" }), "mismatched_response"], ["another project", patch(BETA), "mismatched_response"],
       ["no project", without("projectId"), "malformed_response"], ["no thread", without("threadId"), "malformed_response"],
-      ["a later revision", patch({ revision: 2 }), "mismatched_response"],
+      ["a later revision", patch({ revision: 2 }), "mismatched_response"], ["another body", patch({ body: "Other" }), "mismatched_response"],
+      ["an untrimmed body", patch({ body: " Body " }), "mismatched_response"],
     ],
     create_task: [
       ["another priority", patch({ priority: "later" }), "mismatched_response"], ["a done task", patch({ status: "done" }), "mismatched_response"],
       ["another project", patch(BETA), "mismatched_response"], ["a title of another type", patch({ title: 7 }), "malformed_response"],
+      ["another title", patch({ title: "Other" }), "mismatched_response"], ["another description", patch({ description: "Other" }), "mismatched_response"],
     ],
     task_from_thread: [
       ["a relation of the target alone", value => ({ ...value, relation: { targetId: "t1" } }), "malformed_response"],
@@ -880,10 +897,13 @@ describe("knowledge client: write confirmations", () => {
       ["another relation type", nested("relation", patch({ type: "relates_to" })), "mismatched_response"],
       ["a relation in another project", nested("relation", patch(BETA)), "mismatched_response"],
       ["a task in another project", nested("task", patch(BETA)), "mismatched_response"],
+      ["a task with another title", nested("task", patch({ title: "Other" })), "mismatched_response"],
+      ["a task with another description", nested("task", patch({ description: "Other" })), "mismatched_response"],
     ],
     update_task: [
       ["another task", patch({ id: "k9" }), "mismatched_response"], ["the expected revision", patch({ revision: 3 }), "mismatched_response"],
       ["another status", patch({ status: "open" }), "mismatched_response"], ["another project", patch(BETA), "mismatched_response"],
+      ["the old title", patch({ title: "Old" }), "mismatched_response"], ["the old description", patch({ description: "Old" }), "mismatched_response"],
     ],
     update_task_state: [
       ["a state of the old revision", nested("state", patch({ taskRevision: 3 })), "mismatched_response"],
@@ -892,6 +912,9 @@ describe("knowledge client: write confirmations", () => {
       ["another status", value => nested("state", patch({ statusAtWrite: "open" }))(nested("task", patch({ status: "open" }))(value)), "mismatched_response"],
       ["another task", nested("task", patch({ id: "k9" })), "mismatched_response"],
       ["no state", without("state"), "malformed_response"], ["a state without its note", nested("state", without("changeNote")), "malformed_response"],
+      ["another note", nested("state", patch({ changeNote: "Other" })), "mismatched_response"],
+      ["a known blocker list", nested("state", patch({ blockers: [] })), "mismatched_response"],
+      ["another declarant", nested("state", patch({ declaredBy: "someone" })), "mismatched_response"],
     ],
   };
 
@@ -909,6 +932,57 @@ describe("knowledge client: write confirmations", () => {
     }
     // A task state write without a status keeps the task's own.
     await expect(client.knowledgeRequest(token, "update_task_state", without("status")(WRITE_INPUTS.update_task_state!) as never)).resolves.toMatchObject({ value: { task: { status: "open", revision: 4 } } });
+  });
+
+  it("confirms the content as the controller stores it: trimmed, each tag once, the default priority, keys in any order", async () => {
+    const { server, client, token } = await setup("token");
+    const reversed = (value: Input): Input => Object.fromEntries(Object.entries(value).reverse());
+    // The answer lists the keys of a memory, its sources and a task state in another order than the request.
+    server.overrides.push(call => {
+      if (call.op !== "knowledge.create_memory" && call.op !== "knowledge.update_task_state") return undefined;
+      const name = call.op.slice("knowledge.".length);
+      const value = confirmation(name, JSON.parse(call.body) as Input);
+      return json(200, { value: name === "create_memory"
+        ? reversed({ ...value, sources: (value.sources as Input[]).map(reversed) })
+        : { ...value, state: reversed(value.state as Input) } });
+    });
+    const memory = { ...WRITE_INPUTS.create_memory, title: "  Title ", body: "\nBody\n", tags: [" tag", "tag ", "other", "tag"] };
+    await expect(client.knowledgeRequest(token, "create_memory", memory as never)).resolves.toMatchObject({ value: { title: "Title", body: "Body", tags: ["tag", "other"] } });
+    await expect(client.knowledgeRequest(token, "update_task_state", WRITE_INPUTS.update_task_state as never)).resolves.toMatchObject({ value: { state: { changeNote: "Recorded" } } });
+    await expect(client.knowledgeRequest(token, "task_from_thread", { ...WRITE_INPUTS.task_from_thread, title: " Title\t", description: " Description " } as never))
+      .resolves.toMatchObject({ value: { task: { title: "Title", description: "Description", priority: "later" } } });
+    await expect(client.knowledgeRequest(token, "create_reply", { ...WRITE_INPUTS.create_reply, body: " Body " } as never)).resolves.toMatchObject({ value: { body: "Body" } });
+    await expect(client.knowledgeRequest(token, "create_thread", { projectId: "alpha", idempotencyKey: KEY, title: " Title ", body: "Body\n" })).resolves.toEqual({ value: thread });
+  });
+
+  it("confirms against the body sent, not the caller's input changed while the write was answered", async () => {
+    const { server, client, token } = await setup("token");
+    const input = structuredClone(WRITE_INPUTS.update_task_state!) as Input & { state: Input };
+    server.overrides.push(call => {
+      if (call.op !== "knowledge.update_task_state") return undefined;
+      const answer = json(200, { value: confirmation("update_task_state", JSON.parse(call.body) as Input) });
+      input.state.changeNote = "Changed";
+      return answer;
+    });
+    await expect(client.knowledgeRequest(token, "update_task_state", input as never)).resolves.toMatchObject({ value: { state: { changeNote: "Recorded" } } });
+  });
+
+  it("never confirms prose the write did not send: another title or body of a thread, or a request the contract refuses", async () => {
+    const { server, client, token } = await setup("token");
+    const threadInput = { projectId: "alpha", idempotencyKey: KEY, title: "T", body: "B" };
+    for (const answered of [{ title: "Title" }, { body: "Body" }]) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_thread"
+        ? json(200, { thread: { ...thread, title: "T", body: "B", ...answered } }) : undefined);
+      const error = await rejection(client.knowledgeRequest(token, "create_thread", threadInput));
+      expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error).toMatchObject({ effect: "unknown", reason: "mismatched_response", status: 0 });
+    }
+    server.overrides.length = 0;
+    await expect(client.knowledgeRequest(token, "create_thread", threadInput)).resolves.toEqual({ value: { ...thread, title: "T", body: "B" } });
+    // The double answers a memory without sources, which the contract refuses: its answer echoes the request but confirms nothing.
+    const refused = await rejection(client.knowledgeRequest(token, "create_memory", { ...WRITE_INPUTS.create_memory, sources: [] } as never));
+    expect(refused).toMatchObject({ effect: "unknown", reason: "mismatched_response", status: 0 });
+    expect(server.writes("knowledge.create_memory")).toBe(1);
   });
 
   it("keeps the key of a 200 answer that does not confirm the write, sends it once and lets the person's retry reuse the key", async () => {

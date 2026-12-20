@@ -11,7 +11,7 @@ import {
   type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
 } from "@/shared/contracts/operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import { knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
+import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 
 /**
  * The typed browser client of the shared project reads: `session.describe`,
@@ -101,7 +101,9 @@ import { knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-
  * carries its own effect. A content write's success is delivered only when
  * its `value` confirms the request (`knowledgeWriteConfirmationFault`: the
  * DTO's shape, the requested project and record, the revision and state the
- * write leaves); any other 200 answer is `malformed_response` or
+ * write leaves, the content sent); a created thread must hold the title and
+ * body sent. Both are compared with the parsed JSON of the body that was
+ * sent, never with the caller's object. Any other 200 answer is `malformed_response` or
  * `mismatched_response` with the effect `unknown`, so the caller keeps its
  * key and never takes it for a confirmation. A failure before the write was
  * sent (its binding could not be established, or a sibling's lost login
@@ -938,17 +940,20 @@ function objectAnswer(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** `knowledge.create_thread` answers `{ thread }` about the requested project; the copy is returned as `{ value }`. */
-function parseCreatedThread(value: unknown, requested: ProjectId): { value: KnowledgeThreadDto } {
+/**
+ * `knowledge.create_thread` answers `{ thread }` about the requested project, with the title and body of `sent`
+ * (the parsed JSON of the body sent); the copy is returned as `{ value }`.
+ */
+function parseCreatedThread(value: unknown, requested: ProjectId, sent: unknown): { value: KnowledgeThreadDto } {
   const thread = exact(exact(value, ["thread"]).thread, THREAD_KEYS);
   if (projectIdOf(thread.projectId) !== requested) throw mismatched();
   if (thread.revision !== 1) throw malformed();
-  return {
-    value: {
-      id: nonEmpty(thread.id), projectId: requested, title: text(thread.title), body: text(thread.body), revision: 1,
-      createdBy: nonEmpty(thread.createdBy), createdAt: instant(thread.createdAt), updatedAt: instant(thread.updatedAt),
-    },
+  const copy: KnowledgeThreadDto = {
+    id: nonEmpty(thread.id), projectId: requested, title: text(thread.title), body: text(thread.body), revision: 1,
+    createdBy: nonEmpty(thread.createdBy), createdAt: instant(thread.createdAt), updatedAt: instant(thread.updatedAt),
   };
+  if (!knowledgeThreadContentConfirms(sent, copy)) throw mismatched();
+  return { value: copy };
 }
 
 /**
@@ -972,7 +977,9 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
   const key = options.idempotencyKey;
   if (write ? typeof key !== "string" || !IDEMPOTENCY_KEY.test(key) : key !== undefined) throw localError("invalid_idempotency_key");
   let serialized: string;
-  try { serialized = JSON.stringify(raw); } catch { throw localError("invalid_input"); }
+  // The parsed body as sent: an answer is confirmed against it, never against `raw`, which the caller may change.
+  let sent: unknown;
+  try { serialized = JSON.stringify(raw); sent = JSON.parse(serialized); } catch { throw localError("invalid_input"); }
   if (new TextEncoder().encode(serialized).byteLength > (write ? KNOWLEDGE_WRITE_BODY_BYTES : KNOWLEDGE_READ_BODY_BYTES)) throw localError("request_too_large");
   const { signal, tab } = options;
   return coordinated(prepared, tab, signal, async presentation => {
@@ -980,10 +987,10 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
       const answer = await post(prepared, `knowledge.${name}`, raw, signal, {
         ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true, idempotencyKey: key } : {}), serialized,
       });
-      if (name === "create_thread") return parseCreatedThread(answer, requested);
+      if (name === "create_thread") return parseCreatedThread(answer, requested, sent);
       if (!write) return objectAnswer(answer);
       const body = exact(answer, ["value"]);
-      const fault = knowledgeWriteConfirmationFault(name, raw, requested, objectAnswer(body.value));
+      const fault = knowledgeWriteConfirmationFault(name, sent, requested, objectAnswer(body.value));
       if (fault !== null) throw fault === "mismatched_response" ? mismatched() : malformed();
       return body;
     } catch (error) {
