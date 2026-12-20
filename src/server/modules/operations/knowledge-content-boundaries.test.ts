@@ -21,7 +21,8 @@ import type { AnyOperation } from "./operation";
  * wrong-kind and a missing record, even for full authority and for a caller
  * authorized on both projects; masking before permissions, the human-only flag
  * and the archived state; stale revisions; the same key; a revoked grant at
- * release and at replay; the retained-size refusal of a stored legacy memory.
+ * release and at replay; the retained-size refusal of a stored legacy memory;
+ * a record at the last safe revision.
  * Every refusal is compared with its five public fields, and a refusal before
  * the commit point leaves no row, history, retained record or notification,
  * and its key free. Positive round trips and the approval cases have their own
@@ -449,5 +450,76 @@ describe("knowledge content: retained size of stored legacy content", () => {
       .toEqual({ kind: "commit", value: { value: expect.objectContaining({ id: "m-big", status: "archived", revision: 3 }) } });
     expect(await w.f.records()).toEqual(["big account:bot completed"]);
     expect(w.f.notifications).toEqual([A, A]);
+  });
+});
+
+describe("knowledge content: a record at the last safe revision", () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+
+  it("refuses every write of it as invalid_input before the commit point, still reads and cites it, and writes up to it", async () => {
+    const w = await world();
+    const bot = await w.agent("bot", [["operator", A]]);
+    const hana = await w.human("hana", [["maintainer", A]]);
+    // Seeded through the store's own writes, which store the given revision.
+    await w.f.admitted(() => {
+      const context = seedContext(A);
+      for (const [id, revision, status] of [["m-max", MAX, "active"], ["m-max-archived", MAX, "archived"], ["m-near", MAX - 1, "active"]] as const) {
+        w.f.store.saveMemory(memoryRow(A, id, { revision, status }), null, "create_memory", context);
+      }
+      for (const [id, revision] of [["tk-max", MAX], ["tk-near", MAX - 1]] as const) {
+        w.f.store.createTask({ id, projectId: A, title: "Task", description: "Scope.", status: "open", priority: "now", revision, createdBy: "seed", createdAt: AT, updatedAt: AT }, context);
+      }
+    });
+    const before = await w.snapshot();
+    const atMax: ReadonlyArray<[AuthenticationContext, KnowledgeContentName, Record<string, unknown>]> = [
+      [bot, "update_memory", { memoryId: "m-max", expectedRevision: MAX }],
+      [hana, "approve_memory", { memoryId: "m-max", expectedRevision: MAX }],
+      [bot, "archive_memory", { memoryId: "m-max", expectedRevision: MAX }],
+      [bot, "restore_memory", { memoryId: "m-max-archived", expectedRevision: MAX }],
+      [bot, "supersede_memory", { memoryId: "m-max", expectedRevision: MAX }],
+      [bot, "update_task", { taskId: "tk-max", expectedRevision: MAX }],
+      [bot, "update_task_state", { taskId: "tk-max", expectedRevision: MAX }],
+    ];
+    for (const [context, name, extra] of atMax) {
+      expect(await w.call(context, name, input(name, extra), `max-${name}`), `${name} ${JSON.stringify(extra)}`).toEqual(invalid);
+    }
+    // A stale revision is still a conflict, never the limit.
+    for (const [name, extra] of [["update_memory", { memoryId: "m-max", expectedRevision: MAX - 1 }], ["update_task", { taskId: "tk-max", expectedRevision: 1 }],
+      ["update_task_state", { taskId: "tk-max", expectedRevision: MAX - 1 }]] as const) {
+      expect(await w.call(bot, name, input(name, extra), `stale-${name}`), name).toEqual(stale);
+    }
+    // Nothing was written, retained or announced.
+    expect(await w.snapshot()).toEqual(before);
+    expect(await w.f.records()).toEqual([]);
+    expect(w.f.notifications).toEqual([]);
+
+    // Reads of it release with its revision.
+    expect(await w.call(bot, "memory", input("memory", { memoryId: "m-max" }))).toEqual({ kind: "commit", value: expect.objectContaining({ id: "m-max", revision: MAX }) });
+    expect(await w.call(bot, "task", input("task", { taskId: "tk-max" }))).toEqual({ kind: "commit", value: expect.objectContaining({ id: "tk-max", revision: MAX }) });
+    expect(await w.call(bot, "task_state", input("task_state", { taskId: "tk-max" })))
+      .toEqual({ kind: "commit", value: expect.objectContaining({ task: expect.objectContaining({ id: "tk-max", revision: MAX }) }) });
+    // A citation or a replacement at that revision does not change it.
+    expect(await w.call(bot, "create_memory", input("create_memory", { sources: [{ kind: "memory", id: "m-max", revision: MAX }] }), "cite-memory"))
+      .toEqual({ kind: "commit", value: { value: expect.objectContaining({ revision: 1, sources: [{ kind: "memory", id: "m-max", revision: MAX }] }) } });
+    const recorded = { ...baseState(), ownerDecision: { state: "recorded", decisionRef: { id: "m-max", revision: MAX } } };
+    expect(await w.call(bot, "update_task_state", input("update_task_state", { state: recorded }), "cite-state"))
+      .toEqual({ kind: "commit", value: { value: expect.objectContaining({ task: expect.objectContaining({ id: "tk-a", revision: 2 }) }) } });
+    expect(await w.call(bot, "supersede_memory", input("supersede_memory", { replacementId: "m-max", replacementRevision: MAX }), "replace"))
+      .toEqual({ kind: "commit", value: { value: expect.objectContaining({ id: "m-a", status: "superseded", supersededBy: { id: "m-max", revision: MAX } }) } });
+
+    // From one below, a write reaches it under a key a refusal gave back, and replays.
+    const reached = await w.call(bot, "update_memory", input("update_memory", { memoryId: "m-near", expectedRevision: MAX - 1 }), "max-update_memory");
+    expect(reached).toEqual({ kind: "commit", value: { value: expect.objectContaining({ id: "m-near", revision: MAX, body: "Updated." }) } });
+    expect(await w.call(bot, "update_memory", input("update_memory", { memoryId: "m-near", expectedRevision: MAX - 1 }), "max-update_memory")).toEqual(reached);
+    expect(await w.call(bot, "update_task_state", input("update_task_state", { taskId: "tk-near", expectedRevision: MAX - 1 }), "max-update_task_state"))
+      .toEqual({ kind: "commit", value: { value: { task: expect.objectContaining({ id: "tk-near", revision: MAX }), state: expect.objectContaining({ taskRevision: MAX }) } } });
+    // Reached, it is at the limit too.
+    const settled = await w.snapshot();
+    expect(await w.call(bot, "update_task", input("update_task", { taskId: "tk-near", expectedRevision: MAX }), "max-update_task")).toEqual(invalid);
+    expect(await w.call(bot, "update_memory", input("update_memory", { memoryId: "m-near", expectedRevision: MAX }), "near-limit")).toEqual(invalid);
+    expect(await w.snapshot()).toEqual(settled);
+    expect(await w.f.records()).toEqual(["cite-memory account:bot completed", "cite-state account:bot completed", "max-update_memory account:bot completed",
+      "max-update_task_state account:bot completed", "replace account:bot completed"]);
+    expect(w.f.notifications).toEqual([A, A, A, A, A]);
   });
 });

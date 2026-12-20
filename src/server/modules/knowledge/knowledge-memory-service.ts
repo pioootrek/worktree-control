@@ -8,7 +8,7 @@ import type { KnowledgeContentRequest } from "@/shared/contracts/knowledge-conte
 import { memorySchemas } from "@/shared/contracts/knowledge-memory-schemas";
 import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import type { KnowledgeStore, KnowledgeMutationContext, KnowledgeOperationsMutationContext } from "./contracts";
-import type { KnowledgeContentScope } from "./content-scope";
+import { nextRevision, type KnowledgeContentScope } from "./content-scope";
 import { KnowledgeError } from "./knowledge-error";
 
 function canonical(value: unknown): string {
@@ -88,8 +88,9 @@ function requireActiveProject(store: KnowledgeStore, projectId: string) {
 
 /**
  * The complete memory a write would store, and the revision it replaces
- * (`null` for a new memory). Validates the target, revisions, the
- * replacement and every cited source in the project; writes nothing.
+ * (`null` for a new memory). Validates the target, revisions (a target at
+ * the last safe revision cannot change), the replacement and every cited
+ * source in the project; writes nothing.
  * `author` is the trusted principal recorded as creator or approver.
  */
 function memoryCandidate(store: KnowledgeStore, request: MemoryWriteRequest, author: string, now: string, newId: () => string): { memory: KnowledgeMemory; expectedRevision: number | null } {
@@ -103,10 +104,11 @@ function memoryCandidate(store: KnowledgeStore, request: MemoryWriteRequest, aut
   const previous = readMemory(store, projectId, request.input.memoryId);
   const expectedRevision = request.input.expectedRevision;
   if (previous.revision !== expectedRevision) throw new KnowledgeError("revision_conflict", "Memory revision changed.", previous.revision);
+  const revision = nextRevision(previous.revision);
   if (previous.status === "superseded") throw new KnowledgeError("invalid_request", "Superseded memory is immutable; open its replacement.");
   const { reading: _reading, ...stored } = previous;
   void _reading;
-  let memory: KnowledgeMemory = { ...stored, revision: previous.revision + 1, updatedAt: now, approval: null };
+  let memory: KnowledgeMemory = { ...stored, revision, updatedAt: now, approval: null };
   if (request.operation !== "restore_memory" && previous.status !== "active") throw new KnowledgeError("invalid_request", "Restore archived memory first.");
   switch (request.operation) {
     case "update_memory": {

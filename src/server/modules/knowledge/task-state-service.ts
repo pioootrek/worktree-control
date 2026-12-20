@@ -7,7 +7,7 @@ import {
   type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput,
 } from "@/shared/contracts/knowledge-task-state";
 import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
-import type { KnowledgeContentScope } from "./content-scope";
+import { nextRevision, type KnowledgeContentScope } from "./content-scope";
 import type { KnowledgeMutationContext, KnowledgeMutationResult, KnowledgeOperationsMutationContext, KnowledgeStore, KnowledgeTask } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
 import { assessTaskState, taskStateSources } from "./task-state-assessment";
@@ -56,9 +56,10 @@ export function readTaskStateView(store: KnowledgeStore, projectId: string, task
 
 /**
  * Every check of a task-state write before its store call, in the legacy
- * order: active project, the task in this project, its revision, the state's
- * structure and project-scoped references, then the complete stored state and
- * its size. `now` is read once, after validation, as the legacy clock was.
+ * order: active project, the task in this project, its revision (and that a
+ * next safe revision exists), the state's structure and project-scoped
+ * references, then the complete stored state and its size. `now` is read
+ * once, after validation, as the legacy clock was.
  * `writtenBy` is the server's attribution and overrides anything in `state`.
  */
 export function prepareTaskStateWrite(store: KnowledgeStore, input: TaskStateWriteInput, now: () => string, writtenBy: TaskStateWriter): { task: KnowledgeTask; state: TaskCurrentState } {
@@ -67,11 +68,12 @@ export function prepareTaskStateWrite(store: KnowledgeStore, input: TaskStateWri
   const current = store.getTask(projectId, taskId);
   if (!current) throw new KnowledgeError("not_found", "Nie znaleziono zadania.");
   if (current.revision !== expectedRevision) throw new KnowledgeError("revision_conflict", "Rewizja zadania uległa zmianie.", current.revision);
+  const revision = nextRevision(current.revision);
   validateTaskState(store, projectId, taskId, input.state);
 
   const at = now();
   const status = input.status ?? current.status;
-  const task: KnowledgeTask = { ...current, status, revision: expectedRevision + 1, updatedAt: at };
+  const task: KnowledgeTask = { ...current, status, revision, updatedAt: at };
   const state: TaskCurrentState = { ...input.state, formatVersion: 1, taskRevision: task.revision, statusAtWrite: status, writtenAt: at,
     writtenBy: { principalId: writtenBy.principalId, authenticationMethod: writtenBy.authenticationMethod } };
   if (Buffer.byteLength(JSON.stringify(state), "utf8") > TASK_STATE_MAX_BYTES) throw new KnowledgeError("limit_exceeded", "Task state exceeds 16 KiB; move narrative to a discussion reply or attachment.");

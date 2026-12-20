@@ -1,4 +1,5 @@
 import type { KnowledgeOperationsMutationContext } from "./contracts";
+import { KnowledgeError } from "./knowledge-error";
 
 /**
  * What the operations runner lends one Knowledge content call. The runner has
@@ -20,4 +21,16 @@ export interface KnowledgeContentScope {
   readonly actor?: KnowledgeOperationsMutationContext["actor"];
   /** Declares the commit point with the complete candidate result. */
   commit(candidate: object): void;
+}
+
+/**
+ * The revision a write of a record stored at `current` records. Call it only
+ * after the expected revision matched, so a stale write stays a
+ * `revision_conflict`. At `Number.MAX_SAFE_INTEGER` there is no next safe
+ * revision: the write is refused as `invalid_request` before any candidate or
+ * commit. Reads, citations and a replacement at that revision are unaffected.
+ */
+export function nextRevision(current: number): number {
+  if (current >= Number.MAX_SAFE_INTEGER) throw new KnowledgeError("invalid_request", "The record reached its last revision and cannot change.");
+  return current + 1;
 }

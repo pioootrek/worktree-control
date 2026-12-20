@@ -14,7 +14,7 @@ import type {
   KnowledgeTaskStatus,
   KnowledgeThread,
 } from "./contracts";
-import type { KnowledgeContentScope } from "./content-scope";
+import { nextRevision, type KnowledgeContentScope } from "./content-scope";
 import { KnowledgeError } from "./knowledge-error";
 import { runMemoryContent } from "./knowledge-memory-service";
 import { runTaskStateContent } from "./task-state-service";
@@ -194,7 +194,7 @@ function updateTask(store: KnowledgeStore, input: Input<"update_task">, scope: K
   const current = store.getTask(input.projectId, input.taskId);
   if (!current) throw taskNotFound();
   if (current.revision !== expectedRevision) throw new KnowledgeError("revision_conflict", "Rewizja zadania uległa zmianie.", current.revision);
-  const updated: KnowledgeTask = { id: current.id, projectId: current.projectId, title, description, status, priority, revision: expectedRevision + 1,
+  const updated: KnowledgeTask = { id: current.id, projectId: current.projectId, title, description, status, priority, revision: nextRevision(current.revision),
     createdBy: current.createdBy, createdAt: current.createdAt, updatedAt: timestamp(scope) };
   scope.commit({ value: updated });
   return written(store.updateTask(updated, expectedRevision, context(input.projectId, actor)));
