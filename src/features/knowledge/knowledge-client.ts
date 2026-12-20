@@ -25,6 +25,15 @@ import {
  * active, never for a cancelled request, and never for a stale coordination
  * binding, which is a retryable failure of its own (status 0). A late answer
  * of an ended tab handle is never delivered.
+ *
+ * A submitted write keeps whatever effect it may have had through every
+ * mapping: a coordination refusal released after the effect (such as
+ * `coordination_session_not_live` with `committed` when the binding closed
+ * during the final phase) is a `KnowledgeWriteOutcomeError` with that effect,
+ * its binding discarded and no lost login; a refusal without a trustworthy
+ * body after the write was sent is one with the effect `unknown`, and a 401
+ * among them still reports the lost login. Only a person's explicit retry
+ * sends the write again, with the same key, under a new binding.
  */
 
 export class KnowledgeClientError extends Error {
@@ -145,7 +154,10 @@ const UNCERTAIN_REASONS: ReadonlySet<string> = new Set(["request_in_progress", "
  * A failure as the views see it. A lost login (any 401 that is not a
  * coordination refusal: those reach here with status 0) is reported to the
  * owning session and keeps the `invalid_credential` code; any other answer
- * keeps the released status and reason. Cancellation keeps the signal's reason.
+ * keeps the released status and reason. A write whose effect is open is a
+ * `KnowledgeWriteOutcomeError` even then: the lost login is still reported,
+ * and a coordination refusal keeps the effect it released. Cancellation keeps
+ * the signal's reason.
  */
 function viewFailure(session: Session, error: unknown, write: boolean, signal: AbortSignal | undefined): unknown {
   if (!(error instanceof ProjectReadError)) return error;
@@ -161,6 +173,12 @@ const LEGACY_WRITES: ReadonlySet<string> = new Set(["archive_project", "restore_
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_FAILURE_TEXT = 1000;
 const MAX_VIOLATIONS = 100;
+
+/** Whether a legacy refusal body is one the route releases: an object with a code in its grammar. */
+function releasedLegacyFailure(value: unknown): boolean {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && typeof (value as { code?: unknown }).code === "string" && FAILURE_CODE.test((value as { code: string }).code);
+}
 
 /** The fields of a legacy refusal the views read, each checked; nothing else is kept. */
 function legacyFailure(value: unknown): KnowledgeFailure {
@@ -218,6 +236,8 @@ async function legacyRequest<T>(session: Session, operation: string, input: unkn
   if (!response.ok) {
     const failure = legacyFailure(value);
     if (write && response.status >= 500) throw new KnowledgeWriteOutcomeError(failure.code, "unknown", response.status);
+    // A torn or foreign refusal of a sent write cannot show that nothing was written.
+    if (write && !releasedLegacyFailure(value)) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", response.status);
     throw new KnowledgeClientError(failure, response.status);
   }
   if (response.status !== 200 || typeof value !== "object" || value === null || Array.isArray(value)) throw uncertain("malformed_response");

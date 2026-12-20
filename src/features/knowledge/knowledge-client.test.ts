@@ -492,3 +492,149 @@ describe("knowledge client: project discovery", () => {
     expect(lost).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("knowledge client: effects of a submitted write", () => {
+  const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8" };
+  const threadInput = { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" };
+  /** Answers the first matching request only; later ones reach the controller double. */
+  const first = (server: Server, op: string, answer: () => Response) => {
+    let used = false;
+    server.overrides.push(call => {
+      if (call.op !== op || used) return undefined;
+      used = true;
+      return answer();
+    });
+  };
+
+  it("keeps the effect of a write refused as stale at its final reply, discards the binding and sends it again only on the person's retry", async () => {
+    for (const [reason, effect] of [
+      ["coordination_session_not_live", "committed"], ["coordination_session_changed", "cleanup_unconfirmed"], ["invalid_coordination_session", "committed"],
+    ] as const) {
+      const { server, client, token, lost } = await setup("token");
+      // The binding closed while the write was staged: the effect stands, the final phase refuses under the closed binding.
+      first(server, "knowledge.create_thread", () => { server.invalidate(); return refusal("unauthenticated", 401, reason, "none", effect); });
+      const error = await rejection(client.knowledgeRequest(token, "create_thread", threadInput));
+      expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error).not.toBeInstanceOf(client.KnowledgeClientError);
+      expect(error).toMatchObject({ effect, reason: "coordination_lost", status: 0 });
+      expect(client.isKnowledgeSessionLoss(error)).toBe(false);
+      expect(client.isKnowledgeAccessError(error)).toBe(false);
+      expect(lost).not.toHaveBeenCalled();
+      expect(server.ops()).toEqual(["coordination.open", "knowledge.create_thread"]);
+      // The person's retry: the same key and body under a new binding, never the discarded one.
+      await expect(client.knowledgeRequest(token, "create_thread", threadInput)).resolves.toEqual({ value: thread });
+      expect(server.presented()).toEqual([
+        ["coordination.open", null], ["knowledge.create_thread", secretOf(1)], ["coordination.open", null], ["knowledge.create_thread", secretOf(2)],
+      ]);
+      const writes = server.calls.filter(call => call.op === "knowledge.create_thread");
+      expect(writes.map(call => call.headers.get("idempotency-key"))).toEqual([KEY, KEY]);
+      expect(writes[1]!.body).toBe(writes[0]!.body);
+      expect(lost).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps a stale refusal before the effect a definite coordination_lost, sent once", async () => {
+    for (const effect of ["not_started", null] as const) {
+      const { server, client, token, lost } = await setup("token");
+      first(server, "knowledge.create_reply", () => { server.invalidate(); return refusal("unauthenticated", 401, "coordination_session_not_live", "reauthenticate", effect); });
+      const error = await rejection(client.knowledgeRequest(token, "create_reply", { projectId: "alpha", threadId: "t", body: "B", idempotencyKey: KEY }));
+      expect(error).toBeInstanceOf(client.KnowledgeClientError);
+      expect(error).toMatchObject({ status: 0, failure: { code: "coordination_lost" } });
+      expect(lost).not.toHaveBeenCalled();
+      expect(server.writes("knowledge.create_reply")).toBe(1);
+    }
+  });
+
+  it("keeps the effect when the tab handle ended with the stale refusal, and through another coordination refusal", async () => {
+    const { server, client, tabs, token, lost } = await setup("token");
+    first(server, "knowledge.create_reply", () => { tabs.endTabCoordination(); return refusal("unauthenticated", 401, "coordination_session_not_live", "none", "committed"); });
+    const ended = await rejection(client.knowledgeRequest(token, "create_reply", { projectId: "alpha", threadId: "t", body: "B", idempotencyKey: KEY }));
+    expect(ended).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(ended).toMatchObject({ effect: "committed", reason: "coordination_ended", status: 0 });
+
+    const other = await setup("token");
+    first(other.server, "knowledge.create_task", () => refusal("unauthenticated", 401, "coordination_unavailable", "retry", "committed"));
+    const refused = await rejection(other.client.knowledgeRequest(other.token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
+    expect(refused).toBeInstanceOf(other.client.KnowledgeWriteOutcomeError);
+    expect(refused).toMatchObject({ effect: "committed", reason: "coordination_unavailable", status: 0 });
+    expect(other.server.writes("knowledge.create_task")).toBe(1);
+    expect(lost).not.toHaveBeenCalled();
+    expect(other.lost).not.toHaveBeenCalled();
+  });
+
+  it("keeps the key of a write whose refusal is torn or not released, whatever its status, but not of a read", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const cut = (status: number) => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"error":{')); controller.error(new TypeError("connection reset")); },
+    }), { status, headers: JSON_HEADERS });
+    const cases: [() => Response, string, number][] = [
+      [() => new Response('{"error":{"category":"conflict","status":409', { status: 409, headers: JSON_HEADERS }), "malformed_error", 409],
+      [() => new Response("<html>Forbidden</html>", { status: 403, headers: { "Content-Type": "text/html" } }), "malformed_error", 403],
+      [() => json(403, { error: { category: "forbidden", status: 403, reason: "denied", retry: "none", effect: "committed", extra: 1 } }), "malformed_error", 403],
+      [() => json(404, {}), "malformed_error", 404],
+      [() => json(413, { error: "too large" }), "malformed_error", 413],
+      [() => cut(409), "transport_failed", 0],
+    ];
+    const input = { projectId: "alpha", memoryId: "m", expectedRevision: 1, idempotencyKey: KEY };
+    for (const [answer, reason, status] of cases) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.archive_memory" || call.op === "knowledge.memory" ? answer() : undefined);
+      const error = await rejection(client.knowledgeRequest(token, "archive_memory", input));
+      expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error).toMatchObject({ effect: "unknown", reason, status });
+      const read = await rejection(client.knowledgeRequest(token, "memory", { projectId: "alpha", memoryId: "m" }));
+      expect(read).toBeInstanceOf(client.KnowledgeClientError);
+      expect(read).toMatchObject({ status, failure: { code: reason } });
+    }
+    expect(server.writes("knowledge.archive_memory")).toBe(cases.length);
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it("reports the lost login of a torn 401 to a sent write once, and keeps its key", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const answers = [
+      () => new Response('{"error":{"category":"unauthenticated"', { status: 401, headers: JSON_HEADERS }),
+      () => new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } }),
+    ];
+    for (const answer of answers) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_task" ? answer() : undefined);
+      const error = await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
+      expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 401 });
+    }
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.writes("knowledge.create_task")).toBe(answers.length);
+    // A released 401 before any work stays a definite lost login.
+    server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_task" ? lostLogin("not_started") : undefined);
+    const released = await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
+    expect(released).toBeInstanceOf(client.KnowledgeClientError);
+    expect(client.isKnowledgeSessionLoss(released)).toBe(true);
+  });
+
+  it("keeps the key of a legacy write whose refusal is torn, and not of a released legacy refusal or a read", async () => {
+    const { server, client, token } = await setup("token");
+    const archive = () => client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
+    server.overrides.push(() => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }));
+    const torn = await rejection(archive());
+    expect(torn).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(torn).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
+    const read = await rejection(client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" }));
+    expect(read).toBeInstanceOf(client.KnowledgeClientError);
+    expect(read).toMatchObject({ status: 409, failure: { code: "request_failed" } });
+    server.overrides.splice(0, 1, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }));
+    const released = await rejection(archive());
+    expect(released).toBeInstanceOf(client.KnowledgeClientError);
+    expect(released).toMatchObject({ status: 409, failure: { code: "revision_conflict", currentRevision: 2 } });
+    expect(server.ops()).toEqual(["legacy", "legacy", "legacy"]);
+  });
+
+  it("never gives an unsent write the effect of its failed binding establishment", async () => {
+    const { server, client, token, lost } = await setup("token");
+    first(server, "coordination.open", () => refusal("outcome_unknown", 409, "coordination_outcome_unknown", "inspect_first", "unknown"));
+    const error = await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
+    expect(error).toBeInstanceOf(client.KnowledgeClientError);
+    expect(error).not.toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(error).toMatchObject({ status: 409, failure: { code: "coordination_outcome_unknown" } });
+    expect(server.ops()).toEqual(["coordination.open"]);
+    expect(lost).not.toHaveBeenCalled();
+  });
+});

@@ -90,10 +90,17 @@ import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentNa
  * A write's idempotency key travels in `Idempotency-Key` only, in the
  * runner's grammar; a read never carries one. A write is sent at most once:
  * a stale binding refusal of a sent write discards the binding and is
- * `coordination_lost`, never a second submission. A write failure after the
- * request was sent that the controller did not classify (no answer, a torn or
- * malformed success, an unreleased 5xx) carries the effect `unknown`; a
- * released write refusal carries its own effect. `legacyKnowledgeTransport`
+ * `coordination_lost` (or `coordination_ended`), never a second submission
+ * and never a lost login. A coordination refusal of a sent write keeps the
+ * effect it released: one released after the effect (`committed`,
+ * `cleanup_unconfirmed`) stays that effect through the mapping. A write
+ * failure after the request was sent that the controller did not classify (no
+ * answer, a torn or malformed success, any refusal without a released error,
+ * whatever its status) carries the effect `unknown`; a released write refusal
+ * carries its own effect. A failure before the write was sent (its binding
+ * could not be established, or a sibling's lost login stopped the shared
+ * lifecycle request) never carries another request's effect: it is
+ * `not_started` when one was attached. `legacyKnowledgeTransport`
  * prepares the same exclusive credential for the deferred legacy route and
  * checks the tab handle; it sends nothing.
  */
@@ -503,6 +510,21 @@ const transientRenewFailure = (error: unknown) => error instanceof ProjectReadEr
 const transientConfirmFailure = (error: unknown) => error instanceof ProjectReadError
   && (error.reason === "transport_failed" || (error.status === 503 && error.retry === "retry"));
 
+/**
+ * `failure` with the effect `error` released, if any: a write's coordination refusal released after the effect
+ * keeps it through the mapping. A read's refusal never carries an effect, so this leaves a read's failure as it is.
+ */
+function withEffect(failure: ProjectReadError, error: unknown): ProjectReadError {
+  const effect = error instanceof ProjectReadError ? error.effect : null;
+  return effect === null ? failure : new ProjectReadError(failure.status, failure.reason, failure.category, failure.retry, effect);
+}
+
+/** A write's failure before it was sent: a lifecycle request's effect, or a sibling's, is never the write's. */
+function unsentFailure(error: unknown): unknown {
+  return error instanceof ProjectReadError && error.effect !== null
+    ? new ProjectReadError(error.status, error.reason, error.category, error.retry, "not_started") : error;
+}
+
 /** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
 function coordinationFailure(error: unknown): unknown {
   if (staleBinding(error)) return coordinationLost();
@@ -601,7 +623,9 @@ function portFor(tab: TabCoordination, prepared: Prepared): CoordinationPort {
  * recovery rules; `run` is called at most twice, each time from scratch.
  * With `once` (a write) `run` is called at most once: a stale refusal of
  * what it sent discards the binding and is `coordination_lost`, and an end
- * of the handle after it succeeded keeps the effect `committed`.
+ * of the handle after it succeeded keeps the effect `committed`. A
+ * coordination refusal of what `run` sent keeps the effect it released; a
+ * failure before `run` was called is `not_started` if it carries an effect.
  */
 async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefined, signal: AbortSignal | undefined,
   run: (presentation: string | undefined) => Promise<T>, once = false): Promise<T> {
@@ -624,7 +648,8 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
       if (!(error instanceof ProjectReadError)) throw coordinationUnavailable();
       // The bound describe of a new session presented it.
       if (staleBinding(error) && attempt === 0) { presented = true; continue; }
-      throw coordinationFailure(error);
+      // Nothing of a write was sent yet.
+      throw once ? unsentFailure(coordinationFailure(error)) : coordinationFailure(error);
     }
     if (outcome.kind === "capacity") {
       if (presented) throw coordinationLost();
@@ -645,9 +670,10 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
         port.discard(binding);
         presented = true;
         if (attempt === 0 && port.live && !once) continue;
-        throw port.live ? coordinationLost() : localError("coordination_ended");
+        // A write refused at its final phase keeps the effect it released (`committed` after the commit).
+        throw withEffect(port.live ? coordinationLost() : localError("coordination_ended"), error);
       }
-      if (coordinationRefusal(error)) throw refusalFailure(error);
+      if (coordinationRefusal(error)) throw withEffect(refusalFailure(error), error);
       // A held lifecycle request never delays a sibling's lost login.
       if (lostLogin(error)) port.interrupt(error);
       throw error;
@@ -887,12 +913,14 @@ function plainInput(value: unknown): Record<string, unknown> {
 }
 
 /**
- * A write failure the controller did not classify, after the request was sent: its effect is unknown. A
- * released refusal keeps its own effect, and a derived 4xx (a boundary refusal before any work) none.
+ * A write failure the controller did not classify, after the request was sent: its effect is unknown. That
+ * is no usable answer (status 0) and every refusal without a released error (`malformed_error`), whatever
+ * its status: a torn or rewritten 4xx may follow the commit as well as precede it. A 401 among them stays a
+ * 401, so the lost login is still reported. A released refusal keeps its own effect (null at a boundary).
  */
 function sentWriteFailure(error: unknown): unknown {
   if (!(error instanceof ProjectReadError) || error.effect !== null) return error;
-  if (error.status === 0 || (error.reason === "malformed_error" && error.status >= 500)) {
+  if (error.status === 0 || error.reason === "malformed_error") {
     return new ProjectReadError(error.status, error.reason, error.category, error.retry, "unknown");
   }
   return error;
