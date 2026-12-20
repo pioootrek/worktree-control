@@ -87,6 +87,12 @@ At `coordination.observedAt`, `slots` is the sum of four counts.
 | `live` | Unexpired, open MCP bindings for the current installation and policy. |
 | `draining` | Operations sessions that have closed, expired or been invalidated while accepted work is still finishing. |
 
+On `/mcp`, a client that disconnects before the controller dispatches
+an admitted initialize can produce a `transport-close` entry. If the
+session closes during initialization, its place stays in `legacy` until
+the SDK work returns and the response finishes or closes. This can
+leave a place occupied after the session disappears from the list.
+
 Several concurrent requests on one binding occupy one place. A pending
 initialization becomes live when the controller creates the row. Each
 count already includes the work it represents. Do not add the older
@@ -193,10 +199,12 @@ then starts a separate session and closes it with DELETE. Check the
 cleanup and secret scan results before sharing evidence. These checks
 apply to the pinned proxy with `--silent` and debug logging disabled.
 
-The D1c-3 trial also checks four proxy clients on a shared installation
-token. Count both initializations per proxy, including the connection
-test. The direct SDK then attempts new connections until it receives a
-503 with a bounded `Retry-After`. The clients already connected must
+The D1c-3 trial starts four proxies together on one installation token.
+The relays hold the first initialize from each proxy until all four have
+arrived. Each proxy makes two initializations, including its connection
+test. All eight should fit within one ten-second refill interval. The
+ninth attempt, from a direct SDK client, should receive HTTP 503 with
+a bounded `Retry-After`. The clients already connected must
 still be able to list tools and make a call. After the first-use deadline,
 compare an unused binding with a used one. The used client should keep
 its session. Start a fresh proxy to replace the expired binding and
