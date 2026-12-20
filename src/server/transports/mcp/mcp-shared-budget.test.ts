@@ -1,5 +1,8 @@
 // test-tier: heavy (network listeners)
+import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -8,12 +11,17 @@ import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHtt
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Reservation } from "@/shared/contracts";
+import { AuthenticationRequestBudget } from "../../bootstrap/authentication-request-budget";
+import { activateCoordinationSessions } from "../../bootstrap/coordination-activation";
 import { CoordinationBudget, type CoordinationBudgetPort } from "../../bootstrap/coordination-budget";
+import { buildOperationsRuntime } from "../../bootstrap/operations-runtime";
+import { SqliteStateStore } from "../../infrastructure/sqlite";
 import type { ControlService } from "../../control-service";
 import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
 import type { CredentialAuthenticatedPrincipal } from "../../modules/identity";
 import { McpInitializeLimiter, type McpSessionLimits } from "../../modules/mcp-sessions";
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
+import { resolveAppPaths } from "../../paths";
 import type { OperationsHttpRuntime, OperationsLegacyCoordination } from "../operations-http";
 
 // Wrap the native ESM exports so a test can observe or fail SDK construction.
@@ -26,8 +34,10 @@ vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOrigin
 // double of the shared coordination budget's legacy hold, or the real budget
 // over an empty in-memory inventory with a controllable revocation answer.
 // The budget's inventory and real credential reads are covered by bootstrap
-// tests; no controller, data directory, session or claim outside this process
-// is touched.
+// tests. The coordination diagnostics read is also observed through one real
+// operations runtime on a strict SQLite store in a temporary directory this
+// file creates and removes; no controller, data directory, session or claim
+// outside this process is touched.
 
 const poll = <T>(read: () => T | Promise<T>) => expect.poll(read, { timeout: 10_000, interval: 20 });
 const token = "shared-budget-fixture-secret";
@@ -40,10 +50,14 @@ const OriginalTransport = serverTransport.StreamableHTTPServerTransport;
 
 const controllers: McpControllerServer[] = [];
 const clients: Client[] = [];
+const stores: SqliteStateStore[] = [];
+const roots: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.allSettled(clients.splice(0).map(client => client.close()));
   await Promise.allSettled(controllers.splice(0).map(controller => controller.close()));
+  for (const store of stores.splice(0)) store.close();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 type FixtureService = Record<string, unknown>;
@@ -620,5 +634,101 @@ describe("shared budget across mounting and policy close", () => {
     await closing;
     await poll(() => budget.leases[0].released).toBe(1);
     expect(await snapshot()).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, closeReasons: { "authentication-policy": 1 } });
+  });
+});
+
+describe("coordination diagnostics on the mounted operations runtime", () => {
+  const observed = { observedAt: "2026-12-20T12:00:00.000Z", slots: 1, legacy: 1 } as never;
+  type Read = NonNullable<Extract<OperationsHttpRuntime, { supported: true }>["coordinationDiagnostics"]>;
+  const reading = (read: Read) => ({ ...operationsRuntime(undefined), coordinationDiagnostics: read }) as OperationsHttpRuntime;
+
+  it("omits coordination without a supported runtime offering the read, adds the configured one's answer beside the legacy gauges, and turns every failure into null", async () => {
+    const unsupportedRead = vi.fn(async () => observed);
+    const unsupported = { supported: false, mint: vi.fn(), coordinationDiagnostics: unsupportedRead } as unknown as OperationsHttpRuntime;
+    for (const operations of [undefined, unsupported, operationsRuntime(undefined)]) {
+      const { controller } = await listen(fixtureService(), { operations });
+      const read = await controller.diagnosticsSnapshot();
+      expect(read).not.toHaveProperty("coordination");
+      expect(read).toMatchObject({ logicalSessions: 0, runtimeRetryEntries: 0, admission: { admittedSessions: 0 } });
+    }
+    expect(unsupportedRead).not.toHaveBeenCalled();
+
+    const read = vi.fn(async () => observed);
+    const { controller, endpoint } = await listen(fixtureService(), { operations: reading(read) });
+    // Before the legacy runtime is loaded: the lazy gauges and the coordination answer.
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, sessions: [], coordination: observed });
+    const { transport } = await connect(endpoint);
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 1, coordination: observed });
+    read.mockRejectedValueOnce(new Error("owned read failure"));
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 1, coordination: null });
+    read.mockImplementationOnce(() => { throw new Error("owned synchronous failure"); });
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
+    read.mockResolvedValueOnce(null as never);
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
+    read.mockResolvedValueOnce(7 as never);
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: observed });
+    await transport.terminateSession();
+  });
+
+  it("reads the runtime mounted now, keeps it through a policy close that recreates the request owner, and answers null once stopping", async () => {
+    const controller = createMcpControllerServer({ service: fixtureService() as unknown as ControlService, port: 0, accessToken: token, sessionClock: new ManualMcpClock() });
+    controllers.push(controller);
+    expect(await controller.diagnosticsSnapshot()).not.toHaveProperty("coordination");
+    const release = deferred();
+    const read = vi.fn(async () => observed);
+    controller.mountOperations(reading(read));
+    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: observed });
+    // While the old request owner drains, and after its replacement, the read still comes from the one mounted runtime.
+    read.mockImplementationOnce(async () => { await release.promise; return observed; });
+    const during = controller.diagnosticsSnapshot();
+    const closing = controller.closeSessions();
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: observed });
+    release.resolve();
+    expect(await during).toMatchObject({ coordination: observed });
+    await closing;
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: observed });
+    const calls = read.mock.calls.length;
+    controller.stopOperations();
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
+    await controller.close();
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
+    expect(read).toHaveBeenCalledTimes(calls);
+  });
+
+  it("reports the real shared budget of a mounted runtime on a strict store: legacy leases while held, inside admission.idle, and null after shutdown", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mcp-coordination-diagnostics-")); roots.push(root);
+    const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath, undefined, { admission: "strict" }); stores.push(store);
+    await store.admission.run(() => {
+      const policy = store.getAuthenticationPolicy();
+      store.saveAuthenticationPolicy({ ...policy, mode: "better-auth" }, "fixture", "fixture");
+    });
+    await activateCoordinationSessions(store, "better-auth");
+    const runtime = buildOperationsRuntime({
+      store, activeMode: "better-auth", now: Date.now, logs: { controller: vi.fn() },
+      listeners: { mcp: () => true }, eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+      provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+      projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) },
+        git: { listTrees: async () => [], worktreeDirty: async () => false } },
+    });
+    if (!runtime.supported) throw new Error("expected a supported runtime");
+    const { controller, endpoint, snapshot } = await listen(fixtureService({ admission: store.admission }), { operations: runtime });
+    const coordination = async () => (await controller.diagnosticsSnapshot() as unknown as { coordination: Record<string, unknown> | null }).coordination;
+    // Lazy: the budget is taken by this read, before any session.
+    expect(await coordination()).toMatchObject({ slots: 0, legacy: 0, pending: 0, live: 0, limit: 64, ownerLimit: 32 });
+    const { transport } = await connect(endpoint);
+    expect(await coordination()).toMatchObject({ slots: 1, legacy: 1, live: 0, largestOwnerSlots: 1 });
+    // As the dashboard route reads it: inside admission.idle of an admitted request.
+    const idled = await store.admission.run(() => store.admission.idle(() => controller.diagnosticsSnapshot()));
+    expect(idled).toMatchObject({ logicalSessions: 1, coordination: { slots: 1, legacy: 1 } });
+    // Both surfaces read one snapshot shape: no session, credential or row identifiers.
+    expect(JSON.stringify((idled as unknown as { coordination: unknown }).coordination)).not.toMatch(/legacy-installation-secret|[0-9a-f]{8}-[0-9a-f]{4}-/);
+    await transport.terminateSession();
+    await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
+    await poll(async () => (await coordination())?.legacy).toBe(0);
+    expect(await coordination()).toMatchObject({ slots: 0, legacy: 0 });
+    await controller.close();
+    expect(await coordination()).toBeNull();
   });
 });

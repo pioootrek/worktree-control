@@ -14,6 +14,7 @@ import {
   type ProviderDecisionPhase, type RegistrationPlacementReader, type WorktreeGit,
 } from "../modules/operations";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
+import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diagnostics";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { CoordinationBudget } from "./coordination-budget";
@@ -21,6 +22,12 @@ import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT
 import type { OperationRetention } from "./operation-retention";
 
 type ServedListener = Exclude<ListenerKind, "offline">;
+/**
+ * Upper bound of the wait for core admission of one coordination diagnostics
+ * read (D1c-3). Past it the read answers `null`; it never queues longer and
+ * never holds the owner CLI's or the dashboard's own timeout.
+ */
+export const COORDINATION_DIAGNOSTICS_ADMISSION_MS = 1_000;
 /** One presented request's ticket in the shared coordination budget. */
 type CoordinationTicket = ReturnType<CoordinationBudget["request"]>;
 
@@ -621,6 +628,39 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
      */
     legacyCoordination(accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) {
       return coordinationBudget().legacy(accountId, credentialId, onRevoked, principalId);
+    },
+    /**
+     * The shared coordination budget's MCP observations (D1c-3) for the owner
+     * diagnostics read, or `null` when they are unavailable. One fresh or
+     * joined core admission, bounded by
+     * {@link COORDINATION_DIAGNOSTICS_ADMISSION_MS}: `run` joins an admitted
+     * caller and takes a fresh admission inside `idle`, so the read never
+     * queues behind its own caller. Inside it: the controller gate
+     * (maintenance and shutdown answer `null`), then the budget's synchronous
+     * `diagnostics()`. The budget is taken here if no request took it yet, so
+     * live rows stored before a restart are observed before the first mint.
+     *
+     * The read asks no revocation callback, charges no limiter, and writes,
+     * expires or invalidates nothing; it adds no authority, route or
+     * identifier. Never rejects: a refused or failed admission, a throw and a
+     * malformed or asynchronous answer are `null`.
+     */
+    async coordinationDiagnostics(): Promise<McpCoordinationDiagnostics | null> {
+      try {
+        return await store.admission.run((): McpCoordinationDiagnostics | null => {
+          if (!controllerEligible()) return null;
+          const snapshot: unknown = coordinationBudget().diagnostics();
+          if (typeof snapshot !== "object" || snapshot === null) return null;
+          if (typeof (snapshot as { then?: unknown }).then === "function") {
+            Promise.resolve(snapshot).catch(() => undefined);
+            return null;
+          }
+          return snapshot as McpCoordinationDiagnostics;
+        }, { admissionTimeoutMs: COORDINATION_DIAGNOSTICS_ADMISSION_MS });
+      } catch {
+        try { logs.controller("operations.coordination_diagnostics_failed", {}); } catch { /* Diagnostics never change the outcome. */ }
+        return null;
+      }
     },
   });
 }

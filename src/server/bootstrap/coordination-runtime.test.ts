@@ -10,7 +10,8 @@ import { CoordinationBudget, type CoordinationLegacyDecision } from "@/server/bo
 import {
   COORDINATION_RETRY_AFTER_LIMIT, createCoordinationRevocation, initializeRefusal, operatorBindingOf, presentationKind, retryAfterSeconds,
 } from "@/server/bootstrap/coordination-runtime";
-import { buildOperationsRuntime, type CoordinationLease, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
+import { buildOperationsRuntime, COORDINATION_DIAGNOSTICS_ADMISSION_MS, type CoordinationLease, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
+import { COORDINATION_FIRST_USE_MS, COORDINATION_LIMITS } from "@/server/infrastructure/sqlite";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { ProviderSessionVerifier, type AuthenticationContext, type CoordinationRow, type MutationReleaseOptions, type PresentedCredentials } from "@/server/modules/operations";
 import { hash, iso, none, presentedBearer, token, NOW } from "@/server/modules/operations/adapters/credential-verifier-fixture";
@@ -23,6 +24,8 @@ import type { PublicOperationError } from "@/shared/contracts/operations";
  * MCP initialize decision and the revocation callbacks of the shared budget,
  * over one real SQLite store under strict admission, the real budget and the
  * real coordination operations on one manual clock. No transport is mounted.
+ * The D1c-3 diagnostics read is observed on the same store, including after
+ * a restart on the same database file.
  */
 
 const FIRST_USE_MS = 120_000;
@@ -60,7 +63,8 @@ function observeTickets(answer?: (accountId: string | null) => unknown) {
 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "coordination-runtime-")); roots.push(root);
-  const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath, undefined, { admission: "strict" }); stores.push(store);
+  const databasePath = resolveAppPaths(join(root, "data")).databasePath;
+  const store = new SqliteStateStore(databasePath, undefined, { admission: "strict" }); stores.push(store);
   const clock = { now: NOW };
   /** The runtime clock; a test may replace it to sample another instant at a chosen point. */
   const time = { read: () => clock.now };
@@ -137,7 +141,21 @@ async function fixture() {
     const opened = written.commits[0] as { sessionId: string; secret: string; expiresAt: string } | undefined;
     return { minted, opened: opened ?? null, refusal: written.refusals[0] ?? null };
   };
-  return { store, clock, time, state, agent, options, built, op, row, policy, release, open, trap, expired };
+  /**
+   * A controller restart on the same database file: the store closes, a new
+   * strict store opens it, startup activation runs at the current clock, and a
+   * new runtime is composed on it. Nothing on the new store has been asked yet.
+   */
+  const restart = async () => {
+    stores.splice(stores.indexOf(store), 1);
+    store.close();
+    const next = new SqliteStateStore(databasePath, undefined, { admission: "strict" }); stores.push(next);
+    await activateCoordinationSessions(next, "better-auth", () => clock.now);
+    const rebuilt = buildOperationsRuntime({ ...options, store: next });
+    if (!rebuilt.supported) throw new Error("expected a supported runtime");
+    return { store: next, built: rebuilt };
+  };
+  return { store, clock, time, state, agent, options, built, op, row, policy, release, open, trap, expired, restart };
 }
 
 const refusal = (reason: string, category = "unauthenticated") => ({ ok: false, error: expect.objectContaining({ category, reason }) });
@@ -712,5 +730,132 @@ describe("provider sessions", () => {
     // A well-formed presentation is staged once and consumed by the boundary's single verify (here a missing session).
     expect(await built.mint("api", cookie, resolved, {}, { kind: "open" })).toMatchObject(refusal("invalid_credential"));
     expect(stage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("coordination diagnostics (D1c-3)", () => {
+  const empty = { slots: 0, live: 0, unused: 0, pending: 0, legacy: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null };
+  const bounds = { limit: COORDINATION_LIMITS.mcpGlobal, ownerLimit: COORDINATION_LIMITS.mcpOwner, firstUseSeconds: COORDINATION_FIRST_USE_MS / 1000 };
+
+  it("takes the budget on its first read, before any mint, and observes live rows stored before a restart", async () => {
+    const f = await fixture(), a = await f.agent("agent-a");
+    const ports = vi.mocked(f.store.coordinationSessions);
+    ports.mockClear();
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...empty, ...bounds, observedAt: iso(NOW) });
+    expect(ports).toHaveBeenCalledTimes(1);
+    const { opened } = await f.open(a.presented, "mcp");
+    f.clock.now = NOW + 30_000;
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0, legacy: 0, draining: 0,
+      largestOwnerSlots: 1, oldestUnusedSeconds: 30, observedAt: iso(NOW + 30_000) });
+    // Requests and reads share the one budget taken by the first read.
+    expect(ports).toHaveBeenCalledTimes(1);
+
+    f.clock.now = NOW + 45_000;
+    const restarted = await f.restart();
+    // Before any request to the new controller: the stored live row, read under strict admission.
+    expect(await restarted.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, pending: 0, legacy: 0,
+      largestOwnerSlots: 1, oldestUnusedSeconds: 45, observedAt: iso(NOW + 45_000) });
+    expect(await restarted.store.admission.run(() => restarted.store.coordinationSessions().read(opened!.sessionId))).toMatchObject({ closedAt: null });
+  });
+
+  it("counts reservations, pins and legacy leases, and observes without callbacks, limiter charges, expiry or invalidation", async () => {
+    const f = await fixture();
+    // Every revocation read goes through this reader, taken on the first admission.
+    const readable = f.store.machineCredentialReader();
+    const reads: string[] = [];
+    vi.spyOn(f.store, "machineCredentialReader").mockReturnValue({ credential: (id: string) => { reads.push(id); return readable.credential(id); } } as
+      ReturnType<SqliteStateStore["machineCredentialReader"]>);
+    const a = await f.agent("agent-a"), b = await f.agent("agent-b");
+    const { opened } = await f.open(a.presented, "mcp");
+    // agent-b's initialize is admitted and reserved, its row not yet created.
+    const pending = await f.built.mint("mcp", b.presented, null, {}, { kind: "open" });
+    expect(pending).toMatchObject({ ok: true });
+    // Accepted work on agent-a's row pins it; the pin and the live row are one slot.
+    const working = await f.built.mint("mcp", a.presented, null, {}, { kind: "active", secret: opened!.secret });
+    expect(working).toMatchObject({ ok: true });
+    const legacy = await f.store.admission.run(() => f.built.legacyCoordination(null, "installation-credential", noop, null));
+    if (!legacy.allowed) throw new Error("legacy lease refused");
+
+    const first = await f.built.coordinationDiagnostics();
+    expect(first).toMatchObject({ ...bounds, slots: 3, live: 1, unused: 1, pending: 1, legacy: 1, draining: 0, largestOwnerSlots: 1, oldestUnusedSeconds: 0 });
+    // A read changes nothing a second read could see, the limiter's and attempt aggregates included.
+    expect(await f.built.coordinationDiagnostics()).toEqual(first);
+
+    // A revoked credential's row stays stored and counted: only an admission may invalidate it.
+    await f.store.admission.run(() => f.store.revokeCredential(a.credentialId, iso(f.clock.now), "fixture"));
+    const asked = reads.length;
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 3, live: 1, unused: 1 });
+    expect(reads.length).toBe(asked);
+    expect(await f.row(opened!.sessionId)).toMatchObject({ closedAt: null });
+
+    // Past first use the row is no longer live, but its pin keeps the slot while the work drains; nothing is expired.
+    f.clock.now = NOW + COORDINATION_FIRST_USE_MS + 1000;
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 3, live: 0, unused: 0, pending: 1, legacy: 1, draining: 1, oldestUnusedSeconds: null });
+    (working as { coordination: CoordinationLease }).coordination.release();
+    (pending as { coordination: CoordinationLease }).coordination.release();
+    legacy.release();
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...empty, ...bounds });
+    expect(reads.length).toBe(asked);
+    expect(f.expired).toEqual([]);
+    expect(await f.row(opened!.sessionId)).not.toBeNull();
+  });
+
+  it("answers null in maintenance, past its admission bound, after the store closes and for a failed or malformed budget answer, and never rejects", async () => {
+    const f = await fixture();
+    f.state.controller = false;
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+    f.state.controller = true;
+    expect(await f.built.coordinationDiagnostics()).toMatchObject(empty);
+
+    // A provider holds the connection: the read waits no longer than its own bound.
+    const storage = f.store.authenticationProviderStorage();
+    let entered!: () => void, leave!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { leave = resolve; });
+    const borrowed = storage.borrow(async () => { entered(); await held; });
+    await inside;
+    const started = Date.now();
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+    expect(Date.now() - started).toBeLessThan(COORDINATION_DIAGNOSTICS_ADMISSION_MS + 2_000);
+    expect(f.options.logs.controller).toHaveBeenCalledWith("operations.coordination_diagnostics_failed", {});
+    leave();
+    await borrowed;
+    expect(await f.built.coordinationDiagnostics()).toMatchObject(empty);
+
+    const read = vi.spyOn(CoordinationBudget.prototype, "diagnostics");
+    read.mockImplementationOnce(() => { throw new Error("diagnostics failed"); });
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+    read.mockImplementationOnce(() => Promise.reject(new Error("asynchronous")) as never);
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+    read.mockImplementationOnce(() => 7 as never);
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+    read.mockRestore();
+
+    // An unsupported runtime offers no read at all.
+    expect(buildOperationsRuntime({ ...f.options, activeMode: "legacy" })).not.toHaveProperty("coordinationDiagnostics");
+
+    stores.splice(stores.indexOf(f.store), 1);
+    f.store.close();
+    expect(await f.built.coordinationDiagnostics()).toBeNull();
+  });
+
+  it("joins an admitted caller and takes a fresh admission inside idle, so a provider queued behind the caller never deadlocks the read", async () => {
+    const f = await fixture();
+    const storage = f.store.authenticationProviderStorage();
+    let provider: Promise<unknown> = Promise.resolve();
+    // The owner socket's handler may run inside an admitted operation: the read joins it instead of queueing behind the provider.
+    const joined = await f.store.admission.run(async () => {
+      provider = f.store.admission.outside(() => storage.borrow(async () => undefined));
+      return await f.built.coordinationDiagnostics();
+    });
+    expect(joined).toMatchObject(empty);
+    await provider;
+    // The dashboard route reads inside admission.idle: the suspended caller releases admission, the provider runs, then the read.
+    const idled = await f.store.admission.run(async () => {
+      provider = f.store.admission.outside(() => storage.borrow(async () => undefined));
+      return await f.store.admission.idle(() => f.built.coordinationDiagnostics());
+    });
+    expect(idled).toMatchObject(empty);
+    await provider;
   });
 });
