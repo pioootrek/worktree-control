@@ -208,8 +208,9 @@ in both installed baselines.
   part may appear there or in the report.
 - For `public-0.1.1`, check both entries in `restored`. After restoring
   into an existing installation and into an empty one, the operator issues
-  a new agent token in account mode. In that mode the agent must
-  authenticate but receive `knowledge_forbidden` for the restored task.
+  a new agent token in account mode. The agent must authenticate. Without
+  a project role, `knowledge.task` must give the same `not_found` answer
+  for the restored task as for a missing one.
   After a restart in token mode the same credential must fail authentication.
   Revocation in account mode must leave the agent with no active token.
 

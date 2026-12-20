@@ -29,13 +29,16 @@ dependencies. Keep host-specific paths out of committed files.
 A fresh database defaults to token mode, and the controller refuses to start
 until an installation token exists. The offline step initializes it with the
 public CLI (`auth token generate`) and stores it only in the pilot directory as
-`installation-token` (mode 0600). The token authenticates:
+`installation-token` (mode 0600). On the integration branch, the offline
+script uses this token for the identity probe and logical transfer. The
+Hub import uses the controller lock. In the historical trial, the token
+also authenticated the following clients and commands.
 
 - the browser, entered through the real access form (never in a URL);
 - the online and offline CLI, through `WORKTREE_CONTROL_TOKEN`;
 - identity administration, which creates two scoped agents.
 
-Each agent authenticates to MCP and CLI with its own agent token. The scripts
+In that trial, each agent used its own token for MCP and CLI. The scripts
 pass credentials only through headers, pipes and child environments, remove
 inherited Worktree Control credential and path variables from child processes,
 and never print a token. They run with `umask 077`; the pilot directory is
@@ -64,10 +67,12 @@ checkout must be a clean checkout of the importer's pinned revision. The script:
 3. compares counts, original payloads, source hashes and attachment bytes with
    the plan; checks every item's title/status/priority, the exact set of
    imported `related_ids`/`followup_ids` relations and attachment hashes;
-4. records the importing principal and authentication method;
-5. repeats the import and requires an identical snapshot;
-6. compares complete knowledge snapshots after logical export/restore and after
-   controller backup/restore.
+4. checks the importing principal, authentication method, creators and
+   absence of project grants for the operator and installation;
+5. repeats the import and requires an identical snapshot without reading
+   the source again;
+6. compares complete Knowledge snapshots after format 2 logical export and
+   restore, then after controller backup and restore.
 
 The logical restore receives an independently copied identity baseline because
 logical knowledge exports intentionally omit credentials. Reopening a
