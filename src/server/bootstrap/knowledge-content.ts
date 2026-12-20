@@ -5,17 +5,20 @@ import { OperationError, type KnowledgeContentPorts } from "../modules/operation
 
 /**
  * The ports of the Knowledge content family (D3-2a) over the store owner's
- * connection. Unmounted: nothing in production calls it yet, and the
- * composition registers none of the 26 definitions until the client switch
- * (D3-2b). Its tests build the family's operations over it.
+ * connection. Mounted (D3-2b): `buildOperationsRuntime` builds the 26
+ * definitions over these ports once and registers them; its own publisher is
+ * `changed`.
  *
- * - `projectStatus` and `principal` are the two write-free reads of the
- *   store's thread writer (`knowledgeThreadWriter`), the same rows
- *   `knowledge.create_thread` reads.
+ * - Construction touches no store method. The store's thread writer
+ *   (`knowledgeThreadWriter`) is taken on the first `projectStatus` or
+ *   `principal` call, inside the caller's admitted phase, and kept.
+ * - `projectStatus` and `principal` are the two write-free reads of that
+ *   writer, the same rows `knowledge.create_thread` reads.
  * - `id` is `randomUUID`.
- * - `changed` wraps the given publisher so that it is total: a throw is
- *   swallowed and a returned rejection is absorbed. A missed refresh never
- *   turns a durable write into a failed or unknown one.
+ * - `changed` forwards the project and the writing operation's ID to the
+ *   given publisher once and is total: a throw is swallowed and a returned
+ *   rejection is absorbed. A missed refresh never turns a durable write into a
+ *   failed or unknown one.
  * - `execute` is `runKnowledgeContent` over the store. Only a
  *   `KnowledgeError` is translated, to a fixed category and reason without
  *   its message, revision or details. Every other throw passes unchanged,
@@ -33,16 +36,17 @@ import { OperationError, type KnowledgeContentPorts } from "../modules/operation
  *
  * Throws `TypeError` when `changed` is not a function.
  */
-export function knowledgeContentPorts(store: SqliteStateStore, changed: (projectId: string) => void): KnowledgeContentPorts {
+export function knowledgeContentPorts(store: SqliteStateStore, changed: (projectId: string, operationId: string) => unknown): KnowledgeContentPorts {
   if (typeof changed !== "function") throw new TypeError("Invalid knowledge change publisher.");
-  const writer = store.knowledgeThreadWriter();
+  let writer: ReturnType<SqliteStateStore["knowledgeThreadWriter"]> | undefined;
+  const thread = () => writer ??= store.knowledgeThreadWriter();
   return Object.freeze({
-    projectStatus: (projectId: string): unknown => writer.projectStatus(projectId),
-    principal: (id: string): unknown => writer.principal(id),
+    projectStatus: (projectId: string): unknown => thread().projectStatus(projectId),
+    principal: (id: string): unknown => thread().principal(id),
     id: (): string => randomUUID(),
-    changed(projectId: string): void {
+    changed(projectId: string, operationId: string): void {
       try {
-        const returned: unknown = changed(projectId);
+        const returned: unknown = changed(projectId, operationId);
         // Never leave a rejected promise unhandled; the refresh is best effort.
         if ((typeof returned === "object" || typeof returned === "function") && returned !== null
           && typeof (returned as { then?: unknown }).then === "function") Promise.resolve(returned).catch(() => undefined);

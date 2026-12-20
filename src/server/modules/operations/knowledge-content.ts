@@ -16,8 +16,10 @@ import { absorb, isThenable } from "./synchronous";
 /**
  * The Knowledge content family on the operations surface (D3-2a): rows 7.1 to
  * 7.12 and 7.15 to 7.29 of dispositions section 5.7, without the mounted
- * `knowledge.create_thread` (`knowledge-writes.ts`). Unmounted: bootstrap
- * builds the definitions over its ports and no transport registers them yet.
+ * `knowledge.create_thread` (`knowledge-writes.ts`). Mounted (D3-2b): the
+ * composition (`buildOperationsRuntime`) builds the definitions once over
+ * bootstrap's ports and registers all 26 in every supported mode; every
+ * listener but the worker serves them.
  *
  * Every definition is keyed by its suffix (`memories`, `create_memory`, ...)
  * and has the ID `knowledge.<suffix>`. Input is validated once by
@@ -70,10 +72,10 @@ export interface KnowledgeContentPorts {
   id(): string;
   /**
    * Notifies subscribers that the project's Knowledge changed. Total: a failure
-   * stays inside the adapter; offline it is a no-op. Called only after a fresh
-   * success.
+   * stays inside the adapter; offline it is a no-op. Called exactly once after
+   * a fresh success, never on a replay, with the ID of the operation that wrote.
    */
-  changed(projectId: ProjectId): void;
+  changed(projectId: ProjectId, operationId: string): void;
   /**
    * `runKnowledgeContent` over the store. Throws `OperationError` for a
    * translated `KnowledgeError` and passes every other throw unchanged.
@@ -332,7 +334,7 @@ function writeOperation(name: KnowledgeContentName, spec: Spec, ports: Knowledge
     },
     finalize(request, outcome) {
       // A replay never reaches here; a missed refresh never turns a durable write into an unknown one (the port is total).
-      if (outcome.ok) ports.changed(projectOf(request));
+      if (outcome.ok) ports.changed(projectOf(request), `knowledge.${name}`);
     },
     publicKeys: keys,
     project(result: object, release: ReleaseContext) {

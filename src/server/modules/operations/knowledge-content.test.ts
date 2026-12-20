@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { KnowledgeContentScope } from "@/server/modules/knowledge";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName, type KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import type { ListenerKind, ProjectId } from "@/shared/contracts/operations";
@@ -18,7 +19,7 @@ import type { ResolvedResources } from "./requirements";
 /**
  * D3-2a: the definitions of the 26 Knowledge content operations, their
  * requirements and guard rails, the candidate check before the commit point
- * and the absence of a production mount. The projections are doubles here
+ * and their one production construction (the composition, D3-2b). The projections are doubles here
  * (their own suites check the DTOs), and so are the ports: real SQLite and
  * runner suites cover the composed path separately.
  */
@@ -149,6 +150,8 @@ interface Harness {
   operations: Readonly<Record<KnowledgeContentName, AnyOperation>>;
   calls: string[];
   changed: ProjectId[];
+  /** The operation ID each notification named, in order. */
+  notifiedBy: string[];
   status: unknown;
   principalRow: unknown;
   nextId: () => unknown;
@@ -157,14 +160,14 @@ interface Harness {
 
 function harness(execute: Execute = () => ({})): Harness {
   const h = {
-    calls: [] as string[], changed: [] as ProjectId[], status: "active" as unknown, principalRow: { kind: "human", status: "active" } as unknown,
+    calls: [] as string[], changed: [] as ProjectId[], notifiedBy: [] as string[], status: "active" as unknown, principalRow: { kind: "human", status: "active" } as unknown,
     nextId: (() => "new-1") as () => unknown, execute,
   } as Harness;
   h.ports = {
     projectStatus: id => { h.calls.push(`status:${id}`); return h.status; },
     principal: id => { h.calls.push(`principal:${id}`); return h.principalRow; },
     id: () => { h.calls.push("id"); return h.nextId() as string; },
-    changed: id => { h.calls.push(`changed:${id}`); h.changed.push(id); },
+    changed: (id, operationId) => { h.calls.push(`changed:${id}`); h.changed.push(id); h.notifiedBy.push(operationId); },
     execute: (request, scope) => { h.calls.push(`execute:${request.operation}`); return h.execute(request, scope); },
   };
   h.operations = createKnowledgeContentOperations(h.ports);
@@ -523,7 +526,7 @@ describe("knowledge content: write guard rails", () => {
     expect(scope.commits).toBe(1);
   });
 
-  it("notifies only after a fresh success", () => {
+  it("notifies once after a fresh success, naming the writing operation", () => {
     for (const name of WRITES) {
       const h = harness();
       const op = h.operations[name] as Write;
@@ -531,7 +534,10 @@ describe("knowledge content: write guard rails", () => {
       expect(h.changed).toEqual([]);
       op.finalize!(request(name), { ok: true, value: {} }, { resources: resolvedFor(name) });
       expect(h.changed).toEqual([P]);
+      expect(h.notifiedBy).toEqual([`knowledge.${name}`]);
     }
+    // Reads have no finalize: they never notify.
+    for (const name of knowledgeContentNames.filter(name => !isKnowledgeContentWrite(name))) expect(harness().operations[name], name).not.toHaveProperty("finalize");
   });
 });
 
@@ -640,19 +646,50 @@ describe("knowledge content: the candidate before the commit point", () => {
   });
 });
 
-describe("knowledge content: no production mount", () => {
-  it("is constructed by no production module yet", () => {
+/**
+ * Production files (no test or fixture) under `root` whose text names the
+ * definitions' constructor, relative to `root` with `/` separators. Build and
+ * dependency trees are skipped.
+ */
+function constructors(root: string): string[] {
+  const found: string[] = [];
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
+      if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
+      if (readFileSync(path, "utf8").includes("createKnowledgeContentOperations")) found.push(relative(root, path).split(sep).join("/"));
+    }
+  };
+  walk(root);
+  return found.sort();
+}
+
+describe("knowledge content: one production construction", () => {
+  const temporary: string[] = [];
+  afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
+
+  it("is constructed by the composition alone, besides its own module and the public index", () => {
     const root = join(import.meta.dirname, "..", "..", "..");
-    const offenders: string[] = [];
-    const walk = (directory: string) => {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
-        if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
-        if (readFileSync(path, "utf8").includes("createKnowledgeContentOperations")) offenders.push(relative(root, path));
-      }
-    };
-    walk(root);
-    expect(offenders.sort()).toEqual(["server/modules/operations/index.ts", "server/modules/operations/knowledge-content.ts"]);
+    expect(constructors(root)).toEqual([
+      "server/bootstrap/operations-runtime.ts", "server/modules/operations/index.ts", "server/modules/operations/knowledge-content.ts",
+    ]);
+  });
+
+  it("would catch a second production construction and ignore tests and fixtures", () => {
+    const root = mkdtempSync(join(tmpdir(), "knowledge-content-constructors-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const call = "createKnowledgeContentOperations(ports);\n";
+    write("server/bootstrap/operations-runtime.ts", call);
+    write("server/modules/operations/knowledge-content-sqlite.test.ts", call);
+    write("server/modules/operations/knowledge-writes-fixture.ts", call);
+    write("server/modules/operations/node_modules/copy.ts", call);
+    expect(constructors(root)).toEqual(["server/bootstrap/operations-runtime.ts"]);
+    for (const extra of ["server/http-server.ts", "server/transports/operations-mcp.ts", "cli/index.ts", "server/bootstrap/offline-operations-runtime.ts"]) {
+      write(extra, call);
+      expect(constructors(root), extra).toContain(extra);
+      rmSync(join(root, extra));
+    }
+    expect(constructors(root)).toEqual(["server/bootstrap/operations-runtime.ts"]);
   });
 });

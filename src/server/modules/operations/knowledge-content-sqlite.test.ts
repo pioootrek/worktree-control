@@ -1,6 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
-import { afterEach, describe, expect, it } from "vitest";
-import { knowledgeContentPorts } from "@/server/bootstrap/knowledge-content";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { OWNER_CONSENT_METHODS, runKnowledgeContent, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
 import type {
@@ -8,28 +7,30 @@ import type {
   KnowledgeTaskPage, KnowledgeTaskSummary, KnowledgeThread, KnowledgeThreadSummary,
 } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
-import { knowledgeContentNames, parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
+import { isKnowledgeContentWrite, knowledgeContentNames, parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import type { KnowledgeMemory, KnowledgeMemorySummary, KnowledgeSearchHit, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { none, NOW } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
-import { createKnowledgeContentOperations } from "./knowledge-content";
-import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import type { AnyOperation } from "./operation";
 import { canonicalJson } from "./release";
 import type { ReadReleaseOptions } from "./runner";
 
 /**
- * D3-2a end to end: the 26 Knowledge content definitions, built here (and
- * only here) over bootstrap's ports (`knowledgeContentPorts`) on the real
- * SQLite store under strict admission, released by the real runner of the
- * real composition (`buildOperationsRuntime`) with its grants, verifiers,
- * resolver and retention. Writes go through `mutationRelease` and replay by
- * key through `mutationRelease` and `run`; reads through `readRelease`, as
- * the transports call them. Each read's released DTO is compared with the
- * domain's own answer (`runKnowledgeContent`) at the same phase clock.
+ * D3-2a and D3-2b end to end: the 26 Knowledge content operations as the real
+ * composition (`buildOperationsRuntime`) registers them over bootstrap's
+ * ports and its own change publisher, on the real SQLite store under strict
+ * admission, released by its runner with its grants, verifiers, resolver and
+ * retention. Writes go through `mutationRelease` and replay by key through
+ * `mutationRelease` and `run`; reads through `readRelease`, as the transports
+ * call them. Each read's released DTO is compared with the domain's own
+ * answer (`runKnowledgeContent`) at the same phase clock.
  *
- * Positive paths only: refusals and negative controls are another suite's.
+ * Mostly positive paths: the mount suite at the end adds the registration,
+ * lazy store use, an authorization refusal and the publisher's failure
+ * modes. Other refusals and negative controls are another suite's.
  */
 
 const P = "project-a";
@@ -54,7 +55,8 @@ interface Logged { name: KnowledgeContentName; actor: Actor; raw: Row; key: stri
 
 async function world(mode: Mode, humans = false) {
   const f = await knowledgeFixture(mode, { humans, grants }); fixtures.push(f);
-  const built = buildOperationsRuntime(f.runtimeOptions());
+  // The controller's publisher: every fresh Knowledge write reaches it once, in order.
+  const built = buildOperationsRuntime({ ...f.runtimeOptions(), knowledge: { changed: (projectId: string) => { f.notifications.push(projectId); } } });
   if (!built.supported) throw new Error("expected a supported mode");
   const c: Composition = built;
   const mint = async (listener: "api" | "mcp" | "unix", presented = none(), session: Parameters<Composition["mint"]>[2] = null) => {
@@ -62,8 +64,8 @@ async function world(mode: Mode, humans = false) {
     if (!minted.ok) throw new Error(`mint refused: ${minted.error.reason}`);
     return minted.context;
   };
-  // The definitions over the production ports; the changes they publish are recorded in order.
-  const operations = createKnowledgeContentOperations(knowledgeContentPorts(f.store, projectId => { f.notifications.push(projectId); }));
+  // The operations exactly as the composition registered them.
+  const operations = registered(c);
   const exercised = new Set<KnowledgeContentName>();
   const retained: string[] = [];
   const log: Logged[] = [];
@@ -121,6 +123,15 @@ async function world(mode: Mode, humans = false) {
   return { f, c, mint, operations, exercised, retained, log, history, read, oracle, write };
 }
 
+/** The 26 content operations of a composition's registry, keyed by suffix; a missing one fails. */
+function registered(c: Pick<Composition, "registry">): Readonly<Record<KnowledgeContentName, AnyOperation>> {
+  return Object.freeze(Object.fromEntries(knowledgeContentNames.map(name => {
+    const operation = c.registry.get(`knowledge.${name}`);
+    if (!operation) throw new Error(`knowledge.${name} is not registered`);
+    return [name, operation];
+  })) as Record<KnowledgeContentName, AnyOperation>);
+}
+
 /** The expected form of one history row. */
 const entry = (kind: string, id: string, operation: string, actor: Actor, revision: number, at: string, previous: boolean) =>
   ({ kind, id, operation, principal: actor.author[0], method: actor.author[1], revision, at, previous });
@@ -128,12 +139,14 @@ const observed = (row: Row) => ({ kind: row.record_kind, id: row.record_id, oper
   method: row.authentication_method, revision: row.revision, at: row.created_at, previous: row.previous_json !== null });
 
 describe("Knowledge content operations over the real store, runner and composition", () => {
-  it("definitions: the 26 suffix-keyed operations, built only by this suite over the bootstrap ports", async () => {
+  it("definitions: the 26 suffix-keyed operations, as the composition registered them", async () => {
     const w = await world("better-auth", true);
     expect(Object.keys(w.operations)).toEqual([...knowledgeContentNames]);
-    for (const name of knowledgeContentNames) expect(w.operations[name].id).toBe(`knowledge.${name}`);
-    // The composition registers none of them: they stay unmounted.
-    for (const name of knowledgeContentNames) expect(w.c.registry.get(`knowledge.${name}`), name).toBeUndefined();
+    for (const name of knowledgeContentNames) {
+      expect(w.operations[name].id).toBe(`knowledge.${name}`);
+      // The registry hands out the same sealed copy each time.
+      expect(w.c.registry.get(`knowledge.${name}`), name).toBe(w.operations[name]);
+    }
   });
 
   it("writes all eleven with history, provenance, retention and notifications, then releases all fifteen reads", async () => {
@@ -403,5 +416,122 @@ describe("Knowledge content operations over the real store, runner and compositi
     }
     expect(f.notifications).toEqual([P, P, P]);
     expect(await f.legacyIdempotency()).toBe(0);
+  });
+});
+
+describe("Knowledge content operations mounted in the production composition (D3-2b)", () => {
+  const ids = knowledgeContentNames.map(name => `knowledge.${name}`);
+  /** One direct `readRelease` with both delivery callbacks, recording what it wrote. */
+  const readOnce = async (c: Composition, operation: AnyOperation, context: AuthenticationContext, raw: Row) => {
+    const writes: Array<{ kind: "commit" | "refuse"; value: unknown }> = [];
+    const result = await c.runner.readRelease(operation as never, context, raw, {
+      eligible: () => true, connected: () => true, deadline: Number.MAX_SAFE_INTEGER,
+      commit(value: object) { writes.push({ kind: "commit", value: structuredClone(value) }); },
+      refuse(error) { writes.push({ kind: "refuse", value: error }); },
+    });
+    return { result, writes };
+  };
+
+  it("registers all 26 beside knowledge.create_thread in every supported mode, on every listener but the worker, and nothing when unsupported", async () => {
+    for (const mode of ["open", "token", "better-auth"] as const) {
+      const f = await knowledgeFixture(mode, { grants }); fixtures.push(f);
+      const built = buildOperationsRuntime(f.runtimeOptions());
+      if (!built.supported) throw new Error(`expected ${mode} to be supported`);
+      expect(built.registry.ids().filter(id => id.startsWith("knowledge.")), mode).toEqual([...ids, "knowledge.create_thread"].sort());
+      for (const name of knowledgeContentNames) {
+        const id = `knowledge.${name}`, operation = built.registry.get(id);
+        expect(operation, id).toMatchObject({ id, kind: isKnowledgeContentWrite(name) ? "mutation" : "read", excludedListeners: ["worker"] });
+        if (isKnowledgeContentWrite(name)) expect(operation, id).toMatchObject({ retain: true, effect: { mode: "admitted", commitPoint: "declared" } });
+        for (const listener of ["api", "mcp", "unix", "offline"] as const) expect(built.registry.availableOn(id, listener), `${mode} ${id} ${listener}`).toBe(true);
+        expect(built.registry.availableOn(id, "worker"), `${mode} ${id} worker`).toBe(false);
+      }
+      expect(built.registry.idsOn("worker").filter(id => id.startsWith("knowledge.")), mode).toEqual([]);
+      // Approval stays human-only with a fresh login on the mounted copy.
+      expect(built.registry.get("knowledge.approve_memory")!.requirement, mode).toMatchObject({ agents: false, freshLogin: true });
+    }
+    const legacy = await knowledgeFixture("legacy", { grants }); fixtures.push(legacy);
+    const unsupported = buildOperationsRuntime(legacy.runtimeOptions());
+    expect(unsupported.supported).toBe(false);
+    expect(unsupported).not.toHaveProperty("registry");
+    expect(unsupported).not.toHaveProperty("runner");
+  });
+
+  it("takes the store's thread writer for the family on its first write, inside admission, and only once", async () => {
+    const f = await knowledgeFixture("open", { grants }); fixtures.push(f);
+    const writer = vi.spyOn(f.store, "knowledgeThreadWriter");
+    const built = buildOperationsRuntime(f.runtimeOptions());
+    if (!built.supported) throw new Error("expected a supported mode");
+    // Composition: create_thread's own writer only; the content family touched nothing.
+    expect(writer).toHaveBeenCalledTimes(1);
+    const minted = await built.mint("api", none(), null, {});
+    if (!minted.ok) throw new Error("mint");
+    const operations = registered(built);
+    // A read needs no writer.
+    expect(await readOnce(built, operations.tasks, minted.context, { projectId: P })).toMatchObject({ result: { status: "committed" }, writes: [{ kind: "commit" }] });
+    expect(writer).toHaveBeenCalledTimes(1);
+    const first = await f.release(built.runner, operations.create_task, minted.context, { projectId: P, title: "First", description: "One." });
+    expect(first.writes).toEqual([{ kind: "commit", value: { value: expect.objectContaining({ title: "First" }) }, admitted: 1 }]);
+    expect(writer).toHaveBeenCalledTimes(2);
+    await f.release(built.runner, operations.create_task, minted.context, { projectId: P, title: "Second", description: "Two." });
+    expect(writer).toHaveBeenCalledTimes(2);
+    writer.mockRestore();
+  });
+
+  it("authorizes a read and a write by grant, replays without a second effect or notification, and publishes nothing on a refusal", async () => {
+    const w = await world("better-auth");
+    const { f } = w;
+    const writer = await w.mint("mcp", await f.agent("bot", [["operator", P]]));
+    const reader = await w.mint("api", await f.agent("reader", [["reader", P]]));
+    const stranger = await w.mint("api", await f.agent("stranger", [["operator", "project-b"]]));
+    const raw = { projectId: P, title: "Ship", description: "Deliver it." };
+    const written = await f.release(w.c.runner, w.operations.create_task, writer, raw, { idempotencyKey: "a-1" });
+    expect(written.result).toEqual({ status: "committed" });
+    const T = (written.writes[0].value as { value: KnowledgeTask }).value.id;
+    expect(f.notifications).toEqual([P]);
+    // The replay answers the retained DTO; nothing is written or published again.
+    expect(await f.release(w.c.runner, w.operations.create_task, writer, raw, { idempotencyKey: "a-1" })).toEqual(written);
+    expect(f.notifications).toEqual([P]);
+    // A reader reads it, but may not write; a caller without a grant on the project does not see it.
+    expect(await w.read<KnowledgeTask>("task", reader, { projectId: P, taskId: T })).toMatchObject({ id: T, createdBy: "bot" });
+    expect(await f.release(w.c.runner, w.operations.create_task, reader, raw, { idempotencyKey: "a-2" })).toEqual({ result: { status: "committed" },
+      writes: [{ kind: "refuse", value: answer("forbidden", 403, "permission_denied", "none", "not_started"), admitted: 1 }] });
+    expect(await readOnce(w.c, w.operations.task, stranger, { projectId: P, taskId: T })).toEqual({ result: { status: "committed" },
+      writes: [{ kind: "refuse", value: answer("not_found", 404, "resource_not_found", "none", null) }] });
+    expect(f.notifications).toEqual([P]);
+    expect(await f.records()).toEqual(["a-1 account:bot completed"]);
+  });
+
+  it("keeps the shared publisher total: a throw is logged by operation ID without its value, a rejection is absorbed, and offline publishes nothing", async () => {
+    const f = await knowledgeFixture("open", { grants }); fixtures.push(f);
+    const published: string[] = [];
+    const throwing = buildOperationsRuntime({ ...f.runtimeOptions(), knowledge: { changed: (projectId: string) => { published.push(projectId); throw new Error("subscriber gone /secret"); } } });
+    if (!throwing.supported) throw new Error("expected a supported mode");
+    const minted = await throwing.mint("api", none(), null, {});
+    if (!minted.ok) throw new Error("mint");
+    const raw = { projectId: P, title: "Ship", description: "Deliver it." };
+    const first = await f.release(throwing.runner, registered(throwing).create_task, minted.context, raw, { idempotencyKey: "p-1" });
+    expect(first.result).toEqual({ status: "committed" });
+    expect(published).toEqual([P]);
+    expect(await f.records()).toEqual(["p-1 installation completed"]);
+    expect(f.logs.lines).toEqual(expect.arrayContaining([{ message: "operations.knowledge_notification_failed", details: { operationId: "knowledge.create_task" } }]));
+    expect(JSON.stringify(f.logs.lines)).not.toContain("secret");
+    // A rejected promise is absorbed the same way; the replay publishes nothing.
+    const rejecting = buildOperationsRuntime({ ...f.runtimeOptions(), knowledge: { changed: (projectId: string) => { published.push(projectId); return Promise.reject(new Error("later")); } } });
+    if (!rejecting.supported) throw new Error("expected a supported mode");
+    const again = await rejecting.mint("api", none(), null, {});
+    if (!again.ok) throw new Error("mint");
+    expect((await f.release(rejecting.runner, registered(rejecting).create_task, again.context, raw, { idempotencyKey: "p-1" })).writes).toEqual(first.writes);
+    expect((await f.release(rejecting.runner, registered(rejecting).create_task, again.context, { ...raw, title: "Again" }, { idempotencyKey: "p-2" })).result)
+      .toEqual({ status: "committed" });
+    expect(published).toEqual([P, P]);
+    // Let the absorbed rejection settle inside this test: an unhandled one fails the run.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // Without a publisher (offline callers) the write completes and nothing is published.
+    const offline = buildOperationsRuntime(f.runtimeOptions());
+    if (!offline.supported) throw new Error("expected a supported mode");
+    const local = await offline.mintOffline(() => true, {});
+    if (!local.ok) throw new Error("mint");
+    expect((await f.release(offline.runner, registered(offline).create_task, local.context, { ...raw, title: "Offline" })).result).toEqual({ status: "committed" });
+    expect(published).toEqual([P, P]);
   });
 });

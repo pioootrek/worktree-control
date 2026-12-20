@@ -56,11 +56,16 @@ const ALLOWLIST: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /**
- * D3-2a: the unmounted bootstrap ports of the Knowledge content operations.
- * They reach the module through its public index only, and no production file
- * imports them: their own tests build the operations over them.
+ * The bootstrap ports of the Knowledge content operations (D3-2a). They reach
+ * the module through its public index only. Since D3-2b exactly the
+ * composition imports them ({@link KNOWLEDGE_CONTENT_IMPORTERS}); their tests
+ * stay exempt while no production file reaches them.
  */
 const KNOWLEDGE_CONTENT_PORTS = "src/server/bootstrap/knowledge-content.ts";
+/** The one production importer of {@link KNOWLEDGE_CONTENT_PORTS} (D3-2b). */
+const KNOWLEDGE_CONTENT_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
+  "src/server/bootstrap/operations-runtime.ts": "D3-2b composition builds the 26 Knowledge content operations over these ports once and registers them",
+});
 
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
@@ -106,7 +111,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/admin-socket.ts": "D1c-2 unix listener validates the Coordination-Operator mode against the shared contract's authenticationModes only",
   "src/server/bootstrap/coordination-runtime.ts": "D1c-2 bootstrap revocation and presentation checks of the shared coordination budget use the module's public index and the shared contract's AuthenticationMode",
   "src/server/bootstrap/coordination-runtime.test.ts": "D1c-2 drives the coordination runtime and the real composition with the module's public index, its credential verifier fixture and the shared contract; not a production importer",
-  [KNOWLEDGE_CONTENT_PORTS]: "D3-2a unmounted ports of the Knowledge content operations over the store: the module's public OperationError and KnowledgeContentPorts type only; no production file imports it before the client switch",
+  [KNOWLEDGE_CONTENT_PORTS]: "D3-2a ports of the Knowledge content operations over the store, mounted by the composition since D3-2b: the module's public OperationError and KnowledgeContentPorts type only",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -125,8 +130,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * tests the public index and, for the runtime test only, the credential
  * verifier test fixture (no implementation file).
  *
- * D3-2a adds the unmounted Knowledge content ports: the public index only,
- * never the operation definitions or the runner behind it.
+ * D3-2a adds the Knowledge content ports (mounted by the composition since
+ * D3-2b): the public index only, never the operation definitions or the
+ * runner behind it.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -511,30 +517,42 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.violations(ALLOWLIST)).toContain("src/cli/session-describe.ts: imports ../server/bootstrap/offline-operations-runtime");
   }, 30_000);
 
-  it("keeps the D3-2a Knowledge content ports unmounted and on the module's public index", () => {
+  it("lets exactly the composition import the Knowledge content ports, which stay on the module's public index", () => {
+    // Positive: the composition is a real importer and no other production file imports the ports.
     const guard = createGuard(repository, false, KNOWLEDGE_CONTENT_PORTS);
-    expect(guard.violations(ALLOWLIST)).toEqual([]);
-    // Negative controls on temporary trees: each production importer is caught, directly or through a helper.
+    expect(guard.violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS)).toEqual([]);
+    expect(guard.invalidImporters(KNOWLEDGE_CONTENT_IMPORTERS)).toEqual([]);
+    expect(guard.violations(ALLOWLIST)).toEqual([`${COMPOSITION}: imports ./knowledge-content`]);
+    // Negative controls on temporary trees: every other production importer is caught, directly or through a helper.
     const tree = (files: Readonly<Record<string, string>>) => {
       const root = mkdtempSync(join(tmpdir(), "knowledge-content-ports-")); temporary.push(root);
       for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
       return root;
     };
-    for (const name of [COMPOSITION, "src/cli/index.ts", "src/server/http-server.ts", "src/server/transports/operations-http.ts"]) {
-      const root = tree({ [name]: 'import { knowledgeContentPorts } from "@/server/bootstrap/knowledge-content";\n' });
-      expect(createGuard(root, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST), name).toEqual([`${name}: imports @/server/bootstrap/knowledge-content`]);
+    const composed = { [COMPOSITION]: 'import { knowledgeContentPorts } from "./knowledge-content";\n' };
+    expect(createGuard(tree(composed), false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS)).toEqual([]);
+    for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/cli/index.ts", "src/server/http-server.ts", "src/server/transports/operations-http.ts",
+      "src/server/transports/operations-mcp.ts", "src/cli/session-describe.ts"]) {
+      const root = tree({ ...composed, [name]: 'import { knowledgeContentPorts } from "@/server/bootstrap/knowledge-content";\n' });
+      expect(createGuard(root, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS), name)
+        .toEqual([`${name}: imports @/server/bootstrap/knowledge-content`]);
     }
-    const relativeImport = tree({ [COMPOSITION]: 'import "./knowledge-content.js";\n' });
-    expect(createGuard(relativeImport, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST)).toEqual([`${COMPOSITION}: imports ./knowledge-content.js`]);
-    // Its own test stays exempt only while no production file reaches that test.
+    const relativeImport = tree({ ...composed, "src/server/bootstrap/helper.ts": 'import "./knowledge-content.js";\n' });
+    expect(createGuard(relativeImport, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS))
+      .toEqual(["src/server/bootstrap/helper.ts: imports ./knowledge-content.js"]);
+    // The approval is the composition's alone: a composition that stops importing the ports is a stale entry.
+    expect(createGuard(tree({ [COMPOSITION]: "export {};\n" }), false, KNOWLEDGE_CONTENT_PORTS).invalidImporters(KNOWLEDGE_CONTENT_IMPORTERS))
+      .toEqual([`${COMPOSITION}: approved importer must be a real inventory file importing the module`]);
+    // Its tests stay exempt only while no production file reaches them.
     const approvalTest = "src/server/modules/operations/knowledge-approval.test.ts";
-    const isolated = tree({ [approvalTest]: 'import "@/server/bootstrap/knowledge-content";\n' });
-    expect(createGuard(isolated, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST)).toEqual([]);
+    const isolated = tree({ ...composed, [approvalTest]: 'import "@/server/bootstrap/knowledge-content";\n' });
+    expect(createGuard(isolated, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS)).toEqual([]);
     writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./modules/operations/knowledge-approval.test";\n');
-    expect(createGuard(isolated, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST)).toEqual([`${approvalTest}: imports @/server/bootstrap/knowledge-content`]);
+    expect(createGuard(isolated, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS))
+      .toEqual([`${approvalTest}: imports @/server/bootstrap/knowledge-content`]);
     // An allowlisted loader that names it in text is caught as a computed import.
-    const computed = tree({ "src/server/modules/authentication/provider-runtime.ts": 'const name = "knowledge-content"; await import(`../../bootstrap/${name}`);\n' });
-    expect(createGuard(computed, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST))
+    const computed = tree({ ...composed, "src/server/modules/authentication/provider-runtime.ts": 'const name = "knowledge-content"; await import(`../../bootstrap/${name}`);\n' });
+    expect(createGuard(computed, false, KNOWLEDGE_CONTENT_PORTS).violations(ALLOWLIST, KNOWLEDGE_CONTENT_IMPORTERS))
       .toEqual(["src/server/modules/authentication/provider-runtime.ts: target name in allowlisted text scan"]);
     // The narrow check: the public index passes; the definitions, the runner or the contract do not.
     const narrow = { [KNOWLEDGE_CONTENT_PORTS]: ["src/server/modules/operations/index.ts"] };
