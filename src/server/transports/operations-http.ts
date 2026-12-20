@@ -11,6 +11,7 @@ import type { ProviderSessionEligibility } from "../bootstrap/authentication-pro
 import type { AuthenticationRequestBudget, AuthenticationRequestSlot } from "../bootstrap/authentication-request-budget";
 import { authenticationRequestBoundary, authenticationProviderHeaders, authenticationRequestOrigin, authenticationJsonContentType } from "./authentication-http";
 import type { PublicOperationError } from "@/shared/contracts/operations";
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { BodyReadAbortedError, BoundaryError, parseStrictJson, readBoundedBody, requestCookies, SESSION_COOKIE } from "./authentication-http-boundary";
 import { parseOperationsPath } from "./operations-path";
 
@@ -57,6 +58,12 @@ export type OperationsLegacyCoordination = (accountId: string | null, credential
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
   legacyCoordination?: OperationsLegacyCoordination;
+  /**
+   * The shared budget's MCP observations for the owner diagnostics read
+   * (D1c-3): bounded, read-only, never rejects; `null` when unavailable or in
+   * maintenance. Absent: the diagnostics snapshot carries no `coordination`.
+   */
+  coordinationDiagnostics?: () => Promise<McpCoordinationDiagnostics | null>;
   requestBudget: AuthenticationRequestBudget;
   resolveSession: AuthenticationProviderRuntime["resolveRequest"];
   providerSessionEligibility(): ProviderSessionEligibility;

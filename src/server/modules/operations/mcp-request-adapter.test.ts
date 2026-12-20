@@ -188,9 +188,14 @@ describe("request-scoped MCP adapter", () => {
     }
     expect(f.minted).toHaveBeenCalledTimes(2);
     expect(f.minted.mock.calls.map(args => args[4])).toEqual([{ kind: "active", secret: "forged" }, { kind: "active", secret: "forged" }]);
-    // Without a JSON-RPC ID the same refusal keeps the HTTP envelope.
+    // Without a JSON-RPC ID the same refusal of the verified caller is an HTTP 409 conflict: no 401 reauthorization, no 404 resend.
     const silent = await f.send(notification, f.agent, { "Mcp-Session-Id": "forged" }).reply;
-    expect(silent.status).toBe(401); expect(silent.body).toEqual({ error: presentation });
+    expect(silent.status).toBe(409);
+    expect(silent.body).toEqual({ error: { category: "conflict", status: 409, reason: "invalid_coordination_presentation", retry: "none", effect: null } });
+    expect(silent.headers["mcp-session-id"]).toBeUndefined(); expect(silent.headers["retry-after"]).toBeUndefined();
+    // A notification without a valid credential keeps the credential's own 401.
+    const unverified = await f.send(notification, "unrecognized", { "Mcp-Session-Id": "forged" }).reply;
+    expect(unverified.status).toBe(401); expect(unverified.body.error).toMatchObject({ category: "unauthenticated", reason: "unrecognized_credential" });
     // Repeated, malformed, or the API and unix headers: refused before mint, before the body.
     const before = f.minted.mock.calls.length, body = JSON.stringify(call);
     const raw = (...headers: string[]) => f.send(call, undefined, {}, { headers: ["Host", "localhost", "Content-Length", String(Buffer.byteLength(body)), "Content-Type", "application/json",

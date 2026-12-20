@@ -1,4 +1,14 @@
-import type { McpDiagnosticsResponse, McpSessionDiagnostics } from "../../src/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics, McpDiagnosticsResponse, McpSessionDiagnostics } from "../../src/shared/contracts/mcp-diagnostics";
+
+/** A shared-budget read whose numbers differ from every legacy /mcp count so a test can tell them apart. */
+export function mcpCoordinationFixture(observedAt: string): McpCoordinationDiagnostics {
+  return {
+    observedAt, slots: 14, limit: 64, ownerLimit: 32, largestOwnerSlots: 9,
+    legacy: 5, pending: 1, live: 7, unused: 2, draining: 1, oldestUnusedSeconds: 45, firstUseSeconds: 120,
+    limiter: { trackedOwners: 3, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+    attempts: { admitted: 23, rateRefused: 2, ownerRefused: 1, globalRefused: 0 },
+  };
+}
 export function mcpDiagnosticsFixture(): McpDiagnosticsResponse {
   const observedAt = new Date().toISOString();
   const at = (seconds: number) => new Date(Date.parse(observedAt) - seconds * 1000).toISOString();
@@ -30,5 +40,6 @@ export function mcpDiagnosticsFixture(): McpDiagnosticsResponse {
     processSampleAgeMs: 2000, processSampleIntervalMs: 5000, claimScope: "session-held renewal handles", operationScope: "registered handlers",
     admission: { admittedSessions: 5, credentials: 2, largestCredentialSessions: 3, limit: 128, perCredentialLimit: 48 },
     policy: { claimRenewalIdleSeconds: 900, sessionIdleSeconds: 900, openSessionIdleSeconds: 3600, reconnectGraceSeconds: 300, drainSeconds: 30, absoluteLifetimeSeconds: 28800 },
+    coordination: mcpCoordinationFixture(at(1)),
   } };
 }

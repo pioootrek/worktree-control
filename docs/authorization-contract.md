@@ -962,12 +962,16 @@ within the size limit, a missing or invalid credential keeps its HTTP 401
 even if the handle fails the session secret grammar. Once the credential
 is valid, a malformed or stale handle still prevents dispatch.
 
-Public refusals preserve the operations category, reason, retry and effect.
+Public refusals preserve the operations category, reason, retry and effect
+except for the notification conflict below. A session can expire between
+mint and the initial `session.describe` read. Both checks use the same
+wire response for a binding refusal.
 
 | Stage or cause | Wire representation | Reason for mapping |
 | --- | --- | --- |
-| Authenticated request with a valid RPC ID and a handle refused at mint | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
-| Other refusals before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
+| Authenticated request with a valid RPC ID and a binding refused at mint or the initial witness check | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
+| Authenticated POST notification with a supplied handle refused for its session binding at mint or final release | HTTP 409 operations `{error}` envelope with category `conflict` and the session refusal reason | A notification has no response ID. The conflict tells the client that delivery failed without triggering reauthorization or replay. |
+| Other refusals before SDK dispatch, or other notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
 | Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |

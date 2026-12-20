@@ -1,6 +1,6 @@
 ---
 audience: "operators and contributors measuring MCP resources"
-last_reviewed: "2026-10-08"
+last_reviewed: "2026-12-20"
 source_of_truth: "implemented diagnostic read, session policy observations and measurements"
 status: "active"
 ---
@@ -14,11 +14,10 @@ this read reports their outcomes and never decides them.
 
 On the authorization integration branch, `/mcp` and `/mcp/operations`
 share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
-The diagnostic session list and admission counts cover the legacy `/mcp`
-governor. They cannot tell you how many additional sessions the installation
-can open. Durable operations sessions and pending initializations can use
-the remaining capacity. A client receiving `Retry-After` should wait for
-that interval before attempting a new initialize.
+Read [shared capacity](#shared-mcp-capacity) to find out why a new connection
+might be refused. The session list and the older `admission` counts cover
+only the legacy `/mcp` governor. A client receiving `Retry-After` should
+wait for that interval before attempting a new initialize.
 
 ## Local administrative read
 
@@ -71,16 +70,89 @@ first CPU sample is unknown; subsequent percentages are elapsed CPU time as a
 percentage of one logical core. The process sample is the controller alone,
 not descendants, managed servers or proxies.
 
+## Shared MCP capacity
+
+On the integration branch, inspect `mcp.coordination` in the CLI or HTTP
+reply. The field is absent when the controller has no shared budget read.
+A value of `null` means the read was unavailable, for example during
+maintenance or if the controller received unexpected fields or inconsistent
+totals from the budget. Treat both cases as unknown. An empty legacy session list
+can coexist with live operations sessions after a controller restart.
+
+At `coordination.observedAt`, `slots` is the sum of four counts.
+
+| Field | What occupies a place |
+| --- | --- |
+| `legacy` | All shared places held by `/mcp`, including initialization and unfinished work after closure. |
+| `pending` | Accepted `/mcp/operations` initializations awaiting a stored session. |
+| `live` | Unexpired, open MCP bindings for the current installation and policy. |
+| `draining` | Operations sessions that have closed, expired or been invalidated while accepted work is still finishing. |
+
+On `/mcp`, a client that disconnects before the controller dispatches
+an admitted initialize can produce a `transport-close` entry. If the
+session closes during initialization, its place stays in `legacy` until
+the SDK work returns and the response finishes or closes. This can
+leave a place occupied after the session disappears from the list.
+
+Several concurrent requests on one binding occupy one place. A pending
+initialization becomes live when the controller creates the row. Each
+count already includes the work it represents. Do not add the older
+`logicalSessions` or `drainingSessions` totals. The controller samples
+those separately. Browser and CLI sessions use a different pool.
+
+Compare `slots` with `limit` (64), and `largestOwnerSlots` with
+`ownerLimit` (32). In account mode the controller counts an account across
+its credentials. In open and token modes the installation shares one
+allowance. The busiest owner's count is anonymous. Even below both limits,
+credential limits, retained close receipts or the initialize rate can
+prevent a new session. The read never rechecks revocations, deletes rows
+or charges an attempt. A revoked credential can still occupy a place
+until an admission checks it.
+
+`unused` is the subset of `live` awaiting its first tool call or resource
+read. Compare `oldestUnusedSeconds` (whole seconds, null when none) with
+`firstUseSeconds` (120). Discovery and ping leave this deadline unchanged.
+An expired row drops out of the live count even before physical cleanup.
+
+Use the change in `attempts` between two readings to distinguish rate
+refusals (`rateRefused`) from a full owner allowance (`ownerRefused`) or
+pool (`globalRefused`). `admitted` counts successful initial budget checks.
+The SDK, storage or delivery can still fail afterwards. Only completed
+budget decisions on the two paths increment these counters. They saturate
+at the largest safe integer and reset with the controller.
+
+`limiter` reports the owner and global burst sizes and the milliseconds
+needed to regain one attempt. A full owner bucket allows eight attempts
+and regains one every ten seconds. The global bucket allows sixteen and
+regains one every five seconds. `trackedOwners` counts retained account
+buckets, including idle ones, up to `maxOwners` (256). The installation
+bucket is separate. Neither the bucket count nor the number of sessions
+identifies how many agents are running.
+
 ## Dashboard Sessions
 
-Open **Resources → Sessions** for controller-wide observations, including when
-no runtime project is registered. `GET /api/mcp/diagnostics` reads the same
-snapshot as the owner CLI. It accepts the current installation authority and
-owner sessions through shared authentication and owner authorization. Legacy
-mode also accepts the existing dashboard pairing header. In credential-enforcing
-modes, valid agent and worker credentials receive 403, while missing, expired,
-revoked or invalid credentials receive 401. The route checks Origin, accepts
-only GET, and returns `Cache-Control: no-store`.
+Open **Resources → Sessions** in the installation dashboard, including when
+no runtime project is registered. **Shared MCP capacity** shows how many
+places both endpoints occupy, how many belong to the busiest owner and
+how many operations sessions await first use. Expand **Place breakdown**
+to see which sessions still occupy places. Expand **Admission decisions
+and rate limit** to check why starts were refused. The session list below
+these readings covers the legacy endpoint alone.
+
+`GET /api/mcp/diagnostics` reads the same snapshot as the local operator
+CLI. In token mode it requires the current installation token. Legacy
+mode accepts the dashboard pairing header. Retired owner sessions and
+browser login cookies do not grant access. In account mode use the
+local operator CLI. In credential-enforcing modes, callers authenticated
+as agents or workers receive 403. Missing, expired, revoked or invalid
+credentials receive 401. The route checks Origin, accepts only GET and
+returns `Cache-Control: no-store`.
+
+The controller checks installation access again after the asynchronous
+read. If the token changed while the request was waiting, the old token
+receives 401 without any snapshot. If maintenance began, the HTTP read
+returns 503. A successful response with `coordination: null` still has
+the other observations.
 
 Explicit open mode retains its existing trust semantics: every caller resolves
 as anonymous installation authority and bearer credentials are ignored. It does
@@ -128,7 +200,54 @@ then starts a separate session and closes it with DELETE. Check the
 cleanup and secret scan results before sharing evidence. These checks
 apply to the pinned proxy with `--silent` and debug logging disabled.
 
-On 2026-12-20 the trial passed on `b6376463` with Node 24.19.0, MCP SDK
+The D1c-3 trial starts four proxies together on one installation token.
+The relays hold the first initialize from each proxy until all four have
+arrived. Each proxy makes two initializations, including its connection
+test. All eight should fit within one ten-second refill interval. The
+ninth attempt, from a direct SDK client, should receive HTTP 503 with
+a bounded `Retry-After`. The clients already connected must
+still be able to list tools and make a call. After the first-use deadline,
+compare an unused binding with a used one. The used client should keep
+its session. Start a fresh proxy to replace the expired binding and
+confirm it can call a tool without replaying the refused write.
+
+On the expired binding, check that a cancellation notification reaches
+the relay once and receives HTTP 409. Look for any subsequent attempt to
+discover an OAuth server, register a client, repeat the notification or
+initialize a replacement. The proxy should do none of these. An invalid
+credential still receives HTTP 401.
+
+In report version 2, compare `diagnostics.checkpoints` with the relay
+observations at the same stage. Check the per-scenario `observed_match`
+values as well as the final result. For memory, use the matching
+`memory.checkpoints` entries. They report the controller, all proxy
+processes and the test process hosting the SDK clients separately, in
+KiB. RSS includes shared pages in each process. PSS apportions them
+when the kernel exposes it. These samples cover the isolated trial
+only. They cannot establish production peaks or a per-session memory
+cost.
+
+On 2026-12-20 the D1c-3 trial passed all nine scenarios on `a25abb91`
+with MCP SDK 1.30.0 and `mcp-remote` 0.8.2. The four proxies sent eight
+initializations in 241 ms. The direct SDK client's ninth attempt received
+HTTP 503 with `Retry-After: 10`. Established clients could still list
+tools and make calls. The five readings matched the relay observations.
+At startup the controller used 206,144 KiB RSS and 152,971 KiB PSS.
+The four proxies together used 482,560 KiB RSS and 271,899 KiB PSS.
+
+The control write and the write with a lost reply each created one
+thread. The expired session's write created none. Its cancellation
+notification received one HTTP 409 with no further discovery or resend.
+A fresh proxy could call a tool. A used session still worked on its
+original handle after 129 seconds of inactivity.
+
+Keep the current rate limits for this workload. Four simultaneous
+starts on an otherwise idle installation consume the entire owner burst.
+Stagger additional starts and allow two attempts per proxy. At the
+current refill rate, an empty owner bucket needs 20 seconds to regain
+both attempts. Other clients on either endpoint can spend them first.
+
+On 2026-12-20 the D1c-2 trial passed on `b6376463` with Node 24.19.0, MCP SDK
 1.30.0 and `mcp-remote` 0.8.2. Each of the three writes produced one HTTP
 attempt. The control created one thread. When the relay discarded the
 successful reply, the client reported an error and the controller still

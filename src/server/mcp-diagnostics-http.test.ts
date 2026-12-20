@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
@@ -15,11 +15,12 @@ import { createMcpControllerServer } from "./mcp-http-server";
 import { mcpDiagnosticsAdminHandler } from "./mcp-diagnostics-admin";
 import type { ControlService } from "./control-service";
 import type { DirectoryBrowser } from "./directory-browser";
-import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics, McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
+import type { OperationsHttpRuntime } from "./transports/operations-http";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin?: string) {
+async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin?: string, coordination?: () => Promise<McpCoordinationDiagnostics | null>) {
   const directory = mkdtempSync(join(tmpdir(), "mcp-diagnostics-http-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
@@ -48,7 +49,8 @@ async function fixture(mode: "token" | "legacy" | "open" = "token", publicOrigin
   const agentToken = credential("test-agent", "agent_token").token, workerToken = credential("test-worker", "worker_token").token;
   const waits = { waiters: 2, waiterTimers: 2, targets: 1, samplerTimers: 1 };
   const service = { remoteVerificationEnabled: () => false, statusWaitDiagnostics: (sessionKey?: string) => sessionKey ? { waiters: 1, waiterTimers: 1 } : waits } as unknown as ControlService;
-  const mcp = createMcpControllerServer({ service, identity, authentication, accessToken: "mcp-pairing", port: 0 });
+  const mcp = createMcpControllerServer({ service, identity, authentication, accessToken: "mcp-pairing", port: 0,
+    operations: coordination ? sharedBudgetRuntime(coordination) : undefined });
   cleanups.push(() => mcp.close());
   let reads = 0;
   const read = async (): Promise<McpDiagnosticsResponse> => { reads++; return { mcp: await mcp.diagnosticsSnapshot(), status: "enabled", statusWaits: waits }; };
@@ -82,6 +84,28 @@ function verifierOf(token: string, verifier: "sandbox" | "account"): string {
   return createHash("sha256").update(verifier === "sandbox" ? `wtc-sandbox-agent-v1\u0000${token}` : token, "utf8").digest("hex");
 }
 
+/**
+ * A supported operations runtime that offers only the shared budget read
+ * (D1c-3); every other member is inert. No case here sends to
+ * `/mcp/operations`, and without `legacyCoordination` the legacy governor
+ * alone admits `/mcp`. The real runtime's read is covered by the bootstrap,
+ * shared-budget and built-controller tests.
+ */
+function sharedBudgetRuntime(read: () => Promise<McpCoordinationDiagnostics | null>): OperationsHttpRuntime {
+  return {
+    supported: true, mint: vi.fn(), eligible: () => true, requestBudget: {}, resolveSession: vi.fn(), providerSessionEligibility: () => "eligible",
+    runtime: { now: () => Date.now() }, registry: { get: () => undefined, idsOn: () => [] }, runner: {}, coordinationDiagnostics: read,
+  } as unknown as OperationsHttpRuntime;
+}
+
+/** One shared budget reading, counts and configured limits only. */
+const SHARED: McpCoordinationDiagnostics = {
+  observedAt: "2026-12-20T12:00:00.000Z", slots: 3, limit: 64, ownerLimit: 32, largestOwnerSlots: 3,
+  legacy: 1, pending: 0, live: 2, unused: 1, draining: 0, oldestUnusedSeconds: 5, firstUseSeconds: 120,
+  limiter: { trackedOwners: 0, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+  attempts: { admitted: 3, rateRefused: 1, ownerRefused: 0, globalRefused: 0 },
+};
+
 /** A well-formed bearer in the shape of a retired owner session; owner sessions no longer authenticate (D3-1a). */
 const RETIRED_OWNER_SESSION = `wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
 
@@ -104,6 +128,8 @@ describe("MCP diagnostics HTTP read", () => {
       expect(body.mcp.sessions).toHaveLength(1);
       expect(body.mcp.sessions.length).toBeLessThanOrEqual(32);
       expect(body.mcp.sessions[0]).toMatchObject({ label: 1, agentState: "unknown", lastQualifyingActivityAt: null, renewalPolicyState: "none" });
+      // No operations runtime offers the shared budget read: the field is absent, not null.
+      expect(body.mcp).not.toHaveProperty("coordination");
       expect(JSON.stringify(body)).not.toMatch(/wts_|wsi_|"verifier(?:Hash)?"|"leaseToken"|"sessionId"|private-test-client/);
     }
   });
@@ -162,5 +188,110 @@ describe("MCP diagnostics HTTP read", () => {
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect((await f.get(headers, "HEAD")).status).toBe(405);
     expect(f.readCount()).toBe(1);
+  });
+});
+
+describe("shared MCP capacity on the HTTP read (D1c-3)", () => {
+  it("adds the configured runtime's shared budget to the same bounded read the CLI returns, reading it once per admitted read", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("token", undefined, shared);
+    const cli = await mcpDiagnosticsAdminHandler(f.read)({ command: "mcp-diagnostics" }) as McpDiagnosticsResponse;
+    expect(cli.mcp!.coordination).toEqual(SHARED);
+    const response = await f.get({ Authorization: `Bearer ${f.installationToken}` });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const body = await response.json() as McpDiagnosticsResponse;
+    // Before the legacy runtime loads: its lazy gauges beside the shared budget, exactly as the CLI read them.
+    expect(body.mcp).toMatchObject({ logicalSessions: 0, sessions: [], coordination: SHARED });
+    expect(body).toEqual({ ...cli, mcp: { ...cli.mcp, observedAt: body.mcp!.observedAt, processSampleAgeMs: body.mcp!.processSampleAgeMs } });
+    expect(JSON.stringify(body)).not.toMatch(/wts_|wsi_|wcs_|"verifier(?:Hash)?"|"leaseToken"|"sessionId"/);
+    expect(f.readCount()).toBe(2);
+    expect(shared).toHaveBeenCalledTimes(2);
+  });
+
+  it("never reads the shared budget for a refused caller, origin or method", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("token", undefined, shared);
+    const owner = { Authorization: `Bearer ${f.installationToken}` };
+    const refused: Array<[Record<string, string>, number]> = [
+      [{}, 401], [{ Authorization: "Bearer invalid" }, 401], [{ Authorization: `Bearer ${RETIRED_OWNER_SESSION}` }, 401],
+      [{ Authorization: `Bearer ${f.agentToken}` }, 403], [{ Authorization: `Bearer ${f.workerToken}` }, 403],
+      [{ ...owner, Origin: "http://foreign.example.test" }, 403],
+    ];
+    for (const [headers, status] of refused) expect((await f.get(headers)).status).toBe(status);
+    expect((await f.get(owner, "POST")).status).toBe(405);
+    f.authentication.rotateToken("test");
+    expect((await f.get(owner)).status).toBe(401);
+    expect(f.readCount()).toBe(0);
+    expect(shared).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the caller after the read: an installation token rotated meanwhile receives 401 without the answer", async () => {
+    let rotate = () => {};
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => { rotate(); return SHARED; });
+    const f = await fixture("token", undefined, shared);
+    const owner = { Authorization: `Bearer ${f.installationToken}` };
+    // Control: the same caller, unchanged, receives the read.
+    expect((await f.get(owner)).status).toBe(200);
+    rotate = () => { rotate = () => {}; f.authentication.rotateToken("test"); };
+    const response = await f.get(owner);
+    expect(response.status).toBe(401);
+    const text = await response.text();
+    expect(text).not.toMatch(/coordination|logicalSessions|"slots"/);
+    expect(f.readCount()).toBe(2);
+    expect(shared).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a still valid legacy pairing caller after the recheck", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("legacy", undefined, shared);
+    const response = await f.get({ "X-Worktree-Control-Token": "pairing" });
+    expect(response.status).toBe(200);
+    expect((await response.json() as McpDiagnosticsResponse).mcp!.coordination).toEqual(SHARED);
+  });
+
+  it("answers an unavailable or failed shared budget read as null beside the legacy observations", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("token", undefined, shared);
+    const owner = { Authorization: `Bearer ${f.installationToken}` };
+    for (const answer of [() => Promise.resolve(null), () => Promise.reject(new Error("owned read failure"))]) {
+      shared.mockImplementationOnce(answer);
+      const response = await f.get(owner);
+      expect(response.status).toBe(200);
+      expect((await response.json() as McpDiagnosticsResponse).mcp).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, coordination: null });
+    }
+    // The next read is answered again: a failure is not remembered.
+    expect((await (await f.get(owner)).json() as McpDiagnosticsResponse).mcp!.coordination).toEqual(SHARED);
+    expect(shared).toHaveBeenCalledTimes(3);
+  });
+
+  it("serializes a malformed shared budget reading as null without any of its fields, and answers the next reading again", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("token", undefined, shared);
+    const owner = { Authorization: `Bearer ${f.installationToken}` };
+    let getterReads = 0;
+    const throwing = Object.defineProperty({ ...SHARED }, "observedAt", { enumerable: true, get: () => { getterReads += 1; throw new Error("getter-sentinel"); } });
+    const malformed: unknown[] = [
+      { ...SHARED, credentialId: "credential-sentinel" },
+      { ...SHARED, toJSON: () => ({ sentinel: "tojson-sentinel" }) },
+      { ...SHARED, slots: SHARED.slots + 1 },
+      { ...SHARED, unused: SHARED.live + 1 },
+      { ...SHARED, observedAt: "sentinel" },
+      { ...SHARED, attempts: { ...SHARED.attempts, admitted: "sentinel" } },
+      { ...SHARED, limiter: { ...SHARED.limiter, trackedOwners: SHARED.limiter.maxOwners + 1 } },
+      { ...SHARED, limiter: { ...SHARED.limiter, sentinel: 1 } },
+      throwing,
+    ];
+    for (const value of malformed) {
+      shared.mockResolvedValueOnce(value as never);
+      const response = await f.get(owner);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).not.toMatch(/sentinel/);
+      expect((JSON.parse(text) as McpDiagnosticsResponse).mcp).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, coordination: null });
+    }
+    expect(getterReads).toBe(0);
+    expect((await (await f.get(owner)).json() as McpDiagnosticsResponse).mcp!.coordination).toEqual(SHARED);
+    expect(shared).toHaveBeenCalledTimes(malformed.length + 1);
   });
 });

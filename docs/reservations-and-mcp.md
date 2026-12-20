@@ -1,6 +1,6 @@
 ---
 audience: "product owner and contributors discussing agent coordination"
-last_reviewed: "2026-11-12"
+last_reviewed: "2026-12-20"
 source_of_truth: "implemented reservation and local MCP integration design"
 status: "active"
 ---
@@ -596,7 +596,7 @@ Explicit DELETE, authentication-policy changes and controller shutdown close
 immediately as before. Closing a session never stops a managed server, never
 cancels an accepted test job and never terminates a client or proxy process.
 
-**Admission.** At most 64 logical sessions globally and 32 per credential
+**Admission on `/mcp`.** At most 64 logical sessions globally and 32 per credential
 (including the shared installation credential) are admitted, counting sessions
 that are still initializing and closed sessions whose accepted work has not
 settled. An excess initialize request gets `503` with a `Retry-After` header and
@@ -605,6 +605,24 @@ established sessions keep working. Capacity returns as sessions are cleaned up.
 With cleanup active, a replay of 43 hours of production samples peaks at about
 20 retained sessions against 21 physical connections, below both bounds.
 See [MCP diagnostics and measurement](mcp-diagnostics.md).
+
+On the **authorization integration branch**, both `/mcp` and
+`/mcp/operations` also draw from one pool of 64 places with a limit of 32
+per account or installation. An initialization needs a place and an
+available attempt in both rate limits. An owner starts with eight attempts
+and recovers one every ten seconds. The whole installation starts with
+sixteen and recovers one every five seconds. An attempt that passes the
+rate check still counts if startup later fails. Some proxies initialize
+twice per connection. Stagger launches if several clients start together.
+
+On a 503, wait for `Retry-After` before trying another initialize. Keep
+using an established session while it is valid. Check
+[shared MCP capacity](mcp-diagnostics.md#shared-mcp-capacity) for the
+reason for refusals. Use a new operations session within two minutes by
+calling a tool or reading a resource. A ping or a listing alone leaves
+the initial deadline unchanged. If a session expires, establish a new
+one explicitly. Check the outcome of an interrupted write before sending
+it again.
 
 **Agents.** Long work without MCP calls (editing, local builds) must make a
 qualifying call, for example `renew_project_claim` or

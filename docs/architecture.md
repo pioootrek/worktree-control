@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -1768,8 +1768,15 @@ deletion survives a restart, a clock correction or a return to an earlier mode.
 An authentication generation change invalidates sessions in the transaction
 that saves the policy.
 
-See the [session plan](auth-phase-p-sessions-plan.md) for admission,
-deadlines and the separate transport and capacity checks due before mounting.
+The [shared MCP budget](mcp-diagnostics.md#shared-mcp-capacity) combines
+live bindings with in-memory reservations, legacy sessions and unfinished
+requests on retired bindings. Admission and diagnostics enumerate these
+places the same way. The diagnostic read takes one bounded inventory under
+database admission. It leaves expired rows and revocation checks to the
+normal lifecycle. The controller returns counts without exposing the
+inventory. A restart recovers the live bindings from SQLite and starts
+fresh rate counters. See the [session plan](auth-phase-p-sessions-plan.md)
+for deadlines and transport behavior.
 
 ### Agent token replacement (integration branch only)
 

@@ -1,3 +1,4 @@
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { SqliteStateStore } from "../infrastructure/sqlite";
 import { McpInitializeLimiter } from "../modules/mcp-sessions";
 
@@ -56,6 +57,12 @@ import { McpInitializeLimiter } from "../modules/mcp-sessions";
  * A refusal at a per-owner bound has the scope `credential`, the legacy
  * admission's name for its per-caller bound; `global` is the pool's bound and
  * `rate` the limiter's.
+ *
+ * `diagnostics` (D1c-3) observes the MCP pool without admitting: one clock
+ * reading, one inventory read, no revocation callback, no invalidation, no
+ * limiter charge. It counts slots with the same routine as admission. Each
+ * initial MCP decision (`legacy` and a ticket's `initialize`, not the
+ * `capacity` and `create` rechecks) increments one fixed saturating counter.
  */
 
 type Port = ReturnType<SqliteStateStore["coordinationSessions"]>;
@@ -93,6 +100,17 @@ export const COORDINATION_BUDGET_LIMITS = Object.freeze({
 });
 /** Retry guidance for a capacity refusal, as the legacy admission's 503 gives it. */
 export const COORDINATION_BUDGET_RETRY_SECONDS = 60;
+/** The store's deadline for the first use of a new session, in seconds, as diagnostics report it. */
+export const COORDINATION_BUDGET_FIRST_USE_SECONDS = 120;
+
+/** The diagnostic read could not observe the budget; carries no detail of the cause. */
+export class CoordinationBudgetDiagnosticsUnavailable extends Error {
+  readonly code = "unavailable";
+  constructor() {
+    super("Coordination budget diagnostics are unavailable.");
+    this.name = "CoordinationBudgetDiagnosticsUnavailable";
+  }
+}
 
 /** A refusal of the ticket store's `create` for this budget's bounds; nothing was written. */
 export class CoordinationBudgetExhausted extends Error {
@@ -105,6 +123,10 @@ export class CoordinationBudgetExhausted extends Error {
 
 type Pool = keyof typeof COORDINATION_BUDGET_LIMITS;
 type Owner = string;
+/** What holds a counted slot: a live stored row, a pin of a row no longer live, a pending reservation, a legacy lease. */
+type Holder = "live" | "draining" | "pending" | "legacy";
+type Attempts = McpCoordinationDiagnostics["attempts"];
+type AttemptOutcome = keyof Attempts;
 
 interface TicketState {
   released: boolean;
@@ -165,6 +187,9 @@ function identity(row: Row): { id: string; pool: Pool; owner: Owner } {
   }
   return { id: row.id, pool: poolOf(row.listener), owner: ownerOf(row) };
 }
+const OUTCOME: Readonly<Record<CoordinationBudgetScope, AttemptOutcome>> = Object.freeze({
+  rate: "rateRefused", credential: "ownerRefused", global: "globalRefused",
+});
 const refused = (scope: CoordinationBudgetScope, retryAfterSeconds = COORDINATION_BUDGET_RETRY_SECONDS): Refusal =>
   ({ allowed: false, scope, retryAfterSeconds });
 const unverifiable = () => new Error("Coordination budget could not verify a session credential.");
@@ -173,6 +198,7 @@ export class CoordinationBudget {
   private readonly pending = new Map<TicketState, Owner>();
   private readonly pins = new Map<string, Pin>();
   private readonly leases = new Set<Lease>();
+  private readonly attempts: Attempts = { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 };
 
   constructor(
     private readonly sessions: Port,
@@ -224,10 +250,7 @@ export class CoordinationBudget {
     const machine = machinePrincipal(accountId, principalId);
     if (typeof credentialId !== "string" || credentialId.length === 0) throw new TypeError("Coordination budget requires a credential ID.");
     if (typeof onRevoked !== "function") throw new TypeError("Coordination budget requires a revocation signal.");
-    const now = this.time();
-    const rate = this.limiter.take(accountId, now);
-    if (!rate.allowed) return refused("rate", rate.retryAfterSeconds);
-    const decision = this.decide("mcp", owner, this.admit(now), null);
+    const decision = this.attempt(accountId, owner);
     if (!decision.allowed) return decision;
     const lease: Lease = { owner, principalId: machine, credentialId, onRevoked, signaled: false };
     this.leases.add(lease);
@@ -247,14 +270,72 @@ export class CoordinationBudget {
     if (state.initialized) throw new Error("Coordination ticket was already initialized.");
     const owner = accountOwner(accountId);
     state.initialized = true;
-    const now = this.time();
-    const rate = this.limiter.take(accountId, now);
-    if (!rate.allowed) return refused("rate", rate.retryAfterSeconds);
-    const decision = this.decide("mcp", owner, this.admit(now), null);
+    const decision = this.attempt(accountId, owner);
     if (decision.allowed) {
       state.reserved = owner;
       this.pending.set(state, owner);
     }
+    return decision;
+  }
+
+  /**
+   * The bounded observation of the MCP pool at one clock reading. Read only:
+   * one `inventory` read and the budget's own state; it asks no revocation
+   * callback, deletes and signals nothing and charges no limiter. The caller
+   * holds the core database admission, as for any inventory read. Throws
+   * {@link CoordinationBudgetDiagnosticsUnavailable} when the clock or the
+   * inventory cannot be read.
+   */
+  diagnostics(): McpCoordinationDiagnostics {
+    const limits = COORDINATION_BUDGET_LIMITS.mcp;
+    const rate = this.limiter.limits();
+    const tracked = this.limiter.diagnostics();
+    try {
+      const now = this.time();
+      const live = this.sessions.inventory(now);
+      const held: Record<Holder, number> = { live: 0, draining: 0, pending: 0, legacy: 0 };
+      const owners = new Map<Owner, number>();
+      let slots = 0, largestOwnerSlots = 0, unused = 0, oldestUnusedMs = -1;
+      this.occupancy("mcp", live, null, (owner, holder, row) => {
+        slots += 1;
+        held[holder] += 1;
+        const mine = (owners.get(owner) ?? 0) + 1;
+        owners.set(owner, mine);
+        largestOwnerSlots = Math.max(largestOwnerSlots, mine);
+        if (row === null || row.firstUsedAt !== null) return;
+        if (!Number.isSafeInteger(row.createdAt)) throw new TypeError("Coordination budget requires a session row.");
+        unused += 1;
+        oldestUnusedMs = Math.max(oldestUnusedMs, now - row.createdAt, 0);
+      });
+      return {
+        observedAt: new Date(now).toISOString(),
+        slots, limit: limits.global, ownerLimit: limits.owner, largestOwnerSlots,
+        legacy: held.legacy, pending: held.pending, live: held.live, unused, draining: held.draining,
+        oldestUnusedSeconds: oldestUnusedMs < 0 ? null : Math.floor(oldestUnusedMs / 1000),
+        firstUseSeconds: COORDINATION_BUDGET_FIRST_USE_SECONDS,
+        limiter: {
+          trackedOwners: tracked.trackedOwners, maxOwners: tracked.maxOwners,
+          ownerBurst: rate.owner.burst, ownerRefillMs: rate.owner.refillMs,
+          globalBurst: rate.global.burst, globalRefillMs: rate.global.refillMs,
+        },
+        attempts: { ...this.attempts },
+      };
+    } catch {
+      throw new CoordinationBudgetDiagnosticsUnavailable();
+    }
+  }
+
+  /**
+   * One initial MCP admission decision (legacy or a ticket's initialize):
+   * rate limit, then the shared pool. A decision increments exactly one
+   * attempt counter; an admission that throws records none.
+   */
+  private attempt(accountId: string | null, owner: Owner): CoordinationBudgetDecision {
+    const now = this.time();
+    const rate = this.limiter.take(accountId, now);
+    const decision = rate.allowed ? this.decide("mcp", owner, this.admit(now), null) : refused("rate", rate.retryAfterSeconds);
+    const outcome = decision.allowed ? "admitted" : OUTCOME[decision.scope];
+    if (this.attempts[outcome] < Number.MAX_SAFE_INTEGER) this.attempts[outcome] += 1;
     return decision;
   }
 
@@ -348,23 +429,32 @@ export class CoordinationBudget {
 
   private decide(pool: Pool, owner: Owner, live: readonly Row[], exclude: TicketState | null): CoordinationBudgetDecision {
     let global = 0, mine = 0;
-    const count = (holder: Owner) => { global += 1; if (holder === owner) mine += 1; };
+    this.occupancy(pool, live, exclude, heldBy => { global += 1; if (heldBy === owner) mine += 1; });
+    const limits = COORDINATION_BUDGET_LIMITS[pool];
+    if (global >= limits.global) return refused("global");
+    if (mine >= limits.owner) return refused("credential");
+    return { allowed: true };
+  }
+
+  /**
+   * Every slot of `pool` once, for admission and diagnostics alike: each
+   * live row of the pool, each pin of a row not among them (deduplicated by
+   * ID), and for the MCP pool each pending reservation but `exclude`'s and
+   * each legacy lease. `row` is the live row, or null for any other holder.
+   */
+  private occupancy(pool: Pool, live: readonly Row[], exclude: TicketState | null, count: (owner: Owner, holder: Holder, row: Row | null) => void): void {
     const counted = new Set<string>();
     for (const row of live) {
       const held = identity(row);
       if (held.pool !== pool) continue;
       counted.add(held.id);
-      count(held.owner);
+      count(held.owner, "live", row);
     }
-    for (const [id, pin] of this.pins) if (pin.pool === pool && !counted.has(id)) count(pin.owner);
+    for (const [id, pin] of this.pins) if (pin.pool === pool && !counted.has(id)) count(pin.owner, "draining", null);
     if (pool === "mcp") {
-      for (const [state, holder] of this.pending) if (state !== exclude) count(holder);
-      for (const lease of this.leases) count(lease.owner);
+      for (const [state, holder] of this.pending) if (state !== exclude) count(holder, "pending", null);
+      for (const lease of this.leases) count(lease.owner, "legacy", null);
     }
-    const limits = COORDINATION_BUDGET_LIMITS[pool];
-    if (global >= limits.global) return refused("global");
-    if (mine >= limits.owner) return refused("credential");
-    return { allowed: true };
   }
 
   private time(): number {

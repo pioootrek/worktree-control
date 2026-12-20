@@ -61,6 +61,8 @@ interface McpSession {
   pendingCalls: Map<ServerResponse, unknown>;
   /** The shared budget found this session's credential permanently revoked. */
   revoked: boolean;
+  /** The initialize's HTTP response until that initialize returns; destroyed, its client left before learning the session ID. */
+  initializeResponse: ServerResponse | null;
 }
 
 /**
@@ -100,6 +102,9 @@ type InitializeAdmission =
   | { kind: "shared-refused"; scope: "global" | "credential" | "rate"; retryAfterSeconds: number }
   | { kind: "refused"; scope: "global" | "credential"; limit: number }
   | { kind: "created"; session: McpSession; revokedEarly: boolean };
+
+/** What an initialize admitted: its governed slot, its session once constructed, and the settle of the initialize's own work hold. */
+interface InitializeHolds { governed?: GovernedMcpSession; session?: McpSession; settle?: () => void }
 
 /** An immutable copy of a verified authentication; the session keeps this, never the resolver's object. */
 function frozenAuthentication(authentication: ControllerAuthentication): ControllerAuthentication {
@@ -236,9 +241,21 @@ export class McpRuntime {
    * object exists before both budgets admit. From then on the governor's slot
    * owns the shared lease and releases both together, once, after the closed
    * session's last call and response settle, including after a failed
-   * construction, connection or first dispatch.
+   * construction, connection or first dispatch. The admitted initialize holds
+   * that release until its own work returns and its HTTP response finishes or
+   * closes, whenever policy or shutdown closes the session meanwhile.
    */
   private async initialize(request: IncomingMessage, response: ServerResponse, authenticate: McpRequestAuthentication, body: unknown): Promise<void> {
+    const built: InitializeHolds = {};
+    try {
+      await this.admitInitialize(request, response, authenticate, body, built);
+    } finally {
+      if (built.session) built.session.initializeResponse = null;
+      built.settle?.();
+    }
+  }
+
+  private async admitInitialize(request: IncomingMessage, response: ServerResponse, authenticate: McpRequestAuthentication, body: unknown, built: InitializeHolds): Promise<void> {
     const id = (body as { id?: string | number }).id ?? null;
     // The budget signals revocation only at a later admission; the holder lets that signal find this session.
     const target: { session: McpSession | null; revokedEarly: boolean } = { session: null, revokedEarly: false };
@@ -246,7 +263,6 @@ export class McpRuntime {
       if (target.session) this.revoke(target.session);
       else target.revokedEarly = true;
     };
-    const built: { governed?: GovernedMcpSession; session?: McpSession } = {};
     let admission: InitializeAdmission;
     try {
       admission = await admissionOf(this.service).run((): InitializeAdmission => {
@@ -261,6 +277,10 @@ export class McpRuntime {
           return { kind: "refused", scope: governed.scope, limit: governed.limit };
         }
         built.governed = governed.session;
+        // The initialize's own work and its HTTP response hold the admission
+        // until both settle; the caller settles the work hold when it returns.
+        built.settle = governed.session.hold();
+        this.holdUntilSettled(governed.session, response);
         // Registration reads current diagnostic permissions. Keep this bounded
         // construction inside the same SQLite admission as other identity reads.
         const session = this.createSession(authentication, governed.session);
@@ -278,15 +298,18 @@ export class McpRuntime {
     if (admission.kind === "shared-refused") return this.refuseShared(response, admission, id);
     if (admission.kind === "refused") return this.refuseGoverned(response, admission, id);
     const session = admission.session;
+    session.initializeResponse = response;
     if (admission.revokedEarly) this.revoke(session);
     try {
-      if (!session.closing) {
+      if (!session.closing && !response.destroyed) {
         await session.server.connect(session.transport);
         this.observeMessages(session);
       }
-      if (session.closing) {
-        // Revoked or closed by policy before the initialize was dispatched: it never is.
-        await this.abandonInitialize(session, session.closeReason);
+      if (session.closing || response.destroyed) {
+        // Revoked or closed by policy, or left by its client, before the
+        // initialize was dispatched: it never is, and nothing can route to it.
+        await this.abandonInitialize(session, "transport-close");
+        if (response.destroyed) return;
         if (session.revoked) return unauthenticated(response);
         response.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
         response.end(JSON.stringify({
@@ -307,6 +330,17 @@ export class McpRuntime {
       await this.abandonInitialize(session, "initialization-failed");
       throw error;
     }
+  }
+
+  /** Holds the admission until this response finishes or closes, including a response that closed before this call. */
+  private holdUntilSettled(governed: GovernedMcpSession, response: ServerResponse): void {
+    const settle = governed.hold();
+    const settled = () => {
+      response.off("finish", settled); response.off("close", settled);
+      settle();
+    };
+    response.once("finish", settled); response.once("close", settled);
+    if (response.destroyed) settled();
   }
 
   /** Closes a session whose initialize did not complete; its admission is released when its responses settle. */
@@ -486,6 +520,9 @@ export class McpRuntime {
     const diagnostics = this.diagnostics;
     response.writeHead = observeHead;
     response.once("finish", end); response.once("close", end);
+    // A response whose client left while the request awaited admission has
+    // already emitted close; settle its handle now rather than never.
+    if (response.destroyed) end();
     await session.transport.handleRequest(request, response, body);
   }
 
@@ -515,6 +552,7 @@ export class McpRuntime {
         closeAnnounced: false,
         pendingCalls: new Map(),
         revoked: false,
+        initializeResponse: null,
       };
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: randomUUID,
@@ -523,7 +561,12 @@ export class McpRuntime {
         onsessioninitialized: (sessionId) => {
           session.owner = `agent:mcp:${sessionId}`;
           this.initializing.delete(session);
-          // Revoked or closed while this initialize was dispatched: never routed, never resurrected.
+          // The client left before this response could deliver the session ID: nothing can route to it.
+          if (!session.closing && session.initializeResponse?.destroyed) {
+            session.closing = true;
+            session.closeReason = "transport-close";
+          }
+          // Revoked, closed or left while this initialize was dispatched: never routed, never resurrected.
           if (session.closing) return;
           this.sessions.set(sessionId, session);
           this.diagnostics.initialize(session.observation);
