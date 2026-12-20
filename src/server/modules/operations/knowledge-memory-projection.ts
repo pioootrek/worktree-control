@@ -369,8 +369,11 @@ const QUOTE_ESCAPED = new Set("\\`*_{}[]()#+.!|~-");
 /**
  * A quoted line exactly as the export's `quote` writes it: `> `, then text in
  * which every markup character is backslash-escaped and every `&`, `<` and `>`
- * is an entity. Such a line holds no link, HTML or autolink delimiter. A loop,
- * not a regular expression, because a line may be 256 KiB long.
+ * is an entity. Such a line holds no Markdown link or reference, HTML tag or
+ * `<…>` autolink. A renderer with extended autolinks may still link a bare
+ * `http(s)://` or `www.` address in the prose; that is an address the user
+ * wrote, never a relative in-app link. A loop, not a regular expression,
+ * because a line may be 256 KiB long.
  */
 function quotedLine(line: string): boolean {
   if (!line.startsWith("> ")) return false;
@@ -397,13 +400,40 @@ function markdownIdValid(spelled: string): boolean {
   return id.length >= 1 && id.length <= 160 && knowledgeMarkdownId(id) === spelled;
 }
 
+/** The generated ID line of a current memory; the spelled ID has no `;`. */
+const ID_LINE = /^ID: ([^;]+); revision: [1-9]\d{0,15}; truncated: (?:true|false)$/;
+
+/** One line of text as the export's `quote` writes it, for text without a line break. */
+const QUOTE_ENTITIES: Readonly<Record<string, string>> = Object.freeze({ "&": "&amp;", "<": "&lt;", ">": "&gt;" });
+const quoteLine = (text: string) => `> ${[...text].map(char => (QUOTE_ESCAPED.has(char) ? `\\${char}` : QUOTE_ENTITIES[char] ?? char)).join("")}`;
+
+/**
+ * Whether `displayed`, the line the export writes just before a memory link,
+ * shows the ID `spelled` (the `knowledgeMarkdownId` spelling of the linked ID).
+ * A current memory's line is its `ID:` line. A superseded memory's line is
+ * its generated status line, quoted: its fixed prefix with that ID is
+ * compared, and its timestamp is never read. Only the position binds the
+ * line to the link, so quoted prose elsewhere is never read as an ID.
+ */
+function displayedIdMatches(superseded: boolean, displayed: string, spelled: string): boolean {
+  if (!superseded) return ID_LINE.exec(displayed)?.[1] === spelled;
+  const head = quoteLine(`Status: superseded; ID: ${spelled}; revision: `);
+  if (!displayed.startsWith(head)) return false;
+  const rest = displayed.slice(head.length);
+  return /^[1-9]\d{0,15}; superseded at: /.test(rest)
+    && (rest.endsWith("; excerpt truncated: true") || rest.endsWith("; excerpt truncated: false"));
+}
+
 /**
  * A generated memory link line of the body, `[label](target)`, whose target
  * is exactly the `knowledgeMarkdownLinkTarget` spelling of a link to a memory
  * of `project`: the record decodes to an ID of at most 160 code units, and no
- * other spelling of that link is accepted. The task link is part of the header.
+ * other spelling of that link is accepted. `displayed`, the preceding
+ * non-empty line, must show that same ID, so a link cannot point at another
+ * valid record (an ID with a literal `%28`, say) than the one listed. The
+ * task link is part of the header.
  */
-function linkLineValid(line: string, project: ProjectId): boolean {
+function linkLineValid(line: string, displayed: string, project: ProjectId): boolean {
   const label = /^\[(Open memory|Open superseded memory)\]\(/.exec(line);
   if (label === null || !line.endsWith(")")) return false;
   const target = line.slice(label[0].length, -1);
@@ -411,15 +441,17 @@ function linkLineValid(line: string, project: ProjectId): boolean {
   const prefix = knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "memory", id: "", revision: 1 }));
   if (!target.startsWith(prefix)) return false;
   const id = decodeURIComponent(target.slice(prefix.length));
-  return id.length >= 1 && id.length <= 160 && target === knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "memory", id, revision: 1 }));
+  if (id.length < 1 || id.length > 160 || target !== knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "memory", id, revision: 1 }))) return false;
+  return displayedIdMatches(label[1] === "Open superseded memory", displayed, knowledgeMarkdownId(id));
 }
 
 /**
  * The fixed header of a Markdown export, then every line of its body: empty,
  * quoted user text, a generated memory link into `project`, or one of the
  * fixed generated lines. Record IDs on those lines use the shared spelling,
- * so an imported ID cannot add a line, markup or link. A raw
- * `&knowledgeProject=` is checked across the whole content as well.
+ * so an imported ID cannot add a line, markup or link, and each memory link
+ * names the ID of the line before it. A raw `&knowledgeProject=` is checked
+ * across the whole content as well.
  */
 function checkMarkdown(content: string, result: { generatedAt: string; projectId: string; taskId: string; fingerprint: string; nextOffset: number | null }, project: ProjectId): void {
   const taskLink = knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "task", id: result.taskId, revision: 1 }));
@@ -438,13 +470,18 @@ function checkMarkdown(content: string, result: { generatedAt: string; projectId
   const scopeHead = `\n\nFingerprint: ${result.fingerprint}\n\nNext offset: ${result.nextOffset ?? "none"}\n\n## Scope\n\n`;
   ensure(rest.startsWith(scopeHead));
   const limits = `Limits: depth ${KNOWLEDGE_HISTORY_MAX_DEPTH}; predecessors ${KNOWLEDGE_HISTORY_MAX_ITEMS}; bytes ${KNOWLEDGE_HISTORY_MAX_BYTES} per page`;
+  // The export separates lines with blank ones: the line a link follows is the last non-empty one.
+  let previous = "";
   for (const line of rest.slice(scopeHead.length).split(/\r\n|\r|\n/)) {
-    if (line === "" || line === limits || quotedLine(line)) continue;
+    if (line === "") continue;
+    const displayed = previous;
+    previous = line;
+    if (line === limits || quotedLine(line)) continue;
     if (/^## (?:Decisions|Proposals|Open questions|Evidence|Superseded history \(not current decisions or proposals\))$/.test(line)) continue;
     if (/^(?:Scope truncated|History truncated \(including omitted chains\)): (?:true|false)$/.test(line)) continue;
-    const idLine = /^ID: ([^;]+); revision: [1-9]\d{0,15}; truncated: (?:true|false)$/.exec(line);
+    const idLine = ID_LINE.exec(line);
     if (idLine !== null) { ensure(markdownIdValid(idLine[1]!)); continue; }
-    ensure(linkLineValid(line, project));
+    ensure(linkLineValid(line, displayed, project));
   }
   const marker = "&knowledgeProject=";
   const own = `${marker}${knowledgeMarkdownLinkTarget(encodeURIComponent(project))}&`;
