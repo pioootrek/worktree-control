@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
-import type { Translate } from "@/i18n/messages";
-import type { McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
+import type { Locale, Translate } from "@/i18n/messages";
+import type { McpCoordinationDiagnostics, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { bytes } from "@/features/storage/resource-summary";
 import { qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpDiagnosticsRead, type SessionSort } from "./session-summary";
 
@@ -18,10 +18,64 @@ function stateLabel(session: McpSessionDiagnostics, t: Translate) {
 function renewalLabel(value: string, t: Translate) {
   return value === "renewing" ? t("mcpSessions.renewing") : value === "stopped-idle" ? t("mcpSessions.stopped-idle") : t("mcpSessions.none");
 }
+/**
+ * The shared `/mcp` + `/mcp/operations` budget. Absent (older controller) and
+ * null (unreadable) are both unknown, never zero. Places below a limit are
+ * shown as occupancy only; admission can still refuse.
+ */
+function SharedCapacity({ coordination, now, t, locale, date }: { coordination: McpCoordinationDiagnostics | null | undefined; now: number; t: Translate; locale: Locale; date: (at: string) => string }) {
+  const headingId = useId();
+  const count = (value: number) => value.toLocaleString(locale);
+  const ratio = (value: number, limit: number) => `${count(value)} / ${count(limit)}`;
+  const heading = <h3 id={headingId} className="text-sm font-semibold">{t("mcpSessions.shared.title")}</h3>;
+  if (!coordination) return <section data-mcp-coordination={coordination === null ? "unavailable" : "absent"} aria-labelledby={headingId} className="space-y-1">
+    {heading}<p className="text-sm">{t(coordination === null ? "mcpSessions.shared.unavailable" : "mcpSessions.shared.notReported")}</p>
+  </section>;
+  const c = coordination;
+  const refill = (ms: number) => (ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 });
+  const oldest = c.oldestUnusedSeconds !== null ? t("mcpSessions.shared.oldest", { age: count(c.oldestUnusedSeconds), deadline: count(c.firstUseSeconds) })
+    : c.unused === 0 ? t("mcpSessions.shared.oldestNone") : t("mcpSessions.shared.oldestUnknown");
+  const row = (label: string, value: string, note?: string) => <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3"><dt className="min-w-0">{label}</dt><dd className="font-mono">{value}</dd>{note ? <dd className="w-full text-xs text-muted-foreground">{note}</dd> : null}</div>;
+  return <section data-mcp-coordination="reported" aria-labelledby={headingId} className="space-y-3">
+    <div>{heading}<p className="text-xs text-muted-foreground">{t("mcpSessions.shared.scope", { at: date(c.observedAt), seconds: Math.floor(Math.max(0, now - Date.parse(c.observedAt)) / 1000) })}</p></div>
+    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+      <div data-shared-reading="slots" className="min-w-0"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.slots")}</dt><dd className="font-mono text-lg">{ratio(c.slots, c.limit)}</dd></div>
+      <div data-shared-reading="owner" className="min-w-0"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.owner")}</dt><dd className="font-mono text-lg">{ratio(c.largestOwnerSlots, c.ownerLimit)}</dd></div>
+      <div data-shared-reading="unused" className="col-span-2 min-w-0 sm:col-span-1"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.unused")}</dt><dd><span className="font-mono text-lg">{count(c.unused)}</span><p className="text-xs text-muted-foreground">{oldest}</p></dd></div>
+    </dl>
+    <p className="max-w-3xl text-xs text-muted-foreground">{t("mcpSessions.shared.caveat")}</p>
+    <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.shared.breakdown")}</summary>
+      <dl className="mt-2 max-w-md space-y-1 text-sm">
+        {row(t("mcpSessions.shared.legacy"), count(c.legacy))}
+        {row(t("mcpSessions.shared.pending"), count(c.pending))}
+        {row(t("mcpSessions.shared.live"), count(c.live), t("mcpSessions.shared.liveUnused", { count: count(c.unused) }))}
+        {row(t("mcpSessions.shared.draining"), count(c.draining))}
+        {row(t("mcpSessions.shared.total"), ratio(c.slots, c.limit))}
+      </dl>
+      <p className="mt-2 max-w-3xl text-xs text-muted-foreground">{t("mcpSessions.shared.breakdownHint")}</p>
+    </details>
+    <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.shared.admissions")}</summary>
+      <div className="mt-2 grid gap-4 text-sm md:grid-cols-2">
+        <div className="min-w-0 space-y-1"><h4 className="font-medium">{t("mcpSessions.shared.decisions")}</h4><dl className="max-w-md space-y-1">
+          {row(t("mcpSessions.shared.admitted"), count(c.attempts.admitted))}
+          {row(t("mcpSessions.shared.rateRefused"), count(c.attempts.rateRefused))}
+          {row(t("mcpSessions.shared.ownerRefused"), count(c.attempts.ownerRefused))}
+          {row(t("mcpSessions.shared.globalRefused"), count(c.attempts.globalRefused))}
+        </dl><p className="text-xs text-muted-foreground">{t("mcpSessions.shared.decisionsHint")}</p></div>
+        <div className="min-w-0 space-y-1"><h4 className="font-medium">{t("mcpSessions.shared.limiter")}</h4><dl className="max-w-md space-y-1">
+          {row(t("mcpSessions.shared.ownerBurst"), t("mcpSessions.shared.burst", { count: count(c.limiter.ownerBurst), seconds: refill(c.limiter.ownerRefillMs) }))}
+          {row(t("mcpSessions.shared.globalBurst"), t("mcpSessions.shared.burst", { count: count(c.limiter.globalBurst), seconds: refill(c.limiter.globalRefillMs) }))}
+          {row(t("mcpSessions.shared.trackedOwners"), ratio(c.limiter.trackedOwners, c.limiter.maxOwners))}
+        </dl><p className="text-xs text-muted-foreground">{t("mcpSessions.shared.limiterHint")}</p></div>
+      </div>
+    </details>
+  </section>;
+}
 export function McpSessionsPanel({ read, refresh }: { read: McpDiagnosticsRead; refresh: () => void }) {
   const { t, locale } = useI18n();
   const [tick, setTick] = useState(() => Date.now());
   const [sort, setSort] = useState<SessionSort>({ field: "claims", descending: true });
+  const legacyHeadingId = useId();
   useEffect(() => {
     const interval = window.setInterval(() => setTick(Date.now()), 1000);
     return () => window.clearInterval(interval);
@@ -45,12 +99,14 @@ export function McpSessionsPanel({ read, refresh }: { read: McpDiagnosticsRead; 
     {read.body?.status === "disabled" ? <p>{t("mcpSessions.disabled")}</p> : null}
     {snapshot ? <>
       <p className="text-xs text-muted-foreground">{t("mcpSessions.observed", { at: date(snapshot.observedAt), seconds: Math.floor(elapsed / 1000) })}</p>
+      <SharedCapacity coordination={snapshot.coordination} now={now} t={t} locale={locale} date={date} />
+      <section data-mcp-legacy aria-labelledby={legacyHeadingId} className="space-y-3"><div><h3 id={legacyHeadingId} className="text-sm font-semibold">{t("mcpSessions.legacy.title")}</h3><p className="text-xs text-muted-foreground">{t("mcpSessions.legacy.scope")}</p></div>
       <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">{([
         ["admission", `${snapshot.admission.admittedSessions} / ${snapshot.admission.limit}`], ["logical", snapshot.logicalSessions],
         ["initializing", snapshot.initializingSessions], ["draining", snapshot.drainingSessions], ["connections", snapshot.connections],
         ["claims", snapshot.claims], ["renewalTimers", snapshot.renewalTimers], ["refusals", snapshot.closeReasons["admission-refused"]],
       ] as const).map(([key, value]) => <div key={key}><dt className="text-xs text-muted-foreground">{t(`mcpSessions.${key}`)}</dt><dd className="font-mono text-lg">{value}</dd></div>)}</dl>
-      <p className="text-xs text-muted-foreground">{t("mcpSessions.claimScope")}</p>
+      <p className="text-xs text-muted-foreground">{t("mcpSessions.claimScope")}</p></section>
       <div className="space-y-2"><h3 className="text-sm font-semibold">{t("mcpSessions.controller")}</h3><p className="font-mono text-sm">RSS {bytes(snapshot.controllerProcess.rssBytes)} · CPU {snapshot.controllerProcess.cpuPercent === null ? t("mcpSessions.unknown") : `${snapshot.controllerProcess.cpuPercent.toLocaleString(locale, { maximumFractionDigits: 1 })}%`}</p><p className="text-xs text-muted-foreground">{t("mcpSessions.sample", { at: date(snapshot.controllerProcess.sampledAt), seconds: Math.floor((snapshot.processSampleAgeMs + elapsed) / 1000), interval: snapshot.processSampleIntervalMs / 1000 })}</p><p className="text-xs text-muted-foreground">{t("mcpSessions.processScope")}</p></div>
       <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.policy")}</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2"><div><dt>{t("mcpSessions.perCredential")}</dt><dd className="font-mono">{snapshot.admission.perCredentialLimit}</dd></div>{Object.entries(snapshot.policy).map(([key, value]) => <div key={key}><dt>{t(`mcpSessions.${key as keyof typeof snapshot.policy}`)}</dt><dd className="font-mono">{seconds(value * 1000)}</dd></div>)}</dl></details>
       <p className="text-sm">{t("mcpSessions.coverage", { shown: rows.length, omitted: snapshot.omittedSessions })}</p>

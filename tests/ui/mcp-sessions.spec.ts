@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
-import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
+import { mcpCoordinationFixture, mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
 import { translate } from "../../src/i18n/messages";
 
@@ -284,3 +284,125 @@ for (const width of [320, 1440]) {
     expect(errors).toEqual([]);
   });
 }
+
+async function openSessions(page: Page, width: number) {
+  if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
+  const panel = page.locator("[data-mcp-sessions]");
+  return { panel, shared: panel.locator("[data-mcp-coordination]"), legacy: panel.locator("[data-mcp-legacy]") };
+}
+/** The first value of the term whose text is exactly `label` within `scope`. */
+const term = (scope: Locator, label: string) => scope.locator("dl > div").filter({ has: scope.page().getByText(label, { exact: true }) }).locator("dd").first();
+
+for (const width of [320, 390, 1366, 1440]) {
+  test(`shared MCP capacity stays distinct from legacy /mcp counts at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const { requests, errors } = await mountDashboard(page);
+    await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
+    const { panel, shared, legacy } = await openSessions(page, width);
+    await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
+    await expect(shared.getByRole("heading", { name: "Shared MCP capacity", exact: true })).toBeVisible();
+    await expect(shared.locator('[data-shared-reading="slots"]')).toContainText("14 / 64");
+    await expect(shared.locator('[data-shared-reading="owner"]')).toContainText("9 / 32");
+    await expect(shared.locator('[data-shared-reading="unused"] dd')).toContainText("2");
+    await expect(shared.locator('[data-shared-reading="unused"]')).toContainText("Oldest waiting 45 s; first use due within 120 s");
+    await expect(shared).toContainText("Free places do not guarantee admission");
+    await expect(shared).not.toContainText("128");
+    await expect(shared).not.toContainText("Unknown");
+    await expect(legacy.getByRole("heading", { name: "Legacy /mcp sessions", exact: true })).toBeVisible();
+    await expect(legacy).toContainText("5 / 128");
+    await expect(legacy).not.toContainText("14 / 64");
+    // The breakdown and admission details are progressive disclosure.
+    const pending = shared.getByText("Pending initializations", { exact: true });
+    await expect(pending).toBeHidden();
+    await shared.getByText("Place breakdown", { exact: true }).click();
+    await expect(pending).toBeVisible();
+    for (const [label, value] of [["Legacy /mcp", "5"], ["Pending initializations", "1"], ["Live /mcp/operations sessions", "7"], ["Draining", "1"], ["Total / limit", "14 / 64"]] as const) {
+      await expect(term(shared, label)).toHaveText(value);
+    }
+    await expect(shared).toContainText("Of these awaiting first use: 2");
+    await shared.getByText("Admission decisions and rate limit", { exact: true }).click();
+    for (const [label, value] of [
+      ["Admitted by the budget", "23"], ["Refused: initialize rate", "2"], ["Refused: owner limit", "1"], ["Refused: pool full", "0"],
+      ["Per owner", "burst 8 · +1 every 10 s"], ["Global", "burst 16 · +1 every 5 s"], ["Tracked owner buckets / limit", "3 / 256"],
+    ] as const) await expect(term(shared, label)).toHaveText(value);
+    await expect(term(shared, "Refused: pool full")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: test.info().outputPath("mcp-shared-capacity.png"), fullPage: true, animations: "disabled" });
+    await selectLanguage(page);
+    await expect(shared.getByRole("heading", { name: translate("pl", "mcpSessions.shared.title"), exact: true })).toBeVisible();
+    await expect(legacy.getByRole("heading", { name: translate("pl", "mcpSessions.legacy.title"), exact: true })).toBeVisible();
+    await expect(shared.locator('[data-shared-reading="slots"]')).toContainText("14 / 64");
+    await expect(shared).toContainText(translate("pl", "mcpSessions.shared.caveat"));
+    await expect(term(shared, translate("pl", "mcpSessions.shared.ownerBurst"))).toHaveText(translate("pl", "mcpSessions.shared.burst", { count: 8, seconds: 10 }));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(requests).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("shared MCP capacity: absent and null stay unknown, zero is a reading, limits come from data, denial hides it", async ({ page }) => {
+  const { errors } = await mountDashboard(page);
+  let variant: "absent" | "null" | "zero" | "unknown-age" | "denied" = "absent";
+  await page.route("**/api/mcp/diagnostics", route => {
+    if (variant === "denied") return route.fulfill({ status: 403, json: { error: "Denied" } });
+    const body = mcpDiagnosticsFixture();
+    const mcp = body.mcp!;
+    if (variant === "absent") delete mcp.coordination;
+    else if (variant === "null") mcp.coordination = null;
+    else if (variant === "unknown-age") mcp.coordination = { ...mcpCoordinationFixture(mcp.observedAt), oldestUnusedSeconds: null };
+    else mcp.coordination = {
+      ...mcpCoordinationFixture(mcp.observedAt), slots: 0, limit: 40, ownerLimit: 10, largestOwnerSlots: 0,
+      legacy: 0, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 90,
+      limiter: { trackedOwners: 0, maxOwners: 100, ownerBurst: 4, ownerRefillMs: 2500, globalBurst: 6, globalRefillMs: 1500 },
+      attempts: { admitted: 0, rateRefused: 0, ownerRefused: 0, globalRefused: 0 },
+    };
+    return route.fulfill({ json: body });
+  });
+  const { panel, shared, legacy } = await openSessions(page, 1280);
+  const refresh = panel.getByRole("button", { name: "Refresh sessions", exact: true });
+  // An older controller: unknown, never a zero reading; the legacy view is unchanged.
+  await expect(shared).toHaveAttribute("data-mcp-coordination", "absent");
+  await expect(shared).toContainText("Unknown — this controller does not report the shared capacity.");
+  await expect(shared.locator("[data-shared-reading]")).toHaveCount(0);
+  await expect(shared).not.toContainText(/\d/);
+  await expect(legacy).toContainText("5 / 128");
+  await expect(panel.locator("tbody tr")).toHaveCount(4);
+  await expect(panel).toContainText("Cumulative closure and refusal counters");
+  variant = "null";
+  await refresh.click();
+  await expect(shared).toHaveAttribute("data-mcp-coordination", "unavailable");
+  await expect(shared).toContainText("Unknown — the shared capacity could not be read");
+  await expect(shared).not.toContainText(/\d/);
+  await expect(legacy).toContainText("5 / 128");
+  // A known zero with limits other than the defaults.
+  variant = "zero";
+  await refresh.click();
+  await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
+  await expect(shared.locator('[data-shared-reading="slots"]')).toContainText("0 / 40");
+  await expect(shared.locator('[data-shared-reading="owner"]')).toContainText("0 / 10");
+  await expect(shared.locator('[data-shared-reading="unused"]')).toContainText("None waiting");
+  await expect(shared).not.toContainText("Unknown");
+  await expect(shared).not.toContainText("64");
+  await shared.getByText("Place breakdown", { exact: true }).click();
+  await expect(term(shared, "Total / limit")).toHaveText("0 / 40");
+  await shared.getByText("Admission decisions and rate limit", { exact: true }).click();
+  await expect(term(shared, "Per owner")).toHaveText("burst 4 · +1 every 2.5 s");
+  await expect(term(shared, "Global")).toHaveText("burst 6 · +1 every 1.5 s");
+  await expect(term(shared, "Tracked owner buckets / limit")).toHaveText("0 / 100");
+  await expect(term(shared, "Refused: pool full")).toHaveText("0");
+  await expect(legacy).toContainText("5 / 128");
+  // Unused sessions whose age the controller did not report.
+  variant = "unknown-age";
+  await refresh.click();
+  await expect(shared.locator('[data-shared-reading="unused"]')).toContainText("Oldest age unknown");
+  await expect(shared.locator('[data-shared-reading="slots"]')).toContainText("14 / 64");
+  // Loss of authority clears both the shared and the legacy readings.
+  variant = "denied";
+  await refresh.click();
+  await expect(panel).toContainText("This view requires owner or installation authority");
+  await expect(shared).toHaveCount(0);
+  await expect(legacy).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
