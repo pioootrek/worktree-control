@@ -544,6 +544,12 @@ uses the provider cookie. In token mode it sends the installation token.
 In open mode it sends no credential. There is no separate Knowledge sign-in.
 The controller checks access to the content and decides each approval.
 
+After someone grants your first project role, select **Refresh** in
+Knowledge. The account dashboard checks your identity and lists the
+projects you can read. It selects the first project if you have none
+selected. If either check fails, the dashboard shows a read error.
+Try **Refresh** again when the controller is available.
+
 On the integration branch, the account dashboard hides attachment files
 and capacity until [D3-2c](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries).
 Project roles already control content access. Attachment requests still
