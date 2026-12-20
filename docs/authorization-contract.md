@@ -2319,6 +2319,13 @@ share the display time in `generatedAt`. Each phase still checks access,
 session deadlines and content again. A new request gets a new display time.
 The context fingerprint excludes that time.
 
+**Markdown context exports.** A displayed task or memory ID uses UTF-8
+percent encoding for characters that could change the structure of the
+document. Decode it once to recover the stored ID. The same rule covers
+supersession history. Generated links encode parentheses in record IDs
+so that a closing parenthesis cannot end a link early. The JSON export
+keeps the original IDs.
+
 ### Account administration (D3-1a)
 
 The four operations in `src/server/modules/operations/accounts.ts` share the
