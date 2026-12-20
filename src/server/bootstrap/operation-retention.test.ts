@@ -13,6 +13,7 @@ import { OPERATION_IDEMPOTENCY_LIMITS } from "@/server/infrastructure/sqlite/ope
 import { fingerprintKeyId, OperationRunner, SqliteIdempotencyStore, type IdempotencyStorePort } from "@/server/modules/operations";
 import type { EffectScope, MutationOperation } from "@/server/modules/operations/operation";
 import { createWorld } from "@/server/modules/operations/operations-fixture";
+import { checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_IDS } from "@/server/modules/operations/knowledge-expectations-fixture";
 import { onProject } from "@/server/modules/operations/requirements";
 import { fakeStart, input, key, projectA } from "@/server/modules/operations/runner-fixture";
 import { initializeOperationRetention, type OperationRetention } from "./operation-retention";
@@ -255,15 +256,19 @@ describe("composition", () => {
     requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, listeners: { unix: () => true } });
 
-  it("gives the store and key to the runner only, and keeps the registry at the twenty-one production operations", async () => {
+  it("gives the store and key to the runner only, and keeps the registry at the forty-seven production operations", async () => {
     const paths = installation();
     const { store, retention } = await start(paths, T0);
     const built = buildOperationsRuntime({ ...options(store), retention });
     if (!built.supported) throw new Error("expected supported mode");
-    expect([...built.registry.ids()].sort()).toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list",
+    // D3-2b: the 26 Knowledge content operations join knowledge.create_thread (independently declared fixture).
+    checkKnowledgeExpectations();
+    const expected = ["account.create", "account.disable", "account.enroll", "account.get", "account.list",
       "account.recover", "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke",
-      "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
-      "role.grant", "role.list", "role.revoke", "session.describe"]);
+      "coordination.close", "coordination.open", "coordination.renew", ...EXPECTED_KNOWLEDGE_IDS, "project.list", "project.status", "project.worktrees",
+      "role.grant", "role.list", "role.revoke", "session.describe"];
+    expect(expected).toHaveLength(47);
+    expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);
     const key = Buffer.from(retention!.fingerprintKey).toString("hex");

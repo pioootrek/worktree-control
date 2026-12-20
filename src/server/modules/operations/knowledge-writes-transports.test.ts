@@ -25,6 +25,7 @@ import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntim
 import { createOperationsMcp, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, withoutIdempotencyArgument } from "@/server/transports/operations-mcp";
 import type { OperationRetention } from "@/server/bootstrap/operation-retention";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type StoredMode } from "./knowledge-writes-fixture";
+import { EXPECTED_KNOWLEDGE_CONTENT_WRITES } from "./knowledge-expectations-fixture";
 import { NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { IdempotencyStore, MutationReleaseResult } from "./runner";
 
@@ -613,6 +614,12 @@ describe("knowledge.create_thread on MCP", () => {
     expect((await t.f.threads()).map(row => row.title)).toEqual(["Bare"]);
   });
 
+  /** Valid content fields of a memory write and a task state, as the shared contract's own samples. */
+  const MEMORY_FIELDS = { title: "Title", body: "Body", category: "note", tags: ["tag"], legacyId: null, sources: [{ kind: "thread", id: "th-1", revision: 1 }] };
+  const TASK_STATE = {
+    changeNote: "Recorded the review.", outcome: { known: false }, blockers: [], nextStep: { known: false }, ownerDecision: { state: "not_needed" },
+    delivery: { merge: { applies: false }, ci: { known: false }, review: { applies: false }, evidence: { known: false }, deploy: { applies: false } },
+  };
   it("no mounted mutation's parse accepts the reserved argument name", async () => {
     const t = await transports("open");
     if (!t.built.supported) throw new Error("unsupported");
@@ -626,9 +633,22 @@ describe("knowledge.create_thread on MCP", () => {
       "role.grant": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" },
       "role.revoke": { projectId: "project-a", accountId: "acc-1", role: "reader", expectedRevision: "0" },
       // D1c-2: the coordination lifecycle is registered on MCP for initialize, DELETE and renewal; exactly `{}` is its input.
-      "coordination.close": {}, "coordination.open": {}, "coordination.renew": {} };
+      "coordination.close": {}, "coordination.open": {}, "coordination.renew": {},
+      // D3-2b: the eleven Knowledge content writes, mounted beside knowledge.create_thread.
+      "knowledge.create_memory": { projectId: "project-a", ...MEMORY_FIELDS },
+      "knowledge.update_memory": { projectId: "project-a", memoryId: "m-1", expectedRevision: 1, ...MEMORY_FIELDS },
+      "knowledge.approve_memory": { projectId: "project-a", memoryId: "m-1", expectedRevision: 1 },
+      "knowledge.archive_memory": { projectId: "project-a", memoryId: "m-1", expectedRevision: 2 },
+      "knowledge.restore_memory": { projectId: "project-a", memoryId: "m-1", expectedRevision: 3 },
+      "knowledge.supersede_memory": { projectId: "project-a", memoryId: "m-1", expectedRevision: 1, replacementId: "m-2", replacementRevision: 4 },
+      "knowledge.create_reply": { projectId: "project-a", threadId: "th-1", body: "Body" },
+      "knowledge.create_task": { projectId: "project-a", title: "Title", description: "Description", priority: "next" },
+      "knowledge.task_from_thread": { projectId: "project-a", threadId: "th-1", title: "Title", description: "Description" },
+      "knowledge.update_task": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, title: "Title", description: "Description", priority: "now", status: "done" },
+      "knowledge.update_task_state": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, state: TASK_STATE, status: "in_progress" } };
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
-    for (const id of ["coordination.close", "coordination.open", "coordination.renew"]) expect(mutations, id).toContain(id);
+    for (const id of ["coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_CONTENT_WRITES]) expect(mutations, id).toContain(id);
+    expect(Object.keys(valid)).toHaveLength(25);
     expect(Object.keys(valid).sort()).toEqual(mutations);
     for (const id of mutations) {
       const operation = t.built.registry.get(id)!;

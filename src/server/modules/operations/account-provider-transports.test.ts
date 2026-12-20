@@ -18,6 +18,7 @@ import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { ACCOUNT_PROVIDER_OPERATION_IDS, isReleasedAccountProviderResult, type AccountProviderHooks, type AccountProviderPort } from "./index";
 import { OperationError } from "./errors";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
 
 /**
  * D3-1d on every authenticated transport: `account.enroll` and
@@ -51,9 +52,10 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
-const ORDINARY_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/** D3-2b: the Knowledge tools come from the independent fixture; knowledge_approve_memory is M† like the account and role tools. */
+const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
 const FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
+  "admin_role_grant", "admin_role_revoke", ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
 /** Distinctive values that no fixture holds, so any copy of them anywhere is a leak of this suite's input. */
 const PASSWORD = "Transport secret pass 0001";
 const NEW_PASSWORD = "  Transport recovery pass 0002  ";
@@ -249,8 +251,9 @@ function databaseBytes(f: KnowledgeFixture): string {
 }
 
 describe("provider account operations: routing and the MCP catalogue", () => {
-  it("declares one strict M† descriptor per operation, in the registry's order: 18 tools for full authority, 5 for everyone else", async () => {
+  it("declares one strict M† descriptor per operation, in the registry's order: 44 tools for full authority, 30 for everyone else", async () => {
     const w = await world("open");
+    expect(FULL_TOOLS).toHaveLength(44); expect(ORDINARY_TOOLS).toHaveLength(30);
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(ACCOUNT_PROVIDER_OPERATION_IDS.map(toolOf)).toEqual(PROVIDER_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);

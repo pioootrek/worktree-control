@@ -41,6 +41,10 @@ import { parseOperationsPath } from "@/server/transports/operations-path";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { createBoundaryDriver, assertCookieOrigin, assertCookieRequiredOrigin, assertCookieCapacity, assertCookieRelease, conform, ConformanceFailure, operationRoute, type BoundaryDriver, type Reply, type WireReply } from "./http-boundary-driver";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import {
+  checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_TOOLS, REMAINING_LEGACY_KNOWLEDGE_OPERATIONS,
+  RETIRED_LEGACY_KNOWLEDGE_OPERATIONS,
+} from "./knowledge-expectations-fixture";
 import { openStoreAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protected-security";
 
@@ -1883,12 +1887,26 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
+      // D3-2b, against the independent fixture: the Knowledge operations served on MCP and their tools.
+      checkKnowledgeExpectations();
+      expect(served.filter(id => id.startsWith("knowledge."))).toEqual(EXPECTED_KNOWLEDGE_IDS);
+      expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("knowledge.")).map(tool => tool.name)).toEqual(EXPECTED_KNOWLEDGE_TOOLS);
     }
     const calls = mint.mock.calls.length;
     const legacy = await f.client(true, mode === "legacy" ? "synthetic-mcp-secret" : mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
     const legacyTools = (await legacy.listTools()).tools.map(tool => tool.name);
-    // Legacy authentication is unchanged: the better-auth agent reaches its Knowledge tools, every other mode the installation runtime tools.
-    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_create_task" : "wait_for_status_change");
+    // Legacy authentication is unchanged: the better-auth agent reaches its remaining Knowledge tools, every other mode the installation runtime tools.
+    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_attachments" : "wait_for_status_change");
+    // D3-2b: /mcp keeps exactly the eight legacy Knowledge tools that D3-2c and D3-3 replace; the content tools, thread creation and
+    // the project reads left it with no alias. Their replacements are the /mcp/operations tools above and project_status/project_list.
+    const legacyKnowledge = legacyTools.filter(name => name.startsWith("knowledge_")).sort();
+    if (mode === "better-auth") expect(legacyKnowledge).toEqual(REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.map(name => `knowledge_${name}`).sort());
+    else for (const name of legacyKnowledge) expect(REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.map(each => `knowledge_${each}`), name).toContain(name);
+    for (const name of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.map(operation => `knowledge_${operation}`)) {
+      expect(legacyTools).not.toContain(name);
+      expect(await legacy.callTool({ name, arguments: { projectId: "project-a" } }), name)
+        .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
     // D3-1e: the identity and project reads left /mcp in every mode, with no alias; their replacements live on /mcp/operations only.
     for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) {
       expect(legacyTools).not.toContain(name);
@@ -1922,11 +1940,11 @@ describe("MCP listener boundary conformance", () => {
     const transport = client.transport as StreamableHTTPClientTransport, handle = transport.sessionId;
     expect(handle).toMatch(SESSION_SECRET);
     const sessionId = SESSION_SECRET.exec(handle!)![1];
-    // M†: account, provider account, token and role tools for the full-authority installation of open and token mode only.
+    // M†: account, provider account, token, role and approval tools for the full-authority installation of open and token mode only.
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]
+      ? [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
+      ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.

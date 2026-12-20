@@ -17,6 +17,7 @@ import type { VerifiedProviderSession } from "../authentication";
 import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { isReleasedTokenResult, TOKEN_OPERATION_IDS } from "./index";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { EXPECTED_KNOWLEDGE_AGENT_TOOLS } from "./knowledge-expectations-fixture";
 
 /**
  * D3-1c on every authenticated transport: `account.token_issue` and
@@ -45,7 +46,8 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
-const ORDINARY_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/** D3-2b: every Knowledge tool but the M† knowledge_approve_memory (independent fixture), the project reads and describe. */
+const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
 const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A valid token ID that carries hexadecimal letters, so its uppercase form is a different, invalid ID. */

@@ -16,6 +16,7 @@ import type { VerifiedProviderSession } from "../authentication";
 import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { isReleasedRoleResult, ROLE_OPERATION_IDS } from "./index";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { EXPECTED_KNOWLEDGE_AGENT_TOOLS } from "./knowledge-expectations-fixture";
 
 /**
  * D3-1b on every authenticated transport: `role.list`, `role.grant`,
@@ -45,7 +46,8 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-const ORDINARY_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/** D3-2b: every Knowledge tool but the M† knowledge_approve_memory (independent fixture), the project reads and describe. */
+const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
 const REVISION = /^(?:0|[0-9a-f]{32})$/;
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
