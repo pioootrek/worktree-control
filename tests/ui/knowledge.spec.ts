@@ -927,11 +927,13 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/dashboard")) dashboardReads++; });
   const f = await mountKnowledge(page, { withRuntimeProject: true });
   const events = () => page.evaluate(() => {
-    const value = (window as unknown as { fixtureEvents: { active: number; opened: number; lastKnowledgeToken: string } }).fixtureEvents;
-    return { active: value.active, opened: value.opened, token: value.lastKnowledgeToken };
+    const value = (window as unknown as { fixtureEvents: { active: number; opened: number; lastUrl: string; lastToken: string; lastKnowledgeToken: string } }).fixtureEvents;
+    return { active: value.active, opened: value.opened, url: value.lastUrl, token: value.lastToken, bearer: value.lastKnowledgeToken };
   });
+  // The stream carries the session's own credential in X-Worktree-Control-Token alone: no bearer, nothing in the URL.
+  const stream = (active: number, opened: number) => ({ active, opened, url: "/api/events", token: FIXTURE_INSTALLATION_TOKEN, bearer: "" });
   const describes = () => f.operations.filter(call => call.operation === "session.describe");
-  await expect.poll(events).toEqual({ active: 1, opened: 1, token: `Bearer ${FIXTURE_INSTALLATION_TOKEN}` });
+  await expect.poll(events).toEqual(stream(1, 1));
   expect(dashboardReads).toBe(1);
   // The shell and Knowledge each describe the session, with the installation bearer alone.
   expect(describes().length).toBeGreaterThanOrEqual(2);
@@ -941,14 +943,14 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
   // Switching sections reuses the subscription and the runtime snapshot.
-  await expect.poll(events).toEqual({ active: 1, opened: 1, token: `Bearer ${FIXTURE_INSTALLATION_TOKEN}` });
+  await expect.poll(events).toEqual(stream(1, 1));
   expect(dashboardReads).toBe(1);
   await signOut(page);
-  await expect.poll(events).toEqual({ active: 0, opened: 1, token: `Bearer ${FIXTURE_INSTALLATION_TOKEN}` });
+  await expect.poll(events).toEqual(stream(0, 1));
   expect(await page.evaluate(() => [sessionStorage.getItem("worktree-control-token"), sessionStorage.getItem("worktree-control-knowledge-token")])).toEqual([null, null]);
   await signIn(page);
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
-  await expect.poll(events).toEqual({ active: 1, opened: 2, token: `Bearer ${FIXTURE_INSTALLATION_TOKEN}` });
+  await expect.poll(events).toEqual(stream(1, 2));
   await expect.poll(() => dashboardReads).toBe(2);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   expect(f.errors).toEqual([]);
