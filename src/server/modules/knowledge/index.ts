@@ -14,3 +14,5 @@ export type { HubImportBatch, HubImportBatchStatus, HubImportAuthenticationMetho
 export { publishKnowledgeAttachment } from "./durable-attachments";
 export { assessTaskState, OWNER_CONSENT_METHODS, taskStateSources } from "./task-state-assessment";
 export type { TaskStateFacts } from "./task-state-assessment";
+export { runKnowledgeContent } from "./content";
+export type { KnowledgeContentScope } from "./content-scope";
