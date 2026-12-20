@@ -28,7 +28,12 @@ const INSTALLATION_PERMISSIONS = [
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
 const refusal = (category: string, status: number, reason: string, retry: string, effect: string | null = null) =>
   json(status, { error: { category, status, reason, retry, effect } });
-const stale = () => refusal("unauthenticated", 401, "invalid_coordination_session", "reauthenticate", "not_started");
+/**
+ * A stale-binding refusal as the controller releases it: a write or a lifecycle request reports the effect
+ * `not_started`, a read reports none (read errors have effect `null`, and the client refuses a read's refusal
+ * that carries one as malformed).
+ */
+const stale = (effect: "not_started" | null) => refusal("unauthenticated", 401, "invalid_coordination_session", "reauthenticate", effect);
 const lostLogin = (effect: string | null = null) => refusal("unauthenticated", 401, "invalid_credential", "reauthenticate", effect);
 
 const fullDescription = (mode: string) => ({
@@ -118,6 +123,10 @@ const sessionId = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-$
 const secretOf = (n: number) => `wcs_${sessionId(n)}_${n.toString(16).padStart(64, "0")}`;
 const EXPIRES = "2030-01-01T00:02:00.000Z";
 
+/** The operations-surface requests that release an effect with a refusal: lifecycle requests and Knowledge writes. */
+const mutates = (op: string) => op.startsWith("coordination.") || op === "knowledge.create_thread"
+  || (op.startsWith("knowledge.") && CONTENT_WRITES.includes(op.slice("knowledge.".length)));
+
 interface Call { path: string; op: string; headers: Headers; init: RequestInit; body: string }
 type Override = (call: Call) => Response | Promise<Response> | undefined;
 
@@ -154,7 +163,7 @@ class Server {
       this.sessions.set(secretOf(n), { id: sessionId(n), live: true });
       return json(200, { sessionId: sessionId(n), secret: secretOf(n), expiresAt: EXPIRES });
     }
-    if (presented !== null && !entry?.live) return stale();
+    if (presented !== null && !entry?.live) return stale(mutates(call.op) ? "not_started" : null);
     if (call.op === "session.describe") return json(200, this.mode === "account" ? humanDescription(this.account) : fullDescription(this.mode));
     if (call.op === "project.list") return json(200, { items: this.items, nextCursor: null });
     if (call.op === "project.status") return json(200, statusBody);
@@ -389,6 +398,17 @@ describe("knowledge client: tab coordination", () => {
     expect(server.presented()).toEqual([
       ["coordination.open", null], ["knowledge.task", secretOf(1)], ["knowledge.task", secretOf(1)], ["coordination.open", null], ["knowledge.task", secretOf(2)],
     ]);
+  });
+
+  it("never repeats a read whose stale refusal carries an effect: no controller releases one for a read", async () => {
+    const { server, client, token, lost } = await setup("token");
+    // Only the first binding is answered this way, so a repeat with a fresh binding would succeed.
+    server.overrides.push(call => call.op === "knowledge.task" && call.headers.get("coordination-session") === secretOf(1) ? stale("not_started") : undefined);
+    const error = await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }));
+    expect(error).toMatchObject({ status: 401, reason: "malformed_error", failure: { code: "invalid_credential" } });
+    expect(client.isKnowledgeSessionLoss(error)).toBe(true);
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.presented()).toEqual([["coordination.open", null], ["knowledge.task", secretOf(1)]]);
   });
 
   it("never reads or writes unbound in account scope when no binding can be opened", async () => {
