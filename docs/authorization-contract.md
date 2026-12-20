@@ -862,8 +862,11 @@ terminal `operation_not_found` for every method. The MCP port likewise refuses
 `/api/operations/...`. The `session_describe` tool returns the current
 authority. The adapter also uses this read internally for protocol metadata.
 The stateful `/mcp` endpoint still owns claims and queued tests. D3-1e
-moves identity and project reads off that endpoint. A request to
-`/mcp/operations` cannot extend a legacy session or renew a claim.
+moves identity and project reads off that endpoint. D3-2b moves Knowledge
+content, including thread creation, to the operations listener. The old
+Knowledge tools cover only attachment operations and project archive,
+restore and runtime linking. A request to `/mcp/operations` cannot extend
+a legacy session or renew a claim.
 
 Each POST owns a fresh SDK `Server` and
 `WebStandardStreamableHTTPServerTransport`, with `sessionIdGenerator: undefined`

@@ -481,7 +481,7 @@ again, including after Git discovery.
 
 The dashboard opens a coordination session for the tab when it first
 requests the project list. It sends the handle in `Coordination-Session`
-on the list, status and worktree requests. The handle is a secret and
+on the list, status, worktree and Knowledge content requests. The handle is a secret and
 works only alongside the original login or open-mode identity. Reloading
 can continue a session if the tab can establish exclusive use. A second
 tab starts its own session. The dashboard keeps the secret in tab storage
@@ -593,6 +593,11 @@ operations cannot replay a write from the old idempotency table. Pass
 an optional key as the HTTP `Idempotency-Key` header, the MCP
 `idempotencyKey` argument or the online CLI `--idempotency-key` option.
 Omit it from the JSON input for the API and CLI.
+
+If you reopened a draft after upgrading and the old dashboard lost the
+answer to a save, check the project history before saving again. The draft
+can still contain the original key, but the new operation would treat it
+as a fresh request.
 
 For a longer input, replace `--json` and its argument with `--input-file PATH`
 or `--input-file -` to read standard input. The content CLI uses the
