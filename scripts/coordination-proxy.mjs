@@ -634,14 +634,19 @@ async function trial() {
   };
   await poll(async () => {
     check(owned.controller.exitCode === null && owned.controller.signalCode === null, 'The synthetic controller exited before readiness.');
-    try { return (await api('/api/knowledge', { operation: 'projects', input: {} })).status === 200; } catch { return false; }
+    // D3-2b: the shared project read, unbound (no Coordination-Session), is the readiness probe; the legacy
+    // /api/knowledge route no longer serves `projects` or any content read.
+    try { const ready = await api('/api/operations/project.list', {}); return ready.status === 200 && Array.isArray(ready.value?.items); } catch { return false; }
   }, 30_000, 'The synthetic controller did not become ready.');
   const created = await api('/api/identity/admin', { action: 'create-knowledge-project', name: 'Coordination proxy fixture' });
   const projectId = created.value?.project?.id;
   check(created.status === 200 && typeof projectId === 'string', 'The synthetic Knowledge project was not created.');
   const titles = async () => {
-    const listed = await api('/api/knowledge', { operation: 'threads', input: { projectId, limit: 100 } });
-    check(listed.status === 200 && Array.isArray(listed.value?.items), 'The synthetic thread listing failed.');
+    // D3-2b: the effect count reads the shared `knowledge.threads` operation, unbound and as the installation, so it
+    // opens no coordination session and moves no limiter or attempt counter. One page holds every thread the trial
+    // can create; a further page would mean an uncounted effect.
+    const listed = await api('/api/operations/knowledge.threads', { projectId, limit: 100 });
+    check(listed.status === 200 && Array.isArray(listed.value?.items) && listed.value.nextOffset === null, 'The synthetic thread listing failed.');
     return listed.value.items.map(item => item.title);
   };
   const effects = list => Object.fromEntries(Object.entries(TITLES).map(([key, title]) => [key, list.filter(item => item === title).length]));
