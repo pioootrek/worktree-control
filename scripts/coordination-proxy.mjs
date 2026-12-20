@@ -11,6 +11,8 @@
 // reads while limited, recovery from a stale first use through a fresh proxy, a used session
 // called after more than 120 s of idle time, aggregate `mcp.coordination` diagnostics and per-process memory
 // (only the trial's own process, its controller and its proxies, each by verified start identity and parent).
+// After the stale write, the same expired binding sends one cancellation notification through the same proxy: it must
+// meet one HTTP 409 conflict, and its relay must see no resend, reinitialize or OAuth discovery until the final tally.
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -76,6 +78,13 @@ const ATTEMPT_KEYS = Object.freeze(['admitted', 'rateRefused', 'ownerRefused', '
 const COUNT_KEYS = Object.freeze(['slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'legacy', 'pending', 'live', 'unused', 'draining', 'firstUseSeconds']);
 const HANDLE_PATTERN = /wcs_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}/;
 const TOKEN_PATTERN = /wsi_[0-9a-f-]{36}_[0-9a-f]{64}/;
+/** D1c-3: the cancellation's request ID. Every request of the stale session uses a numeric ID, so this one is absent. */
+const SYNTHETIC_CANCEL_ID = 'coordination-proxy-absent-request';
+const NOTIFICATION_REASONS = Object.freeze(['invalid_coordination_session', 'coordination_session_not_live']);
+const MCP_PATH = '/mcp/operations';
+/** Public operations strings are snake-case enums; any other text is reported as `other`, never quoted. */
+const PUBLIC_TOKEN = /^[a-z][a-z0-9_]{0,79}$/;
+const publicToken = value => typeof value === 'string' ? (PUBLIC_TOKEN.test(value) ? value : 'other') : null;
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'host', 'content-length']);
 
 const t0 = performance.now();
@@ -164,18 +173,33 @@ async function pinnedProxy() {
   return { entry: join(directory, 'dist', 'proxy.js'), report: { name: metadata.name, version: metadata.version, entry: `${PINNED_PROXY.link}/dist/proxy.js`, files, pinned: true } };
 }
 
-/** The public shape of a reply: JSON-RPC result or error, or an HTTP envelope's category and reason. */
+/**
+ * The request path a relay records: never its query or fragment, and only the MCP endpoint, a well-known metadata
+ * path or an OAuth endpoint by name; anything else is `other`. A discovery attempt is any request off the MCP
+ * endpoint, or a GET of it without a handle (the proxy's authorization-challenge probe).
+ */
+function requestTarget(url) {
+  const raw = typeof url === 'string' ? url : '';
+  const end = raw.search(/[?#]/);
+  const pathname = end === -1 ? raw : raw.slice(0, end);
+  const known = pathname === MCP_PATH || /^(\/mcp\/operations)?\/\.well-known\/[a-z-]{1,40}(\/mcp\/operations)?$/.test(pathname)
+    || /^\/(authorize|token|register)$/.test(pathname);
+  return { path: known ? pathname : 'other', query: end !== -1, offEndpoint: pathname !== MCP_PATH };
+}
+
+/** The public shape of a reply: JSON-RPC result or error, or an HTTP envelope's category, status, reason, retry and effect. */
 function outcomeOf(buffer) {
   let reply;
   try { reply = JSON.parse(buffer.toString('utf8')); } catch { return null; }
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return null;
-  const text = (value, limit = 80) => typeof value === 'string' ? value.slice(0, limit) : null;
   if (reply.error && typeof reply.error === 'object' && typeof reply.error.code === 'number') {
-    return { kind: 'jsonrpc-error', code: reply.error.code, category: text(reply.error.data?.category), reason: text(reply.error.data?.reason) };
+    return { kind: 'jsonrpc-error', code: reply.error.code, category: publicToken(reply.error.data?.category), reason: publicToken(reply.error.data?.reason) };
   }
   if (Object.prototype.hasOwnProperty.call(reply, 'result')) return { kind: 'result', isError: reply.result?.isError === true };
   const envelope = reply.error && typeof reply.error === 'object' ? reply.error : reply;
-  return { kind: 'http-envelope', category: text(envelope.category), reason: text(envelope.reason ?? envelope.code) };
+  return { kind: 'http-envelope', category: publicToken(envelope.category), status: Number.isSafeInteger(envelope.status) ? envelope.status : null,
+    reason: publicToken(envelope.reason ?? envelope.code), retry: publicToken(envelope.retry),
+    effect: !Object.prototype.hasOwnProperty.call(envelope, 'effect') ? '[absent]' : envelope.effect === null ? null : publicToken(envelope.effect) ?? '[not-text]' };
 }
 function readAll(stream, limit) {
   return new Promise((accept, reject) => {
@@ -223,11 +247,12 @@ function createBarrier(parties, ms) {
  * request and `answeredAt` when it had read the controller's whole answer; handle issue times are forwarding times.
  * With a barrier, the relay's first POST initialize is held (`held`, `receivedAt`) until the barrier releases it.
  * Armed for one title, it forwards that thread creation, reads the whole answer and, only when it is a committed
- * success, closes the client's socket without writing a byte.
+ * success, closes the client's socket without writing a byte. Fenced, it forwards no discovery attempt: it answers
+ * each with an empty 403 itself and marks it `fenced`, so a proxy can neither discover nor register for a sign-in.
  */
 async function createRelay(label, upstreamPort, barrier) {
   const attempts = [], issued = new Map(), sockets = new Set();
-  let armed, barrierUsed = false;
+  let armed, barrierUsed = false, fenced = false;
   const labelOf = handle => handle === undefined ? null : issued.get(sha256(handle))?.label ?? 'unknown';
   const forward = (request, body) => new Promise((accept, reject) => {
     const headers = {};
@@ -244,9 +269,12 @@ async function createRelay(label, upstreamPort, barrier) {
   const handle = async (request, response) => {
     if (attempts.length >= RELAY_ATTEMPTS) { response.writeHead(503, { 'content-length': '0' }); response.end(); return; }
     const presented = request.headers['mcp-session-id'];
-    const record = { seq: attempts.length + 1, at: now(), method: request.method, path: (request.url ?? '').slice(0, 160), rpc: null, idType: null,
+    const target = requestTarget(request.url);
+    const record = { seq: attempts.length + 1, at: now(), method: request.method, path: target.path, query: target.query,
+      discovery: target.offEndpoint || (request.method === 'GET' && presented === undefined), rpc: null, idType: null,
       tool: null, title: null, handle: labelOf(typeof presented === 'string' ? presented : undefined), status: null, retryAfter: null, issued: null, outcome: null };
     attempts.push(record);
+    if (fenced && record.discovery) { record.fenced = true; record.status = 403; response.writeHead(403, { 'content-length': '0' }); response.end(); return; }
     try {
       const body = await readAll(request, RELAY_BODY_BYTES);
       let message = null;
@@ -255,6 +283,7 @@ async function createRelay(label, upstreamPort, barrier) {
       else if (message && typeof message === 'object') {
         record.rpc = typeof message.method === 'string' ? message.method.slice(0, 64) : 'response';
         record.idType = message.id === undefined ? null : typeof message.id;
+        if (message.method === 'notifications/cancelled') record.cancelsSynthetic = message.params?.requestId === SYNTHETIC_CANCEL_ID;
         if (message.method === 'tools/call') {
           record.tool = typeof message.params?.name === 'string' ? message.params.name.slice(0, 64) : null;
           const title = message.params?.arguments?.title;
@@ -308,6 +337,8 @@ async function createRelay(label, upstreamPort, barrier) {
     /** Labels and issue times only, in issue order. */
     issuedList: () => [...issued.values()].map(entry => ({ label: entry.label, at: entry.at })),
     arm(title) { armed = { title, done: false, discarded: undefined }; },
+    /** From now until the relay closes, discovery attempts are answered here and never reach the controller. */
+    fence() { fenced = true; },
     get armed() { return armed; },
     close: () => new Promise(accept => { server.close(() => accept()); for (const socket of sockets) socket.destroy(); }),
   };
@@ -343,8 +374,8 @@ const isCoordinationRefusal = error => error?.code === -32000 && error?.data?.ca
   && typeof error?.data?.reason === 'string' && error.data.reason.includes('coordination');
 const publicOf = error => error === undefined ? null : {
   code: typeof error?.code === 'number' ? error.code : null,
-  category: typeof error?.data?.category === 'string' ? error.data.category : null,
-  reason: typeof error?.data?.reason === 'string' ? error.data.reason.slice(0, 80) : null,
+  category: publicToken(error?.data?.category),
+  reason: publicToken(error?.data?.reason),
 };
 const verdict = checks => ({ checks, observed_match: Object.values(checks).every(Boolean) });
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -840,6 +871,27 @@ async function trial() {
     }) };
   log(`Stale first use: idle ${staleIdleMs} ms, ${staleCalls.length} call attempt(s), reason ${report.scenarios.staleFirstUse.clientError?.reason ?? 'none'}, ${staleEffects.stale} effect(s), match ${report.scenarios.staleFirstUse.observed_match}.`);
 
+  // D1c-3 stale notification: the expired binding's row is gone. Through the same pinned proxy, one well-formed
+  // cancellation for a request ID the session never used. The client's call resolves once the proxy has the line, so
+  // the relay's evidence is awaited (bounded). From here the stale relay answers every discovery attempt itself; its
+  // startup discovery came earlier. The verdict closes at the final tally, covering the rest of the trial.
+  const notifyFrom = staleRelay.attempts.length;
+  const startupDiscovery = staleRelay.attempts.filter(entry => entry.discovery).length;
+  const notifyTitles = (await titles()).length;
+  staleRelay.fence();
+  let notifyError;
+  try {
+    await within(stale.client.notification({ method: 'notifications/cancelled', params: { requestId: SYNTHETIC_CANCEL_ID, reason: 'coordination-proxy synthetic cancellation' } }),
+      10_000, 'The stale notification was not written.');
+  } catch (error) { notifyError = error; }
+  const relayed = await poll(() => staleRelay.attempts.slice(notifyFrom).find(entry => entry.rpc === 'notifications/cancelled' && (entry.status !== null || entry.failure)),
+    10_000, 'The stale notification did not reach its relay.').catch(() => undefined);
+  await within(delay(SETTLE_MS), SETTLE_MS + 1_000, 'Settle wait failed.');
+  let noticeReadError;
+  try { await within(stale.client.listTools(), 15_000, 'The read after the stale notification did not settle.'); } catch (error) { noticeReadError = error; }
+  const noticeTitles = (await titles()).length;
+  log(`Stale notification: relayed ${relayed !== undefined}, status ${relayed?.status ?? 'none'}, reason ${relayed?.outcome?.reason ?? 'none'}, read refused ${isCoordinationRefusal(noticeReadError)}.`);
+
   // D1c-3 recovery after the stale first use: an explicitly started fresh proxy (a new process, stdio transport and
   // client) initializes its own bindings after the limiter refilled, replays nothing and calls a tool. The original
   // stale binding stays refused and is not reinitialized.
@@ -940,6 +992,32 @@ async function trial() {
   report.effects = { ...final, total: finalTitles.length, expected: { positive: 1, stale: 0, lost: 1, total: 2 } };
   report.effects.observed_match = final.positive === 1 && final.stale === 0 && final.lost === 1 && finalTitles.length === 2;
   log(`Effects: positive ${final.positive}, stale ${final.stale}, lost ${final.lost}, total ${report.effects.total}.`);
+
+  // The stale notification's verdict, over everything its relay saw from the notification to this tally.
+  const afterNotice = staleRelay.attempts.slice(notifyFrom);
+  const notices = afterNotice.filter(entry => entry.rpc === 'notifications/cancelled');
+  const notice = notices[0], noticeOutcome = notice?.outcome ?? null, staleHandle = staleList.handle;
+  report.scenarios.staleNotification = { requestIdType: typeof SYNTHETIC_CANCEL_ID, startupDiscovery, attemptsAfter: afterNotice.length,
+    status: notice?.status ?? null, outcome: noticeOutcome, readAfter: publicOf(noticeReadError), ...verdict({
+      notificationWritten: notifyError === undefined,
+      relayedWithinBound: relayed !== undefined && relayed === notice,
+      onePost: notices.length === 1 && notice.method === 'POST',
+      // Numbers and strings are distinct IDs: no request of this session carried a string ID.
+      syntheticAbsentId: notice?.cancelsSynthetic === true && notice.idType === null && staleRelay.attempts.every(entry => entry.idType !== 'string'),
+      sameHandle: staleHandle !== null && notice?.handle === staleHandle && staleCalls[0]?.handle === staleHandle,
+      http409: notice?.status === 409 && notice.failure === undefined && notice.fenced === undefined,
+      conflictEnvelope: noticeOutcome?.kind === 'http-envelope' && noticeOutcome.category === 'conflict' && noticeOutcome.status === 409
+        && NOTIFICATION_REASONS.includes(noticeOutcome.reason) && noticeOutcome.retry === 'none' && noticeOutcome.effect === null,
+      noReinitialize: afterNotice.every(entry => entry.rpc !== 'initialize') && initializesOf(staleRelay).length === 2,
+      noDiscovery: afterNotice.every(entry => !entry.discovery && entry.fenced === undefined),
+      // Besides the notification, only this trial's own stale reads, each refused over HTTP 200.
+      onlyExpectedRequests: afterNotice.every(entry => entry === notice || (entry.method === 'POST' && entry.rpc === 'tools/list'
+        && entry.handle === staleHandle && entry.status === 200 && entry.outcome?.kind === 'jsonrpc-error')),
+      noDurableEffect: noticeTitles === notifyTitles && finalTitles.length === notifyTitles,
+      staleReadStillRefused: isCoordinationRefusal(noticeReadError),
+      proxyAlive: Boolean(stale.pid && stale.identity) && sameProcessSync(stale.pid, stale.identity),
+    }) };
+  log(`Stale notification: ${notices.length} POST(s), status ${notice?.status ?? 'none'}, ${afterNotice.filter(entry => entry.discovery).length} discovery attempt(s) after it, match ${report.scenarios.staleNotification.observed_match}.`);
   await coordinationCheckpoint('final', apiPort, token);
   await memoryCheckpoint('final', 5);
 }
@@ -1023,7 +1101,7 @@ try {
   await cleanup();
   clearTimeout(overallTimer);
 }
-const scenarioNames = ['positive', 'lostAnswer', 'staleFirstUse', 'freshInitialize', 'startup', 'limiter', 'staleRecovery', 'usedIdle'];
+const scenarioNames = ['positive', 'lostAnswer', 'staleFirstUse', 'staleNotification', 'freshInitialize', 'startup', 'limiter', 'staleRecovery', 'usedIdle'];
 const labelsOf = list => list.map(entry => entry.label).join(',');
 report.diagnostics.observed_match = labelsOf(report.diagnostics.checkpoints) === CHECKPOINTS.join(',')
   && report.diagnostics.checkpoints.every(entry => entry.observed_match === true);
