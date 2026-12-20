@@ -507,7 +507,7 @@ test("a Knowledge record-read 401 ends the account session while the identity pr
   }
 });
 
-const linkedMemory = { id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], sources: [], approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
+const linkedMemory = { id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], legacyId: null, sources: [], supersededBy: null, approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
 const memorySearch = knowledgeSourceHref(linkedProject.id, { kind: "memory", id: linkedMemory.id, revision: 1 });
 const independentOperations = ["task_context", "export_context", "search", "memory", "history", "task_state", "archive_memory"] as const;
 type IndependentOperation = typeof independentOperations[number];
@@ -640,7 +640,8 @@ for (const operation of ["task_context", "export_context"] as const) {
 
 // Approval and export controls follow the session description as hints; the controller decides every request.
 const approveButton = (page: Page) => page.getByRole("button", { name: en("knowledge.approve"), exact: true });
-const approvedMemory = { ...linkedMemory, revision: 2, approval: { revision: 1, principalId: "acct-1", approvedAt: "2026-01-02T00:00:00.000Z" } };
+// The controller's confirmation of the approval: the next revision, approved at exactly that revision.
+const approvedMemory = { ...linkedMemory, revision: 2, approval: { revision: 2, principalId: "acct-1", approvedAt: "2026-01-02T00:00:00.000Z" }, updatedAt: "2026-01-02T00:00:00.000Z" };
 
 for (const [name, permissions, freshLogin, hint] of [
   ["a maintainer with a stale login", rolePermissions("maintainer"), STALE_LOGIN, "knowledge.approveRelogin"],

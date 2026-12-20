@@ -36,6 +36,12 @@ interface KnowledgeMountOptions { withRuntimeProject?: boolean; acceptedTokens?:
 
 type FixtureRecord = { id: string; projectId: string; title: string; body?: string; description?: string; priority?: string; status?: string; revision: number; createdBy: string; createdAt?: string; updatedAt?: string; presentation?: { displayTitle: string; preview: string; imported: boolean; replyCount: number } };
 
+/** The `derived_from` relation the controller creates with a task from a discussion. */
+const derivedRelation = (task: FixtureRecord, threadId: string) => ({
+  id: `l-${task.id}`, projectId: task.projectId, type: "derived_from", sourceKind: "task", sourceId: task.id, targetKind: "thread", targetId: threadId,
+  revision: 1, createdBy: task.createdBy, createdAt: task.createdAt ?? FIXTURE_AT,
+});
+
 async function mountKnowledge(page: Page, { withRuntimeProject = false, acceptedTokens }: KnowledgeMountOptions = {}) {
   const data = dashboardFixture();
   if (!withRuntimeProject) data.projects = [];
@@ -43,7 +49,7 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
   const registry: FixtureRegistry = { projects: [project] };
   const knowledge = createKnowledgeOperations();
   const records: FixtureRecord[] = [];
-  const replies: Array<{ id: string; threadId: string; body: string; revision: number; createdBy: string; createdAt?: string; historicalImport?: { sourceAttribution: "verified" | "unverified"; sourceAuthor: string | null; sourceDate: string | null; sourceDateStatus: "valid" | "missing" | "invalid" | "unverified"; sourceOrder: "verified" | "unverified" } }> = [];
+  const replies: Array<{ id: string; projectId?: string; threadId: string; body: string; revision: number; createdBy: string; createdAt?: string; updatedAt?: string; historicalImport?: { sourceAttribution: "verified" | "unverified"; sourceAuthor: string | null; sourceDate: string | null; sourceDateStatus: "valid" | "missing" | "invalid" | "unverified"; sourceOrder: "verified" | "unverified" } }> = [];
   const taskStates = new Map<string, unknown>();
   let failSave = false;
   knowledge.handle(({ name, input }): KnowledgeOutcome => {
@@ -78,8 +84,10 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
       systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } };
     if (!["create_thread", "create_reply", "create_task", "task_from_thread", "update_task"].includes(name)) return undefined;
     if (failSave) return knowledgeRefusal.unavailable("not_started");
+    // Each write answers the complete record as the controller releases it: the client confirms the project, the
+    // record, its revision and state before an editor discards its draft and key.
     if (name === "create_reply") {
-      const reply = { id: `r${replies.length}`, threadId: String(input.threadId), body: String(input.body), revision: 1, createdBy: "installation" };
+      const reply = { id: `r${replies.length}`, projectId: project.projectId, threadId: String(input.threadId), body: String(input.body), revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT };
       replies.push(reply);
       return { result: reply };
     }
@@ -87,15 +95,17 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
       const record = records.find(candidate => candidate.id === input.taskId);
       if (!record) return knowledgeRefusal.notFound();
       if (record.revision !== input.expectedRevision) return knowledgeRefusal.revisionConflict();
-      Object.assign(record, { title: input.title, description: input.description, priority: input.priority, status: input.status, revision: record.revision + 1 });
+      Object.assign(record, { title: input.title, description: input.description, priority: input.priority, status: input.status, revision: record.revision + 1,
+        createdAt: record.createdAt ?? FIXTURE_AT, updatedAt: FIXTURE_AT });
       return { result: record };
     }
     // Thread creation answers the thread in exactly its released fields.
     const record: FixtureRecord = name === "create_thread"
       ? { id: `k${records.length}`, projectId: project.projectId, title: String(input.title), body: String(input.body), revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT }
-      : { id: `k${records.length}`, projectId: project.projectId, title: String(input.title), description: String(input.description), status: "open", priority: typeof input.priority === "string" ? input.priority : "later", revision: 1, createdBy: "installation" };
+      : { id: `k${records.length}`, projectId: project.projectId, title: String(input.title), description: String(input.description), status: "open", priority: typeof input.priority === "string" ? input.priority : "later", revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT };
     records.push(record);
-    return { result: name === "task_from_thread" ? { task: record, relation: { targetId: input.threadId } } : record };
+    // A task created from a discussion answers with its one `derived_from` relation to that discussion.
+    return { result: name === "task_from_thread" ? { task: record, relation: derivedRelation(record, String(input.threadId)) } : record };
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry, ...(acceptedTokens ? { acceptedTokens } : {}) }, knowledge);
   const knowledgeNavigation = page.getByRole("button", { name: "Knowledge", exact: true });
@@ -751,7 +761,7 @@ test("a save refused as stale after its commit keeps its key, keeps the session 
     closing();
     const session = f.coordination.bySecret(request.headers()["coordination-session"]);
     if (session) f.coordination.expire(session.sessionId);
-    f.records.push({ id: "k-committed", projectId: "knowledge-only", title: String(call.input.title), description: String(call.input.description), status: "open", priority: "later", revision: 1, createdBy: "installation" });
+    f.records.push({ id: "k-committed", projectId: "knowledge-only", title: String(call.input.title), description: String(call.input.description), status: "open", priority: "later", revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT });
     return knowledgeRefusal.coordinationClosedAfterCommit();
   });
   const describes = () => f.operations.filter(call => call.operation === "session.describe").length;
@@ -777,6 +787,42 @@ test("a save refused as stale after its commit keeps its key, keeps the session 
   expect(creates()[1].idempotencyKey).toBe(key);
   expect(creates()[1].coordination).not.toBe(creates()[0].coordination);
   expect(f.records.filter(record => record.title === "Committed under a closing binding")).toHaveLength(1);
+  expect(f.errors).toEqual([]);
+});
+
+test("a save answered with an empty or foreign confirmation keeps its draft and key until the person's retry is confirmed", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Confirmed task");
+  await page.getByLabel("Body", { exact: true }).fill("Evidence");
+  const creates = () => f.calls.filter(call => call.name === "create_task");
+  // A 200 answer that names no record, and a complete task of another project: neither confirms this save.
+  const foreign = { id: "k-foreign", projectId: "another-project", title: "Confirmed task", description: "Evidence", status: "open", priority: "later", revision: 1,
+    createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT };
+  for (const [index, value] of [{}, foreign].entries()) {
+    const answer = answerOnce(f.knowledge, "create_task", { status: 200, json: { value } });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => answer.consumed()).toBe(true);
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+    await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
+    await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Confirmed task");
+    expect(creates()).toHaveLength(index + 1);
+  }
+  const key = creates()[0].idempotencyKey;
+  expect(key).toMatch(EDITOR_KEY);
+  await page.reload();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Confirmed task");
+  await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toBeVisible();
+  // Neither the answers nor the reload sent it again.
+  expect(creates()).toHaveLength(2);
+  expect(f.records).toHaveLength(0);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Confirmed task", exact: true })).toBeVisible();
+  expect(creates()).toHaveLength(3);
+  expect(creates().every(call => call.idempotencyKey === key)).toBe(true);
+  expect(new Set(creates().map(call => JSON.stringify(call.input))).size).toBe(1);
+  expect(f.records).toHaveLength(1);
+  expectKnowledgeTransport(f);
   expect(f.errors).toEqual([]);
 });
 
@@ -1692,7 +1738,7 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
     const f = await mountKnowledge(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
     const cross = await prepareBoundary(page, boundary, f);
     const save = holdSave(f, "create_task", OLD_TASK.title,
-      { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation" });
+      { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT });
     const old = [OLD_THREAD.title, OLD_THREAD.body, OLD_EDIT_BODY, OLD_TASK.title, OLD_TASK.body];
     try {
       // A draft stored under the principal alone, before drafts had a session, is never resumed.
@@ -1799,7 +1845,10 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`memory drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
     const f = await mountMemory(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
     const cross = await prepareBoundary(page, boundary, f);
-    const save = holdSave(f, "create_memory", OLD_MEMORY.title, { id: "late-memory" });
+    const save = holdSave(f, "create_memory", OLD_MEMORY.title, {
+      id: "late-memory", projectId: "knowledge-only", title: OLD_MEMORY.title, body: OLD_MEMORY.body, category: "decision", tags: [], legacyId: null,
+      sources: [{ kind: "task", id: "k0", revision: 1 }], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT,
+    });
     const old = [OLD_MEMORY_EDIT_BODY, OLD_MEMORY.title, OLD_MEMORY.body];
     try {
       // A memory draft stored under the principal alone, before drafts had a session, is never resumed.

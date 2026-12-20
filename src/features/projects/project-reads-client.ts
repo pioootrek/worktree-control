@@ -11,6 +11,7 @@ import {
   type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
 } from "@/shared/contracts/operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
+import { knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 
 /**
  * The typed browser client of the shared project reads: `session.describe`,
@@ -97,10 +98,15 @@ import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentNa
  * failure after the request was sent that the controller did not classify (no
  * answer, a torn or malformed success, any refusal without a released error,
  * whatever its status) carries the effect `unknown`; a released write refusal
- * carries its own effect. A failure before the write was sent (its binding
- * could not be established, or a sibling's lost login stopped the shared
- * lifecycle request) never carries another request's effect: it is
- * `not_started` when one was attached. `legacyKnowledgeTransport`
+ * carries its own effect. A content write's success is delivered only when
+ * its `value` confirms the request (`knowledgeWriteConfirmationFault`: the
+ * DTO's shape, the requested project and record, the revision and state the
+ * write leaves); any other 200 answer is `malformed_response` or
+ * `mismatched_response` with the effect `unknown`, so the caller keeps its
+ * key and never takes it for a confirmation. A failure before the write was
+ * sent (its binding could not be established, or a sibling's lost login
+ * stopped the shared lifecycle request) never carries another request's
+ * effect: it is `not_started` when one was attached. `legacyKnowledgeTransport`
  * prepares the same exclusive credential for the deferred legacy route and
  * checks the tab handle; it sends nothing.
  */
@@ -950,9 +956,10 @@ function parseCreatedThread(value: unknown, requested: ProjectId): { value: Know
  * list, `input` its raw input (it must name a valid `projectId` and never
  * carry `idempotencyKey`), and for a write exactly one idempotency key in
  * the runner's grammar (a read takes none). Resolves with the answer's JSON
- * object; a content write answers `{ value }`, and thread creation is
- * returned as `{ value: thread }`. With `tab` the request presents the tab's
- * binding under the rules of the module comment.
+ * object; a content write answers `{ value }` once its value confirms the
+ * request, and thread creation is returned as `{ value: thread }`. With
+ * `tab` the request presents the tab's binding under the rules of the module
+ * comment.
  */
 export async function knowledgeOperation(credential: ProjectReadCredential, name: KnowledgeOperationName, input: object,
   options: { signal?: AbortSignal; tab?: TabCoordination; idempotencyKey?: string } = {}): Promise<object> {
@@ -976,7 +983,8 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
       if (name === "create_thread") return parseCreatedThread(answer, requested);
       if (!write) return objectAnswer(answer);
       const body = exact(answer, ["value"]);
-      objectAnswer(body.value);
+      const fault = knowledgeWriteConfirmationFault(name, raw, requested, objectAnswer(body.value));
+      if (fault !== null) throw fault === "mismatched_response" ? mismatched() : malformed();
       return body;
     } catch (error) {
       throw write ? sentWriteFailure(error) : error;
