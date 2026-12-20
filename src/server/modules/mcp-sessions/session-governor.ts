@@ -47,10 +47,10 @@ export class McpSessionGovernor {
    * `onRelease` is an outside hold bound to this slot, such as the shared
    * coordination budget's lease. An admitted session adopts it and calls it
    * exactly once, right after its own counters drop, when the closed
-   * session's last accepted call and last open response (including an SSE
-   * stream) have settled. A refused admission does not adopt it: the caller
-   * still owns that hold. It must not throw; a throw is ignored so these
-   * counters stay exact.
+   * session's last accepted call, last `hold` and last open response
+   * (including an SSE stream) have settled. A refused admission does not
+   * adopt it: the caller still owns that hold. It must not throw; a throw is
+   * ignored so these counters stay exact.
    */
   admit(credentialKey: string, onRelease?: () => void): McpAdmission {
     if (this.total >= this.limits.maxSessions) return { admitted: false, scope: "global", limit: this.limits.maxSessions };
@@ -105,6 +105,7 @@ export class GovernedMcpSession {
   private current: McpGovernedState = "open";
   private inFlight = 0;
   private requestResponses = 0;
+  private holds = 0;
   private deadlineTimer: McpTimer | null = null;
   private drainTimer: McpTimer | null = null;
   private expire: ((reason: McpPolicyCloseReason) => void) | null = null;
@@ -171,6 +172,23 @@ export class GovernedMcpSession {
     };
   }
 
+  /**
+   * Hold the admission for the adapter's own work on this session that is
+   * neither a protocol call nor a session response, such as the initialize
+   * request and its HTTP response. It delays only the final release, never
+   * the drain or a policy deadline. Returns an idempotent settle.
+   */
+  hold(): () => void {
+    this.holds += 1;
+    let settled = false;
+    return () => {
+      if (settled) return;
+      settled = true;
+      this.holds -= 1;
+      this.settle();
+    };
+  }
+
   openResponse(): McpResponseHandle {
     this.liveness.openResponses += 1;
     this.requestResponses += 1;
@@ -223,7 +241,7 @@ export class GovernedMcpSession {
     this.timerObserver("drain", 1);
   }
 
-  /** Final close. Admission is released once accepted work and open responses settle. */
+  /** Final close. Admission is released once accepted work, holds and open responses settle. */
   markClosed(): void {
     if (this.current === "closed") return;
     this.current = "closed";
@@ -236,7 +254,7 @@ export class GovernedMcpSession {
 
   private settle(): void {
     if (this.current === "draining" && this.inFlight === 0 && this.requestResponses === 0) this.finishDrain();
-    if (this.current === "closed" && this.inFlight === 0 && this.liveness.openResponses === 0) this.release();
+    if (this.current === "closed" && this.inFlight === 0 && this.holds === 0 && this.liveness.openResponses === 0) this.release();
   }
 
   private finishDrain(): void {

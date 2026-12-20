@@ -251,6 +251,33 @@ describe("MCP session governor", () => {
     expect(governor.admit("credential-b").admitted).toBe(true);
   });
 
+  it("delays only the final release for an adapter hold, never the drain, and releases exactly once", () => {
+    const { clock, governor } = setup();
+    const outside = vi.fn();
+    const admission = governor.admit("credential-a", outside);
+    if (!admission.admitted) throw new Error("refused");
+    const session = admission.session;
+    session.start(() => undefined);
+    const work = session.hold();
+    const response = session.hold();
+    const drained = vi.fn();
+    session.beginDrain(drained);
+    // A hold is not accepted work: the drain completes at once and arms no drain timer.
+    expect(drained).toHaveBeenCalledOnce();
+    expect(clock.pendingTimers).toBe(0);
+    session.markClosed();
+    response();
+    expect(outside).not.toHaveBeenCalled();
+    expect(governor.describe().admission.admittedSessions).toBe(1);
+    work();
+    expect(outside).toHaveBeenCalledOnce();
+    expect(governor.describe().admission).toMatchObject({ admittedSessions: 0, credentials: 0 });
+    work();
+    response();
+    session.markClosed();
+    expect(outside).toHaveBeenCalledOnce();
+  });
+
   it("releases an adopted hold when a session closes before any response opened (construction failure)", () => {
     const { governor } = setup();
     const outside = vi.fn();
