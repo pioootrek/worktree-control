@@ -1,154 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ACCOUNT_SESSION, createAccountKnowledgeSession, isKnowledgeAccessError, KnowledgeClientError, knowledgeIdentity, knowledgeRequest } from "./knowledge-client";
+import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
+import { legacyKnowledgeSchemas, knowledgeSchemas } from "@/shared/contracts/knowledge";
 
-import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
+type Client = typeof import("./knowledge-client");
+type Tabs = typeof import("@/features/coordination/tab-coordination");
+type Reads = typeof import("@/features/projects/project-reads-client");
+type Credential = import("@/features/projects/project-reads-client").ProjectReadCredential;
 
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
+const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
+const AGENT_TOKEN = `wts_${"4567cdef-".repeat(4)}_${"b".repeat(64)}`;
+const installation: Credential = { kind: "installation", token: INSTALLATION_TOKEN };
+const session: Credential = { kind: "session" };
+const open: Credential = { kind: "open" };
+const KEY = "a".repeat(48);
 
-function stubFetch(response: Response): ReturnType<typeof vi.fn> {
-  const stub = vi.fn(() => Promise.resolve(response));
-  vi.stubGlobal("fetch", stub);
-  return stub;
-}
-
-afterEach(() => vi.unstubAllGlobals());
-
-describe("knowledge client account session transport", () => {
-  it("sends no Authorization header in account mode: the cookie is the sole credential", async () => {
-    const stub = stubFetch(jsonResponse(200, { items: [], nextOffset: null }));
-    await knowledgeRequest(ACCOUNT_SESSION, "projects", { offset: 0 });
-    const [path, init] = stub.mock.calls[0] as [string, RequestInit];
-    expect(path).toBe("/api/knowledge");
-    expect(init.credentials).toBe("same-origin");
-    expect(init.headers).toEqual({ "Content-Type": "application/json" });
-  });
-
-  it("keeps the bearer transport for token callers", async () => {
-    const stub = stubFetch(jsonResponse(200, { items: [], nextOffset: null }));
-    await knowledgeRequest("token-value", "projects", { offset: 0 });
-    const [, init] = stub.mock.calls[0] as [string, RequestInit];
-    expect(init.headers).toEqual({ "Content-Type": "application/json", Authorization: "Bearer token-value" });
-    expect(init.credentials).toBeUndefined();
-  });
-
-  it("derives identity from the account session without a credential", async () => {
-    stubFetch(jsonResponse(200, {
-      authenticated: true,
-      principal: { id: "account-1", kind: "human" },
-      expiresAt: "2026-01-01T00:00:00.000Z",
-      authentication: { method: "password", factors: 1 },
-    }));
-    await expect(knowledgeIdentity(ACCOUNT_SESSION, "account")).resolves.toEqual({ principal: { id: "account-1", kind: "human" }, installationAuthority: false });
-  });
-
-  it("rejects an anonymous session as an access error", async () => {
-    stubFetch(jsonResponse(200, { authenticated: false }));
-    const cause = await knowledgeIdentity(ACCOUNT_SESSION, "account").catch(error => error);
-    expect(cause.status).toBe(401);
-  });
-});
-
-function deferredResponse() {
-  let resolve!: (response: Response) => void;
-  const promise = new Promise<Response>(settle => { resolve = settle; });
-  return { promise, resolve };
-}
-
-describe("Knowledge account session loss scope", () => {
-  // Exercise the common transport for every supported read and mutation, including
-  // operations not currently exposed in account GUI. Authentication precedes input validation.
-  it.each(Object.keys(knowledgeSchemas) as KnowledgeOperation[])("reports %s HTTP 401 to its owning session", async operation => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    const dispose = scope.activate();
-    const fetch = stubFetch(jsonResponse(401, { code: "invalid_credential", error: "Expired" }));
-    await expect(knowledgeRequest(scope.credential, operation, {} as never)).rejects.toMatchObject({ status: 401 });
-    expect(lost).toHaveBeenCalledTimes(1);
-    expect(JSON.parse((fetch.mock.calls[0] as [string, RequestInit])[1].body as string).operation).toBe(operation);
-    expect((fetch.mock.calls[0] as [string, RequestInit])[1].headers).toEqual({ "Content-Type": "application/json" });
-    dispose();
-  });
-
-  it("reports concurrent discovery/read failures only once", async () => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    scope.activate();
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(401, { code: "invalid_credential", error: "Expired" }))));
-    await Promise.allSettled([knowledgeIdentity(scope.credential, "account"), knowledgeRequest(scope.credential, "projects", {})]);
-    expect(lost).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["identity", "request"])("reports %s HTTP 401 even with a non-JSON body", async path => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    scope.activate();
-    stubFetch(new Response("Expired", { status: 401 }));
-    await Promise.allSettled([path === "identity" ? knowledgeIdentity(scope.credential, "account") : knowledgeRequest(scope.credential, "task_state", { projectId: "project", taskId: "task" })]);
-    expect(lost).toHaveBeenCalledTimes(1);
-  });
-
-  it("reports anonymous identity but retains the session after an independent 403 and recovery", async () => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    scope.activate();
-    stubFetch(jsonResponse(403, { code: "forbidden", error: "Denied" }));
-    await expect(knowledgeRequest(scope.credential, "history", { projectId: "project", recordKind: "memory", recordId: "memory" })).rejects.toMatchObject({ status: 403 });
-    expect(lost).not.toHaveBeenCalled();
-    stubFetch(jsonResponse(200, { items: [] }));
-    await expect(knowledgeRequest(scope.credential, "history", { projectId: "project", recordKind: "memory", recordId: "memory" })).resolves.toEqual({ items: [] });
-    stubFetch(jsonResponse(200, { authenticated: false }));
-    await expect(knowledgeIdentity(scope.credential, "account")).rejects.toMatchObject({ status: 401 });
-    expect(lost).toHaveBeenCalledTimes(1);
-  });
-
-  it("ignores a cancelled independent request even when fetch delivers its held 401", async () => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    scope.activate();
-    const held = deferredResponse();
-    vi.stubGlobal("fetch", vi.fn(() => held.promise));
-    const abort = new AbortController();
-    const result = knowledgeRequest(scope.credential, "task_context", { projectId: "project", taskId: "task" }, abort.signal).catch(error => error);
-    abort.abort();
-    held.resolve(jsonResponse(401, { code: "invalid_credential", error: "Expired" }));
-    expect(await result).toMatchObject({ status: 401 });
-    expect(lost).not.toHaveBeenCalled();
-  });
-
-  it("cannot retarget a held export response to a newer session's callback", async () => {
-    const oldLost = vi.fn(); const newLost = vi.fn();
-    const oldScope = createAccountKnowledgeSession(oldLost);
-    const dispose = oldScope.activate();
-    const held = deferredResponse();
-    vi.stubGlobal("fetch", vi.fn(() => held.promise));
-    const oldExport = knowledgeRequest(oldScope.credential, "export_context", { projectId: "project", taskId: "task", format: "markdown" }).catch(error => error);
-    dispose();
-    const newScope = createAccountKnowledgeSession(newLost);
-    newScope.activate();
-    stubFetch(jsonResponse(200, { items: [] }));
-    await knowledgeRequest(newScope.credential, "projects", {});
-    held.resolve(jsonResponse(401, { code: "invalid_credential", error: "Old session expired" }));
-    expect(await oldExport).toMatchObject({ status: 401 });
-    expect(oldLost).not.toHaveBeenCalled(); expect(newLost).not.toHaveBeenCalled();
-    stubFetch(jsonResponse(401, { code: "invalid_credential", error: "New session expired" }));
-    await expect(knowledgeRequest(newScope.credential, "projects", {})).rejects.toMatchObject({ status: 401 });
-    expect(newLost).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["token-value", "", ACCOUNT_SESSION])("keeps unscoped credential %s outside another account's notification", async credential => {
-    const lost = vi.fn();
-    const scope = createAccountKnowledgeSession(lost);
-    scope.activate();
-    stubFetch(jsonResponse(401, { code: "invalid_credential", error: "Denied" }));
-    await expect(knowledgeRequest(credential, "projects", {})).rejects.toMatchObject({ status: 401 });
-    expect(lost).not.toHaveBeenCalled();
-  });
-});
-
-// The contract's closed permission lists, in contract order (pinned here, not imported).
 const PROJECT_PERMISSIONS = [
   "project:read", "project:manage", "logs:read", "storage:read", "storage:manage", "config:read", "config:write", "profiles:select",
   "claims:manage", "runtime:control", "runtime:administer", "tests:run", "tests:read", "knowledge:read", "knowledge:write", "knowledge:approve",
@@ -158,112 +24,471 @@ const INSTALLATION_PERMISSIONS = [
   "accounts:manage", "projects:create", "capacity:read", "capacity:write", "settings:write", "backups:manage", "workers:manage",
   "diagnostics:read", "vault:recover",
 ];
-const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
-const AGENT_TOKEN = `wts_${"4567cdef-".repeat(4)}_${"b".repeat(64)}`;
 
-const operationJson = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
-const fullDescription = (mode: "open" | "token") => ({
-  actor: { kind: "installation", accountId: null }, mode, listener: "api", fullAuthority: true,
-  installationPermissions: [...INSTALLATION_PERMISSIONS],
-  projects: [{ projectId: "alpha", permissions: [...PROJECT_PERMISSIONS] }],
-  projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
-});
-// Every project permission, approval included, is still only a hint: an agent never gains installation authority from it.
-const agentDescription = () => ({
-  actor: { kind: "agent", accountId: "bot" }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [],
-  projects: [{ projectId: "alpha", permissions: [...PROJECT_PERMISSIONS] }], projectsTruncated: false, freshLogin: { state: "unavailable", validUntil: null },
-});
-const refusal = (category: string, status: number, reason: string) =>
-  operationJson(status, { error: { category, status, reason, retry: category === "unauthenticated" ? "reauthenticate" : "none", effect: null } });
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+const refusal = (category: string, status: number, reason: string, retry: string, effect: string | null = null) =>
+  json(status, { error: { category, status, reason, retry, effect } });
+const stale = () => refusal("unauthenticated", 401, "invalid_coordination_session", "reauthenticate", "not_started");
+const lostLogin = (effect: string | null = null) => refusal("unauthenticated", 401, "invalid_credential", "reauthenticate", effect);
 
-function stubOperations(answer: () => Response) {
-  const stub = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(() => Promise.resolve(answer()));
-  vi.stubGlobal("fetch", stub);
-  return stub;
+const fullDescription = (mode: string) => ({
+  actor: { kind: "installation", accountId: null }, mode, listener: "api", fullAuthority: true, installationPermissions: [...INSTALLATION_PERMISSIONS],
+  projects: [{ projectId: "alpha", permissions: [...PROJECT_PERMISSIONS] }], projectsTruncated: false, freshLogin: { state: "exempt", validUntil: null },
+});
+const humanDescription = (accountId: string) => ({
+  actor: { kind: "human", accountId }, mode: "better-auth", listener: "api", fullAuthority: false, installationPermissions: [],
+  projects: [{ projectId: "alpha", permissions: ["project:read", "knowledge:read"] }], projectsTruncated: false,
+  freshLogin: { state: "satisfied", validUntil: "2030-01-01T00:10:00.000Z" },
+});
+const project = (projectId: string, name: string, status = "active") => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
+const parentless = (registrationId: string) => ({
+  projectId: null, name: "loose", status: null, registrationsTruncated: false,
+  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none" }],
+});
+const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 7, writable: true, compact: false, registrations: [], registrationsTruncated: false };
+const thread = { id: "t1", projectId: "alpha", title: "Title", body: "Body", revision: 1, createdBy: "installation", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2030-01-01T00:00:00.000Z" };
+
+const sessionId = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const secretOf = (n: number) => `wcs_${sessionId(n)}_${n.toString(16).padStart(64, "0")}`;
+const EXPIRES = "2030-01-01T00:02:00.000Z";
+
+interface Call { path: string; op: string; headers: Headers; init: RequestInit; body: string }
+type Override = (call: Call) => Response | Promise<Response> | undefined;
+
+/** A controller double for the operations surface and the legacy route. */
+class Server {
+  account = "ada";
+  capacity = true;
+  items: unknown[] = [project("alpha", "Alpha")];
+  next = 1;
+  readonly sessions = new Map<string, { id: string; live: boolean }>();
+  readonly calls: Call[] = [];
+  readonly overrides: Override[] = [];
+  readonly fetch = vi.fn((path: string, init: RequestInit) => this.handle(path, init));
+  constructor(readonly mode: "account" | "token" | "open") {}
+
+  ops() { return this.calls.map(call => call.op); }
+  presented() { return this.calls.map(call => [call.op, call.headers.get("coordination-session")] as const); }
+  invalidate() { for (const entry of this.sessions.values()) entry.live = false; }
+  writes(op: string) { return this.calls.filter(call => call.op === op).length; }
+
+  private async handle(path: string, init: RequestInit): Promise<Response> {
+    const call: Call = { path, op: path === "/api/knowledge" ? "legacy" : path.replace("/api/operations/", ""), headers: new Headers(init.headers), init, body: String(init.body) };
+    this.calls.push(call);
+    for (const override of this.overrides) {
+      const answer = override(call);
+      if (answer !== undefined) return answer;
+    }
+    if (call.op === "legacy") return json(200, { limits: { fileBytes: 1, projectBytes: 1, projectFiles: 1 } });
+    const presented = call.headers.get("coordination-session");
+    const entry = presented === null ? undefined : this.sessions.get(presented);
+    if (call.op === "coordination.open") {
+      if (!this.capacity) return refusal("busy", 503, "coordination_capacity", "retry", "not_started");
+      const n = this.next++;
+      this.sessions.set(secretOf(n), { id: sessionId(n), live: true });
+      return json(200, { sessionId: sessionId(n), secret: secretOf(n), expiresAt: EXPIRES });
+    }
+    if (presented !== null && !entry?.live) return stale();
+    if (call.op === "session.describe") return json(200, this.mode === "account" ? humanDescription(this.account) : fullDescription(this.mode));
+    if (call.op === "project.list") return json(200, { items: this.items, nextCursor: null });
+    if (call.op === "project.status") return json(200, statusBody);
+    if (call.op === "knowledge.create_thread") return json(200, { thread });
+    if (call.op.startsWith("knowledge.create_") || call.op.startsWith("knowledge.update_") || (call.op.endsWith("_memory") && !call.op.endsWith(".memory"))
+      || call.op === "knowledge.task_from_thread") return json(200, { value: { id: "w1" } });
+    if (call.op.startsWith("knowledge.")) return json(200, { items: [], nextOffset: null });
+    return json(404, {});
+  }
 }
 
-describe("Knowledge identity from session.describe", () => {
-  it.each([
-    ["installation", INSTALLATION_TOKEN, fullDescription("token"), `Bearer ${INSTALLATION_TOKEN}`],
-    ["open", "open-mode", fullDescription("open"), null],
-  ] as const)("reads the %s actor once, with only its own credential and no cookie", async (access, token, description, authorization) => {
-    const fetch = stubOperations(() => operationJson(200, description));
-    await expect(knowledgeIdentity(token, access)).resolves.toEqual({ principal: { id: "installation", kind: "installation" }, installationAuthority: true });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    const [path, init] = fetch.mock.calls[0]!;
-    expect(path).toBe("/api/operations/session.describe");
-    expect(init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", cache: "no-store" });
-    expect(new Headers(init.headers).get("Authorization")).toBe(authorization);
+async function setup(mode: "account" | "token" | "open") {
+  const server = new Server(mode);
+  vi.stubGlobal("fetch", server.fetch);
+  vi.stubGlobal("sessionStorage", undefined);
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: "navigate" }] as unknown as PerformanceEntryList);
+  vi.resetModules();
+  const tabs: Tabs = await import("@/features/coordination/tab-coordination");
+  const reads: Reads = await import("@/features/projects/project-reads-client");
+  const client: Client = await import("./knowledge-client");
+  const scope = mode === "account" ? "account" : mode === "token" ? "token" : "open";
+  const credential = mode === "account" ? session : mode === "token" ? installation : open;
+  const tab = tabs.beginTabCoordination(scope, "ada");
+  const lost = vi.fn();
+  const handle = client.createKnowledgeSession(credential, tab, lost);
+  const deactivate = handle.activate();
+  return { server, tabs, reads, client, tab, lost, token: handle.credential, deactivate, credential };
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  try { await promise; } catch (error) { return error; }
+  throw new Error("Expected a rejection.");
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("knowledge client: routing", () => {
+  it("covers exactly the 26 content operations, thread creation and the eight deferred legacy operations", async () => {
+    const { reads } = await setup("token");
+    const routed = [...knowledgeContentNames, "create_thread", ...Object.keys(legacyKnowledgeSchemas)].sort();
+    const rest = Object.keys(knowledgeSchemas).filter(name => !routed.includes(name)).sort();
+    expect(rest).toEqual(["project", "projects"]);
+    expect(knowledgeContentNames.every(name => reads.isKnowledgeOperationName(name))).toBe(true);
+    expect(reads.isKnowledgeOperationName("create_thread")).toBe(true);
+    for (const name of [...Object.keys(legacyKnowledgeSchemas), "project", "projects", "constructor", "__proto__"]) expect(reads.isKnowledgeOperationName(name)).toBe(false);
   });
 
-  it("names a separate agent credential by its account and never gives it installation authority", async () => {
-    const fetch = stubOperations(() => operationJson(200, agentDescription()));
-    await expect(knowledgeIdentity(AGENT_TOKEN, "scoped")).resolves.toEqual({ principal: { id: "bot", kind: "agent" }, installationAuthority: false });
-    expect(new Headers(fetch.mock.calls[0]![1].headers).get("Authorization")).toBe(`Bearer ${AGENT_TOKEN}`);
+  it("sends a content read to its own operation with the raw input, the bearer alone and the tab's binding", async () => {
+    const { server, client, token } = await setup("token");
+    const input = { projectId: "alpha", offset: 0, query: "q" };
+    await expect(client.knowledgeRequest(token, "tasks", input)).resolves.toEqual({ items: [], nextOffset: null });
+    expect(server.presented()).toEqual([["coordination.open", null], ["knowledge.tasks", secretOf(1)]]);
+    const call = server.calls[1]!;
+    expect(call.path).toBe("/api/operations/knowledge.tasks");
+    expect(call.body).toBe(JSON.stringify(input));
+    expect(call.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+    expect(call.headers.get("idempotency-key")).toBeNull();
+    expect(call.init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", mode: "same-origin", cache: "no-store" });
   });
 
-  it.each([
-    ["installation", "ui-fixture-token"],
-    ["installation", AGENT_TOKEN],
-    ["installation", ACCOUNT_SESSION],
-    ["scoped", INSTALLATION_TOKEN],
-    ["scoped", "knowledge-fixture"],
-    ["account", INSTALLATION_TOKEN],
-  ] as const)("refuses %s access with credential %s locally, as an access error, without a request", async (access, token) => {
-    const fetch = stubOperations(() => operationJson(200, fullDescription("token")));
-    const cause = await knowledgeIdentity(token, access).catch(error => error);
-    expect(cause).toBeInstanceOf(KnowledgeClientError);
-    expect(cause).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
-    expect(fetch).not.toHaveBeenCalled();
+  it("sends the cookie alone in account scope and nothing in open mode", async () => {
+    for (const mode of ["account", "open"] as const) {
+      const { server, client, token } = await setup(mode);
+      await client.knowledgeRequest(token, "threads", { projectId: "alpha" });
+      for (const call of server.calls) {
+        expect(call.headers.get("authorization")).toBeNull();
+        expect(call.init.credentials).toBe(mode === "account" ? "same-origin" : "omit");
+      }
+      expect(server.ops()).toEqual(mode === "account" ? ["coordination.open", "session.describe", "knowledge.threads"] : ["coordination.open", "knowledge.threads"]);
+    }
   });
 
-  it.each([
-    [401, refusal("unauthenticated", 401, "invalid_credential")],
-    [403, refusal("forbidden", 403, "forbidden")],
-    [401, operationJson(401, { code: "invalid_credential" })],
-  ])("reports a describe refusal with HTTP %s as an access error", async (status, answer) => {
-    stubOperations(() => answer.clone());
-    const cause = await knowledgeIdentity(INSTALLATION_TOKEN, "installation").catch(error => error);
-    expect(cause).toMatchObject({ status, failure: { code: "invalid_credential" } });
-    expect(isKnowledgeAccessError(cause)).toBe(true);
+  it("moves a write's idempotency key to the Idempotency-Key header only", async () => {
+    const { server, client, token } = await setup("token");
+    const result = await client.knowledgeRequest<{ value: { id: string } }>(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" });
+    expect(result).toEqual({ value: { id: "w1" } });
+    const call = server.calls.find(entry => entry.op === "knowledge.create_task")!;
+    expect(call.headers.get("idempotency-key")).toBe(KEY);
+    expect(JSON.parse(call.body)).toEqual({ projectId: "alpha", title: "T", description: "D", priority: "now" });
   });
 
-  it.each([
-    ["a retired identity body with an owner session", { principal: { id: "owner", kind: "owner" }, credential: { kind: "owner_session" }, installationAuthority: true }],
-    ["a description without full authority", { ...fullDescription("token"), fullAuthority: false }],
-    ["a description of another mode", fullDescription("open")],
-    ["an installation description with an account", { ...fullDescription("token"), actor: { kind: "installation", accountId: "owner" } }],
-  ])("never derives an identity from %s", async (_label, body) => {
-    stubOperations(() => operationJson(200, body));
-    const cause = await knowledgeIdentity(INSTALLATION_TOKEN, "installation").catch(error => error);
-    expect(cause).toMatchObject({ status: 0, failure: { code: "load_failed" } });
-    expect(isKnowledgeAccessError(cause)).toBe(false);
+  it("returns a created thread as { value: thread } and refuses one about another project as an uncertain write", async () => {
+    const { server, client, token } = await setup("token");
+    const input = { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" };
+    await expect(client.knowledgeRequest(token, "create_thread", input)).resolves.toEqual({ value: thread });
+    expect(JSON.parse(server.calls.at(-1)!.body)).toEqual({ projectId: "alpha", title: "Title", body: "Body" });
+    server.overrides.push(call => call.op === "knowledge.create_thread" ? json(200, { thread: { ...thread, projectId: "beta" } }) : undefined);
+    const error = await rejection(client.knowledgeRequest(token, "create_thread", input));
+    expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(error).toMatchObject({ effect: "unknown", reason: "mismatched_response" });
   });
 
-  it("keeps an unavailable controller a load failure", async () => {
-    stubOperations(() => refusal("unavailable", 503, "unavailable"));
-    const cause = await knowledgeIdentity("open-mode", "open").catch(error => error);
-    expect(cause).toMatchObject({ status: 503, failure: { code: "load_failed" } });
-    expect(isKnowledgeAccessError(cause)).toBe(false);
+  it("refuses a write without a key or with one outside the grammar, and a read with a key, before any request", async () => {
+    const { server, client, token } = await setup("token");
+    const write = (key: unknown) => client.knowledgeRequest(token, "create_reply", { projectId: "alpha", threadId: "t1", body: "B", ...(key === undefined ? {} : { idempotencyKey: key }) } as never);
+    for (const key of [undefined, "", "x".repeat(129), "has space", "zażółć", 7]) {
+      expect(await rejection(write(key))).toMatchObject({ status: 0, failure: { code: "invalid_idempotency_key" } });
+    }
+    await expect(write("k".repeat(128))).resolves.toEqual({ value: { id: "w1" } });
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t", idempotencyKey: KEY } as never)))
+      .toMatchObject({ status: 0, failure: { code: "invalid_idempotency_key" } });
+    expect(server.ops().filter(op => op.startsWith("knowledge."))).toEqual(["knowledge.create_reply"]);
   });
 
-  it("rejects a cancelled describe with the signal's reason, not an access error", async () => {
-    vi.stubGlobal("fetch", vi.fn((_path: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
-      init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
-    })));
-    const abort = new AbortController();
-    const reason = new DOMException("Superseded", "AbortError");
-    const result = knowledgeIdentity(INSTALLATION_TOKEN, "installation", abort.signal).catch(error => error);
-    abort.abort(reason);
-    expect(await result).toBe(reason);
+  it("refuses project and projects, which have their own functions, and an invalid project ID without a request", async () => {
+    const { server, client, token } = await setup("token");
+    for (const operation of ["project", "projects"] as const) {
+      expect(await rejection(client.knowledgeRequest(token, operation, { projectId: "alpha" } as never))).toMatchObject({ status: 0, failure: { code: "unsupported_operation" } });
+    }
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "-bad", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "invalid_project_id" } });
+    expect(await rejection(client.knowledgeRequest(token, "search", { projectId: "alpha", query: "x".repeat(70_000) } as never))).toMatchObject({ status: 0, failure: { code: "request_too_large" } });
+    expect(server.fetch).not.toHaveBeenCalled();
   });
 
-  it("does not notify an account session about a shared-read refusal", async () => {
-    const lost = vi.fn();
-    createAccountKnowledgeSession(lost).activate();
-    stubOperations(() => refusal("unauthenticated", 401, "invalid_credential"));
-    await expect(knowledgeIdentity(INSTALLATION_TOKEN, "installation")).rejects.toMatchObject({ status: 401 });
+  it("sends only the deferred operations to the legacy route, as before, with the session's credential alone and no binding", async () => {
+    const { server, client, token } = await setup("account");
+    await client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" });
+    await client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
+    expect(server.ops()).toEqual(["legacy", "legacy"]);
+    for (const call of server.calls) {
+      expect(call.headers.get("authorization")).toBeNull();
+      expect(call.headers.get("coordination-session")).toBeNull();
+      expect(call.headers.get("idempotency-key")).toBeNull();
+      expect(call.init.credentials).toBe("same-origin");
+    }
+    expect(JSON.parse(server.calls[1]!.body)).toEqual({ operation: "archive_project", input: { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 } });
+  });
+
+  it("uses the installation bearer alone on the legacy route and no cookie", async () => {
+    const { server, client, token } = await setup("token");
+    await client.knowledgeRequest(token, "attachments", { projectId: "alpha", recordId: "t", recordKind: "task" });
+    expect(server.calls[0]!.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+    expect(server.calls[0]!.init.credentials).toBe("omit");
+  });
+});
+
+describe("knowledge client: refusals", () => {
+  it("keeps the released reason and status, revision conflicts included, and never falls back to another route", async () => {
+    const { server, client, token } = await setup("token");
+    server.overrides.push(call => call.op === "knowledge.update_task" ? refusal("conflict", 409, "revision_conflict", "none", "not_started") : undefined);
+    server.overrides.push(call => call.op === "knowledge.task" ? refusal("not_found", 404, "record_not_found", "none") : undefined);
+    const conflict = await rejection(client.knowledgeRequest(token, "update_task", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, taskId: "t", title: "T", description: "D", priority: "now", status: "open" }));
+    expect(conflict).toBeInstanceOf(client.KnowledgeClientError);
+    expect(conflict).toMatchObject({ status: 409, failure: { code: "revision_conflict" } });
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 404, failure: { code: "record_not_found" } });
+    expect(server.ops()).toEqual(["coordination.open", "knowledge.update_task", "knowledge.task"]);
+  });
+
+  it("does not believe a refusal the controller cannot release", async () => {
+    const { server, client, token } = await setup("token");
+    const answers = [
+      json(404, { error: { category: "not_found", status: 404, reason: "x", retry: "none", effect: null, extra: 1 } }),
+      json(404, { error: { category: "conflict", status: 409, reason: "revision_conflict", retry: "none", effect: null } }),
+      json(404, { error: { category: "not_found", status: 404, reason: "Has Upper", retry: "none", effect: null } }),
+      json(404, { error: { category: "not_found", status: 404, reason: "x", retry: "none", effect: "unknown" } }),
+    ];
+    for (const answer of answers) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.task" ? answer : undefined);
+      expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 404, failure: { code: "malformed_error" } });
+    }
+  });
+
+  it("keeps the key of a write whose outcome is unknown, committed, or held by an earlier attempt", async () => {
+    const { server, client, token } = await setup("token");
+    const input = { projectId: "alpha", memoryId: "m", expectedRevision: 1, idempotencyKey: KEY };
+    const cases: [Response | (() => never), string, string][] = [
+      [refusal("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown"), "unknown", "previous_attempt_outcome_unknown"],
+      [refusal("conflict", 409, "request_in_progress", "none", "not_started"), "unknown", "request_in_progress"],
+      [refusal("internal", 500, "commit_failed", "inspect_first", "committed"), "committed", "commit_failed"],
+      [json(502, { gateway: true }), "unknown", "malformed_error"],
+      [json(200, { value: { id: "w1" }, extra: true }), "unknown", "malformed_response"],
+      [new Response("x".repeat(256 * 1024 + 1), { status: 200, headers: { "Content-Type": "application/json" } }), "unknown", "malformed_response"],
+      [() => { throw new TypeError("network"); }, "unknown", "transport_failed"],
+    ];
+    for (const [answer, effect, reason] of cases) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.archive_memory" ? (typeof answer === "function" ? answer() : answer) : undefined);
+      const error = await rejection(client.knowledgeRequest(token, "archive_memory", input));
+      expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error).not.toBeInstanceOf(client.KnowledgeClientError);
+      expect(error).toMatchObject({ effect, reason });
+    }
+    expect(server.writes("knowledge.archive_memory")).toBe(cases.length);
+  });
+
+  it("reports a read's transport failure and an oversized answer as status 0 failures", async () => {
+    const { server, client, token } = await setup("token");
+    server.overrides.push(call => call.op === "knowledge.task" ? new Response("x".repeat(256 * 1024 + 1), { status: 200, headers: { "Content-Type": "application/json" } }) : undefined);
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    server.overrides.splice(0, 1, call => { if (call.op === "knowledge.task") throw new TypeError("network"); return undefined; });
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "transport_failed" } });
+  });
+
+  it("copies only the checked fields of a legacy refusal", async () => {
+    const { server, client, token } = await setup("token");
+    server.overrides.push(() => json(413, { code: "attachment_limit", error: "Too big", currentRevision: 3, secret: "s", details: { violations: [{ constraint: "fileBytes" }], recovery: "Remove files" } }));
+    const error = await rejection(client.knowledgeRequest(token, "check_attachment_batch", { projectId: "alpha", recordId: "t", recordKind: "task", files: [] } as never));
+    expect(error).toMatchObject({ status: 413 });
+    expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "attachment_limit", error: "Too big", currentRevision: 3, details: { violations: [{ constraint: "fileBytes" }], recovery: "Remove files" } });
+    server.overrides.splice(0, 1, () => json(500, {}));
+    expect(await rejection(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }))).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+  });
+});
+
+describe("knowledge client: tab coordination", () => {
+  it("submits a write once: a stale binding is coordination_lost, never a second submission or a lost login", async () => {
+    const { server, client, token, lost } = await setup("token");
+    await client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" });
+    server.invalidate();
+    const input = { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" };
+    const error = await rejection(client.knowledgeRequest(token, "create_thread", input));
+    expect(error).toMatchObject({ status: 0, failure: { code: "coordination_lost" } });
+    expect(client.isKnowledgeSessionLoss(error)).toBe(false);
+    expect(client.isKnowledgeAccessError(error)).toBe(false);
     expect(lost).not.toHaveBeenCalled();
+    expect(server.writes("knowledge.create_thread")).toBe(1);
+    // The next submission, by the person, opens a new binding.
+    await expect(client.knowledgeRequest(token, "create_thread", input)).resolves.toEqual({ value: thread });
+    expect(server.presented().slice(-2)).toEqual([["coordination.open", null], ["knowledge.create_thread", secretOf(2)]]);
+  });
+
+  it("repeats a read once with a fresh binding after a stale refusal", async () => {
+    const { server, client, token } = await setup("token");
+    await client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" });
+    server.invalidate();
+    await expect(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" })).resolves.toEqual({ items: [], nextOffset: null });
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["knowledge.task", secretOf(1)], ["knowledge.task", secretOf(1)], ["coordination.open", null], ["knowledge.task", secretOf(2)],
+    ]);
+  });
+
+  it("never reads or writes unbound in account scope when no binding can be opened", async () => {
+    const { server, client, token } = await setup("account");
+    server.capacity = false;
+    expect(await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" })))
+      .toMatchObject({ status: 0, failure: { code: "coordination_capacity" } });
+    expect(server.ops()).toEqual(["coordination.open"]);
+  });
+
+  it("shares the tab's one binding between content reads, writes and project reads", async () => {
+    const { server, client, token } = await setup("token");
+    await Promise.all([
+      client.knowledgeRequest(token, "tasks", { projectId: "alpha" }),
+      client.knowledgeProject(token, "alpha"),
+      client.knowledgeProjects(token, 0),
+    ]);
+    await client.knowledgeRequest(token, "create_memory", { projectId: "alpha", idempotencyKey: KEY, title: "T", body: "B", category: "decision", tags: [], legacyId: null, sources: [] } as never);
+    expect(server.ops().filter(op => op === "coordination.open")).toHaveLength(1);
+    for (const call of server.calls.slice(1)) expect(call.headers.get("coordination-session")).toBe(secretOf(1));
+  });
+
+  it("refuses every request through an ended tab handle and a credential of another scope, without sending", async () => {
+    const { server, client, tabs, token } = await setup("token");
+    tabs.endTabCoordination();
+    expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    expect(await rejection(client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" }))).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    expect(await rejection(client.knowledgeProjects(token, 0))).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    const mismatched = client.createKnowledgeSession(session, tabs.beginTabCoordination("token"));
+    expect(await rejection(client.knowledgeRequest(mismatched.credential, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "coordination_scope_mismatch" } });
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a write that succeeded after its tab handle ended as committed, never as a refusal", async () => {
+    const { server, client, tabs, token } = await setup("token");
+    server.overrides.push(call => {
+      if (call.op !== "knowledge.create_reply") return undefined;
+      tabs.endTabCoordination();
+      return json(200, { value: { id: "r1" } });
+    });
+    const error = await rejection(client.knowledgeRequest(token, "create_reply", { projectId: "alpha", threadId: "t", body: "B", idempotencyKey: KEY }));
+    expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(error).toMatchObject({ effect: "committed", reason: "coordination_ended" });
+  });
+});
+
+describe("knowledge client: session loss", () => {
+  it("reports a lost login once, also for concurrent failures, and keeps the code the views map", async () => {
+    const { server, client, token, lost } = await setup("token");
+    server.overrides.push(call => call.op.startsWith("knowledge.") || call.op === "legacy" ? lostLogin("not_started") : undefined);
+    const results = await Promise.all([
+      rejection(client.knowledgeRequest(token, "tasks", { projectId: "alpha" })),
+      rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" })),
+      rejection(client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" })),
+    ]);
+    for (const error of results) {
+      expect(error).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
+      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
+    }
+    expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports nothing for a deactivated session, a cancelled request or another session", async () => {
+    const { server, client, tab, token, lost, deactivate, credential } = await setup("token");
+    server.overrides.push(call => call.op.startsWith("knowledge.") ? lostLogin() : undefined);
+    const otherLost = vi.fn();
+    const other = client.createKnowledgeSession(credential, tab, otherLost);
+    other.activate();
+    deactivate();
+    await rejection(client.knowledgeRequest(token, "tasks", { projectId: "alpha" }));
+    expect(lost).not.toHaveBeenCalled();
+    expect(otherLost).not.toHaveBeenCalled();
+    const abort = new AbortController();
+    server.overrides.unshift(call => {
+      if (call.op !== "knowledge.task") return undefined;
+      abort.abort();
+      return lostLogin();
+    });
+    const again = client.createKnowledgeSession(credential, tab, otherLost);
+    again.activate();
+    await rejection(client.knowledgeRequest(again.credential, "task", { projectId: "alpha", taskId: "t" }, abort.signal));
+    expect(otherLost).not.toHaveBeenCalled();
+  });
+
+  it("refuses a forged credential and an agent credential locally", async () => {
+    const { server, client, tab } = await setup("token");
+    expect(await rejection(client.knowledgeRequest({ access: "installation" }, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 401 });
+    const agent = client.createKnowledgeSession({ kind: "agent", token: AGENT_TOKEN }, tab);
+    expect(agent.credential.access).toBeNull();
+    expect(await rejection(client.knowledgeRequest(agent.credential, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 401 });
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("knowledge client: identity", () => {
+  it("derives the actor and authority from session.describe with the session's credential", async () => {
+    for (const [mode, access, id, kind, authority] of [
+      ["open", "open", "installation", "installation", true], ["token", "installation", "installation", "installation", true], ["account", "account", "ada", "human", false],
+    ] as const) {
+      const { server, client, token } = await setup(mode);
+      const identity = await client.knowledgeIdentity(token, access);
+      expect(identity.principal).toEqual({ id, kind });
+      expect(identity.installationAuthority).toBe(authority);
+      expect(identity.description.mode).toBe(mode === "account" ? "better-auth" : mode);
+      expect(server.ops()).toEqual(["session.describe"]);
+      expect(server.calls[0]!.headers.get("coordination-session")).toBeNull();
+    }
+  });
+
+  it("refuses an access that does not name the session's view, without a request", async () => {
+    const { server, client, token } = await setup("token");
+    expect(await rejection(client.knowledgeIdentity(token, "account"))).toMatchObject({ status: 401 });
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("treats another described account as a lost login", async () => {
+    const { server, client, token, lost } = await setup("account");
+    server.account = "bob";
+    const error = await rejection(client.knowledgeIdentity(token, "account"));
+    expect(error).toMatchObject({ status: 401, reason: "account_changed" });
+    expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps a refused description to an access error and an untrustworthy one to a load failure", async () => {
+    const { server, client, token, lost } = await setup("token");
+    server.overrides.push(() => refusal("forbidden", 403, "forbidden", "none"));
+    expect(await rejection(client.knowledgeIdentity(token, "installation"))).toMatchObject({ status: 403, failure: { code: "invalid_credential" } });
+    server.overrides.splice(0, 1, () => json(200, { ...fullDescription("open") }));
+    expect(await rejection(client.knowledgeIdentity(token, "installation"))).toMatchObject({ status: 0, failure: { code: "load_failed" } });
+    expect(lost).not.toHaveBeenCalled();
+  });
+});
+
+describe("knowledge client: project discovery", () => {
+  it("lists projects without parentless registrations, by name and ID, 25 to a page", async () => {
+    const { server, client, token } = await setup("token");
+    const many = Array.from({ length: 30 }, (_, index) => project(`p${String(index).padStart(2, "0")}`, index % 2 ? "Beta" : "Alpha"));
+    server.items = [...many, parentless("11111111-1111-4111-8111-111111111111")].sort((a, b) => {
+      const key = (item: { projectId: string | null; registrations: { registrationId: string }[] }) => item.projectId === null ? `r:${item.registrations[0]!.registrationId}` : `p:${item.projectId}`;
+      return key(a as never) < key(b as never) ? -1 : 1;
+    });
+    const first = await client.knowledgeProjects(token, 0);
+    expect(first.items).toHaveLength(25);
+    expect(first.nextOffset).toBe(25);
+    expect(first.items[0]).toEqual({ id: "p00", name: "Alpha", status: "active" });
+    expect(first.items.slice(0, 15).every(item => item.name === "Alpha")).toBe(true);
+    const second = await client.knowledgeProjects(token, 25);
+    expect(second.items.map(item => item.id)).toEqual(["p21", "p23", "p25", "p27", "p29"]);
+    expect(second.nextOffset).toBeNull();
+    await expect(client.knowledgeProjects(token, 100)).resolves.toEqual({ items: [], nextOffset: null });
+    expect(await rejection(client.knowledgeProjects(token, -1))).toMatchObject({ status: 0, failure: { code: "invalid_offset" } });
+    for (const call of server.calls.filter(entry => entry.op === "project.list")) expect(call.headers.get("coordination-session")).toBe(secretOf(1));
+  });
+
+  it("reads the project header from project.status without inventing fields", async () => {
+    const { server, client, token } = await setup("token");
+    await expect(client.knowledgeProject(token, "alpha")).resolves.toEqual({ id: "alpha", name: "Alpha", status: "active", revision: 7, writable: true });
+    expect(JSON.parse(server.calls.at(-1)!.body)).toEqual({ projectId: "alpha", compact: false });
+    expect(await rejection(client.knowledgeProject(token, "-bad"))).toMatchObject({ status: 0, failure: { code: "invalid_project_id" } });
+    server.overrides.push(call => call.op === "project.status" ? refusal("not_found", 404, "project_not_found", "none") : undefined);
+    expect(await rejection(client.knowledgeProject(token, "alpha"))).toMatchObject({ status: 404, failure: { code: "project_not_found" } });
+  });
+
+  it("reports a lost login of discovery to the session", async () => {
+    const { server, client, token, lost } = await setup("token");
+    server.overrides.push(call => call.op === "project.list" ? lostLogin() : undefined);
+    const error = await rejection(client.knowledgeProjects(token, 0));
+    expect(client.isKnowledgeAccessError(error)).toBe(true);
+    expect(lost).toHaveBeenCalledTimes(1);
   });
 });

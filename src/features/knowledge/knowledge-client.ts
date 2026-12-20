@@ -1,125 +1,324 @@
-import type { KnowledgeFailure, KnowledgeInput, KnowledgeOperation } from "@/shared/contracts/knowledge";
-import type { BrowserSession } from "@/shared/contracts/authentication";
-import { describeSession, ProjectReadError, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { isLegacyKnowledgeOperation, type KnowledgeFailure, type KnowledgeInput, type KnowledgeOperation, type KnowledgePage } from "@/shared/contracts/knowledge";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import {
+  checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, legacyKnowledgeTransport, listAllProjects,
+  ProjectReadError, projectStatus, type ProjectReadCredential, type SessionDescription,
+} from "@/features/projects/project-reads-client";
+
+/**
+ * The browser data client of the Knowledge views (D3-2b). Every call runs
+ * under the dashboard's current session: the account cookie alone, the
+ * installation bearer alone, or nothing in open mode; there is no separate
+ * Knowledge credential. The content operations and thread creation go to
+ * `/api/operations/knowledge.<name>` through the project reads client, with
+ * its credential checks, bounds and the tab's coordination binding; project
+ * discovery and the project header use `project.list` and `project.status`,
+ * and the identity `session.describe`. Only the eight operations still
+ * deferred to D3-3 and D3-2c (`isLegacyKnowledgeOperation`) use the legacy
+ * `/api/knowledge` route, with their original request shape and allowances.
+ * A refusal is never retried on another route, credential or mode, and a
+ * submitted write is never sent again by this client.
+ *
+ * A credential belongs to one mounted session (`createKnowledgeSession`): the
+ * dashboard credential and tab handle it was made with, and the callback it
+ * reports a lost login to. Its report is made at most once, only while it is
+ * active, never for a cancelled request, and never for a stale coordination
+ * binding, which is a retryable failure of its own (status 0). A late answer
+ * of an ended tab handle is never delivered.
+ */
 
 export class KnowledgeClientError extends Error {
-  constructor(readonly failure: KnowledgeFailure, readonly status: number) { super(failure.error); }
+  /** The released or local reason; `failure.code` keeps the code the views map. */
+  readonly reason: string;
+  constructor(readonly failure: KnowledgeFailure, readonly status: number, reason?: string) {
+    super(failure.error);
+    this.reason = reason ?? failure.code;
+  }
 }
 
 /**
- * Sentinel selecting the closed account-session transport: the HttpOnly
- * session cookie is the sole credential, so requests carry no Authorization
- * header at all (cookie plus bearer is a 401 by contract) and no secret is
- * ever stored in the browser. Only knowledge routes that accept the cookie
- * are reachable this way; unconverted routes keep their token-only denial.
+ * A write whose effect this client cannot rule out: the controller reported
+ * it unknown, committed or with unconfirmed cleanup, an earlier attempt with
+ * the same key is still running or unknown, or no trustworthy answer arrived
+ * after it was sent. It is deliberately not a `KnowledgeClientError`: keep
+ * the idempotency key and let a person decide whether to repeat the request
+ * with it, which replays a completed write instead of writing again.
  */
-export const ACCOUNT_SESSION = "__account_session__";
-
-export interface AccountKnowledgeSession {
-  readonly transport: typeof ACCOUNT_SESSION;
-  sessionLost(signal?: AbortSignal): void;
-}
-export type KnowledgeCredential = string | AccountKnowledgeSession;
-
-/** A capability owned by one mounted account session, never a global listener. */
-export function createAccountKnowledgeSession(onSessionLost: () => void) {
-  let active = false;
-  let reported = false;
-  const credential: AccountKnowledgeSession = {
-    transport: ACCOUNT_SESSION,
-    sessionLost(signal) {
-      if (!active || reported || signal?.aborted) return;
-      reported = true;
-      onSessionLost();
-    },
-  };
-  return { credential, activate() { active = true; return () => { active = false; }; } };
+export class KnowledgeWriteOutcomeError extends Error {
+  constructor(readonly reason: string, readonly effect: "unknown" | "committed" | "cleanup_unconfirmed", readonly status: number) {
+    super("The outcome of the Knowledge write is unknown.");
+    this.name = "KnowledgeWriteOutcomeError";
+  }
 }
 
-const accountMode = (token: KnowledgeCredential) => typeof token !== "string" || token === ACCOUNT_SESSION;
-const sessionLost = (token: KnowledgeCredential, signal?: AbortSignal) => {
-  if (typeof token !== "string") token.sessionLost(signal);
-};
+/** Who mounted the Knowledge view: the installation dashboard in open or token mode, or the account dashboard. */
+export type KnowledgeAccess = "open" | "installation" | "account";
 
-export async function knowledgeRequest<T, K extends KnowledgeOperation = KnowledgeOperation>(token: KnowledgeCredential, operation: K, input: KnowledgeInput<K>, signal?: AbortSignal): Promise<T> {
-  const response = await fetch("/api/knowledge", {
-    method: "POST", cache: "no-store",
-    ...(accountMode(token) ? { credentials: "same-origin" as const } : {}),
-    headers: {
-      "Content-Type": "application/json",
-      ...(accountMode(token) ? {} : { Authorization: `Bearer ${token}` }),
-    },
-    body: JSON.stringify({ operation, input }), signal,
-  });
-  // HTTP status is authoritative even if an expired-session answer has no JSON body.
-  if (response.status === 401) sessionLost(token, signal);
-  const value = await response.json();
-  if (!response.ok) throw new KnowledgeClientError(value, response.status);
-  return value as T;
-}
-
-/** Who mounted the Knowledge view: the account dashboard, or the installation dashboard's open, installation or separate scoped credential. */
-export type KnowledgeAccess = "installation" | "open" | "scoped" | "account";
+/** An opaque handle of one mounted session; only `createKnowledgeSession` makes one. */
+export interface KnowledgeCredential { readonly access: KnowledgeAccess | null }
 
 /**
  * The actor the Knowledge view renders for. `principal.id` keys drafts, search
  * state and remounts: the account ID, or `installation` for the installation
  * actor. `installationAuthority` is true only when `session.describe` reports
  * full authority; it enables controls the controller still authorizes on every
- * request, and no permission list of the description is read for anything.
+ * request. `description` is the validated description itself, a hint for the
+ * view and never an authorization decision.
  */
-export interface KnowledgeIdentity { principal: { id: string; kind: string }; installationAuthority: boolean }
+export interface KnowledgeIdentity { principal: { id: string; kind: string }; installationAuthority: boolean; description: SessionDescription }
 
-const accessDenied = (status: number) => new KnowledgeClientError({ code: "invalid_credential", error: "Knowledge access denied." }, status);
-const identityUnavailable = (status: number) => new KnowledgeClientError({ code: "load_failed", error: "Could not load knowledge identity." }, status);
-
-/** The one shared-read credential for a non-account view; the project reads client refuses a bearer outside its kind's grammar before sending it. */
-function describedCredential(token: string, access: Exclude<KnowledgeAccess, "account">): ProjectReadCredential {
-  if (access === "open") return { kind: "open" };
-  // A separate Knowledge credential is an agent token; the controller accepts one on the API listener only in account mode.
-  return access === "installation" ? { kind: "installation", token } : { kind: "agent", token };
+interface Session {
+  readonly credential: ProjectReadCredential;
+  readonly tab: TabCoordination;
+  /** The local refusal of a credential that may not be used with this view, or null. */
+  readonly refusal: string | null;
+  lost(signal?: AbortSignal): void;
 }
 
-function describedIdentity(description: SessionDescription): KnowledgeIdentity {
-  return {
-    principal: { id: description.actor.accountId ?? "installation", kind: description.actor.kind },
-    installationAuthority: description.fullAuthority === true,
-  };
-}
+const sessions = new WeakMap<KnowledgeCredential, Session>();
 
-/** A refusal is an access error; a local refusal to send is one too. Anything untrustworthy is a load failure, never an identity. */
-function describeFailure(error: unknown): unknown {
-  if (!(error instanceof ProjectReadError)) return error;
-  if (error.status === 401 || error.status === 403) return accessDenied(error.status);
-  if (error.status === 0 && error.reason === "invalid_credential") return accessDenied(401);
-  return identityUnavailable(error.status);
+const ACCESS: Readonly<Record<string, KnowledgeAccess>> = Object.freeze({ session: "account", installation: "installation", open: "open" });
+const SCOPE: Readonly<Record<KnowledgeAccess, TabCoordination["scope"]>> = Object.freeze({ account: "account", installation: "token", open: "open" });
+
+/** A fresh copy of a supported credential, or null: a scoped agent credential is never a Knowledge credential. */
+function copyCredential(credential: ProjectReadCredential): ProjectReadCredential | null {
+  const kind: unknown = typeof credential === "object" && credential !== null ? (credential as { kind?: unknown }).kind : undefined;
+  if (kind === "session" || kind === "open") return Object.freeze<ProjectReadCredential>({ kind });
+  if (kind === "installation") {
+    const token: unknown = (credential as { token?: unknown }).token;
+    return typeof token === "string" ? Object.freeze<ProjectReadCredential>({ kind, token }) : null;
+  }
+  return null;
 }
 
 /**
- * The Knowledge actor. The account view keeps the provider session probe, so
- * an expired session reaches its owning callback; every other view reads
- * `session.describe` with exactly the credential its access names, and never
- * falls back to another credential, route or mode.
+ * The credential of one mounted session. `onSessionLost` is called at most
+ * once, for a lost login of a request that was not cancelled, and only while
+ * `activate`'s registration stands. The tab handle must belong to the
+ * credential's scope (and in account scope name the account).
+ */
+export function createKnowledgeSession(credential: ProjectReadCredential, coordination: TabCoordination, onSessionLost?: () => void) {
+  const copy = copyCredential(credential);
+  const access = copy ? ACCESS[copy.kind] ?? null : null;
+  let refusal: string | null = access === null ? "invalid_credential" : null;
+  if (access !== null) {
+    const scope: unknown = typeof coordination === "object" && coordination !== null ? coordination.scope : undefined;
+    if (scope !== SCOPE[access]) refusal = "coordination_scope_mismatch";
+  }
+  let active = false;
+  let reported = false;
+  const handle: KnowledgeCredential = Object.freeze({ access });
+  sessions.set(handle, {
+    credential: copy ?? Object.freeze<ProjectReadCredential>({ kind: "open" }),
+    tab: coordination,
+    refusal,
+    lost(signal) {
+      if (!active || reported || signal?.aborted || !onSessionLost) return;
+      reported = true;
+      onSessionLost();
+    },
+  });
+  return { credential: handle, activate() { active = true; return () => { active = false; }; } };
+}
+
+const accessDenied = (status: number, reason = "invalid_credential") =>
+  new KnowledgeClientError({ code: "invalid_credential", error: "Knowledge access denied." }, status, reason);
+const identityUnavailable = (status: number, reason = "load_failed") =>
+  new KnowledgeClientError({ code: "load_failed", error: "Could not load knowledge identity." }, status, reason);
+const localFailure = (reason: string) => new KnowledgeClientError({ code: reason, error: "Knowledge request refused." }, 0);
+
+/** The session of a handle; a forged or unusable one never sends anything. */
+function sessionOf(token: KnowledgeCredential): Session {
+  const session = typeof token === "object" && token !== null ? sessions.get(token) : undefined;
+  if (!session) throw accessDenied(401);
+  if (session.refusal === "invalid_credential") throw accessDenied(401);
+  if (session.refusal) throw localFailure(session.refusal);
+  return session;
+}
+
+/** Effects a write refusal can report that leave the request's outcome open. */
+const UNCERTAIN_EFFECTS: ReadonlySet<string> = new Set(["unknown", "committed", "cleanup_unconfirmed"]);
+/** Refusals of a write whose key belongs to an attempt that may still take or have taken effect. */
+const UNCERTAIN_REASONS: ReadonlySet<string> = new Set(["request_in_progress", "previous_attempt_outcome_unknown"]);
+
+/**
+ * A failure as the views see it. A lost login (any 401 that is not a
+ * coordination refusal: those reach here with status 0) is reported to the
+ * owning session and keeps the `invalid_credential` code; any other answer
+ * keeps the released status and reason. Cancellation keeps the signal's reason.
+ */
+function viewFailure(session: Session, error: unknown, write: boolean, signal: AbortSignal | undefined): unknown {
+  if (!(error instanceof ProjectReadError)) return error;
+  if (error.status === 401) session.lost(signal);
+  const effect = error.effect !== null && UNCERTAIN_EFFECTS.has(error.effect) ? error.effect as KnowledgeWriteOutcomeError["effect"] : null;
+  if (write && (effect !== null || UNCERTAIN_REASONS.has(error.reason))) return new KnowledgeWriteOutcomeError(error.reason, effect ?? "unknown", error.status);
+  if (error.status === 401) return accessDenied(401, error.reason);
+  return new KnowledgeClientError({ code: error.reason, error: "Knowledge request failed." }, error.status, error.reason);
+}
+
+/** Legacy writes: their effect is never ruled out without a trustworthy answer. */
+const LEGACY_WRITES: ReadonlySet<string> = new Set(["archive_project", "restore_project", "link_runtime", "create_attachment"]);
+const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const MAX_FAILURE_TEXT = 1000;
+const MAX_VIOLATIONS = 100;
+
+/** The fields of a legacy refusal the views read, each checked; nothing else is kept. */
+function legacyFailure(value: unknown): KnowledgeFailure {
+  const body = typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const failure: KnowledgeFailure = {
+    code: typeof body.code === "string" && FAILURE_CODE.test(body.code) ? body.code : "request_failed",
+    error: typeof body.error === "string" && body.error.length <= MAX_FAILURE_TEXT ? body.error : "Knowledge request failed.",
+  };
+  if (typeof body.currentRevision === "number" && Number.isSafeInteger(body.currentRevision) && body.currentRevision >= 1) failure.currentRevision = body.currentRevision;
+  const details = body.details;
+  if (typeof details === "object" && details !== null && !Array.isArray(details)) {
+    const { violations, recovery } = details as Record<string, unknown>;
+    if (Array.isArray(violations) && violations.length <= MAX_VIOLATIONS && violations.every(item => typeof item === "object" && item !== null && !Array.isArray(item))
+      && typeof recovery === "string" && recovery.length <= MAX_FAILURE_TEXT) {
+      failure.details = { violations: violations.map(item => ({ ...(item as object) })) as NonNullable<KnowledgeFailure["details"]>["violations"], recovery };
+    }
+  }
+  return failure;
+}
+
+/**
+ * One deferred operation on `/api/knowledge`, as before D3-2b: `{ operation,
+ * input }` with the key inside the input and the route's own request and
+ * response allowances (D3-2c owns the attachment limits). Only the
+ * credential is the session's, exclusively, and only while its tab handle is live.
+ */
+async function legacyRequest<T>(session: Session, operation: string, input: unknown, signal: AbortSignal | undefined): Promise<T> {
+  const write = LEGACY_WRITES.has(operation);
+  let transport: ReturnType<typeof legacyKnowledgeTransport>;
+  try { transport = legacyKnowledgeTransport(session.credential, session.tab); } catch (error) { throw viewFailure(session, error, false, signal); }
+  const uncertain = (reason: string, effect: KnowledgeWriteOutcomeError["effect"] = "unknown") =>
+    write ? new KnowledgeWriteOutcomeError(reason, effect, 0) : localFailure(reason);
+  let response: Response;
+  try {
+    response = await fetch("/api/knowledge", {
+      method: "POST", mode: "same-origin", cache: "no-store", credentials: transport.credentials, redirect: "error", referrerPolicy: "strict-origin",
+      headers: transport.headers, body: JSON.stringify({ operation, input }), signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+    throw uncertain("transport_failed");
+  }
+  let value: unknown;
+  try { value = await response.json(); } catch {
+    if (signal?.aborted) throw signal.reason;
+    value = undefined;
+  }
+  // An answer that arrives after the tab handle ended belongs to no current view.
+  if (!transport.live()) throw response.ok ? uncertain("coordination_ended", "committed") : localFailure("coordination_ended");
+  // HTTP status is authoritative even if an expired-session answer has no JSON body.
+  if (response.status === 401) {
+    session.lost(signal);
+    throw new KnowledgeClientError({ ...legacyFailure(value), code: "invalid_credential" }, 401);
+  }
+  if (!response.ok) {
+    const failure = legacyFailure(value);
+    if (write && response.status >= 500) throw new KnowledgeWriteOutcomeError(failure.code, "unknown", response.status);
+    throw new KnowledgeClientError(failure, response.status);
+  }
+  if (response.status !== 200 || typeof value !== "object" || value === null || Array.isArray(value)) throw uncertain("malformed_response");
+  return value as T;
+}
+
+const IDEMPOTENCY_FIELD = "idempotencyKey";
+
+/**
+ * One Knowledge operation for the views. A content operation or thread
+ * creation sends its input without `idempotencyKey`, whose value, required on
+ * a write and refused on a read, becomes the `Idempotency-Key` header; thread
+ * creation resolves as `{ value: thread }`. `project` and `projects` are not
+ * operations here: use `knowledgeProject` and `knowledgeProjects`.
+ */
+export async function knowledgeRequest<T, K extends KnowledgeOperation = KnowledgeOperation>(token: KnowledgeCredential, operation: K, input: KnowledgeInput<K>, signal?: AbortSignal): Promise<T> {
+  const session = sessionOf(token);
+  if (isLegacyKnowledgeOperation(operation)) return legacyRequest<T>(session, operation, input, signal);
+  if (!isKnowledgeOperationName(operation)) throw localFailure("unsupported_operation");
+  const write = isKnowledgeWrite(operation);
+  if (typeof input !== "object" || input === null || Array.isArray(input)) throw localFailure("invalid_input");
+  const { [IDEMPOTENCY_FIELD]: key, ...rest } = input as unknown as Record<string, unknown>;
+  const present = Object.prototype.hasOwnProperty.call(input, IDEMPOTENCY_FIELD);
+  if (write ? typeof key !== "string" : present) throw localFailure("invalid_idempotency_key");
+  try {
+    const result: unknown = await knowledgeOperation(session.credential, operation, rest, { signal, tab: session.tab, ...(write ? { idempotencyKey: key as string } : {}) });
+    return result as T;
+  } catch (error) {
+    throw viewFailure(session, error, write, signal);
+  }
+}
+
+/** A refusal of the identity read is an access error; anything untrustworthy is a load failure, never an identity. */
+function describeFailure(session: Session, error: unknown, signal: AbortSignal | undefined): unknown {
+  if (!(error instanceof ProjectReadError)) return error;
+  if (error.status === 401) { session.lost(signal); return accessDenied(401, error.reason); }
+  if (error.status === 403) return accessDenied(403, error.reason);
+  if (error.status === 0 && error.reason === "invalid_credential") return accessDenied(401);
+  return identityUnavailable(error.status, error.reason);
+}
+
+/**
+ * The Knowledge actor, from `session.describe` with exactly the session's
+ * credential; `access` must name that credential's view. In account scope the
+ * described account must be the tab's: another account is a lost login.
  */
 export async function knowledgeIdentity(token: KnowledgeCredential, access: KnowledgeAccess, signal?: AbortSignal): Promise<KnowledgeIdentity> {
-  if (access === "account") {
-    if (!accountMode(token)) throw accessDenied(401);
-    const response = await fetch("/api/auth/get-session", { credentials: "same-origin", cache: "no-store", signal });
-    if (response.status === 401) sessionLost(token, signal);
-    const session = await response.json().catch(() => null) as BrowserSession | null;
-    if (!response.ok || !session?.authenticated) {
-      if (response.ok) sessionLost(token, signal);
-      throw new KnowledgeClientError({ code: "invalid_credential", error: "Knowledge access denied." }, response.ok ? 401 : response.status);
-    }
-    if (typeof session.principal?.id !== "string" || !session.principal.id) throw identityUnavailable(0);
-    return { principal: { id: session.principal.id, kind: session.principal.kind }, installationAuthority: false };
-  }
-  // The account sentinel is never a bearer.
-  if (typeof token !== "string" || accountMode(token)) throw accessDenied(401);
+  const session = sessionOf(token);
+  if (token.access !== access) throw accessDenied(401);
+  let description: SessionDescription;
   try {
-    return describedIdentity(await describeSession(describedCredential(token, access), signal));
+    checkTabCoordination(session.credential, session.tab);
+    description = await describeSession(session.credential, signal);
+    checkTabCoordination(session.credential, session.tab);
   } catch (error) {
-    throw describeFailure(error);
+    throw describeFailure(session, error, signal);
+  }
+  if (access === "account" && description.actor.accountId !== session.tab.accountId) {
+    session.lost(signal);
+    throw accessDenied(401, "account_changed");
+  }
+  return {
+    principal: { id: description.actor.accountId ?? "installation", kind: description.actor.kind },
+    installationAuthority: description.fullAuthority === true,
+    description,
+  };
+}
+
+/** Projects per discovery page, as the legacy `projects` default. */
+export const KNOWLEDGE_PROJECT_PAGE_SIZE = 25;
+/** The legacy page offset bound. */
+const MAX_PROJECT_OFFSET = 1_000_000;
+
+export interface KnowledgeProjectEntry { id: string; name: string; status: "active" | "archived" }
+export interface KnowledgeProjectHeader extends KnowledgeProjectEntry { revision: number; writable: boolean }
+
+/**
+ * One page of the projects the session may read, from every `project.list`
+ * page: registrations without a project are left out, the rest ordered by
+ * name and then ID, as the legacy listing was, and paged locally.
+ */
+export async function knowledgeProjects(token: KnowledgeCredential, offset: number, signal?: AbortSignal): Promise<KnowledgePage<KnowledgeProjectEntry>> {
+  const session = sessionOf(token);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_PROJECT_OFFSET) throw localFailure("invalid_offset");
+  let listed: Awaited<ReturnType<typeof listAllProjects>>;
+  try { listed = await listAllProjects(session.credential, signal, session.tab); } catch (error) { throw viewFailure(session, error, false, signal); }
+  const projects: KnowledgeProjectEntry[] = [];
+  for (const item of listed) if (item.projectId !== null && item.status !== null) projects.push({ id: item.projectId, name: item.name, status: item.status });
+  projects.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const end = offset + KNOWLEDGE_PROJECT_PAGE_SIZE;
+  return { items: projects.slice(offset, end), nextOffset: end < projects.length ? end : null };
+}
+
+/** The header of one project from its detailed `project.status`; nothing the status does not report. */
+export async function knowledgeProject(token: KnowledgeCredential, projectId: string, signal?: AbortSignal): Promise<KnowledgeProjectHeader> {
+  const session = sessionOf(token);
+  try {
+    const status = await projectStatus(session.credential, projectId, signal, session.tab);
+    return { id: status.projectId, name: status.name, status: status.status, revision: status.revision, writable: status.writable };
+  } catch (error) {
+    throw viewFailure(session, error, false, signal);
   }
 }
 
