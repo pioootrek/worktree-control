@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
-import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource } from "@/shared/contracts/knowledge-memory";
+import { knowledgeMarkdownId } from "@/shared/contracts/knowledge-markdown";
+import type { KnowledgeExport, KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import type { KnowledgeMutationContext, KnowledgeReply, KnowledgeStore, KnowledgeTask, KnowledgeThread } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
@@ -59,7 +60,10 @@ function fixture() {
         && (!taskId || value.sources.some(source => source.kind === "task" && source.id === taskId)));
       return { items: items.slice(offset, offset + limit), nextOffset: items.length > offset + limit ? offset + limit : null };
     },
-    listSupersededPredecessors: () => ({ items: [], nextOffset: null }),
+    listSupersededPredecessors: (projectId: string, replacementId: string, limit: number) => {
+      const items = [...memories.values()].filter(value => value.projectId === projectId && value.status === "superseded" && value.supersededBy?.id === replacementId);
+      return { items: items.slice(0, limit), nextOffset: items.length > limit ? limit : null };
+    },
     listRelations: () => ({ items: [], nextOffset: null }),
     searchKnowledge: (...args: unknown[]) => { searches.push(args); return { items: [hit], nextOffset: null }; },
     saveMemory: vi.fn((value: KnowledgeMemory, expectedRevision: number | null, operation: string, context: KnowledgeMutationContext) => {
@@ -82,7 +86,7 @@ function fixture() {
   const run = (operation: string, input: object) => runMemoryContent(store as unknown as KnowledgeStore, { operation, input } as never, scope as never);
   const legacy = (changed = vi.fn()) => new KnowledgeMemoryService(store as unknown as KnowledgeStore,
     { authorizeKnowledge: () => undefined, describeIdentity: () => { throw new Error("unused"); } } as never, () => LATER, () => ids.shift()!, changed);
-  return { store, scope, run, legacy, events, saves, commits, searches, memories };
+  return { store, scope, run, legacy, events, saves, commits, searches, memories, tasks, put };
 }
 
 const external: KnowledgeSource = { kind: "external", label: "Doc", url: "https://example.com/doc" };
@@ -313,5 +317,107 @@ describe("legacy memory service", () => {
     const legacy = viaLegacy.legacy().execute({ operation: "approve_memory", input: { ...change("memory-1"), idempotencyKey: "key-1" } },
       { principalId: "agent-1", principalKind: "agent", credentialId: "c", authenticationMethod: "agent_token" } as AuthenticatedPrincipal) as { value: KnowledgeMemory };
     expect(operations).toEqual(legacy.value);
+  });
+});
+
+describe("Markdown export of imported record IDs", () => {
+  // Imported IDs: a line break with a heading, a link into another project and HTML;
+  // parentheses, `&knowledgeProject=` and `%`; non-ASCII with markup; CR line breaks; a bare `www.` host.
+  const TASK = "Imported task (1)\n# Heading [x](?view=knowledge&knowledgeProject=project-2&knowledgeTab=backlog&record=t) <b>x</b>";
+  const DECISION = "a b(c)\n&knowledgeProject=x%;";
+  const PROPOSAL = "zażółć 🙂*_~`|";
+  const OLD = "old\r\n[y]: ?knowledgeProject=project-2\r(";
+  const OLDER = "www.example.com";
+
+  function imported() {
+    const f = fixture();
+    f.put(f.tasks, task(TASK));
+    const cites: KnowledgeSource[] = [{ kind: "task", id: TASK, revision: 2 }];
+    const approval = { revision: 1, principalId: "account-1", approvedAt: NOW };
+    f.put(f.memories, memory(DECISION, PROJECT, { category: "decision", approval, sources: cites }));
+    f.put(f.memories, memory(PROPOSAL, PROJECT, { sources: cites }));
+    f.put(f.memories, memory(OLD, PROJECT, { category: "decision", status: "superseded", supersededBy: { id: DECISION, revision: 1 }, approval, sources: cites }));
+    f.put(f.memories, memory(OLDER, PROJECT, { category: "decision", status: "superseded", supersededBy: { id: OLD, revision: 1 }, sources: [external] }));
+    return f;
+  }
+  const input = { projectId: PROJECT, taskId: TASK, includeSuperseded: true };
+  const markdown = (f = imported()) => (f.run("export_context", { ...input, format: "markdown" }) as KnowledgeExport).content;
+
+  it("spells ordinary IDs exactly and percent-encodes everything else reversibly", () => {
+    for (const id of ["memory-1", "task-1", "3f2a9c1e-0b7d-4c2e-9a5f-1d2e3f4a5b6c", "snake_case.v2:x-1", "Imported1"]) expect(knowledgeMarkdownId(id)).toBe(id);
+    expect(knowledgeMarkdownId(DECISION)).toBe("a%20b%28c%29%0A%26knowledgeProject%3Dx%25%3B");
+    expect(knowledgeMarkdownId(PROPOSAL)).toBe("za%C5%BC%C3%B3%C5%82%C4%87%20%F0%9F%99%82%2A%5F%7E%60%7C");
+    expect(knowledgeMarkdownId(OLDER)).toBe("www%2Eexample.com");
+    // A `_` that could open or close emphasis, and an encoded `%`, so no spelling is ambiguous.
+    expect(["_lead", "a._x_", "a__b", "a%41"].map(knowledgeMarkdownId)).toEqual(["%5Flead", "a.%5Fx%5F", "a%5F%5Fb", "a%2541"]);
+    for (const id of [TASK, DECISION, PROPOSAL, OLD, OLDER, "a%41", "a._x_"]) {
+      const spelled = knowledgeMarkdownId(id);
+      expect(spelled).toMatch(/^[A-Za-z0-9._:%-]+$/);
+      expect(decodeURIComponent(spelled)).toBe(id);
+    }
+  });
+
+  it("writes task, memory and superseded IDs inert, and links that route to the exact project and record", () => {
+    const content = markdown();
+    expect(content).toContain(`Task: ${knowledgeMarkdownId(TASK)} (revision 2)`);
+    expect(content).toContain("ID: a%20b%28c%29%0A%26knowledgeProject%3Dx%25%3B; revision: 1; truncated: false");
+    expect(content).toContain(`ID: ${knowledgeMarkdownId(PROPOSAL)}; revision: 1; truncated: false`);
+    // Superseded history: inside quotes, the encoded ID with the quote's backslash escapes.
+    expect(content).toContain("> Current decision: a%20b%28c%29%0A%26knowledgeProject%3Dx%25%3B; history truncated: false");
+    expect(content).toContain("> Status: superseded; ID: old%0D%0A%5By%5D:%20%3FknowledgeProject%3Dproject\\-2%0D%28; revision: 1;");
+    expect(content).toContain("> Status: superseded; ID: www%2Eexample\\.com; revision: 1;");
+    // Every link is a line of its own, its target without parentheses or spaces, and decodes to the exact record of this project.
+    const links = content.split("\n").filter(line => line.startsWith("[Open "));
+    expect(links).toHaveLength(5);
+    const routes = links.map(line => {
+      const match = /^\[Open (task|memory|superseded memory)\]\(\?([A-Za-z0-9._~%&=-]+)\)$/.exec(line);
+      expect(match).not.toBeNull();
+      const query = new URLSearchParams(match![2]);
+      return [match![1], query.get("view"), query.get("knowledgeProject"), query.get("knowledgeTab"), query.get("record"), query.getAll("knowledgeProject").length];
+    });
+    expect(routes).toEqual([
+      ["task", "knowledge", PROJECT, "backlog", TASK, 1],
+      ["memory", "knowledge", PROJECT, "memory", DECISION, 1],
+      ["memory", "knowledge", PROJECT, "memory", PROPOSAL, 1],
+      ["superseded memory", "knowledge", PROJECT, "memory", OLD, 1],
+      ["superseded memory", "knowledge", PROJECT, "memory", OLDER, 1],
+    ]);
+    expect(content).toContain("[Open memory](?view=knowledge&knowledgeProject=project-1&knowledgeTab=memory&record=a%20b%28c%29%0A%26knowledgeProject%3Dx%25%3B)");
+  });
+
+  it("leaves no markup, HTML, foreign project parameter or extra line from an imported ID", () => {
+    const content = markdown();
+    expect(content).not.toMatch(/[<]/);
+    expect(content).not.toMatch(/\r(?!\n)/);
+    expect(content).not.toContain("[x](");
+    expect(content).not.toContain("knowledgeProject=project-2&");
+    const marker = /&knowledgeProject=/g;
+    for (let match = marker.exec(content); match; match = marker.exec(content)) expect(content.startsWith(`&knowledgeProject=${PROJECT}&`, match.index)).toBe(true);
+    // Each line is quoted, empty or one the export generates.
+    const generated = /^(?:# Task context|Format: 1|Generated: |Project: |\[Open (?:task|memory|superseded memory)\]\(|Page: |Task: |Fingerprint: |Next offset: |## |Scope truncated: |ID: |Limits: |History truncated )/;
+    for (const line of content.split(/\r\n|\r|\n/)) expect(line === "" || line.startsWith("> ") || generated.test(line)).toBe(true);
+  });
+
+  it("quotes a lone CR in prose as a line of its own and keeps CRLF prose byte-identical", () => {
+    const f = imported();
+    f.put(f.memories, memory(PROPOSAL, PROJECT, { title: "One\rTwo\r\nThree", body: "Body", sources: [{ kind: "task", id: TASK, revision: 2 }] }));
+    expect(markdown(f)).toContain("> One\n> Two\r\n> Three");
+  });
+
+  it("keeps the JSON export, the fingerprint and the check unchanged", () => {
+    const f = imported();
+    const context = f.run("task_context", input) as KnowledgeTaskContext;
+    const json = f.run("export_context", { ...input, format: "json" }) as KnowledgeExport;
+    expect(json.content).toBe(JSON.stringify(context, null, 2));
+    expect(context.task.id).toBe(TASK);
+    expect(context.decisions.map(item => item.id)).toEqual([DECISION]);
+    expect(context.proposals.map(item => item.id)).toEqual([PROPOSAL]);
+    expect(context.supersessionHistory?.chains).toEqual([expect.objectContaining({ decisionId: DECISION, truncated: false })]);
+    expect(context.supersessionHistory?.chains[0]!.predecessors.map(item => item.id)).toEqual([OLD, OLDER]);
+    const exported = f.run("export_context", { ...input, format: "markdown" }) as KnowledgeExport;
+    expect(exported).toMatchObject({ taskId: TASK, fingerprint: context.fingerprint, generatedAt: LATER });
+    expect(f.run("check_context_export", { ...input, fingerprint: exported.fingerprint })).toEqual({ current: true, fingerprint: context.fingerprint, generatedAt: LATER });
+    // Both paths produce the same export.
+    expect(exported).toEqual(f.legacy().execute({ operation: "export_context", input: { ...input, format: "markdown" } } as never, { principalId: "agent-1" } as AuthenticatedPrincipal));
   });
 });

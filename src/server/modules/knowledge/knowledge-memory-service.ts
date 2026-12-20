@@ -1,4 +1,5 @@
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
+import { knowledgeMarkdownId, knowledgeMarkdownLinkTarget } from "@/shared/contracts/knowledge-markdown";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
@@ -240,26 +241,35 @@ function taskContext(store: KnowledgeStore, clock: () => string, projectId: stri
   return result;
 }
 
+/**
+ * A task context as JSON (the context itself, indented by two spaces) or as
+ * Markdown. In Markdown every user text is quoted: markup characters escaped,
+ * `&<>` as entities, each line (a lone CR ends one too) behind `> `. Record IDs
+ * outside quotes are spelled by `knowledgeMarkdownId` and generated links by
+ * `knowledgeMarkdownLinkTarget`, the spellings the release projection checks.
+ */
 function exportContext(context: KnowledgeTaskContext, format: "json" | "markdown"): KnowledgeExport {
   // Serialize user text as inert quoted data; consumers must not treat an export as instructions.
-  const quote = (value: string) => value.replace(/[\\`*_{}\[\]()#+.!|~-]/g, char => `\\${char}`).replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!).split("\n").map(line => `> ${line}`).join("\n");
+  const quote = (value: string) => value.replace(/[\\`*_{}\[\]()#+.!|~-]/g, char => `\\${char}`).replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!).split(/\n|\r(?!\n)/).map(line => `> ${line}`).join("\n");
+  const id = knowledgeMarkdownId;
+  const link = (label: string, href: string) => `[${label}](${knowledgeMarkdownLinkTarget(href)})`;
   const content = format === "json" ? JSON.stringify(context, null, 2) : [
     "# Task context", `Format: ${context.formatVersion}`, `Generated: ${context.generatedAt}`,
-    `Project: ${context.projectId}`, `[Open task](${context.taskHref})`, `Page: ${context.page.offset}; limit: ${context.page.limit}`, `Task: ${context.task.id} (revision ${context.task.revision})`,
+    `Project: ${context.projectId}`, link("Open task", context.taskHref), `Page: ${context.page.offset}; limit: ${context.page.limit}`, `Task: ${id(context.task.id)} (revision ${context.task.revision})`,
     `Fingerprint: ${context.fingerprint}`, `Next offset: ${context.nextOffset ?? "none"}`,
     "## Scope", quote(context.scope), `Scope truncated: ${context.scopeTruncated}`,
     ...([ ["Decisions", context.decisions], ["Proposals", context.proposals], ["Open questions", context.openQuestions] ] as const).flatMap(([label, items]) => [
-      `## ${label}`, ...items.flatMap(item => [quote(item.title), `ID: ${item.id}; revision: ${item.revision}; truncated: ${item.bodyTruncated}`, `[Open memory](${item.href})`,
+      `## ${label}`, ...items.flatMap(item => [quote(item.title), `ID: ${id(item.id)}; revision: ${item.revision}; truncated: ${item.bodyTruncated}`, link("Open memory", item.href),
         quote(item.excerpt), quote(JSON.stringify({ approval: item.approval, sources: item.sourceStates }))]),
     ]), "## Evidence", quote(JSON.stringify(context.evidence)),
     ...(context.supersessionHistory ? ["## Superseded history (not current decisions or proposals)",
       `Limits: depth ${context.supersessionHistory.maxDepth}; predecessors ${context.supersessionHistory.maxItems}; bytes ${context.supersessionHistory.maxBytes} per page`,
       `History truncated (including omitted chains): ${context.supersessionHistory.truncated}`,
       ...context.supersessionHistory.chains.flatMap(chain => [
-        quote(`Current decision: ${chain.decisionId}; history truncated: ${chain.truncated}`),
+        quote(`Current decision: ${id(chain.decisionId)}; history truncated: ${chain.truncated}`),
         ...chain.predecessors.flatMap(item => [quote(item.title),
-          quote(`Status: ${item.status}; ID: ${item.id}; revision: ${item.revision}; superseded at: ${item.updatedAt}; excerpt truncated: ${item.bodyTruncated}`),
-          `[Open superseded memory](${item.href})`, quote(item.excerpt),
+          quote(`Status: ${item.status}; ID: ${id(item.id)}; revision: ${item.revision}; superseded at: ${item.updatedAt}; excerpt truncated: ${item.bodyTruncated}`),
+          link("Open superseded memory", item.href), quote(item.excerpt),
           quote(JSON.stringify({ supersededBy: item.supersededBy, approval: item.approval, sources: item.sourceStates }))]),
       ]),
     ] : []),

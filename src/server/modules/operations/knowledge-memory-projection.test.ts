@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { runKnowledgeContent, type KnowledgeStore } from "@/server/modules/knowledge";
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
+import { knowledgeMarkdownId, knowledgeMarkdownLinkTarget } from "@/shared/contracts/knowledge-markdown";
 import type { KnowledgeContextMemory, KnowledgeExport, KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
 import { projectId } from "@/shared/contracts/operations";
 import { OperationError } from "./errors";
@@ -568,5 +569,118 @@ describe("export_context", () => {
     const large = { ...value, content: `${value.content}\n\n${"> x\n".repeat(70_000)}` };
     expect(Buffer.byteLength(JSON.stringify(large))).toBeGreaterThan(KNOWLEDGE_CONTEXT_MAX_BYTES);
     refused("export_context", large, forTask());
+  });
+});
+
+describe("export_context with imported record IDs", () => {
+  // Imported IDs: a line break, a heading, a link into another project and HTML; parentheses and
+  // `&knowledgeProject=`; non-ASCII with markup; CR line breaks with a reference definition; a bare `www.` host.
+  const TASK = "Imported task (1)\n# Heading [x](?view=knowledge&knowledgeProject=project-2&knowledgeTab=backlog&record=t) <b>x</b>";
+  const DECISION = "a b(c)\n&knowledgeProject=project-2&knowledgeTab=memory&record=m";
+  const PROPOSAL = "zażółć 🙂*_~`|";
+  const OLD = "old\r\n[y]: ?knowledgeProject=project-2\r(";
+  const OLDER = "www.example.com";
+
+  function importedStore(): KnowledgeStore {
+    const task = { id: TASK, projectId: P, title: "Task", description: "Scope", status: "open", priority: "next", revision: 2, createdBy: "hub-importer", createdAt: NOW, updatedAt: NOW };
+    const cites: KnowledgeSource[] = [{ kind: "task", id: TASK, revision: 2 }];
+    const approval = { revision: 1, principalId: "account-1", approvedAt: NOW };
+    const memories: KnowledgeMemory[] = [
+      memory(DECISION, { category: "decision", approval, sources: cites }),
+      memory(PROPOSAL, { sources: cites }),
+      memory(OLD, { category: "decision", status: "superseded", supersededBy: { id: DECISION, revision: 1 }, approval, sources: cites }),
+      memory(OLDER, { category: "decision", status: "superseded", supersededBy: { id: OLD, revision: 1 }, sources: [external] }),
+    ];
+    const store = {
+      getTask: (projectId: string, id: string) => (projectId === P && id === TASK ? task : null),
+      getMemory: (projectId: string, id: string) => memories.find(value => value.projectId === projectId && value.id === id) ?? null,
+      getThread: () => null, getReply: () => null,
+      taskChangedOnlyByState: () => false,
+      listMemories: (projectId: string, limit: number, offset: number, _query: string, includeInactive: boolean, taskId?: string) => {
+        const items = memories.filter(value => value.projectId === projectId && (includeInactive || value.status === "active")
+          && (!taskId || value.sources.some(source => source.kind === "task" && source.id === taskId)));
+        return { items: items.slice(offset, offset + limit), nextOffset: items.length > offset + limit ? offset + limit : null };
+      },
+      listSupersededPredecessors: (projectId: string, replacementId: string, limit: number) => {
+        const items = memories.filter(value => value.projectId === projectId && value.status === "superseded" && value.supersededBy?.id === replacementId);
+        return { items: items.slice(0, limit), nextOffset: items.length > limit ? limit : null };
+      },
+      listRelations: () => ({ items: [], nextOffset: null }),
+    };
+    return store as unknown as KnowledgeStore;
+  }
+  const input = { projectId: P, taskId: TASK, includeSuperseded: true };
+  const importedExport = (format: "json" | "markdown") =>
+    runKnowledgeContent(importedStore(), { operation: "export_context", input: { ...input, format } } as never, scope) as unknown as KnowledgeExport;
+  const forImported = () => forTask(TASK);
+  const memoryLink = (id: string, projectName = P) => knowledgeMarkdownLinkTarget(knowledgeSourceHref(projectName, { kind: "memory", id, revision: 1 }));
+
+  it("releases the Markdown export of every imported ID unchanged, with links that decode to this project", () => {
+    const value = importedExport("markdown");
+    expect(project("export_context", value, forImported())).toEqual(value);
+    expect(value.content).toContain(`Task: ${knowledgeMarkdownId(TASK)} (revision 2)`);
+    for (const id of [DECISION, PROPOSAL]) expect(value.content).toContain(`\n\nID: ${knowledgeMarkdownId(id)}; revision: 1; truncated: false\n\n[Open memory](${memoryLink(id)})\n\n`);
+    for (const id of [OLD, OLDER]) expect(value.content).toContain(`\n\n[Open superseded memory](${memoryLink(id)})\n\n`);
+    const records = [...value.content.matchAll(/^\[Open [a-z ]+\]\(\?([^()\s]+)\)$/gm)].map(match => {
+      const query = new URLSearchParams(match[1]);
+      expect(query.getAll("knowledgeProject")).toEqual([P]);
+      return query.get("record");
+    });
+    expect(records).toEqual([TASK, DECISION, PROPOSAL, OLD, OLDER]);
+  });
+
+  it("releases the JSON export with the raw IDs and the unchanged in-app links", () => {
+    const value = importedExport("json");
+    expect(project("export_context", value, forImported())).toEqual(value);
+    const inner = JSON.parse(value.content) as KnowledgeTaskContext;
+    expect(inner.task.id).toBe(TASK);
+    expect(inner.taskHref).toBe(knowledgeSourceHref(P, { kind: "task", id: TASK, revision: 2 }));
+    expect(inner.decisions.map(item => [item.id, item.href])).toEqual([[DECISION, knowledgeSourceHref(P, { kind: "memory", id: DECISION, revision: 1 })]]);
+    expect(inner.supersessionHistory?.chains[0]!.predecessors.map(item => item.id)).toEqual([OLD, OLDER]);
+  });
+
+  it("refuses a raw or non-canonical ID spelling", () => {
+    const value = importedExport("markdown");
+    const content = (text: string) => ({ ...value, content: text });
+    const swap = (from: string, to: string) => { expect(value.content).toContain(from); return content(value.content.replace(from, to)); };
+    // The raw IDs the export used to write.
+    refused("export_context", swap(`Task: ${knowledgeMarkdownId(TASK)} (`, `Task: ${TASK} (`), forImported());
+    refused("export_context", swap(`ID: ${knowledgeMarkdownId(DECISION)};`, `ID: ${DECISION};`), forImported());
+    refused("export_context", swap(`ID: ${knowledgeMarkdownId(PROPOSAL)};`, `ID: ${OLDER};`), forImported());
+    // Another spelling of the same ID, or an ID that does not decode.
+    refused("export_context", swap(`ID: ${knowledgeMarkdownId(PROPOSAL)};`, `ID: ${encodeURIComponent(PROPOSAL)};`), forImported());
+    refused("export_context", swap(`ID: ${knowledgeMarkdownId(DECISION)};`, "ID: a%2;"), forImported());
+    const ordinary = exported("markdown");
+    expect(ordinary.content).toContain("ID: decision-1;");
+    refused("export_context", { ...ordinary, content: ordinary.content.replace("ID: decision-1;", "ID: decision%2D1;") }, forTask());
+  });
+
+  it("refuses a link whose target keeps a parenthesis, is spelled differently or leaves the project", () => {
+    const value = importedExport("markdown");
+    const swap = (from: string, to: string) => { expect(value.content).toContain(from); return { ...value, content: value.content.replace(from, to) }; };
+    const raw = knowledgeSourceHref(P, { kind: "memory", id: DECISION, revision: 1 });
+    expect(raw).toContain("(");
+    refused("export_context", swap(`(${memoryLink(DECISION)})`, `(${raw})`), forImported());
+    refused("export_context", swap(`(${memoryLink(DECISION)})`, `(${memoryLink(DECISION).replace("%28", "%2528")})`), forImported());
+    refused("export_context", swap(`(${memoryLink(DECISION)})`, `(${memoryLink(DECISION, OTHER)})`), forImported());
+    refused("export_context", swap(`(${memoryLink(OLD)})`, `(${memoryLink(OLD, OTHER)})`), forImported());
+    refused("export_context", swap(`(${memoryLink(OLD)})`, `(${memoryLink(OLD)}&knowledgeProject=${OTHER})`), forImported());
+    // The task link belongs to the header only.
+    refused("export_context", swap(`[Open memory](${memoryLink(DECISION)})`, `[Open task](${knowledgeMarkdownLinkTarget(knowledgeSourceHref(P, { kind: "task", id: TASK, revision: 2 }))})`), forImported());
+  });
+
+  it("refuses markup, HTML or a line outside the quotes, whatever project it names", () => {
+    const value = importedExport("markdown");
+    const own = memoryLink(DECISION);
+    const appended = (text: string) => ({ ...value, content: `${value.content}\n\n${text}` });
+    for (const text of [
+      `> [x](${own})`, `> <a href="?knowledgeProject=${OTHER}">x</a>`, `> [y]: ?knowledgeProject=${OTHER}`, "> \\", "> a & b", "> *x*",
+      `[x](${own})`, "# Heading", "Task: other", `<a href="?knowledgeProject=${OTHER}">x</a>`, `Prose\r[Open memory](${own})x`, " > indented",
+    ]) refused("export_context", appended(text), forImported());
+    // A lone CR inside a quoted line starts an unquoted one.
+    refused("export_context", { ...value, content: value.content.replace("\n\n> Memory\n\n", "\n\n> Memory\r# Heading\n\n") }, forImported());
+    // Quoted text exactly as the export escapes it is released.
+    const quoted = appended("> \\[x\\]\\(y\\) &amp; &lt;b&gt; \\\\ \\_ plain");
+    expect(project("export_context", quoted, forImported())).toEqual(quoted);
   });
 });

@@ -2,6 +2,7 @@ import { types } from "node:util";
 import { z } from "zod";
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
+import { knowledgeMarkdownId, knowledgeMarkdownLinkTarget } from "@/shared/contracts/knowledge-markdown";
 import type { KnowledgeContextMemory, KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource, KnowledgeSourceState, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
 import { projectId as contractProjectId, type ProjectId } from "@/shared/contracts/operations";
 import { OperationError } from "./errors";
@@ -362,27 +363,91 @@ function projectCheck(value: unknown, scope: Scope): void {
   check(checkResult, value);
 }
 
+/** The characters `quote` escapes with a backslash in a Markdown export. */
+const QUOTE_ESCAPED = new Set("\\`*_{}[]()#+.!|~-");
+
 /**
- * The fixed header of a Markdown export, then every unquoted link. User text
- * is quoted with `&` escaped, so a raw `&knowledgeProject=` can only be a link
- * the export generated.
+ * A quoted line exactly as the export's `quote` writes it: `> `, then text in
+ * which every markup character is backslash-escaped and every `&`, `<` and `>`
+ * is an entity. Such a line holds no link, HTML or autolink delimiter. A loop,
+ * not a regular expression, because a line may be 256 KiB long.
+ */
+function quotedLine(line: string): boolean {
+  if (!line.startsWith("> ")) return false;
+  for (let index = 2; index < line.length; index++) {
+    const char = line[index]!;
+    if (char === "\\") {
+      if (!QUOTE_ESCAPED.has(line[index + 1] ?? "")) return false;
+      index++;
+    } else if (char === "&") {
+      const entity = ["&amp;", "&lt;", "&gt;"].find(value => line.startsWith(value, index));
+      if (entity === undefined) return false;
+      index += entity.length - 1;
+    } else if (QUOTE_ESCAPED.has(char) || char === "<" || char === ">") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** An ID as `knowledgeMarkdownId` spells it: its alphabet, decodable, and the one spelling of the decoded ID. */
+function markdownIdValid(spelled: string): boolean {
+  if (!/^[A-Za-z0-9._:%-]+$/.test(spelled)) return false;
+  const id = decodeURIComponent(spelled);
+  return id.length >= 1 && id.length <= 160 && knowledgeMarkdownId(id) === spelled;
+}
+
+/**
+ * A generated memory link line of the body, `[label](target)`, whose target
+ * is exactly the `knowledgeMarkdownLinkTarget` spelling of a link to a memory
+ * of `project`: the record decodes to an ID of at most 160 code units, and no
+ * other spelling of that link is accepted. The task link is part of the header.
+ */
+function linkLineValid(line: string, project: ProjectId): boolean {
+  const label = /^\[(Open memory|Open superseded memory)\]\(/.exec(line);
+  if (label === null || !line.endsWith(")")) return false;
+  const target = line.slice(label[0].length, -1);
+  // The link with an empty record ID is the prefix every memory link of the project starts with.
+  const prefix = knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "memory", id: "", revision: 1 }));
+  if (!target.startsWith(prefix)) return false;
+  const id = decodeURIComponent(target.slice(prefix.length));
+  return id.length >= 1 && id.length <= 160 && target === knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "memory", id, revision: 1 }));
+}
+
+/**
+ * The fixed header of a Markdown export, then every line of its body: empty,
+ * quoted user text, a generated memory link into `project`, or one of the
+ * fixed generated lines. Record IDs on those lines use the shared spelling,
+ * so an imported ID cannot add a line, markup or link. A raw
+ * `&knowledgeProject=` is checked across the whole content as well.
  */
 function checkMarkdown(content: string, result: { generatedAt: string; projectId: string; taskId: string; fingerprint: string; nextOffset: number | null }, project: ProjectId): void {
-  const taskLink = knowledgeSourceHref(project, { kind: "task", id: result.taskId, revision: 1 });
+  const taskLink = knowledgeMarkdownLinkTarget(knowledgeSourceHref(project, { kind: "task", id: result.taskId, revision: 1 }));
   const head = `# Task context\n\nFormat: 1\n\nGenerated: ${result.generatedAt}\n\nProject: ${project}\n\n[Open task](${taskLink})\n\nPage: `;
   ensure(content.startsWith(head));
   let rest = content.slice(head.length);
   const pageLine = /^(?:0|[1-9]\d{0,6}); limit: [1-9]\d{0,2}\n\nTask: /.exec(rest);
   if (pageLine === null) throw fail();
   rest = rest.slice(pageLine[0].length);
-  ensure(rest.startsWith(`${result.taskId} (revision `));
-  rest = rest.slice(result.taskId.length + " (revision ".length);
+  const taskId = knowledgeMarkdownId(result.taskId);
+  ensure(rest.startsWith(`${taskId} (revision `));
+  rest = rest.slice(taskId.length + " (revision ".length);
   const revisionLine = /^[1-9]\d{0,15}\)/.exec(rest);
   if (revisionLine === null) throw fail();
   rest = rest.slice(revisionLine[0].length);
-  ensure(rest.startsWith(`\n\nFingerprint: ${result.fingerprint}\n\nNext offset: ${result.nextOffset ?? "none"}\n\n## Scope\n\n`));
+  const scopeHead = `\n\nFingerprint: ${result.fingerprint}\n\nNext offset: ${result.nextOffset ?? "none"}\n\n## Scope\n\n`;
+  ensure(rest.startsWith(scopeHead));
+  const limits = `Limits: depth ${KNOWLEDGE_HISTORY_MAX_DEPTH}; predecessors ${KNOWLEDGE_HISTORY_MAX_ITEMS}; bytes ${KNOWLEDGE_HISTORY_MAX_BYTES} per page`;
+  for (const line of rest.slice(scopeHead.length).split(/\r\n|\r|\n/)) {
+    if (line === "" || line === limits || quotedLine(line)) continue;
+    if (/^## (?:Decisions|Proposals|Open questions|Evidence|Superseded history \(not current decisions or proposals\))$/.test(line)) continue;
+    if (/^(?:Scope truncated|History truncated \(including omitted chains\)): (?:true|false)$/.test(line)) continue;
+    const idLine = /^ID: ([^;]+); revision: [1-9]\d{0,15}; truncated: (?:true|false)$/.exec(line);
+    if (idLine !== null) { ensure(markdownIdValid(idLine[1]!)); continue; }
+    ensure(linkLineValid(line, project));
+  }
   const marker = "&knowledgeProject=";
-  const own = `${marker}${encodeURIComponent(project)}&`;
+  const own = `${marker}${knowledgeMarkdownLinkTarget(encodeURIComponent(project))}&`;
   for (let index = content.indexOf(marker); index !== -1; index = content.indexOf(marker, index + 1)) ensure(content.startsWith(own, index));
 }
 
