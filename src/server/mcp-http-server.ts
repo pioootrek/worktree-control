@@ -3,6 +3,7 @@ import { fallbackFailure, type OperationsHttpRuntime } from "./transports/operat
 import { containsProviderCookie } from "@/shared/contracts/authentication";
 import type { DevVaultOperations } from "./modules/dev-vault";
 import type { McpCoordinationDiagnostics, McpDiagnosticsSnapshot } from "@/shared/contracts/mcp-diagnostics";
+import { projectCoordinationDiagnostics } from "./coordination-diagnostics";
 import { McpDiagnostics, type McpCloseReason } from "./mcp-diagnostics";
 import { timingSafeEqual } from "node:crypto";
 import { createHttpServerCloser } from "./http-server-lifecycle";
@@ -173,16 +174,16 @@ export function createMcpControllerServer(options: {
    * configured now, like `sharedAdmission`: a policy close's recreated request
    * owner keeps that runtime and its one budget, so a draining owner's held
    * work stays visible in the same snapshot. `undefined` (omitted) without a
-   * supported runtime offering the read; `null` once this server is stopping
-   * or when the read fails. Never rejects.
+   * supported runtime offering the read; `null` once this server is stopping,
+   * when the read fails or when its answer fails
+   * {@link projectCoordinationDiagnostics}. Never rejects.
    */
   const coordinationSnapshot = async (): Promise<McpCoordinationDiagnostics | null | undefined> => {
     const current = operationsRuntime;
     if (!current?.supported || typeof current.coordinationDiagnostics !== "function") return undefined;
     if (stopped) return null;
     try {
-      const snapshot: unknown = await current.coordinationDiagnostics();
-      return typeof snapshot === "object" && snapshot !== null ? snapshot as McpCoordinationDiagnostics : null;
+      return projectCoordinationDiagnostics(await current.coordinationDiagnostics());
     } catch {
       return null;
     }

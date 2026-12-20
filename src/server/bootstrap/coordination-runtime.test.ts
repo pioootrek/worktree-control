@@ -16,6 +16,7 @@ import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-st
 import { ProviderSessionVerifier, type AuthenticationContext, type CoordinationRow, type MutationReleaseOptions, type PresentedCredentials } from "@/server/modules/operations";
 import { hash, iso, none, presentedBearer, token, NOW } from "@/server/modules/operations/adapters/credential-verifier-fixture";
 import { resolveAppPaths } from "@/server/paths";
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { PublicOperationError } from "@/shared/contracts/operations";
 
 /**
@@ -837,6 +838,50 @@ describe("coordination diagnostics (D1c-3)", () => {
     stores.splice(stores.indexOf(f.store), 1);
     f.store.close();
     expect(await f.built.coordinationDiagnostics()).toBeNull();
+  });
+
+  it("answers a fresh copy of the budget's reading, null for a reading of any other shape, and the next reading again", async () => {
+    const f = await fixture(), a = await f.agent("agent-a");
+    await f.open(a.presented, "mcp");
+    const diagnostics = CoordinationBudget.prototype.diagnostics;
+    const read = vi.spyOn(CoordinationBudget.prototype, "diagnostics");
+    let answered: McpCoordinationDiagnostics | undefined;
+    read.mockImplementationOnce(function (this: CoordinationBudget) { const reading = diagnostics.call(this); answered = reading; return reading; });
+    const fresh = await f.built.coordinationDiagnostics();
+    expect(fresh).toEqual(answered);
+    expect(fresh).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1, largestOwnerSlots: 1 });
+    expect(fresh).not.toBe(answered);
+    expect(fresh!.limiter).not.toBe(answered!.limiter);
+    expect(fresh!.attempts).not.toBe(answered!.attempts);
+
+    const real = fresh!;
+    let getterReads = 0;
+    const throwing = Object.defineProperty({ ...real }, "live", { enumerable: true, get: () => { getterReads += 1; throw new Error("getter-sentinel"); } });
+    const malformed: unknown[] = [
+      { ...real, credentialId: "credential-sentinel" },
+      { ...real, toJSON: () => ({ sentinel: "tojson-sentinel" }) },
+      { ...real, slots: real.slots + 1 },
+      { ...real, largestOwnerSlots: real.slots + 1 },
+      { ...real, unused: real.live + 1 },
+      { ...real, oldestUnusedSeconds: null },
+      { ...real, observedAt: "2026-12-20T12:00:00Z" },
+      { ...real, limit: 0 },
+      { ...real, attempts: { ...real.attempts, admitted: -1 } },
+      { ...real, limiter: { ...real.limiter, trackedOwners: real.limiter.maxOwners + 1 } },
+      { ...real, limiter: { ...real.limiter, accountId: "account-sentinel" } },
+      { ...real, attempts: null },
+      throwing,
+      [real],
+    ];
+    for (const answer of malformed) {
+      read.mockImplementationOnce(() => answer as never);
+      expect(await f.built.coordinationDiagnostics()).toBeNull();
+    }
+    expect(getterReads).toBe(0);
+    expect(read).toHaveBeenCalledTimes(malformed.length + 1);
+    read.mockRestore();
+    // A malformed reading is not remembered: the next one is read and answered again.
+    expect(await f.built.coordinationDiagnostics()).toMatchObject({ ...bounds, slots: 1, live: 1, unused: 1 });
   });
 
   it("joins an admitted caller and takes a fresh admission inside idle, so a provider queued behind the caller never deadlocks the read", async () => {

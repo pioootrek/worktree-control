@@ -13,6 +13,7 @@ import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHtt
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Reservation } from "@/shared/contracts";
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { AuthenticationRequestBudget } from "../../bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "../../bootstrap/coordination-activation";
 import { CoordinationBudget, type CoordinationBudgetPort } from "../../bootstrap/coordination-budget";
@@ -892,7 +893,13 @@ describe("shared lease across initialize races", () => {
 });
 
 describe("coordination diagnostics on the mounted operations runtime", () => {
-  const observed = { observedAt: "2026-12-20T12:00:00.000Z", slots: 1, legacy: 1 } as never;
+  /** A complete reading in the shape the runtime's read returns: counts and configured limits only. */
+  const observed: McpCoordinationDiagnostics = {
+    observedAt: "2026-12-20T12:00:00.000Z", slots: 1, limit: 64, ownerLimit: 32, largestOwnerSlots: 1,
+    legacy: 1, pending: 0, live: 0, unused: 0, draining: 0, oldestUnusedSeconds: null, firstUseSeconds: 120,
+    limiter: { trackedOwners: 0, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+    attempts: { admitted: 1, rateRefused: 0, ownerRefused: 0, globalRefused: 0 },
+  };
   type Read = NonNullable<Extract<OperationsHttpRuntime, { supported: true }>["coordinationDiagnostics"]>;
   const reading = (read: Read) => ({ ...operationsRuntime(undefined), coordinationDiagnostics: read }) as OperationsHttpRuntime;
 
@@ -923,6 +930,44 @@ describe("coordination diagnostics on the mounted operations runtime", () => {
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: null });
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ coordination: observed });
     await transport.terminateSession();
+  });
+
+  it("answers a fresh copy of the runtime's reading, and null beside the legacy gauges for a reading of any other shape", async () => {
+    const answer = structuredClone(observed);
+    const read = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => answer);
+    const { controller } = await listen(fixtureService(), { operations: reading(read) });
+    const copied = (await controller.diagnosticsSnapshot()).coordination;
+    expect(copied).toEqual(observed);
+    expect(copied).not.toBe(answer);
+    expect(copied!.limiter).not.toBe(answer.limiter);
+    expect(copied!.attempts).not.toBe(answer.attempts);
+
+    let getterReads = 0;
+    const throwing = Object.defineProperty({ ...observed }, "slots", { enumerable: true, get: () => { getterReads += 1; throw new Error("getter-sentinel"); } });
+    const malformed: unknown[] = [
+      { ...observed, credentialId: "credential-sentinel" },
+      { ...observed, toJSON: () => ({ sentinel: "tojson-sentinel" }) },
+      { ...observed, slots: 2 },
+      { ...observed, largestOwnerSlots: 0 },
+      { ...observed, oldestUnusedSeconds: 3 },
+      { ...observed, observedAt: "2026-12-20T13:00:00.000+01:00" },
+      { ...observed, firstUseSeconds: -120 },
+      { ...observed, attempts: { ...observed.attempts, rateRefused: 0.5 } },
+      { ...observed, limiter: { ...observed.limiter, maxOwners: 0 } },
+      { ...observed, limiter: "limiter-sentinel" },
+      throwing,
+      Object.assign(new (class Reading {})(), observed),
+    ];
+    for (const value of malformed) {
+      read.mockResolvedValueOnce(value as never);
+      const snapshot = await controller.diagnosticsSnapshot();
+      expect(snapshot).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, coordination: null });
+      expect(JSON.stringify(snapshot)).not.toMatch(/sentinel/);
+    }
+    expect(getterReads).toBe(0);
+    // A malformed reading is not remembered: the next one is answered again.
+    expect((await controller.diagnosticsSnapshot()).coordination).toEqual(observed);
+    expect(read).toHaveBeenCalledTimes(malformed.length + 2);
   });
 
   it("reads the runtime mounted now, keeps it through a policy close that recreates the request owner, and answers null once stopping", async () => {
@@ -968,7 +1013,7 @@ describe("coordination diagnostics on the mounted operations runtime", () => {
     });
     if (!runtime.supported) throw new Error("expected a supported runtime");
     const { controller, endpoint, snapshot } = await listen(fixtureService({ admission: store.admission }), { operations: runtime });
-    const coordination = async () => (await controller.diagnosticsSnapshot() as unknown as { coordination: Record<string, unknown> | null }).coordination;
+    const coordination = async () => (await controller.diagnosticsSnapshot()).coordination;
     // Lazy: the budget is taken by this read, before any session.
     expect(await coordination()).toMatchObject({ slots: 0, legacy: 0, pending: 0, live: 0, limit: 64, ownerLimit: 32 });
     const { transport } = await connect(endpoint);
@@ -977,7 +1022,7 @@ describe("coordination diagnostics on the mounted operations runtime", () => {
     const idled = await store.admission.run(() => store.admission.idle(() => controller.diagnosticsSnapshot()));
     expect(idled).toMatchObject({ logicalSessions: 1, coordination: { slots: 1, legacy: 1 } });
     // Both surfaces read one snapshot shape: no session, credential or row identifiers.
-    expect(JSON.stringify((idled as unknown as { coordination: unknown }).coordination)).not.toMatch(/legacy-installation-secret|[0-9a-f]{8}-[0-9a-f]{4}-/);
+    expect(JSON.stringify(idled.coordination)).not.toMatch(/legacy-installation-secret|[0-9a-f]{8}-[0-9a-f]{4}-/);
     await transport.terminateSession();
     await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     await poll(async () => (await coordination())?.legacy).toBe(0);

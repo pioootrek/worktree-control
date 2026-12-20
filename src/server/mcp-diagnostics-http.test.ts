@@ -264,4 +264,34 @@ describe("shared MCP capacity on the HTTP read (D1c-3)", () => {
     expect((await (await f.get(owner)).json() as McpDiagnosticsResponse).mcp!.coordination).toEqual(SHARED);
     expect(shared).toHaveBeenCalledTimes(3);
   });
+
+  it("serializes a malformed shared budget reading as null without any of its fields, and answers the next reading again", async () => {
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => SHARED);
+    const f = await fixture("token", undefined, shared);
+    const owner = { Authorization: `Bearer ${f.installationToken}` };
+    let getterReads = 0;
+    const throwing = Object.defineProperty({ ...SHARED }, "observedAt", { enumerable: true, get: () => { getterReads += 1; throw new Error("getter-sentinel"); } });
+    const malformed: unknown[] = [
+      { ...SHARED, credentialId: "credential-sentinel" },
+      { ...SHARED, toJSON: () => ({ sentinel: "tojson-sentinel" }) },
+      { ...SHARED, slots: SHARED.slots + 1 },
+      { ...SHARED, unused: SHARED.live + 1 },
+      { ...SHARED, observedAt: "sentinel" },
+      { ...SHARED, attempts: { ...SHARED.attempts, admitted: "sentinel" } },
+      { ...SHARED, limiter: { ...SHARED.limiter, trackedOwners: SHARED.limiter.maxOwners + 1 } },
+      { ...SHARED, limiter: { ...SHARED.limiter, sentinel: 1 } },
+      throwing,
+    ];
+    for (const value of malformed) {
+      shared.mockResolvedValueOnce(value as never);
+      const response = await f.get(owner);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).not.toMatch(/sentinel/);
+      expect((JSON.parse(text) as McpDiagnosticsResponse).mcp).toMatchObject({ logicalSessions: 0, admission: { admittedSessions: 0 }, coordination: null });
+    }
+    expect(getterReads).toBe(0);
+    expect((await (await f.get(owner)).json() as McpDiagnosticsResponse).mcp!.coordination).toEqual(SHARED);
+    expect(shared).toHaveBeenCalledTimes(malformed.length + 1);
+  });
 });

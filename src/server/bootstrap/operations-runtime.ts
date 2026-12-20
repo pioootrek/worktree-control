@@ -15,6 +15,7 @@ import {
 } from "../modules/operations";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diagnostics";
+import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { CoordinationBudget } from "./coordination-budget";
@@ -643,19 +644,15 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
      * The read asks no revocation callback, charges no limiter, and writes,
      * expires or invalidates nothing; it adds no authority, route or
      * identifier. Never rejects: a refused or failed admission, a throw and a
-     * malformed or asynchronous answer are `null`.
+     * malformed or asynchronous answer are `null`. The answer is the budget's
+     * reading through {@link projectCoordinationDiagnostics}: a fresh plain
+     * copy of the contract's fields, never the budget's own object.
      */
     async coordinationDiagnostics(): Promise<McpCoordinationDiagnostics | null> {
       try {
         return await store.admission.run((): McpCoordinationDiagnostics | null => {
           if (!controllerEligible()) return null;
-          const snapshot: unknown = coordinationBudget().diagnostics();
-          if (typeof snapshot !== "object" || snapshot === null) return null;
-          if (typeof (snapshot as { then?: unknown }).then === "function") {
-            Promise.resolve(snapshot).catch(() => undefined);
-            return null;
-          }
-          return snapshot as McpCoordinationDiagnostics;
+          return projectCoordinationDiagnostics(coordinationBudget().diagnostics());
         }, { admissionTimeoutMs: COORDINATION_DIAGNOSTICS_ADMISSION_MS });
       } catch {
         try { logs.controller("operations.coordination_diagnostics_failed", {}); } catch { /* Diagnostics never change the outcome. */ }
