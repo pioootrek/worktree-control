@@ -306,8 +306,11 @@ HTTP 404 for this refusal because the proxy can resend a write. The
 `mcp-remote` 0.8.2 source also retries some HTTP 401 responses after
 reauthorization. For an authenticated request with a valid RPC ID and
 a stale binding return a JSON-RPC error carrying the operation refusal
-over HTTP 200. Keep credential failures on the existing authentication
-path. Count the HTTP attempts and the durable effects in the proxy trial.
+over HTTP 200. A well-formed notification has no RPC ID. If authentication
+succeeds but the supplied binding fails at mint or final release, return
+HTTP 409 with the session refusal reason. Keep credential failures on the
+existing authentication path. Count the HTTP attempts and the durable
+effects in the proxy trial.
 
 A cancellation identifies a live logical session and a typed JSON-RPC
 request ID. A number and its string representation are distinct. Reserve a

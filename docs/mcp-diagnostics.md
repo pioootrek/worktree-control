@@ -75,7 +75,8 @@ not descendants, managed servers or proxies.
 On the integration branch, inspect `mcp.coordination` in the CLI or HTTP
 reply. The field is absent when the controller has no shared budget read.
 A value of `null` means the read was unavailable, for example during
-maintenance. Treat both cases as unknown. An empty legacy session list
+maintenance or if the controller received unexpected fields or inconsistent
+totals from the budget. Treat both cases as unknown. An empty legacy session list
 can coexist with live operations sessions after a controller restart.
 
 At `coordination.observedAt`, `slots` is the sum of four counts.
