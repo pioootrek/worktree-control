@@ -21,7 +21,9 @@ import { knowledgeFixture, type KnowledgeFixture } from "./knowledge-writes-fixt
  *
  * Token mode unless a case says otherwise: the caller is the installation
  * token, so two sessions share one credential. The fixture clock is the
- * runtime clock; real time only bounds the request deadline.
+ * runtime clock, which also measures each request's release deadline (its
+ * start plus `deadlineMs`); real time only drives the request timer and the
+ * body read timeout.
  *
  * Controlled hooks, never sleeps: a recording wrapper around the real mint
  * (presentation kind, presented secret, each lease's `activity` and
@@ -398,6 +400,9 @@ describe("coordination handle on /mcp/operations (D1c-2)", () => {
       w.f.clock.now = at;
       const { secret, sessionId } = await w.open();
       const mints = w.mints.length, pairs = connect.mock.calls.length;
+      // The bound request starts 1 ms before the first-use deadline, so its own request deadline (runtime clock
+      // plus 10 s) stays ahead of the one-millisecond step to expiry below.
+      w.f.clock.now = at + FIRST_USE_MS - 1;
       const witness = w.arm("session.describe", "initial");
       const sent = w.send(body, { handle: secret, label });
       await witness.reached;
