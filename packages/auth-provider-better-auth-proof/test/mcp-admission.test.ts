@@ -137,12 +137,15 @@ describe("strict in-memory MCP protocol admission", () => {
   it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
     const scope = await knowledgeScope(f, mcp.actor.principalId);
-    const hold = pauseProvisioning(f, faults, outcome);
+    let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
       // D3-2b: the legacy listener lists only the eight remaining operations; the project reads are gone from it.
+      // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
+      // catalogue is read before the provider holds admission; only the two probes below queue behind it.
       const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
       expect(tools).toContain("knowledge_attachment_policy");
       for (const retired of ["knowledge_projects", "knowledge_project", "knowledge_tasks", "knowledge_create_task"]) expect(tools).not.toContain(retired);
+      hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
       const pending = mcp.client.callTool(policy(scope.granted.id)).finally(() => { settled = true; });
       const hiddenPending = mcp.client.callTool(policy(scope.hidden.id));
@@ -155,7 +158,7 @@ describe("strict in-memory MCP protocol admission", () => {
       expect(hidden.isError).toBe(true);
       expect(JSON.parse(resultText(hidden))).toEqual({ code: "knowledge_forbidden", error: "Knowledge access denied." });
       expect(JSON.stringify(hidden)).not.toContain(scope.hidden.name);
-    } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
+    } finally { hold?.resume(); await hold?.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
   it("rejects a queued call after credential revocation, without exposing cached authority", async () => {

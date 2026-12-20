@@ -202,9 +202,12 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       expect(await statusWrite(f.a, f.k1, "reader")).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
       const reader = await f.actor(f.a);
       await expect(f.runCore(() => f.identity.authorizeKnowledge(reader, f.k2, "knowledge:read"))).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      // A membership is set only on an active project, so the operator restores its own project before it is narrowed.
+      expect(await statusWrite(f.b, f.k2, "restore", 2)).toMatchObject({ status: 200, body: { replayed: false, value: { id: f.k2, status: "active", revision: 3 } } });
       await set(f, membership(f.h2, f.k2, 1, "operator", ["knowledge:read"]));
-      expect(await statusWrite(f.b, f.k2, "read-only", 2)).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
-      expect([projectRow(f.paths.databasePath, f.k1), projectRow(f.paths.databasePath, f.k2)]).toEqual([{ status: "active", revision: 1 }, { status: "archived", revision: 2 }]);
+      expect(await statusWrite(f.b, f.k2, "read-only", 3)).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      expect([projectRow(f.paths.databasePath, f.k1), projectRow(f.paths.databasePath, f.k2)]).toEqual([{ status: "active", revision: 1 }, { status: "active", revision: 3 }]);
+      expect((await f.runCore(() => f.store.listHistory(f.k2, "project", f.k2, 10, 0))).items).toHaveLength(2);
       const metadata = await f.providerKnowledge.describeIdentity(reader);
       expect(metadata).toMatchObject({ principal: { kind: "human" }, credential: null, knowledgeGrants: [{ projectId: f.k1, permissions: ["knowledge:read"] }] });
       const text = JSON.stringify(metadata); for (const privateValue of [email(1), HUMAN_PASSWORD, f.a.cookie]) expect(text).not.toContain(privateValue);
@@ -237,8 +240,11 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     let held: Promise<unknown> | undefined;
     try {
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a);
-      const request = projectStatusWrite(f.k1, "write");
-      expect(await f.providerKnowledge.execute(request, actor)).toMatchObject({ replayed: false });
+      // The retained result is a restore, so the project is active again when the held operation narrows the
+      // membership (a membership is set only on an active project); revoke and disable take the same path.
+      expect(await f.providerKnowledge.execute(projectStatusWrite(f.k1, "archive"), actor)).toMatchObject({ replayed: false, value: { status: "archived", revision: 2 } });
+      const request = projectStatusWrite(f.k1, "write", 2);
+      expect(await f.providerKnowledge.execute(request, actor)).toMatchObject({ replayed: false, value: { status: "active", revision: 3 } });
       const storage = f.store.authenticationProviderStorage();
       held = storage.borrow(async () => {
         storage.runControllerOperation(() => {
@@ -252,15 +258,15 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       });
       await entered.opened;
       const replay = f.providerKnowledge.execute(request, actor).catch(error => error);
-      // A fresh key at the current revision: it would restore the project if authority still held.
-      const effect = f.providerKnowledge.execute(projectStatusWrite(f.k1, "queued", 2), actor).catch(error => error);
+      // A fresh key at the current revision: it would archive the project if authority still held.
+      const effect = f.providerKnowledge.execute(projectStatusWrite(f.k1, "queued", 3), actor).catch(error => error);
       release.open(); await held;
       const code = action === "disable" ? "invalid_credential" : "knowledge_forbidden";
       expect(await replay).toMatchObject({ code }); expect(await effect).toMatchObject({ code });
-      expect(projectRow(f.paths.databasePath, f.k1)).toEqual({ status: "archived", revision: 2 });
-      expect(count(f.paths.databasePath, "knowledge_history")).toBe(1);
+      expect(projectRow(f.paths.databasePath, f.k1)).toEqual({ status: "active", revision: 3 });
+      expect(count(f.paths.databasePath, "knowledge_history")).toBe(2);
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(action === "disable" ? 1 : 2); // First reclamation joins disable; other human remains.
-      expect(await statusWrite(f.b, f.k1, "other-human", 2)).toMatchObject({ status: 403 });
+      expect(await statusWrite(f.b, f.k1, "other-human", 3)).toMatchObject({ status: 403 });
     } finally { release.open(); await held; await f.close(); }
   });
 
