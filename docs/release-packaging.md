@@ -166,6 +166,25 @@ before a write. In token and open modes the installation sees 44 tools on
 hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
 
+Check `evidence.knowledge` for both baselines. The `catalogue` counts
+include 26 new content tools for full authority and 25 for agents.
+The `legacy` probes must reject all 29 retired operations on both
+`/api/knowledge` and `/mcp`. The old catalogue keeps eight Knowledge tools
+until the attachment and project changes land.
+
+- `network`, `socket` and `offline` cover all three modes. A keyed task
+  created by the installation over HTTP must replay over MCP with one
+  history entry. Verify the local operator's author and method for CLI
+  writes both with and without a running controller.
+- `agent` records the role changes in
+  `knowledge-content-agent-human-and-operator-authority`. An agent with
+  the project operator role can write a memory. Approval requires a fresh
+  human session or full authority. After revocation, the agent must lose
+  both read and replay access while the retained result stays unchanged.
+- For `public-0.1.1`, check both entries of `restored`. The installation
+  must read the restored task over HTTP and MCP. A renewed agent without
+  a project role must get `resource_not_found`.
+
 Check `evidence.provider` against the [enrollment and recovery contract](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
 in both baselines.
 
