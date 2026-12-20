@@ -936,11 +936,11 @@ witness commit; an oversized DTO receives the same pre-dispatch HTTP 413
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
 64 KiB request, 32 concurrent requests and a total ten-second deadline, with
-strict JSON depth 8 and 128 fields. Since D2b-2 the outer body read is bounded
-at 256 KiB plus 4 KiB, and only a strictly classified call of
-`knowledge_create_thread` may use more than 64 KiB; see
-[Knowledge thread write](#knowledge-thread-write-d2b-2) for the rule, the ID
-budget of that call and the cost.
+strict JSON depth 8 and 128 fields by default. The outer body read is bounded
+at 256 KiB plus 4 KiB. Only a strictly classified call of a Knowledge content
+write may use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
+for the rule, the ID budget and the cost, and [Knowledge content](#knowledge-content-and-approvals-d3-2a)
+for the larger JSON input shapes.
 Messages routed through SDK `transport.send` are byte-checked before Response
 allocation. SDK-generated negotiation and protocol errors construct Responses
 directly and are bounded only while buffering. Every actual Response body is
@@ -2276,6 +2276,23 @@ The transport hands the optional mutation key to the runner separately.
 | Current task state, including server attribution when stored | 16 KiB, at most 60 distinct sources |
 | Supersession history per context page | 8 levels, 50 predecessors and 32 KiB |
 | Context or context export | 256 KiB for the whole result |
+
+**Transport limits.** The 11 mutations above and `knowledge.create_thread`
+accept up to 256 KiB of request bytes on API and unix. MCP gives these
+calls another 4 KiB for framing under the [tool classification rule](#knowledge-thread-write-d2b-2).
+The CLI accepts one object through `--json` or `--input-file` (use `-` for
+standard input). It enforces the unix ceilings before opening a connection
+or taking the lock, including the 16 KiB limit for read inputs. The API and
+MCP read request limit stays at 64 KiB.
+
+A state update can cite 60 sources and exceed the usual 128 object fields.
+The larger input allowance covers up to 4,096 fields in eight levels of
+containers. When a message exceeds the default JSON limits, MCP checks
+that it is a qualifying tool call and accounts for its arguments separately.
+It allows two extra container levels for the envelope and up to 16 fields
+outside the arguments. Unknown tools, task metadata and unrelated operations
+retain the default limits. The content parser still checks the total value
+count and input bytes. The serialized result limit remains 256 KiB.
 
 **Record checks.** A request resolves its project and each primary record
 before the service reads content. A replacement has a separate slot.

@@ -594,6 +594,15 @@ an optional key as the HTTP `Idempotency-Key` header, the MCP
 `idempotencyKey` argument or the online CLI `--idempotency-key` option.
 Omit it from the JSON input for the API and CLI.
 
+For a longer input, replace `--json` and its argument with `--input-file PATH`
+or `--input-file -` to read standard input. The content CLI uses the
+running controller's private socket or takes the offline controller lock.
+A failed request to the socket ends the command. If the result of a write
+is uncertain, inspect the record before repeating an unkeyed request.
+Offline writes with a key return `idempotency_unavailable` before writing.
+Use `projects list` and `projects status PROJECT_ID` in place of
+`knowledge projects` and `knowledge project`.
+
 Readers can browse content. Operators can also write. Maintainers can
 export context and approve memories. An account approval needs a human
 who signed in less than ten minutes ago. MCP exposes `knowledge_approve_memory`
