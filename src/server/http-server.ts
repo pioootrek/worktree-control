@@ -564,30 +564,47 @@ export function createControllerServer(options: {
             json(response, 403, { code: "origin_forbidden", error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
             return;
           }
-          const authentication = resolveControllerAuthentication(dependencies, {
-            bearer: bearerToken(request) ?? controllerTokenHeader(request),
-            legacySecretValid: () => hasValidToken(request, options.accessToken),
-          });
-          if (!authentication) {
-            json(response, 401, { code: "invalid_credential", error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
-            return;
-          }
-          if (authentication.kind !== "legacy") {
-            if (!options.identity) { json(response, 503, { error: "Identity service is unavailable." }); return; }
-            try { options.identity.requireOwnerSession(authentication.actor); }
-            catch (error) {
-              if (!(error instanceof IdentityError)) throw error;
-              json(response, error.code === "owner_authentication_required" ? 403 : 401, { code: error.code, error: localizeServerMessage(error.message, locale) });
-              return;
+          const invalidCredential = { code: "invalid_credential", error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) };
+          // Synchronous: the caller's authority under the active mode, or the refusal to send.
+          const authorize = (): ControllerAuthentication | { refusal: [number, object] } => {
+            const resolved = resolveControllerAuthentication(dependencies, {
+              bearer: bearerToken(request) ?? controllerTokenHeader(request),
+              legacySecretValid: () => hasValidToken(request, options.accessToken),
+            });
+            if (!resolved) return { refusal: [401, invalidCredential] };
+            if (resolved.kind !== "legacy") {
+              if (!options.identity) return { refusal: [503, { error: "Identity service is unavailable." }] };
+              try { options.identity.requireOwnerSession(resolved.actor); }
+              catch (error) {
+                if (!(error instanceof IdentityError)) throw error;
+                return { refusal: [error.code === "owner_authentication_required" ? 403 : 401, { code: error.code, error: localizeServerMessage(error.message, locale) }] };
+              }
             }
-          }
+            return resolved;
+          };
+          const authentication = authorize();
+          if ("refusal" in authentication) { json(response, ...authentication.refusal); return; }
           if (request.method !== "GET") {
             response.setHeader("Allow", "GET");
             json(response, 405, { error: "Method not allowed." });
             return;
           }
           if (!options.mcpDiagnostics) { json(response, 503, { error: "MCP diagnostics are unavailable." }); return; }
-          json(response, 200, await admission.idle(options.mcpDiagnostics));
+          const diagnostics = await admission.idle(options.mcpDiagnostics);
+          // The read ran without admission and may have waited on a provider, so the token may have
+          // rotated or maintenance begun meanwhile. Re-admitted, check both again, with no await
+          // before the answer: the same caller's identity under the same mode, never a fallback.
+          if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
+          const current = authorize();
+          if ("refusal" in current) { json(response, ...current.refusal); return; }
+          if (current.kind !== authentication.kind || (current.kind !== "legacy" && authentication.kind !== "legacy"
+            && (current.actor.principalId !== authentication.actor.principalId
+              || current.actor.principalKind !== authentication.actor.principalKind
+              || current.actor.credentialId !== authentication.actor.credentialId
+              || current.actor.authenticationMethod !== authentication.actor.authenticationMethod))) {
+            json(response, 401, invalidCredential); return;
+          }
+          json(response, 200, diagnostics);
           return;
         }
         const runtimeAuthentication = authenticateRuntime(request);
