@@ -37,6 +37,25 @@ describe("dashboard event stream", () => {
     ]);
   });
 
+  it("authenticates with the session header alone and never sends a separate bearer", async () => {
+    const headers: Array<Array<[string, string]>> = [];
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      headers.push([...new Headers(init?.headers).entries()].sort(([left], [right]) => left.localeCompare(right)));
+      return new Response(new ReadableStream<Uint8Array>(), { headers: { "Content-Type": "text/event-stream" } });
+    });
+    // An option from an earlier client (a separate Knowledge credential) is not part of the request.
+    const connection = connectDashboardEvents({
+      token: "synthetic-event-secret",
+      knowledgeToken: "synthetic-separate-secret",
+      fetcher,
+      onEvent: vi.fn(),
+      onError: vi.fn(),
+    } as Parameters<typeof connectDashboardEvents>[0]);
+    await vi.waitFor(() => expect(headers).toHaveLength(1));
+    expect(headers[0]).toEqual([["accept", "text/event-stream"], ["x-worktree-control-token", "synthetic-event-secret"]]);
+    connection.close();
+  });
+
   it("authenticates with a header, reconnects, and never puts the token in the URL", async () => {
     const activeCancel = vi.fn();
     const requests: Array<{ url: string; token: string | null }> = [];

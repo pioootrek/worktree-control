@@ -5,8 +5,8 @@ import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
-import { beginTabCoordination, endTabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
+import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
+import { describeSession, listAllProjects, ProjectReadError, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
@@ -34,7 +34,11 @@ interface PendingRefresh {
 const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new Set(), sections: new Set(), session: null });
 const emptyData = (): ControllerDashboardResponse => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
-const KNOWLEDGE_TOKEN_KEY = "knowledge-token";
+/**
+ * The separate Knowledge credential of earlier versions. Knowledge now reads and writes with the session's own
+ * credential, so the value is never read or sent; it is only removed, on restore and whenever the session ends.
+ */
+const OBSOLETE_KNOWLEDGE_TOKEN_KEY = "knowledge-token";
 /** The User backups dialog's scoped credential; the dialog writes and reads it, the session decides when it ends. */
 const USER_SCHEDULE_TOKEN_KEY = "user-schedule-token";
 
@@ -92,9 +96,20 @@ function registryFailure(cause: ProjectReadError): RefreshFailure {
 const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null) =>
   current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
 
-/** The installation token (or open mode) authorizes runtime and knowledge alike: no second sign-in. */
-export function isInstallationToken(token: string): boolean {
-  return token.startsWith("wsi_") || token === OPEN_ACCESS;
+/**
+ * What the Knowledge view of one session receives: the session's own credential, the tab's coordination handle that
+ * this session's bootstrap began (never a second one), its mode and the loss report bound to that session.
+ */
+export interface KnowledgeBinding {
+  readonly credential: ProjectReadCredential;
+  readonly coordination: TabCoordination;
+  readonly access: "installation" | "open";
+  readonly onSessionLost: () => void;
+}
+
+/** Removes the obsolete Knowledge credential under both prefixes; a refused storage keeps nothing in memory either. */
+function discardObsoleteKnowledgeCredential(): void {
+  try { removeStoredValue(window.sessionStorage, OBSOLETE_KNOWLEDGE_TOKEN_KEY); } catch { /* Storage refused; nothing reads it. */ }
 }
 
 function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResourceMetrics): RuntimeResourceMetrics {
@@ -115,23 +130,21 @@ export function useDashboard(sessionsActive = false) {
   const refreshDiagnostics = useRef<(() => void) | null>(null);
   const deniedDiagnosticsCredential = useRef<string | null>(null);
   const [accessRequired, setAccessRequired] = useState<"missing" | "invalid" | null>(null);
-  const [scopedKnowledgeToken, setKnowledgeToken] = useState("");
-  const knowledgeAccess: "open" | "installation" | "scoped" = token === OPEN_ACCESS ? "open" : isInstallationToken(token) ? "installation" : "scoped";
-  const knowledgeToken = isInstallationToken(token) ? token : scopedKnowledgeToken;
-  const [knowledgeSessionVersion, setKnowledgeSessionVersion] = useState(0);
+  /**
+   * The coordination handle the bootstrap of one session began, with that session's generation. Knowledge is mounted
+   * only while it belongs to the session on screen; a refresh of the same session keeps the same object.
+   */
+  const [knowledgeTab, setKnowledgeTab] = useState<{ generation: number; coordination: TabCoordination } | null>(null);
   const [knowledgeChange, setKnowledgeChange] = useState({ version: 0, projectIds: [] as string[] });
-  const changeKnowledgeToken = useCallback((value: string) => {
-    if (value) writeStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY, value);
-    else removeStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY);
-    setKnowledgeToken(value);
-    setKnowledgeSessionVersion(current => current + 1);
-  }, []);
+  /** Grows each time the session's User backups credential is discarded; it keys that dialog so no typed value stays. */
+  const [userBackupsSession, setUserBackupsSession] = useState(0);
   /**
    * Ends the installation session for everything this tab keeps beside the
-   * installation credential: its Knowledge drafts and the scoped credentials
-   * (Knowledge and User backups) that were entered during it, in storage and in
-   * memory, so none of them is offered to the next session, for example as the
-   * User backups dialog's initial credential. Called on sign-out, on a refused
+   * installation credential: its Knowledge drafts and the User backups
+   * credential entered during it, in storage and in memory, so neither is
+   * offered to the next session, for example as the User backups dialog's
+   * initial credential. The obsolete separate Knowledge credential is removed
+   * with them. Called on sign-out, on a refused
    * credential (including a switch to open mode), on an explicit sign-in (typed
    * or from a link) and when the reload probe finds that the installation now
    * asks for a credential. A transient failure, an obsolete probe, a locale
@@ -147,11 +160,10 @@ export function useDashboard(sessionsActive = false) {
   const endInstallationSession = useCallback((options?: { close?: boolean }) => {
     endTabCoordination(options);
     endInstallationDraftSession();
-    setKnowledgeToken("");
-    setKnowledgeSessionVersion(current => current + 1);
-    for (const name of [KNOWLEDGE_TOKEN_KEY, USER_SCHEDULE_TOKEN_KEY]) {
-      try { removeStoredValue(window.sessionStorage, name); } catch { /* Storage refused; nothing in memory keeps the credential. */ }
-    }
+    setKnowledgeTab(null);
+    setUserBackupsSession(current => current + 1);
+    try { removeStoredValue(window.sessionStorage, USER_SCHEDULE_TOKEN_KEY); } catch { /* Storage refused; nothing in memory keeps the credential. */ }
+    discardObsoleteKnowledgeCredential();
   }, []);
   const [loading, setLoading] = useState(true);
   const [observedAt, setObservedAt] = useState(0);
@@ -193,7 +205,7 @@ export function useDashboard(sessionsActive = false) {
     const activeGeneration = generation.current;
     // Ends this session: nothing read with the refused credential stays on screen.
     const refuseCredential = () => {
-      // The refused installation's Knowledge drafts and scoped credentials are not offered to whoever signs in next.
+      // The refused installation's Knowledge drafts and User backups credential are not offered to whoever signs in next.
       endInstallationSession();
       generation.current += 1;
       setSessionGeneration(generation.current);
@@ -241,9 +253,12 @@ export function useDashboard(sessionsActive = false) {
       const described = session ?? await describeSession(credential, signal);
       if (generation.current !== activeGeneration) return null;
       // The tab's coordination session is begun only now, for the identity just proved and the current session:
-      // a replaced session's late bootstrap returned above and cannot adopt it. Only the list presents it;
-      // the identity probe, the aggregate and every other request stay unbound.
+      // a replaced session's late bootstrap returned above and cannot adopt it. Of this hook's reads only the list
+      // presents it; the identity probe, the aggregate and every other request stay unbound.
       const coordination = beginTabCoordination(credential.kind === "open" ? "open" : "token");
+      // Knowledge presents this same handle. Repeating it for a refresh of the session keeps the state unchanged, so
+      // nothing below it re-renders or remounts.
+      setKnowledgeTab(current => current?.generation === activeGeneration && current.coordination === coordination ? current : { generation: activeGeneration, coordination });
       const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal, coordination)), unlessRefused(readAggregate(signal))]);
       if (generation.current !== activeGeneration) return null;
       if (!listed.ok) throw listed.cause;
@@ -418,8 +433,8 @@ export function useDashboard(sessionsActive = false) {
   /**
    * Signs in with a typed installation token. The open-mode marker is not a
    * token. An explicit sign-in ends the previous installation session (its
-   * Knowledge drafts and scoped credentials); restoring the stored token on
-   * reload does not.
+   * Knowledge drafts and the User backups credential); restoring the stored
+   * token on reload does not.
    */
   const signIn = useCallback((value: string) => {
     const accessToken = value.trim();
@@ -451,8 +466,8 @@ export function useDashboard(sessionsActive = false) {
       const linkedToken = fragment.get("token");
       const accessToken = linkedToken ?? readStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);
       if (window.location.hash) window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-      // Only a session that continues gets its scoped Knowledge credential back; the User backups dialog reads its own.
-      const continueScopedCredentials = () => setKnowledgeToken(readStoredValue(window.sessionStorage, KNOWLEDGE_TOKEN_KEY) ?? "");
+      // No session, continued or new, gets the obsolete Knowledge credential back; the User backups dialog reads its own.
+      discardObsoleteKnowledgeCredential();
       // A token in the link is an explicit sign-in, like a typed one, even when it is empty or not a token:
       // the previous session ends before anything of it is restored, its stored installation token included.
       if (linkedToken !== null) {
@@ -464,11 +479,8 @@ export function useDashboard(sessionsActive = false) {
         // so it is refused locally, never persisted and never sent.
         const external = accessToken.trim();
         const credential = external === OPEN_ACCESS ? "" : external;
-        if (linkedToken === null) {
-          // A stored token restored on reload continues its session; a stored value the dashboard may not use ends it.
-          if (installationCredential(credential)) continueScopedCredentials();
-          else endInstallationSession();
-        }
+        // A stored token restored on reload continues its session; a stored value the dashboard may not use ends it.
+        if (linkedToken === null && !installationCredential(credential)) endInstallationSession();
         start(credential, true);
         return;
       }
@@ -476,7 +488,6 @@ export function useDashboard(sessionsActive = false) {
       void describeSession({ kind: "open" }, probe.signal).then((session) => {
         if (probe.signal.aborted) return;
         // The open-mode session of this tab continues.
-        continueScopedCredentials();
         start(OPEN_ACCESS, false, session);
       }).catch((cause: unknown) => {
         // An obsolete probe (a locale change or an unmount replaced it) decides nothing.
@@ -505,9 +516,8 @@ export function useDashboard(sessionsActive = false) {
     return () => window.removeEventListener("focus", focusHandler);
   }, [reconcile, sessionGeneration, token]);
 
-  // A credential change must update the shared stream's HTTP headers, but does not
-  // restart runtime bootstrap, abort runtime reads or install another subscription.
-  // A new session, even with the same token, subscribes again.
+  // One subscription per session, authenticated by the session's own credential alone; Knowledge changes reach it
+  // through that credential. A new session, even with the same token, subscribes again.
   const eventVersion = useRef<string | null>(null);
   const streamInterrupted = useRef(false);
   useEffect(() => {
@@ -517,7 +527,6 @@ export function useDashboard(sessionsActive = false) {
     let readyCount = 0;
     const events = connectDashboardEvents({
       token,
-      knowledgeToken,
       onEvent(type, payload) {
         if (!owned()) return;
         if (type === "knowledge-changed") {
@@ -567,7 +576,7 @@ export function useDashboard(sessionsActive = false) {
       onUnauthorized: () => void reconcile(token, { bootstrap: true }, owner),
     });
     return () => events.close();
-  }, [token, knowledgeToken, reconcile, sessionGeneration, t]);
+  }, [token, reconcile, sessionGeneration, t]);
 
   /**
    * Sends one action with this render's session credential. The action's own
@@ -601,6 +610,27 @@ export function useDashboard(sessionsActive = false) {
   const reportError = useCallback((message: string | null) => {
     if (generation.current === sessionGeneration) setError(message);
   }, [sessionGeneration]);
+
+  /**
+   * Knowledge reports a lost login of its own session. The report re-reads the bootstrap of that session alone, which
+   * shows the sign-in form on a refusal (or moves to open mode) and changes nothing when the credential still holds. A
+   * report of a replaced session, or one after sign-out, is ignored; nothing is written or retried.
+   */
+  const latestReconcile = useRef(reconcile);
+  useEffect(() => { latestReconcile.current = reconcile; }, [reconcile]);
+  const knowledgeSessionLost = useCallback(() => {
+    if (!token || generation.current !== sessionGeneration) return;
+    void latestReconcile.current(token, { bootstrap: true }, sessionGeneration);
+  }, [sessionGeneration, token]);
+  // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
+  const knowledgeCredential = useMemo(() => (token ? installationCredential(token) : null), [token]);
+  const knowledgeCoordination = knowledgeTab?.generation === sessionGeneration ? knowledgeTab.coordination : null;
+  const knowledge = useMemo<KnowledgeBinding | null>(() => knowledgeCredential && knowledgeCoordination ? {
+    credential: knowledgeCredential,
+    coordination: knowledgeCoordination,
+    access: knowledgeCredential.kind === "open" ? "open" : "installation",
+    onSessionLost: knowledgeSessionLost,
+  } : null, [knowledgeCoordination, knowledgeCredential, knowledgeSessionLost]);
 
   const runningCount = useMemo(
     () => data.projects.filter(({ runtime }) => runtime.phase === "running").length,
@@ -688,6 +718,6 @@ export function useDashboard(sessionsActive = false) {
     };
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
-  return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledgeToken, knowledgeAccess, knowledgeSessionVersion,
-    changeKnowledgeToken, knowledgeChange, sessionGeneration, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+  return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
+    knowledgeChange, userBackupsSession, sessionGeneration, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

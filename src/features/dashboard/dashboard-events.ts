@@ -91,9 +91,13 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * The installation dashboard's one event stream. It is authenticated by the session's own credential in the
+ * `X-Worktree-Control-Token` header alone, never by a second bearer; the controller filters Knowledge changes by that
+ * same session's authority.
+ */
 export function connectDashboardEvents(options: {
   token: string;
-  knowledgeToken?: string;
   onEvent: EventHandler;
   onError: () => void;
   /**
@@ -118,7 +122,6 @@ export function connectDashboardEvents(options: {
           cache: "no-store",
           headers: {
             Accept: "text/event-stream",
-            ...(options.knowledgeToken ? { Authorization: `Bearer ${options.knowledgeToken}` } : {}),
             "X-Worktree-Control-Token": options.token,
           },
           signal: controller.signal,

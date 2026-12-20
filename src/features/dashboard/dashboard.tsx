@@ -46,7 +46,7 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledgeToken, knowledgeAccess, knowledgeSessionVersion, changeKnowledgeToken, knowledgeChange, sessionGeneration } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -166,15 +166,18 @@ export function Dashboard() {
               <DropdownMenuContent align="end" className="w-52">
                 <DropdownMenuItem onSelect={() => setLocale(locale === "pl" ? "en" : "pl")}><Languages aria-hidden />{t("language.label")}</DropdownMenuItem>
                 <DropdownMenuItem onSelect={toggleTheme}>{dark ? <Sun aria-hidden /> : <Moon aria-hidden />}{dark ? t("theme.light") : t("theme.dark")}</DropdownMenuItem>
-                {knowledgeAccess === "scoped" && knowledgeToken && <><DropdownMenuSeparator /><DropdownMenuItem onSelect={() => changeKnowledgeToken("")}><LogOut aria-hidden />{t("knowledge.disconnect")}</DropdownMenuItem></>}
                 {token && token !== OPEN_ACCESS && <><DropdownMenuSeparator /><DropdownMenuItem onSelect={signOut}><LogOut aria-hidden />{t("access.signOut")}</DropdownMenuItem></>}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
           {section !== "knowledge" && data.projects.length > 0 && <p className="w-full truncate px-2 pb-0.5 text-xs font-medium text-muted-foreground sm:hidden">{sectionLabel}</p>}
         </header>
-        {/* Opened while the dashboard loads or asks for sign-in, User backups restores no saved credential; one can still be typed. */}
-        {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${knowledgeSessionVersion}`} token={knowledgeToken} restore={Boolean(token) && !loading && !accessRequired} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
+        {/*
+          User backups keeps its own credential and storage: it starts without an initial credential and restores only
+          its own saved one, and only while a session is active. Opened while the dashboard loads or asks for sign-in,
+          it restores nothing; one can still be typed. The dialog is recreated whenever the session discards it.
+        */}
+        {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${userBackupsSession}`} token="" restore={Boolean(token) && !loading && !accessRequired} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
         {systemDialog === "accounts" && <InstallationAccountsDialog key={`accounts:${sessionGeneration}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
         {systemDialog === "backups" && <BackupsDialog key={`backups:${sessionGeneration}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
         <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
@@ -239,7 +242,9 @@ export function Dashboard() {
             {t("dashboard.connecting")}
           </div>
         ) : section === "knowledge" ? (
-          <KnowledgeDashboard key={`${sessionGeneration}:${knowledgeSessionVersion}`} token={knowledgeToken} setToken={changeKnowledgeToken} access={knowledgeAccess} change={knowledgeChange} />
+          // Mounted only for the session on screen, with that session's own credential and coordination handle. A
+          // refresh of the session changes no prop; a new session, even with the same token, mounts a new view.
+          knowledge && <KnowledgeDashboard key={`knowledge:${sessionGeneration}`} credential={knowledge.credential} coordination={knowledge.coordination} access={knowledge.access} change={knowledgeChange} onSessionLost={knowledge.onSessionLost} />
         ) : data.projects.length === 0 && section !== "resources" ? (
           // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
           projectsUnavailable || incompleteProjects.length > 0 ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={openAddDialog} />
