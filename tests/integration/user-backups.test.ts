@@ -59,12 +59,14 @@ async function expectUserBackupsForbidden(f: ControllerFixture, token: string): 
 /**
  * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
  * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
- * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not, so
- * a scoped token is checked on the Knowledge route, which tells a live credential (200) from an invalid one (401);
- * it carries that token in both of the fixture's credential headers and nothing else.
+ * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not,
+ * and since D3-2b the legacy Knowledge route serves only the attachment and project lifecycle operations. So a
+ * scoped token is checked on the surviving `attachment_policy` of the scheduled project, which tells a granted
+ * credential (200) from a live one without a grant (403 `knowledge_forbidden`) and from an invalid one (401). It
+ * carries that token in both of the fixture's credential headers and nothing else.
  */
 const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
-const knowledgeProjects = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "projects", input: {} }) });
+const attachmentPolicy = (f: ControllerFixture, token: string, projectId: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "attachment_policy", input: { projectId } }) });
 const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
 const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
 const scopedRefused = { status: 401, body: { code: "invalid_credential" } };
@@ -97,18 +99,23 @@ describe("S4u in built controller", () => {
     expect(issued.principalId).toBe(principal.id);
     const retiredAdmin = (body: unknown) => f.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
     // The grant administration was removed (D3-1b): the legacy grant the Knowledge and S4u consumers read is written
-    // offline by the current installation actor through the store writer, on the stopped fixture only.
-    const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] as const };
-    const readProject = (token: string) => f.requestResult<{ code?: string }>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ operation: "project", input: { projectId } }) });
+    // offline by the current installation actor through the store writer, on the stopped fixture only. Its
+    // `attachments:read` lets the surviving legacy `attachment_policy` show whether the grant is in effect.
+    const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export", "attachments:read"] as const };
+    const grantProbe = (token: string) => attachmentPolicy(f, token, projectId);
     const forbidden = { status: 403, ok: false, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } };
+    const granted = { status: 200, body: { used: { files: 0 } } };
     // The restored grant row as the fenced resume leaves it: still stored, revoked.
-    const quarantinedGrant = { principalId: principal.id, projectId, permissions: ["knowledge:export", "knowledge:read", "knowledge:write"], revokedAt: expect.any(String) };
+    const quarantinedGrant = { principalId: principal.id, projectId, permissions: ["attachments:read", "knowledge:export", "knowledge:read", "knowledge:write"], revokedAt: expect.any(String) };
     // Negative control: the issued token alone reads nothing; positive control after the offline grant.
-    expect(await readProject(issued.token)).toEqual(forbidden);
+    expect(await grantProbe(issued.token)).toEqual(forbidden);
     await f.stop(); await f.writeLegacyKnowledgeGrants([grant]); await f.restart();
-    expect(await readProject(issued.token)).toMatchObject({ status: 200, body: { id: projectId, writable: true } });
+    expect(await grantProbe(issued.token)).toMatchObject(granted);
     const api = <T>(input?: unknown, token = issued.token) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
-    await f.request("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${issued.token}` }, body: JSON.stringify({ operation: "create_thread", input: { projectId, title: "Exported discussion", body: "S4u content", idempotencyKey: "content" } }) });
+    // Content runs on the operations surface (D3-2b), where token mode accepts only the installation token; the
+    // export below still runs as the schedule owner under its legacy grant.
+    const content = await f.requestResult<{ thread: { projectId: string } }>("/api/operations/knowledge.create_thread", { method: "POST", headers: { "x-worktree-control-token": f.installationToken, "Idempotency-Key": "content" }, body: JSON.stringify({ projectId, title: "Exported discussion", body: "S4u content" }) });
+    expect(content).toMatchObject({ status: 200, body: { thread: { projectId } } });
     const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: "before-schedule" }) });
     await waitFor(async () => (await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "status", idempotencyKey: "before-schedule" }) })).state === "succeeded" ? true : null, 10000, () => "Service backup did not finish.");
     const generation = (await api<UserScheduleOverview>()).mutationGeneration, id = randomUUID();
@@ -141,9 +148,9 @@ describe("S4u in built controller", () => {
     const handoff = JSON.parse(await readFile(join(f.paths.data, "state.sqlite3.backup-operations", "handoff.json"), "utf8")).payload as RestoreOperation;
     expect(handoff).toMatchObject({ operationId: accepted.operationId, state: "verified" });
     // The fenced resume revoked every credential and grant: Knowledge rejects the old token as a credential (401).
-    expect(await knowledgeProjects(f, issued.token)).toMatchObject(scopedRefused);
-    // The token issued in the ceremony authenticates (it reads no project before the regrant below).
-    expect(await knowledgeProjects(f, fresh.token)).toMatchObject({ status: 200, body: { items: [] } });
+    expect(await grantProbe(issued.token)).toMatchObject(scopedRefused);
+    // The token issued in the ceremony authenticates: it reaches the grant check and reads nothing before the regrant below.
+    expect(await grantProbe(fresh.token)).toEqual(forbidden);
     // The S4u route answers every request without an authenticated actor with one uniform safe 403.
     await expectUserBackupsForbidden(f, issued.token);
     // The restored installation verifier is quarantined too; only the token generated after the ceremony works.
@@ -163,7 +170,7 @@ describe("S4u in built controller", () => {
       expect(refused.status, body.action).toBe(400);
       expect(Object.keys(refused.body), body.action).toEqual(["error"]);
     }
-    expect(await readProject(fresh.token)).toEqual(forbidden);
+    expect(await grantProbe(fresh.token)).toEqual(forbidden);
     // Offline, on the stopped fixture: the quarantine revoked the restored grant and token, and the pre-restore
     // installation token can author neither a new grant nor a new token; only the current installation actor does.
     await f.stop();
@@ -179,7 +186,7 @@ describe("S4u in built controller", () => {
     expect(await tokenStates()).toEqual(afterServiceRestore);
     await f.writeLegacyKnowledgeGrants([grant]);
     await f.restart();
-    expect(await readProject(fresh.token)).toMatchObject({ status: 200, body: { id: projectId, writable: true } });
+    expect(await grantProbe(fresh.token)).toMatchObject(granted);
     const after = await api<UserScheduleOverview>(undefined, fresh.token);
     expect(after.schedules[0]).toMatchObject({ id: saved.id, version: 5, reason: "forbidden" });
     expect(after.mutationGeneration).toBe(generation);
@@ -208,10 +215,10 @@ describe("S4u in built controller", () => {
     if (!postOffline) throw new Error("The recovery issued no post-offline-restore token.");
     expect(postOffline.credentialId).not.toBe(fresh.credentialId);
     // Offline restore resurrected the old database credential, but the fenced resume revoked it again.
-    expect(await knowledgeProjects(f, issued.token)).toMatchObject(scopedRefused);
+    expect(await grantProbe(issued.token)).toMatchObject(scopedRefused);
     // The post-service-restore token is absent from the rolled-back database; Knowledge proves it, S4u stays uniform.
-    expect(await knowledgeProjects(f, fresh.token)).toMatchObject(scopedRefused);
-    expect(await knowledgeProjects(f, postOffline.token)).toMatchObject({ status: 200, body: { items: [] } });
+    expect(await grantProbe(fresh.token)).toMatchObject(scopedRefused);
+    expect(await grantProbe(postOffline.token)).toEqual(forbidden);
     await expectUserBackupsForbidden(f, issued.token);
     await expectUserBackupsForbidden(f, fresh.token);
     expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
@@ -220,7 +227,7 @@ describe("S4u in built controller", () => {
       await expectRetiredClientRoutes(f, { "x-worktree-control-token": stale }, "stale installation token after the offline restore");
     }
     // The token issued in this ceremony, before any regrant, reads nothing.
-    expect(await readProject(postOffline.token)).toEqual(forbidden);
+    expect(await grantProbe(postOffline.token)).toEqual(forbidden);
     await f.stop();
     expect(await f.legacyKnowledgeGrants(principal.id)).toEqual([quarantinedGrant]);
     // The rolled-back store never held the post-service-restore token; the restored one is revoked again.

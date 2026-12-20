@@ -47,8 +47,8 @@ function expectNoLeftovers(parent: string) {
   expect(readdirSync(parent)).toEqual([]);
 }
 
-/** Starts the built CLI the way an external suite does: stdin is a pipe it holds open. */
-function spawnSandbox(environment: Record<string, string> = {}) {
+/** Starts the built CLI the way an external suite does: stdin is a pipe it holds open. `options` follow the project name. */
+function spawnSandbox(environment: Record<string, string> = {}, options: string[] = []) {
   // Each sandbox gets its own temporary parent, so a test sees exactly what that sandbox leaves.
   // The prefix stays short: the controller's admin socket lives at
   // <parent>/worktree-control-sandbox-XXXXXX/state/admin.sock, and a Unix socket path
@@ -57,7 +57,7 @@ function spawnSandbox(environment: Record<string, string> = {}) {
   const parent = mkdtempSync(join(tmpdir(), "sb-"));
   parents.push(parent);
   const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", LANG: "C.UTF-8", NODE_ENV: "production", TMPDIR: parent, ...environment } as NodeJS.ProcessEnv;
-  const child: ChildProcess = spawn(process.execPath, [cli, "sandbox", "--project-name", "Integration"], {
+  const child: ChildProcess = spawn(process.execPath, [cli, "sandbox", "--project-name", "Integration", ...options], {
     cwd: repositoryRoot, env, stdio: ["pipe", "pipe", "pipe"],
   });
   running.push(child);
@@ -67,8 +67,8 @@ function spawnSandbox(environment: Record<string, string> = {}) {
   return { child, exit, parent, stderr: () => stderr };
 }
 
-async function startSandbox(environment: Record<string, string> = {}) {
-  const sandbox = spawnSandbox(environment);
+async function startSandbox(environment: Record<string, string> = {}, options: string[] = []) {
+  const sandbox = spawnSandbox(environment, options);
   const lines = createInterface({ input: sandbox.child.stdout! });
   const first = await Promise.race([
     new Promise<string>(resolveLine => lines.once("line", resolveLine)),
@@ -78,24 +78,58 @@ async function startSandbox(environment: Record<string, string> = {}) {
 }
 
 describe("worktree-control sandbox", () => {
-  it("serves Knowledge over HTTP and MCP, then removes everything when its input closes", async () => {
-    const sandbox = await startSandbox({ WORKTREE_CONTROL_DATA_DIR: "/nonexistent/must-not-be-used" });
+  it("serves Knowledge content to the installation token over HTTP and MCP, keeps the agent on the remaining legacy operations, then removes everything when its input closes", async () => {
+    // The agent also gets attachments:read, so that a remaining legacy operation (moved in D3-2c) shows its token is live.
+    const sandbox = await startSandbox({ WORKTREE_CONTROL_DATA_DIR: "/nonexistent/must-not-be-used" }, ["--permissions", "knowledge:read,knowledge:write,attachments:read"]);
     const { descriptor } = sandbox;
     expect(descriptor.format).toBe("worktree-control-sandbox/1");
     expect(new URL(descriptor.url).hostname).toBe("127.0.0.1");
     expect(existsSync(descriptor.dataDirectory)).toBe(true);
     expect(alive(descriptor.pid)).toBe(true);
+    expect([...descriptor.agent.permissions].sort()).toEqual(["attachments:read", "knowledge:read", "knowledge:write"]);
+    const projectId = descriptor.project.id;
 
-    const knowledge = async (token: string, operation: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/knowledge`, {
+    // Content (D3-2b): the input object goes directly to /api/operations/knowledge.<name>, an optional key in its header.
+    const content = async (token: string, name: string, input: Record<string, unknown>, key?: string) => fetch(`${descriptor.url}/api/operations/knowledge.${name}`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(key !== undefined ? { "Idempotency-Key": key } : {}) }, body: JSON.stringify(input),
+    });
+    const legacy = async (token: string, operation: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/knowledge`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ operation, input }),
     });
-    const created = await knowledge(descriptor.agent.token, "create_task", { projectId: descriptor.project.id, idempotencyKey: "sandbox", title: "Sandbox task", description: "From the integration test" });
+    const created = await content(descriptor.installationToken, "create_task", { projectId, title: "Sandbox task", description: "From the integration test" }, "sandbox");
     expect(created.status).toBe(200);
     const task = (await created.json() as { value: { id: string; revision: number } }).value;
     // The installation token reads every Knowledge project in token mode.
-    const read = await knowledge(descriptor.installationToken, "task", { projectId: descriptor.project.id, taskId: task.id });
+    const read = await content(descriptor.installationToken, "task", { projectId, taskId: task.id });
     expect(read.status).toBe(200);
-    expect(await knowledge("wrong", "task", { projectId: descriptor.project.id, taskId: task.id })).toHaveProperty("status", 401);
+    expect(await read.json()).toMatchObject({ id: task.id, title: "Sandbox task" });
+    expect(await content("wrong", "task", { projectId, taskId: task.id })).toHaveProperty("status", 401);
+    // The agent token does not authenticate on the operations surface in token mode, whatever its grant. A suite treats
+    // that refusal as final and never retries it with the installation token.
+    const refusals: Array<{ name: string; input: Record<string, unknown>; key?: string }> = [
+      { name: "task", input: { projectId, taskId: task.id } },
+      { name: "create_task", input: { projectId, title: "Escalation", description: "Refused" }, key: "escalation" },
+    ];
+    for (const { name, input, key } of refusals) {
+      const refused = await content(descriptor.agent.token, name, input, key);
+      expect(refused.status, name).toBe(401);
+      expect(await refused.json(), name).toMatchObject({ error: { category: "unauthenticated", reason: "credential_not_accepted_here" } });
+    }
+    // The older route refuses every retired name after authentication, for both tokens alike; a remaining one still
+    // serves the agent under its grant.
+    for (const token of [descriptor.agent.token, descriptor.installationToken]) {
+      for (const [operation, input] of [["task", { projectId, taskId: task.id }], ["create_task", { projectId, title: "Retired", description: "Refused", idempotencyKey: "retired" }], ["project", { projectId }], ["projects", {}]] as const) {
+        const response = await legacy(token, operation, input);
+        expect(response.status, operation).toBe(400);
+        expect(await response.json(), operation).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
+      }
+    }
+    const policy = await legacy(descriptor.agent.token, "attachment_policy", { projectId });
+    expect(policy.status).toBe(200);
+    expect(await policy.json()).toMatchObject({ used: { bytes: 0, files: 0 } });
+    // None of the refused requests wrote: the project holds the one task.
+    const tasks = await content(descriptor.installationToken, "tasks", { projectId });
+    expect((await tasks.json() as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual([task.id]);
 
     // The sandbox agent stays a scoped agent: it is not the installation and administers nothing.
     expect(descriptor.agent.principalId).not.toBe("installation");
@@ -122,14 +156,33 @@ describe("worktree-control sandbox", () => {
       expect((await administer("wrong", body)).status, `${String(body.action)} without a valid credential`).toBe(401);
     }
 
+    // Content tools are served at /mcp/operations; the descriptor's mcpUrl still names the older listener.
+    const operationsUrl = new URL("/mcp/operations", descriptor.mcpUrl);
     const client = new Client({ name: "sandbox-integration", version: "1.0.0" });
-    await client.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));
+    await client.connect(new StreamableHTTPClientTransport(operationsUrl, { requestInit: { headers: { Authorization: `Bearer ${descriptor.installationToken}` } } }));
     try {
-      const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: descriptor.project.id, taskId: task.id } });
-      expect(JSON.stringify(result.content)).toContain("Sandbox task");
+      const result = await client.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ id: task.id, title: "Sandbox task" });
     } finally {
       await client.close();
     }
+    // The agent keeps the older listener for the remaining operations only, and cannot open the operations one.
+    const scoped = new Client({ name: "sandbox-integration-agent", version: "1.0.0" });
+    await scoped.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));
+    try {
+      expect(await scoped.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } }))
+        .toMatchObject({ isError: true, content: [{ type: "text", text: "MCP error -32602: Tool knowledge_task not found" }] });
+      const remaining = await scoped.callTool({ name: "knowledge_attachment_policy", arguments: { projectId } });
+      expect(remaining.isError).toBeFalsy();
+      expect(JSON.stringify(remaining.content)).toContain("limits");
+    } finally {
+      await scoped.close();
+    }
+    const refusedClient = new Client({ name: "sandbox-integration-refused", version: "1.0.0" });
+    await expect(refusedClient.connect(new StreamableHTTPClientTransport(operationsUrl, { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } })))
+      .rejects.toThrow("credential_not_accepted_here");
+    await refusedClient.close();
 
     sandbox.child.stdin!.end();
     expect(await sandbox.exit).toBe(0);
@@ -144,9 +197,14 @@ describe("worktree-control sandbox", () => {
     expect(first.descriptor.project.id).not.toBe(second.descriptor.project.id);
     const crossed = await fetch(`${second.descriptor.url}/api/knowledge`, {
       method: "POST", headers: { Authorization: `Bearer ${first.descriptor.agent.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ operation: "project", input: { projectId: second.descriptor.project.id } }),
+      body: JSON.stringify({ operation: "attachment_policy", input: { projectId: second.descriptor.project.id } }),
     });
     expect(crossed.status).toBe(401);
+    const crossedInstallation = await fetch(`${second.descriptor.url}/api/operations/knowledge.tasks`, {
+      method: "POST", headers: { Authorization: `Bearer ${first.descriptor.installationToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: second.descriptor.project.id }),
+    });
+    expect(crossedInstallation.status).toBe(401);
     for (const sandbox of [first, second]) {
       sandbox.child.kill("SIGTERM");
       expect(await sandbox.exit).toBe(0);
