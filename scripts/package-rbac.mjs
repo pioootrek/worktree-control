@@ -2764,6 +2764,46 @@ async function accountsOffline(mode) {
     refusals: { missingAccount: "account_not_found", operator: "account_not_found", unknownToken: "token_not_found", pastExpiry: "invalid_token_expiry", disabled: "account_disabled" }, written: false });
 }
 /**
+ * S1-3 isolation from the fixture's own deadlines. An ordinary start deletes by time, each deletion in a fenced
+ * transaction that advances the checkpoint: activation removes every coordination session past its deadline and every
+ * close receipt past its retention, and the retention repair every expired idempotency record. The scenarios before
+ * S1-3 leave unused sessions and receipts that fall due 120 s after their writes; one that falls due between the
+ * control and the recovering restart lets that opening confirm the prepared E1 and then commit E2. The deadlines of
+ * the stored rows, earliest first, read without the controller.
+ */
+const fencedDeadlines = () => observe(db => db.prepare(`SELECT deadline FROM (
+  SELECT CASE WHEN closed_at IS NULL THEN expires_at ELSE retain_until END AS deadline FROM coordination_sessions
+  UNION ALL SELECT expires_at FROM operation_idempotency WHERE expires_at IS NOT NULL) ORDER BY deadline`).all().map(row => row.deadline));
+/** The longest deadline a session gets short of an idle extension: an unused session's first use or a close receipt. */
+const IMMINENT_MS = Math.max(COORDINATION_MS.firstUse, COORDINATION_MS.receipt);
+/** The readiness bound of start(): an opening begun earlier than this before the next deadline deletes nothing by time. */
+const START_READINESS_MS = 20_000;
+/**
+ * Before the control's ordinary start, with no controller running (no row is written or used meanwhile): waits out
+ * every stored deadline that falls within IMMINENT_MS of now, again until none does, and at most twice IMMINENT_MS in
+ * all. Only the deadlines of real rows are waited for; one already passed is the control start's to delete. Returns
+ * how many deadlines the first read found imminent.
+ */
+async function settleFencedDeadlines() {
+  assert.equal(controller, undefined, "S1-3 isolation: no controller runs while the fixture deadlines settle.");
+  const limit = Date.now() + 2 * IMMINENT_MS;
+  let imminent;
+  for (;;) {
+    const now = Date.now(), due = fencedDeadlines().filter(deadline => deadline > now && deadline <= now + IMMINENT_MS);
+    imminent ??= due.length;
+    if (due.length === 0) return imminent;
+    const last = due.at(-1);
+    assert(last <= limit, "S1-3 isolation: the fixture deadlines settle within twice the first-use and receipt bound.");
+    await new Promise(accept => setTimeout(accept, last - now + 1));
+  }
+}
+/** No stored deadline has passed, and none falls due before an opening begun now is ready. */
+function assertFencedDeadlinesClear(label) {
+  const [next] = fencedDeadlines(), now = Date.now();
+  assert(next === undefined || next > now + START_READINESS_MS,
+    `${label}: no session, receipt or idempotency record of the fixture is due before ${START_READINESS_MS} ms from now (next in ${next - now} ms).`);
+}
+/**
  * S1-3 and S1-4 on the installed package, uninstrumented first. A control: a keyed thread write through the
  * private socket completes and advances the checkpoint; its replay answers the same, leaves the checkpoint,
  * the witness and the record as they were, and the witness stays confirmed. Then one installed flow: the same
@@ -2777,6 +2817,10 @@ async function accountsOffline(mode) {
  * next ordinary start (uninstrumented) confirms exactly E1 with every credential and grant kept; the same key
  * and payload then replay the retained result without a second thread, another payload is refused by its
  * fingerprint and other callers are denied. Returns the keys for the quarantine check that follows.
+ *
+ * Isolation: before the control, the fixture's imminent deadlines are waited out and the control's ordinary start
+ * deletes them; before the faulted start and before the recovering restart, no deadline may be due, so no opening of
+ * the proof deletes a row by time and the restart's checkpoint is the prepared E1 alone.
  */
 async function preparedRecoveryAcceptance({ agentToken }) {
   const projectId = firstProjectId();
@@ -2786,8 +2830,10 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   const controlKey = `s1-3-control-${baseline}`, controlTitle = `S1-3 control thread ${baseline}`;
   await step("s1-3-uninstrumented-keyed-write-control", async () => {
     const key = controlKey, body = { projectId, title: controlTitle, body: "Uninstrumented control." };
+    const imminent = await settleFencedDeadlines();
     await start();
     try {
+      assertFencedDeadlinesClear("s1-3 control: the ordinary start deleted every elapsed deadline");
       const base = await witnessPayload(); assert.equal(base.state, "confirmed"); assert.equal(base.epoch, checkpointEpoch());
       const first = await write(body, key);
       assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title);
@@ -2806,6 +2852,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed",
       writeAdvancedCheckpoint: true, replay: { checkpoint: "unchanged", witness: "unchanged", record: "unchanged" },
       author: { createdBy: OPERATOR, method: "local_socket", createdEntries: 1 } };
+    fenceRecovery.isolation = { imminentDeadlinesWaited: imminent, deletedBy: "the control's ordinary start", dueInProof: 0 };
   });
   const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
   const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
@@ -2813,6 +2860,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   let prepared, authority, retainedRecord, committedAuthor;
   await step("s1-3-lost-confirmation-leaves-prepared-e1-and-an-uncertain-answer", async () => {
     authority = authorityState();
+    assertFencedDeadlinesClear("s1-3 lost confirmation: before the faulted start");
     await start(currentCli, currentRoot, { fault, idempotencyKey: key, evidence });
     const seeded = await witnessPayload(); assert.equal(seeded.state, "confirmed");
     const uncertain = await write(body, key);
@@ -2862,6 +2910,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     fenceRecovery.inspection = { inspections: 2, phase: "prepared", recovery: "automatic", published: false };
   });
   await step("s1-3-restart-recovers-prepared-e1-and-replays-the-retained-result", async () => {
+    assertFencedDeadlinesClear("s1-3 recovery: before the restart");
     await start();
     try {
       assert.deepEqual(await witnessPayload(), { ...prepared.base, epoch: prepared.nextEpoch, state: "confirmed", policy: prepared.policy, owner: prepared.owner },
