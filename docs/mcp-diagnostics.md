@@ -141,6 +141,12 @@ as agents or workers receive 403. Missing, expired, revoked or invalid
 credentials receive 401. The route checks Origin, accepts only GET and
 returns `Cache-Control: no-store`.
 
+The controller checks installation access again after the asynchronous
+read. If the token changed while the request was waiting, the old token
+receives 401 without any snapshot. If maintenance began, the HTTP read
+returns 503. A successful response with `coordination: null` still has
+the other observations.
+
 Explicit open mode retains its existing trust semantics: every caller resolves
 as anonymous installation authority and bearer credentials are ignored. It does
 not isolate this view from agents or other callers in that mode.
