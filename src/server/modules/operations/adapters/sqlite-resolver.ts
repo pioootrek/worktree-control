@@ -21,10 +21,14 @@ export interface ProjectDirectoryReader {
   /**
    * The record of this kind with this ID in this project, or `null` when that
    * project has none (another project's record included). Only the identity
-   * and the project, never content. Optional for readers that serve no
-   * Knowledge record; without it every `knowledge_record` is `internal`.
+   * and the project, never content; a `relation` adds `mappingVersion`, its
+   * owning project's revision read in the same lookup, and every other kind
+   * omits that key. Optional for readers that serve no Knowledge record;
+   * without it every `knowledge_record` is `internal`.
    */
-  knowledgeRecord?(projectId: string, kind: KnowledgeRecordRefKind, id: string): { readonly projectId: unknown; readonly kind: unknown; readonly id: unknown } | null;
+  knowledgeRecord?(projectId: string, kind: KnowledgeRecordRefKind, id: string): {
+    readonly projectId: unknown; readonly kind: unknown; readonly id: unknown; readonly mappingVersion?: unknown;
+  } | null;
 }
 
 /**
@@ -39,13 +43,21 @@ export interface ProjectDirectoryReader {
  */
 export const PROJECT_VERSION = 1;
 /**
- * The version of every `knowledge_record` resolution. The reference names its
- * project (`knowledgeRecordRef`), and the resolver answers only with that
- * project or not-found, so the mapping of one reference can never change: a
- * record recreated in another project is another reference. No relation is
- * reported. Content revisions, status changes (archive, restore, supersede,
- * approval, task state) and edits never change it, so a write never
- * invalidates its own resolution at release or replay.
+ * The version of every `knowledge_record` resolution except a `relation`'s.
+ * The reference names its project (`knowledgeRecordRef`), and the resolver
+ * answers only with that project or not-found, so the mapping of one
+ * reference can never change: a record recreated in another project is another
+ * reference. No relation is reported. Content revisions, status changes
+ * (archive, restore, supersede, approval, task state) and edits never change
+ * it, so a write never invalidates its own resolution at release or replay.
+ *
+ * It relies on no production path deleting a thread, reply, task, memory or
+ * attachment and inserting it again under the same ID in the same project
+ * (a project record is a project, see {@link PROJECT_VERSION}). A `relation`
+ * is the exception: the Hub import gives relations deterministic IDs, deletes
+ * the ones its source no longer has, and a later import can insert the same
+ * project, kind and ID again. So a relation's version is its owning project's
+ * revision instead (see `SqliteResourceResolver`).
  */
 export const KNOWLEDGE_RECORD_VERSION = 1;
 /**
@@ -113,9 +125,19 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  *   record (a project's own history) exists only when its record ID equals its
  *   project and the project exists. Archived records and records of archived
  *   projects resolve. The resolution is the named project with
- *   {@link KNOWLEDGE_RECORD_VERSION}. A reader without `knowledgeRecord`, a
- *   reader fault and a stored answer that does not repeat the request exactly
- *   are `internal`.
+ *   {@link KNOWLEDGE_RECORD_VERSION}, except for a `relation`: its version is
+ *   the owning project's `revision`, read with the relation in one lookup.
+ *   Every Hub import publication, the only production path that deletes a
+ *   relation and can insert one again under the same deterministic ID,
+ *   advances that revision in its own transaction, so a recreated relation
+ *   never repeats a version it had before. The revision also advances on
+ *   project writes that leave the relation alone (archive, restore, runtime
+ *   links); the version is conservative there, and only `knowledge.history`
+ *   names a relation. Content edits and approvals of other records never
+ *   change it. A relation's stored version must be a positive safe integer,
+ *   and any other kind's answer must carry none. A reader without
+ *   `knowledgeRecord`, a reader fault and a stored answer that does not
+ *   repeat the request exactly are `internal`.
  *
  * The versions are unique within one linear history of the database. A
  * restore rewinds the mapping clock; the quarantine (`auth fence resume`) is
@@ -159,12 +181,15 @@ export class SqliteResourceResolver implements ResourceResolver {
 
   /**
    * One listed project's ID, or `null` for a project whose stored ID the
-   * contract cannot carry. Knowledge accepts any trimmed ID of up to 160
-   * characters (for example `team notes` from a Hub import), and the contract
-   * grammar is narrower. No operation can name such a project, so the listing
-   * leaves it out instead of refusing the whole installation because of one
-   * row. A direct lookup of it still refuses only itself (`#project`). A
-   * malformed row (status, non-text ID) is still `internal`.
+   * contract cannot carry. Since D3-2a, project creation and the Hub import
+   * enforce the project ID grammar, but a database written before D3-2 can
+   * still hold an ID outside it: Knowledge then accepted any trimmed ID of up
+   * to 160 characters (for example `team notes` from a Hub import). Such IDs
+   * stay until the operator maps them explicitly; nothing renames them. No
+   * operation can name such a project, so the listing leaves it out instead
+   * of refusing the whole installation because of one row. A direct lookup of
+   * it still refuses only itself (`#project`). A malformed row (status,
+   * non-text ID) is still `internal`.
    */
   #listedProject(row: unknown): ProjectId | null {
     if (typeof row !== "object" || row === null) throw new OperationError("internal", "invalid_stored_project");
@@ -209,8 +234,16 @@ export class SqliteResourceResolver implements ResourceResolver {
     const invalid = () => new OperationError("internal", "invalid_stored_knowledge_record");
     if (typeof row !== "object") throw invalid();
     if (own(row, "projectId") !== address.projectId || own(row, "kind") !== address.kind || own(row, "id") !== address.id) throw invalid();
+    let version = KNOWLEDGE_RECORD_VERSION;
+    if (address.kind === "relation") {
+      const stored = own(row, "mappingVersion");
+      if (!Number.isSafeInteger(stored) || (stored as number) < 1) throw invalid();
+      version = stored as number;
+    } else if (Object.getOwnPropertyDescriptor(row, "mappingVersion") !== undefined) {
+      throw invalid();
+    }
     return Object.freeze({
-      ref: Object.freeze({ kind: "knowledge_record" as const, id: encoded }), projectId: address.projectId, version: KNOWLEDGE_RECORD_VERSION, relation: null,
+      ref: Object.freeze({ kind: "knowledge_record" as const, id: encoded }), projectId: address.projectId, version, relation: null,
     });
   }
 

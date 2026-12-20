@@ -41,21 +41,41 @@ export interface StoredProject { readonly id: ProjectId; readonly status: "activ
  * same reason as the IDs above.
  */
 export type KnowledgeRecordKind = "thread" | "reply" | "task" | "memory" | "relation" | "project" | "attachment";
-/** A Knowledge record's identity and project, as stored: no content, no revision, no status. */
-export interface StoredKnowledgeRecord { readonly projectId: ProjectId; readonly kind: KnowledgeRecordKind; readonly id: string }
+/**
+ * A Knowledge record's identity and project, as stored: no content, no
+ * revision of the record, no status. A `relation` also carries
+ * `mappingVersion`, its owning project's `revision`; every other kind omits the
+ * key.
+ */
+export interface StoredKnowledgeRecord {
+  readonly projectId: ProjectId;
+  readonly kind: KnowledgeRecordKind;
+  readonly id: string;
+  /**
+   * Only for a `relation`: the owning project's `revision`, a positive safe
+   * integer, read in the same statement as the relation. The Hub import is the
+   * one production path that deletes a relation, and it can insert one again
+   * under the same deterministic ID in the same project; every import
+   * publication advances the project's revision in its own transaction, so a
+   * recreated relation is never read with a value it was read with before.
+   */
+  readonly mappingVersion?: number;
+}
 
 /*
  * One fixed statement per kind, bound as (project ID, record ID); no table or
  * column name is ever built from input. Each reads its own table by its
  * primary key and selects only the ID and the project. A `project` record is
- * the project itself, so it is found only when both IDs name the same row.
+ * the project itself, so it is found only when both IDs name the same row. A
+ * `relation` also joins its owning project for that project's `revision`
+ * (see `StoredKnowledgeRecord.mappingVersion`), in the same statement.
  */
 const KNOWLEDGE_RECORD_STATEMENTS: Readonly<Record<KnowledgeRecordKind, string>> = Object.freeze({
   thread: "SELECT id,project_id FROM knowledge_threads WHERE project_id=? AND id=?",
   reply: "SELECT id,project_id FROM knowledge_replies WHERE project_id=? AND id=?",
   task: "SELECT id,project_id FROM knowledge_tasks WHERE project_id=? AND id=?",
   memory: "SELECT id,project_id FROM knowledge_memories WHERE project_id=? AND id=?",
-  relation: "SELECT id,project_id FROM knowledge_relations WHERE project_id=? AND id=?",
+  relation: "SELECT r.id,r.project_id,p.revision AS mapping_version FROM knowledge_relations r JOIN knowledge_projects p ON p.id=r.project_id WHERE r.project_id=? AND r.id=?",
   attachment: "SELECT id,project_id FROM knowledge_attachments WHERE project_id=? AND id=?",
   project: "SELECT id,id AS project_id FROM knowledge_projects WHERE id=? AND id=?",
 });
@@ -68,6 +88,11 @@ export const PROJECT_LIST_LIMIT = 1000;
 type MappingRow = { id: unknown; parent_project_id: unknown; incarnation: unknown; mapping_version: unknown };
 function stamp(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Malformed project mapping stamp.");
+  return value;
+}
+/** A relation's mapping version: its project's revision, which the schema keeps above 0. */
+function relationVersion(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("Malformed Knowledge relation mapping version.");
   return value;
 }
 function text(value: unknown): string {
@@ -154,12 +179,15 @@ export class ProjectDirectoryQueries {
    * when its table has no such row in that project. A record of another
    * project, of another kind, or a missing one are all null: the lookup never
    * falls back to another project or table. Archived records are returned like
-   * any other; only the ID and the project are read.
+   * any other; only the ID and the project are read, and for a `relation` its
+   * project's revision as `mappingVersion` (a malformed one throws).
    */
   knowledgeRecord(projectId: ProjectId, kind: KnowledgeRecordKind, id: string): StoredKnowledgeRecord | null {
     if (!Object.hasOwn(KNOWLEDGE_RECORD_STATEMENTS, kind)) throw new Error("Unknown Knowledge record kind.");
-    const row = this.database.prepare(KNOWLEDGE_RECORD_STATEMENTS[kind]).get(text(projectId), text(id)) as { id: unknown; project_id: unknown } | undefined;
-    return row ? { projectId: text(row.project_id) as ProjectId, kind, id: text(row.id) } : null;
+    const row = this.database.prepare(KNOWLEDGE_RECORD_STATEMENTS[kind]).get(text(projectId), text(id)) as { id: unknown; project_id: unknown; mapping_version?: unknown } | undefined;
+    if (!row) return null;
+    const stored = { projectId: text(row.project_id) as ProjectId, kind, id: text(row.id) };
+    return kind === "relation" ? { ...stored, mappingVersion: relationVersion(row.mapping_version) } : stored;
   }
 
   /** The registrations whose parent is this project, by ID. */
