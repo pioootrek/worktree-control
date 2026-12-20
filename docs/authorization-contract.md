@@ -7,15 +7,16 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 21 operations.
-The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
+**Unreleased breaking change.** The registry contains 47 operations.
+The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
+26 other [Knowledge operations](#knowledge-content-and-approvals-d3-2a),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue still contains 18 tool descriptors.
+messages. The MCP catalogue contains 44 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -899,13 +900,14 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares eighteen tool descriptors. Three additional operations
+The adapter declares 44 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see the four
-reads and the Knowledge write. Calling a hidden account or role tool gives
-the same answer as calling an unknown tool. Each operation parses its own arguments.
+Agents in account mode see 30 tools. These cover session description, three
+project reads and 26 Knowledge operations. Calling a hidden account or role
+tool or `knowledge_approve_memory` gives the same answer as calling an unknown
+tool. Each operation parses its own arguments and checks the caller's access.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
 tool listing, static resource templates and notifications. A

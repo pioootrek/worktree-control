@@ -160,10 +160,11 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees eighteen operations
-tools on MCP. The eight account and five role tools return `accounts_not_enabled`.
-In account mode the agent sees five tools. Calling a hidden account or role tool
-must give the same answer as calling an unknown one.
+before a write. In token and open modes the installation sees 44 tools on
+`/mcp/operations`. The eight account and five role tools return
+`accounts_not_enabled`. In account mode the agent sees 30 tools. Calling a
+hidden account or role tool or `knowledge_approve_memory` must give the same
+answer as calling an unknown one.
 
 Check `evidence.provider` against the [enrollment and recovery contract](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
 in both baselines.

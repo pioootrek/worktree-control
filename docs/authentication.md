@@ -802,13 +802,13 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 18 tools.
+On `/mcp/operations` in those modes, the installation sees 44 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see five tools and
-cannot see or call the account tools. The worker listener has no account
-routes.
+In `better-auth`, MCP accepts agents only. Agents see 30 tools. Account
+and role administration and memory approval are unavailable to them.
+The worker listener has no account routes.
 
 ## Enroll or recover a human account (integration branch)
 
