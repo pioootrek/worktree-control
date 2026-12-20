@@ -126,7 +126,8 @@ describe("MCP diagnostics release after a suspended read", () => {
 
   it("keeps the legacy pairing header and open mode anonymous authority across the held read", async () => {
     const legacy = await fixture("legacy");
-    for (const headers of [{ "X-Worktree-Control-Token": "pairing" }, { "X-Worktree-Switcher-Token": "pairing" }]) {
+    const legacyHeaders: Record<string, string>[] = [{ "X-Worktree-Control-Token": "pairing" }, { "X-Worktree-Switcher-Token": "pairing" }];
+    for (const headers of legacyHeaders) {
       const answered = await legacy.heldRequest(headers);
       expect(answered.status).toBe(200);
       expect(answered.text).toContain(SENTINEL);

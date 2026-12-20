@@ -300,7 +300,7 @@ for (const width of [320, 390, 1366, 1440]) {
     await page.setViewportSize({ width, height: 850 });
     const { requests, errors } = await mountDashboard(page);
     await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
-    const { panel, shared, legacy } = await openSessions(page, width);
+    const { shared, legacy } = await openSessions(page, width);
     await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
     await expect(shared.getByRole("heading", { name: "Shared MCP capacity", exact: true })).toBeVisible();
     await expect(shared.locator('[data-shared-reading="slots"]')).toContainText("14 / 64");

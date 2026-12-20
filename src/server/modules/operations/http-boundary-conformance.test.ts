@@ -2774,8 +2774,12 @@ async function coordination(f: McpFixture): Promise<Coordination> {
   return read;
 }
 const slotsOf = ({ slots, largestOwnerSlots, legacy, pending, live, unused, draining }: Coordination) => ({ slots, largestOwnerSlots, legacy, pending, live, unused, draining });
-/** A reading without the fields real elapsed time moves: the instant and the age of the oldest unused binding. */
-const stable = ({ observedAt: _instant, oldestUnusedSeconds: _age, ...rest }: Coordination) => rest;
+/**
+ * A reading with the fields real elapsed time moves normalized: the instant
+ * and the age of the oldest unused binding. Whether an unused binding has an
+ * age (null or not) is still compared.
+ */
+const stable = (read: Coordination) => ({ ...read, observedAt: "<instant>", oldestUnusedSeconds: read.oldestUnusedSeconds === null ? null : "<age>" });
 /**
  * Every stored machine credential read (the revocation question reads them
  * through one cached reader per budget, so a spy on the store's factory would
