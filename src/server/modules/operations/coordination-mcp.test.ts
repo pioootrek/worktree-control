@@ -57,6 +57,8 @@ const statusView = { jsonrpc: "2.0", id: 8, method: "resources/read", params: { 
 const coordinationRefusal = (id: string | number, reason: string) => ({ jsonrpc: "2.0", id,
   error: { code: -32000, message: reason, data: { category: "unauthenticated", status: 401, reason, retry: "reauthenticate", effect: null } } });
 const httpRefusal = (category: string, status: number, reason: string, retry = "none") => ({ error: { category, status, reason, retry, effect: null } });
+/** An authenticated notification's binding refusal: the HTTP 409 envelope with the exact reason, no retry, no effect. */
+const notificationConflict = (reason: string) => httpRefusal("conflict", 409, reason);
 
 // The wire payload is unknown JSON; each case checks the fields it relies on.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -369,10 +371,10 @@ describe("coordination handle on /mcp/operations (D1c-2)", () => {
     expect(late.status).toBe(200); expect(late.headers["retry-after"]).toBeUndefined();
     expect(late.body).toEqual(coordinationRefusal(9, "coordination_session_not_live"));
     expect(await w.rows()).toEqual([]);
-    // Without a JSON-RPC ID the refusal keeps the HTTP envelope; the handle now names no session.
+    // Without a JSON-RPC ID the refusal is an HTTP 409 conflict, never a 401 or 404; the handle now names no session.
     const silent = await w.exchange(initialized, { handle: secret });
-    expect(silent.status).toBe(401);
-    expect(silent.body).toEqual(httpRefusal("unauthenticated", 401, "invalid_coordination_session", "reauthenticate"));
+    expect(silent.status).toBe(409);
+    expect(silent.body).toEqual(notificationConflict("invalid_coordination_session"));
     expect((await w.exchange(ping(10), { handle: secret })).body).toEqual(coordinationRefusal(10, "invalid_coordination_session"));
     expect(connect).not.toHaveBeenCalled();
     expect(w.activities()).toEqual([]);
@@ -587,6 +589,69 @@ describe("bound cross-request cancellation on /mcp/operations (D1c-2)", () => {
     expect(witness.aborted()).toBe(true); expect(held.aborted()).toBe(false);
     held.resume();
     expect((await target.reply).body.result.isError).toBeUndefined();
+  });
+
+  it("a bound notification refused for its binding answers 409 at mint and at its held final release and cancels nothing; a credential failure keeps 401", async () => {
+    const w = await world();
+    const { secret } = await w.open();
+    const held = w.arm("project.status", "final");
+    const target = w.send(statusCall(7), { handle: secret, label: "target" });
+    await held.reached;
+    // Missing or wrong credential beside the live handle: the ordinary 401, never the binding answer.
+    const missing = await w.exchange(cancelled(7), { handle: secret, credential: null });
+    expect(missing.status).toBe(401);
+    expect(missing.body).toEqual(httpRefusal("unauthenticated", 401, "credential_required", "reauthenticate"));
+    const wrong = await w.exchange(cancelled(7), { handle: secret, credential: token("wsi") });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body).toEqual(httpRefusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
+    // A verified caller: a handle failing the secret grammar, and one with this session's ID but a wrong secret.
+    const forged = secret.slice(0, -1) + (secret.endsWith("0") ? "1" : "0");
+    for (const [handle, reason] of [["forged", "invalid_coordination_presentation"], [forged, "invalid_coordination_session"]] as const) {
+      const reply = await w.exchange(cancelled(7), { handle });
+      expect(reply.status, reason).toBe(409);
+      expect(reply.body, reason).toEqual(notificationConflict(reason));
+      expect(reply.headers["retry-after"], reason).toBeUndefined(); expect(reply.headers[MCP_SESSION_HEADER], reason).toBeUndefined();
+    }
+    expect(held.aborted()).toBe(false);
+
+    // Held at its final witnessed release while its own session closes: the refusal is the conflict, and its
+    // cancellation, which applies only after a delivered answer, never reaches the target.
+    const witness = w.arm("session.describe", "final");
+    const notice = w.send(cancelled(7), { handle: secret, label: "notice" });
+    await witness.reached;
+    expect((await w.exchange(undefined, { method: "DELETE", handle: secret })).status).toBe(200);
+    witness.resume();
+    const refused = await notice.reply;
+    expect(refused.status).toBe(409);
+    expect(refused.body).toEqual(notificationConflict("coordination_session_not_live"));
+    expect(refused.headers["retry-after"]).toBeUndefined();
+    await notice.settled();
+    expect(witness.aborted()).toBe(false); expect(held.aborted()).toBe(false);
+    // The target, a request with an ID, keeps the JSON-RPC refusal over HTTP 200 at its own final phase.
+    held.resume();
+    const answered = await target.reply;
+    expect(answered.status).toBe(200);
+    expect(answered.body).toEqual(coordinationRefusal(7, "coordination_session_not_live"));
+    await target.settled();
+
+    // A stale notifications/cancelled and notifications/initialized on the closed handle: 409 at mint, before any SDK pair.
+    const connect = vi.spyOn(Server.prototype, "connect");
+    for (const body of [cancelled(7), initialized]) {
+      const stale = await w.exchange(body, { handle: secret });
+      expect(stale.status, body.method).toBe(409);
+      expect(stale.body, body.method).toEqual(notificationConflict("coordination_session_not_live"));
+      expect(w.mints.at(-1), body.method).toEqual({ kind: "active", secret, refusal: "coordination_session_not_live" });
+    }
+    // A malformed notification is no notification: the same stale handle keeps the 401.
+    const malformed = await w.exchange({ ...cancelled(7), jsonrpc: "1.0" }, { handle: secret });
+    expect(malformed.status).toBe(401);
+    expect(malformed.body).toEqual(httpRefusal("unauthenticated", 401, "coordination_session_not_live", "reauthenticate"));
+    // A request with an ID, and DELETE, keep their own answers.
+    expect((await w.exchange(ping(9), { handle: secret })).body).toEqual(coordinationRefusal(9, "coordination_session_not_live"));
+    expect((await w.exchange(undefined, { method: "DELETE", handle: secret })).status).toBe(200);
+    expect(connect).not.toHaveBeenCalled();
+    // Only the target's start and settlement records: no notification is qualifying use.
+    expect(w.activities()).toHaveLength(2);
   });
 
   it("a disconnected request keeps its registration and its lease until its handler settles", async () => {

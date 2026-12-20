@@ -353,6 +353,37 @@ export function isCoordinationRefusal(error: PublicOperationError): boolean {
   return error.status === 401 && error.reason.includes("coordination");
 }
 
+/**
+ * The exact refusals of a presented binding that an authenticated caller can
+ * earn at mint or at a later admitted phase: a handle that fails the secret
+ * grammar after a valid bearer, one that names no session of this caller
+ * (forged, foreign, another token), a session that is no longer live (expired
+ * or closed), and a binding or purpose that changed. Credential failures,
+ * header-level presentation faults (refused before mint), a store that cannot
+ * confirm the binding and every other reason are not among them.
+ */
+const COORDINATION_BINDING_REASONS: ReadonlySet<string> = new Set([
+  "invalid_coordination_presentation", "invalid_coordination_session", "coordination_session_not_live",
+  "coordination_session_changed", "coordination_purpose_mismatch",
+]);
+
+/** Whether a refusal is exactly one of the binding refusals above, as the operation reports it: `unauthenticated`, HTTP 401. */
+export function isCoordinationBindingRefusal(error: PublicOperationError): boolean {
+  return error.category === "unauthenticated" && error.status === 401 && COORDINATION_BINDING_REASONS.has(error.reason);
+}
+
+/**
+ * The answer to an authenticated POST notification whose supplied handle was
+ * refused for its binding: an HTTP 409 operations envelope with the exact
+ * reason, no retry and no effect. A notification has no response ID, and the
+ * pinned `mcp-remote` 0.8.2 can reauthorize and resend after a 401 or
+ * reinitialize and resend after a 404; the conflict only says that delivery
+ * failed. Nothing else is mapped.
+ */
+export function notificationBindingConflict(error: PublicOperationError): PublicOperationError {
+  return publicError(new OperationError("conflict", error.reason));
+}
+
 /** A mint's retry guidance, only as a safe integer within bounds. */
 function retryAfterOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RETRY_AFTER_SECONDS ? value : undefined;
@@ -443,7 +474,8 @@ function writeEmptyResponse(response: ServerResponse): void {
  * `coordination.open`, whose confirmed commit writes the fresh secret in
  * `Mcp-Session-Id` beside the buffered answer. A request with a handle mints
  * an `active` presentation and is bound; a stale binding of a request with a
- * valid ID is a JSON-RPC error over HTTP 200 before the SDK. A bound ping that
+ * valid ID is a JSON-RPC error over HTTP 200 before the SDK; that of a
+ * notification, at mint or at its final release, an HTTP 409 conflict. A bound ping that
  * the SDK answers is released by `coordination.renew`; a bound tool call or
  * resource read records qualifying use at accepted dispatch and at settlement.
  * A DELETE with an empty body closes the presented session (`coordination.close`)
@@ -500,12 +532,19 @@ export function createOperationsMcp(options: {
     if (response.destroyed || response.writableFinished) closed();
     const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
     const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
+    // Set just before the presented mint of a strict JSON-RPC notification (no ID) with a supplied handle, so header
+    // faults and an initialize carrying a handle, refused before mint, keep their 401.
+    let boundNotification = false;
     /**
      * A refusal's bytes: the HTTP envelope before engagement, afterwards a JSON-RPC error with the request's ID.
      * `retryAfterSeconds`: a mint refusal's bounded guidance; otherwise a retryable error keeps `Retry-After: 1`.
+     * A bound notification's binding refusal, at mint or at any later admitted phase, is the 409 conflict instead.
      */
     const writeRefusal = (error: PublicOperationError, retryAfterSeconds?: number) => {
-      if (!engaged || rpcId === undefined) { operationsFailure(response, error, retryAfterSeconds); return; }
+      if (!engaged || rpcId === undefined) {
+        if (boundNotification && isCoordinationBindingRefusal(error)) { operationsFailure(response, notificationBindingConflict(error)); return; }
+        operationsFailure(response, error, retryAfterSeconds); return;
+      }
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.destroy(); return; }
       const retryAfter = retryAfterOf(retryAfterSeconds);
@@ -661,11 +700,14 @@ export function createOperationsMcp(options: {
       const opening = handle === undefined && validId !== undefined && InitializeRequestSchema.safeParse(message).success;
       const presentation: OperationsCoordinationPresentation | undefined = handle !== undefined ? Object.freeze({ kind: "active" as const, secret: handle })
         : opening ? Object.freeze({ kind: "open" as const }) : undefined;
+      // A bound notification: a binding refusal from here on answers 409, never 401 (reauthorization) or 404 (resend).
+      boundNotification = handle !== undefined && JSONRPCNotificationSchema.safeParse(message).success;
       // An open mint also passes the initialize limiter and the shared budget, before any SDK construction.
       const minted = await mint(presented, presentation);
       if (!minted.ok) {
         // A stale or unusable binding of a request with a valid ID: a JSON-RPC error over HTTP 200, before the SDK, so
-        // that no proxy reinitializes or reauthorizes and resends. Credential refusals keep their HTTP envelope.
+        // that no proxy reinitializes or reauthorizes and resends. A bound notification's binding refusal is the 409
+        // conflict (`writeRefusal`). Credential refusals keep their HTTP envelope.
         if (handle !== undefined && validId !== undefined && isCoordinationRefusal(minted.error)) { rpcId = validId; engaged = true; }
         refuse(minted.error, minted.retryAfterSeconds); return;
       }

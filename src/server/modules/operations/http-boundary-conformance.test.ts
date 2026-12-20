@@ -1656,6 +1656,8 @@ const mcpError = (reply: Reply) => reply.body.error?.data ?? reply.body.error;
 const SESSION_SECRET = /^wcs_([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})_[0-9a-f]{64}$/;
 /** A refusal of a presented binding for a request with ID 7: a JSON-RPC error over HTTP 200 carrying the public error. */
 const jsonRpcRefusal = (reason: string) => ({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: reason, data: refusal(reason).error } });
+/** The same refusal of an authenticated POST notification: an HTTP 409 operations envelope, exact reason, no retry, no effect. */
+const notificationConflict = (reason: string) => refusal(reason, "conflict", 409, "none");
 
 /**
  * `sessionLimits`: the legacy governor's own limits; the default keeps the
@@ -2263,12 +2265,15 @@ describe("MCP listener boundary conformance", () => {
       expect(reply.status).toBe(200); expect(reply.body).toEqual(jsonRpcRefusal("invalid_coordination_session"));
       expect(reply.headers["mcp-session-id"]).toBeUndefined();
     }
-    // Without a request ID the same refusal is the HTTP envelope.
-    expect(await send(other, own.handle, mcpNotification)).toMatchObject({ status: 401, body: refusal("invalid_coordination_session") });
+    // Without a request ID the verified caller's refusal is an HTTP 409 conflict: no 401 reauthorization, no 404 resend.
+    expect(await send(other, own.handle, mcpNotification)).toMatchObject({ status: 409, body: notificationConflict("invalid_coordination_session") });
+    expect(await send(f.agent, unknown, mcpNotification)).toMatchObject({ status: 409, body: notificationConflict("invalid_coordination_session") });
     // A credential failure beside a well-formed handle keeps its authentication answer and status.
     for (const [secret, reason] of [[undefined, "credential_required"], ["unrecognized", "unrecognized_credential"], [f.installation, "installation_token_in_account_mode"]] as const) {
       const reply = await send(secret, own.handle);
       expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal(reason));
+      // A notification is no exception: a missing or wrong credential is never answered as a binding conflict.
+      expect(await send(secret, own.handle, mcpNotification)).toMatchObject({ status: 401, body: refusal(reason) });
     }
     // Nothing above touched the binding: its own caller presents it, and only that use is recorded.
     expect((await sessionRows(f))).toEqual([expect.objectContaining({ id: own.sessionId, accountId: "agent", firstUsedAt: null, closedAt: null })]);
@@ -2307,11 +2312,12 @@ describe("MCP listener boundary conformance", () => {
           expect(reply.headers["mcp-session-id"]).toBeUndefined();
         }
       }
-      // The verified caller learns of the presentation: with a valid RPC ID over HTTP 200, without one in the HTTP envelope.
+      // The verified caller learns of the presentation: with a valid RPC ID over HTTP 200, without one as an HTTP 409
+      // conflict; DELETE keeps the HTTP envelope at its own status.
       const call = await send(f.agent, handle, "POST", mcpCall);
       expect(call.status).toBe(200); expect(call.body).toEqual(jsonRpcRefusal("invalid_coordination_presentation"));
       expect(call.headers["mcp-session-id"]).toBeUndefined();
-      expect(await send(f.agent, handle, "POST", mcpNotification)).toMatchObject({ status: 401, body: refusal("invalid_coordination_presentation") });
+      expect(await send(f.agent, handle, "POST", mcpNotification)).toMatchObject({ status: 409, body: notificationConflict("invalid_coordination_presentation") });
       expect(await send(f.agent, handle, "DELETE", undefined)).toMatchObject({ status: 401, body: refusal("invalid_coordination_presentation") });
     }
     // Every refusal above reached mint once with its presentation, and nothing past it: no SDK pair, no ticket, no session port.
@@ -2371,8 +2377,9 @@ describe("MCP listener boundary conformance", () => {
       ["Mcp-Session-Id", valid, "Coordination-Session", valid],
       ["Mcp-Session-Id", valid, "Coordination-Operator", "operator"],
     ];
-    for (const fault of faults) for (const method of ["POST", "DELETE"]) {
-      const body = method === "POST" ? JSON.stringify(mcpCall) : "";
+    // A notification body too: a header-level fault precedes the body, so it is never a binding conflict.
+    for (const fault of faults) for (const [method, message] of [["POST", mcpCall], ["POST", mcpNotification], ["DELETE", undefined]] as const) {
+      const body = message === undefined ? "" : JSON.stringify(message);
       const headers = ["Host", "localhost", "Content-Type", "application/json", "Accept", "application/json, text/event-stream", "Content-Length", String(Buffer.byteLength(body)), ...fault];
       const reply = await f.driver.send({ method, headers, body }).reply;
       expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_coordination_presentation"));
@@ -2423,7 +2430,7 @@ describe("MCP listener boundary conformance", () => {
     const bound = (message: object) => f.driver.send({ headers: { ...mcpHeaders(f.agent), "Mcp-Session-Id": handle }, body: JSON.stringify(message) }).reply;
     const call = await bound(mcpCall);
     expect(call.status).toBe(200); expect(call.body).toEqual(jsonRpcRefusal("coordination_session_not_live"));
-    expect(await bound(mcpNotification)).toMatchObject({ status: 401, body: refusal("coordination_session_not_live") });
+    expect(await bound(mcpNotification)).toMatchObject({ status: 409, body: notificationConflict("coordination_session_not_live") });
     // Without a handle the caller is unbound as before.
     expect((await f.driver.send({ headers: mcpHeaders(f.agent), body: JSON.stringify(mcpCall) }).reply).body.result.structuredContent.actor.accountId).toBe("agent");
   });
