@@ -1202,8 +1202,8 @@ API, worker and unix session description.
   still re-validates the recipient. A stored value outside the schema's
   domain, a reader fault, more than 5001 grants for one account or more than
   64 accounts in one snapshot is `internal`.
-- `SqliteResourceResolver` resolves `registration` and `project` only. Every
-  other kind is `internal`/`resource_kind_unsupported`, never `not_found`. A
+- `SqliteResourceResolver` resolves `registration`, `project` and
+  `knowledge_record`. Other kinds give `internal`/`resource_kind_unsupported`. A
   registration resolves to its parent project, or to `null` when it has none.
   Its version is its `mapping_version`, which the mapping clock advances on
   every parent change and on re-creation. An unstamped row is `internal`. A
@@ -1212,9 +1212,17 @@ API, worker and unix session description.
   test pins that. Archived projects resolve and are listed, because archiving
   changes no mapping. `listProjects` refuses more than 1000 projects. It
   leaves out a project whose stored Knowledge ID the contract grammar cannot
-  carry (Knowledge accepts any trimmed ID of up to 160 characters), because no
-  operation can name it; a lookup of such a project is `internal` for that
-  project alone.
+  carry. A direct lookup of such a project gives `internal` for that project
+  alone.
+- A Knowledge record reference encodes the project ID, kind and record ID as
+  a canonical JSON array in the reference's ID field. This keeps all three
+  values in the retained resource snapshot. The resolver selects a fixed
+  table for each of thread, reply, task, memory, attachment, relation and
+  project. It checks both IDs. A project's own history requires the record
+  ID to equal the project ID. A missing row, a foreign ID and a different
+  record kind all give the same missing-resource result for every caller.
+  The service checks revisions separately so that editing content does not
+  invalidate its own authorization at release or its retained result.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
@@ -3306,7 +3314,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 
 - Store adapters. Two SQLite adapters exist (see
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
-  the `registration` and `project` kinds only. The store exposes their read
+  the `registration`, `project` and `knowledge_record` kinds. The store exposes their read
   ports for the mounted operations. Every other resource kind has
   no resolver and answers `internal`. The SQLite idempotency store (D1b) is
   composed by the controller only. All three mounted mutations declare
