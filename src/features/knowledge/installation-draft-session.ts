@@ -25,6 +25,15 @@ const SCOPE_PATTERN = /^[0-9a-f]{32}$/;
 /** Ends with each session; a store opened before the end can no longer read, write or report success. */
 let epoch = 0;
 
+/**
+ * The value each storage key last received from a store of this page, and
+ * that store. Only a store whose own write is still in storage may treat it
+ * as its superseded draft (`discardSaved`). A reload starts empty: no request
+ * of the earlier page can answer there. An entry ends with its key's removal,
+ * and installation entries also with their session.
+ */
+const lastStored = new Map<string, { owner: object; value: string }>();
+
 /** Session storage of this tab, or null when the browser refuses it. */
 function storage(): Storage | null {
   try { return globalThis.sessionStorage ?? null; } catch { return null; }
@@ -49,6 +58,7 @@ function purgeEntries(store: Storage): void {
       try { store.removeItem(key); } catch { /* The scope marker is already gone; the entry is unreachable. */ }
     }
   } catch { /* Storage refused the scan; entries of an ended scope stay unreachable. */ }
+  for (const key of Array.from(lastStored.keys())) if (key.startsWith(ENTRY_PREFIX)) lastStored.delete(key);
 }
 
 function createScope(store: Storage): string | null {
@@ -129,6 +139,13 @@ export interface KnowledgeDraftStore {
    * editor stored when it sent its save. A late answer of a closed editor
    * may arrive after the same editor was opened again and its draft changed
    * under the same retry key: that newer draft stays.
+   *
+   * When storage refused to store `saved` (a full quota), the entry still
+   * holds the editor's earlier draft under the same retry key, which the
+   * confirmed save supersedes. It is removed too, but only while it is the
+   * value this store itself wrote last, no store wrote the key since, and
+   * `saved` is exactly the value this store last failed to write. A newer
+   * draft that any other store wrote stays.
    */
   discardSaved(saved: unknown): void;
   /** False after the draft session ended: results of requests started before must not reach the dashboard. */
@@ -142,6 +159,13 @@ function storedRetryKey(value: unknown): unknown {
 }
 
 function slot(resolve: (create: boolean) => { store: Storage; key: string } | null, live: () => boolean): KnowledgeDraftStore {
+  const owner: object = {};
+  /** The serialized value storage last refused from this store; null after a stored write. */
+  let refused: string | null = null;
+  const remove = (target: { store: Storage; key: string }) => {
+    target.store.removeItem(target.key);
+    lastStored.delete(target.key);
+  };
   return {
     read() {
       const target = resolve(false);
@@ -149,9 +173,18 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
       try { return JSON.parse(target.store.getItem(target.key) ?? "null") as unknown; } catch { return null; }
     },
     write(value) {
+      let serialized: string | null = null;
+      try { serialized = JSON.stringify(value); } catch { /* Never stored; nothing to supersede. */ }
       const target = resolve(true);
-      if (!target) return;
-      try { target.store.setItem(target.key, JSON.stringify(value)); } catch { /* The in-memory draft remains usable when storage is full. */ }
+      if (!target || serialized === null) { refused = null; return; }
+      try {
+        target.store.setItem(target.key, serialized);
+        lastStored.set(target.key, { owner, value: serialized });
+        refused = null;
+      } catch {
+        // The in-memory draft remains usable when storage is full; the entry keeps this store's earlier value.
+        refused = serialized;
+      }
     },
     discard(retryKey) {
       const target = resolve(false);
@@ -162,15 +195,21 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
           try { stored = JSON.parse(target.store.getItem(target.key) ?? "null"); } catch { return; }
           if (storedRetryKey(stored) !== retryKey) return;
         }
-        target.store.removeItem(target.key);
+        remove(target);
       } catch { /* The draft stays; its retry key makes a resubmission idempotent. */ }
     },
     discardSaved(saved) {
       const target = resolve(false);
       if (!target) return;
       try {
+        const stored = target.store.getItem(target.key);
+        if (stored === null) return;
         // `write` stores `JSON.stringify(value)`, so an unchanged draft is the same string.
-        if (target.store.getItem(target.key) === JSON.stringify(saved)) target.store.removeItem(target.key);
+        const serialized = JSON.stringify(saved);
+        if (stored === serialized) { remove(target); return; }
+        // Storage refused `saved` and still holds this store's own earlier draft, untouched since.
+        const last = lastStored.get(target.key);
+        if (refused !== null && refused === serialized && last !== undefined && last.owner === owner && last.value === stored) remove(target);
       } catch { /* The draft stays; its retry key makes a resubmission idempotent. */ }
     },
     live,

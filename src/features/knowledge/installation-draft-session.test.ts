@@ -32,6 +32,15 @@ class RefusingStorage extends MemoryStorage {
   override key(): string | null { throw new DOMException("denied", "SecurityError"); }
 }
 
+/** A browser whose session storage quota is exhausted while `full` is set. */
+class QuotaStorage extends MemoryStorage {
+  full = false;
+  override setItem(key: string, value: string) {
+    if (this.full) throw new DOMException("quota", "QuotaExceededError");
+    super.setItem(key, value);
+  }
+}
+
 let storage: MemoryStorage;
 const entries = () => Array.from(storage.values.keys()).filter(key => key.startsWith(ENTRY_PREFIX));
 
@@ -146,6 +155,103 @@ describe("installation draft session", () => {
       expect(reopened.read()).toEqual(saved);
     });
   }
+
+  for (const access of ["installation", "open", "account"] as const) {
+    it(`removes the superseded draft a full quota left behind once its save is confirmed (${access})`, () => {
+      const quota = new QuotaStorage();
+      vi.stubGlobal("sessionStorage", quota);
+      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
+      const sent = { ...stale, body: "ab" };
+      // The editor stores A; the quota then refuses AB, which the save sends under the same key.
+      const editor = openKnowledgeDraftStore(access, identity);
+      editor.write(stale);
+      quota.full = true;
+      editor.write(sent);
+      // Failure or an unknown outcome: the entry keeps A with its key for recovery.
+      expect(openKnowledgeDraftStore(access, identity).read()).toEqual(stale);
+      // Another value than the one storage refused removes nothing.
+      editor.discardSaved({ ...stale, body: "other" });
+      expect(openKnowledgeDraftStore(access, identity).read()).toEqual(stale);
+      // The confirmed AB supersedes A: reopening starts from the record, not from A under the used key.
+      editor.discardSaved(sent);
+      expect(openKnowledgeDraftStore(access, identity).read()).toBeNull();
+    });
+
+    it(`keeps a reopened editor's draft when a closed editor's save of a refused value answers late (${access})`, () => {
+      const quota = new QuotaStorage();
+      vi.stubGlobal("sessionStorage", quota);
+      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
+      const sent = { ...stale, body: "ab" };
+      const closed = openKnowledgeDraftStore(access, identity);
+      closed.write(stale);
+      quota.full = true;
+      closed.write(sent);
+      quota.full = false;
+      // The same editor opens again and stores a draft under the same key, here byte for byte A.
+      const reopened = openKnowledgeDraftStore(access, identity);
+      expect(reopened.read()).toEqual(stale);
+      reopened.write(stale);
+      closed.discardSaved(sent);
+      expect(reopened.read()).toEqual(stale);
+      const newer = { ...stale, body: "newer" };
+      reopened.write(newer);
+      closed.discardSaved(sent);
+      expect(reopened.read()).toEqual(newer);
+    });
+
+    it(`forgets a refused value once a later write is stored (${access})`, () => {
+      const quota = new QuotaStorage();
+      vi.stubGlobal("sessionStorage", quota);
+      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const editor = openKnowledgeDraftStore(access, identity);
+      editor.write({ body: "a", idempotencyKey: "k1" });
+      quota.full = true;
+      editor.write({ body: "ab", idempotencyKey: "k1" });
+      quota.full = false;
+      editor.write({ body: "abc", idempotencyKey: "k1" });
+      editor.discardSaved({ body: "ab", idempotencyKey: "k1" });
+      expect(editor.read()).toEqual({ body: "abc", idempotencyKey: "k1" });
+    });
+  }
+
+  it("never treats a draft restored after a reload as superseded by a value the earlier page could not store", async () => {
+    const quota = new QuotaStorage();
+    vi.stubGlobal("sessionStorage", quota);
+    const stale = { title: "A", body: "a", idempotencyKey: "k1", error: null };
+    const sent = { ...stale, body: "ab" };
+    const before = openKnowledgeDraftStore("installation", taskDraft);
+    before.write(stale);
+    quota.full = true;
+    before.write(sent);
+    // The reload drops the request in flight; the restored A keeps its key and is never guessed to be superseded.
+    vi.resetModules();
+    const reloaded = await import("./installation-draft-session");
+    const store = reloaded.openKnowledgeDraftStore("installation", taskDraft);
+    expect(store.read()).toEqual(stale);
+    store.discardSaved(sent);
+    expect(store.read()).toEqual(stale);
+    store.discardSaved(stale);
+    expect(store.read()).toBeNull();
+  });
+
+  it("ignores a refused value of a store whose session ended", () => {
+    const quota = new QuotaStorage();
+    vi.stubGlobal("sessionStorage", quota);
+    const sent = { body: "ab", idempotencyKey: "k1" };
+    const before = openKnowledgeDraftStore("installation", taskDraft);
+    before.write({ body: "a", idempotencyKey: "k1" });
+    quota.full = true;
+    before.write(sent);
+    quota.full = false;
+    endInstallationDraftSession();
+    const after = openKnowledgeDraftStore("installation", taskDraft);
+    after.write({ body: "a", idempotencyKey: "k1" });
+    before.discardSaved(sent);
+    expect(after.read()).toEqual({ body: "a", idempotencyKey: "k1" });
+    expect(before.live()).toBe(false);
+  });
 
   it("ends the session: removes its drafts, keeps unrelated ones and silences open stores", () => {
     storage.setItem(ACCOUNT_KEY, "{}");
