@@ -8,6 +8,7 @@ import { authenticateOfflineActor } from "./offline-actor";
 import { cliCredential, KNOWLEDGE_CREDENTIAL_REQUIRED, KNOWLEDGE_CREDENTIAL_VARIABLES, OWNER_CREDENTIAL_REQUIRED, OWNER_CREDENTIAL_VARIABLES } from "./credentials";
 import { executeHubImport, planHubImport, loadAttachmentLimits, knowledgeFailure, KnowledgeError, type HubImportPlanOptions, type HubImportPlan } from "../server/modules/knowledge";
 import { isKnowledgeProjectId } from "../server/modules/identity";
+import { legacyKnowledgeRefusal } from "./knowledge-operations";
 
 function option(args: string[], name: string): string {
   const index = args.indexOf(name), value = index < 0 ? undefined : args[index + 1];
@@ -70,6 +71,17 @@ export function parseKnowledgeCommandArgs(raw: string[]): { args: string[]; data
   return result;
 }
 
+/**
+ * The operations still served by the legacy `/api/knowledge` route until
+ * their own steps: the attachment family (D3-2c) and project archive, restore
+ * and runtime linking (D3-3). Every other Knowledge operation runs through
+ * `knowledge <name>` on the operations surface (`knowledge-operations.ts`).
+ */
+export const LEGACY_HTTP_OPERATIONS: readonly string[] = Object.freeze([
+  "archive_project", "restore_project", "link_runtime",
+  "attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment",
+]);
+
 export async function runKnowledgeCommand(args: string[], paths: AppPaths, dependencies: {
   write?: (line: string) => void;
   environment?: Readonly<Record<string, string | undefined>>;
@@ -77,7 +89,12 @@ export async function runKnowledgeCommand(args: string[], paths: AppPaths, depen
   if (args[0] === "plan-import") { runHubImportPlanCommand(args, dependencies.write, options => planHubImport({ ...options, limits: loadAttachmentLimits(paths.dataDirectory) })); return; }
   if (args[0] === "execute-import") { runHubImportExecuteCommand(args, paths, dependencies); return; }
   const operation = args[0];
-  if (!operation || !Object.hasOwn(knowledgeSchemas, operation)) throw new Error(`Usage: knowledge <${Object.keys(knowledgeSchemas).join("|")}> [--json '<input> ' | --input-file <path>]`);
+  // The content operations, the thread write and the removed project reads never reach /api/knowledge (D3-2b).
+  const moved = operation === undefined ? undefined : legacyKnowledgeRefusal(operation);
+  if (moved !== undefined) throw new Error(moved);
+  if (!operation || !LEGACY_HTTP_OPERATIONS.includes(operation) || !Object.hasOwn(knowledgeSchemas, operation)) {
+    throw new Error(`Usage: knowledge <${LEGACY_HTTP_OPERATIONS.join("|")}> [--json '<input> ' | --input-file <path>]`);
+  }
   if (args.length !== 1 && !(args.length === 3 && ["--json", "--input-file"].includes(args[1]!))) throw new Error("Use --json or --input-file with one JSON object.");
   let source = "{}";
   if (args[1] === "--input-file") {

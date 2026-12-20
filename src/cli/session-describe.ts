@@ -14,15 +14,16 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { AuthenticationService, ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedRoleResult, isReleasedTokenResult,
-  OperationError, publicError, releaseError, sessionDescribe,
-  type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
+  canonicalJson, createKnowledgeContentOperations, isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult,
+  isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, releaseValue, sessionDescribe,
+  type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult, type ReleaseContext, type ResolvedResources, type ResourceRef,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
-  projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+  projectId as contractProjectId, projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type ProjectId, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 import { AUTH_CLI_ACTOR } from "./auth-management";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
+import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -204,6 +205,7 @@ function boundPresentation(paths: AppPaths): OperatorSessionFile | null {
 }
 
 type OfflineRuntime = Extract<ReturnType<typeof buildOfflineOperationsRuntime>, { supported: true }>;
+/** One read of the lock-first CLI (`runLockFirstRead`). */
 interface LockFirstRead {
   /** The operation's exact path on the private socket. */
   path: AdminSocketReply["path"];
@@ -263,6 +265,11 @@ export async function runProjectsCommand(args: string[], paths: AppPaths, write:
   } }, paths, write);
 }
 
+/**
+ * One read, lock-first: the private socket while a controller owns the lock
+ * (response bounded at 256 KiB, 15 s), otherwise the offline store under the
+ * held lock. A failed owner request never becomes an offline invocation.
+ */
 async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (line: string) => void): Promise<void> {
   let outputFailed = false;
   const emit = (value: unknown) => {
@@ -377,41 +384,59 @@ export function parseThreadsCreateCommand(args: string[]): ThreadsCreateCommand 
   };
 }
 
-/** Bounded strict UTF-8 read of a body file, or of standard input for `-`. Never echoes the bytes. */
-export async function readThreadBody(source: string, stdin: AsyncIterable<unknown> & { destroy?(): void } = process.stdin): Promise<string> {
+/** The refusals of one bounded input read; each names a reason only, never a path or the bytes. */
+export interface BoundedReadRefusals { tooLarge(): Error; unreadable(): Error; invalid(): Error }
+
+/**
+ * Bounded strict UTF-8 read of a file, or of standard input for `-`, of at
+ * most `limit` bytes. Never echoes the bytes. Shared by the thread body and
+ * the Knowledge operation input (`--input-file`).
+ */
+export async function readBoundedText(source: string, limit: number, refusals: BoundedReadRefusals,
+  stdin: AsyncIterable<unknown> & { destroy?(): void } = process.stdin): Promise<string> {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  const tooLarge = () => notSubmitted("payload_too_large", "body_too_large");
   if (source === "-") {
     for await (const chunk of stdin) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
       bytes += buffer.length;
-      if (bytes > THREAD_BODY_FILE_BYTES) { stdin.destroy?.(); throw tooLarge(); }
+      if (bytes > limit) { stdin.destroy?.(); throw refusals.tooLarge(); }
       chunks.push(buffer);
     }
   } else {
     let descriptor: number;
-    try { descriptor = openSync(source, "r"); } catch { throw notSubmitted("invalid_request", "body_file_unreadable"); }
+    try { descriptor = openSync(source, "r"); } catch { throw refusals.unreadable(); }
     try {
       const buffer = Buffer.alloc(64 * 1024);
       for (;;) {
         let read: number;
-        try { read = readSync(descriptor, buffer, 0, buffer.length, null); } catch { throw notSubmitted("invalid_request", "body_file_unreadable"); }
+        try { read = readSync(descriptor, buffer, 0, buffer.length, null); } catch { throw refusals.unreadable(); }
         if (read === 0) break;
         bytes += read;
-        if (bytes > THREAD_BODY_FILE_BYTES) throw tooLarge();
+        if (bytes > limit) throw refusals.tooLarge();
         chunks.push(Buffer.from(buffer.subarray(0, read)));
       }
     } finally { closeSync(descriptor); }
   }
   try { return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)); }
-  catch { throw notSubmitted("invalid_request", "invalid_body"); }
+  catch { throw refusals.invalid(); }
+}
+
+/** Bounded strict UTF-8 read of a body file, or of standard input for `-`. Never echoes the bytes. */
+export function readThreadBody(source: string, stdin: AsyncIterable<unknown> & { destroy?(): void } = process.stdin): Promise<string> {
+  return readBoundedText(source, THREAD_BODY_FILE_BYTES, {
+    tooLarge: () => notSubmitted("payload_too_large", "body_too_large"),
+    unreadable: () => notSubmitted("invalid_request", "body_file_unreadable"),
+    invalid: () => notSubmitted("invalid_request", "invalid_body"),
+  }, stdin);
 }
 
 const threadId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
 /** The released DTO of `knowledge.create_thread`: exactly eight named fields. */
 const threadResult = z.object({ thread: z.object({ id: threadId, projectId: projectIdText, title: z.string(), body: z.string(), revision: z.literal(1),
   createdBy: threadId, createdAt: z.string(), updatedAt: z.string() }).strict() }).strict();
+/** Whether a reply is exactly the released DTO of `knowledge.create_thread`, as `knowledge threads create` decodes it. */
+export const isReleasedThreadResult: Validator = zodValidator(threadResult);
 const mutationFailure = z.object({ error: z.object({ category: z.enum(errorCategories), status: z.number().int(),
   reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), retry: z.enum(retryDispositions), effect: z.enum(effectStates).nullable() }).strict() }).strict();
 
@@ -460,7 +485,119 @@ export async function runThreadsCreateCommand(args: string[], output: ThreadsCre
   // Bounded before the lock is taken.
   const body = "text" in command.body ? command.body.text : await readThreadBody(command.body.file, stdin);
   await runLockFirstMutation({ operation: "knowledge.create_thread", input: { projectId: command.projectId, title: command.title, body },
-    key: command.idempotencyKey, success: zodValidator(threadResult) }, paths, output, socketTimeoutMs);
+    key: command.idempotencyKey, success: isReleasedThreadResult }, paths, output, socketTimeoutMs);
+}
+
+// knowledge <name> (D3-2b): the Knowledge content operations' answers and lock-first run -------
+
+/**
+ * A refusal of a Knowledge operation command before anything is submitted:
+ * a write's says nothing began (`not_started`), a read's has no effect.
+ */
+export function knowledgeInputRefusal(write: boolean, category: "invalid_request" | "payload_too_large", reason: string): SessionDescribeError {
+  return new SessionDescribeError(publicError(new OperationError(category, reason, { effect: write ? "not_started" : null })));
+}
+
+/** The parts of a content definition the answer check uses: its own parse, resources, projection and allowlist. */
+interface KnowledgeContentDefinition {
+  parse(raw: unknown): unknown;
+  resources(input: unknown): Readonly<Record<string, ResourceRef>>;
+  project(result: unknown, release: ReleaseContext): unknown;
+  publicKeys: readonly string[];
+}
+
+let knowledgeDefinitions: Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>> | undefined;
+/**
+ * The 26 definitions over ports that are never reached: only their pure
+ * parse, resource, projection and allowlist members are used here, never a
+ * read, an effect or a notification.
+ */
+function knowledgeContentDefinitions(): Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>> {
+  const unreachable = (): never => { throw new OperationError("internal", "answer_check_only"); };
+  knowledgeDefinitions ??= createKnowledgeContentOperations({ projectStatus: unreachable, principal: unreachable, id: unreachable,
+    changed() { /* never called */ }, execute: unreachable }) as unknown as Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>>;
+  return knowledgeDefinitions;
+}
+
+/**
+ * The resources a definition names for the input, resolved as the runner
+ * resolves them in the input's own project. Every slot of a content
+ * operation must belong to that project (`same_project`), so an answer about
+ * a record elsewhere could never have been released.
+ */
+function resolvedInProject(refs: Readonly<Record<string, ResourceRef>>): ResolvedResources {
+  const project = Object.prototype.hasOwnProperty.call(refs, "project") ? refs.project : undefined;
+  if (!project || project.kind !== "project") throw new OperationError("internal", "invalid_projection");
+  const projectId: ProjectId = contractProjectId(project.id);
+  const resolved = Object.create(null) as Record<string, ResolvedResources[string]>;
+  for (const [slot, ref] of Object.entries(refs)) resolved[slot] = Object.freeze({ ref, projectId, version: 0, relation: null });
+  return Object.freeze(resolved);
+}
+
+/**
+ * The release context of the answer check. The content projections read only
+ * `resources`; every authority question fails closed, so a projection that
+ * ever asked one could never accept an answer here.
+ */
+function answerContext(resources: ResolvedResources): ReleaseContext {
+  const closed = (): never => { throw new OperationError("internal", "invalid_projection"); };
+  return Object.freeze({ actorKind: "operator" as const, fullAuthority: true, resources,
+    ownsSession: closed, can: closed, owns: closed, canInstallation: closed, visible: closed, filter: closed, page: closed });
+}
+
+/**
+ * Whether a socket reply is exactly what `knowledge.<name>` releases for this
+ * input: the definition's own parse and resources, its projection over them
+ * and its release allowlist reproduce the reply unchanged, as the runner
+ * releases a fresh answer and a replay. A reply about another record or
+ * project fails the projection's resource checks. `create_thread` keeps the
+ * strict DTO of `knowledge threads create`, in the requested project.
+ */
+export function answersKnowledgeRequest(name: KnowledgeContentName | "create_thread", input: Record<string, unknown>, value: unknown): boolean {
+  if (name === "create_thread") {
+    return isReleasedThreadResult(value) && (value as { thread: { projectId: unknown } }).thread.projectId === input.projectId;
+  }
+  try {
+    const definition = knowledgeContentDefinitions()[name];
+    if (definition === undefined) return false;
+    const resources = resolvedInProject(definition.resources(definition.parse(input)));
+    const released = releaseValue<object>(definition.project(value, answerContext(resources)), definition.publicKeys);
+    return canonicalJson(released) === canonicalJson(value);
+  } catch {
+    return false;
+  }
+}
+
+/** One parsed `knowledge <name>` request, its input already read and bounded. */
+export interface KnowledgeOperationRequest {
+  name: KnowledgeContentName | "create_thread";
+  write: boolean;
+  input: Record<string, unknown>;
+  idempotencyKey?: string;
+}
+
+/**
+ * `knowledge <name>` lock-first: a write through `runLockFirstMutation` (the
+ * key header, an unknown outcome after submission, no offline fallback, the
+ * keyed offline refusal, a committed output failure), a read through
+ * `runLockFirstRead` (its read decoder and output handling). Their deadlines
+ * apply: 15 s on the socket and for the offline phase. Only the exact answer
+ * of this request (`answersKnowledgeRequest`) is ever printed.
+ */
+export async function runKnowledgeOperation(request: KnowledgeOperationRequest, paths: AppPaths, output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
+  const { name, input } = request;
+  const operation = `knowledge.${name}` as const;
+  const success: Validator = value => answersKnowledgeRequest(name, input, value);
+  if (request.write) {
+    await runLockFirstMutation({ operation, input, key: request.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    return;
+  }
+  // A read retains nothing: the command refuses a key as a usage error before anything is submitted.
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
+    const registered = runtime.registry.get(operation);
+    if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
+    return runtime.runner.readRelease(registered, context, input, options);
+  } }, paths, output.write);
 }
 
 /** Trusted composition seams of the offline provider administration, as `auth provider` has them; never parsed from user input. */
@@ -468,7 +605,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: "knowledge.create_thread" | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
+  operation: "knowledge.create_thread" | `knowledge.${KnowledgeContentName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;

@@ -24,6 +24,7 @@ import { parseRemoteBackupOptions } from "./remote-backup-options";
 import { ResticBackupTransport } from "../server/infrastructure/backups";
 import type { ControllerLock } from "../server/controller-lock";
 import { parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
+import { isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, runKnowledgeOperationCommand } from "./knowledge-operations";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, networkInterfaces, tmpdir, userInfo } from "node:os";
@@ -135,6 +136,17 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // A failed standard output after the write is reported with effect committed.
     sessionOutput = createThreadsCreateOutput();
     await runThreadsCreateCommand(process.argv.slice(5), sessionOutput);
+    return;
+  }
+  if (command === "knowledge" && isKnowledgeOperationsCommand(process.argv.slice(3))) {
+    // The Knowledge content operations and the thread write on the operations surface (D3-2b), routed
+    // before the legacy parser and its pre-lock handoff check, lock-first with their own path options.
+    // A write reports a failed standard output after its outcome with effect committed. The removed
+    // `knowledge project` and `knowledge projects` are refused here and never reach /api/knowledge.
+    const args = process.argv.slice(3);
+    const output = isKnowledgeOperationsMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    sessionOutput = output;
+    await runKnowledgeOperationCommand(args, output);
     return;
   }
   if (command === "account") {

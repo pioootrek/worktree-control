@@ -3,6 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { dirname } from "node:path";
 import { authenticationModes, type AuthenticationMode } from "../shared/contracts/operations";
+import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
 import { validatePrivateDirectory } from "./private-storage";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } from "./modules/authentication";
@@ -197,7 +198,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 /** Optional wire decoder for the operations mount; legacy /auth callers keep their envelope. */
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
-    | "/api/operations/knowledge.create_thread"
+    | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"
     | "/api/operations/account.token_issue" | "/api/operations/account.token_revoke"
     | "/api/operations/account.enroll" | "/api/operations/account.recover"
