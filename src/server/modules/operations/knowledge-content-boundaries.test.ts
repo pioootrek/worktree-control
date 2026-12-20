@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { knowledgeContentPorts } from "@/server/bootstrap/knowledge-content";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
+import { memorySchemas } from "@/shared/contracts/knowledge-memory-schemas";
 import { isKnowledgeContentWrite, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import type { KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
+import { KnowledgeService, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
 import { none, NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
 import { createKnowledgeContentOperations, type KnowledgeContentPorts } from "./knowledge-content";
@@ -22,7 +23,9 @@ import type { AnyOperation } from "./operation";
  * authorized on both projects; masking before permissions, the human-only flag
  * and the archived state; stale revisions; the same key; a revoked grant at
  * release and at replay; the retained-size refusal of a stored legacy memory;
- * a record at the last safe revision.
+ * a record at the last safe revision; reply parents of imported reply IDs
+ * such as `__proto__` and `toJSON`; the original `previousJson` of a legacy
+ * memory longer than one Mi of UTF-16 units.
  * Every refusal is compared with its five public fields, and a refusal before
  * the commit point leaves no row, history, retained record or notification,
  * and its key free. Positive round trips and the approval cases have their own
@@ -521,5 +524,114 @@ describe("knowledge content: a record at the last safe revision", () => {
     expect(await w.f.records()).toEqual(["cite-memory account:bot completed", "cite-state account:bot completed", "max-update_memory account:bot completed",
       "max-update_task_state account:bot completed", "replace account:bot completed"]);
     expect(w.f.notifications).toEqual([A, A, A, A, A]);
+  });
+});
+
+describe("knowledge content: reply parents of imported reply IDs", () => {
+  it("cites replies named __proto__, toJSON and constructor, replays the write once, and reads every parent as a list entry", async () => {
+    const w = await world();
+    const bot = await w.agent("bot", [["operator", A]]);
+    // A Hub import or project transfer stores any reply ID; a second thread proves each parent is the reply's own.
+    const PARENTS: ReadonlyArray<[replyId: string, threadId: string]> = [["__proto__", "th-a"], ["toJSON", "th-a2"], ["constructor", "th-a"], ["re-plain", "th-a2"]];
+    await w.f.admitted(() => {
+      const a = seedContext(A), b = seedContext(B);
+      w.f.store.createThread({ id: "th-a2", projectId: A, title: "Thread", body: "Body.", revision: 1, createdBy: "seed", createdAt: AT, updatedAt: AT }, a);
+      for (const [id, threadId] of PARENTS) w.f.store.createReply({ id, projectId: A, threadId, body: "Reply.", revision: 1, createdBy: "seed", createdAt: AT, updatedAt: AT }, a);
+      // Another prototype name, stored only in project B.
+      w.f.store.createReply({ id: "valueOf", projectId: B, threadId: "th-b", body: "Reply.", revision: 1, createdBy: "seed", createdAt: AT, updatedAt: AT }, b);
+    });
+    const cite = (id: string) => ({ kind: "reply", id, revision: 1 });
+    const outcome = (ids: readonly string[]) => ({ known: true, text: "Reviewed.", sources: ids.map(cite) });
+    // `toJSON` is cited twice and a thread once more: each reply appears once, in citation order.
+    const state = { ...baseState(), outcome: outcome(PARENTS.map(([id]) => id)),
+      nextStep: { known: true, action: "Merge.", actor: "owner", sources: [cite("toJSON"), { kind: "thread", id: "th-a", revision: 1 }] } };
+    const before = await w.snapshot();
+    // A foreign or missing cited reply is not_found before the commit point, whatever its name.
+    for (const id of ["valueOf", "re-b", MISSING]) {
+      expect(await w.call(bot, "update_task_state", input("update_task_state", { state: { ...baseState(), outcome: outcome([id]) } }), "replies"), id)
+        .toEqual(notFound("update_task_state"));
+    }
+    expect(await w.snapshot()).toEqual(before);
+    expect(await w.f.records()).toEqual([]);
+    expect(w.f.notifications).toEqual([]);
+
+    // The write: its key is free after the refusals, the citations stand as given, and the same key replays with no second effect.
+    const written = await w.call(bot, "update_task_state", input("update_task_state", { state }), "replies");
+    expect(written).toEqual({ kind: "commit", value: { value: {
+      task: expect.objectContaining({ id: "tk-a", revision: 2 }),
+      state: expect.objectContaining({ outcome: state.outcome, nextStep: state.nextStep, taskRevision: 2 }),
+    } } });
+    const settled = await w.snapshot();
+    expect(await w.call(bot, "update_task_state", input("update_task_state", { state }), "replies")).toEqual(written);
+    expect(await w.snapshot()).toEqual(settled);
+    expect(await w.f.records()).toEqual(["replies account:bot completed"]);
+    expect(w.f.notifications).toEqual([A]);
+
+    // The read: every parent as a { replyId, threadId } entry, none lost to an object key, and nothing written.
+    const read = await w.call(bot, "task_state", input("task_state"));
+    expect(read).toEqual({ kind: "commit", value: expect.objectContaining({
+      task: expect.objectContaining({ id: "tk-a", revision: 2 }),
+      state: expect.objectContaining({ outcome: state.outcome, nextStep: state.nextStep }),
+      stateUnreadable: false,
+    }) });
+    expect((read.value as { replyThreadIds: unknown }).replyThreadIds).toEqual(PARENTS.map(([replyId, threadId]) => ({ replyId, threadId })));
+    expect(await w.call(bot, "task_state", input("task_state"))).toEqual(read);
+    expect(await w.call(bot, "task_state", input("task_state", { taskId: FOREIGN.task }))).toEqual(notFound("task_state"));
+    expect(await w.snapshot()).toEqual(settled);
+    expect(w.f.notifications).toEqual([A]);
+
+    // The legacy service still answers its map, with an own property for each parent.
+    const legacy = await w.f.admitted(() => new KnowledgeService(w.f.store, { authorizeKnowledge: () => undefined } as never)
+      .execute({ operation: "task_state", input: { projectId: A, taskId: "tk-a" } }, {} as never)) as { replyThreadIds: Record<string, string> };
+    expect(Array.isArray(legacy.replyThreadIds)).toBe(false);
+    expect(Object.keys(legacy.replyThreadIds).sort()).toEqual(PARENTS.map(([id]) => id).sort());
+    for (const [id, threadId] of PARENTS) expect(Object.getOwnPropertyDescriptor(legacy.replyThreadIds, id)?.value, id).toBe(threadId);
+  });
+});
+
+describe("knowledge content: the original previousJson of a legacy memory", () => {
+  it("releases a stored snapshot past one Mi of UTF-16 units byte for byte, without a comparison", async () => {
+    const w = await world();
+    const bot = await w.agent("bot", [["operator", A]]);
+    // The legacy maxima, of a non-whitespace control character that trimming keeps and JSON escapes to six characters.
+    const controls = (length: number) => "\u0001".repeat(length);
+    const sources = Array.from({ length: 20 }, (_, index) => ({
+      kind: "repository" as const, sourceId: `source-${index}`, repository: controls(4096), commit: "a".repeat(40), path: controls(4096),
+    }));
+    const fields = { title: "Memory", body: controls(65_536), category: "decision" as const, tags: [], legacyId: null, sources };
+    const legacy = memorySchemas.create_memory.safeParse({ projectId: A, idempotencyKey: "legacy", ...fields });
+    expect(legacy.success).toBe(true);
+    expect(legacy.data).toEqual({ projectId: A, idempotencyKey: "legacy", ...fields });
+    await w.f.admitted(() => { w.f.store.saveMemory(memoryRow(A, "m-legacy", fields), null, "create_memory", seedContext(A)); });
+
+    // A smaller value through the new operation; its retained result is the new memory only.
+    expect(await w.call(bot, "update_memory", input("update_memory", { memoryId: "m-legacy" }), "shrink"))
+      .toEqual({ kind: "commit", value: { value: expect.objectContaining({ id: "m-legacy", revision: 2, body: "Updated.", sources: memoryFields.sources }) } });
+    const rows = await w.f.admitted(() => w.f.database.prepare(
+      "SELECT operation, revision, previous_json AS previousJson FROM knowledge_history WHERE record_kind='memory' AND record_id='m-legacy' ORDER BY id").all() as
+      Array<{ operation: string; revision: number; previousJson: string | null }>);
+    expect(rows.map(({ operation, revision, previousJson }) => [operation, revision, previousJson === null])).toEqual([["created", 1, true], ["updated", 2, false]]);
+    const stored = rows[1].previousJson as string;
+    expect(stored.length).toBeGreaterThan(1024 * 1024);
+    expect(JSON.parse(stored)).toMatchObject({ id: "m-legacy", revision: 1, body: fields.body, sources });
+    const settled = await w.snapshot();
+
+    // The history read releases the stored text unchanged, and no comparison when none is asked for.
+    const history = await w.call(bot, "history", input("history", { recordKind: "memory", recordId: "m-legacy", includeComparison: false }));
+    expect(history.kind).toBe("commit");
+    const { items, nextOffset } = history.value as { items: Array<Record<string, unknown>>; nextOffset: unknown };
+    expect(nextOffset).toBeNull();
+    expect(items.map(item => [item.operation, item.revision, item.recordId, item.projectId, "comparison" in item]))
+      .toEqual([["created", 1, "m-legacy", A, false], ["updated", 2, "m-legacy", A, false]]);
+    expect(items[0].previousJson).toBeNull();
+    // Compared as a boolean, so a failure does not print a million characters.
+    expect(typeof items[1].previousJson === "string" && items[1].previousJson === stored).toBe(true);
+    // A foreign or missing memory is still not_found, and the read wrote nothing.
+    for (const id of [FOREIGN.memory, WRONG_KIND.memory, MISSING]) {
+      expect(await w.call(bot, "history", input("history", { recordKind: "memory", recordId: id, includeComparison: false })), id).toEqual(notFound("history"));
+    }
+    expect(await w.snapshot()).toEqual(settled);
+    expect(await w.f.records()).toEqual(["shrink account:bot completed"]);
+    expect(w.f.notifications).toEqual([A]);
   });
 });
