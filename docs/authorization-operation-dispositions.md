@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -367,11 +367,20 @@ stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-cla
 
 ### 3.8 Knowledge
 
-All Knowledge operations take a `project` slot (and a `knowledge_record` slot
-where a record id is given); an id from another project is `not_found`. Writes
-require `knowledge:read` as well because their responses contain retained
-content. The project's archived state limits writes as today and is not an
-authorization rule. All writes retain and take an optional key.
+Content and attachment operations take a `project` slot. Each named record
+must resolve under that project and its own kind. The requirement for each
+row with record slots below also includes `same_project` across those slots
+and the project. A foreign record gives `not_found` even if the caller can
+read both projects. Superseding a memory checks the original and the
+replacement. The service checks nested citations and evidence in the same
+project before the write.
+
+Content writes require `knowledge:read` because their responses contain
+retained content. Attachment operations have their own permissions below.
+The archived state limits writes. All writes retain and take an optional key.
+Approving a memory records the method and author. The separate
+[owner consent assessment](knowledge-current-state-design.md#owner-consent-tiers)
+still requires an accepted method.
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -382,7 +391,7 @@ authorization rule. All writes retain and take an optional key.
 | `knowledge.approve_memory` | mutation | `project`, `knowledge_record` | `allOf(knowledge:approve on project, knowledge:read on project)` | - | `agents: false`, `freshLogin` | declared: revision conflict before the write | yes | H M† C | Human-only sensitive action. Installation and operator are exempt. |
 | `knowledge.archive_memory` | mutation | `project`, `knowledge_record` | `allOf(knowledge:write on project, knowledge:read on project)` | - | - | declared: as above | yes | H M C | |
 | `knowledge.restore_memory` | mutation | `project`, `knowledge_record` | `allOf(knowledge:write on project, knowledge:read on project)` | - | - | declared: as above | yes | H M C | |
-| `knowledge.supersede_memory` | mutation | `project`, `knowledge_record` | `allOf(knowledge:write on project, knowledge:read on project)` | - | - | declared: as above | yes | H M C | |
+| `knowledge.supersede_memory` | mutation | `project`, `knowledge_record` as `record` and `replacement` | `allOf(knowledge:write on project, knowledge:read on project)` | - | - | declared: as above | yes | H M C | Check both revisions before the write. |
 | `knowledge.search` | read | `project` | `knowledge:read on project` | - | - | - | no | H M C | |
 | `knowledge.task_context` | read | `project`, `knowledge_record` | `knowledge:read on project` | - | - | - | no | H M C | Bounded depth 8, 50 predecessors, 32 KiB history. |
 | `knowledge.check_context_export` | read | `project` | `knowledge:read on project` | - | - | - | no | H M C | |
