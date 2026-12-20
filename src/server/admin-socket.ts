@@ -1,7 +1,9 @@
 import { decodeProviderJson } from "./authentication-provider-configuration";
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { dirname } from "node:path";
+import { authenticationModes, type AuthenticationMode } from "../shared/contracts/operations";
+import { validatePrivateDirectory } from "./private-storage";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } from "./modules/authentication";
 import { createOperationsHttp, fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
@@ -139,6 +141,59 @@ export class AdminRequestError extends Error {
   }
 }
 
+/** Presents the coordination secret on renew, close and a bound request over the unix listener (D1c-2). */
+export const COORDINATION_SESSION_HEADER = "Coordination-Session";
+/**
+ * `<installationId>.<mode>.<policyGeneration>`: the operator facts a fresh
+ * successful open returns beside the secret, and the client sends back with
+ * the secret. The controller compares them with its own; they confer no authority.
+ */
+export const COORDINATION_OPERATOR_HEADER = "Coordination-Operator";
+
+/** The unix operator facts of a coordination session, as the open response names them. */
+export interface CoordinationOperatorFacts {
+  readonly installationId: string;
+  readonly mode: AuthenticationMode;
+  readonly policyGeneration: number;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+/** A canonical decimal: no sign, no leading zero, no exponent. */
+const DECIMAL = /^(?:0|[1-9][0-9]{0,15})$/;
+/** `wcs_<lowercase version-4 UUID>_<64 hex>`, as `coordination.open` issues it. */
+const COORDINATION_SECRET = /^wcs_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}_[0-9a-f]{64}$/;
+
+/** The facts of a `Coordination-Operator` value, or `undefined` for anything but the canonical form. */
+export function parseCoordinationOperator(value: unknown): CoordinationOperatorFacts | undefined {
+  if (typeof value !== "string" || value.length > 128) return undefined;
+  const parts = value.split(".");
+  if (parts.length !== 3) return undefined;
+  const [installationId, mode, generation] = parts as [string, string, string];
+  if (!HEX64.test(installationId) || !(authenticationModes as readonly string[]).includes(mode) || !DECIMAL.test(generation)) return undefined;
+  const policyGeneration = Number(generation);
+  if (!Number.isSafeInteger(policyGeneration)) return undefined;
+  return Object.freeze({ installationId, mode: mode as AuthenticationMode, policyGeneration });
+}
+
+/** The canonical `Coordination-Operator` value, or `undefined` for facts that have none. */
+export function formatCoordinationOperator(facts: CoordinationOperatorFacts): string | undefined {
+  const { installationId, mode, policyGeneration } = facts;
+  if (typeof installationId !== "string" || typeof mode !== "string" || !Number.isSafeInteger(policyGeneration) || policyGeneration < 0) return undefined;
+  const value = `${installationId}.${mode}.${policyGeneration}`;
+  return parseCoordinationOperator(value) ? value : undefined;
+}
+
+/** Every value of one response header, case-insensitively and in arrival order; repeated headers stay separate. */
+export type AdminReplyHeaders = (name: string) => readonly string[];
+
+function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
+  return (name: string) => {
+    const wanted = name.toLowerCase(), values: string[] = [];
+    for (let index = 0; index + 1 < raw.length; index += 2) if (raw[index]!.toLowerCase() === wanted) values.push(raw[index + 1]!);
+    return values;
+  };
+}
+
 /** Optional wire decoder for the operations mount; legacy /auth callers keep their envelope. */
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
@@ -147,22 +202,66 @@ export interface AdminSocketReply {
     | "/api/operations/account.token_issue" | "/api/operations/account.token_revoke"
     | "/api/operations/account.enroll" | "/api/operations/account.recover"
     | "/api/operations/role.list" | "/api/operations/role.grant" | "/api/operations/role.revoke"
-    | "/api/operations/admin_role.grant" | "/api/operations/admin_role.revoke";
-  decode(status: number | undefined, value: unknown): unknown;
+    | "/api/operations/admin_role.grant" | "/api/operations/admin_role.revoke"
+    | "/api/operations/coordination.open" | "/api/operations/coordination.renew" | "/api/operations/coordination.close";
+  /** `headers` reads the response headers; a decoder that presents or receives a coordination session must check them. */
+  decode(status: number | undefined, value: unknown, headers: AdminReplyHeaders): unknown;
   /** Sent as the singleton `Idempotency-Key` header; never generated here. */
   idempotencyKey?: string;
+  /**
+   * Sent as the singleton `Coordination-Session` and `Coordination-Operator`
+   * headers. The caller checks the socket with `assertPrivateAdminSocket`
+   * first. A value without the canonical form is refused before connecting,
+   * with `admin_invalid_request` and no value in the error.
+   */
+  coordination?: { readonly secret: string; readonly operator: CoordinationOperatorFacts };
+}
+
+/**
+ * Refuses an admin socket that is not the controller's private one before a
+ * coordination secret is sent to it: the socket must be a socket owned by the
+ * current user with no group or other permission bits, in a directory that is
+ * not a symlink, is owned by the current user, is private and has no
+ * ancestor writable by others unless sticky. The error carries only a code,
+ * `admin_socket_missing` or `admin_socket_unsafe`, never the path.
+ */
+export function assertPrivateAdminSocket(path: string): void {
+  const refuse = (code: "admin_socket_missing" | "admin_socket_unsafe"): never => {
+    throw Object.assign(new Error(code === "admin_socket_missing" ? "Admin socket is missing." : "Admin socket is unsafe."), { code });
+  };
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid === undefined || typeof path !== "string" || path.length === 0 || path.includes("\0")) refuse("admin_socket_unsafe");
+  const stat = (target: string): Stats => {
+    try { return lstatSync(target); } catch (error) {
+      return refuse((error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "admin_socket_missing" : "admin_socket_unsafe");
+    }
+  };
+  const directory = stat(dirname(path));
+  if (!directory.isDirectory() || directory.uid !== uid || (directory.mode & 0o077) !== 0) refuse("admin_socket_unsafe");
+  try { validatePrivateDirectory(dirname(path)); } catch { refuse("admin_socket_unsafe"); }
+  const socket = stat(path);
+  if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o077) !== 0) refuse("admin_socket_unsafe");
 }
 
 /** Sends one request to a running controller's admin socket. */
 export function requestAdminSocket(path: string, body: unknown, timeoutMs = 15_000, maxResponseBytes?: number, reply?: AdminSocketReply): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    let coordination: Record<string, string> = {};
+    if (reply?.coordination !== undefined) {
+      const { secret, operator } = reply.coordination;
+      const facts = operator === null || typeof operator !== "object" ? undefined : formatCoordinationOperator(operator);
+      if (typeof secret !== "string" || !COORDINATION_SECRET.test(secret) || facts === undefined) {
+        reject(Object.assign(new Error("Invalid admin request."), { code: "admin_invalid_request" })); return;
+      }
+      coordination = { [COORDINATION_SESSION_HEADER]: secret, [COORDINATION_OPERATOR_HEADER]: facts };
+    }
     const payload = JSON.stringify(body);
     const request = httpRequest({
       socketPath: path,
       path: reply?.path ?? "/auth",
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload),
-        ...(reply?.idempotencyKey !== undefined ? { "Idempotency-Key": reply.idempotencyKey } : {}) },
+        ...(reply?.idempotencyKey !== undefined ? { "Idempotency-Key": reply.idempotencyKey } : {}), ...coordination },
       timeout: timeoutMs,
     }, (response) => {
       const chunks: Buffer[] = [];
@@ -180,7 +279,7 @@ export function requestAdminSocket(path: string, body: unknown, timeoutMs = 15_0
       response.on("end", () => {
         try {
           const value = (reply ? parseOperationsReply(Buffer.concat(chunks)) : JSON.parse(Buffer.concat(chunks).toString("utf8"))) as { result?: unknown; code?: string; error?: string; committed?: unknown; cleanupConfirmed?: unknown };
-          if (reply) resolve(reply.decode(response.statusCode, value));
+          if (reply) resolve(reply.decode(response.statusCode, value, replyHeaders(response.rawHeaders)));
           else if (response.statusCode === 200) resolve(value.result);
           else reject(new AdminRequestError(value.code, value.error ?? `Admin request failed with HTTP ${response.statusCode}.`,
             value.committed === true ? true : undefined, value.cleanupConfirmed === false ? false : undefined));

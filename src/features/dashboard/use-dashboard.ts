@@ -5,6 +5,7 @@ import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
+import { beginTabCoordination, endTabCoordination } from "@/features/coordination/tab-coordination";
 import { describeSession, listAllProjects, ProjectReadError, type SessionDescription } from "@/features/projects/project-reads-client";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
@@ -137,8 +138,14 @@ export function useDashboard(sessionsActive = false) {
    * change or a reload that continues the session does not call it. The
    * credential-bound retry records (`backup-request`, `user-schedule-request`)
    * are kept: they are replayed only when their credential is presented again.
+   *
+   * The tab's coordination session ends with it, in memory and in tab storage,
+   * so no later read of this tab presents it. Only an explicit sign-out passes
+   * `close`, which starts a bounded close with the credential still in memory
+   * and does not delay the sign-out.
    */
-  const endInstallationSession = useCallback(() => {
+  const endInstallationSession = useCallback((options?: { close?: boolean }) => {
+    endTabCoordination(options);
     endInstallationDraftSession();
     setKnowledgeToken("");
     setKnowledgeSessionVersion(current => current + 1);
@@ -233,7 +240,11 @@ export function useDashboard(sessionsActive = false) {
       // The client accepts only the credential's own mode on the API listener with full installation authority.
       const described = session ?? await describeSession(credential, signal);
       if (generation.current !== activeGeneration) return null;
-      const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal)), unlessRefused(readAggregate(signal))]);
+      // The tab's coordination session is begun only now, for the identity just proved and the current session:
+      // a replaced session's late bootstrap returned above and cannot adopt it. Only the list presents it;
+      // the identity probe, the aggregate and every other request stay unbound.
+      const coordination = beginTabCoordination(credential.kind === "open" ? "open" : "token");
+      const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal, coordination)), unlessRefused(readAggregate(signal))]);
       if (generation.current !== activeGeneration) return null;
       if (!listed.ok) throw listed.cause;
       if (!aggregate.ok) throw aggregate.cause;
@@ -418,7 +429,7 @@ export function useDashboard(sessionsActive = false) {
   }, [endInstallationSession, start]);
 
   const signOut = useCallback(() => {
-    endInstallationSession();
+    endInstallationSession({ close: true });
     resetRequests();
     setSessionGeneration(generation.current);
     removeStoredValue(window.sessionStorage, ACCESS_TOKEN_KEY);

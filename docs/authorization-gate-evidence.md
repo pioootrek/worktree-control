@@ -1,6 +1,6 @@
 ---
 audience: "authorization unification implementers and reviewers"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-19"
 source_of_truth: "D1a-10 executable gate inventory; accepted plan in Knowledge task 040062b4"
 status: "active"
 ---
@@ -184,11 +184,11 @@ Gate rows: 191. Artifact cells: 21.
 | Lifetime: queued cancellation | `src/server/modules/operations/http-boundary-conformance.test.ts` | `refuses admission contention while real provider storage is pending, and cancels a queued disconnected request` | `node:test:operations-mcp` | proven before this step |
 | Lifetime: blocked real provider with repeated disconnected requests | `packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts` | `production shutdown retains SQLite and controller lock during a blocked real provider delete and repeated cookie disconnects` | `node:test:auth-provider-cli` | proven before this step |
 | Lifetime: shutdown only after started work settles | `packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts` | `production shutdown retains SQLite and controller lock during a blocked real provider delete and repeated cookie disconnects` | `node:test:auth-provider-cli` | proven before this step |
-| MCP isolation: sequential initialize | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK sequential initialize/list/call has no session authority` | `node:test:operations-mcp` | proven before this step |
-| MCP isolation: sequential list | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK sequential initialize/list/call has no session authority` | `node:test:operations-mcp` | proven before this step |
-| MCP isolation: sequential call | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK sequential initialize/list/call has no session authority` | `node:test:operations-mcp` | proven before this step |
-| MCP isolation: distinct principals with identical JSON-RPC IDs | `src/server/modules/operations/http-boundary-conformance.test.ts` | `concurrent distinct principals with identical IDs and forged session headers stay isolated` | `node:test:operations-mcp` | proven before this step |
-| MCP isolation: forged session headers | `src/server/modules/operations/http-boundary-conformance.test.ts` | `concurrent distinct principals with identical IDs and forged session headers stay isolated` | `node:test:operations-mcp` | proven before this step |
+| MCP isolation: sequential initialize | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK client keeps the initialize handle, presents it on every later request and closes it with DELETE` | `node:test:operations-mcp` | proven before this step |
+| MCP isolation: sequential list | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK client keeps the initialize handle, presents it on every later request and closes it with DELETE` | `node:test:operations-mcp` | proven before this step |
+| MCP isolation: sequential call | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s SDK client keeps the initialize handle, presents it on every later request and closes it with DELETE` | `node:test:operations-mcp` | proven before this step |
+| MCP isolation: distinct principals with identical JSON-RPC IDs | `src/server/modules/operations/http-boundary-conformance.test.ts` | `forged, foreign and second-token handles never bind or fall back to unbound; credential failures keep 401` | `node:test:operations-mcp` | proven before this step |
+| MCP isolation: forged session headers | `src/server/modules/operations/http-boundary-conformance.test.ts` | `forged, foreign and second-token handles never bind or fall back to unbound; credential failures keep 401` | `node:test:operations-mcp` | proven before this step |
 | MCP isolation: aborted admission | `src/server/modules/operations/http-boundary-conformance.test.ts` | `real admission contention and aborted admission preserve exact reasons` | `node:test:operations-mcp` | proven before this step |
 | MCP isolation: repeated cleanup | `src/server/modules/operations/http-boundary-conformance.test.ts` | `%s close joins pending owners before SQLite/lock release; repeated cleanup` | `node:test:operations-mcp` | proven before this step |
 | Offline: real lock record replaced under command | `src/cli/session-describe.test.ts` | `replaced real record %s refuses without stdout` | `node:test:session-describe` | proven before this step |
@@ -353,9 +353,12 @@ paragraph) are closed by the real Node expiry test. The dispositions' final
 matrix obligation is the 21 cells above. The API reserve deferral was already
 closed by the real-provider reserve test above. Client peer verification remains
 outside D1a, owned by a separate client hardening/interface decision; no new
-client peer verifier has been built. D1c still owns cross-request cancellation
-and coordination-session binding, which this stateless read does not implement.
-No accepted D1a gate clause is deferred to those future workflows.
+client peer verifier has been built. D1a established isolation between requests.
+[D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+adds coordination sessions and cross-request cancellation. The five MCP
+isolation rows above point to the current tests. Each request still verifies
+its credential. A presented handle must match that credential and the
+listener. The SDK test also checks that DELETE closes the binding.
 
 ## Plan conflict resolved by the lead
 

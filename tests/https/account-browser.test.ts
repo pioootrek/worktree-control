@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { chromium, expect as pwExpect, type Browser, type Page, type Request } from "@playwright/test";
+import { chromium, expect as pwExpect, type Browser, type BrowserContext, type Page, type Request } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
@@ -216,10 +216,194 @@ type ReadId = "session.describe" | "project.list" | "project.status" | "project.
 /** One shared operation (`POST /api/operations/{id}`) from the page. */
 const operation = (page: Page, id: ReadId, input: object = {}) =>
   pagePost(page, `/api/operations/${id}`, input);
-interface GuiRead { status: number; body: unknown; origin: string | null; referer: string | null }
+// Tab coordination (D1c-2) ----------------------------------------------------------------------------------------
+/** The dashboard's one tab storage entry while signed in: the tab's coordination binding. */
+const COORDINATION_STORAGE_KEY = "worktree-control.coordination.v1";
+const COORDINATION_HEADER = "coordination-session";
+const OPERATIONS = "/api/operations/";
+const LIFECYCLE = `${OPERATIONS}coordination.`;
+const OPEN = `${OPERATIONS}coordination.open`, RENEW = `${OPERATIONS}coordination.renew`, CLOSE = `${OPERATIONS}coordination.close`;
+const LIST = `${OPERATIONS}project.list`, DESCRIBE = `${OPERATIONS}session.describe`;
+/** The project reads the dashboard binds: the list pages and the project's status and worktrees. */
+const BOUND_READS: ReadonlySet<string> = new Set([LIST, `${OPERATIONS}project.status`, `${OPERATIONS}project.worktrees`]);
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+/** The refusals of a stale or wrong presentation that the controller releases (D1c-2). */
+const STALE_REASONS = ["coordination_session_changed", "coordination_session_not_live", "invalid_coordination_session"];
+
 /**
- * The first request the dashboard itself sends for each operation after the action starts, with its answer and the
- * request's own Origin and Referer as the browser sent them. No other header is read, so no credential is captured.
+ * A coordination secret as this test keeps it: the public session ID it names and a SHA-256 digest of the whole value.
+ * The value itself is reduced at once and never kept, compared or printed.
+ */
+interface Binding { sessionId: string; digest: string }
+/** The presentation of one request: none, a well-formed secret, or anything else. */
+type Presentation = Binding | "malformed" | null;
+function bindingOf(secret: unknown): Binding | "malformed" {
+  if (typeof secret !== "string") return "malformed";
+  const match = /^wcs_([0-9a-f-]{36})_[0-9a-f]{64}$/.exec(secret);
+  if (!match || !SESSION_ID.test(match[1]!)) return "malformed";
+  return { sessionId: match[1]!, digest: createHash("sha256").update(secret, "utf8").digest("hex") };
+}
+const presentationOf = (value: string | null | undefined): Presentation => value === null || value === undefined ? null : bindingOf(value);
+
+/** A lifecycle answer; an open's secret is already reduced to its binding. */
+interface LifecycleAnswer { status: number; body: unknown }
+function lifecycleBody(path: string, body: unknown): unknown {
+  if (path !== OPEN || typeof body !== "object" || body === null || Array.isArray(body) || !("secret" in body)) return body;
+  return { ...body, secret: bindingOf((body as { secret: unknown }).secret) };
+}
+/**
+ * One request of the context to the operations or the provider routes: the page that sent it, its path and presentation,
+ * and for a lifecycle request its body (always `{}`, never a credential) and its answer. No other header and no other
+ * body is read, so no cookie, password or secret is captured.
+ */
+interface Sent { page: Page | null; path: string; session: Presentation; body: string | null; answer: Promise<LifecycleAnswer | null> | null }
+function recordRequests(context: BrowserContext): Sent[] {
+  const sent: Sent[] = [];
+  context.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (!path.startsWith(OPERATIONS) && !path.startsWith("/api/auth/")) return;
+    let page: Page | null;
+    try { page = request.frame().page(); } catch { page = null; }
+    const lifecycle = path.startsWith(LIFECYCLE);
+    const answer = !lifecycle ? null : request.response()
+      .then(async response => response ? { status: response.status(), body: lifecycleBody(path, await response.json().catch(() => null)) } : null)
+      .catch(() => null);
+    sent.push({ page, path, session: presentationOf(request.headers()[COORDINATION_HEADER]), body: lifecycle ? request.postData() : null, answer });
+  });
+  return sent;
+}
+const lifecycleOf = (sent: Sent[], page: Page) => sent.filter(entry => entry.page === page && entry.path.startsWith(LIFECYCLE));
+
+/**
+ * The only lifecycle request `page` sent in `sent` is one fresh open: exactly `{}` with no presentation, answered once
+ * with a secret for the session it names and its first-use deadline.
+ */
+async function freshOpen(sent: Sent[], page: Page): Promise<{ binding: Binding; expiresAt: string }> {
+  const calls = lifecycleOf(sent, page);
+  expect(calls.map(call => [call.path, call.session, call.body]), "one fresh open").toEqual([[OPEN, null, "{}"]]);
+  const answer = await calls[0]!.answer;
+  expect(answer?.status, "the open was answered").toBe(200);
+  const body = answer!.body as Record<string, unknown>;
+  expect(Object.keys(body).sort()).toEqual(["expiresAt", "secret", "sessionId"]);
+  expect(body.sessionId).toMatch(SESSION_ID);
+  expect(body.secret, "the secret names the opened session").toEqual({ sessionId: body.sessionId, digest: expect.stringMatching(DIGEST) });
+  expect(body.expiresAt).toMatch(INSTANT);
+  return { binding: body.secret as Binding, expiresAt: body.expiresAt as string };
+}
+
+/**
+ * Among the requests `page` sent in `sent`: there was a project list, every project read presents `binding`, no
+ * provider route presents anything, and whatever else presents a session presents `binding`.
+ */
+function presentsOnly(sent: Sent[], page: Page, binding: Binding): void {
+  const mine = sent.filter(entry => entry.page === page);
+  const all = (entries: Sent[], expected: Presentation) => expect(entries.map(entry => [entry.path, entry.session])).toEqual(entries.map(entry => [entry.path, expected]));
+  expect(mine.some(entry => entry.path === LIST), "the dashboard listed the projects").toBe(true);
+  all(mine.filter(entry => BOUND_READS.has(entry.path)), binding);
+  all(mine.filter(entry => entry.path.startsWith("/api/auth/")), null);
+  all(mine.filter(entry => entry.session !== null), binding);
+}
+
+/** What the tab stores, read in the page: only shapes, comparisons and a digest leave it, never a stored value. */
+interface TabStorage {
+  local: number; session: string[]; scriptCookies: boolean;
+  entry: null | "malformed" | { keys: string[]; v: boolean; scope: string | null; account: boolean; sessionId: string | null; digest: string | null; lock: boolean; credential: boolean };
+}
+function tabStorage(page: Page, accountId: string): Promise<TabStorage> {
+  return page.evaluate(async ({ key, account, forbidden }) => {
+    const session: string[] = [];
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const name = sessionStorage.key(index);
+      if (name !== null) session.push(name);
+    }
+    const raw = sessionStorage.getItem(key);
+    let entry: TabStorage["entry"] = null;
+    if (raw !== null) {
+      let record: Record<string, unknown> | null = null;
+      try {
+        const value: unknown = JSON.parse(raw);
+        if (typeof value === "object" && value !== null && !Array.isArray(value)) record = value as Record<string, unknown>;
+      } catch { record = null; }
+      if (!record) entry = "malformed";
+      else {
+        const { sessionId: storedId, secret, scope, lock } = record;
+        const sessionId = typeof storedId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(storedId) ? storedId : null;
+        const valid = sessionId !== null && typeof secret === "string" && secret.length === 105 && secret.startsWith(`wcs_${sessionId}_`) && /^[0-9a-f]{64}$/.test(secret.slice(41));
+        const digest = !valid ? null : Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret as string))),
+          byte => byte.toString(16).padStart(2, "0")).join("");
+        entry = {
+          keys: Object.keys(record).sort(), v: record.v === 1,
+          scope: scope === "open" || scope === "token" || scope === "account" ? scope : null,
+          account: record.accountId === account, sessionId, digest, lock: typeof lock === "string" && /^[0-9a-f]{32}$/.test(lock),
+          credential: forbidden.some(value => raw.includes(value)) || /bearer|authorization|cookie|password|session_token/i.test(raw),
+        };
+      }
+    }
+    return { local: localStorage.length, session, scriptCookies: document.cookie !== "", entry };
+  }, { key: COORDINATION_STORAGE_KEY, account: accountId, forbidden: fixturePasswords });
+}
+/** The tab stores its coordination entry for `binding` of this account and nothing else: no cookie, password or bearer. */
+const storesOnly = (binding: Binding): TabStorage => ({
+  local: 0, session: [COORDINATION_STORAGE_KEY], scriptCookies: false,
+  entry: { keys: ["accountId", "lock", "scope", "secret", "sessionId", "v"], v: true, scope: "account", account: true,
+    sessionId: binding.sessionId, digest: binding.digest, lock: true, credential: false },
+});
+const STORES_NOTHING: TabStorage = { local: 0, session: [], scriptCookies: false, entry: null };
+
+/**
+ * Before the dashboard's own scripts, every document of the context notes whether it started with a coordination
+ * entry (a reload keeps the tab's storage, a tab opened by `window.open` gets a copy) and the public session ID it
+ * names. Nothing is changed.
+ */
+async function noteInheritedEntry(context: BrowserContext): Promise<void> {
+  await context.addInitScript(key => {
+    let raw: string | null = null;
+    try { raw = sessionStorage.getItem(key); } catch { raw = null; }
+    let sessionId: string | null = null;
+    try {
+      const value = JSON.parse(raw ?? "null") as { sessionId?: unknown } | null;
+      if (value && typeof value.sessionId === "string" && /^[0-9a-f-]{36}$/.test(value.sessionId)) sessionId = value.sessionId;
+    } catch { sessionId = null; }
+    (window as unknown as { __coordinationInherited?: unknown }).__coordinationInherited = { present: raw !== null, sessionId };
+  }, COORDINATION_STORAGE_KEY);
+}
+const inheritedEntry = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __coordinationInherited?: { present: boolean; sessionId: string | null } }).__coordinationInherited ?? null);
+
+/** Copies the tab's stored secret into page memory for `presentHeld`; only whether there was one comes back. */
+const holdStoredSecret = (page: Page) => page.evaluate(key => {
+  let secret: unknown = null;
+  try { secret = (JSON.parse(sessionStorage.getItem(key) ?? "null") as { secret?: unknown } | null)?.secret ?? null; } catch { secret = null; }
+  (window as unknown as { __heldCoordination?: unknown }).__heldCoordination = typeof secret === "string" ? secret : null;
+  return typeof secret === "string";
+}, COORDINATION_STORAGE_KEY);
+const dropHeldSecret = (page: Page) => page.evaluate(() => { delete (window as unknown as { __heldCoordination?: unknown }).__heldCoordination; });
+interface HeldAnswer { status: number; category: unknown; reason: unknown }
+/**
+ * One same-origin read from the page beside the browser's cookie, presenting the held secret (with `tamper`, the same
+ * secret with its last digit changed). Only the status and a refusal's category and reason come back.
+ */
+const presentHeld = (page: Page, id: ReadId, input: object, tamper = false) => page.evaluate(async ({ target, payload, change }): Promise<HeldAnswer | null> => {
+  const held = (window as unknown as { __heldCoordination?: unknown }).__heldCoordination;
+  if (typeof held !== "string") return null;
+  const secret = change ? held.slice(0, -1) + (held.endsWith("0") ? "1" : "0") : held;
+  const response = await fetch(target, {
+    method: "POST", mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error",
+    headers: { "Content-Type": "application/json", Accept: "application/json", "Coordination-Session": secret }, body: JSON.stringify(payload),
+  });
+  let body: unknown = null;
+  try { body = await response.json(); } catch { body = null; }
+  const error = (body as { error?: { category?: unknown; reason?: unknown } } | null)?.error;
+  return { status: response.status, category: error?.category ?? null, reason: error?.reason ?? null };
+}, { target: `${OPERATIONS}${id}`, payload: input, change: tamper });
+
+interface GuiRead { status: number; body: unknown; origin: string | null; referer: string | null; session: Presentation }
+/**
+ * The first request the dashboard itself sends for each operation after the action starts, with its answer, the
+ * request's own Origin and Referer as the browser sent them and its coordination presentation, reduced to a binding at
+ * once. No other header is read, so no credential is captured.
  */
 async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promise<unknown>): Promise<GuiRead[]> {
   const waits = ids.map(id => page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === `/api/operations/${id}`, { timeout: 20_000 }));
@@ -227,7 +411,8 @@ async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promis
   return Promise.all(requests.map(async (request, index) => {
     const response = await request.response();
     if (!response) throw new Error(`The dashboard's ${ids[index]} request had no response.`);
-    return { status: response.status(), body: await response.json(), origin: await request.headerValue("origin"), referer: await request.headerValue("referer") };
+    return { status: response.status(), body: await response.json(), origin: await request.headerValue("origin"), referer: await request.headerValue("referer"),
+      session: presentationOf(await request.headerValue(COORDINATION_HEADER)) };
   }));
 }
 const guiRead = async (page: Page, id: ReadId, action: () => Promise<unknown>) => (await guiReads(page, [id], action))[0]!;
@@ -440,30 +625,138 @@ describe("account GUI against the real controller over HTTPS", () => {
     expect(await operation(page, "project.list", { limit: 100 })).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", status: 401 } } });
   };
 
-  it("runs the password session lifecycle with real cookies and no stored secret", async () => {
-    const page = await browser!.newPage();
-    const seen = recordRuntimeRequests(page);
-    // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
-    let direct = 0;
-    const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
-    const main = fixture.projects[0]!.main;
+  it("runs the password session lifecycle with real cookies and binds each tab's project reads", async () => {
+    // The test owns one context, so the second tab and the `window.open` copy share the first tab's cookies. The context
+    // `browser.newPage()` makes belongs to its single page and refuses `context.newPage()`.
+    const context = await browser!.newContext();
     try {
+      const page = await context.newPage();
+      const sent = recordRequests(context);
+      await noteInheritedEntry(context);
+      const seen = recordRuntimeRequests(page);
+      // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
+      let direct = 0;
+      const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
+      const main = fixture.projects[0]!.main;
+      const noProjects = { items: [], nextCursor: null };
       await page.goto(publicOrigin);
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 
       await signIn(page, maintainerEmail, "wrong-password");
       await pwExpect(page.getByText("Sign-in failed. Check the credentials and try again.")).toBeVisible();
+      // Anonymous, the tab neither opens nor stores a binding.
+      expect(lifecycleOf(sent, page).map(entry => entry.path)).toEqual([]);
+      expect(await tabStorage(page, maintainerId)).toEqual(STORES_NOTHING);
 
+      let mark = sent.length;
       const listed = await guiRead(page, "project.list", () => signIn(page, maintainerEmail, maintainerPassword));
       fromPage(listed);
-      expect(listed.body).toEqual({ items: [], nextCursor: null });
+      expect(listed.body).toEqual(noProjects);
       await onProjects(page);
       await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
-      // The HttpOnly cookie is the sole authority: nothing is stored or put in the URL.
-      expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
-      expect(page.url()).not.toMatch(/token|password/i);
+      // Once the cookie proved the account, the first list opened the tab's binding with exactly `{}`, a bound describe
+      // confirmed its account, and every project read presented it; the provider routes never saw it.
+      const signedIn = sent.slice(mark);
+      const opened = await freshOpen(signedIn, page);
+      const first = opened.binding;
+      expect(listed.session).toEqual(first);
+      presentsOnly(signedIn, page, first);
+      const order = signedIn.filter(entry => entry.page === page);
+      const openAt = order.findIndex(entry => entry.path === OPEN);
+      const confirmedAt = order.findIndex(entry => entry.path === DESCRIBE && entry.session !== null);
+      expect(openAt).toBeGreaterThanOrEqual(0);
+      expect(confirmedAt, "a bound describe follows the open").toBeGreaterThan(openAt);
+      expect(order.findIndex(entry => entry.path === LIST), "and precedes the first list").toBeGreaterThan(confirmedAt);
+      // The tab's only storage is its coordination entry for that binding and this account: no cookie, password or bearer,
+      // and nothing in localStorage. The provider cookies stay HttpOnly, and nothing goes into the URL.
+      await pwExpect.poll(() => tabStorage(page, maintainerId)).toEqual(storesOnly(first));
+      const cookies = (await context.cookies(publicOrigin)).map(({ name, httpOnly, secure, sameSite }) => ({ name, httpOnly, secure, sameSite }));
+      expect(cookies.length).toBeGreaterThan(0);
+      expect(cookies).toEqual(cookies.map(() => ({ name: expect.stringMatching(/^__Secure-wtc\./), httpOnly: true, secure: true, sameSite: "Strict" })));
+      expect(page.url()).not.toMatch(/token|password|wcs_/i);
+
+      // The controller checks the presentation: the stored secret admits a read beside the same cookie, the same secret
+      // with one digit changed is refused as a coordination refusal, and that refusal leaves the binding live.
+      expect(await holdStoredSecret(page)).toBe(true);
+      expect(await presentHeld(page, "project.list", { limit: 100 })).toEqual({ status: 200, category: null, reason: null });
+      const tampered = await presentHeld(page, "project.list", { limit: 100 }, true);
+      expect(tampered).toMatchObject({ status: 401, category: "unauthenticated" });
+      expect(STALE_REASONS).toContain(tampered!.reason);
+      expect(await presentHeld(page, "project.list", { limit: 100 })).toEqual({ status: 200, category: null, reason: null });
+      await dropHeldSecret(page);
+      // Unbound reads, which the operations still allow, keep their answers.
       await seesNoProject(page, maintainerId);
       expect(seen).toEqual([]);
+
+      // A reload continues the same binding: the new document inherited the entry, renewed it with exactly `{}` and no new
+      // open, and its reads present it. The renewal after the first bound use extends the first-use deadline.
+      mark = sent.length;
+      const reloaded = await guiRead(page, "project.list", () => page.reload());
+      fromPage(reloaded);
+      expect(reloaded.body).toEqual(noProjects);
+      expect(reloaded.session).toEqual(first);
+      await onProjects(page);
+      expect(await inheritedEntry(page)).toEqual({ present: true, sessionId: first.sessionId });
+      const renewals = lifecycleOf(sent.slice(mark), page);
+      expect(renewals.length, "the reload renewed").toBeGreaterThanOrEqual(1);
+      for (const call of renewals) {
+        expect([call.path, call.session, call.body]).toEqual([RENEW, first, "{}"]);
+        const answer = await call.answer;
+        expect(answer).toEqual({ status: 200, body: { sessionId: first.sessionId, expiresAt: expect.stringMatching(INSTANT) } });
+        expect(Date.parse((answer!.body as { expiresAt: string }).expiresAt)).toBeGreaterThan(Date.parse(opened.expiresAt));
+      }
+      presentsOnly(sent.slice(mark), page, first);
+      await pwExpect.poll(() => tabStorage(page, maintainerId)).toEqual(storesOnly(first));
+
+      // A second tab under the same cookie is signed in without a sign-in and opens a binding of its own.
+      const second = await context.newPage();
+      const secondRuntime = recordRuntimeRequests(second);
+      let others: Binding[] = [];
+      try {
+        mark = sent.length;
+        const secondList = await guiRead(second, "project.list", () => second.goto(publicOrigin));
+        fromPage(secondList);
+        expect(secondList.body).toEqual(noProjects);
+        await onProjects(second);
+        expect(await inheritedEntry(second)).toEqual({ present: false, sessionId: null });
+        const own = (await freshOpen(sent.slice(mark), second)).binding;
+        expect(own.sessionId).not.toBe(first.sessionId);
+        expect(own.digest).not.toBe(first.digest);
+        expect(secondList.session).toEqual(own);
+        presentsOnly(sent.slice(mark), second, own);
+        await pwExpect.poll(() => tabStorage(second, maintainerId)).toEqual(storesOnly(own));
+        expect(await operation(second, "session.describe")).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: maintainerId } } });
+        expect(secondRuntime).toEqual([]);
+        others = [own];
+      } finally {
+        await second.close();
+      }
+
+      // A tab opened from this one starts with a copy of its storage. The copy never presents the inherited secret, not
+      // even to close it, opens its own binding and keeps only that one; the original tab's binding stays live.
+      mark = sent.length;
+      const [copy] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(window.location.href, "_blank"); })]);
+      const copyRuntime = recordRuntimeRequests(copy);
+      try {
+        await onProjects(copy);
+        await pwExpect.poll(() => sent.slice(mark).some(entry => entry.page === copy && entry.path === LIST), "the copy listed the projects").toBe(true);
+        expect(await inheritedEntry(copy)).toEqual({ present: true, sessionId: first.sessionId });
+        const own = (await freshOpen(sent.slice(mark), copy)).binding;
+        expect([first, ...others].map(binding => binding.sessionId)).not.toContain(own.sessionId);
+        expect([first, ...others].map(binding => binding.digest)).not.toContain(own.digest);
+        presentsOnly(sent.slice(mark), copy, own);
+        await pwExpect.poll(() => tabStorage(copy, maintainerId)).toEqual(storesOnly(own));
+        expect(copyRuntime).toEqual([]);
+        expect(await tabStorage(page, maintainerId)).toEqual(storesOnly(first));
+        mark = sent.length;
+        const again = await guiRead(page, "project.list", () => page.getByRole("button", { name: "Refresh", exact: true }).click());
+        fromPage(again);
+        expect(again.body).toEqual(noProjects);
+        expect(again.session).toEqual(first);
+        expect(lifecycleOf(sent.slice(mark), page).map(entry => entry.path)).toEqual([]);
+      } finally {
+        await copy.close();
+      }
 
       // Claim, test and release rights still come from the deferred routes' own authority (D3-4, D3-7): the legacy
       // operator membership, through the same cookie, on the actual worktree and preset the controller discovers.
@@ -545,12 +838,30 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(seen.every(path => path === "/api/runtime/mutate" || path === "/api/runtime/tests")).toBe(true);
       await seesNoProject(page, maintainerId);
 
+      // Sign-out discards the tab's binding before its one best-effort close, which presents exactly that binding with
+      // `{}` ahead of the sign-out request. Afterwards the tab stores nothing and the held secret reads nothing.
+      expect(await holdStoredSecret(page)).toBe(true);
+      mark = sent.length;
       await signOut(page);
+      await pwExpect.poll(() => sent.slice(mark).filter(entry => entry.page === page && entry.path === CLOSE).map(entry => [entry.session, entry.body]))
+        .toEqual([[first, "{}"]]);
+      const leaving = sent.slice(mark).filter(entry => entry.page === page).map(entry => entry.path);
+      expect(leaving.indexOf(CLOSE), "the close precedes the sign-out request").toBeLessThan(leaving.indexOf("/api/auth/sign-out"));
+      expect(lifecycleOf(sent.slice(mark), page).map(entry => entry.path)).toEqual([CLOSE]);
+      expect(await tabStorage(page, maintainerId)).toEqual(STORES_NOTHING);
+      expect(await presentHeld(page, "project.list", { limit: 100 })).toMatchObject({ status: 401, category: "unauthenticated" });
+      await dropHeldSecret(page);
       await signedOut(page);
+      mark = sent.length;
       await page.reload();
       await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
+      // The reloaded anonymous tab inherited nothing to resume, and opens or renews nothing.
+      expect(await inheritedEntry(page)).toEqual({ present: false, sessionId: null });
+      expect(lifecycleOf(sent.slice(mark), page).map(entry => entry.path)).toEqual([]);
+      expect(await tabStorage(page, maintainerId)).toEqual(STORES_NOTHING);
     } finally {
-      await page.close();
+      // Closing the context also closes any tab of it a failure left open.
+      await context.close();
     }
   }, 120_000);
 
@@ -567,7 +878,11 @@ describe("account GUI against the real controller over HTTPS", () => {
       const before = await guiRead(page, "project.list", () => signIn(page, readerEmail, readerPassword));
       fromPage(before);
       expect(before.body).toEqual({ items: [], nextCursor: null });
+      // The list presented the tab's binding, which the tab stores alone.
+      const binding = before.session as Binding;
+      expect(binding).toEqual({ sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
       await onProjects(page);
+      await pwExpect.poll(() => tabStorage(page, readerId)).toEqual(storesOnly(binding));
       await pwExpect(heading()).toHaveCount(0);
       await seesNoProject(page, readerId);
 
@@ -580,6 +895,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       // The reloaded dashboard lists the project and reads its status through the same cookie.
       const [listed, shown] = await guiReads(page, ["project.list", "project.status"], () => page.reload());
       fromPage(listed!); fromPage(shown!);
+      // The reloaded tab continues its binding on the list and on the project's status.
+      expect([listed!.session, shown!.session]).toEqual([binding, binding]);
       const registration = { registrationId, name: "project-a", port, phase: "stopped", claim: "none" };
       expect(listed!.body).toMatchObject({ nextCursor: null, items: [{ projectId: runtimeProjectId, name: runtimeProjectName, status: "active", registrationsTruncated: false, registrations: [registration] }] });
       expect((listed!.body as { items: unknown[] }).items).toHaveLength(1);
@@ -605,6 +922,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // The dashboard discovers the actual worktrees of the registration on request.
       const discovered = await guiRead(page, "project.worktrees", () => page.getByRole("button", { name: "Load worktrees" }).click());
       fromPage(discovered);
+      expect(discovered.session).toEqual(binding);
       expect(discovered.body).toMatchObject({ projectId: runtimeProjectId, registrationsTruncated: false, registrations: [{ registrationId, discovery: "complete", worktreesTruncated: false }] });
       const paths = (discovered.body as { registrations: Array<{ worktrees: Array<{ path: string }> }> }).registrations[0]!.worktrees.map(tree => tree.path);
       expect([...paths].sort()).toEqual([main, alternate].sort());
@@ -626,6 +944,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       // refresh), the dashboard's next list is empty and it drops the project and the worktrees it showed.
       const refreshed = await guiRead(page, "project.list", () => page.getByRole("button", { name: "Refresh", exact: true }).click());
       fromPage(refreshed);
+      // A role revocation is not a coordination refusal: the same binding reads the empty list.
+      expect(refreshed.session).toEqual(binding);
       expect(refreshed.body).toEqual({ items: [], nextCursor: null });
       await pwExpect(heading()).toHaveCount(0);
       await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toHaveCount(0);

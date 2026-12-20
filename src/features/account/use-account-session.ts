@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BrowserSession } from "@/shared/contracts/authentication";
+import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
 import { AccountApiError, getSession, signOut as signOutRequest } from "./account-client";
 
 export type AccountSession = Extract<BrowserSession, { authenticated: true }>;
 export type AccountSessionState =
   | { phase: "loading" }
   | { phase: "anonymous" }
-  | { phase: "authenticated"; session: AccountSession; generation: number }
+  /** `coordination` is the tab's coordination session for this account, begun once the cookie was proved. */
+  | { phase: "authenticated"; session: AccountSession; generation: number; coordination: TabCoordination }
   | { phase: "signingOut" }
   | { phase: "signOutUnconfirmed"; generation: number }
   /** The session probe itself failed; nothing is known, so neither account data nor a sign-in form renders. */
@@ -86,12 +88,19 @@ async function requestConfirmedSignOut(signal?: AbortSignal): Promise<boolean> {
  * hidden instead of faking an anonymous state. A failed session probe is
  * not an answer either: it never renders a sign-in form that would imply
  * the browser holds no session.
+ *
+ * The tab's coordination session is begun only after `get-session` proved the
+ * account and is kept with that authenticated state, so each session
+ * generation presents its own. It ends on a fresh sign-in, a sign-out (which
+ * also starts a bounded close before the sign-out request), a lost session and
+ * an anonymous answer; never on a reload, a failed probe or an unmount.
  */
 export function useAccountSession() {
   const [state, setState] = useState<AccountSessionState>({ phase: "loading" });
   const generation = useRef(0);
 
   const probe = useCallback(async (signal?: AbortSignal) => {
+    const started = generation.current;
     try {
       // getSession throws on anything but the contract DTO, so a malformed 200 never clears the marker.
       const session = await getSession(signal);
@@ -99,11 +108,14 @@ export function useAccountSession() {
       if (!session.authenticated) {
         // The literal {authenticated:false} proves there is nothing left to sign out; any marker is resolved.
         writeSignOutMarker(false);
+        // No account session remains, so no coordination session of this tab can be continued.
+        endTabCoordination();
         setState({ phase: "anonymous" });
         return;
       }
       if (readSignOutMarker()) {
         // A previous sign-out was never confirmed; finish it before showing anything.
+        endTabCoordination({ close: true });
         setState({ phase: "signingOut" });
         const confirmed = await requestConfirmedSignOut(signal);
         if (signal?.aborted) return;
@@ -116,8 +128,11 @@ export function useAccountSession() {
         }
         return;
       }
+      // A sign-out or a loss that overtook this probe decided the state; it must not begin a binding for it.
+      if (generation.current !== started) return;
+      const coordination = beginTabCoordination("account", session.principal.id);
       generation.current += 1;
-      setState({ phase: "authenticated", session, generation: generation.current });
+      setState({ phase: "authenticated", session, generation: generation.current, coordination });
     } catch {
       if (signal?.aborted) return;
       if (readSignOutMarker()) {
@@ -145,6 +160,8 @@ export function useAccountSession() {
    */
   const established = useCallback(() => {
     writeSignOutMarker(false);
+    // A new sign-in never continues the coordination session of an earlier one.
+    endTabCoordination();
     return probe();
   }, [probe]);
   /**
@@ -156,6 +173,7 @@ export function useAccountSession() {
   const lost = useCallback((ofGeneration: number) => {
     if (ofGeneration !== generation.current) return false;
     writeSignOutMarker(false);
+    endTabCoordination();
     generation.current += 1;
     setState({ phase: "anonymous" });
     return true;
@@ -166,6 +184,9 @@ export function useAccountSession() {
    * failure the honest unconfirmed state replaces any fake anonymous view.
    */
   const end = useCallback(async () => {
+    // The local coordination session is discarded first; its bounded close starts now, with the cookie still valid,
+    // and never delays the sign-out request.
+    endTabCoordination({ close: true });
     generation.current += 1;
     const current = generation.current;
     writeSignOutMarker(true);

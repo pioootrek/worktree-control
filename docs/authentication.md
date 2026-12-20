@@ -65,6 +65,45 @@ mid-write, a consumer may receive truncated JSON on stdout; the command exits 1
 with the sanitized error on usable stderr.
 See the [error mapping](authorization-contract.md#mounted-cli-boundary-d1a-8b).
 
+## Keep an operator session (integration branch)
+
+Use the running controller's private unix socket for a sequence of project
+reads. In this example the project list establishes first use.
+
+```bash
+worktree-control session open --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control session renew --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control session close --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+```
+
+Open saves the secret in `operator-session.json` in the private state
+directory, with permissions `0600`. Keep that file private. The controller
+checks the installation, active mode and policy generation on each bound
+request. Close removes the matching file after confirmation. The three
+lifecycle commands require an online controller. Offline project reads
+ignore this file, and `session describe` works independently of it.
+
+Use a session within two minutes of opening it. Renewal alone cannot
+extend this first deadline. After first use the idle window is one hour,
+subject to an eight-hour lifetime from open. A replacement session has a
+new identity and cannot inherit another session's claims.
+
+After an interrupted command, first check that no command is changing
+the file. A leftover empty `.operator-session.lock` directory in the state
+directory can then be removed. Leave the controller lock alone. A crash
+during publication can leave a second name for the same file. Check
+ownership and inode before removing the matching `.operator-session-*.tmp`
+alias. The CLI refuses files with extra links, unsafe permissions or a
+malformed record. Never print the file contents to diagnose a refusal.
+
+An expired session or a change of installation can also leave a valid
+file that the controller refuses. Check the selected state directory and
+the running installation first. If you have confirmed the session is
+obsolete and no command is using the file, remove only the obsolete
+`operator-session.json` and run `session open` again. Removing a local file
+does not close a live session on a controller.
+
 ## Describe authority through each listener (integration branch)
 
 These requests use an existing synthetic installation. Set `WTC_API` and
@@ -186,10 +225,33 @@ are verified by installed `operations-worker-${mode}`.
 > token in every mode. See the [changelog](../CHANGELOG.md) and
 > [owner decision 4(b)](authorization-contract.md#mounted-worker-boundary).
 
-MCP uses a separate port and the exact `/mcp/operations` path. Each POST is
-stateless and authenticates independently. No session ID is needed. This exchange
-is executed verbatim as JSON messages by `describe-rpc-${mode}` in the installed
-RBAC script, as well as through the installed SDK client:
+MCP uses a separate port and the exact `/mcp/operations` path. Each POST
+authenticates independently. A successful initialize returns a secret
+`Mcp-Session-Id` header. Let the SDK send it with subsequent requests and
+use DELETE on the same endpoint to close the session. Keep the header out
+of debug logs. A disconnect alone leaves the session open.
+
+Use a tool or read a project resource within two minutes. Listing tools,
+listing resources and sending pings leave that first deadline unchanged.
+After first use, a qualifying request or a bound ping can extend the
+deadline to one hour from now, up to eight hours from initialization.
+After expiry, initialize again. If a write lost its reply, check the
+outcome before deciding whether to submit another write.
+
+The two MCP endpoints share 64 places, with up to 32 per account in
+account mode. In token and open modes, all callers share one installation
+allowance of 32. Initialization also has a burst limit of eight per owner
+and sixteen overall. The controller restores one attempt every ten seconds
+per owner and one every five seconds overall. Follow `Retry-After` on
+refusal. A closed or revoked session can still occupy a place while its
+last request finishes. The [diagnostic list](mcp-diagnostics.md) covers
+only the older endpoint.
+
+The following raw requests demonstrate that listing tools and describing
+authority also work without presenting the handle. They discard the
+initialize header, so the unused session expires after two minutes.
+The installed RBAC script exercises these messages in `describe-rpc-${mode}`
+and also uses the SDK client.
 
 ```bash
 curl --fail-with-body "$WTC_MCP/mcp/operations" \
@@ -388,7 +450,7 @@ Claims, test runs, capacity and the test queue still use the original
 `/mcp` session. Its `projectId` argument for a managed server takes the
 **registration ID**. Check the selected registration in the project response.
 For a registration without a parent, an authorized `list_test_presets` call
-can identify exact worktree paths. A stateless project read cannot renew
+can identify exact worktree paths. A project read on `/mcp/operations` cannot renew
 or prove ownership of a claim. Use `renew_project_claim` on the session
 that acquired it.
 
@@ -415,6 +477,36 @@ per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
 
+The dashboard opens a coordination session for the tab when it first
+requests the project list. It sends the handle in `Coordination-Session`
+on the list, status and worktree requests. The handle is a secret and
+works only alongside the original login or open-mode identity. Reloading
+can continue a session if the tab can establish exclusive use. A second
+tab starts its own session. The dashboard keeps the secret in tab storage
+only while holding an exclusive Web Lock. If either facility is unavailable,
+the session lives in memory and a reload opens a new one. Signing out
+discards the local session and attempts to close it on the controller.
+
+If the controller explicitly refuses an expired or stale coordination
+handle, the dashboard can replace it and restart a safe read once. A
+paginated list starts again at the first page. This recovery keeps the
+login and never repeats a write. If the controller has no room for an
+initial session, the installation dashboard can still read projects in
+token and open modes. After losing a binding, the tab needs a new one
+to continue. Account dashboards always require a binding because another
+tab can change the login cookie during a read.
+
+If the replacement binding also fails, the installation dashboard hides
+the projects and reports that they are unavailable. The account dashboard
+marks any previously loaded list as stale. Both keep you signed in.
+After a capacity refusal the tab waits 30 seconds before trying to open
+another session. Refresh the project list once a place is available.
+
+Closing a tab can leave a session in use until its
+deadline. An unused session expires after two minutes. Once used, it
+expires after an hour of inactivity or eight hours from opening,
+whichever comes first.
+
 The installation dashboard accepts an installation token in token mode
 and starts without one in open mode. A legacy pairing link cannot open
 this dashboard. On an installation still in `legacy` mode, the local
@@ -424,7 +516,7 @@ using the new reads. If the controller explicitly reports
 starts a new session without credentials.
 
 When the dashboard refreshes the project list and the server snapshots
-together, a 401 from either request ends the session and clears the stored
+together, a credential refusal (401) from either request ends the session and clears the stored
 installation token without waiting for the other request. A late reply
 cannot refresh the next session. If you started an action before losing
 access, check its outcome after signing in again. The controller may

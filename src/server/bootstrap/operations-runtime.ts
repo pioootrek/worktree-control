@@ -5,19 +5,58 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
-  sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, mintOfflineContext, publicError, resolveAcceptance,
-  type AccountProviderPort, type AuthenticationContext, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
+  sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
+  resolveAcceptance,
+  type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
+  type CoordinationRow, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
   type ProviderDecisionPhase, type RegistrationPlacementReader, type WorktreeGit,
 } from "../modules/operations";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
+import { CoordinationBudget } from "./coordination-budget";
+import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
 import type { OperationRetention } from "./operation-retention";
 
 type ServedListener = Exclude<ListenerKind, "offline">;
-type MintResult = { readonly ok: true; readonly context: AuthenticationContext } | { readonly ok: false; readonly error: PublicOperationError };
+/** One presented request's ticket in the shared coordination budget. */
+type CoordinationTicket = ReturnType<CoordinationBudget["request"]>;
+
+/**
+ * The coordination lease of one presented request (D1c-2), present on a
+ * successful mint exactly when a presentation was supplied. It holds the
+ * request's budget ticket until the transport calls `release` after the
+ * request's real settlement (the response finished and every started handler
+ * settled); `release` is idempotent and never throws.
+ *
+ * `sessionId` and `generation` name the presented row (`null` for `open`,
+ * whose row the operation creates). `operatorBinding` is the unix operator's
+ * `Coordination-Operator` value under the admitted policy (`null` on every
+ * other listener); on a fresh open the transport returns it beside the secret.
+ *
+ * `activity` records one qualifying use (an accepted tool call or resource
+ * read, at its start and at its settlement) on an `active` lease: a fresh core
+ * admission revalidates the context with the existing credential, listener
+ * and controller checks and the exact stored row, then records the use of
+ * that row at the runtime clock. It rejects with an `OperationError` when the
+ * context no longer authenticates, the row is not live (it is never revived),
+ * the lease was released, or admission refuses. On an `open` or `close` lease
+ * it resolves without any read or write. The transport must not call it for
+ * `coordination.renew` or `coordination.close`: renewal is no qualifying use.
+ */
+export interface CoordinationLease {
+  readonly sessionId: string | null;
+  readonly generation: number | null;
+  readonly operatorBinding: string | null;
+  activity(signal?: AbortSignal): Promise<void>;
+  release(): void;
+}
+
+export type MintResult =
+  | { readonly ok: true; readonly context: AuthenticationContext; readonly coordination?: CoordinationLease }
+  | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number };
 
 export interface OperationsRuntimeOptions {
   store: SqliteStateStore;
@@ -72,6 +111,22 @@ function holds(call: () => unknown): boolean {
   return false;
 }
 const refused = (reason: string): MintResult => Object.freeze({ ok: false, error: publicError(new OperationError("unauthenticated", reason)) });
+
+/** The purpose a context of each presentation kind is revalidated with at mint: `active` serves ordinary work and renewal alike. */
+const MINT_PURPOSE: Readonly<Record<CoordinationKind, CoordinationPurpose | undefined>> = Object.freeze({ open: "open", active: undefined, close: "close" });
+const accountOf = (actor: Actor): string | null => actor.kind === "human" || actor.kind === "agent" ? actor.accountId : null;
+
+/** A failure of `activity`: an `OperationError` in every case. */
+function activityFailure(error: unknown, signal: AbortSignal | undefined): OperationError {
+  if (admissionFailureOf(error)) {
+    return signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" }) : classify(error, null);
+  }
+  if (error instanceof OperationError) return error;
+  // The store's refusal of a row that is no longer exactly live (closed, expired, changed or a reversed clock). Matched by
+  // name: bootstrap does not import the session store's module.
+  if (error instanceof Error && error.name === "CoordinationSessionConflict") return new OperationError("unauthenticated", "coordination_session_not_live");
+  return new OperationError("internal", "coordination_activity_failed");
+}
 
 function mintFailure(error: unknown, admissionOptions: DatabaseAdmissionOptions): MintResult {
   // Match the runner: an aborted admission is cancellation, not contention.
@@ -220,6 +275,12 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(roles.revoke);
   registry.register(roles.adminGrant);
   registry.register(roles.adminRevoke);
+  // Coordination sessions (D1c-2): the three trusted definitions; the registry's sealed copies keep their trust. Each
+  // phase reads its store from the presented context's facts, so they take no ports here. Worker and offline are excluded.
+  const coordination = createCoordinationOperations();
+  registry.register(coordination.open);
+  registry.register(coordination.renew);
+  registry.register(coordination.close);
   const registryView = Object.freeze({
     get: registry.get.bind(registry),
     ids: registry.ids.bind(registry),
@@ -237,17 +298,261 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     stagedCapacity: CONTROLLER_OPERATION_SESSION_POLICY.stagedCapacity,
     stagedTtlMs: CONTROLLER_OPERATION_SESSION_POLICY.stagedTtlMs,
   });
+  const agentVerifier = new AgentTokenVerifier({ reader: store.machineCredentialReader(), now });
   const verifier = new CompositeCredentialVerifier({
     installation: new InstallationVerifier({ mode, reader: store }),
-    agent: new AgentTokenVerifier({ reader: store.machineCredentialReader(), now }),
+    agent: agentVerifier,
     providerSession: sessions,
   });
   const boundaries: Partial<Record<ServedListener, ListenerBoundary>> = {};
+  /** Each served listener's live check, shared by its boundary and by every presented request's own boundary. */
+  const listenerOpen: Partial<Record<ServedListener, () => boolean>> = {};
   for (const listener of ["api", "mcp", "worker", "unix"] as const) {
     const open = options.listeners[listener];
-    if (open) boundaries[listener] = createListenerBoundary({ mode, listener, verifier, open: () => controllerEligible() && holds(open) });
+    if (!open) continue;
+    const serving = () => controllerEligible() && holds(open);
+    listenerOpen[listener] = serving;
+    boundaries[listener] = createListenerBoundary({ mode, listener, verifier, open: serving });
   }
   Object.freeze(boundaries);
+  Object.freeze(listenerOpen);
+  /**
+   * The one coordination budget of this online runtime (D1c-2), shared by the
+   * new presented sessions and the legacy MCP sessions. Taken on the first
+   * presented request or legacy call, never at composition: an offline
+   * runtime, a legacy-free boot and a fake store touch no session storage.
+   * Its revocation callbacks read persisted credentials inside the caller's
+   * admission and free a slot only for a proven permanent revocation.
+   */
+  let budget: CoordinationBudget | undefined;
+  const coordinationBudget = (): CoordinationBudget => {
+    if (budget) return budget;
+    const revocation = createCoordinationRevocation({
+      credentials: () => store.machineCredentialReader(),
+      agent: agentVerifier,
+      provider: provider === null ? null : { providerId: provider.providerId, reader: provider.reader },
+      providerEligible: admittedProviderSessionEligible,
+      now,
+    });
+    budget = new CoordinationBudget(store.coordinationSessions(), now,
+      (row: CoordinationRow) => revocation.revoked(row),
+      (principalId: string, credentialId: string) => revocation.legacyRevoked(principalId, credentialId));
+    return budget;
+  };
+  /**
+   * The checks every mint makes before its boundary, in this order: the
+   * controller gate, a served listener, the accepted credential combination,
+   * provider eligibility for a provider session (busy or unavailable throw),
+   * and a readable clock. A refusal, or `null` to continue.
+   */
+  const preflight = (listener: ServedListener, presented: PresentedCredentials): MintResult | null => {
+    if (!controllerEligible()) return refused("listener_closed");
+    if (!boundaries[listener]) return refused("listener_closed");
+    const acceptance = resolveAcceptance(mode, listener, presented);
+    if (!acceptance.accepted) return refused(acceptance.reason);
+    if (acceptance.path === "provider_session") {
+      const checked = providerSessionEligibility();
+      if (checked === "busy") throw new OperationError("busy", "admission_refused");
+      if (checked === "ineligible") throw new OperationError("unavailable", "provider_session_unavailable", { retry: "retry" });
+    }
+    const at: unknown = now();
+    if (typeof at !== "number" || !Number.isFinite(at)) {
+      Promise.resolve(at).catch(() => undefined);
+      return refused("invalid_credential");
+    }
+    return null;
+  };
+  /**
+   * The presented credentials with the trusted provider handle: a session the
+   * provider resolved outside admission is staged for exactly one `verify`; a
+   * wire string is never accepted as a staged handle. `null` when staging refuses.
+   */
+  const stagedCredentials = (presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null): PresentedCredentials | null => {
+    if (presented.providerSession && sessions && resolvedSession) {
+      const handle = sessions.stage(resolvedSession);
+      if (!handle) return null;
+      return { ...presented, providerSession: { secret: handle } };
+    }
+    if (presented.providerSession) return { ...presented, providerSession: { secret: "" } };
+    return presented;
+  };
+  /**
+   * One qualifying use of an `active` context's exact stored row, inside the
+   * caller's admitted phase: an ordinary revalidation (credential, listener,
+   * controller, the live policy and the row against the mint baseline, which
+   * also removes an observed expiry), then `use` of that phase's row at the
+   * runtime clock through the context's own store port.
+   */
+  const recordActivity = (context: AuthenticationContext): void => {
+    const { authority } = currentAuthorityWithCredential(context, undefined);
+    const facts = coordinationFacts(authority);
+    const session = authority.coordinationSession, row = facts.row;
+    if (facts.kind !== "active" || !session || !row || session.id !== row.id || session.generation !== row.generation) {
+      throw new OperationError("unauthenticated", "coordination_session_changed");
+    }
+    const at: unknown = now();
+    if (!Number.isSafeInteger(at) || (at as number) < 0) {
+      Promise.resolve(at).catch(() => undefined);
+      throw new OperationError("unauthenticated", "coordination_unavailable");
+    }
+    const notLive = () => new OperationError("unauthenticated", "coordination_session_not_live");
+    // This sample may differ from the phase's own. A reversed clock writes nothing; a sample at or past the expiry
+    // of the row that phase matched removes exactly that row before the refusal, as every D1c-1 phase does.
+    const latest = Math.max(row.createdAt, row.firstUsedAt ?? 0, row.lastActivityAt ?? 0, row.closedAt ?? 0);
+    if ((at as number) < latest || row.closedAt !== null) throw notLive();
+    if ((at as number) >= row.expiresAt) {
+      let cleanup: unknown;
+      try { cleanup = facts.store.expire({ ...row }, at as number); } catch { throw new OperationError("unauthenticated", "coordination_unavailable"); }
+      if (cleanup !== undefined) {
+        Promise.resolve(cleanup).catch(() => undefined);
+        throw new OperationError("unauthenticated", "coordination_unavailable");
+      }
+      throw notLive();
+    }
+    const used: unknown = facts.store.use({ ...row }, at as number);
+    if (typeof used === "object" && used !== null && typeof (used as { then?: unknown }).then === "function") {
+      Promise.resolve(used).catch(() => undefined);
+      throw new OperationError("internal", "coordination_write_not_synchronous");
+    }
+  };
+  /** The lease handed to the transport with a presented context; owns `ticket` from here on. */
+  const leaseOf = (ticket: CoordinationTicket, context: AuthenticationContext, kind: CoordinationKind, row: Readonly<CoordinationRow> | null,
+    binding: string | null): CoordinationLease => {
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      try { ticket.release(); } catch {
+        try { logs.controller("operations.coordination_release_failed", {}); } catch { /* Diagnostics never change the outcome. */ }
+      }
+    };
+    const activity = async (signal?: AbortSignal): Promise<void> => {
+      // Opening and closing are no qualifying use: nothing is read or written.
+      if (kind !== "active") return;
+      if (released) throw new OperationError("unauthenticated", "coordination_lease_released");
+      try {
+        await store.admission.run(() => recordActivity(context), signal === undefined ? {} : { signal });
+      } catch (error) {
+        throw activityFailure(error, signal);
+      }
+    };
+    return Object.freeze({ sessionId: row ? row.id : null, generation: row ? row.generation : null, operatorBinding: binding, activity, release });
+  };
+  /**
+   * The refusal of an MCP presentation that fails the coordination grammar
+   * (D1c-2). The ordinary credential decides first, so a missing, malformed,
+   * revoked or wrong bearer keeps its own authentication answer (HTTP 401)
+   * and only an authenticated caller learns of the presentation. Inside one
+   * core admission: the unbound preflight, the staged credentials, and the
+   * credential-only listener boundary's mint and revalidation. The context
+   * that boundary mints is discarded. Then always the presentation refusal:
+   * no budget ticket, no coordination row read or written, no lease.
+   */
+  const refusedMcpPresentation = async (presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null,
+    admissionOptions: DatabaseAdmissionOptions): Promise<MintResult> => {
+    try {
+      return await store.admission.run((): MintResult => {
+        const failed = preflight("mcp", presented);
+        if (failed) return failed;
+        const credentials = stagedCredentials(presented, resolvedSession);
+        if (!credentials) return refused("invalid_credential");
+        boundaries.mcp!.mint(credentials).revalidate();
+        return refused("invalid_coordination_presentation");
+      }, admissionOptions);
+    } catch (error) {
+      return mintFailure(error, admissionOptions);
+    }
+  };
+  /** Releases a ticket that no lease took over. Never throws. */
+  const discard = (ticket: CoordinationTicket): void => {
+    try { ticket.release(); } catch {
+      try { logs.controller("operations.coordination_release_failed", {}); } catch { /* Diagnostics never change the outcome. */ }
+    }
+  };
+  /**
+   * A mint with a coordination presentation (D1c-2). One budget ticket per
+   * request; one fresh boundary over the ticket's store port. Inside one core
+   * admission: the same preflight as an unbound mint; on unix the exact
+   * operator binding under the admitted policy (required for `active` and
+   * `close`, refused on `open`), and no operator binding on any other
+   * listener, all before the boundary may clean up a presented row; the
+   * staged credentials; the boundary's mint; a revalidation with exactly the
+   * presentation's purpose and its coordination facts; the ticket's pin of an
+   * `active` row; and, for an MCP `open` alone, the ticket's initialize
+   * decision of the authenticated owner. A refusal releases the ticket; a
+   * success hands it to the lease until the transport releases it.
+   */
+  const mintPresented = async (listener: ServedListener, presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null,
+    admissionOptions: DatabaseAdmissionOptions, presentation: CoordinationPresentation, supplied: unknown): Promise<MintResult> => {
+    // A worker never carries a session; an offline context never reaches this method.
+    if (listener === "worker") return refused("coordination_listener_excluded");
+    // The boundary's own grammar, before anything is staged: a presentation it would refuse before `verify` leaves no handle.
+    // MCP answers a coordination refusal as a JSON-RPC error over HTTP 200, so there the credential is checked first.
+    const kind = presentationKind(presentation, presented);
+    if (kind === undefined) {
+      return listener === "mcp" ? refusedMcpPresentation(presented, resolvedSession, admissionOptions) : refused("invalid_coordination_presentation");
+    }
+    if (supplied !== undefined && (typeof supplied !== "string" || supplied.length === 0 || supplied.length > OPERATOR_BINDING_LIMIT)) {
+      return refused("invalid_coordination_operator");
+    }
+    let ticket: CoordinationTicket;
+    try {
+      ticket = coordinationBudget().request();
+    } catch {
+      return refused("coordination_unavailable");
+    }
+    let outcome: MintResult | undefined;
+    try {
+      outcome = await store.admission.run((): MintResult => {
+        const failed = preflight(listener, presented);
+        if (failed) return failed;
+        const port = ticket.store;
+        let binding: string | null = null;
+        if (listener === "unix") {
+          try {
+            binding = operatorBindingOf(port.policy(), mode);
+          } catch {
+            return refused("coordination_unavailable");
+          }
+          if (kind === "open" ? supplied !== undefined : supplied !== binding) {
+            return refused(kind === "open" ? "unexpected_coordination_operator" : "coordination_operator_mismatch");
+          }
+        } else if (supplied !== undefined) {
+          return refused("unexpected_coordination_operator");
+        }
+        const credentials = stagedCredentials(presented, resolvedSession);
+        if (!credentials) return refused("invalid_credential");
+        const boundary = createListenerBoundary({ mode, listener, verifier, open: listenerOpen[listener]!, coordination: { store: port, now } });
+        const context = boundary.mint(credentials, presentation);
+        // Never context.revalidate(): an open or close context fits only its own purpose.
+        const { authority } = currentAuthorityWithCredential(context, MINT_PURPOSE[kind]);
+        const facts = coordinationFacts(authority);
+        if (facts.kind !== kind) return refused("coordination_purpose_mismatch");
+        const row = facts.row;
+        if (kind !== "open" && row === null) return refused("coordination_session_changed");
+        if (kind === "active") {
+          const session = authority.coordinationSession;
+          if (!session || session.id !== row!.id || session.generation !== row!.generation) return refused("coordination_session_changed");
+          ticket.pin({ ...row! });
+        }
+        // A close of a still-open row keeps that row counted until the close's response settles; a retained receipt is already closed.
+        if (kind === "close" && row!.closedAt === null) ticket.pin({ ...row! });
+        if (listener === "mcp" && kind === "open") {
+          const denial = initializeRefusal(ticket.initialize(accountOf(authority.actor)));
+          if (denial) {
+            return Object.freeze(denial.retryAfterSeconds === undefined ? { ok: false as const, error: publicError(denial.error) }
+              : { ok: false as const, error: publicError(denial.error), retryAfterSeconds: denial.retryAfterSeconds });
+          }
+        }
+        return Object.freeze({ ok: true as const, context, coordination: leaseOf(ticket, context, kind, row, binding) });
+      }, admissionOptions);
+    } catch (error) {
+      outcome = mintFailure(error, admissionOptions);
+    } finally {
+      if (!outcome?.ok) discard(ticket);
+    }
+    return outcome ?? refused("coordination_unavailable");
+  };
   return Object.freeze({ supported: true as const, runtime, runner, registry: registryView, boundaries,
     /** Controller maintenance/shutdown gate for every request's read-release.
      * Human contexts also enforce provider eligibility through revalidation.
@@ -278,36 +583,25 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     /** Provider resolution was awaited outside admission. Preserve raw credential
      * multiplicity in presented, including a cookie whose resolution failed.
      * resolvedSession is trusted server evidence, never request JSON.
+     *
+     * Without `presentation` the mint is unchanged and carries no lease; an
+     * operator binding without a presentation is refused. With one (D1c-2),
+     * see `CoordinationLease`: the success carries `coordination`, and a
+     * refused MCP initialize may carry bounded `retryAfterSeconds`. The unix
+     * listener requires `operatorBinding` on `active` and `close`
+     * presentations and refuses it on `open`; every other listener refuses it.
      */
     async mint(listener: ServedListener, presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null,
-      admissionOptions: DatabaseAdmissionOptions): Promise<MintResult> {
+      admissionOptions: DatabaseAdmissionOptions, presentation?: CoordinationPresentation, operatorBinding?: string): Promise<MintResult> {
+      if (presentation !== undefined) return mintPresented(listener, presented, resolvedSession, admissionOptions, presentation, operatorBinding);
+      if (operatorBinding !== undefined) return refused("unexpected_coordination_operator");
       try {
         return await store.admission.run((): MintResult => {
-          if (!controllerEligible()) return refused("listener_closed");
-          const boundary = boundaries[listener];
-          if (!boundary) return refused("listener_closed");
-          const acceptance = resolveAcceptance(mode, listener, presented);
-          if (!acceptance.accepted) return refused(acceptance.reason);
-          if (acceptance.path === "provider_session") {
-            const checked = providerSessionEligibility();
-            if (checked === "busy") throw new OperationError("busy", "admission_refused");
-            if (checked === "ineligible") throw new OperationError("unavailable", "provider_session_unavailable", { retry: "retry" });
-          }
-          const at: unknown = now();
-          if (typeof at !== "number" || !Number.isFinite(at)) {
-            Promise.resolve(at).catch(() => undefined);
-            return refused("invalid_credential");
-          }
-          let credentials = presented;
-          if (presented.providerSession && sessions && resolvedSession) {
-            const handle = sessions.stage(resolvedSession);
-            if (!handle) return refused("invalid_credential");
-            credentials = { ...presented, providerSession: { secret: handle } };
-          } else if (presented.providerSession) {
-            // A wire string is never accepted as a staged provider handle.
-            credentials = { ...presented, providerSession: { secret: "" } };
-          }
-          const context = boundary.mint(credentials);
+          const failed = preflight(listener, presented);
+          if (failed) return failed;
+          const credentials = stagedCredentials(presented, resolvedSession);
+          if (!credentials) return refused("invalid_credential");
+          const context = boundaries[listener]!.mint(credentials);
           // Ordinary boundaries check open on revalidation, not on bearer mint.
           context.revalidate();
           return Object.freeze({ ok: true, context });
@@ -315,6 +609,18 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       } catch (error) {
         return mintFailure(error, admissionOptions);
       }
+    },
+    /**
+     * The legacy MCP transport's account in the shared coordination budget
+     * (D1c-2): a synchronous forwarder to the budget's `legacy`, called inside
+     * core admission. `accountId` is the owner whose allowance the session
+     * uses; `principalId` is the verified machine principal whose credential
+     * is checked for revocation (the account when omitted, `null` without a
+     * machine credential). `onRevoked` runs when the budget finds that legacy
+     * session's credential permanently revoked.
+     */
+    legacyCoordination(accountId: string | null, credentialId: string, onRevoked: () => void, principalId?: string | null) {
+      return coordinationBudget().legacy(accountId, credentialId, onRevoked, principalId);
     },
   });
 }

@@ -4,14 +4,14 @@ import { acceptanceError, failureReport } from "./package-rbac-report.mjs";
 import { existsSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { request as httpsRequest } from "node:https";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { installProductionPrefix, installedSqlite, productionInstallEnvironment } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
@@ -291,6 +291,62 @@ let controllerTokenLeak = false;
 /** D3-1d: whether any controller's output, scanned chunk by chunk, ever held a fixture password (see passwordNeedles). */
 let controllerPasswordLeak = false;
 /**
+ * D1c-2: every coordination secret the fixture received (the unix operator file, an MCP `Mcp-Session-Id` handle) and
+ * its 64-hex part. None may reach CLI output, the controller's output, the database or its WAL, a retained record, an
+ * audit row or the report; no assertion message names one.
+ */
+const coordinationNeedles = new Set();
+let controllerCoordinationLeak = false;
+/** D1c-2 evidence: fixed labels, outcomes and reasons only, never a secret or a session ID. */
+const coordinationEvidence = { unix: [], mcp: [], leaks: [] };
+/** The issued secret form `wcs_<session ID>_<64 hex>`; the session ID is the first group. */
+const COORDINATION_SECRET = /^wcs_([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})_[0-9a-f]{64}$/;
+/** The stored deadlines of docs/auth-phase-p-sessions-plan.md as the schema-59 table enforces them, in milliseconds. */
+const COORDINATION_MS = Object.freeze({ firstUse: 120_000, idle: 3_600_000, lifetime: 28_800_000, receipt: 120_000 });
+/** Records a delivered coordination secret as a needle and returns its session ID; refuses any other form without naming it. */
+function coordinationSecret(value, label) {
+  const match = typeof value === "string" ? COORDINATION_SECRET.exec(value) : null;
+  assert(match, `${label}: the delivered coordination secret has the issued form`);
+  coordinationNeedles.add(value); coordinationNeedles.add(value.slice(-64)); secretValues.add(value);
+  return match[1];
+}
+/** One stored coordination session by ID, or null: the binding and the deadlines, never the verifier. */
+const coordinationRow = id => observe(db => db.prepare(`SELECT id, generation, installation_id, mode, policy_generation, listener, actor_kind, account_id,
+  path, credential_id, created_at, first_used_at, last_activity_at, expires_at, closed_at, retain_until FROM coordination_sessions WHERE id=?`).get(id) ?? null);
+/**
+ * The row once the last bound request's settlement record has landed: a qualifying request records its use again after
+ * its response was written, so the caller may see its answer first. Two reads a quarter second apart must agree.
+ */
+async function quietRow(id) {
+  let last = JSON.stringify(coordinationRow(id));
+  return wait(async () => {
+    await new Promise(accept => setTimeout(accept, 250));
+    const next = coordinationRow(id), text = JSON.stringify(next), same = next !== null && text === last;
+    last = text; return same ? next : null;
+  });
+}
+const checkpointInstallation = () => observe(db => db.prepare("SELECT installation FROM security_checkpoint WHERE singleton=1").get().installation);
+/** The accepted binding path of an MCP session in each mode, as the table records it. */
+const MCP_COORDINATION_PATH = Object.freeze({ open: "anonymous_installation", token: "installation_token", "better-auth": "agent_token" });
+/**
+ * No coordination secret, nor its 64-hex part, in the database file or its WAL, a retained record or audit row, the
+ * given CLI outputs or the controller's output (scanned whole, and the latest retained windows).
+ */
+async function assertNoCoordinationLeak(label, outputs = []) {
+  assert(coordinationNeedles.size > 0, `${label}: coordination secrets were delivered`);
+  for (const name of ["state.sqlite3", "state.sqlite3-wal"]) {
+    let bytes; try { bytes = await readFile(join(directoryArgs[1], name)); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    const text = bytes.toString("latin1");
+    for (const needle of coordinationNeedles) assert(!text.includes(needle), `${label}: ${name} holds no coordination secret`);
+  }
+  const rows = observe(db => JSON.stringify([db.prepare("SELECT * FROM operation_idempotency").all(), db.prepare("SELECT * FROM controller_audit_events").all()]));
+  for (const needle of coordinationNeedles) assert(!rows.includes(needle), `${label}: no retained record or audit row holds a coordination secret`);
+  for (const text of outputs) for (const needle of coordinationNeedles) assert(!text.includes(needle), `${label}: no CLI output holds a coordination secret`);
+  assert(!controllerCoordinationLeak, `${label}: the controller wrote no coordination secret`);
+  for (const needle of coordinationNeedles) assert(!controllerOutputHolds(needle), `${label}: the controller's output holds no coordination secret`);
+  coordinationEvidence.leaks.push({ label, places: ["state.sqlite3", "state.sqlite3-wal", "operation_idempotency", "controller_audit_events", "CLI output", "controller output"], found: 0 });
+}
+/**
  * The real Git repositories of the fixture (set while seeding): the linked registration's repository (`main`) with one
  * linked worktree (`feature`, dirty), and the neighbouring registration's repository. After an upgrade `projectId` and
  * `neighbourProjectId` are the projects the operator's accepted links attach them to; in the fresh lane both stay null.
@@ -368,6 +424,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
       const scanned = tails[name].slice(-OUTPUT_CARRY) + chunk;
       tails[name] = (tails[name] + chunk).slice(-OUTPUT_WINDOW);
       for (const needle of tokenNeedles) if (scanned.includes(needle)) controllerTokenLeak = true;
+      for (const needle of coordinationNeedles) if (scanned.includes(needle)) controllerCoordinationLeak = true;
       for (const needle of passwordNeedles) if (scanned.includes(needle)) controllerPasswordLeak = true;
       for (const value of secretValues) if (scanned.includes(value)) credentialSeen = true;
     });
@@ -420,7 +477,8 @@ async function closedSessionOutput(path, closedStderr) {
   } finally { clearTimeout(timer); children.delete(child); if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
 }
 
-async function operationSocket(mode) {
+/** `secret`: this mode's accepted network bearer (none in open mode), for the cross-listener presentations of the coordination step. */
+async function operationSocket(mode, secret) {
   return step(`operations-unix-${mode}`, async () => {
     const callSocket = headers => new Promise((accept, reject) => {
       const call = httpRequest({ socketPath: join(directoryArgs[3], "admin.sock"), path: "/api/operations/session.describe", method: "POST", headers: { "Content-Type": "application/json", ...headers } }, response => {
@@ -483,9 +541,217 @@ async function operationSocket(mode) {
       const refused = await refusal(currentCli, ["session", "describe"]);
       assert.deepEqual(refused, { error: { category: "unavailable", status: 503, reason: "admin_socket_missing", retry: "none", effect: null } });
     } finally { await rename(hidden, socket); }
+    await step(`coordination-unix-${mode}`, () => coordinationOverSocket(mode, secret));
     matrixCell("unix", mode, "operator", "unix", "credential_on_local_listener", `operations-unix-${mode}`);
     matrixCell("cli-socket", mode, "operator", "unix", "admin_socket_missing (CLI has no credential input)", `operations-unix-${mode}`);
   });
+}
+/** The operator's saved coordination session file, its exact published key order and its guard. */
+const operatorSessionPath = () => join(directoryArgs[3], "operator-session.json");
+const OPERATOR_SESSION_KEYS = ["format", "version", "sessionId", "secret", "installationId", "mode", "policyGeneration"];
+/** Leftovers of a file mutation in the state directory: the guard directory and the private publication names. */
+const operatorSessionLeftovers = async () => (await readdir(directoryArgs[3])).filter(name => name.startsWith(".operator-session"));
+/** The saved file, checked private: a regular file of this user with one link and mode 0600, one canonical JSON line. */
+async function savedOperatorSession(label) {
+  const stat = await lstat(operatorSessionPath());
+  assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid() && (stat.mode & 0o7777) === 0o600, `${label}: the operator session file is private`);
+  const bytes = await readFile(operatorSessionPath()), text = bytes.toString("utf8");
+  assert(text.endsWith("\n") && !text.slice(0, -1).includes("\n"), `${label}: the operator session file is one line`);
+  const record = JSON.parse(text);
+  assert.deepEqual(Object.keys(record), OPERATOR_SESSION_KEYS, `${label}: the operator session file keys`);
+  assert(record.format === "worktree-control-operator-session" && record.version === 1, `${label}: the operator session file format`);
+  assert.deepEqual(await operatorSessionLeftovers(), [], `${label}: no guard or publication name is left`);
+  return { bytes, record };
+}
+/** Publishes `bytes` as the operator session file the way a private writer would: a fresh 0600 name, then one rename. */
+async function replaceOperatorSession(bytes) {
+  const temporary = join(directoryArgs[3], `fixture-session-${randomUUID()}.json`);
+  await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" }); await chmod(temporary, 0o600); await rename(temporary, operatorSessionPath());
+}
+/** Whether the controller lock and the database owner lock exist. */
+const ownerLocks = () => [existsSync(join(directoryArgs[3], "controller.lock")), existsSync(join(directoryArgs[1], "state.sqlite3.owner.lock"))];
+/**
+ * D1c-2 on the installed package: the online unix operator's explicit coordination session through the real CLI, with
+ * the controller of this mode running. Open saves a private file and prints the ID and the first-use deadline only; a
+ * renewal before any use keeps that deadline; the first bound project read records the first use; renewal after it
+ * extends only the deadline. A file naming another installation, a wrong secret, the secret on the API or MCP listener
+ * and a hidden socket are refused with no row or file change. In open and token mode the controller is then stopped: the
+ * three verbs refuse without the controller, take no lock and change no store file, and the lock-held offline read
+ * ignores the file; after a restart under the same policy the same unix session and a real SDK MCP session resume (the
+ * MCP one is then closed with terminateSession). Close removes the file; renew and close then find no session, the
+ * closed secret binds nothing, and its receipt answers only a close. No secret reaches any output, store file or record.
+ * better-auth skips the restart: the steps after this one keep the human's provider session of the running controller.
+ */
+async function coordinationOverSocket(mode, secret) {
+  const outputs = [], restart = mode !== "better-auth", label = `unix/${mode} coordination`;
+  const run = async args => { const result = await command(currentCli, args); outputs.push(result.stdout, result.stderr); return result; };
+  const succeeded = async (verb, keys) => {
+    const result = await run(["session", verb]);
+    assert.equal(result.code, 0, `${label}: session ${verb} succeeds`);
+    const value = JSON.parse(result.stdout); assert.deepEqual(Object.keys(value), keys, `${label}: session ${verb} prints the ID and one timestamp`);
+    return value;
+  };
+  const refused = async args => {
+    const result = await run(args);
+    assert.equal(result.code, 1, `${label}: ${args.join(" ")} is refused`); assert.equal(result.stdout, "");
+    return JSON.parse(result.stderr.trim().split("\n").at(-1));
+  };
+  const ids = observe(db => db.prepare("SELECT id FROM knowledge_projects ORDER BY id").all().map(row => row.id));
+  const listed = async () => {
+    const result = await run(["projects", "list", "--limit", "100"]);
+    assert.equal(result.code, 0, `${label}: projects list`);
+    const value = JSON.parse(result.stdout); assert.deepEqual(value.items.filter(item => item.projectId !== null).map(item => item.projectId), ids);
+    return value;
+  };
+  const network = secret ? { Authorization: `Bearer ${secret}` } : {};
+  assert(!existsSync(operatorSessionPath()), `${label}: no operator session is saved before open`);
+
+  // Open: the file holds the secret and the controller's facts; the output only the ID and the first-use deadline.
+  const opened = await succeeded("open", ["sessionId", "expiresAt"]);
+  const file = await savedOperatorSession(`${label} open`);
+  const id = coordinationSecret(file.record.secret, label);
+  assert.equal(file.record.sessionId, id); assert.equal(opened.sessionId, id);
+  assert.equal(file.record.installationId, checkpointInstallation()); assert.equal(file.record.mode, mode);
+  assert(Number.isSafeInteger(file.record.policyGeneration) && file.record.policyGeneration >= 0);
+  const presented = { "Coordination-Session": file.record.secret, "Coordination-Operator": `${file.record.installationId}.${mode}.${file.record.policyGeneration}` };
+  let row = coordinationRow(id);
+  assert.deepEqual({ ...row, created_at: 0, expires_at: 0 }, { id, generation: row.generation, installation_id: file.record.installationId, mode,
+    policy_generation: file.record.policyGeneration, listener: "unix", actor_kind: "operator", account_id: null, path: "operator_unix", credential_id: null,
+    created_at: 0, first_used_at: null, last_activity_at: null, expires_at: 0, closed_at: null, retain_until: null }, `${label}: the stored binding`);
+  assert.equal(row.expires_at, row.created_at + COORDINATION_MS.firstUse); assert.equal(Date.parse(opened.expiresAt), row.expires_at);
+  // A second open never replaces the saved session and sends nothing.
+  assert.deepEqual(await refused(["session", "open"]), mutationRefusal("operator_session_exists", "conflict", 409));
+  assert((await readFile(operatorSessionPath())).equals(file.bytes), `${label}: the refused open kept the file`);
+  // Renewal alone is no first use: the same deadline, nothing recorded.
+  assert.deepEqual(await succeeded("renew", ["sessionId", "expiresAt"]), opened, `${label}: an unused renewal keeps the first-use deadline`);
+  assert.deepEqual(coordinationRow(id), row, `${label}: an unused renewal writes nothing`);
+  // The first bound online read is the first use, and moves the deadline to the idle bound.
+  await listed();
+  const used = await quietRow(id);
+  assert(used.first_used_at !== null && used.first_used_at <= used.last_activity_at && used.first_used_at >= used.created_at, `${label}: the bound read is the first use`);
+  assert.equal(used.expires_at, Math.min(used.last_activity_at + COORDINATION_MS.idle, used.created_at + COORDINATION_MS.lifetime));
+  assert.deepEqual({ ...used, first_used_at: null, last_activity_at: null, expires_at: row.expires_at }, row, `${label}: use changes only the use and the deadline`);
+  row = used;
+  const renewed = await succeeded("renew", ["sessionId", "expiresAt"]);
+  let current = coordinationRow(id);
+  assert.equal(renewed.sessionId, id); assert.equal(Date.parse(renewed.expiresAt), current.expires_at); assert(current.expires_at >= row.expires_at);
+  assert.deepEqual({ ...current, expires_at: row.expires_at }, row, `${label}: renewal changes only the deadline and records no use`);
+  row = current;
+
+  // Refusals that change nothing: another installation's facts, a wrong secret, the secret on another listener, a hidden socket.
+  const rewrite = record => replaceOperatorSession(Buffer.from(`${JSON.stringify(record)}\n`, "utf8"));
+  const flip = text => `${text[0] === "0" ? "1" : "0"}${text.slice(1)}`;
+  await rewrite({ ...file.record, installationId: flip(file.record.installationId) });
+  assert.deepEqual(await refused(["projects", "list"]), operationRefusal("coordination_operator_mismatch"), `${label}: another installation's file`);
+  assert.deepEqual(await refused(["session", "renew"]), operationRefusal("coordination_operator_mismatch"), `${label}: another installation's renewal`);
+  assert(existsSync(operatorSessionPath()), `${label}: a refused renewal keeps the file`);
+  await rewrite({ ...file.record, secret: `${file.record.secret.slice(0, 41)}${flip(file.record.secret.slice(41))}` });
+  assert.deepEqual(await refused(["projects", "list"]), operationRefusal("invalid_coordination_session"), `${label}: a wrong secret`);
+  await replaceOperatorSession(file.bytes);
+  assert((await savedOperatorSession(`${label} restored`)).bytes.equals(file.bytes));
+  const api = await fetch(endpoint + "/api/operations/project.list", { method: "POST", headers: { "Content-Type": "application/json", ...network,
+    "Coordination-Session": file.record.secret }, body: "{}" });
+  assert.equal(api.status, 401); assert.deepEqual(await api.json(), operationRefusal("invalid_coordination_session"), `${label}: the unix secret on the API listener`);
+  const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...network,
+    "Mcp-Session-Id": file.record.secret }, body: JSON.stringify({ jsonrpc: "2.0", id: 51, method: "tools/list" }) });
+  assert.equal(mcp.status, 200);
+  assert.deepEqual(await mcp.json(), { jsonrpc: "2.0", id: 51, error: { code: -32000, message: "invalid_coordination_session", data: operationRefusal("invalid_coordination_session").error } },
+    `${label}: the unix secret on the MCP listener`);
+  const socket = join(directoryArgs[3], "admin.sock"), hidden = socket + ".coordination-hidden";
+  await rename(socket, hidden);
+  try {
+    const missing = mutationRefusal("admin_socket_missing", "unavailable", 503);
+    assert.deepEqual(await refused(["session", "renew"]), missing); assert.deepEqual(await refused(["session", "close"]), missing);
+    assert.deepEqual(await refused(["projects", "list"]), { error: { category: "unavailable", status: 503, reason: "admin_socket_missing", retry: "none", effect: null } },
+      `${label}: a bound read without the socket never becomes another read`);
+  } finally { await rename(hidden, socket); }
+  assert((await savedOperatorSession(`${label} after refusals`)).bytes.equals(file.bytes));
+  assert.deepEqual(coordinationRow(id), row, `${label}: no refusal changed the session`);
+  await assertNoCoordinationLeak(`${label} before close`, outputs);
+
+  let resumedMcp = null;
+  if (restart) {
+    // A real SDK session of this mode's network caller, used once, to resume after the restart.
+    const { Client, StreamableHTTPClientTransport } = operationsSdk;
+    const before = new Client({ name: "installed-coordination-restart", version: "1" }); clients.push(before);
+    const transport = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: network } });
+    await before.connect(transport);
+    const handle = transport.sessionId, mcpId = coordinationSecret(handle, `${label} mcp`);
+    assert(!(await before.callTool({ name: "session_describe", arguments: {} })).isError);
+    const mcpRow = await quietRow(mcpId);
+    assert(mcpRow.listener === "mcp" && mcpRow.path === MCP_COORDINATION_PATH[mode] && mcpRow.first_used_at !== null && mcpRow.closed_at === null, `${label}: the MCP session is used`);
+    await assertNoCoordinationLeak(`${label} before restart`, outputs);
+    // The controller stops (the SDK client only disconnects, it sends no DELETE): no controller, no fallback.
+    await stop();
+    const files = await sourceFiles(), locks = ownerLocks();
+    assert.deepEqual(locks, [false, false], `${label}: no owner lock without a controller`);
+    const missing = mutationRefusal("admin_socket_missing", "unavailable", 503);
+    assert.deepEqual(await refused(["session", "renew"]), missing, `${label}: renew without a controller`);
+    assert.deepEqual(await refused(["session", "close"]), missing, `${label}: close without a controller`);
+    assert.deepEqual(await refused(["session", "open"]), mutationRefusal("operator_session_exists", "conflict", 409), `${label}: open without a controller`);
+    assert.deepEqual(await sourceFiles(), files, `${label}: the refused verbs changed no store file`);
+    assert.deepEqual(ownerLocks(), locks, `${label}: the refused verbs took no lock`);
+    assert((await savedOperatorSession(`${label} offline`)).bytes.equals(file.bytes));
+    // The lock-held offline read ignores the file: it runs as the offline operator and leaves the session alone.
+    const offline = await listed();
+    for (const item of offline.items) for (const registration of item.registrations) assert.equal(registration.phase, "stopped");
+    assert((await savedOperatorSession(`${label} offline read`)).bytes.equals(file.bytes));
+    assert.deepEqual(coordinationRow(id), row, `${label}: the offline read did not use the session`);
+    assert.deepEqual(coordinationRow(mcpId), mcpRow);
+    await start();
+    // The same policy: activation keeps both sessions, and the new live boundaries resume them without a new credential.
+    assert.deepEqual(coordinationRow(id), row, `${label}: the restart kept the unix session`);
+    assert.deepEqual(coordinationRow(mcpId), mcpRow, `${label}: the restart kept the MCP session`);
+    await listed();
+    current = await quietRow(id);
+    assert(current.first_used_at === row.first_used_at && current.last_activity_at >= row.last_activity_at && current.closed_at === null, `${label}: the resumed read is a later use`);
+    row = current;
+    const after = new Client({ name: "installed-coordination-resumed", version: "1" }); clients.push(after);
+    const resumed = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { sessionId: handle, requestInit: { headers: network } });
+    await after.connect(resumed);
+    const described = await after.callTool({ name: "session_describe", arguments: {} });
+    assert(!described.isError && described.structuredContent.listener === "mcp" && described.structuredContent.mode === mode, `${label}: the resumed MCP session`);
+    const kept = await quietRow(mcpId);
+    assert(kept.first_used_at === mcpRow.first_used_at && kept.last_activity_at >= mcpRow.last_activity_at && kept.closed_at === null, `${label}: no new MCP session was opened`);
+    await resumed.terminateSession();
+    assert.equal(resumed.sessionId, undefined);
+    const ended = coordinationRow(mcpId);
+    assert(ended.closed_at !== null && ended.retain_until === ended.closed_at + COORDINATION_MS.receipt, `${label}: terminateSession closed the MCP session`);
+    await closeClient(after);
+    resumedMcp = { initializeAfterRestart: false, resumed: true, closedBy: "terminateSession" };
+  }
+
+  // Close: the file goes; the session keeps only its receipt.
+  const closed = await succeeded("close", ["sessionId", "closedAt"]);
+  assert.equal(closed.sessionId, id); assert(!existsSync(operatorSessionPath()), `${label}: a confirmed close removes the file`);
+  assert.deepEqual(await operatorSessionLeftovers(), []);
+  current = coordinationRow(id);
+  assert.equal(current.closed_at, Date.parse(closed.closedAt)); assert.equal(current.retain_until, current.closed_at + COORDINATION_MS.receipt);
+  assert.deepEqual({ ...current, closed_at: null, retain_until: null }, row, `${label}: close changes only the terminal fields`);
+  row = current;
+  const absent = mutationRefusal("operator_session_missing", "not_found", 404);
+  assert.deepEqual(await refused(["session", "renew"]), absent); assert.deepEqual(await refused(["session", "close"]), absent);
+  // The closed secret binds nothing; its retained receipt answers only a close, with the original result.
+  const notLive = { status: 401, body: operationRefusal("coordination_session_not_live") };
+  assert.deepEqual(await socketOperation("project.list", {}, presented), notLive, `${label}: the closed secret on a read`);
+  assert.deepEqual(await socketOperation("coordination.renew", {}, presented), notLive, `${label}: the closed secret on a renewal`);
+  assert.deepEqual(await socketOperation("coordination.close", {}, presented), { status: 200, body: closed }, `${label}: the receipt repeats the close`);
+  const openKey = `installed-coordination-open-${mode}`;
+  assert.deepEqual(await socketOperation("coordination.open", {}, { ...presented, "Idempotency-Key": openKey }),
+    { status: 401, body: operationRefusal("invalid_coordination_presentation") }, `${label}: open refuses a presented session`);
+  assert.deepEqual(idempotencyRecords(openKey), [], `${label}: the refused open retained nothing`);
+  // Without the file the online read is unbound again and leaves the receipt as it was.
+  await listed();
+  assert.deepEqual(coordinationRow(id), row, `${label}: nothing revives the closed session`);
+  await assertNoCoordinationLeak(`${label} after close`, outputs);
+  coordinationEvidence.unix.push({ mode, file: "0600, one link, canonical, removed by the confirmed close", output: "sessionId and one timestamp",
+    renewBeforeUse: "first-use deadline kept, no use", firstUse: "projects list", renewAfterUse: "deadline only",
+    refusals: { otherInstallation: "coordination_operator_mismatch", wrongSecret: "invalid_coordination_session", api: "invalid_coordination_session",
+      mcp: "invalid_coordination_session (JSON-RPC over HTTP 200)", hiddenSocket: "admin_socket_missing", reopenWhileSaved: "operator_session_exists" },
+    controllerMissing: restart ? { verbs: "admin_socket_missing (open: operator_session_exists)", storeFilesUnchanged: true, locksTaken: false, offlineReadIgnoresFile: true } : "not exercised",
+    restart: restart ? { samePolicy: true, unixResumed: true, mcp: resumedMcp } : "not exercised: the following steps keep the provider session of this controller",
+    afterClose: { renew: "operator_session_missing", close: "operator_session_missing", closedSecret: "coordination_session_not_live", receipt: "repeats the close",
+      openWithSession: "invalid_coordination_presentation", unboundRead: true } });
 }
 async function operationOffline(mode) {
   return step(`operations-offline-${mode}`, async () => {
@@ -569,34 +835,76 @@ async function operationWorker(mode, secret) {
 }
 async function operationMcp(mode, secret) {
   return step(`describe-rpc-${mode}`, async () => {
+    const network = secret ? { Authorization: `Bearer ${secret}` } : {}, rpcHeaders = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...network };
+    const actorKind = mode === "better-auth" ? "agent" : "installation";
+    /** The stored binding of an MCP session of this caller, without its times. */
+    const mcpBinding = row => ({ listener: row.listener, path: row.path, actor: row.actor_kind, mode: row.mode, account: row.account_id !== null, credential: row.credential_id !== null });
+    const expectedBinding = { listener: "mcp", path: MCP_COORDINATION_PATH[mode], actor: actorKind, mode, account: mode === "better-auth", credential: true };
+    const deleteHandle = handle => fetch(mcpURL + "/operations", { method: "DELETE", headers: { ...network, "Mcp-Session-Id": handle } });
+    const notLive = id => ({ jsonrpc: "2.0", id, error: { code: -32000, message: "coordination_session_not_live", data: operationRefusal("coordination_session_not_live").error } });
     // Same stateless JSON-RPC requests as the authentication guide; also keep the real SDK client below.
+    // D1c-2: the initialize opens a session and delivers its handle in `Mcp-Session-Id` alone; the following raw
+    // requests present no handle and stay unbound, as before.
+    let rawHandle;
     for (const message of [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "authority-example", version: "1" } } },
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "session_describe", arguments: {} } },
     ]) {
-      const response = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify(message) });
-      assert.equal(response.status, 200); const reply = await response.json(); assert.equal(reply.id, message.id); assert.equal(reply.error, undefined);
+      const response = await fetch(mcpURL + "/operations", { method: "POST", headers: rpcHeaders, body: JSON.stringify(message) });
+      assert.equal(response.status, 200); const text = await response.text(), reply = JSON.parse(text); assert.equal(reply.id, message.id); assert.equal(reply.error, undefined);
+      const handle = response.headers.get("mcp-session-id");
       if (message.method === "initialize") {
         assert.equal(reply.result.protocolVersion, "2025-03-26");
         // D3-1e: the stateless listener advertises resources, without subscriptions.
         assert.equal(typeof reply.result.capabilities.resources, "object", `mcp/${mode}: resources are advertised`);
         assert.notEqual(reply.result.capabilities.resources.subscribe, true, `mcp/${mode}: no resource subscriptions`);
-      }
+        coordinationSecret(handle, `mcp/${mode} raw initialize`); rawHandle = handle;
+        assert(!text.includes(handle) && !text.includes(handle.slice(-64)), `mcp/${mode}: the handle is in the header alone`);
+      } else assert(handle === null, `mcp/${mode}: an unbound answer carries no handle`);
       if (message.method === "tools/list") assert.deepEqual(reply.result.tools.map(tool => tool.name), mcpToolsFor(mode), `mcp/${mode}: the tool catalogue`);
       if (message.method === "tools/call") { assert.equal(reply.result.structuredContent.listener, "mcp"); assert.equal(reply.result.structuredContent.mode, mode); assert.equal(reply.result.structuredContent.actor.kind, mode === "better-auth" ? "agent" : "installation"); }
     }
-    const { Client, StreamableHTTPClientTransport } = operationsSdk;
+    // The raw session: issued to this caller, unused by the unbound requests; DELETE closes it with an empty 200, after
+    // which it binds nothing (a JSON-RPC refusal over HTTP 200, never 404) and an initialize presenting it is invalid.
+    const rawId = COORDINATION_SECRET.exec(rawHandle)[1], rawOpened = coordinationRow(rawId);
+    assert.deepEqual(mcpBinding(rawOpened), expectedBinding, `mcp/${mode}: the raw initialize's binding`);
+    assert(rawOpened.first_used_at === null && rawOpened.closed_at === null && rawOpened.expires_at === rawOpened.created_at + COORDINATION_MS.firstUse,
+      `mcp/${mode}: the unbound requests did not use the raw session`);
+    const rawDeleted = await deleteHandle(rawHandle);
+    assert.equal(rawDeleted.status, 200); assert.equal(await rawDeleted.text(), ""); assert(rawDeleted.headers.get("mcp-session-id") === null);
+    const rawClosed = coordinationRow(rawId);
+    assert.deepEqual({ ...rawClosed, closed_at: null, retain_until: null }, rawOpened, `mcp/${mode}: DELETE changes only the terminal fields`);
+    assert.equal(rawClosed.retain_until, rawClosed.closed_at + COORDINATION_MS.receipt);
+    const staleList = await fetch(mcpURL + "/operations", { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle }, body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }) });
+    assert.equal(staleList.status, 200); assert.deepEqual(await staleList.json(), notLive(4), `mcp/${mode}: the closed handle binds nothing`);
+    const reinitialized = await fetch(mcpURL + "/operations", { method: "POST", headers: { ...rpcHeaders, "Mcp-Session-Id": rawHandle },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "resumed-initialize", version: "1" } } }) });
+    assert.equal(reinitialized.status, 401); assert(reinitialized.headers.get("mcp-session-id") === null);
+    assert.deepEqual(await reinitialized.json(), operationRefusal("invalid_coordination_presentation"), `mcp/${mode}: an initialize presenting a handle`);
+    assert.deepEqual(coordinationRow(rawId), rawClosed, `mcp/${mode}: the refusals changed nothing`);
+    const { Client, StreamableHTTPClientTransport, McpError } = operationsSdk;
     const client = new Client({ name: "installed-operations", version: "1" }); clients.push(client);
+    const transport = new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: network } });
     try {
-      await client.connect(new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: secret ? { Authorization: `Bearer ${secret}` } : {} } }));
+      await client.connect(transport);
+      // D1c-2: the SDK keeps its initialize's fresh handle and presents it on every later request; discovery is no use.
+      const sdkId = coordinationSecret(transport.sessionId, `mcp/${mode} SDK`);
+      assert(sdkId !== rawId, `mcp/${mode}: the SDK's initialize opened its own session`);
       assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), mcpToolsFor(mode), `mcp/${mode}: the SDK client's tool catalogue`);
+      const discovered = coordinationRow(sdkId);
+      assert.deepEqual(mcpBinding(discovered), expectedBinding, `mcp/${mode}: the SDK session's binding`);
+      assert(discovered.first_used_at === null && discovered.closed_at === null, `mcp/${mode}: initialize, initialized and listing are no use`);
       accountEvidence.catalogues[mode] = { caller: mode === "better-auth" ? "agent" : "installation", tools: mcpToolsFor(mode).length, accountTools: mode !== "better-auth" };
       const result = await client.callTool({ name: "session_describe", arguments: {} });
       const denied = await client.callTool({ name: "session_describe", arguments: { actor: "operator" } });
       assert.equal(denied.isError, true); assert.deepEqual(denied.structuredContent, operationRefusal("unexpected_input", "invalid_request", 400, "none"));
       assert(!result.isError); const dto = result.structuredContent;
       assert.equal(dto.mode, mode); assert.equal(dto.listener, "mcp"); assert.equal(dto.actor.kind, mode === "better-auth" ? "agent" : "installation");
+      // The bound tool calls are the session's first use; the structured answer never carries the handle.
+      const firstUse = await quietRow(sdkId);
+      assert(firstUse.first_used_at !== null && firstUse.first_used_at <= firstUse.last_activity_at && firstUse.closed_at === null, `mcp/${mode}: a bound tool call is the first use`);
+      assert(![...coordinationNeedles].some(needle => JSON.stringify([result, denied]).includes(needle)), `mcp/${mode}: no answer carries a handle`);
       // D2a: the agent of the installed fixture holds no role after the authority reset; installation authority lists every project.
       const listed = await client.callTool({ name: "project_list", arguments: {} });
       assert(!listed.isError); assert.deepEqual(listed.structuredContent, await projectReadsExpected(mode, secret));
@@ -609,6 +917,27 @@ async function operationMcp(mode, secret) {
       // D3-1e: the same reads as resource views on the same SDK client, then the catalogue, exact text and hidden IDs.
       await repositoryReads(`mcp-resource/${mode}`, resourceRead(client), mode !== "better-auth");
       await projectResources(`mcp/${mode}`, client);
+      // D1c-2: a close by another holder of the handle ends it for this client too. Its next call is a JSON-RPC refusal
+      // over HTTP 200: the SDK keeps the handle and neither reinitializes nor resends. terminateSession then repeats the
+      // close against the retained receipt, writes nothing and forgets the handle.
+      const used = await quietRow(sdkId), handle = transport.sessionId;
+      const deleted = await deleteHandle(handle);
+      assert.equal(deleted.status, 200); assert.equal(await deleted.text(), "");
+      const closed = coordinationRow(sdkId);
+      assert.deepEqual({ ...closed, closed_at: null, retain_until: null }, used, `mcp/${mode}: the SDK session closes once`);
+      assert.equal(closed.retain_until, closed.closed_at + COORDINATION_MS.receipt);
+      await assert.rejects(client.callTool({ name: "session_describe", arguments: {} }),
+        error => error instanceof McpError && error.code === -32000 && isDeepStrictEqual(error.data, operationRefusal("coordination_session_not_live").error),
+        `mcp/${mode}: the SDK client's closed session`);
+      assert(transport.sessionId === handle, `mcp/${mode}: the refused client did not reinitialize`);
+      await transport.terminateSession();
+      assert.equal(transport.sessionId, undefined);
+      assert.deepEqual(coordinationRow(sdkId), closed, `mcp/${mode}: the repeated close wrote nothing`);
+      coordinationEvidence.mcp.push({ mode, actor: actorKind, path: MCP_COORDINATION_PATH[mode],
+        raw: { handle: "Mcp-Session-Id of the initialize alone", unboundUse: false, deleted: "200, empty", stale: "coordination_session_not_live (JSON-RPC, HTTP 200)",
+          initializeWithHandle: "invalid_coordination_presentation (HTTP 401)" },
+        sdk: { presented: true, discoveryUse: false, firstUse: "tool call", closedElsewhere: "McpError -32000 coordination_session_not_live, no reinitialize",
+          terminateSession: "200 against the retained receipt, nothing written" } });
     } finally { await client.close(); }
     // The wire form of a refused resource read: HTTP 200, JSON-RPC -32000 with the request ID, the reason as message and
     // the public error as data, and no contents.
@@ -2047,10 +2376,21 @@ const workerOperation = (secret, operation, body = {}, headers = {}) => new Prom
 /** An installed operations SDK client connected with `secret`; close it with {@link closeClient}. */
 async function operationsClient(name, secret) {
   const client = new operationsSdk.Client({ name, version: "1" }); clients.push(client);
-  await client.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } }));
+  const transport = new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } });
+  operationsTransports.set(client, transport);
+  await client.connect(transport);
   return client;
 }
-const closeClient = async client => { await client.close().catch(() => {}); const index = clients.indexOf(client); if (index >= 0) clients.splice(index, 1); };
+/**
+ * D1c-2: the transport of each {@link operationsClient}, so {@link closeClient} ends its coordination session with
+ * DELETE instead of leaving it counted until its idle expiry. A credential that no longer authenticates cannot close
+ * it (the refusal is ignored); its row is then the budget's to invalidate.
+ */
+const operationsTransports = new WeakMap();
+const closeClient = async client => {
+  await operationsTransports.get(client)?.terminateSession().catch(() => {});
+  await client.close().catch(() => {}); const index = clients.indexOf(client); if (index >= 0) clients.splice(index, 1);
+};
 /**
  * Every path refuses an agent token that no longer authenticates: the operations API and MCP, the replay of the role
  * agent's earlier Knowledge write on both, the legacy MCP endpoint and the legacy Knowledge endpoint.
@@ -2424,6 +2764,46 @@ async function accountsOffline(mode) {
     refusals: { missingAccount: "account_not_found", operator: "account_not_found", unknownToken: "token_not_found", pastExpiry: "invalid_token_expiry", disabled: "account_disabled" }, written: false });
 }
 /**
+ * S1-3 isolation from the fixture's own deadlines. An ordinary start deletes by time, each deletion in a fenced
+ * transaction that advances the checkpoint: activation removes every coordination session past its deadline and every
+ * close receipt past its retention, and the retention repair every expired idempotency record. The scenarios before
+ * S1-3 leave unused sessions and receipts that fall due 120 s after their writes; one that falls due between the
+ * control and the recovering restart lets that opening confirm the prepared E1 and then commit E2. The deadlines of
+ * the stored rows, earliest first, read without the controller.
+ */
+const fencedDeadlines = () => observe(db => db.prepare(`SELECT deadline FROM (
+  SELECT CASE WHEN closed_at IS NULL THEN expires_at ELSE retain_until END AS deadline FROM coordination_sessions
+  UNION ALL SELECT expires_at FROM operation_idempotency WHERE expires_at IS NOT NULL) ORDER BY deadline`).all().map(row => row.deadline));
+/** The longest deadline a session gets short of an idle extension: an unused session's first use or a close receipt. */
+const IMMINENT_MS = Math.max(COORDINATION_MS.firstUse, COORDINATION_MS.receipt);
+/** The readiness bound of start(): an opening begun earlier than this before the next deadline deletes nothing by time. */
+const START_READINESS_MS = 20_000;
+/**
+ * Before the control's ordinary start, with no controller running (no row is written or used meanwhile): waits out
+ * every stored deadline that falls within IMMINENT_MS of now, again until none does, and at most twice IMMINENT_MS in
+ * all. Only the deadlines of real rows are waited for; one already passed is the control start's to delete. Returns
+ * how many deadlines the first read found imminent.
+ */
+async function settleFencedDeadlines() {
+  assert.equal(controller, undefined, "S1-3 isolation: no controller runs while the fixture deadlines settle.");
+  const limit = Date.now() + 2 * IMMINENT_MS;
+  let imminent;
+  for (;;) {
+    const now = Date.now(), due = fencedDeadlines().filter(deadline => deadline > now && deadline <= now + IMMINENT_MS);
+    imminent ??= due.length;
+    if (due.length === 0) return imminent;
+    const last = due.at(-1);
+    assert(last <= limit, "S1-3 isolation: the fixture deadlines settle within twice the first-use and receipt bound.");
+    await new Promise(accept => setTimeout(accept, last - now + 1));
+  }
+}
+/** No stored deadline has passed, and none falls due before an opening begun now is ready. */
+function assertFencedDeadlinesClear(label) {
+  const [next] = fencedDeadlines(), now = Date.now();
+  assert(next === undefined || next > now + START_READINESS_MS,
+    `${label}: no session, receipt or idempotency record of the fixture is due before ${START_READINESS_MS} ms from now (next in ${next - now} ms).`);
+}
+/**
  * S1-3 and S1-4 on the installed package, uninstrumented first. A control: a keyed thread write through the
  * private socket completes and advances the checkpoint; its replay answers the same, leaves the checkpoint,
  * the witness and the record as they were, and the witness stays confirmed. Then one installed flow: the same
@@ -2437,6 +2817,10 @@ async function accountsOffline(mode) {
  * next ordinary start (uninstrumented) confirms exactly E1 with every credential and grant kept; the same key
  * and payload then replay the retained result without a second thread, another payload is refused by its
  * fingerprint and other callers are denied. Returns the keys for the quarantine check that follows.
+ *
+ * Isolation: before the control, the fixture's imminent deadlines are waited out and the control's ordinary start
+ * deletes them; before the faulted start and before the recovering restart, no deadline may be due, so no opening of
+ * the proof deletes a row by time and the restart's checkpoint is the prepared E1 alone.
  */
 async function preparedRecoveryAcceptance({ agentToken }) {
   const projectId = firstProjectId();
@@ -2446,8 +2830,10 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   const controlKey = `s1-3-control-${baseline}`, controlTitle = `S1-3 control thread ${baseline}`;
   await step("s1-3-uninstrumented-keyed-write-control", async () => {
     const key = controlKey, body = { projectId, title: controlTitle, body: "Uninstrumented control." };
+    const imminent = await settleFencedDeadlines();
     await start();
     try {
+      assertFencedDeadlinesClear("s1-3 control: the ordinary start deleted every elapsed deadline");
       const base = await witnessPayload(); assert.equal(base.state, "confirmed"); assert.equal(base.epoch, checkpointEpoch());
       const first = await write(body, key);
       assert.equal(first.status, 200); assert.equal(first.body.thread.title, body.title);
@@ -2466,6 +2852,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     fenceRecovery.control = { instrumented: false, status: 200, replayed: true, threads: 1, record: "completed", witness: "confirmed",
       writeAdvancedCheckpoint: true, replay: { checkpoint: "unchanged", witness: "unchanged", record: "unchanged" },
       author: { createdBy: OPERATOR, method: "local_socket", createdEntries: 1 } };
+    fenceRecovery.isolation = { imminentDeadlinesWaited: imminent, deletedBy: "the control's ordinary start", dueInProof: 0 };
   });
   const key = `s1-3-lost-confirmation-${baseline}`, body = { projectId, title: `S1-3 uncertain thread ${baseline}`, body: "Committed while its confirmation was lost." };
   const evidence = join(root, "s1-3-lost-confirmation.jsonl"), fault = "lost-confirmation";
@@ -2473,6 +2860,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
   let prepared, authority, retainedRecord, committedAuthor;
   await step("s1-3-lost-confirmation-leaves-prepared-e1-and-an-uncertain-answer", async () => {
     authority = authorityState();
+    assertFencedDeadlinesClear("s1-3 lost confirmation: before the faulted start");
     await start(currentCli, currentRoot, { fault, idempotencyKey: key, evidence });
     const seeded = await witnessPayload(); assert.equal(seeded.state, "confirmed");
     const uncertain = await write(body, key);
@@ -2522,6 +2910,7 @@ async function preparedRecoveryAcceptance({ agentToken }) {
     fenceRecovery.inspection = { inspections: 2, phase: "prepared", recovery: "automatic", published: false };
   });
   await step("s1-3-restart-recovers-prepared-e1-and-replays-the-retained-result", async () => {
+    assertFencedDeadlinesClear("s1-3 recovery: before the restart");
     await start();
     try {
       assert.deepEqual(await witnessPayload(), { ...prepared.base, epoch: prepared.nextEpoch, state: "confirmed", policy: prepared.policy, owner: prepared.owner },
@@ -3081,7 +3470,7 @@ try {
     // The installation token and the mode are kept by the upgrade.
     assert.equal((await json(currentCli, ["auth", "status"])).mode, "token");
     await operationOffline("token"); await start();
-    await operationApi("token", installation.token); await operationSocket("token");
+    await operationApi("token", installation.token); await operationSocket("token", installation.token);
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_not_accepted_here"));
     matrixCell("api-cookie", "token", null, "api", "credential_not_accepted_here", "community-token-mode-without-provider");
@@ -3406,7 +3795,7 @@ try {
     assert.equal(wrongOrigin.status, 403); assert.deepEqual(wrongOrigin.body, operationRefusal("origin_forbidden", "forbidden", 403, "none"));
     matrixCell("api-cookie", "better-auth", "human", "api", "invalid_credential", "public-packaged-login-and-transport-denial-matrix");
     assert.equal((await browser.call("/api/operations/session.describe", {}, { Authorization: `Bearer ${installation.token}` })).body.error.reason, "mixed_credentials");
-    await operationApi("better-auth", currentAgentCredential.token); await operationSocket("better-auth");
+    await operationApi("better-auth", currentAgentCredential.token); await operationSocket("better-auth", currentAgentCredential.token);
     await projectReadsAsHuman(browser, humanId, currentAgentCredential.token);
     await accountsAsHuman(browser, humanId);
     const session = await browser.call("/api/auth/get-session"); assert.equal(session.body.principal.id, humanId);
@@ -4139,8 +4528,14 @@ try {
     provider: { ...providerEvidence, operations: ["account.enroll", "account.recover"], retiredCommands: ["auth provider enroll", "auth provider recover"] },
     tokens: { ...tokenEvidence, delivered: issuedTokens.length, removedIssuers: "identity issue-agent-token, revoke-token, issue-runtime-credential, rotate-runtime-credential",
       workers: "remote-verification provision and the worker-only revoke stay as they are (D3-12)" },
+    coordination: { ...coordinationEvidence, secretForm: "wcs_<session ID>_<64 hex>, never reported", cli: "session open|renew|close over the private socket" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   const evidenceText = JSON.stringify(snapshot);
+  // D1c-2: every installed mode ran the unix lifecycle and the MCP handle, with a restart in open and token mode.
+  assert.deepEqual(coordinationEvidence.unix.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The unix coordination lifecycle ran in every mode.");
+  assert.deepEqual(coordinationEvidence.mcp.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The MCP coordination handle ran in every mode.");
+  assert.deepEqual(coordinationEvidence.unix.filter(entry => entry.restart !== null && typeof entry.restart === "object").map(entry => entry.mode).sort(), ["open", "token"]);
+  for (const needle of coordinationNeedles) assert(!evidenceText.includes(needle) && !JSON.stringify(steps).includes(needle), "The report carries no coordination secret.");
   for (const needle of tokenNeedles) assert(!evidenceText.includes(needle), "The report carries no delivered token.");
   for (const needle of passwordNeedles) assert(!evidenceText.includes(needle), "The report carries no fixture password.");
   for (const needle of enrollmentNeedles) assert(!evidenceText.includes(needle), "The report carries no enrollment address or name.");

@@ -62,6 +62,19 @@ const inputs: Record<string, Record<string, unknown>> = {
 };
 const toolOf = (id: string) => OPERATIONS_MCP_TOOLS.find(tool => tool.operation === id)!.name;
 
+/**
+ * D1c-2: the coordination lifecycle is MCP protocol only (initialize opens, DELETE closes, an empty request renews) and
+ * never a tool. These exact three IDs, each present on `mcp`, are the only registry entries without a descriptor; no
+ * descriptor names a `coordination.*` operation or a `coordination` tool.
+ */
+const PROTOCOL_ONLY_ON_MCP = Object.freeze(["coordination.close", "coordination.open", "coordination.renew"]);
+function expectCatalogueIsRegistryWithoutProtocol(onMcp: readonly string[]): void {
+  for (const id of PROTOCOL_ONLY_ON_MCP) expect(onMcp, id).toContain(id);
+  expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("coordination.") || tool.name.startsWith("coordination"))).toEqual([]);
+  expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(onMcp.filter(id => !PROTOCOL_ONLY_ON_MCP.includes(id)));
+  expect(onMcp).toHaveLength(OPERATIONS_MCP_TOOLS.length + PROTOCOL_ONLY_ON_MCP.length);
+}
+
 async function world(mode: Mode) {
   const f = await knowledgeFixture(mode, { humans: mode === "better-auth", grants }); fixtures.push(f);
   const composed = buildOperationsRuntime(f.runtimeOptions());
@@ -176,7 +189,7 @@ async function unchanged(w: World, before: Awaited<ReturnType<World["durable"]>>
 describe("role operations: routing and the MCP catalogue", () => {
   it("declares one M† descriptor per role operation, in the registry's order, mutations with the reserved key", async () => {
     const w = await world("open");
-    expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(w.composed.registry.idsOn("mcp"));
+    expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(ROLE_OPERATION_IDS.map(toolOf)).toEqual(ROLE_TOOLS);
     for (const id of ROLE_OPERATION_IDS) {
       const tool = OPERATIONS_MCP_TOOLS.find(each => each.operation === id)!;
@@ -423,7 +436,13 @@ describe("role operations in better-auth mode", () => {
     /** The MCP view of the agent: ordinary tools only, and every direct M† call answered like an unknown tool, reaching no role operation. */
     const refusedOnMcp = async (phase: string) => {
       releases.read.mockClear(); releases.mutation.mockClear();
-      expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name), phase).toEqual(ORDINARY_TOOLS);
+      // D1c-2: connecting is the SDK's initialize, which opens exactly one new coordination session in each phase,
+      // protocol only and never a tool. From here no mutation release may run at all.
+      const connected = await w.client(bot);
+      expect(releases.mutation.mock.calls.map(([operation]) => operation.id), phase).toEqual(["coordination.open"]);
+      await expect(releases.mutation.mock.results[0]!.value, phase).resolves.toEqual({ status: "committed" });
+      releases.mutation.mockClear();
+      expect((await connected.listTools()).tools.map(tool => tool.name), phase).toEqual(ORDINARY_TOOLS);
       const unknown = await w.call("no_such_tool", {}, bot);
       expect(unknown.status, phase).toBe(200);
       expect(mcpError(unknown), phase).toEqual(error("not_found", 404, "operation_not_found", "none", null));

@@ -14,7 +14,7 @@ import {
   ANONYMOUS_INSTALLATION_CREDENTIAL_ID, COORDINATION_SESSION_CAPACITY, COORDINATION_SESSION_LIMITS, PROVIDER_SESSION_ID_LIMIT,
 } from "./coordination-session-migration";
 import {
-  COORDINATION_FIRST_USE_MS, COORDINATION_IDLE_MS, COORDINATION_LIFETIME_MS, COORDINATION_LIMITS, COORDINATION_RECEIPT_MS,
+  COORDINATION_FIRST_USE_MS, COORDINATION_IDLE_MS, COORDINATION_INVENTORY_LIMIT, COORDINATION_LIFETIME_MS, COORDINATION_LIMITS, COORDINATION_RECEIPT_MS,
   COORDINATION_SESSION_VERSION, COORDINATION_SWEEP_LIMIT, CoordinationSessionQueries, type CoordinationPolicy, type CoordinationRow,
 } from "./coordination-session-queries";
 
@@ -203,6 +203,7 @@ describe("coordination session storage: creation", () => {
       expect(() => inside(() => sessions.expire(created, created.expiresAt))).toThrow("outside a transaction");
       expect(() => inside(() => sessions.activate("better-auth", T0 + COORDINATION_LIFETIME_MS))).toThrow("outside a transaction");
       expect(() => inside(() => sessions.sweep(T0 + COORDINATION_LIFETIME_MS))).toThrow("outside a transaction");
+      expect(() => inside(() => sessions.invalidate([created]))).toThrow("outside a transaction");
       expect(rows(database)).toEqual([created.id]);
       expect(sessions.read(created.id)).toEqual(created);
     } finally { database.close(); }
@@ -512,6 +513,9 @@ describe("coordination session storage: invalidation", () => {
       sessions.sweep(T0 + COORDINATION_LIFETIME_MS);
       open(operatorRow(policy, T0 + COORDINATION_LIFETIME_MS));
       sessions.activate("token", T0 + 2 * COORDINATION_LIFETIME_MS);
+      const revoked = open(agentRow(policy, "agent-1", 1, T0 + 2 * COORDINATION_LIFETIME_MS));
+      expect(sessions.inventory(revoked.createdAt)).toEqual([revoked]);
+      sessions.invalidate([revoked]);
       sessions.activate("legacy", T0 + 2 * COORDINATION_LIFETIME_MS);
       expect(snapshot()).toEqual(before);
     } finally { database.close(); }
@@ -770,7 +774,9 @@ describe("coordination session storage: the store port", () => {
     const store = new SqliteStateStore(temporaryPath());
     try {
       const port = store.coordinationSessions();
-      expect(Object.keys(port).sort()).toEqual(["activate", "capacity", "close", "counts", "create", "expire", "policy", "read", "renew", "sweep", "use"]);
+      expect(Object.keys(port).sort()).toEqual([
+        "activate", "capacity", "close", "counts", "create", "expire", "invalidate", "inventory", "policy", "read", "renew", "sweep", "use",
+      ]);
       const policy = port.policy();
       const row = base(policy);
       expect(port.capacity(row, T0)).toBe(true);
@@ -788,8 +794,171 @@ describe("coordination session storage: the store port", () => {
       port.create(kept, kept.createdAt);
       port.activate("token", kept.createdAt);
       expect(port.read(kept.id)).toEqual(kept);
+      const revoked = base(policy, kept.createdAt);
+      port.create(revoked, revoked.createdAt);
+      expect(port.inventory(kept.createdAt)).toEqual([kept, revoked].sort((left, right) => left.id < right.id ? -1 : 1));
+      port.invalidate([]);
+      port.invalidate([revoked]);
+      expect(port.inventory(kept.createdAt)).toEqual([kept]);
       port.activate("token", kept.expiresAt);
       expect(port.read(kept.id)).toBeNull();
+    } finally { store.close(); }
+  });
+});
+
+describe("coordination session storage: credential revocation", () => {
+  it("lists the live rows of the current binding across both pools, oldest first, as fresh copies", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      expect(sessions.inventory(T0)).toEqual([]);
+      const later = open(agentRow(policy, "agent-1", 1, T0 + 2));
+      const operator = open(operatorRow(policy, T0 + 1));
+      const human = open(humanRow(policy, "human-1", T0 + 1));
+      const first = sessions.use(open(base(policy)), T0 + 3);
+      const receipt = sessions.close(open(base(policy, T0 + 1)), T0 + 3);
+      // Live rows of another installation and another policy generation, written past the store: never listed.
+      const insert = rawInsert(database);
+      insert.run(randomUUID(), hex(), hex(), policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
+      insert.run(randomUUID(), hex(), policy.installationId, policy.policyGeneration + 1, T0, T0 + COORDINATION_FIRST_USE_MS);
+      // An open row that expired at T0, written past the store (any later creation would sweep it).
+      const expiredId = randomUUID();
+      insert.run(expiredId, hex(), policy.installationId, policy.policyGeneration, T0 - COORDINATION_FIRST_USE_MS, T0);
+      const expired = sessions.read(expiredId)!;
+      const now = T0 + 3;
+      const listed = sessions.inventory(now);
+      const sameTime = [operator, human].sort((left, right) => left.id < right.id ? -1 : 1);
+      expect(listed).toEqual([first, ...sameTime, later]);
+      expect(listed.map(row => row.id)).not.toContain(receipt.id);
+      // Fresh copies: a caller's change reaches neither storage nor a later inventory.
+      expect(listed[0]).not.toBe(sessions.inventory(now)[0]);
+      (listed as CoordinationRow[])[0]!.expiresAt = 0;
+      expect(sessions.inventory(now)[0]).toEqual(first);
+      // Expiry is exact: listed at the last live instant, not at the deadline.
+      expect(sessions.inventory(expired.expiresAt - 1)).toContainEqual(expired);
+      expect(sessions.inventory(expired.expiresAt)).not.toContainEqual(expired);
+      expect(sessions.inventory(later.expiresAt).map(row => row.id)).toEqual([first.id]);
+      for (const bad of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER, undefined, String(now)]) {
+        expect(() => sessions.inventory(bad as number), String(bad)).toThrow(TypeError);
+      }
+      // A malformed stored row fails the whole inventory closed.
+      database.pragma("ignore_check_constraints = ON");
+      database.prepare("UPDATE coordination_sessions SET first_used_at=? WHERE id=?").run(T0 + 2, later.id);
+      database.pragma("ignore_check_constraints = OFF");
+      expect(() => sessions.inventory(now)).toThrow("Malformed stored coordination session.");
+      database.prepare("UPDATE controller_settings SET value_json='{}' WHERE key='authentication'").run();
+      expect(() => sessions.inventory(now)).toThrow();
+    } finally { database.close(); }
+  });
+
+  it("deletes exactly the presented open rows, live or expired, and rolls the whole batch back on a stale, foreign or closed row", () => {
+    const { database, sessions, policy, open } = world();
+    try {
+      const unused = open(base(policy));
+      const agent = open(agentRow(policy, "agent-1", 1));
+      const used = sessions.use(agent, T0 + 1);
+      const operator = open(operatorRow(policy));
+      const human = open(humanRow(policy, "human-1"));
+      const receipt = sessions.close(human, T0 + 2);
+      // Created last: a creation at T0 or later would sweep it.
+      const expired = open(base(policy, T0 - COORDINATION_FIRST_USE_MS));
+      const foreign = randomUUID();
+      rawInsert(database).run(foreign, hex(), hex(), policy.policyGeneration, T0, T0 + COORDINATION_FIRST_USE_MS);
+      const foreignRow = sessions.read(foreign)!;
+      const everything = [unused.id, used.id, operator.id, expired.id, receipt.id, foreign].sort();
+      // The valid row comes first: its deletion inside the transaction must roll back with the refusal.
+      const refusals: Array<[CoordinationRow, string]> = [
+        [agent, "stale_row"], [{ ...used, verifier: hex() }, "stale_row"], [{ ...used, credentialGeneration: 2 }, "stale_row"],
+        [{ ...used, expiresAt: used.expiresAt - 1 }, "stale_row"], [{ ...used, id: randomUUID() }, "stale_row"], [human, "stale_row"],
+        [foreignRow, "policy_mismatch"], [receipt, "closed"],
+      ];
+      for (const [presented, code] of refusals) {
+        expect(() => sessions.invalidate([unused, presented]), JSON.stringify(presented)).toThrow(conflict(code));
+        expect(rows(database)).toEqual(everything);
+      }
+      // Malformed input, a repeated ID and a batch over the bound are refused before any transaction.
+      const malformed: unknown[] = [null, undefined, unused, { length: 1, 0: unused }, [null], [{ ...unused, id: "x" }], [{ ...unused, closedAt: T0 }],
+        [operator, operator], [operator, { ...operator }], Array.from({ length: COORDINATION_INVENTORY_LIMIT + 1 }, () => base(policy))];
+      for (const input of malformed) {
+        expect(() => sessions.invalidate(input as CoordinationRow[]), String(input)).toThrow(TypeError);
+        expect(rows(database)).toEqual(everything);
+      }
+      // The bound itself is accepted, and every distinct unknown row is stale.
+      expect(() => sessions.invalidate(Array.from({ length: COORDINATION_INVENTORY_LIMIT }, () => base(policy)))).toThrow(conflict("stale_row"));
+      // No age requirement: a just-created row, a used row and an expired open row go together.
+      sessions.invalidate([used, expired, unused]);
+      expect(rows(database)).toEqual([operator.id, receipt.id, foreign].sort());
+      expect(() => sessions.invalidate([used])).toThrow(conflict("stale_row"));
+      expect(sessions.read(receipt.id)).toEqual(receipt);
+      // A generation change written past the policy save: the rows stay and invalidation refuses them.
+      const { value_json } = database.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").get() as { value_json: string };
+      database.prepare("UPDATE controller_settings SET value_json=? WHERE key='authentication'")
+        .run(JSON.stringify({ ...JSON.parse(value_json) as object, generation: policy.policyGeneration + 1 }));
+      expect(() => sessions.invalidate([operator])).toThrow(conflict("policy_mismatch"));
+      // Empty input writes nothing and opens no transaction, so even a corrupted policy is not read.
+      database.prepare("UPDATE controller_settings SET value_json='{}' WHERE key='authentication'").run();
+      expect(() => sessions.invalidate([])).not.toThrow();
+      expect(() => sessions.invalidate([operator])).toThrow();
+      expect(rows(database)).toEqual([operator.id, receipt.id, foreign].sort());
+    } finally { database.close(); }
+  });
+
+  it("frees a revoked credential's slots for its account's replacement; another owner, the receipts and a restart keep theirs", async () => {
+    const path = temporaryPath();
+    let store = new SqliteStateStore(path, undefined, { admission: "strict" });
+    try {
+      let port = store.coordinationSessions();
+      const admitted = <T>(work: () => T) => store.admission.run(work);
+      const refusal = (write: () => unknown) => admitted(() => { try { write(); return null; } catch (error) { return error; } });
+      const policy = await admitted(() => port.policy());
+      const create = (row: CoordinationRow) => admitted(() => { port.create(row, row.createdAt); return row; });
+      // The account's receipts (credential 1) and its full live MCP budget: 24 rows of credential 1 and 8 of credential 2.
+      const receipts: CoordinationRow[] = [];
+      for (let index = 0; index < 16; index += 1) {
+        const row = await create(agentRow(policy, "agent-a", 1));
+        receipts.push(await admitted(() => port.close(row, T0)));
+      }
+      const revokedLive: CoordinationRow[] = [], keptLive: CoordinationRow[] = [];
+      for (let index = 0; index < 24; index += 1) revokedLive.push(await create(agentRow(policy, "agent-a", 1, T0 + 1)));
+      for (let index = 0; index < 8; index += 1) keptLive.push(await create(agentRow(policy, "agent-a", 2, T0 + 1)));
+      expect(revokedLive.length + keptLive.length).toBe(COORDINATION_LIMITS.mcpOwner);
+      // A second owner as the control: live sessions and a receipt.
+      const control = [] as CoordinationRow[];
+      for (let index = 0; index < 8; index += 1) control.push(await create(agentRow(policy, "agent-b", 9, T0 + 1)));
+      const controlReceipt = await admitted(() => port.close(control.pop()!, T0 + 1));
+      const at = T0 + 2;
+      expect(await refusal(() => port.create(agentRow(policy, "agent-a", 3, at), at))).toEqual(conflict("capacity"));
+      // Strict admission: neither the inventory nor the invalidation runs outside an admitted phase.
+      expect(() => port.inventory(at)).toThrow();
+      expect(() => port.invalidate(revokedLive)).toThrow();
+      // Bootstrap's decision: credential 1 is revoked. The inventory lists open rows only, never receipts.
+      const before = await admitted(() => port.inventory(at));
+      expect(before).toHaveLength(revokedLive.length + keptLive.length + control.length);
+      const invalid = before.filter(row => row.accountId === "agent-a" && row.credentialId === agentToken(1));
+      expect(invalid).toEqual([...revokedLive].sort((left, right) => left.id < right.id ? -1 : 1));
+      await admitted(() => port.invalidate(invalid));
+      const after = await admitted(() => port.inventory(at));
+      expect(after).toEqual(before.filter(row => !invalid.includes(row)));
+      for (const row of [...receipts, controlReceipt, ...control, ...keptLive]) expect(await admitted(() => port.read(row.id))).toEqual(row);
+      // The replacement credential regains exactly the freed live slots; the receipts still count toward the retained bound.
+      const replacement: CoordinationRow[] = [];
+      for (let index = 0; index < revokedLive.length; index += 1) replacement.push(await create(agentRow(policy, "agent-a", 3, at)));
+      expect(await refusal(() => port.create(agentRow(policy, "agent-a", 3, at), at))).toEqual(conflict("capacity"));
+      expect(await admitted(() => port.capacity(agentRow(policy, "agent-b", 9, at), at))).toBe(true);
+      const listed = await admitted(() => port.inventory(at));
+      // A restart: a new owner of the same database lists the same rows, and nothing invalidated returns.
+      store.close();
+      store = new SqliteStateStore(path, undefined, { admission: "strict" });
+      port = store.coordinationSessions();
+      expect(await admitted(() => port.inventory(at))).toEqual(listed);
+      for (const row of revokedLive) {
+        expect(await admitted(() => port.read(row.id))).toBeNull();
+        expect(await refusal(() => port.use(row, at))).toEqual(conflict("stale_row"));
+      }
+      expect(await refusal(() => port.invalidate(revokedLive.slice(0, 1)))).toEqual(conflict("stale_row"));
+      for (const row of [...receipts, controlReceipt]) expect(await admitted(() => port.read(row.id))).toEqual(row);
+      expect(await refusal(() => port.invalidate([receipts[0]!]))).toEqual(conflict("closed"));
+      expect(await refusal(() => port.create(agentRow(policy, "agent-a", 4, at), at))).toEqual(conflict("capacity"));
+      expect(await admitted(() => port.counts(at))).toEqual({ mcp: COORDINATION_LIMITS.mcpOwner + control.length, other: 0 });
     } finally { store.close(); }
   });
 });

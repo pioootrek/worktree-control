@@ -1,15 +1,17 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema, JSONRPCRequestSchema, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema,
+import { CallToolRequestSchema, CancelledNotificationSchema, InitializeRequestSchema, JSONRPCNotificationSchema, JSONRPCRequestSchema, JSONRPCResultResponseSchema,
+  ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, PingRequestSchema,
   ReadResourceRequestSchema, type ListResourcesResult, type ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { canonicalJson, OperationError, publicError } from "../modules/operations";
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
-import { fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders,
-  writeOperationsResponse, type OperationsHttpRuntime } from "./operations-http";
+import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure,
+  presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
+  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsMintResult } from "./operations-http";
 import { parseOperationsPath } from "./operations-path";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
   type ProjectResourceTarget } from "./operations-mcp-resources";
@@ -307,7 +309,147 @@ export function isOperationsMcpOrigin(originHeader: string, localPort: number | 
   } catch { return false; }
 }
 
-/** Mounted on the separate MCP listener. Each handle owns exactly one SDK pair. */
+/**
+ * The coordination handle header of `/mcp/operations` (D1c-2): the request
+ * presentation of a session secret, and the response header of a fresh
+ * successful initialize. It never reaches the SDK.
+ */
+export const MCP_SESSION_HEADER = "mcp-session-id";
+/** A handle as the MCP transport defines a session ID: visible ASCII, bounded here; the mint validates the exact secret. */
+const MCP_HANDLE = /^[\x21-\x7e]{1,256}$/;
+/** Upper bound of a refusal's Retry-After taken from a mint's guidance. */
+const MAX_RETRY_AFTER_SECONDS = 3600;
+const invalidPresentation = () => new OperationError("unauthenticated", "invalid_coordination_presentation");
+
+/**
+ * The coordination handle one `/mcp/operations` request presents, from raw
+ * headers so Node cannot join duplicates; `undefined` when absent. Throws
+ * `unauthenticated`/`invalid_coordination_presentation` for a repeated or
+ * malformed `Mcp-Session-Id` and for any `Coordination-Session` or
+ * `Coordination-Operator`, which belong to the API and unix listeners. The
+ * value is a secret: it is never part of an error.
+ */
+export function operationsMcpHandle(request: Pick<IncomingMessage, "rawHeaders">): string | undefined {
+  const handles: string[] = [];
+  for (let i = 0; i < request.rawHeaders.length; i += 2) {
+    const name = request.rawHeaders[i].toLowerCase();
+    if (name === COORDINATION_SESSION_HEADER || name === COORDINATION_OPERATOR_HEADER) throw invalidPresentation();
+    if (name === MCP_SESSION_HEADER) handles.push(request.rawHeaders[i + 1]);
+  }
+  if (handles.length > 1) throw invalidPresentation();
+  const [handle] = handles;
+  if (handle !== undefined && !MCP_HANDLE.test(handle)) throw invalidPresentation();
+  return handle;
+}
+
+/**
+ * Whether a mint refusal of a presented handle is a coordination refusal (a
+ * stale, closed, changed or unusable binding) rather than a credential one.
+ * Only such a refusal of a request with a valid JSON-RPC ID is answered as a
+ * JSON-RPC error over HTTP 200, so that a proxy neither reinitializes and
+ * resends (404) nor reauthorizes and resends (401).
+ */
+export function isCoordinationRefusal(error: PublicOperationError): boolean {
+  return error.status === 401 && error.reason.includes("coordination");
+}
+
+/** A mint's retry guidance, only as a safe integer within bounds. */
+function retryAfterOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RETRY_AFTER_SECONDS ? value : undefined;
+}
+
+/**
+ * Whether a buffered SDK answer is exactly a successful JSON-RPC result for
+ * the request ID `id` (same type and value): HTTP 200 and the SDK's strict
+ * result response shape. Anything else, an error, a batch or another ID, is no success.
+ */
+export function isSdkResultFor(output: { status: number; buffer: Buffer }, id: string | number): boolean {
+  if (output.status !== 200) return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(output.buffer.toString("utf8")); } catch { return false; }
+  const result = JSONRPCResultResponseSchema.safeParse(parsed);
+  return result.success && result.data.id === id;
+}
+
+/**
+ * Whether a buffered SDK answer carries any JSON-RPC result, alone or in a
+ * batch, whatever its ID or status. Text that is no JSON carries none.
+ */
+export function carriesResult(output: { buffer: Buffer }): boolean {
+  let parsed: unknown;
+  try { parsed = JSON.parse(output.buffer.toString("utf8")); } catch { return false; }
+  const hasResult = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, "result");
+  return Array.isArray(parsed) ? parsed.some(hasResult) : hasResult(parsed);
+}
+
+/**
+ * The fresh secret of a released `coordination.open` value: its own string
+ * `secret` property when it can be a header value; `undefined` otherwise
+ * (a receipt alone, or anything unusable).
+ */
+export function freshCoordinationSecret(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, "secret");
+  const secret: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
+  return typeof secret === "string" && MCP_HANDLE.test(secret) ? secret : undefined;
+}
+
+/**
+ * The key of one outstanding bound request: the trusted session ID and
+ * generation of its lease and its typed JSON-RPC ID. The number `7` and the
+ * string `"7"` are different keys.
+ */
+export function outstandingRequestKey(sessionId: string, generation: number, id: string | number): string {
+  return JSON.stringify([sessionId, generation, typeof id === "number" ? "number" : "string", id]);
+}
+
+/**
+ * The request a valid `notifications/cancelled` notification names, or
+ * `undefined` for anything else: the notification must satisfy the SDK's
+ * strict notification and cancellation schemas and carry a request ID.
+ */
+export function cancelledRequestId(body: unknown): string | number | undefined {
+  if (!JSONRPCNotificationSchema.safeParse(body).success) return undefined;
+  const cancelled = CancelledNotificationSchema.safeParse(body);
+  return cancelled.success ? cancelled.data.params.requestId : undefined;
+}
+
+/** A minted lease as this adapter holds it: captured members, a guarded idempotent release. */
+type HeldLease = {
+  readonly sessionId: string | null; readonly generation: number | null;
+  readonly activity: (signal?: AbortSignal) => Promise<void>; readonly release: () => void;
+};
+/** The authentication context of a successful mint. */
+type MintedContext = Extract<OperationsMintResult, { ok: true }>["context"];
+/** One registered outstanding bound request: `cancel` stops it unless its one write was attempted. */
+type Outstanding = { readonly cancel: () => void };
+
+/**
+ * The empty 200 of a confirmed DELETE close, with the adapter's fixed response
+ * headers and no body. Throws like any write; the caller owns that failure.
+ */
+function writeEmptyResponse(response: ServerResponse): void {
+  response.writeHead(200, { "Cache-Control": "no-store", "Content-Length": "0", "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'" });
+  response.end();
+}
+
+/**
+ * Mounted on the separate MCP listener. Each handle owns exactly one SDK pair.
+ *
+ * Coordination (D1c-2): a POST initialize without a handle mints an `open`
+ * presentation (limiter and budget before any SDK construction); only the
+ * SDK's exact successful negotiation for that ID is then released by
+ * `coordination.open`, whose confirmed commit writes the fresh secret in
+ * `Mcp-Session-Id` beside the buffered answer. A request with a handle mints
+ * an `active` presentation and is bound; a stale binding of a request with a
+ * valid ID is a JSON-RPC error over HTTP 200 before the SDK. A bound ping that
+ * the SDK answers is released by `coordination.renew`; a bound tool call or
+ * resource read records qualifying use at accepted dispatch and at settlement.
+ * A DELETE with an empty body closes the presented session (`coordination.close`)
+ * and answers an empty 200. GET and other methods answer 405 with
+ * `Allow: POST, DELETE`. A request without a handle stays unbound as before.
+ */
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
   limits?: { bodyBytes?: number; responseBytes?: number; deadlineMs?: number; maxInFlight?: number; operationBodyBytes?: Readonly<Record<string, number>> };
@@ -319,6 +461,9 @@ export function createOperationsMcp(options: {
   // Every tool shares one path and the bounded read precedes parsing, so the outer ceiling is the largest declared one.
   const outerBodyBytes = Math.max(limits.bodyBytes, ...Object.values(limits.operationBodyBytes).map(bytes => bytes + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES));
   const accepted = new Set<Promise<void>>(), cancellations = new Set<() => void>();
+  // Outstanding bound requests by session, generation and typed RPC ID. Each accepted request registers at most one
+  // entry and only its owner removes it, after the request fully settled, so the map never outgrows `maxInFlight`.
+  const outstanding = new Map<string, Outstanding>();
   let closing = false;
   const failure = (category: ConstructorParameters<typeof OperationError>[0], reason: string) => publicError(new OperationError(category, reason));
   const path = (request: IncomingMessage) => parseOperationsPath(request.url ?? "", runtime.supported ? runtime.registry.idsOn("mcp") : []);
@@ -355,12 +500,17 @@ export function createOperationsMcp(options: {
     if (response.destroyed || response.writableFinished) closed();
     const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
     const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
-    /** A refusal's bytes: the HTTP envelope before engagement, afterwards a JSON-RPC error with the request's ID. */
-    const writeRefusal = (error: PublicOperationError) => {
-      if (!engaged || rpcId === undefined) { operationsFailure(response, error); return; }
+    /**
+     * A refusal's bytes: the HTTP envelope before engagement, afterwards a JSON-RPC error with the request's ID.
+     * `retryAfterSeconds`: a mint refusal's bounded guidance; otherwise a retryable error keeps `Retry-After: 1`.
+     */
+    const writeRefusal = (error: PublicOperationError, retryAfterSeconds?: number) => {
+      if (!engaged || rpcId === undefined) { operationsFailure(response, error, retryAfterSeconds); return; }
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.destroy(); return; }
-      if (error.retry === "retry") response.setHeader("Retry-After", "1");
+      const retryAfter = retryAfterOf(retryAfterSeconds);
+      if (retryAfter !== undefined) response.setHeader("Retry-After", String(retryAfter));
+      else if (error.retry === "retry") response.setHeader("Retry-After", "1");
       writeOperationsResponse(response, 200, JSON.stringify({ jsonrpc: "2.0", id: rpcId,
         error: { code: -32000, message: error.reason, data: error } }));
     };
@@ -368,28 +518,97 @@ export function createOperationsMcp(options: {
      * A release's synchronous refusal (`ReadReleaseOptions.refuse`, a mutation's `refuse`): written inside the
      * admitted phase that established it. A throw reaches the runner as a failed delivery; the response is ended.
      */
-    const refuseInPhase = (error: PublicOperationError) => { transmit(() => { writeRefusal(error); }); };
+    const refuseInPhase = (error: PublicOperationError, retryAfterSeconds?: number) => { transmit(() => { writeRefusal(error, retryAfterSeconds); }); };
     /**
      * A refusal written by this adapter outside any release. Nothing once the one write was attempted: a
      * delivered answer stands, a failed one only ends the response. Never throws.
      */
-    const refuse = (error: PublicOperationError) => {
+    const refuse = (error: PublicOperationError, retryAfterSeconds?: number) => {
       if (wired) { if (deliveryFailed) terminateOperationsResponse(response); return; }
-      try { refuseInPhase(error); } catch { /* transmit ended the response; nothing is written again. */ }
+      try { refuseInPhase(error, retryAfterSeconds); } catch { /* transmit ended the response; nothing is written again. */ }
     };
+    // Each lease a mint returned gives its hold back once, after the response settled, the SDK pair was disposed
+    // and every handler of this request settled; never earlier, also not on a disconnect.
+    const leases: (() => void)[] = [];
+    /**
+     * Captures a minted lease's members once. Its release is registered even when the lease is unusable; it is
+     * synchronous, idempotent and never throws. `null` for an unusable lease.
+     */
+    const holdLease = (value: unknown): HeldLease | null | undefined => {
+      if (value === undefined) return undefined;
+      let activity: unknown, release: unknown, sessionId: unknown, generation: unknown;
+      try {
+        if (typeof value === "object" && value !== null) ({ activity, release, sessionId, generation } = value as Record<string, unknown>);
+      } catch { /* A throwing member offers no lease. */ }
+      let released = false;
+      const give = () => {
+        if (released || typeof release !== "function") return;
+        released = true;
+        try {
+          const returned: unknown = Reflect.apply(release, value, []);
+          if ((typeof returned === "object" || typeof returned === "function") && returned !== null && typeof (returned as { then?: unknown }).then === "function") {
+            Promise.resolve(returned).catch(() => undefined);
+          }
+        } catch { /* Releasing never changes the answer. */ }
+      };
+      leases.push(give);
+      if (typeof activity !== "function" || typeof release !== "function") return null;
+      return Object.freeze({
+        sessionId: typeof sessionId === "string" && sessionId.length > 0 && sessionId.length <= 256 ? sessionId : null,
+        generation: typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : null,
+        activity: (signal?: AbortSignal) => new Promise<unknown>(resolve => { resolve(Reflect.apply(activity as () => unknown, value, signal === undefined ? [] : [signal])); }).then(() => undefined),
+        release: give,
+      });
+    };
+    type Minted = { readonly ok: true; readonly context: MintedContext; readonly lease: HeldLease | undefined }
+      | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number };
+    /**
+     * Every mint of this request. Without a presentation the call is the unbound one, and a lease returned anyway
+     * is given back at once. With one, a success without a usable lease is refused, never run unbound; an `active`
+     * lease must name its session and generation, the identity of cross-request cancellation.
+     */
+    const mint = async (presented: ReturnType<typeof presentedCredentials>, presentation?: OperationsCoordinationPresentation): Promise<Minted> => {
+      const minted = presentation === undefined
+        ? await runtime.mint("mcp", presented, null, { signal: abort.signal })
+        : await runtime.mint("mcp", presented, null, { signal: abort.signal }, presentation);
+      if (!minted.ok) return minted;
+      const lease = holdLease(minted.coordination);
+      if (presentation === undefined) {
+        lease?.release();
+        return { ok: true, context: minted.context, lease: undefined };
+      }
+      if (!lease || (presentation.kind === "active" && (lease.sessionId === null || lease.generation === null))) {
+        return { ok: false, error: failure("internal", "coordination_lease_missing") };
+      }
+      return { ok: true, context: minted.context, lease };
+    };
+    /** Qualifying use before any work: a failure refuses the request; cancellation and the deadline keep their own answers. */
+    const startActivity = async (lease: HeldLease) => {
+      const stopped = () => timedOut ? new OperationError("unavailable", "request_timed_out", { retry: "retry" })
+        : new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+      if (abort.signal.aborted) throw stopped();
+      try { await lease.activity(abort.signal); } catch (error) {
+        if (abort.signal.aborted) throw stopped();
+        throw error;
+      }
+    };
+    // The lease whose qualifying use started; its settlement is recorded once, best effort, when the work settled.
+    let qualified: HeldLease | undefined;
+    // This request's own outstanding registration, removed only by this request after it fully settled.
+    let registered: { readonly key: string; readonly entry: Outstanding } | undefined;
     try {
       const parsed = path(request);
       if (!parsed.claimed || parsed.surface !== "mcp" || request.url !== "/mcp/operations") {
         refuse(failure("not_found", "operation_not_found")); return;
       }
-      if (request.method !== "POST") {
-        response.setHeader("Allow", "POST");
+      if (request.method !== "POST" && request.method !== "DELETE") {
+        response.setHeader("Allow", "POST, DELETE");
         refuse({ ...failure("invalid_request", "method_not_allowed"), status: 405 }); return;
       }
       if (closing || (runtime.supported && !runtime.eligible())) { refuse(failure("unavailable", "release_not_eligible")); return; }
       if (!runtime.supported) {
-        const minted = await runtime.mint("mcp", presentedCredentials(request, "refuse"), null, { signal: abort.signal });
-        refuse(minted.ok ? failure("unauthenticated", "unknown_mode") : minted.error); return;
+        const minted = await mint(presentedCredentials(request, "refuse"));
+        refuse(minted.ok ? failure("unauthenticated", "unknown_mode") : minted.error, minted.ok ? undefined : minted.retryAfterSeconds); return;
       }
       // Fail closed for browser Origins. The canonical loopback origin must match
       // the local socket port; a supplied Host is never an authority for this check.
@@ -399,9 +618,32 @@ export function createOperationsMcp(options: {
       // MCP never promotes a token carried by a legacy secret header. The
       // shared classifier preserves raw multiplicity for the acceptance table.
       validateOperationsSingletonHeaders(request, ["accept", "mcp-protocol-version"]);
+      if (!runtime.supported) { refuse(failure("unauthenticated", "unknown_mode")); return; }
+      // Before the body: a presentation fault never reaches mint, the store or the SDK. The handle is a secret.
+      const handle = operationsMcpHandle(request);
+      const presented = presentedCredentials(request, "refuse");
+      const deadline = runtime.runtime.now() + limits.deadlineMs;
+      // Every release writes its own final refusal inside the admitted phase that established it (`refuse`); a
+      // release that returns `refused` without writing leaves it to this adapter, and `refuse` never writes twice.
+      const releaseOptions = { eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, refuse: refuseInPhase };
+      if (request.method === "DELETE") {
+        // Closing a session: no JSON-RPC exchange exists, so every refusal is the HTTP envelope. The body is empty
+        // and the handle presents the close purpose; a missing handle cannot close anything.
+        if (handle === undefined) throw invalidPresentation();
+        await readBoundedBody(request, { limit: 0, timeoutMs: limits.deadlineMs, signal: abort.signal });
+        const minted = await mint(presented, Object.freeze({ kind: "close" as const, secret: handle }));
+        if (!minted.ok) { refuse(minted.error, minted.retryAfterSeconds); return; }
+        const closer = runtime.registry.get("coordination.close");
+        if (!closer || closer.kind !== "mutation") { refuse(failure("not_found", "operation_not_found")); return; }
+        const released = await runtime.runner.mutationRelease(closer, minted.context, {}, { ...releaseOptions,
+          // The close receipt, confirmed under fresh authority, answers an empty 200 in one write.
+          commit() { transmit(() => { writeEmptyResponse(response); }); } });
+        if (released.status === "commit_failed") abandonDelivery();
+        else if (released.status === "refused") refuse(released.error);
+        return;
+      }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers["content-type"] ?? "")) throw new BoundaryError(400, "invalid_request");
       // Same bearer order as HTTP: strict bounded body, then admitted mint.
-      const deadline = runtime.supported ? runtime.runtime.now() + limits.deadlineMs : 0;
       const text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal });
       // The streamed bytes: the reader decodes strictly and keeps a byte order mark, so this is the count it read.
       const streamed = Buffer.byteLength(text, "utf8");
@@ -410,15 +652,52 @@ export function createOperationsMcp(options: {
       const declared = declaredRequestBytes(body as Record<string, unknown>, limits.operationBodyBytes);
       if (streamed > (declared === undefined ? limits.bodyBytes : declared + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES)) throw new BoundaryError(413, "request_too_large");
       if (declared !== undefined) envelopeBytes = 3 * limits.responseBytes + 128 + Buffer.byteLength(JSON.stringify((body as { id: unknown }).id), "utf8");
-      const minted = await runtime.mint("mcp", presentedCredentials(request, "refuse"), null, { signal: abort.signal });
-      if (!minted.ok) { refuse(minted.error); return; }
-      if (!runtime.supported) { refuse(failure("unauthenticated", "unknown_mode")); return; }
+      const message = body as Record<string, unknown>;
+      // The typed ID of a request the SDK's strict JSON-RPC schema accepts; `undefined` for anything else.
+      const validId = JSONRPCRequestSchema.safeParse(message).success ? message.id as string | number : undefined;
+      // An initialize starts an independent session: a handle supplied with it is invalid, never resumed or ignored.
+      if (handle !== undefined && own(message, "method") === "initialize") throw invalidPresentation();
+      // Only a well-formed initialize request without a handle opens; a malformed one stays unbound for the SDK to refuse.
+      const opening = handle === undefined && validId !== undefined && InitializeRequestSchema.safeParse(message).success;
+      const presentation: OperationsCoordinationPresentation | undefined = handle !== undefined ? Object.freeze({ kind: "active" as const, secret: handle })
+        : opening ? Object.freeze({ kind: "open" as const }) : undefined;
+      // An open mint also passes the initialize limiter and the shared budget, before any SDK construction.
+      const minted = await mint(presented, presentation);
+      if (!minted.ok) {
+        // A stale or unusable binding of a request with a valid ID: a JSON-RPC error over HTTP 200, before the SDK, so
+        // that no proxy reinitializes or reauthorizes and resends. Credential refusals keep their HTTP envelope.
+        if (handle !== undefined && validId !== undefined && isCoordinationRefusal(minted.error)) { rpcId = validId; engaged = true; }
+        refuse(minted.error, minted.retryAfterSeconds); return;
+      }
+      // The lease of a bound request: a verified handle. Absent for an unbound request and for an open.
+      const lease = presentation?.kind === "active" ? minted.lease : undefined;
+      if (lease && validId !== undefined) {
+        // The trusted session and generation with the typed RPC ID: a duplicate outstanding ID within that session is
+        // refused, and the original keeps its registration.
+        const key = outstandingRequestKey(lease.sessionId!, lease.generation!, validId);
+        if (outstanding.has(key)) { refuse(failure("invalid_request", "duplicate_request_id")); return; }
+        if (outstanding.size >= limits.maxInFlight) { refuse(failure("busy", "listener_capacity")); return; }
+        // Stops this request's delivery and waiters; once its one write was attempted the answer stands.
+        const entry: Outstanding = Object.freeze({ cancel: () => { if (!wired) abort.abort(); } });
+        outstanding.set(key, entry); registered = { key, entry };
+      }
+      // A validated cancellation by a bound notification names an outstanding request of the same session alone. Its
+      // target is the exact entry registered now, before the SDK and the witness: a request registered later under the
+      // same typed ID, also while this notification awaits delivery, is never cancelled by it.
+      const cancelledId = lease ? cancelledRequestId(message) : undefined;
+      const cancelKey = lease && cancelledId !== undefined ? outstandingRequestKey(lease.sessionId!, lease.generation!, cancelledId) : undefined;
+      const cancelTarget = cancelKey === undefined ? undefined : outstanding.get(cancelKey);
+      /** Applied inside the admitted commit that delivered the notification's answer, after its write. Never throws. */
+      const applyCancellation = () => {
+        if (cancelKey === undefined || cancelTarget === undefined || cancelTarget === registered?.entry) return;
+        // Only while the map still holds that exact entry: a settled target, or its successor, is left alone.
+        if (outstanding.get(cancelKey) !== cancelTarget) return;
+        try { cancelTarget.cancel(); } catch { /* A cancellation never changes this answer. */ }
+      };
+      // An initialize answered without opening (no handle and no accepted negotiation) may never carry a success.
+      const initializeMethod = own(message, "method") === "initialize";
       const operation = runtime.registry.get("session.describe");
       if (!operation) { refuse(failure("not_found", "operation_not_found")); return; }
-      // Every release writes its own final refusal inside the admitted phase that established it (`refuse`); a
-      // release that returns `refused` without writing leaves it to this adapter, and `refuse` never writes twice.
-      const releaseOptions = { eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, refuse: refuseInPhase };
-      const message = body as Record<string, unknown>;
       // From here a refusal is a JSON-RPC error carrying the request's ID.
       const engage = () => { rpcId = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined; engaged = true; };
       // The one CallTool handler asks this for the called tool's released result. It
@@ -509,9 +788,9 @@ export function createOperationsMcp(options: {
        * was written: nothing more is written for this request.
        */
       type Witness = { readonly serialized: string; readonly canonical: string; readonly fullAuthority: boolean };
-      const witness = async (): Promise<Witness | undefined> => {
+      const witness = async (context: MintedContext = minted.context): Promise<Witness | undefined> => {
         let snapshot: Witness | undefined;
-        const initial = await runtime.runner.readRelease(operation, minted.context, {}, { ...releaseOptions,
+        const initial = await runtime.runner.readRelease(operation, context, {}, { ...releaseOptions,
           commit(dto) {
             const serialized = JSON.stringify(dto);
             if (Buffer.byteLength(serialized) > limits.responseBytes) {
@@ -525,11 +804,63 @@ export function createOperationsMcp(options: {
         if (initial.status !== "committed") { refuse(initial.error); return undefined; }
         return wired ? undefined : snapshot;
       };
-      const releaseWitnessed = async (snapshot: { readonly canonical: string }, output: { status: number; buffer: Buffer }) => {
-        const released = await runtime.runner.readRelease(operation, minted.context, {}, {
-          ...releaseOptions, expectedCanonical: snapshot.canonical, commit: write(output) });
+      /** The SDK's buffered answer, written by the final witnessed phase; a bound cancellation applies after that write. */
+      const releaseWitnessed = async (snapshot: { readonly canonical: string }, output: { status: number; buffer: Buffer }, context: MintedContext = minted.context) => {
+        // Whatever the SDK and this adapter's schemas disagree on, an unbound negotiation success is never released.
+        if (initializeMethod && carriesResult(output)) { refuse(failure("invalid_request", "invalid_initialize")); return; }
+        const released = await runtime.runner.readRelease(operation, context, {}, {
+          ...releaseOptions, expectedCanonical: snapshot.canonical, commit() { write(output)(); applyCancellation(); } });
         if (released.status !== "committed") refuse(released.error);
       };
+      if (opening) {
+        const opener = runtime.registry.get("coordination.open");
+        if (!opener || opener.kind !== "mutation") { refuse(failure("not_found", "operation_not_found")); return; }
+        // The SDK negotiates first, buffered: nothing is written and no session exists yet.
+        const output = await collect(await dispatch(true));
+        if (isSdkResultFor(output, validId!)) {
+          // Only the SDK's accepted negotiation opens. The runner's confirmed release writes the fresh secret in
+          // `Mcp-Session-Id` beside that buffered answer, in the request's one write: no describe witness, no key.
+          const released = await runtime.runner.mutationRelease(opener, minted.context, {}, { ...releaseOptions,
+            commit(value: object) {
+              // Checked before the write: a value without a usable secret is a failed delivery with nothing written.
+              const secret = freshCoordinationSecret(value);
+              if (secret === undefined) throw new OperationError("internal", "coordination_secret_unavailable");
+              transmit(() => {
+                response.setHeader("Mcp-Session-Id", secret);
+                writeOperationsResponse(response, output.status, output.buffer.toString("utf8"));
+              });
+            } });
+          // The one delivery attempt failed: at most an unused session remains, under its own first-use deadline.
+          if (released.status === "commit_failed") abandonDelivery();
+          else if (released.status === "refused") refuse(released.error);
+          return;
+        }
+        // The SDK refused the negotiation: nothing opens. Its answer is released under an unbound describe witness.
+        const unbound = await mint(presented);
+        if (!unbound.ok) { refuse(unbound.error, unbound.retryAfterSeconds); return; }
+        const snapshot = await witness(unbound.context);
+        if (!snapshot) return;
+        await releaseWitnessed(snapshot, output, unbound.context);
+        return;
+      }
+      if (lease && validId !== undefined && PingRequestSchema.safeParse(message).success) {
+        const renewer = runtime.registry.get("coordination.renew");
+        if (!renewer || renewer.kind !== "mutation") { refuse(failure("not_found", "operation_not_found")); return; }
+        const output = await collect(await dispatch(true));
+        if (isSdkResultFor(output, validId)) {
+          // A bound ping renews the session: the SDK's buffered answer is written only by renewal's confirmed release.
+          // Renewal is no qualifying use.
+          const released = await runtime.runner.mutationRelease(renewer, minted.context, {}, { ...releaseOptions, commit() { write(output)(); } });
+          if (released.status === "commit_failed") abandonDelivery();
+          else if (released.status === "refused") refuse(released.error);
+          return;
+        }
+        // The SDK refused the ping: nothing renews, and its answer is released under the describe witness.
+        const snapshot = await witness();
+        if (!snapshot) return;
+        await releaseWitnessed(snapshot, output);
+        return;
+      }
       const hint = projectToolHint(message);
       const tool = hint ? runtime.registry.get(hint.operation) : undefined;
       const resource = hint ? null : projectResourceHint(message);
@@ -548,13 +879,23 @@ export function createOperationsMcp(options: {
         const snapshot = gate ?? await witness();
         if (!snapshot) return;
         listedFullAuthority = snapshot.fullAuthority;
+        // A failed qualifying start refuses the request instead of releasing the handler's answer. A holder, not a
+        // local: the handler sets it, and narrowing must not assume undefined.
+        const activity$: { failed?: { readonly error: unknown } } = {};
         answer = async (name, args) => {
           if (name !== "session_describe") throw new OperationError("not_found", "operation_not_found");
+          // An accepted call of a bound request: qualifying use before any work.
+          if (lease && !qualified) {
+            try { await startActivity(lease); } catch (error) { activity$.failed = { error }; throw error; }
+            qualified = lease;
+          }
           // Delegate input validation to the registered operation, not a transport schema.
           operation.parse(args);
           return Object.freeze({ ok: true as const, ...snapshot });
         };
-        await releaseWitnessed(snapshot, await collect(await dispatch(true)));
+        const output = await collect(await dispatch(true));
+        if (activity$.failed) { refuse(publicError(activity$.failed.error)); return; }
+        await releaseWitnessed(snapshot, output);
         return;
       }
       // A project tool or resource. The SDK decides first: only its dispatch of this tool's call,
@@ -592,6 +933,12 @@ export function createOperationsMcp(options: {
         engage();
         await releaseWitnessed(snapshot, await collect(first.answered));
         return;
+      }
+      // An accepted tool call or resource read of a bound request records qualifying use before any work; a
+      // listing does not. A failure refuses the request, and the handler is abandoned unanswered.
+      if (lease && (hint || resource?.method === "read")) {
+        await startActivity(lease);
+        qualified = lease;
       }
       // A project tool's or resource's answer is released by that operation alone: its envelope is
       // built outside admission and written only inside a fresh admitted phase of the same operation
@@ -687,10 +1034,16 @@ export function createOperationsMcp(options: {
       try { await server?.close(); }
       catch { /* Disposal errors are contained; the committed response cannot be replaced. */ }
       finally {
+        // Qualifying use at settlement, once and best effort: a failure leaves the start's record, which is
+        // never later than the actual use.
+        if (qualified) { try { await qualified.activity(); } catch { /* Conservative: the start's record stands. */ } }
         // A close that never settles retains ownership. A rejection must still
         // wait for real Node completion and remove every request-owned resource.
         try { await completed; }
         finally {
+          // Only this request removes its own registration, after it fully settled; then its leases are given back.
+          if (registered && outstanding.get(registered.key) === registered.entry) outstanding.delete(registered.key);
+          for (const give of leases.splice(0)) give();
           clearTimeout(timer); cancellations.delete(cancel);
           request.off("aborted", cancel); request.off("error", cancel);
           response.off("finish", finish); response.off("close", closed);

@@ -13,6 +13,7 @@ import {
   type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
   type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
 /**
  * The account-mode Projects tab: a read-only view of the shared project reads
@@ -33,6 +34,9 @@ import {
  * 401 still ends the session. Every read belongs to the mounted view: leaving
  * a project, the tab or the session aborts it, so no answer can land in a
  * later view or session. Nothing is stored.
+ *
+ * The list, status and worktree reads present the tab's coordination session
+ * of the signed-in generation; the client replaces a stale one itself.
  *
  * Discovered worktrees belong to the registrations the status showed when
  * they were found. A status that shows other registrations drops them for
@@ -135,7 +139,7 @@ interface ListView {
   removed: string | null;
 }
 
-export function AccountProjects({ onSessionLost }: { onSessionLost: () => void }) {
+export function AccountProjects({ coordination, onSessionLost }: { coordination: TabCoordination; onSessionLost: () => void }) {
   const { t } = useI18n();
   const read = useOwnedReads();
   const [view, setView] = useState<ListView>({ projects: null, selection: null, removed: null });
@@ -143,7 +147,7 @@ export function AccountProjects({ onSessionLost }: { onSessionLost: () => void }
   const [refreshes, setRefreshes] = useState(0);
 
   const readList = useCallback(async () => {
-    const outcome = await read(signal => listAllProjects(SESSION, signal));
+    const outcome = await read(signal => listAllProjects(SESSION, signal, coordination));
     if (!outcome) return;
     if (!outcome.ok) {
       if (outcome.failure === "session") onSessionLost();
@@ -162,7 +166,7 @@ export function AccountProjects({ onSessionLost }: { onSessionLost: () => void }
         removed: selected !== null && !kept ? selected.name : current.removed,
       };
     });
-  }, [onSessionLost, read]);
+  }, [coordination, onSessionLost, read]);
   const loadList = useCoalesced(readList);
   const refreshVisibility = useCallback(() => { void loadList(); }, [loadList]);
 
@@ -228,7 +232,7 @@ export function AccountProjects({ onSessionLost }: { onSessionLost: () => void }
       )}
       <p className="text-sm text-muted-foreground">{t("accountProjects.readOnly")}</p>
       {selected
-        ? <ProjectDetail key={selected.projectId} project={selected} refreshes={refreshes} onAccessLost={refreshVisibility} onSessionLost={onSessionLost} />
+        ? <ProjectDetail key={selected.projectId} project={selected} coordination={coordination} refreshes={refreshes} onAccessLost={refreshVisibility} onSessionLost={onSessionLost} />
         : <p className="py-10 text-muted-foreground">{t("account.noProjects")}</p>}
     </div>
   );
@@ -246,8 +250,9 @@ function registrationsOf(answer: ProjectStatusDetail | ProjectWorktreesResult): 
   return JSON.stringify(answer.registrations.map(entry => entry.registrationId));
 }
 
-function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
+function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessionLost }: {
   project: VisibleProject;
+  coordination: TabCoordination;
   /** Incremented by the panel's manual refresh. */
   refreshes: number;
   /** The project became unreadable: the panel refreshes its list once. */
@@ -284,7 +289,7 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
 
   const readStatus = useCallback(async () => {
     const epoch = accessEpoch.current;
-    const outcome = await read(signal => projectStatus(SESSION, projectId, signal));
+    const outcome = await read(signal => projectStatus(SESSION, projectId, signal, coordination));
     if (!outcome) return;
     if (epoch !== accessEpoch.current) {
       // Asked before access was lost: its answer, success or failure, predates the loss and shows nothing.
@@ -308,7 +313,7 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
     setStatus(outcome.value);
     setStatusFailure(null);
     setAccessLost(false);
-  }, [loseAccess, onSessionLost, projectId, read]);
+  }, [coordination, loseAccess, onSessionLost, projectId, read]);
   const loadStatus = useCoalesced(readStatus);
 
   useEffect(() => {
@@ -330,7 +335,7 @@ function ProjectDetail({ project, refreshes, onAccessLost, onSessionLost }: {
     const epoch = accessEpoch.current;
     const registrations = registrationEpoch.current;
     setDiscovery(current => ({ ...current, failure: null, loading: true }));
-    const outcome = await read(signal => projectWorktrees(SESSION, projectId, signal));
+    const outcome = await read(signal => projectWorktrees(SESSION, projectId, signal, coordination));
     discovering.current = false;
     if (!outcome) return;
     if (epoch !== accessEpoch.current) {

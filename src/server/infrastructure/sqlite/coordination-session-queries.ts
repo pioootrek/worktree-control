@@ -47,6 +47,15 @@ import { schemaTarget } from "./migration-registry";
  * has verified its expiry, `sweep` deletes them in bounded batches and
  * `activate` deletes them all at controller start, so a clock set back after
  * a refusal at expiry revives nothing.
+ *
+ * Credential revocation (D1c-2): a revoked token, a removed provider session
+ * or a disabled account already fails authentication, but its rows would hold
+ * their slots until expiry. Bootstrap reads `inventory` (the live rows of the
+ * current binding), verifies each row's credential itself, and passes the
+ * rows it found invalid to `invalidate`, which deletes exactly those open
+ * rows. Close receipts are not credentials and stay until their retention
+ * elapses. The store decides no validity: it only refuses a batch that no
+ * longer matches storage.
  */
 export { COORDINATION_SESSION_VERSION };
 /** Deadline of a session that has never been used, from its creation. */
@@ -77,6 +86,8 @@ export const COORDINATION_LIMITS = Object.freeze({
 });
 /** Most rows one sweep deletes. */
 export const COORDINATION_SWEEP_LIMIT = COORDINATION_LIMITS.physical;
+/** Most rows one `inventory` answers and one `invalidate` deletes: the physical bound. */
+export const COORDINATION_INVENTORY_LIMIT = COORDINATION_LIMITS.physical;
 
 /** One stored coordination session; the table's columns are the snake_case of these fields. */
 export interface CoordinationRow {
@@ -115,6 +126,8 @@ export interface CoordinationSessionPort {
   activate(mode: string, now: number): void;
   sweep(now: number): number;
   counts(now: number): CoordinationCounts;
+  inventory(now: number): readonly CoordinationRow[];
+  invalidate(rows: readonly CoordinationRow[]): void;
 }
 
 export type CoordinationSessionRefusal =
@@ -133,7 +146,9 @@ export type CoordinationSessionRefusal =
   /** The close receipt's retention has elapsed. */
   | "receipt_expired"
   /** Deletion of a row that is still live at `now`, or of a close receipt still retained. */
-  | "not_expired";
+  | "not_expired"
+  /** Invalidation of a closed row: a receipt is no credential and stays until its retention elapses. */
+  | "closed";
 
 /** Thrown by a write whose preconditions no longer hold inside its transaction; nothing was written. */
 export class CoordinationSessionConflict extends Error {
@@ -412,6 +427,78 @@ export class CoordinationSessionQueries implements CoordinationSessionPort {
     this.#outside();
     const at = time(now);
     return this.database.transaction(() => this.#sweep(at)).immediate();
+  }
+
+  /**
+   * Every live row at `now` (open, `now < expiresAt`) bound to the current
+   * installation and policy generation, across both pools: validated fresh
+   * copies, oldest first (`createdAt`, then ID), in one read. Rows of another
+   * binding never authorize and are activation's to delete, so they are not
+   * listed. Read-only; call under the same admission as the decisions made
+   * from it. Throws when the policy is missing or malformed, on a malformed
+   * stored row, and if more than {@link COORDINATION_INVENTORY_LIMIT} rows
+   * would be listed, which step 59's physical bound excludes.
+   */
+  inventory(now: number): readonly CoordinationRow[] {
+    const at = time(now);
+    const { installationId, policyGeneration } = this.policy();
+    const stored = this.database.prepare(`${SELECT} WHERE ${LIVE} AND installation_id=? AND policy_generation=?
+      ORDER BY created_at, id LIMIT ?`).all(at, installationId, policyGeneration, COORDINATION_INVENTORY_LIMIT + 1) as Array<Record<string, unknown>>;
+    if (stored.length > COORDINATION_INVENTORY_LIMIT) throw new Error("Coordination session inventory exceeds its bound.");
+    return stored.map(row => {
+      try {
+        return shape(row);
+      } catch {
+        throw new Error("Malformed stored coordination session.");
+      }
+    });
+  }
+
+  /**
+   * Deletes exactly the presented open rows, which bootstrap has found to
+   * hold invalid credentials (a revoked token, a removed provider session, a
+   * disabled account), so their slots return to their owners' budgets. At
+   * most {@link COORDINATION_INVENTORY_LIMIT} distinct, well-formed rows;
+   * otherwise a `TypeError` before any transaction. Empty input writes
+   * nothing and opens no transaction. Otherwise one immediate transaction
+   * checks, for every row, that the stored row equals the presented one in
+   * every field (`stale_row`), is bound to the current installation and
+   * policy generation (`policy_mismatch`) and is not closed (`closed`), and
+   * deletes it with a statement matching every stored field; any refusal
+   * rolls the whole batch back. No deadline is checked: an open row is
+   * deleted whether still live or already expired. It changes no claim, job
+   * or audit row; running work keeps its slot in bootstrap's memory.
+   */
+  invalidate(rows: readonly CoordinationRow[]): void {
+    this.#outside();
+    if (!Array.isArray(rows)) invalid("invalidation");
+    const length = rows.length;
+    if (length > COORDINATION_INVENTORY_LIMIT) invalid("invalidation size");
+    const presented: CoordinationRow[] = [];
+    const ids = new Set<string>();
+    for (let index = 0; index < length; index += 1) {
+      const row = shape(rows[index]);
+      if (ids.has(row.id)) invalid("invalidation duplicate");
+      ids.add(row.id);
+      presented.push(row);
+    }
+    if (presented.length === 0) return;
+    const exact = `DELETE FROM coordination_sessions WHERE ${FIELDS.map(field => `${column(field)} IS ?`).join(" AND ")}`;
+    this.database.transaction(() => {
+      const policy = this.policy();
+      const remove = this.database.prepare(exact);
+      for (const row of presented) {
+        const current = this.#stored(row.id);
+        if (!current || !same(current, row)) throw new CoordinationSessionConflict("stale_row");
+        if (current.installationId !== policy.installationId || current.policyGeneration !== policy.policyGeneration) {
+          throw new CoordinationSessionConflict("policy_mismatch");
+        }
+        if (current.closedAt !== null) throw new CoordinationSessionConflict("closed");
+        if (remove.run(...FIELDS.map(field => current[field])).changes !== 1) {
+          throw new Error("Coordination session invalidation changed an unexpected number of rows.");
+        }
+      }
+    }).immediate();
   }
 
   /** Live rows at `now`: the MCP listener's, and the API and unix listeners' together. */

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
@@ -8,6 +9,7 @@ import type {
   RegistrationWorktrees, SessionDescription,
 } from "../../src/features/projects/project-reads-client";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
+import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -29,6 +31,12 @@ import { accountOperationsFixture, answerAccountOperation, publicError, type Acc
  * bearer or product token is refused and recorded in `errors`. No
  * `/api/runtime/*` route is served: the retired read and the deferred
  * mutation, test and configuration routes answer 404 and are recorded.
+ *
+ * `coordination.*` is answered by `fixture.coordination` for the current
+ * cookie session. Each session object is its own credential identity, so a
+ * handle opened before a sign-out, an expiry or a new sign-in is refused
+ * under the next session. A project read with a handle is admitted only for
+ * the session that opened it; a read without one stays unbound.
  */
 
 export interface AccountFixtureOptions {
@@ -61,6 +69,10 @@ export interface AccountFixtureOptions {
   knowledge?: (body: Record<string, unknown>) => { status?: number; json: unknown };
   /** State of `/api/operations/account.*`; a fresh default store when omitted. */
   accountOperations?: AccountOperationsFixture;
+  /** The controller's coordination store; pass another tab's to share sessions between tabs. */
+  coordination?: CoordinationFixture;
+  /** Start signed in with this session object: another tab's `fixture.session` shares its cookie, and so its coordination identity. */
+  session?: AccountFixture["session"];
 }
 
 export interface AccountFixture {
@@ -86,6 +98,8 @@ export interface AccountFixture {
   holds: Set<string>;
   /** Account administration state and every call it received (headers included). */
   accountOperations: AccountOperationsFixture;
+  /** Coordination sessions and their lifecycle calls and read presentations, recorded apart from `projectCalls`. */
+  coordination: CoordinationFixture;
   /** What the account may read now; a test revokes, remaps or adds projects by changing it. */
   projects: FixtureProject[];
   /** Every project read with the credential headers it carried, recorded as it arrives (a held one included). */
@@ -262,6 +276,9 @@ function defaultKnowledge(body: Record<string, unknown>): { status?: number; jso
   return { json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
 }
 
+/** Each simulated cookie session object is one credential identity for coordination, across tabs. */
+const cookieSessions = new WeakMap<object, string>();
+
 /** The operations the project store answers; everything else under `/api/operations/` is account administration. */
 const PROJECT_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
 
@@ -284,6 +301,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     signOutAnswer: null,
     holds: new Set(),
     accountOperations: options.accountOperations ?? accountOperationsFixture(),
+    coordination: options.coordination ?? createCoordination(),
     projects: options.projects ?? defaultProjects(),
     projectCalls: [],
     projectReadOverride: null,
@@ -302,7 +320,14 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     },
   };
   if (options.preAuthenticated) fixture.establish();
+  if (options.session) fixture.session = options.session;
   let totpPending = false;
+  const cookieCredential = (): CoordinationCredential => {
+    const session = fixture.session;
+    if (!session) return { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) };
+    if (!cookieSessions.has(session)) cookieSessions.set(session, `cookie:${session.principal.id}:${randomUUID()}`);
+    return { identity: cookieSessions.get(session)! };
+  };
   page.on("pageerror", error => fixture.errors.push(error.message));
 
   await page.route("**/*", async route => {
@@ -401,6 +426,14 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           return route.fulfill({ status: answer.status ?? 200, json: answer.json });
         }
         default: {
+          if (operation !== null && isCoordinationOperation(operation)) {
+            // The cookie alone authenticates a lifecycle call, exactly as for a project read.
+            if (headers.authorization !== undefined || headers["x-worktree-control-token"] !== undefined) {
+              fixture.errors.push(`Coordination ${operation} carried a credential header`);
+              return fixture.coordination.answer(route, operation, { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) });
+            }
+            return fixture.coordination.answer(route, operation, cookieCredential());
+          }
           if (operation !== null) {
             if (projectCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
@@ -409,8 +442,9 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 fixture.errors.push(`Project read ${operation} carried a credential header`);
                 return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
               }
-              if (!fixture.session) return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
-              const answer = fixture.projectReadOverride?.(projectCall) ?? answerProjectRead(fixture.projects, fixture.session.principal.id, operation, projectCall.body);
+              const refused = fixture.coordination.admit(request, operation, cookieCredential());
+              if (refused) return reply(refused);
+              const answer = fixture.projectReadOverride?.(projectCall) ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body);
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
             }
             if (!fixture.session) {

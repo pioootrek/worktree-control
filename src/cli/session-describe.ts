@@ -1,7 +1,7 @@
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { z } from "zod";
-import { requestAdminSocket, type AdminSocketReply } from "../server/admin-socket";
+import { assertPrivateAdminSocket, COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, requestAdminSocket, type AdminReplyHeaders, type AdminSocketReply } from "../server/admin-socket";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SecurityFenceError, UpgradeError } from "../server/infrastructure/sqlite";
@@ -22,6 +22,7 @@ import { accountId as releasedAccountIdOf, authenticationModes, effectStates, er
   projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 import { AUTH_CLI_ACTOR } from "./auth-management";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
+import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -139,7 +140,7 @@ export function createThreadsCreateOutput(stdout: OutputStream = process.stdout,
 }
 
 /** Whether a decoded reply is exactly a released DTO; never transforms it. */
-type Validator = (value: unknown) => boolean;
+export type Validator = (value: unknown) => boolean;
 const zodValidator = (schema: z.ZodType): Validator => value => schema.safeParse(value).success;
 
 function replyDecoder(success: Validator) {
@@ -173,12 +174,47 @@ const projectWorktrees = z.object({ projectId: projectIdText, registrations: z.a
   worktrees: z.array(z.object({ path: z.string(), branch: z.string().nullable(), head: z.string(), shortHead: z.string(), detached: z.boolean(), locked: z.boolean(),
     prunable: z.boolean(), dirty: z.boolean().nullable() }).strict()).max(64), worktreesTruncated: z.boolean() }).strict()).max(16), registrationsTruncated: z.boolean() }).strict();
 
+/**
+ * The fixed reason of an operator session file refusal (D1c-2). It names
+ * neither the path nor any file content.
+ */
+export function operatorSessionReason(error: unknown): string {
+  return error instanceof OperatorSessionFileError ? `operator_session_${error.code}` : "operator_session_unavailable";
+}
+
+/** Whether a reply carries either coordination header: no answer of the unix listener returns the secret. */
+export function carriesCoordinationHeaders(headers: AdminReplyHeaders, operator: boolean): boolean {
+  return headers(COORDINATION_SESSION_HEADER).length !== 0 || (operator && headers(COORDINATION_OPERATOR_HEADER).length !== 0);
+}
+
+/**
+ * The saved operator session that an online bound read presents, or `null`
+ * when no file is saved. A malformed or unsafe file refuses the read, never
+ * becomes an unbound one; so does a socket that is not the controller's
+ * private one. Reads only: the file is neither changed nor removed here.
+ */
+function boundPresentation(paths: AppPaths): OperatorSessionFile | null {
+  let session: OperatorSessionFile | null;
+  try { session = readOperatorSession(paths.stateDirectory); }
+  catch (error) { throw localFailure(operatorSessionReason(error)); }
+  if (session === null) return null;
+  try { assertPrivateAdminSocket(paths.adminSocketPath); }
+  catch (error) { throw localFailure((error as { code?: unknown }).code === "admin_socket_missing" ? "admin_socket_missing" : "admin_socket_unsafe"); }
+  return session;
+}
+
 type OfflineRuntime = Extract<ReturnType<typeof buildOfflineOperationsRuntime>, { supported: true }>;
 interface LockFirstRead {
   /** The operation's exact path on the private socket. */
   path: AdminSocketReply["path"];
   input: Record<string, unknown>;
   success: Validator;
+  /**
+   * Online only: present the saved operator coordination session, when one is
+   * saved, as `Coordination-Session` and `Coordination-Operator` (D1c-2). The
+   * offline path never reads the file.
+   */
+  bound?: true;
   /** Release through the offline runner; `commit` emits inside admission. */
   release(runtime: OfflineRuntime, context: AuthenticationContext, options: { eligible(): boolean; connected(): boolean; deadline: number; commit(value: unknown): void }): Promise<ReadReleaseResult>;
 }
@@ -220,7 +256,7 @@ export function parseProjectsCommand(args: string[]): { operation: "project.list
 export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   const { operation, input } = parseProjectsCommand(args);
   const success = operation === "project.list" ? projectList : operation === "project.status" ? projectStatus : projectWorktrees;
-  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success: zodValidator(success), release(runtime, context, options) {
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success: zodValidator(success), bound: true, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered) return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return registered.kind === "query" ? runtime.runner.queryRelease(registered, context, input, options) : runtime.runner.readRelease(registered, context, input, options);
@@ -237,16 +273,23 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
+    const presented = read.bound ? boundPresentation(paths) : null;
+    const decode = replyDecoder(read.success);
     let result: unknown;
     try {
-      result = await requestAdminSocket(paths.adminSocketPath, read.input, 15_000, 256 * 1024,
-        { path: read.path, decode: replyDecoder(read.success) });
+      result = await requestAdminSocket(paths.adminSocketPath, read.input, 15_000, 256 * 1024, presented === null
+        ? { path: read.path, decode }
+        : { path: read.path, coordination: { secret: presented.secret, operator: presented },
+          decode(status, value, headers) {
+            if (carriesCoordinationHeaders(headers, true)) throw localFailure("admin_invalid_response");
+            return decode(status, value);
+          } });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
       throw localFailure(code === "ENOENT" ? "admin_socket_missing" : code === "ECONNREFUSED" ? "admin_socket_refused"
         : code === "admin_timeout" ? "admin_timeout" : code === "admin_response_limit" ? "admin_response_limit"
-        : code === "admin_invalid_response" ? "admin_invalid_response"
+        : code === "admin_invalid_response" ? "admin_invalid_response" : code === "admin_invalid_request" ? "admin_invalid_request"
         : cause instanceof SyntaxError || cause instanceof TypeError || cause instanceof ProviderAdminError ? "admin_invalid_response" : "admin_socket_failed");
     }
     emit(result); return;
@@ -378,7 +421,7 @@ const mutationFailure = z.object({ error: z.object({ category: z.enum(errorCateg
  * status matches its category and which satisfies the outcome invariants. The
  * read decoder, which requires `effect: null`, stays for the reads.
  */
-function mutationReplyDecoder(success: Validator) {
+export function mutationReplyDecoder(success: Validator) {
   return (status: number | undefined, value: unknown): unknown => {
     if (status === 200) {
       if (!success(value)) throw Object.assign(new Error("Invalid admin response."), { code: "admin_invalid_response" });

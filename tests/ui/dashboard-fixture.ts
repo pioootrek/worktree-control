@@ -4,6 +4,7 @@ import { resolve, sep } from "node:path";
 import type { Page, Request } from "@playwright/test";
 import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
+import { createCoordination, installationIdentity, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
@@ -100,19 +101,28 @@ export function installationSessionDescription(mode: "open" | "token", projectId
 }
 
 /**
- * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
- * with the credential rules of the acceptance table: open mode takes no credential, token mode
- * exactly one accepted installation bearer, and a product header or cookie is never accepted.
+ * The credential rules of the acceptance table for every `/api/operations/*` request: open mode
+ * takes no credential, token mode exactly one accepted installation bearer, and a product header
+ * or cookie is never accepted. The identity binds coordination sessions (see `coordination-fixture`).
  */
-function answerOperation(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean, accepted: readonly string[]) {
+function installationCredential(request: Request, openMode: boolean, accepted: readonly string[]): CoordinationCredential {
   const headers = request.headers();
-  if (request.method() !== "POST") return operationError("invalid_request", 405, "method_not_allowed", "none");
-  if (headers["x-worktree-control-token"] !== undefined) return unauthenticated("legacy_credential");
-  if (headers.cookie !== undefined) return unauthenticated(openMode ? "credential_in_open_mode" : "credential_not_accepted_here");
+  if (request.method() !== "POST") return { refusal: operationError("invalid_request", 405, "method_not_allowed", "none") };
+  if (headers["x-worktree-control-token"] !== undefined) return { refusal: unauthenticated("legacy_credential") };
+  if (headers.cookie !== undefined) return { refusal: unauthenticated(openMode ? "credential_in_open_mode" : "credential_not_accepted_here") };
   const authorization = headers.authorization;
-  if (openMode && authorization !== undefined) return unauthenticated("credential_in_open_mode");
-  if (!openMode && authorization === undefined) return unauthenticated("credential_required");
-  if (!openMode && !accepted.some(token => authorization === `Bearer ${token}`)) return unauthenticated("invalid_credential");
+  if (openMode && authorization !== undefined) return { refusal: unauthenticated("credential_in_open_mode") };
+  if (!openMode && authorization === undefined) return { refusal: unauthenticated("credential_required") };
+  if (!openMode && !accepted.some(token => authorization === `Bearer ${token}`)) return { refusal: unauthenticated("invalid_credential") };
+  return { identity: installationIdentity(authorization) };
+}
+
+/**
+ * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
+ * once `installationCredential` accepted the request.
+ */
+function answerOperation(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean) {
+  const headers = request.headers();
   if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
   let body: unknown;
   try { body = request.postDataJSON(); } catch { return invalidRequest(); }
@@ -202,6 +212,8 @@ export async function mountDashboard(
     /** Installation bearers the fixture accepts in token mode; the access token alone by default. */
     acceptedTokens?: string[];
     registry?: FixtureRegistry;
+    /** The controller's coordination store; pass another tab's to share sessions between tabs. */
+    coordination?: CoordinationFixture;
   } = {},
 ) {
   const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
@@ -209,6 +221,7 @@ export async function mountDashboard(
   const registry = options.registry ?? {};
   const openMode = options.openMode ?? false;
   const operations: FixtureOperationCall[] = [];
+  const coordination = options.coordination ?? createCoordination();
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
   const webRoot = resolve("out");
@@ -290,13 +303,16 @@ export async function mountDashboard(
       if (url.pathname.startsWith("/api/operations/")) {
         const headers = request.headers();
         const operation = url.pathname.slice("/api/operations/".length);
+        const credential = installationCredential(request, openMode, acceptedTokens);
+        // Coordination lifecycle calls are recorded by the store alone, so `operations` keeps the reads' exact sequence.
+        if (isCoordinationOperation(operation)) return coordination.answer(route, operation, credential);
         let body: unknown = null;
         try { body = request.postDataJSON(); } catch { body = request.postData(); }
         operations.push({
           operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
           cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
         });
-        const answer = answerOperation(request, operation, data, registry, openMode, acceptedTokens);
+        const answer = coordination.admit(request, operation, credential) ?? answerOperation(request, operation, data, registry, openMode);
         // The browser may abort a superseded read before the fixture answers.
         return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
       }
@@ -387,7 +403,7 @@ export async function mountDashboard(
     return route.fulfill({ path: file });
   });
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations };
+  return { requests, errors, operations, coordination };
 }
 
 export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {

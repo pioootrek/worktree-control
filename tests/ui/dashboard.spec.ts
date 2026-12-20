@@ -1000,7 +1000,7 @@ test("a token session describes and lists with the installation bearer only, and
   page.on("request", request => {
     if (new URL(request.url()).pathname === "/api/dashboard") aggregateReads.push({ token: request.headers()["x-worktree-control-token"] ?? null, authorization: request.headers().authorization ?? null });
   });
-  const { operations, requests, errors } = await mountDashboard(page);
+  const { operations, requests, errors, coordination } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
   expect(operations.map(call => [call.operation, call.body])).toEqual([["session.describe", {}], ["project.list", { limit: 100 }]]);
 
@@ -1022,6 +1022,23 @@ test("a token session describes and lists with the installation bearer only, and
   }
   // The deferred aggregate keeps its own header; it never receives the bearer.
   expect(aggregateReads).toEqual(Array(3).fill({ token: FIXTURE_INSTALLATION_TOKEN, authorization: null }));
+  // One tab binding, opened with the bearer alone and never closed; every list presents it, any renewal
+  // presents it with the same bearer, and the identity probe stays unbound.
+  expect(coordination.lifecycle("coordination.open").map(call => [call.authorization, call.productToken, call.cookie, call.session, call.body, call.status])).toEqual([
+    [`Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, null, {}, 200],
+  ]);
+  const [binding] = coordination.sessions;
+  expect(coordination.lifecycle("coordination.close")).toEqual([]);
+  for (const call of coordination.lifecycle("coordination.renew")) {
+    expect([call.authorization, call.productToken, call.cookie, call.session, call.idempotencyKey, call.body, call.status]).toEqual([
+      `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null, {}, 200,
+    ]);
+  }
+  expect(coordination.reads.map(read => [read.operation, read.session, read.outcome])).toEqual([
+    ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
+    ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
+    ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
+  ]);
   expect(requests).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -1029,13 +1046,19 @@ test("a token session describes and lists with the installation bearer only, and
 test("open mode describes and lists without any credential and keeps the listen address banner", async ({ page }) => {
   const data = dashboardFixture();
   data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
-  const { operations, errors } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
+  const { operations, errors, coordination } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
   await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   // The probe's description authenticates the first bootstrap; nothing is described twice.
   expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list"]);
   for (const call of operations) expect(call).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(operations)).not.toContain("open-mode");
+  // The open installation's tab binding is opened without any credential, the open-mode marker included.
+  expect(coordination.lifecycle("coordination.open").map(call => [call.identity, call.authorization, call.productToken, call.cookie, call.session, call.status])).toEqual([
+    ["open", null, null, null, null, 200],
+  ]);
+  expect(coordination.calls.every(call => call.identity === "open" && call.authorization === null && call.productToken === null && call.cookie === null)).toBe(true);
+  expect(coordination.reads.filter(read => read.operation === "project.list").map(read => [read.session, read.outcome])).toEqual([[coordination.sessions[0]!.secret, "bound"]]);
   expect(errors).toEqual([]);
 });
 

@@ -12,6 +12,14 @@ claim renewal policy are implemented in the `mcp-sessions` application module an
 described in [session liveness, cleanup and admission](reservations-and-mcp.md#session-liveness-cleanup-and-admission);
 this read reports their outcomes and never decides them.
 
+On the authorization integration branch, `/mcp` and `/mcp/operations`
+share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
+The diagnostic session list and admission counts cover the legacy `/mcp`
+governor. They cannot tell you how many additional sessions the installation
+can open. Durable operations sessions and pending initializations can use
+the remaining capacity. A client receiving `Retry-After` should wait for
+that interval before attempting a new initialize.
+
 ## Local administrative read
 
 Run `worktree-control mcp diagnostics` against a running controller. For an
@@ -99,6 +107,40 @@ HTTP reads. Failed refreshes retain a visibly stale snapshot; loss of authority
 clears it and pauses automatic diagnostics polling until a manual retry. No
 session-close action, new collector, background sampler, history storage or
 server lifecycle operation is introduced.
+
+## Coordination transport trial
+
+On Linux, point `node_modules/.wtc-coordination-proxy` at a local
+`mcp-remote` 0.8.2 package directory with its dependencies installed.
+The [trial](../scripts/coordination-proxy.mjs) checks the hashes of the
+proxy entry and its bundled code, and requires MCP SDK 1.30.0. Use the
+verification queue to run `node:build` followed by
+`node:test:coordination-proxy` on the same clean worktree. Allow six
+minutes for the run, including cleanup. The trial uses an isolated
+controller and a temporary Knowledge project.
+
+Read `test-results/coordination-proxy.json` for the HTTP attempts and
+the number of threads created in each scenario. The positive control and
+the write whose successful reply was discarded should each create one
+thread. A write after the two-minute first-use deadline should create
+none. Check for a single attempt in each case. The direct SDK client
+then starts a separate session and closes it with DELETE. Check the
+cleanup and secret scan results before sharing evidence. These checks
+apply to the pinned proxy with `--silent` and debug logging disabled.
+
+On 2026-12-20 the trial passed on `b6376463` with Node 24.19.0, MCP SDK
+1.30.0 and `mcp-remote` 0.8.2. Each of the three writes produced one HTTP
+attempt. The control created one thread. When the relay discarded the
+successful reply, the client reported an error and the controller still
+held exactly one thread for that write. The proxy kept the same session.
+After 123 seconds without first use, the server returned a JSON-RPC
+refusal over HTTP 200 and created no thread. The proxy neither resent
+the write nor initialized a replacement session in either failure case.
+The direct SDK client opened an independent session and closed it with
+DELETE. A subsequent call using that handle failed.
+
+Record the result before running the browser suite, which clears
+`test-results`. Other clients and proxy versions may retry differently.
 
 ## Reproduction
 

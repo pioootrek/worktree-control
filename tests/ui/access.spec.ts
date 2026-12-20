@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type { ControllerDashboardResponse } from "../../src/shared/contracts";
+import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } from "./coordination-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
 import { openPreferences } from "./shell-actions";
 
@@ -369,12 +370,28 @@ test("a registry refusal for open mode discards the token and starts an open ses
   await installFetchProbe(page);
   const data = dashboardFixture();
   // The fixture's catch-all accepts the open session's marker for the event stream and the aggregate only;
-  // this test answers its operations, which must carry no credential.
-  const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, OPEN_MARKER] });
+  // this test answers its operations, which must carry no credential. The page loads from a fully intercepted
+  // loopback origin, a secure context, so both sessions have Web Locks and may keep their binding in the tab.
+  const f = await mountDashboard(page, data, { acceptedTokens: [INSTALLATION_TOKEN, OPEN_MARKER], origin: "http://localhost" });
   const card = page.locator('[data-project-id="web"]');
   await expect(card).toBeVisible();
+  // The token session's tab binding, opened with the bearer before the switch.
+  expect(f.coordination.sessions.map(session => session.identity)).toEqual([`bearer:${INSTALLATION_TOKEN}`]);
+  const tokenSecret = f.coordination.sessions[0]!.secret;
+  // The entry is written once the binding's lock is held; it is there before the switch.
+  await expect.poll(async () => (await secretPlacement(page, tokenSecret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
   const aggregate = hold();
   const openCalls: Array<{ operation: string; authorization: string | null; cookie: string | null; productToken: string | null }> = [];
+  /**
+   * The open session's lists, at least one: the new session's event stream may reconcile once more. Each presented
+   * the open handle and was admitted; none was unbound or presented another handle, and there was one open alone.
+   */
+  const expectOpenListsBound = (secret: string) => {
+    const presented = f.coordination.reads.filter(read => read.identity === "open" && read.operation === "project.list").map(read => [read.session, read.outcome]);
+    expect(presented.length).toBeGreaterThanOrEqual(1);
+    expect(presented).toEqual(Array(presented.length).fill([secret, "bound"]));
+    expect(f.coordination.lifecycle("coordination.open").filter(call => call.identity === "open")).toHaveLength(1);
+  };
   try {
     await armProbe(page, { ...AGGREGATE_READ, ignoreAbort: true });
     await page.route("**/api/dashboard", route => {
@@ -384,6 +401,11 @@ test("a registry refusal for open mode discards the token and starts an open ses
     await page.route("**/api/operations/*", async route => {
       const headers = route.request().headers();
       const operation = new URL(route.request().url()).pathname.slice("/api/operations/".length);
+      const credentialed = headers.authorization !== undefined || headers.cookie !== undefined || headers["x-worktree-control-token"] !== undefined;
+      // The installation is open now: a lifecycle call with any credential is refused as such, one without is the open installation's.
+      if (isCoordinationOperation(operation)) {
+        return f.coordination.answer(route, operation, credentialed ? { refusal: unauthenticated("credential_in_open_mode") } : { identity: "open" });
+      }
       if (headers.authorization === `Bearer ${INSTALLATION_TOKEN}`) {
         if (operation !== "project.list") return route.fallback();
         // The installation switched to open mode; refused only once the sibling aggregate request is present and held.
@@ -392,7 +414,10 @@ test("a registry refusal for open mode discards the token and starts an open ses
       }
       const call = { operation, authorization: headers.authorization ?? null, cookie: headers.cookie ?? null, productToken: headers["x-worktree-control-token"] ?? null };
       openCalls.push(call);
-      if (call.authorization !== null || call.cookie !== null || call.productToken !== null) return route.fulfill(unauthenticated("credential_in_open_mode"));
+      if (credentialed) return route.fulfill(unauthenticated("credential_in_open_mode"));
+      // An open read may present only a handle the open installation issued.
+      const refused = f.coordination.admit(route.request(), operation, { identity: "open" });
+      if (refused) return route.fulfill(refused);
       if (operation === "session.describe") return route.fulfill({ json: openDescription() });
       if (operation === "project.list") return route.fulfill({ json: registryAnswer("Fixture Web") });
       return route.fallback();
@@ -408,6 +433,16 @@ test("a registry refusal for open mode discards the token and starts an open ses
     expect(await storedToken(page)).toBeNull();
     expect(openCalls.slice(0, 2).map(call => call.operation)).toEqual(["session.describe", "project.list"]);
     expect(openCalls.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
+    // The open session opened its own binding without any credential and presented it on its list; the token
+    // session's handle never reached the open installation, and only the open handle is kept in the tab.
+    const opens = f.coordination.lifecycle("coordination.open").filter(call => call.identity === "open");
+    expect(opens.map(call => [call.authorization, call.cookie, call.productToken, call.session, call.body, call.status])).toEqual([[null, null, null, null, {}, 200]]);
+    const openSession = f.coordination.sessions.find(session => session.sessionId === opens[0]!.sessionId)!;
+    expectOpenListsBound(openSession.secret);
+    expect(f.coordination.calls.filter(call => call.identity === "open").every(call => call.session !== tokenSecret)).toBe(true);
+    expect(f.coordination.reads.filter(read => read.identity === "open").every(read => read.session !== tokenSecret)).toBe(true);
+    await expect.poll(async () => (await secretPlacement(page, openSession.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
+    expect((await secretPlacement(page, tokenSecret)).holders).toEqual([]);
     await expect.poll(() => activeStreams(page)).toBe(1);
     // The page aborted the held read when the token session ended; the probe kept its network request open.
     await expect.poll(() => probeState(page)).toEqual({ matched: true, callerAborted: true, status: null, consumed: false });
@@ -422,6 +457,8 @@ test("a registry refusal for open mode discards the token and starts an open ses
     await expect(page.getByText("Open mode — no authentication (127.0.0.1:47831)")).toBeVisible();
     expect(await storedToken(page)).toBeNull();
     expect(openCalls.every(call => call.authorization === null && call.cookie === null && call.productToken === null)).toBe(true);
+    // The live update ran after every reconciliation the open session started: still its one binding.
+    expectOpenListsBound(openSession.secret);
   } finally {
     await aggregate.release(route => route.fulfill({ json: staleAggregate() }));
   }

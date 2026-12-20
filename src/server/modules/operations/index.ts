@@ -9,10 +9,14 @@ export {
   type PresentedCredentials,
 } from "./acceptance";
 export {
-  createListenerBoundary, isFullAuthority, mintOfflineContext,
-  type Actor, type AuthenticationContext, type CoordinationSessionRef, type CredentialIdentity, type CredentialRef, type CredentialVerifier,
-  type CurrentAuthority, type ListenerBoundary, type ProviderEvidence, type VerifiedCredential,
+  createListenerBoundary, currentAuthorityWithCredential, isFullAuthority, mintOfflineContext,
+  type Actor, type AuthenticationContext, type CoordinationPurpose, type CoordinationSessionRef, type CredentialIdentity, type CredentialRef,
+  type CredentialVerifier, type CurrentAuthority, type ListenerBoundary, type ProviderEvidence, type VerifiedCredential,
 } from "./authentication-context";
+export {
+  coordinationFacts,
+  type CoordinationFacts, type CoordinationKind, type CoordinationPresentation, type CoordinationRow, type CoordinationStore,
+} from "./coordination-authority";
 export {
   decide, durablePrincipal, freshLoginState, INTENT_DIGEST_VERSIONS, intentOriginDigest, projectVisible,
   type Decision, type DecisionInput, type Denial,

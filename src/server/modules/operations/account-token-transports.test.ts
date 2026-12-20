@@ -63,6 +63,19 @@ const inputs: Record<string, Record<string, unknown>> = {
 };
 const toolOf = (id: string) => OPERATIONS_MCP_TOOLS.find(tool => tool.operation === id)!.name;
 
+/**
+ * D1c-2: the coordination lifecycle is MCP protocol only (initialize opens, DELETE closes, an empty request renews) and
+ * never a tool. These exact three IDs, each present on `mcp`, are the only registry entries without a descriptor; no
+ * descriptor names a `coordination.*` operation or a `coordination` tool.
+ */
+const PROTOCOL_ONLY_ON_MCP = Object.freeze(["coordination.close", "coordination.open", "coordination.renew"]);
+function expectCatalogueIsRegistryWithoutProtocol(onMcp: readonly string[]): void {
+  for (const id of PROTOCOL_ONLY_ON_MCP) expect(onMcp, id).toContain(id);
+  expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("coordination.") || tool.name.startsWith("coordination"))).toEqual([]);
+  expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(onMcp.filter(id => !PROTOCOL_ONLY_ON_MCP.includes(id)));
+  expect(onMcp).toHaveLength(OPERATIONS_MCP_TOOLS.length + PROTOCOL_ONLY_ON_MCP.length);
+}
+
 async function world(mode: Mode) {
   const f = await knowledgeFixture(mode, { humans: mode === "better-auth", grants }); fixtures.push(f);
   const composed = buildOperationsRuntime(f.runtimeOptions());
@@ -167,7 +180,7 @@ function databaseBytes(f: KnowledgeFixture): string {
 describe("token operations: routing and the MCP catalogue", () => {
   it("declares one M† descriptor per token operation, in the registry's order, each with the reserved key and exactly the operation's fields", async () => {
     const w = await world("open");
-    expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(w.composed.registry.idsOn("mcp"));
+    expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect([...TOKEN_OPERATION_IDS]).toEqual(["account.token_issue", "account.token_revoke"]);
     expect(TOKEN_OPERATION_IDS.map(toolOf)).toEqual(TOKEN_TOOLS);
     const fields: Record<string, string[]> = { "account.token_issue": ["accountId", "expiresAt", "label"], "account.token_revoke": ["accountId", "tokenId"] };
@@ -434,7 +447,13 @@ describe("token operations in better-auth mode", () => {
     expect(await w.post("api", "account.token_issue", { accountId: "bot" }, { secret: bot, key: "a-1" })).toMatchObject({ status: 403, body: humanOnly });
     expect(await w.post("api", "account.token_revoke", { accountId: "bot", tokenId }, { secret: bot })).toMatchObject({ status: 403, body: humanOnly });
     const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
-    expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
+    // D1c-2: connecting is the SDK's initialize, which opens exactly one coordination session, protocol only and never a
+    // tool. From here no mutation release may run at all.
+    const connected = await w.client(bot);
+    expect(releases.mutation.mock.calls.map(([operation]) => operation.id)).toEqual(["coordination.open"]);
+    await expect(releases.mutation.mock.results[0]!.value).resolves.toEqual({ status: "committed" });
+    releases.mutation.mockClear();
+    expect((await connected.listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
     const unknown = await w.call("no_such_tool", {}, bot);
     expect(mcpError(unknown)).toEqual(error("not_found", 404, "operation_not_found", "none", null));
     for (const id of TOKEN_OPERATION_IDS) {

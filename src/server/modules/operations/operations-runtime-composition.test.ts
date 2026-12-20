@@ -488,8 +488,11 @@ describe("real operations composition under strict admission", () => {
     const accounts = ["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
       "account.token_issue", "account.token_revoke"];
     const roles = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
-    const all = [...accounts, roles[0], roles[1], "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
+    // D1c-2: the three coordination lifecycle operations, mounted on API, unix and as MCP protocol (initialize, DELETE) only.
+    const coordination = ["coordination.close", "coordination.open", "coordination.renew"];
+    const all = [...accounts, roles[0], roles[1], ...coordination, "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
       roles[2], roles[3], roles[4], "session.describe"];
+    expect(all).toHaveLength(21);
     expect(c.registry.ids()).toEqual(all);
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
@@ -503,8 +506,11 @@ describe("real operations composition under strict admission", () => {
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
       // Project reads, the thread write, account (enrollment and recovery included), token and role administration are HTTP
       // (API and unix), MCP and CLI operations; the worker listener serves describe only. On MCP the account and role tools are M†: the request adapter lists and dispatches
-      // them for full authority only, so the registry does not exclude the listener.
-      const expected = listener === "worker" ? ["session.describe"] : all;
+      // them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
+      // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2).
+      const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !coordination.includes(id)) : all;
+      if (listener === "offline") expect(expected).toHaveLength(all.length - coordination.length);
+      for (const id of coordination) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
       expect([...accounts, ...roles].every(id => all.includes(id))).toBe(true);
       expect(idsOn(listener)).toEqual(expected);
       for (const id of all) expect(availableOn(id, listener)).toBe(expected.includes(id));

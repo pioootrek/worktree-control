@@ -7,12 +7,15 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains eighteen operations.
+**Unreleased breaking change.** The registry contains 21 operations.
 The original four reads now run alongside the [Knowledge write](#knowledge-thread-write-d2b-2),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
-[agent token operations](#agent-tokens-d3-1c) and two operations for
-[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d).
+[agent token operations](#agent-tokens-d3-1c), two operations for
+[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
+and three [coordination operations](#coordination-authority-d1c-1).
+The last three serve the API, the online unix socket and MCP protocol
+messages. The MCP catalogue still contains 18 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -371,7 +374,9 @@ socket to prove an installed failure without touching host state.
 ### Coordination authority (D1c-1)
 
 The [admission and delivery map](auth-phase-p-sessions-plan.md#d1c-1-admission-and-delivery-map)
-applies to three unmounted mutations. Each takes exactly `{}`. The listener
+applies to three mutations. The [D1c-2 transport rules](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+define the HTTP headers, browser and CLI lifecycle and MCP protocol mapping.
+Each operation takes exactly `{}`. The listener
 authenticates the request as usual. A session presentation is additional
 evidence. The request cannot name an owner in its payload. The worker and
 offline listeners are excluded. CLI coordination uses the running controller's
@@ -866,28 +871,41 @@ and `enableJsonResponse: true`. Its context is an immutable request closure.
 Initialize, notifications, tool requests and resource requests each use
 the composition's admitted `mint("mcp", ...)`. Open accepts no credential, token accepts the
 installation token, and better-auth accepts an agent token. Classification only
-selects the verifier. Supplied session and resumption headers are not forwarded
-to the SDK, confer no authority and bind no session. Cross-request cancellation
-and session binding belong to D1c. There is no usage writer.
+selects the verifier. The application handles `Mcp-Session-Id` before SDK
+dispatch. A successful initialize opens a durable session and delivers
+its secret in that response header. The SDK sees neither the secret nor
+any resumption headers. A client may still make an unbound request where
+the operation allows one. A supplied handle must pass verification.
+
+A bound ping renews the session. Tool calls and resource reads record
+qualifying use at accepted dispatch and again when work settles. Discovery,
+notifications and ping cannot extend the initial two-minute first-use window.
+Cancellation targets one outstanding request in the verified session and
+generation. The numeric ID `7` and the string ID `"7"` identify different
+requests. A duplicate outstanding ID within that session is refused.
 
 The listener first applies its shared legacy Origin function to claimed targets.
 The fixed provider-cookie refusal then precedes path, method, capacity, body and
 admission checks, matching the HTTP adapter's preflight. Other requests check
-the exact path and POST method, current eligibility, Origin, raw singleton
-headers and JSON content type, then read
-strict bounded JSON before mint. Only an absent Origin or the canonical HTTP
+the exact path and method, current eligibility, Origin and raw singleton
+headers. POST requires a JSON content type and strict bounded JSON before
+mint. DELETE requires an empty body and a handle for the close operation.
+Only an absent Origin or the canonical HTTP
 loopback origin at the socket's local port is allowed. An omitted HTTP port
 means 80. Host is not used to approve an Origin. Duplicate credentials remain visible to acceptance; duplicate
 transport singleton fields, including Accept and MCP protocol version, fail.
-Batches fail before SDK dispatch. GET and DELETE return 405 with `Allow: POST`.
+Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares eighteen descriptors. A test compares them one to one
-with the registry's MCP operation IDs. Agents in account mode see the four
+The adapter declares eighteen tool descriptors. Three additional operations
+in the MCP registry serve protocol messages. Initialize calls
+`coordination.open`, a bound ping calls `coordination.renew`, and DELETE
+calls `coordination.close`. They have no tool descriptors.
+Agents in account mode see the four
 reads and the Knowledge write. Calling a hidden account or role tool gives
 the same answer as calling an unknown tool. Each operation parses its own arguments.
 For `session_describe`, an initial `readRelease` captures the current public
 DTO before SDK dispatch. The same DTO is an authorization witness for
-initialize, tool listing, static resource templates and notifications. A
+tool listing, static resource templates and notifications. A
 refusal can end the request before SDK dispatch.
 After SDK JSON construction, the adapter buffers the response, then invokes
 `readRelease` again with that witness's canonical value. It recomputes authority,
@@ -896,7 +914,14 @@ output is written only by the final synchronous commit to the real Node response
 conservatively refuse metadata responses when grants change too. Admission spans
 neither SDK work nor response drain.
 
-The operation lists a deterministic prefix of at most 500 visible projects,
+Initialize buffers the SDK negotiation before creating a session. Its
+successful response contains no personalized project list or grants.
+The final admitted release of `coordination.open` confirms the new live
+row and credential, then writes the SDK response and `Mcp-Session-Id`
+together. A client that loses the response must initialize again. The
+unused session still counts until expiry.
+
+`session.describe` lists a deterministic prefix of at most 500 visible projects,
 within a 248 KiB UTF-8 `JSON.stringify` budget for the whole DTO, including its
 fixed fields. `projectsTruncated` is true when either bound omits a visible
 project. The operation owns this budget independently of transports, leaving
@@ -930,19 +955,31 @@ slot is released. Disposal that never settles retains its slot and keeps
 `drain()` pending. Repeated stop and drain are harmless. All reads are awaited;
 no detached provider work exists because cookies are refused.
 
-Public refusals preserve the operations category, reason, retry and effect:
+The adapter rejects duplicate, empty, oversized and cross-surface session
+headers before reading the body. An initialize with a handle also fails
+before mint. For an ordinary POST with a single visible-ASCII handle
+within the size limit, a missing or invalid credential keeps its HTTP 401
+even if the handle fails the session secret grammar. Once the credential
+is valid, a malformed or stale handle still prevents dispatch.
+
+Public refusals preserve the operations category, reason, retry and effect.
 
 | Stage or cause | Wire representation | Reason for mapping |
 | --- | --- | --- |
-| Before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status; method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
+| Authenticated request with a valid RPC ID and a handle refused at mint | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
+| Other refusals before SDK dispatch, or notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
 | Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
 
-Retryable public failures also set `Retry-After: 1`. Maintenance at final
-revalidation keeps `listener_closed` (the runner checks authority first);
-maintenance before work uses `release_not_eligible`. Adapter stop aborts admission
+An initialize refusal from the shared budget sets `Retry-After` in whole
+seconds. Other retryable public failures set `Retry-After: 1`. A read or
+query that detects listener closure at final revalidation keeps
+`listener_closed`. If maintenance starts after the SDK buffers a successful
+initialize but before `coordination.open` runs, the mutation release policy
+returns `release_not_eligible` with effect `not_started`. The controller
+creates no session and sends no handle. Adapter stop aborts admission
 with `request_cancelled`. Stopping during an unfinished body read returns the
 pre-dispatch HTTP envelope `unavailable` / `request_cancelled` (503, retry `retry`,
 `Retry-After: 1`); examined input refusals keep their reasons. Credential revocation
@@ -1022,9 +1059,12 @@ owns its unchanged defaults: 300000 ms request timeout, 60000 ms headers timeout
 zero maxRequestsPerSocket (unlimited) and no maxConnections. Legacy logical
 sessions retain their governor (64 globally, 32 per credential by default,
 including initializing/draining sessions), idle/absolute/reconnect deadlines,
-claim renewal and cooperative drain. Operations allocate no logical sessions,
-claims, SSE streams or global cancellation map. Their sole aggregate owner is
-the adapter's 32-request set, not the session governor or browser budget.
+claim renewal and cooperative drain. Both MCP endpoints share a limit of
+64 logical sessions, with up to 32 per account or installation. An
+initialization reservation becomes a counted session on creation. A session
+that loses authority still occupies one slot until its last request settles.
+An independent limit of 32 concurrent requests applies to the operations
+adapter, including unbound calls. This endpoint opens no claims or SSE streams.
 Saturation tests retain 32 pending operations across disconnect and deadline,
 refuse request 33 and still admit the legacy endpoint. Cookie completion reserve
 and pending provider work are inapplicable on MCP; the same conformance suite
@@ -1061,7 +1101,7 @@ policy or shared owner. Test names identify executable assertions in
 
 | Legacy check, limit or owner (source:line) | Operations treatment | Named assertion or deferral |
 | --- | --- | --- |
-| Exact route, terminal methods (`mcp-http-server.ts:146`, `:164`) | Raw shared parser claims first; API namespace refused; POST only; batches refused | `raw aliases, reserved HTTP namespace, methods and batches are terminal` |
+| Exact route, terminal methods (`mcp-http-server.ts:146`, `:164`) | Raw shared parser claims first, API namespace refused, POST and DELETE only, batches refused | `raw aliases, reserved HTTP namespace, methods and batches are terminal` |
 | Legacy mode/secret, token and identity resolver (`mcp-http-server.ts:38`, `:148`) | Acceptance table only; no old authenticator or usage writer | `stored matrix in %s on every method; unchanged legacy authentication`; `MCP %s legacy secret headers never promote stored tokens on any method` |
 | Provider cookie (`mcp-http-server.ts:152`) | Fixed refusal before work; no provider/budget/reserve needed | `%s mixed and duplicate raw credentials, cookie preflight and no provider/budget work`; API reserve proof remains `cookie capacity until settlement` scenarios |
 | Origin (`mcp-http-server.ts:58`, `:163`) | Shared function before adapter; additional canonical rule; differences above | `shared Origin guard and independent canonical rule; Host grants no authority`; `negative control: omitted shared Origin guard fails exactly 404 versus 403` |
@@ -1070,9 +1110,9 @@ policy or shared owner. Test names identify executable assertions in
 | Body (`mcp-http-server.ts:80`, `:169`) | Legacy 1 MiB/Knowledge exceptions unchanged; operations 64 KiB strict object, depth 8/128 fields | `MCP body/DTO ceilings and Node completion retain the production owner`; adapter `rejects batches, methods, aliases, bad Origin and strict-body/header violations` |
 | Maintenance/configuration (CLI auth closure `../cli/index.ts:405`) | Shared runtime eligibility; provider-only config does not disable bearers | `maintenance and pinned configuration reuse shared refusal and bearer eligibility`; `post-SDK-buffer release rechecks %s` |
 | No-store/JSON/nosniff (`mcp-http-server.ts:73`, `:136`) | Shared operations serializer adds CSP and finite errors | `stored matrix in %s on every method; unchanged legacy authentication`; `MCP security headers, raw singleton refusals and Node protocol ownership` |
-| Reauthentication/session binding (`transports/mcp/mcp-runtime.ts:179`, `:192`) | Fresh mint each method; full DTO witness at final Node write; session headers confer nothing | `concurrent distinct principals with identical IDs and forged session headers stay isolated`; `%s SDK sequential initialize/list/call has no session authority` |
+| Reauthentication/session binding (`transports/mcp/mcp-runtime.ts:179`, `:192`) | Fresh mint for each request and fresh authority at final Node write | Verify the credential and the presented handle together, including after a credential change |
 | Connections/request timers (`mcp-http-server.ts:134`, `:187`) | One Node owner with unchanged defaults; no legacy request counter to share | `legacy session capacity is independent; Node connection/request defaults cover both surfaces`; `%s production timeouts remain documented; real slow headers and request expiry refuse before mint` (D1a-10 timing obligation closed) |
-| Logical sessions (`transports/mcp/mcp-runtime.ts:141`; `modules/mcp-sessions/session-limits.ts:28`) | Governor unchanged; stateless request pair needs no session slot | `legacy session capacity is independent; Node connection/request defaults cover both surfaces` |
+| Logical sessions (`transports/mcp/mcp-runtime.ts:141`, `modules/mcp-sessions/session-limits.ts:28`) | The legacy governor and the operations adapter share a logical session budget | Count a pending initialize and a draining session each once across both routes |
 | Session idle/absolute/reconnect/renewal (`modules/mcp-sessions/session-limits.ts:28`) | Inapplicable: no retained sessions/claims; ten-second request deadline instead | `MCP deadline retains capacity until real work settles; legacy requests retain independent admission`; unchanged `transports/mcp/mcp-session-policy.test.ts` |
 | Tool/resource work and cleanup (`transports/mcp/mcp-runtime.ts:201`, `:205`) | Adapter owns work through SDK disposal and Node finish/close | `disconnect retains all 32 slots and cookies bypass saturation without work`; `MCP body/DTO ceilings and Node completion retain the production owner`; `negative control: early release admits request 33 while work remains pending` |
 | Response size (no legacy transport ceiling) | 256 KiB DTO and bounded SDK envelope before Node commit | `MCP body/DTO ceilings and Node completion retain the production owner`; adapter `bounds SDK Responses that bypass send while buffering, including across chunks` |
@@ -1082,7 +1122,7 @@ policy or shared owner. Test names identify executable assertions in
 | SQLite/lock (`bootstrap/controller-shutdown.ts:58`) | Existing owner releases only after confirmed listeners | `%s close joins pending owners before SQLite/lock release; repeated cleanup` (`shutdown`, `policy then shutdown`) |
 | Installed listener/bootstrap | SDK from installed package, synthetic paths only, all supported modes | `scripts/package-rbac.mjs` `operationMcp` via `operationApi`; `scripts/package-smoke.mjs` `operations-installed-mcp-token` |
 
-D1c retains cross-request cancellation and session binding. D1a-10 records real
+D1a-10 records real
 slow-header/request expiry and final transport coverage in the
 [gate evidence](authorization-gate-evidence.md). No schema or usage writer changes.
 
@@ -1827,7 +1867,7 @@ Nothing about a cause is released.
 
 **Claim relation.** The relation is `none` without an active claim and `other`
 with one. `own` needs the caller's coordination session as the holder. Stored
-claims carry none, and the session operations remain unmounted, so no
+claims carry no coordination holder, so no
 caller of this surface sees `own`, and no session adopts a claim. The active
 claim is evaluated in the read's own predicate, with the expiry rules that
 `expireReservations` applies before a write, without writing.
@@ -1898,7 +1938,7 @@ fresh public error, for example `resource_not_found` after a revocation.
 Initialize, tool listing, notifications and `session_describe` remain written under
 the `session.describe` witness, captured before SDK dispatch.
 
-**Project resources (D3-1e, row 1.R).** The stateless listener advertises
+**Project resources (D3-1e, row 1.R).** The operations listener advertises
 resources without subscriptions. A page of `resources/list` uses one
 `project.list` page of up to 50 items, with the same cursor. The first page
 includes `worktree-switcher://projects`. Each readable project contributes
@@ -3110,13 +3150,20 @@ imports under `tests/`, and a `src/` importer of such a helper.
 
 `APPROVED_IMPORTERS` in the [guard test](../src/server/modules/operations/unmounted.test.ts)
 names each permitted importer of the module or shared contract and gives
-its reason. Missing files and stale entries fail. For the D3-1a through
-D3-1e entries in `NARROW_IMPORTERS`, the guard also checks the exact files
+its reason. Missing files and stale entries fail. For the entries in
+`NARROW_IMPORTERS`, the guard also checks the exact files
 that each direct import may reach. For example, the browser account and
 project clients can import only the shared contract from this set. They cannot import Node
 builtins or server or CLI code. The provider lifetime can use the operations
 index and shared contract. The CLI credential input parser uses the index
 for the operation ID type.
+
+For D1c-2 the CLI session file and the admin socket use the mode values
+from the shared contract. The online session command and the bootstrap
+revocation checks use the operations public index and the shared contract.
+The CLI command test uses the index. The bootstrap test also needs the
+shared contract and the credential verifier fixture. The tab lifecycle
+module has no imports. The project reads client supplies the wire requests.
 
 Separate guards limit where the application can mount the runtime.
 
@@ -3196,8 +3243,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   snapshot returns active grants only.
   The resolver keeps versions that are never reused for one reference.
 - **Coordination sessions and leases.** [D1c-1](#coordination-authority-d1c-1)
-  covers the session store and operations. Transport binding, shared capacity
-  and real-client acceptance remain due before the first consumer.
+  covers the session store and operations. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+  binds them to the transports and shares admission between MCP endpoints.
 - **Resolver adapter for the new kinds.** A `project_claim` resolves while its
   project exists and carries a `claim` relation with a `null` holder when no
   claim exists; its version changes with every claim change. `schedule`,
@@ -3368,7 +3415,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Transport binding for `coordination.*` and `project.wait` remain open.
+- Transport binding for `project.wait` remains open.
   The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.

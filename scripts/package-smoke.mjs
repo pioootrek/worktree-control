@@ -626,7 +626,8 @@ async function main() {
     // existing preset discovery (D3-1e removed list_projects and list_worktrees from this endpoint).
     const discovered = await call("list_test_presets", { projectId: project.id });
     const worktreePath = check(discovered.find((item) => item.worktreePath === fixture)?.worktreePath, "Fixture worktree was not discovered.");
-    // The claim seen by the stateless operations surface, which holds no coordination session: `other` while claimed.
+    // The claim seen by the operations surface: `other` while the legacy session holds it. The reader's own
+    // coordination session (D1c-2, from its initialize) holds no claim and never adopts the legacy one.
     const operationsClaim = async () => {
       const reader = new Client({ name: "portable-operations-claim", version: "1" });
       try {

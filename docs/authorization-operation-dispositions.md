@@ -148,7 +148,9 @@ and 10 in the then-unmounted module, as recorded in the `Status` column and
 described in [the authorization contract](authorization-contract.md#contract-extensions-of-slice-4).
 Mounted `session.describe` and the project reads now use the read runner, listener
 boundaries and SQLite adapters, and `project.worktrees` uses the query extension.
-The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1) covers unmounted session operations. Transport bindings follow separately.
+The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1)
+covers the session store and operations. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+mounts them on the API, online unix socket and MCP listener.
 
 | # | Extension | Marker in `Needs` | What it adds | Status |
 | --- | --- | --- | --- | --- |
@@ -162,7 +164,7 @@ The [D1c-1 contract](authorization-contract.md#coordination-authority-d1c-1) cov
 | 8 | Separate profile structure and literal-value operations | none | Catalogue structure only; the split operations use the implemented requirement forms. | nothing to implement in the contract |
 | 9 | Drop `projects:remove` | none | The permission leaves the closed vocabulary; code, documentation and fixtures change together in the first slice 4 pull request. | implemented: removed from the code, the tests and both authorization documents |
 | 10 | Predicate `intent_origin` | `intent_origin` | Original principal, credential, project, worktree, preset, key and the saved origin digest with its version, for `test_run.lookup_intent`. | implemented, unmounted: resource kind `test_intent`, digest version 1; the lookup query is not |
-| 11 | Operations `coordination.open`, `coordination.renew`, `coordination.close` and the session store | `coordination` | Server-issued sessions with a complete credential or online unix operator binding. | D1c-1, unmounted |
+| 11 | Operations `coordination.open`, `coordination.renew`, `coordination.close` and the session store | `coordination` | Server-issued sessions with a complete credential or online unix operator binding. | D1c-1 store, D1c-2 transport binding |
 
 The planned contract changes do not need a general `anyOf` or a conditional
 requirement: the splits of extension 8 and the two import operations replace
@@ -1688,7 +1690,8 @@ No listener, schema step, credential usage writer or legacy command change is ad
 
 D1a-7b mounts the D1a-7a request-scoped MCP adapter for `/mcp/operations`.
 Each POST authenticates through `mint("mcp", ...)` and owns a fresh stateless SDK
-server/transport pair. Its only descriptor is `session_describe`. SDK JSON is
+server/transport pair. The original D1a-7b adapter exposed only
+`session_describe`. SDK JSON is
 bounded and buffered before a final admitted recomputation and synchronous Node
 write; request capacity spans response completion and work settlement. The
 [module import guard and request model](authorization-contract.md#mounted-mcp-boundary-d1a-7b)
@@ -1707,8 +1710,9 @@ cleanup fails; that failure propagates and a later policy attempt can retry.
 Shutdown closes the legacy runtime before the Node listener, leaves the listener
 open on legacy failure, and shares one attempt and result across repeated calls.
 The linked contract contains the neighbour checklist, credential matrix and
-installed-artifact evidence for every supported mode. D1c retains session binding
-and cross-request cancellation. This mount changes no schema or legacy endpoint and
+installed-artifact evidence for every supported mode. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
+adds application-owned session binding and cross-request cancellation.
+The original D1a-7b mount changes no schema or legacy endpoint and
 writes no credential usage time.
 
 Approved exception, owner decision 5 (2026-11-18): `session.describe` moves

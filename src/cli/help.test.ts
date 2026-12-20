@@ -16,6 +16,8 @@ import { CLI_HELP, cliInformation } from "./help";
 import { runIdentityCommand } from "./identity-management";
 import { assertProjectAction } from "./project-management";
 import { parseAccountCommand, parseRoleCommand } from "./session-describe";
+import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } from "./coordination-command";
+import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
 import { runRemoteVerificationCommand } from "./remote-verification";
 
 const exec = promisify(execFile);
@@ -39,7 +41,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
+      "start", "service", "auth", "session describe", "session open|renew|close", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
     ]);
   });
@@ -196,6 +198,34 @@ describe("CLI help and version", () => {
     const line = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  remote-verification"));
     const described = CLI_HELP.split("\n").slice(line, line + 3).join(" ");
     for (const action of ["provision --file FILE", "revoke-token --credential-id ID", "inspect/reconcile"]) expect(described).toContain(action);
+  });
+
+  it("describes the online-only session lifecycle verbs the CLI parses, with local recovery and no secret argument (D1c-2)", () => {
+    const lines = CLI_HELP.split("\n");
+    const start = lines.findIndex((text) => text.startsWith("  session open|renew|close "));
+    const end = lines.findIndex((text) => text.startsWith("  projects "));
+    expect(start).toBeGreaterThan(lines.findIndex((text) => text.startsWith("  session describe ")));
+    const block = lines.slice(start, end).join(" ").replace(/\s+/g, " ");
+    for (const text of ["online only", "never offline", OPERATOR_SESSION_FILE_NAME, "refused while that file exists",
+      "removes the file only after a confirmed close", "{sessionId, expiresAt}", "{sessionId, closedAt}", "never the secret",
+      "online projects commands present it", "session describe ignore it", "Recovery:", "operator_session_retained",
+      "check that no session command runs", `delete ${OPERATOR_SESSION_FILE_NAME} and run session open`, OPERATOR_SESSION_GUARD_NAME,
+      "a lost open answer needs only a new open"]) {
+      expect(block, text).toContain(text);
+    }
+    // No flag carries a session value: the parser accepts only the verb and the two path options.
+    expect(block).not.toMatch(/--(secret|session|token)/);
+    for (const verb of ["open", "renew", "close"] as const) {
+      expect(isCoordinationCommand([verb])).toBe(true);
+      expect(parseCoordinationCommand([verb])).toEqual({ verb });
+      expect(parseCoordinationCommand([verb, "--data-dir", "d", "--state-dir", "s"])).toEqual({ verb, dataDir: "d", stateDir: "s" });
+    }
+    expect(isCoordinationCommand(["describe"])).toBe(false);
+    expect(isCoordinationCommand([])).toBe(false);
+    for (const args of [[], ["describe"], ["open", "--secret", "x"], ["renew", "--data-dir"], ["close", "--state-dir", "a", "--state-dir", "b"], ["open", "extra"]]) {
+      expect(() => parseCoordinationCommand(args), args.join(" ")).toThrow(COORDINATION_USAGE);
+    }
+    expect(COORDINATION_USAGE).toBe("Usage: session open|renew|close [--data-dir PATH] [--state-dir PATH]");
   });
 
   it("describes exactly the role and admin-role verbs and flags the CLI parses", () => {
