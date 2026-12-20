@@ -124,14 +124,22 @@ identifies how many agents are running.
 
 ## Dashboard Sessions
 
-Open **Resources → Sessions** for controller-wide observations, including when
-no runtime project is registered. `GET /api/mcp/diagnostics` reads the same
-snapshot as the owner CLI. It accepts the current installation authority and
-owner sessions through shared authentication and owner authorization. Legacy
-mode also accepts the existing dashboard pairing header. In credential-enforcing
-modes, valid agent and worker credentials receive 403, while missing, expired,
-revoked or invalid credentials receive 401. The route checks Origin, accepts
-only GET, and returns `Cache-Control: no-store`.
+Open **Resources → Sessions** in the installation dashboard, including when
+no runtime project is registered. **Shared MCP capacity** shows how many
+places both endpoints occupy, how many belong to the busiest owner and
+how many operations sessions await first use. Expand **Place breakdown**
+to see which sessions still occupy places. Expand **Admission decisions
+and rate limit** to check why starts were refused. The session list below
+these readings covers the legacy endpoint alone.
+
+`GET /api/mcp/diagnostics` reads the same snapshot as the local operator
+CLI. In token mode it requires the current installation token. Legacy
+mode accepts the dashboard pairing header. Retired owner sessions and
+browser login cookies do not grant access. In account mode use the
+local operator CLI. In credential-enforcing modes, callers authenticated
+as agents or workers receive 403. Missing, expired, revoked or invalid
+credentials receive 401. The route checks Origin, accepts only GET and
+returns `Cache-Control: no-store`.
 
 Explicit open mode retains its existing trust semantics: every caller resolves
 as anonymous installation authority and bearer credentials are ignored. It does
