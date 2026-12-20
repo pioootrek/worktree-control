@@ -56,6 +56,9 @@ export {
   type KnowledgeThreadWriter, type KnowledgeWritePorts,
 } from "./knowledge-writes";
 export {
+  createKnowledgeContentOperations, KNOWLEDGE_CONTENT_RELEASED_BYTES, KNOWLEDGE_CONTENT_RETAINED_BYTES, type KnowledgeContentPorts,
+} from "./knowledge-content";
+export {
   ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, ACCOUNT_OPERATION_IDS, createAccountOperations, isReleasedAccountResult,
   type AccountAdministrationStore, type AccountOperationId, type AccountOperationPorts,
 } from "./accounts";
