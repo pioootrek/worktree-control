@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -3400,9 +3400,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - Enforcement of the project ID grammar. A project ID in the contract matches
   `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$` (`src/shared/contracts/operations.ts`),
   and the owner decided on 2026-11-17 that Knowledge project IDs must follow it
-  as part of the breaking release. Nothing enforces it on Knowledge yet: the
-  Knowledge create path and the Hub import still accept any trimmed ID of up
-  to 160 characters. The two read adapters treat such an ID differently.
+  as part of the breaking release. D3-2a enforces this for newly generated
+  project IDs and the exact target of a Hub import, including a resumed
+  batch. Older installations may contain IDs outside this grammar.
+  The two read adapters treat such an ID differently.
   The resolver leaves the project out of its listing. The grants snapshot
   fails harder: `account_grants.project_id` checks length only, so a grant on
   such a project is a valid stored row, and the adapter validates every row
@@ -3412,9 +3413,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   project at all. `upgrade inspect` now names such IDs, active and archived
   alike, in "upgrade needed" and in "current" (see
   [the explicit upgrade](authentication.md#the-explicit-upgrade-unreleased-integration-build));
-  `upgrade apply` neither refuses on them nor changes them. Still missing are
-  prevention in the Knowledge create path and the Hub import, and an approved
-  repair procedure: there is no supported way to rename a project ID. The
+  `upgrade apply` neither refuses on them nor changes them. D3-10 owns
+  enforcement on logical project transfer. Repair still needs approval.
+  There is no supported way to rename a project ID. The
   owner decided on 2026-11-19 that hand migration is due before the release,
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does

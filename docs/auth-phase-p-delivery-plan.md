@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -146,6 +146,47 @@ could require operator recovery. Even a rate limit would give the first read
 in each interval that failure mode. Keep the HTTP and MCP checks that assert
 unchanged timestamps and no calls to the legacy usage writer. Issuance,
 revocation and explicit session renewal retain their own write rules.
+
+## D3-2 delivery boundaries
+
+The [Knowledge disposition table](authorization-operation-dispositions.md#57-family-7-knowledge)
+is the operation-by-operation inventory. Start at `07579e4a` with
+`knowledge.create_thread` already mounted. The family adds 26 content
+operations and five attachment operations. The work has three steps.
+
+1. **D3-2a, content and approval authority.** Enforce the project ID grammar
+   at creation and Hub import. Resolve each named record by project, kind and
+   ID, including both memories in a replacement. Run the operations for rows
+   7.1–7.12 and 7.15–7.29 against real stores in isolation before enabling
+   any new public entry point. Check the complete retained result before
+   committing. The runner owns replay. Record the authenticated author in
+   the content and its history. A person's permission to approve a memory
+   leaves the [owner consent rules](knowledge-current-state-design.md#owner-consent-tiers)
+   unchanged. Test a provider approval that does not establish owner consent.
+2. **D3-2b, switch content clients together.** Mount those operations on
+   the API, operations MCP listener and operator CLI. Remove the corresponding
+   old entry points in the same change, including the old thread creation
+   path. Rows 7.13 and 7.14 use `project.status` and `project.list`. The two
+   dashboards lose the separate Knowledge credential and disconnect controls.
+3. **D3-2c, attachment effects and limits.** Move rows 7.33–7.37 together.
+   Verify manifest and file limits separately, including a refusal before a
+   file write and an authority change at admission. Keep large request and
+   response allowances local to their operations. Record their test cost.
+
+| Caller at the start of D3-2 | Replacement or deletion |
+| --- | --- |
+| `/api/knowledge` in the dashboard and authentication routers, `ProviderKnowledgeApplication` and `KnowledgeService.dispatch` | `/api/operations/knowledge.<name>` for each migrated content and attachment operation. Retire each old case when its replacement mounts. |
+| `registerKnowledgeTools` on `/mcp` | `knowledge_<name>` on `/mcp/operations`. Expose approval only on the full-authority catalogue. Use the existing project read tools for rows 7.13 and 7.14. |
+| `knowledge-management.ts` generic JSON and input-file calls | Private unix socket or offline controller lock, alongside the existing `knowledge threads create` command. Keep Hub planning local and execution under the offline operator lock (7.40–7.41). |
+| `knowledge-client.ts`, editors, memory, task, export and attachment views in both dashboards | Operation calls under the current installation, open or account session. No separate bearer or automatic retry of an uncertain write. |
+| Package smoke and authorization checks, proxy trial, provider proofs, browser fixtures and integration clients | Exercise the replacement routes and retain explicit refusal probes on the retired paths. |
+| Project archive, restore and runtime links (7.30–7.32) | D3-3 replaces archive and restore and removes linking. Until then only these cases may remain on the old routers after D3-2. |
+| Offline project transfer (7.38–7.39) | D3-10 owns logical transfer and destination validation, including project IDs on import. |
+
+Legacy idempotency records cannot answer a retry through the operations
+registry. Reconcile any uncertain legacy write before switching clients.
+Prevention of new invalid project IDs leaves existing IDs untouched. Release
+still requires the agreed manual repair procedure and conforming stored IDs.
 
 ## Explicit deferrals and exclusions
 
