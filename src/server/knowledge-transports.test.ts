@@ -23,9 +23,8 @@ import { writeServiceAccess } from "../cli/service-access";
 import type { AppPaths } from "./paths";
 import type { KnowledgePermission } from "./modules/identity";
 import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
-import type { KnowledgeTask, KnowledgeThread, KnowledgePage } from "@/shared/contracts/knowledge";
-import { importedRecordId } from "./infrastructure/sqlite/knowledge-thread-presentation";
-import type { KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
+import { knowledgeSchemas, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
+import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -79,7 +78,7 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
   // Historical agent tokens by the installation actor, on the setup clock (D3-1c removed the identity service's writers).
   const tokens = accounts.agentTokens;
-  return { store, identity, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
+  return { store, identity, knowledge, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
 }
 
 /**
@@ -115,11 +114,94 @@ function legacyKnowledgeAccess(store: SqliteStateStore, clock: () => string = ()
   };
 }
 
+type Fixture = Awaited<ReturnType<typeof setup>>;
+
+/**
+ * A task to attach files to. The legacy routes no longer create content
+ * (D3-2b), so the fixture writes it through the service's retained direct
+ * method as the installation, never through a transport under test.
+ */
+function seedTask(f: Fixture, title: string) {
+  return f.knowledge.createTask(f.project.id, { title, description: title }, { idempotencyKey: `seed-${title}` }, f.installation).value;
+}
+
+const textUpload = (projectId: string, recordId: string, filename: string, content: string, idempotencyKey: string) =>
+  ({ projectId, recordKind: "task", recordId, filename, mediaType: "text/plain", dataBase64: Buffer.from(content).toString("base64"), idempotencyKey });
+
+/** Rows 7.1–7.29 less the attachment family and project lifecycle: 26 content operations, thread creation and the two project reads. */
+const RETIRED = ["create_thread", "project", "projects", ...knowledgeContentNames] as const;
+
 describe("real knowledge HTTP, MCP and CLI", () => {
-  it("applies role changes to discovery, writes and cached retries across HTTP, MCP and online CLI", async () => {
+  it("serves exactly the eight remaining operations and refuses every retired one after authentication with no effect", async () => {
+    const f = await setup(), projectId = f.project.id;
+    const thread = f.knowledge.createThread(projectId, { title: "Seed", body: "Seed" }, { idempotencyKey: "seed-thread" }, f.installation).value;
+    const task = seedTask(f, "Retired");
+    expect(RETIRED).toHaveLength(29);
+    expect(Object.keys(legacyKnowledgeSchemas)).toHaveLength(8);
+    expect(new Set([...RETIRED, ...Object.keys(legacyKnowledgeSchemas)])).toEqual(new Set(Object.keys(knowledgeSchemas)));
+    // Envelopes the full contract still accepts: the refusal below is the allowlist, not input validation.
+    const valid: Partial<Record<string, Record<string, unknown>>> = {
+      projects: {}, project: { projectId },
+      create_thread: { projectId, title: "New", body: "Body", idempotencyKey: "retired-thread" },
+      create_task: { projectId, title: "New", description: "Body", idempotencyKey: "retired-task" },
+      create_reply: { projectId, threadId: thread.id, body: "Body", idempotencyKey: "retired-reply" },
+      task_from_thread: { projectId, threadId: thread.id, title: "New", description: "Body", idempotencyKey: "retired-derived" },
+      update_task: { projectId, taskId: task.id, title: "Changed", description: "Changed", priority: "now", status: "done", expectedRevision: task.revision, idempotencyKey: "retired-update" },
+      threads: { projectId }, thread: { projectId, threadId: thread.id }, tasks: { projectId }, task: { projectId, taskId: task.id },
+      relations: { projectId, recordKind: "task", recordId: task.id }, history: { projectId, recordKind: "task", recordId: task.id },
+      task_state: { projectId, taskId: task.id },
+    };
+    for (const [name, input] of Object.entries(valid)) expect(knowledgeSchemas[name as KnowledgeOperation].safeParse(input).success, name).toBe(true);
+    const snapshot = () => {
+      const db = ownedFixtureDatabase(f.store);
+      try {
+        return {
+          history: db.prepare("SELECT count(*) AS count FROM knowledge_history").get(),
+          tasks: f.store.listTasks(projectId, 100, 0, {}).items, threads: f.store.listThreads(projectId, 100, 0, {}).items,
+          replies: f.store.listReplies(projectId, thread.id, 100, 0).items, project: f.store.getKnowledgeProject(projectId),
+        };
+      } finally { db.close(); }
+    };
+    const before = snapshot();
+    const authorize = vi.spyOn(f.identity, "authorizeKnowledge");
+    const anonymous = (name: string, input: unknown) => fetch(`${f.base}/api/knowledge`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operation: name, input }) });
+    for (const name of RETIRED) {
+      const input = valid[name] ?? { projectId };
+      // Authenticated as the installation or a scoped agent: one fixed refusal, no dispatch.
+      for (const token of [f.installationToken, f.agentTokens[0]]) {
+        const response = await f.http(name, input, token);
+        expect(response.status, name).toBe(400);
+        expect(await response.json(), name).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
+      }
+      // The boundary refusals keep their order: origin, then authentication, before the allowlist.
+      expect((await f.http(name, input, "legacy")).status, name).toBe(401);
+      expect((await anonymous(name, input)).status, name).toBe(401);
+      expect((await f.http(name, input, f.agentTokens[0], "https://foreign.test")).status, name).toBe(403);
+      expect(await f.clients[0].callTool({ name: `knowledge_${name}`, arguments: input }), name)
+        .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool knowledge_${name} not found` }] });
+    }
+    expect(authorize).not.toHaveBeenCalled();
+    expect(snapshot()).toEqual(before);
+    for (const client of f.clients) {
+      const names = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("knowledge_")).sort();
+      expect(names).toEqual(Object.keys(legacyKnowledgeSchemas).map(name => `knowledge_${name}`).sort());
+    }
+    // Positive control for the same spy: a remaining operation is dispatched on both transports.
+    expect((await f.http("attachment_policy", { projectId }, f.agentTokens[0])).status).toBe(200);
+    expect((await f.call(1, "attachment_policy", { projectId })).value).toHaveProperty("limits");
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ principalId: f.agents[0] }), projectId, "attachments:read", { allowArchived: true });
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ principalId: f.agents[1] }), projectId, "attachments:read", { allowArchived: true });
+    authorize.mockRestore();
+    expect(f.store.listProjects()).toEqual([]);
+    expect(f.git.list).not.toHaveBeenCalled();
+    expect((await f.clients[0].listTools()).tools.some(tool => tool.name === "claim_project")).toBe(false);
+  });
+
+  it("applies role changes to attachment reads, writes and cached retries across HTTP, MCP and online CLI", async () => {
     const f = await setup(), projectId = f.project.id, principalId = f.agents[0];
-    const input = { projectId, title: "Before downgrade", description: "test", idempotencyKey: "role-retry" };
-    expect((await f.call(0, "create_task", input)).value.value.title).toBe(input.title);
+    const task = seedTask(f, "Role");
+    const input = textUpload(projectId, task.id, "role.txt", "role", "role-retry");
+    expect((await f.call(0, "create_attachment", input)).value).toMatchObject({ replayed: false, value: { size: 4 } });
     const admin = (body: unknown, token = f.installationToken) => fetch(`${f.base}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
@@ -130,106 +212,41 @@ describe("real knowledge HTTP, MCP and CLI", () => {
         { action: "list-knowledge-roles", principalId }]) expect((await admin(body, token)).status, body.action).toBe(400);
     }
     expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
-    expect((await f.http("projects", {}, f.agentTokens[0])).status).toBe(200);
+    const policy = { projectId };
+    expect((await f.http("attachment_policy", policy, f.agentTokens[0])).status).toBe(200);
     // The stored role the legacy Knowledge router still reads, written by the test-only store writer.
     f.legacy.role(principalId, projectId, "reader", 0);
     expect(() => f.legacy.role(principalId, projectId, "reader", 0)).toThrow("Stale");
-    const projects = await (await f.http("projects", {}, f.agentTokens[0])).json();
-    expect(projects.items).toEqual([expect.objectContaining({ id: projectId, writable: false })]);
-    expect((await f.call(0, "projects", {})).value).toEqual(projects);
+    const read = await (await f.http("attachment_policy", policy, f.agentTokens[0])).json();
+    expect(read).toMatchObject({ used: { bytes: 4, files: 1 } });
+    expect((await f.call(0, "attachment_policy", policy)).value).toEqual(read);
     const lines: string[] = [];
     const cli = { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: (line: string) => lines.push(line) };
-    await runKnowledgeCommand(["projects", "--json", "{}"], f.paths, cli);
-    expect(JSON.parse(lines.pop()!)).toEqual(projects);
-    expect((await f.http("create_task", input, f.agentTokens[0])).status).toBe(403);
-    expect((await f.call(0, "create_task", input)).value.code).toBe("knowledge_forbidden");
-    await expect(runKnowledgeCommand(["create_task", "--json", JSON.stringify(input)], f.paths, cli)).rejects.toThrow();
-    expect((await f.call(0, "project", { projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
+    await runKnowledgeCommand(["attachment_policy", "--json", JSON.stringify(policy)], f.paths, cli);
+    expect(JSON.parse(lines.pop()!)).toEqual(read);
+    // The reader role keeps attachments:read and drops attachments:write: the identical retry is refused, never replayed.
+    expect((await f.http("create_attachment", input, f.agentTokens[0])).status).toBe(403);
+    expect((await f.call(0, "create_attachment", input)).value.code).toBe("knowledge_forbidden");
+    await expect(runKnowledgeCommand(["create_attachment", "--json", JSON.stringify(input)], f.paths, cli)).rejects.toThrow("knowledge_forbidden");
+    expect((await f.call(0, "attachment_policy", { projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
     // The removed CLI command is unknown before any request; the binding stays until the test writer revokes it.
     await expect(runIdentityCommand(["revoke-knowledge-role", "--principal-id", principalId, "--project-id", projectId, "--expected-revision", "1"], f.paths,
       { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: () => {} })).rejects.toThrow("Available identity commands");
     expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toMatchObject({ role: "reader", revision: 1, revokedAt: null });
     f.legacy.revokeRole(principalId, projectId, 1);
-    expect((await f.call(0, "projects", {})).value.items).toEqual([]);
-    expect((await f.http("project", { projectId }, f.agentTokens[0])).status).toBe(403);
-    await expect(runKnowledgeCommand(["project", "--json", JSON.stringify({ projectId })], f.paths, cli)).rejects.toThrow();
-    f.legacy.grant(principalId, f.privateProject.id, ["knowledge:read"]);
-    const page = (await f.call(0, "projects", { limit: 1 })).value;
-    expect(page).toMatchObject({ items: [expect.objectContaining({ id: f.privateProject.id, writable: false })], nextOffset: null });
+    expect((await f.call(0, "attachment_policy", policy)).value.code).toBe("knowledge_forbidden");
+    expect((await f.http("attachment_policy", policy, f.agentTokens[0])).status).toBe(403);
+    await expect(runKnowledgeCommand(["attachment_policy", "--json", JSON.stringify(policy)], f.paths, cli)).rejects.toThrow("knowledge_forbidden");
+    f.legacy.grant(principalId, f.privateProject.id, ["attachments:read"]);
+    expect((await f.call(0, "attachment_policy", { projectId: f.privateProject.id })).value).toMatchObject({ used: { bytes: 0, files: 0 } });
     // Another caller's authority and existing MCP session are unaffected.
-    expect((await f.call(1, "projects", {})).value.items).toEqual([expect.objectContaining({ id: projectId, writable: true })]);
+    expect((await f.call(1, "attachment_policy", policy)).value).toEqual(read);
     expect((await f.clients[0].listTools()).tools.some(t => t.name.includes("knowledge_role"))).toBe(false);
-  });
-
-  it("shares exact provenance filtering, pagination and authorization across HTTP, MCP and CLI", async () => {
-    const f = await setup(), projectId = f.project.id, sourceId = "fixture", sourcePath = "docs/backlog/feature/A.json";
-    const threadId = importedRecordId(projectId, sourceId, sourcePath, "thread");
-    const taskId = importedRecordId(projectId, sourceId, sourcePath, "task");
-    const ids = [threadId, taskId, importedRecordId(projectId, sourceId, sourcePath, "task-thread")];
-    const knowledge = new KnowledgeService(f.store, f.identity, () => "2026-10-27T09:00:00.000Z", () => ids.shift()!);
-    knowledge.createThread(projectId, { title: "Discussion", body: "Context" }, { idempotencyKey: "legacy-thread" }, f.installation);
-    knowledge.createTaskFromThread(projectId, threadId, { title: "Task", description: "Deliver" }, { idempotencyKey: "legacy-task" }, f.installation);
-    const db = ownedFixtureDatabase(f.store);
-    db.prepare(`INSERT INTO knowledge_import_sources
-      (id,project_id,source_id,source_repository,source_commit,source_path,legacy_id,source_sha256,mapping_version,target_kind,target_id,created_at,target_revision)
-      VALUES ('legacy-source',?,?, '/source',?,?, 'A',?,2,'task',?,?,1)`)
-      .run(projectId, sourceId, "d".repeat(40), sourcePath, "a".repeat(64), taskId, "2026-10-27T09:00:00.000Z");
-    db.close();
-    const search = async (input: Record<string, unknown>) => {
-      const http = await (await f.http("search", input, f.agentTokens[0])).json();
-      expect((await f.call(0, "search", input)).value).toEqual(http);
-      const lines: string[] = [];
-      await runKnowledgeCommand(["search", "--json", JSON.stringify(input)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: line => lines.push(line) });
-      expect(JSON.parse(lines[0])).toEqual(http);
-      return http;
-    };
-    expect(await search({ projectId, legacyId: "A", limit: 1 })).toMatchObject({ items: [{ id: taskId, kind: "task" }], nextOffset: 1 });
-    expect(await search({ projectId, legacyId: "A", limit: 1, offset: 1 })).toMatchObject({ items: [{ id: threadId, kind: "thread" }], nextOffset: null });
-    expect(await search({ projectId, legacyId: "missing" })).toEqual({ items: [], nextOffset: null });
-    const input = { projectId: f.privateProject.id, legacyId: "A", includeInactive: true };
-    expect((await f.http("search", input, f.agentTokens[0])).status).toBe(403);
-    expect((await f.call(0, "search", input)).value.code).toBe("knowledge_forbidden");
-    await expect(runKnowledgeCommand(["search", "--json", JSON.stringify(input)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] } })).rejects.toThrow();
-    const project = f.store.getKnowledgeProject(projectId)!;
-    knowledge.archiveProject(projectId, project.revision, { idempotencyKey: "archive-legacy-project" }, f.installation);
-    expect(await search({ projectId, legacyId: "A" })).toMatchObject({ items: [{ id: taskId }, { id: threadId }] });
-  });
-
-  it("shares opt-in supersession history and fingerprint checks across HTTP, MCP and CLI", async () => {
-    const f = await setup(), projectId = f.project.id;
-    f.legacy.grant(f.agents[0], projectId, ["knowledge:read", "knowledge:write", "knowledge:export"]);
-    const task = (await f.call(0, "create_task", { projectId, title: "Task", description: "History", idempotencyKey: "history-task" })).value.value;
-    const memory = { projectId, body: "Decision body", category: "decision", tags: [], legacyId: null, sources: [{ kind: "task", id: task.id, revision: task.revision }] };
-    const a = (await f.call(0, "create_memory", { ...memory, title: "A", idempotencyKey: "a" })).value.value;
-    const b = (await f.call(0, "create_memory", { ...memory, title: "B", idempotencyKey: "b" })).value.value;
-    await f.call(0, "supersede_memory", { projectId, memoryId: a.id, expectedRevision: a.revision, replacementId: b.id, replacementRevision: b.revision, idempotencyKey: "replace" });
-    expect((await f.http("approve_memory", { projectId, memoryId: b.id, expectedRevision: b.revision, idempotencyKey: "approve" })).status).toBe(200);
-    const input = { projectId, taskId: task.id, limit: 1, offset: 0, includeSuperseded: true };
-    const context = await (await f.http("task_context", input)).json() as KnowledgeTaskContext;
-    expect(context.supersessionHistory?.chains[0]).toMatchObject({ decisionId: b.id, predecessors: [expect.objectContaining({ id: a.id, status: "superseded" })], truncated: false });
-    const mcp = await f.call(0, "export_context", { ...input, format: "json" });
-    expect(JSON.parse(mcp.value.content).supersessionHistory).toEqual(context.supersessionHistory);
-    expect(mcp.value.fingerprint).toBe(context.fingerprint);
-    const lines: string[] = [];
-    await runKnowledgeCommand(["export_context", "--json", JSON.stringify({ ...input, format: "markdown" })], f.paths,
-      { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: line => lines.push(line) });
-    expect(JSON.parse(lines[0])).toMatchObject({ fingerprint: context.fingerprint, content: expect.stringContaining("## Superseded history") });
-    expect((await f.call(0, "check_context_export", { ...input, fingerprint: context.fingerprint })).value.current).toBe(true);
-    const tools = (await f.clients[0].listTools()).tools;
-    for (const name of ["knowledge_task_context", "knowledge_export_context", "knowledge_check_context_export"]) {
-      expect(tools.find(tool => tool.name === name)?.description).toContain("includeSuperseded");
-      expect(tools.find(tool => tool.name === name)?.inputSchema.properties).toHaveProperty("includeSuperseded");
-    }
-    expect((await f.http("task_context", { ...input, includeSuperseded: "true" })).status).toBe(400);
-    expect((await f.call(0, "task_context", { ...input, projectId: f.privateProject.id })).value.code).toBe("knowledge_forbidden");
-    expect((await f.call(1, "export_context", { ...input, format: "json" })).value.code).toBe("knowledge_forbidden");
-    f.legacy.revokeGrant(f.agents[0], projectId);
-    expect((await f.call(0, "task_context", input)).value.code).toBe("knowledge_forbidden");
   });
 
   it("preflights a whole manifest above 1 MiB consistently across transports", async () => {
     const f = await setup(), projectId = f.project.id;
-    const task = (await f.call(0, "create_task", { projectId, title: "Manifest", description: "Manifest", idempotencyKey: "manifest-task" })).value.value;
+    const task = seedTask(f, "Manifest");
     const input = { projectId, recordKind: "task", recordId: task.id,
       files: Array.from({ length: 5001 }, (_, index) => ({ filename: `${"proof".repeat(35)}-${index}.txt`, size: 1, sha256: "a".repeat(64) })) };
     expect(Buffer.byteLength(JSON.stringify(input))).toBeGreaterThan(1024 * 1024);
@@ -243,7 +260,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
 
   it("admits one of two concurrent HTTP writes after non-reserving preflights and replays the winner", async () => {
     const f = await setup(undefined, { fileBytes: 10, projectBytes: 10, projectFiles: 1 }), projectId = f.project.id;
-    const task = (await f.call(0, "create_task", { projectId, title: "Race", description: "Race", idempotencyKey: "race-task" })).value.value;
+    const task = seedTask(f, "Race");
     const uploads = ["left", "right"].map(key => ({ projectId, recordKind: "task", recordId: task.id, filename: `${key}.bin`, mediaType: "application/octet-stream", dataBase64: Buffer.alloc(10).toString("base64"), idempotencyKey: key }));
     for (const upload of uploads) {
       expect((await f.call(0, "check_attachment_batch", { projectId, recordKind: "task", recordId: task.id, files: [{ filename: upload.filename, size: 10, sha256: "a".repeat(64) }] })).value.accepted).toBe(true);
@@ -256,7 +273,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
   });
   it("carries the advertised 10 MiB file boundary through MCP and rejects one extra decoded byte", async () => {
     const f = await setup(), projectId = f.project.id;
-    const task = (await f.call(0, "create_task", { projectId, title: "Boundary", description: "Boundary", idempotencyKey: "boundary-task" })).value.value;
+    const task = seedTask(f, "Boundary");
     const input = { projectId, recordKind: "task", recordId: task.id, filename: "boundary.bin", mediaType: "application/octet-stream", dataBase64: Buffer.alloc(10 * 1024 * 1024, 7).toString("base64"), idempotencyKey: "boundary" };
     const saved = await f.call(0, "create_attachment", input);
     expect(saved.result.isError).not.toBe(true); expect(saved.value.value.size).toBe(10 * 1024 * 1024);
@@ -265,7 +282,7 @@ describe("real knowledge HTTP, MCP and CLI", () => {
   }, 20000);
   it("shares capacity/preflight across HTTP, MCP and CLI, checks grants and documents preparation", async () => {
     const f = await setup(undefined, { fileBytes: 10, projectBytes: 10, projectFiles: 1 }), projectId = f.project.id;
-    const task = (await (await f.http("create_task", { projectId, title: "Proof", description: "Proof", idempotencyKey: "proof-task" })).json()).value;
+    const task = seedTask(f, "Proof");
     const policy = await (await f.http("attachment_policy", { projectId })).json();
     expect((await f.call(0, "attachment_policy", { projectId })).value).toEqual(policy);
     const lines: string[] = [];
@@ -297,12 +314,21 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     expect((await f.call(0, "attachment_policy", { projectId })).value.code).toBe("knowledge_forbidden");
     expect((await f.call(0, "check_attachment_batch", input)).value.code).toBe("knowledge_forbidden");
   });
-  it("accepts a bounded attachment through real HTTP and CLI transports", async () => {
-    const f=await setup(); const taskResponse=await f.http("create_task",{projectId:f.project.id,title:"Target",description:"Target",idempotencyKey:"target"});
-    const task=(await taskResponse.json() as {value:{id:string}}).value;
-    const input={projectId:f.project.id,recordKind:"task",recordId:task.id,filename:"evidence.bin",mediaType:"application/octet-stream",dataBase64:Buffer.alloc(64*1024,7).toString("base64"),idempotencyKey:"http-file"};
-    const uploaded=await f.http("create_attachment",input); expect(uploaded.status).toBe(200);
-    await runKnowledgeCommand(["create_attachment","--json",JSON.stringify({...input,idempotencyKey:"cli-file",filename:"cli.bin"})],f.paths,{environment:{WORKTREE_CONTROL_KNOWLEDGE_TOKEN:f.agentTokens[0]},write:()=>{}});
+  it("accepts, lists and downloads a bounded attachment through real HTTP, MCP and CLI transports", async () => {
+    const f = await setup(), projectId = f.project.id, task = seedTask(f, "Target");
+    const input = { projectId, recordKind: "task", recordId: task.id, filename: "evidence.bin", mediaType: "application/octet-stream", dataBase64: Buffer.alloc(64 * 1024, 7).toString("base64"), idempotencyKey: "http-file" };
+    const uploaded = await f.http("create_attachment", input); expect(uploaded.status).toBe(200);
+    const saved = (await uploaded.json()).value as { id: string; size: number };
+    expect(saved.size).toBe(64 * 1024);
+    await runKnowledgeCommand(["create_attachment", "--json", JSON.stringify({ ...input, idempotencyKey: "cli-file", filename: "cli.bin" })], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => {} });
+    const list = { projectId, recordKind: "task", recordId: task.id };
+    const listed = await (await f.http("attachments", list, f.agentTokens[1])).json();
+    expect(listed.items.map((item: { filename: string }) => item.filename).sort()).toEqual(["cli.bin", "evidence.bin"]);
+    expect((await f.call(0, "attachments", list)).value).toEqual(listed);
+    const download = await f.call(1, "attachment", { projectId, attachmentId: saved.id });
+    expect(download.value).toMatchObject({ attachment: { id: saved.id }, dataBase64: input.dataBase64 });
+    expect(await (await f.http("attachment", { projectId, attachmentId: saved.id })).json()).toEqual(download.value);
+    expect((await f.http("attachment", { projectId: f.privateProject.id, attachmentId: saved.id }, f.agentTokens[0])).status).toBe(403);
   });
   it.each(["grant", "role", "credential", "expiry"] as const)("filters SSE with current %s state without recording passive credential usage", async kind => {
     let now = "2026-01-01T12:00:00.000Z";
@@ -346,51 +372,36 @@ describe("real knowledge HTTP, MCP and CLI", () => {
     } finally { abort.abort(); await read; used.mockRestore(); }
   });
 
-  it("shares the installation token and two agent sessions, retries once and leaves runtime untouched", async () => {
-    const f = await setup();
-    const projectId = f.project.id;
-    const threadInput = { projectId, title: "Finding", body: "Evidence", idempotencyKey: "thread-key" };
-    const created = await (await f.http("create_thread", threadInput)).json() as { value: KnowledgeThread };
-    const listed = await f.call(0, "threads", { projectId });
-    expect(listed.value.items).toHaveLength(1);
-    expect(listed.value.items[0]).not.toHaveProperty("body");
-    await f.call(0, "create_reply", { projectId, threadId: created.value.id, body: "Agent A confirms", idempotencyKey: "reply-A" });
-    const input = { projectId, threadId: created.value.id, title: "Fix", description: "Details", idempotencyKey: "task-B" };
-    const first = await f.call(1, "task_from_thread", input);
-    const retry = await f.call(1, "task_from_thread", input);
-    expect(retry.value).toEqual({ ...first.value, replayed: true });
-    const lines: string[] = [];
-    await runKnowledgeCommand(["tasks", "--json", JSON.stringify({ projectId })], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: line => lines.push(line) });
-    expect((JSON.parse(lines[0]) as KnowledgePage<KnowledgeTask>).items).toHaveLength(1);
-    await runKnowledgeCommand(["create_reply", "--json", JSON.stringify({ projectId, threadId: created.value.id, body: "CLI confirms", idempotencyKey: "cli" })], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[1] }, write: () => undefined });
-    expect((await (await f.http("replies", { projectId, threadId: created.value.id })).json()).items).toHaveLength(2);
-    const relation = await f.call(0, "relations", { projectId, recordKind: "task", recordId: first.value.value.task.id });
-    expect(relation.value.items[0].targetId).toBe(created.value.id);
-    expect(f.store.listProjects()).toEqual([]);
-    expect(f.git.list).not.toHaveBeenCalled();
-    expect((await f.clients[0].listTools()).tools.some(tool => tool.name === "claim_project")).toBe(false);
-  });
-
-  it("enforces project scope, current grants, conflicts, strict input and byte limits", async () => {
-    const f = await setup(); const projectId = f.project.id;
-    const input = { projectId, title: "Task", description: "Original", idempotencyKey: "create" };
-    const task = (await f.call(0, "create_task", input)).value.value as KnowledgeTask;
-    expect((await f.call(0, "projects", {})).value.items.map((p: { id: string }) => p.id)).toEqual([projectId]);
-    expect((await f.http("tasks", { projectId: f.privateProject.id }, f.agentTokens[0])).status).toBe(403);
-    expect((await f.http("tasks", { projectId }, "legacy")).status).toBe(401);
-    expect((await f.http("tasks", { projectId }, f.agentTokens[0], "https://foreign.test")).status).toBe(403);
-    const edit = { projectId, taskId: task.id, title: "Task", description: "Second", priority: "now", status: "in_progress", expectedRevision: 1, idempotencyKey: "edit" };
-    expect((await f.http("update_task", edit)).status).toBe(200);
-    const conflict = await f.call(1, "update_task", { ...edit, description: "Stale", idempotencyKey: "other" });
-    expect(conflict.value).toMatchObject({ code: "revision_conflict", currentRevision: 2 });
-    expect((await f.http("create_task", { ...input, title: "Different" }, f.agentTokens[0])).status).toBe(409);
-    expect((await f.http("update_task", { ...edit, expectedRevision: undefined })).status).toBe(400);
-    expect((await f.http("tasks", { projectId, author: "human:owner" })).status).toBe(400);
-    expect((await f.http("create_task", { ...input, description: "ą".repeat(33000) })).status).toBe(413);
+  it("enforces project scope, current grants, conflicts, strict input and byte limits on the remaining operations", async () => {
+    const f = await setup(), projectId = f.project.id, task = seedTask(f, "Scope");
+    const policy = { projectId };
+    expect((await f.http("attachment_policy", { projectId: f.privateProject.id }, f.agentTokens[0])).status).toBe(403);
+    expect((await f.http("attachment_policy", policy, "legacy")).status).toBe(401);
+    expect((await f.http("attachment_policy", policy, f.agentTokens[0], "https://foreign.test")).status).toBe(403);
+    const file = textUpload(projectId, task.id, "scope.txt", "scope", "scope-file");
+    expect((await f.call(0, "create_attachment", file)).value.replayed).toBe(false);
+    const revision = f.store.getKnowledgeProject(projectId)!.revision;
+    const archive = { projectId, expectedRevision: revision, idempotencyKey: "archive" };
+    const archived = await f.http("archive_project", archive, f.agentTokens[0]);
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ replayed: false, value: { id: projectId, status: "archived", revision: revision + 1 } });
+    expect(await (await f.http("archive_project", archive, f.agentTokens[0])).json()).toMatchObject({ replayed: true });
+    expect((await f.http("archive_project", { ...archive, expectedRevision: revision + 1 }, f.agentTokens[0])).status).toBe(409);
+    const stale = await f.call(1, "restore_project", { projectId, expectedRevision: revision, idempotencyKey: "stale" });
+    expect(stale.value).toMatchObject({ code: "revision_conflict", currentRevision: revision + 1 });
+    expect((await f.call(0, "restore_project", { projectId, expectedRevision: revision + 1, idempotencyKey: "restore" })).value.value).toMatchObject({ status: "active", revision: revision + 2 });
+    // Runtime linking stays the installation's alone; an agent with knowledge:write is refused before any lookup.
+    const link = { projectId, expectedRevision: revision + 2, runtimeProjectId: "missing-runtime", idempotencyKey: "link" };
+    expect((await f.call(0, "link_runtime", link)).value.code).toBe("knowledge_forbidden");
+    expect((await f.http("link_runtime", link)).status).toBe(404);
+    expect(f.store.getKnowledgeProject(projectId)!.revision).toBe(revision + 2);
+    expect((await f.http("archive_project", { projectId, idempotencyKey: "no-revision" })).status).toBe(400);
+    expect((await f.http("attachment_policy", { projectId, author: "human:owner" })).status).toBe(400);
+    expect((await f.http("attachment_policy", { projectId: "x".repeat(70_000) })).status).toBe(413);
     f.legacy.revokeGrant(f.agents[0], projectId);
-    const replay = await f.call(0, "create_task", input);
+    const replay = await f.call(0, "create_attachment", file);
     expect(replay.result.isError).toBe(true); expect(replay.value.code).toBe("knowledge_forbidden");
-    expect((await f.call(0, "projects", {})).value.items).toEqual([]);
-    await expect(runKnowledgeCommand(["tasks", "--json", JSON.stringify({ projectId })], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => undefined })).rejects.toThrow("knowledge_forbidden");
+    expect((await f.call(0, "attachment_policy", policy)).value.code).toBe("knowledge_forbidden");
+    await expect(runKnowledgeCommand(["attachment_policy", "--json", JSON.stringify(policy)], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => undefined })).rejects.toThrow("knowledge_forbidden");
   });
 });

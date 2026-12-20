@@ -1,5 +1,5 @@
 import type { KnowledgeTaskPage } from "@/shared/contracts/knowledge";
-import { knowledgeSchemas, knowledgeRequestLimit, type KnowledgeRequest, type KnowledgeFilters, type KnowledgeRelationView } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, knowledgeRequestLimit, type LegacyKnowledgeRequest, type KnowledgeFilters, type KnowledgeRelationView } from "@/shared/contracts/knowledge";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
@@ -24,9 +24,7 @@ import type {
 import { KnowledgeError } from "./knowledge-error";
 export { KnowledgeError } from "./knowledge-error";
 export type { KnowledgeErrorCode } from "./knowledge-error";
-import { KnowledgeMemoryService } from "./knowledge-memory-service";
 import type { KnowledgeAttachmentService } from "./attachment-service";
-import { KnowledgeTaskStateService } from "./task-state-service";
 
 export interface KnowledgeWriteOptions { idempotencyKey: string }
 
@@ -43,12 +41,6 @@ function canonicalHash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
 }
 
-function recordSummary(record: KnowledgeTask | KnowledgeThread) {
-  const { id, projectId, title, revision, createdBy, createdAt, updatedAt } = record;
-  return { id, projectId, title, revision, createdBy, createdAt, updatedAt,
-    ...("presentation" in record && record.presentation ? { presentation: record.presentation } : {}) };
-}
-
 export class KnowledgeService {
   constructor(
     private readonly store: KnowledgeStore,
@@ -59,19 +51,26 @@ export class KnowledgeService {
     private readonly attachments?: KnowledgeAttachmentService,
   ) {}
 
+  /**
+   * The legacy envelope of `/api/knowledge` (both authenticators) and of the
+   * legacy `/mcp` tools. Only `legacyKnowledgeSchemas` is served: a retired or
+   * unknown name is the same `invalid_request`, before the size check, input
+   * parsing, authorization or any store access (D3-2b).
+   */
   execute(value: unknown, actor: AuthenticatedPrincipal) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new KnowledgeError("invalid_request", "Invalid knowledge request.");
     const envelope = value as Record<string, unknown>;
-    if (Object.keys(envelope).some(key => key !== "operation" && key !== "input") || typeof envelope.operation !== "string" || !Object.hasOwn(knowledgeSchemas, envelope.operation)) throw new KnowledgeError("invalid_request", "Invalid knowledge operation.");
-    const requestLimit = knowledgeRequestLimit(envelope.operation);
+    const operation = envelope.operation;
+    if (Object.keys(envelope).some(key => key !== "operation" && key !== "input") || !isLegacyKnowledgeOperation(operation)) throw new KnowledgeError("invalid_request", "Invalid knowledge operation.");
+    const requestLimit = knowledgeRequestLimit(operation);
     if (Buffer.byteLength(JSON.stringify(value), "utf8") > requestLimit) throw new KnowledgeError("limit_exceeded", "Knowledge request exceeds its operation limit.");
-    const parsed = knowledgeSchemas[envelope.operation as keyof typeof knowledgeSchemas].safeParse(envelope.input);
+    const parsed = legacyKnowledgeSchemas[operation].safeParse(envelope.input);
     if (!parsed.success) throw new KnowledgeError("invalid_request", "Invalid knowledge input.");
-    const request = { operation: envelope.operation, input: parsed.data } as KnowledgeRequest;
+    const request = { operation, input: parsed.data } as LegacyKnowledgeRequest;
     return this.dispatch(request, actor);
   }
 
-  private dispatch(request: KnowledgeRequest, actor: AuthenticatedPrincipal) {
+  private dispatch(request: LegacyKnowledgeRequest, actor: AuthenticatedPrincipal) {
     switch (request.operation) {
       case "attachment_policy": return this.requireAttachments().policy(request.input.projectId, actor);
       case "check_attachment_batch": return this.requireAttachments().checkBatch(request.input.projectId, request.input.recordKind, request.input.recordId, request.input.files, actor, request.input.evidence);
@@ -82,48 +81,6 @@ export class KnowledgeService {
         if (data.toString("base64") !== request.input.dataBase64) throw new KnowledgeError("invalid_request", "Attachment requires canonical padded base64.");
         return this.notify(request.input.projectId, this.requireAttachments().upload(request.input.projectId, request.input.recordKind, request.input.recordId, { filename: request.input.filename, mediaType: request.input.mediaType, data, sha256: request.input.sha256, idempotencyKey: request.input.idempotencyKey }, actor));
       }
-      case "memories": case "memory": case "create_memory": case "update_memory":
-      case "approve_memory": case "archive_memory": case "restore_memory": case "supersede_memory":
-      case "search": case "task_context": case "export_context": case "check_context_export":
-        return new KnowledgeMemoryService(this.store, this.identity, this.clock, this.id, this.changed).execute(request, actor);
-      case "project": {
-        this.identity.authorizeKnowledge(actor, request.input.projectId, "knowledge:read");
-        const project = this.store.getKnowledgeProject(request.input.projectId)!;
-        const identity = this.identity.describeIdentity(actor);
-        const grant = identity.knowledgeGrants.find(grant => grant.projectId === project.id);
-        return { ...project, writable: identity.installationAuthority === true || (grant?.permissions.includes("knowledge:write") ?? false) };
-      }
-      case "projects": {
-        const identity = this.identity.describeIdentity(actor);
-        const page = this.page(request.input);
-        return this.store.listKnowledgeProjects(identity.installationAuthority ? null : identity.knowledgeGrants, page.limit, page.offset);
-      }
-      case "threads": {
-        const page = this.listThreads(request.input.projectId, actor, request.input);
-        return { ...page, items: page.items.map(recordSummary) };
-      }
-      case "reply": {
-        this.identity.authorizeKnowledge(actor, request.input.projectId, "knowledge:read");
-        const reply = this.store.getReply(request.input.projectId, request.input.replyId);
-        if (!reply) throw new KnowledgeError("not_found", "Reply not found.");
-        return reply;
-      }
-      case "thread": return this.thread(request.input.projectId, request.input.threadId, actor);
-      case "replies": return this.listReplies(request.input.projectId, request.input.threadId, actor, request.input);
-      case "tasks": {
-        const page = this.listTasks(request.input.projectId, actor, request.input);
-        return { ...page, items: page.items.map(task => ({ ...recordSummary(task), status: task.status, priority: task.priority })) };
-      }
-      case "task": return this.task(request.input.projectId, request.input.taskId, actor);
-      case "relations": return this.relations(request.input.projectId, request.input.recordKind, request.input.recordId, actor, request.input);
-      case "history": return this.history(request.input.projectId, request.input.recordKind, request.input.recordId, actor, request.input);
-      case "create_thread": return this.createThread(request.input.projectId, request.input, request.input, actor);
-      case "create_reply": return this.createReply(request.input.projectId, request.input.threadId, request.input, request.input, actor);
-      case "create_task": return this.createTask(request.input.projectId, request.input, request.input, actor);
-      case "task_from_thread": return this.createTaskFromThread(request.input.projectId, request.input.threadId, request.input, request.input, actor);
-      case "update_task": return this.updateTask(request.input.projectId, request.input.taskId, request.input, request.input, actor);
-      case "task_state": return new KnowledgeTaskStateService(this.store, this.identity, this.clock, this.changed).read(request.input, actor);
-      case "update_task_state": return new KnowledgeTaskStateService(this.store, this.identity, this.clock, this.changed).update(request.input, actor);
       case "archive_project": return this.archiveProject(request.input.projectId, request.input.expectedRevision, request.input, actor);
       case "restore_project": return this.restoreProject(request.input.projectId, request.input.expectedRevision, request.input, actor);
       case "link_runtime": return this.setRuntimeLink(request.input.projectId, request.input.runtimeProjectId, request.input.expectedRevision, request.input, actor);

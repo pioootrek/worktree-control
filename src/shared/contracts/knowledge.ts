@@ -215,6 +215,31 @@ export const knowledgeSchemas = {
 export type KnowledgeOperation = keyof typeof knowledgeSchemas;
 export type KnowledgeInput<K extends KnowledgeOperation> = z.infer<(typeof knowledgeSchemas)[K]>;
 export type KnowledgeRequest = { [K in KnowledgeOperation]: { operation: K; input: KnowledgeInput<K> } }[KnowledgeOperation];
+
+/**
+ * The only operations the legacy `/api/knowledge` routes and the legacy
+ * `/mcp` listener still serve (D3-2b): project archive, restore and runtime
+ * linking until D3-3, and the attachment family until D3-2c. The content
+ * operations, thread creation and the project reads run on the operations
+ * surface; every other name is refused before dispatch.
+ */
+export const legacyKnowledgeSchemas = Object.freeze({
+  archive_project: knowledgeSchemas.archive_project,
+  restore_project: knowledgeSchemas.restore_project,
+  link_runtime: knowledgeSchemas.link_runtime,
+  attachment_policy: knowledgeSchemas.attachment_policy,
+  check_attachment_batch: knowledgeSchemas.check_attachment_batch,
+  attachments: knowledgeSchemas.attachments,
+  attachment: knowledgeSchemas.attachment,
+  create_attachment: knowledgeSchemas.create_attachment,
+});
+export type LegacyKnowledgeOperation = keyof typeof legacyKnowledgeSchemas;
+export type LegacyKnowledgeRequest = Extract<KnowledgeRequest, { operation: LegacyKnowledgeOperation }>;
+
+/** Own keys only: an inherited name such as `constructor` or `__proto__` is not an operation. */
+export function isLegacyKnowledgeOperation(name: unknown): name is LegacyKnowledgeOperation {
+  return typeof name === "string" && Object.prototype.hasOwnProperty.call(legacyKnowledgeSchemas, name);
+}
 export interface KnowledgeFailure { code: string; error: string; currentRevision?: number;
   details?: { violations: import("./knowledge-attachments").KnowledgeLimitViolation[]; recovery: string } }
 
