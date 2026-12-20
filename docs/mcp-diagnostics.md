@@ -211,6 +211,12 @@ compare an unused binding with a used one. The used client should keep
 its session. Start a fresh proxy to replace the expired binding and
 confirm it can call a tool without replaying the refused write.
 
+On the expired binding, check that a cancellation notification reaches
+the relay once and receives HTTP 409. Look for any subsequent attempt to
+discover an OAuth server, register a client, repeat the notification or
+initialize a replacement. The proxy should do none of these. An invalid
+credential still receives HTTP 401.
+
 In report version 2, compare `diagnostics.checkpoints` with the relay
 observations at the same stage. Check the per-scenario `observed_match`
 values as well as the final result. For memory, use the matching
