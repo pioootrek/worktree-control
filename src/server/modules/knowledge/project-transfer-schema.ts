@@ -53,7 +53,8 @@ const count=z.number().int().nonnegative();
  * any later export whose project names no reserved operator author. 2: an
  * export that does (the reserved ID, or a local method in history or a task
  * state). Any other version is reported as unsupported, never read as
- * version 1.
+ * version 1. A memory approval by the reserved author exists in format 2
+ * only, and the importer admits it only with its matching history event.
  */
 export const KNOWLEDGE_EXPORT_FORMAT_VERSIONS = Object.freeze([1, 2] as const);
 export type KnowledgeExportFormatVersion = typeof KNOWLEDGE_EXPORT_FORMAT_VERSIONS[number];
