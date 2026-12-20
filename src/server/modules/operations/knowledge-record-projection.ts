@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { z } from "zod";
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { knowledgeSourceSchema } from "@/shared/contracts/knowledge-memory-schemas";
@@ -64,8 +65,17 @@ export type KnowledgeRecordProjectionName = typeof KNOWLEDGE_RECORD_PROJECTION_N
  * and its sources. One MiB leaves room for both and still bounds the row.
  */
 export const KNOWLEDGE_PREVIOUS_JSON_LENGTH = 1024 * 1024;
-/** The longest imported attribution text (`sourceAuthor`, `sourceDate`) of a reply, in UTF-16 code units. */
-export const KNOWLEDGE_IMPORTED_TEXT_LENGTH = 16 * 1024;
+/**
+ * The longest imported attribution text (`sourceAuthor`, `sourceDate`) of a
+ * reply, in UTF-16 code units. The store releases the `author` and `date` of
+ * the imported payload verbatim (`mapReply` in `knowledge-queries.ts`), and
+ * the import bounds only the payload, so a stored value can be far longer
+ * than any real attribution. 256 Ki units is the ceiling of one field; the
+ * transport's total byte limit still bounds the whole response.
+ */
+export const KNOWLEDGE_IMPORTED_TEXT_LENGTH = 256 * 1024;
+/** The longest thread preview, in code points: `compactPreview` cuts at 180, astral characters included. */
+export const KNOWLEDGE_PREVIEW_CODE_POINTS = 180;
 
 const fault = () => new OperationError("internal", "invalid_projection");
 
@@ -93,7 +103,9 @@ const nextOffset = count.nullable();
 
 // Rows -----------------------------------------------------------------------
 
-const presentation = z.strictObject({ displayTitle: title, preview: z.string().max(1024), imported: z.boolean(), replyCount: count });
+/** At most 180 code points, so at most twice as many UTF-16 units; counted only once the length bound holds. */
+const preview = z.string().max(KNOWLEDGE_PREVIEW_CODE_POINTS * 2).refine(value => Array.from(value).length <= KNOWLEDGE_PREVIEW_CODE_POINTS);
+const presentation = z.strictObject({ displayTitle: title, preview, imported: z.boolean(), replyCount: count });
 const threadCore = { id: recordId, projectId: projectField, title, revision, createdBy: recordId, createdAt: time, updatedAt: time };
 /** `threads` items: the legacy `recordSummary`, without the body. */
 const threadSummary = z.strictObject({ ...threadCore, presentation: presentation.optional() });
@@ -160,17 +172,58 @@ const historyEntry = z.strictObject({
 
 // Task-state view --------------------------------------------------------------
 
+const shortCommit = z.string().regex(/^[a-f0-9]{7}$/);
+/**
+ * The message values `assessTaskState` (`modules/knowledge/task-state-assessment.ts`)
+ * produces, each with the grammar of its source: a blocker's text from the
+ * parsed state, the task status, seven-character commits, an evidence
+ * attachment ID, a non-zero source count and the approval method. No other
+ * key is released.
+ */
+const findingValues = z.strictObject({
+  blocker: z.string().min(1).max(200).optional(),
+  status: taskStatus.optional(),
+  ci: shortCommit.optional(),
+  merged: shortCommit.optional(),
+  deployed: shortCommit.optional(),
+  attachment: z.string().min(1).max(160).optional(),
+  count: z.string().regex(/^[1-9][0-9]{0,15}$/).optional(),
+  method: z.union([z.enum(KNOWLEDGE_PROVENANCE_METHODS), z.literal("unknown")]).optional(),
+});
+type FindingValueKey = keyof z.output<typeof findingValues>;
+const findingCode = z.enum([
+  "done_with_open_blocker", "blocked_without_blocker", "open_blocker_not_blocked",
+  "deploy_without_merge", "ci_not_merged_head", "deploy_not_merged_head",
+  "evidence_missing", "claim_without_source", "source_stale", "source_inactive",
+  "consent_missing", "consent_method_not_accepted", "next_step_on_done",
+]);
+type FindingCode = z.output<typeof findingCode>;
+/** The exact value keys of each finding code, as `assessTaskState` adds them. */
+const FINDING_VALUE_KEYS: Readonly<Record<FindingCode, readonly FindingValueKey[]>> = Object.freeze(Object.assign(Object.create(null) as Record<FindingCode, readonly FindingValueKey[]>, {
+  done_with_open_blocker: ["blocker"],
+  blocked_without_blocker: [],
+  open_blocker_not_blocked: ["blocker", "status"],
+  deploy_without_merge: [],
+  ci_not_merged_head: ["ci", "merged"],
+  deploy_not_merged_head: ["deployed", "merged"],
+  evidence_missing: ["attachment"],
+  claim_without_source: [],
+  source_stale: ["count"],
+  source_inactive: ["count"],
+  consent_missing: [],
+  consent_method_not_accepted: ["method"],
+  next_step_on_done: [],
+} satisfies Record<FindingCode, readonly FindingValueKey[]>));
 const finding = z.strictObject({
-  code: z.enum([
-    "done_with_open_blocker", "blocked_without_blocker", "open_blocker_not_blocked",
-    "deploy_without_merge", "ci_not_merged_head", "deploy_not_merged_head",
-    "evidence_missing", "claim_without_source", "source_stale", "source_inactive",
-    "consent_missing", "consent_method_not_accepted", "next_step_on_done",
-  ]),
+  code: findingCode,
   severity: z.enum(["conflict", "attention"]),
   fields: z.array(z.string().min(1).max(64)).max(8),
-  values: z.record(z.string(), z.string().max(256)),
-}).refine(value => Object.keys(value.values).length <= 8 && Object.keys(value.values).every(key => key.length >= 1 && key.length <= 32));
+  values: findingValues,
+}).refine(value => {
+  const expected = FINDING_VALUE_KEYS[value.code];
+  const keys = Object.keys(value.values);
+  return keys.length === expected.length && expected.every(key => keys.includes(key));
+});
 const assessment = z.strictObject({
   freshness: z.enum(["missing", "current", "changed_since"]),
   changes: z.strictObject({
@@ -310,20 +363,37 @@ const own = (source: unknown, key: string): unknown => {
 };
 
 /**
+ * A plain copy of one resolved slot, or `undefined` when the slot is absent.
+ * The copy refuses an accessor, a proxy, `toJSON` and a class instance at
+ * any level, so the checks below read plain data only.
+ */
+function slot(resources: object, name: string): Record<string, unknown> | undefined {
+  const descriptor = Object.getOwnPropertyDescriptor(resources, name);
+  if (descriptor === undefined) return undefined;
+  if (!("value" in descriptor)) throw fault();
+  const value = serializeRelease(descriptor.value);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw fault();
+  return value as Record<string, unknown>;
+}
+
+/**
  * The authorized project and, for a record operation, the resolved record:
  * slot `project` (a `project` reference to itself) and slot `record` (a
  * `knowledge_record` reference in that project, of a kind the operation
- * names). A project-only operation has no `record` slot.
+ * names). A project-only operation has no `record` slot, and no other slot
+ * (symbol keys included) is accepted; the resources object is never a proxy.
  */
 function scopeOf(entry: Projection, resources: ResolvedResources): Scope {
-  const projectSlot = own(resources, "project");
+  if (typeof resources !== "object" || resources === null || types.isProxy(resources)) throw fault();
+  for (const key of Reflect.ownKeys(resources)) ensure(key === "project" || key === "record");
+  const projectSlot = slot(resources, "project");
   const projectRef = own(projectSlot, "ref");
   const project = own(projectSlot, "projectId");
   contractProjectId(project);
   ensure(own(projectRef, "kind") === "project" && own(projectRef, "id") === project);
-  const recordSlot = own(resources, "record");
+  const recordSlot = slot(resources, "record");
   if (entry.record === null) {
-    ensure(!Object.prototype.hasOwnProperty.call(resources, "record"));
+    ensure(recordSlot === undefined);
     return Object.freeze({ project: project as string, record: null });
   }
   const recordRef = own(recordSlot, "ref");

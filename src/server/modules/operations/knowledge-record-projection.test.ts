@@ -3,7 +3,8 @@ import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content"
 import { OperationError } from "./errors";
 import { knowledgeRecordRef, type KnowledgeRecordRefKind } from "./knowledge-record";
 import {
-  KNOWLEDGE_PREVIOUS_JSON_LENGTH, KNOWLEDGE_RECORD_PROJECTION_NAMES, projectRecordResult, recordPublicKeys,
+  KNOWLEDGE_IMPORTED_TEXT_LENGTH, KNOWLEDGE_PREVIEW_CODE_POINTS, KNOWLEDGE_PREVIOUS_JSON_LENGTH, KNOWLEDGE_RECORD_PROJECTION_NAMES,
+  projectRecordResult, recordPublicKeys,
 } from "./knowledge-record-projection";
 import type { ResolvedResource, ResolvedResources } from "./requirements";
 
@@ -159,6 +160,52 @@ describe("projectRecordResult: legacy shapes", () => {
     expect(reply.historicalImport).toEqual(importedReply.historicalImport);
   });
 
+  it("accepts a preview of 180 code points, astral characters included", () => {
+    expect(KNOWLEDGE_PREVIEW_CODE_POINTS).toBe(180);
+    // `compactPreview` cuts at 179 code points and appends an ellipsis.
+    for (const preview of [`${"\u{1F600}".repeat(179)}…`, "\u{1D49C}".repeat(180), "x".repeat(180), ""]) {
+      const value = { ...threadRow, presentation: { ...presentation, preview } };
+      expect(projectRecordResult("thread", value, on("thread", "t-1"))).toEqual(value);
+    }
+    for (const preview of [`${"\u{1F600}".repeat(180)}…`, "x".repeat(181), "\u{1D49C}".repeat(181)]) {
+      refused(() => projectRecordResult("thread", { ...threadRow, presentation: { ...presentation, preview } }, on("thread", "t-1")));
+    }
+  });
+
+  it("accepts imported attributions longer than any real one, up to the per-field ceiling", () => {
+    expect(KNOWLEDGE_IMPORTED_TEXT_LENGTH).toBe(256 * 1024);
+    const long = "\u00e9".repeat(17 * 1024);
+    for (const historicalImport of [
+      { ...importedReply.historicalImport, sourceAuthor: long },
+      { ...importedReply.historicalImport, sourceDate: long, sourceDateStatus: "invalid" },
+      { ...importedReply.historicalImport, sourceAuthor: "a".repeat(KNOWLEDGE_IMPORTED_TEXT_LENGTH), sourceDate: "2024-02-29", sourceDateStatus: "valid" },
+    ]) {
+      const value = { ...importedReply, historicalImport };
+      expect(projectRecordResult("reply", value, on("reply", importedReply.id))).toEqual(value);
+    }
+  });
+
+  it("accepts every finding code with exactly the values the assessment adds", () => {
+    const findings = [
+      { code: "done_with_open_blocker", severity: "conflict", fields: ["status", "blockers.ci"], values: { blocker: "Waiting for CI" } },
+      { code: "blocked_without_blocker", severity: "conflict", fields: ["status", "blockers"], values: {} },
+      { code: "open_blocker_not_blocked", severity: "attention", fields: ["status", "blockers.ci"], values: { blocker: "x".repeat(200), status: "in_progress" } },
+      { code: "deploy_without_merge", severity: "conflict", fields: ["delivery.deploy", "delivery.merge"], values: {} },
+      { code: "ci_not_merged_head", severity: "attention", fields: ["delivery.ci", "delivery.merge"], values: { ci: "abcdef0", merged: "1234567" } },
+      { code: "deploy_not_merged_head", severity: "attention", fields: ["delivery.deploy", "delivery.merge"], values: { deployed: "abcdef0", merged: "1234567" } },
+      { code: "evidence_missing", severity: "conflict", fields: ["delivery.evidence"], values: { attachment: "a-1" } },
+      { code: "claim_without_source", severity: "attention", fields: ["outcome"], values: {} },
+      { code: "source_stale", severity: "attention", fields: ["sources"], values: { count: "12" } },
+      { code: "source_inactive", severity: "attention", fields: ["sources"], values: { count: "1" } },
+      { code: "consent_missing", severity: "attention", fields: ["ownerDecision"], values: {} },
+      { code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method: "unknown" } },
+      { code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method: "provider_session" } },
+      { code: "next_step_on_done", severity: "attention", fields: ["status", "nextStep"], values: {} },
+    ];
+    const value = { ...view, assessment: { ...assessment, findings } };
+    expect(projectRecordResult("task_state", value, on("task", "k-1"))).toEqual(value);
+  });
+
   it("accepts every optional field and its absence", () => {
     const { presentation: _presentation, ...plainThread } = threadRow;
     void _presentation;
@@ -295,6 +342,40 @@ describe("projectRecordResult: project and record", () => {
     refused(() => projectRecordResult("thread", base.value, slots(P, { ...recordSlot("thread", "t-1"), projectId: OTHER as ResolvedResource["projectId"] })));
     refused(() => projectRecordResult("thread", base.value, slots(P, { ...recordSlot("thread", "t-1"), ref: { kind: "project", id: knowledgeRecordRef(P, "thread", "t-1").id } })));
   });
+
+  it("refuses resources with an unexpected slot, a proxy or an accessor, without running it", () => {
+    const base = cases.thread;
+    const extra = (resources: ResolvedResources, key: string | symbol, value: unknown) => Object.freeze(Object.assign(Object.create(null), resources, { [key]: value })) as ResolvedResources;
+    for (const key of ["replacement", "registration", "extra", "__proto__", Symbol("record")]) {
+      refused(() => projectRecordResult("thread", base.value, extra(on("thread", "t-1"), key, recordSlot("thread", "t-2"))));
+      refused(() => projectRecordResult("threads", cases.threads.value, extra(projectOnly(), key, recordSlot("thread", "t-2"))));
+    }
+    // An absent record slot spelled as an undefined value is still a slot.
+    refused(() => projectRecordResult("threads", cases.threads.value, extra(projectOnly(), "record", undefined)));
+    let traps = 0;
+    const trap = <T extends object>(target: T): T => new Proxy(target, {
+      get: (object, key, receiver) => { traps++; return Reflect.get(object, key, receiver) as unknown; },
+      getOwnPropertyDescriptor: (object, key) => { traps++; return Reflect.getOwnPropertyDescriptor(object, key); },
+      ownKeys: object => { traps++; return Reflect.ownKeys(object); },
+    });
+    refused(() => projectRecordResult("thread", base.value, trap(on("thread", "t-1"))));
+    refused(() => projectRecordResult("thread", base.value, slots(P, trap(recordSlot("thread", "t-1")))));
+    refused(() => projectRecordResult("thread", base.value, slots(P, { ...recordSlot("thread", "t-1"), ref: trap({ ...knowledgeRecordRef(P, "thread", "t-1") }) })));
+    const projectSlot = (on("thread", "t-1") as Record<string, ResolvedResource>).project;
+    refused(() => projectRecordResult("thread", base.value, Object.freeze(Object.assign(Object.create(null), { project: trap({ ...projectSlot }), record: recordSlot("thread", "t-1") })) as ResolvedResources));
+    expect(traps).toBe(0);
+    let calls = 0;
+    const accessor = (key: string, value: unknown) => {
+      const resources = Object.assign(Object.create(null), on("thread", "t-1")) as Record<string, unknown>;
+      Object.defineProperty(resources, key, { enumerable: true, get: () => { calls++; return value; } });
+      return Object.freeze(resources) as ResolvedResources;
+    };
+    refused(() => projectRecordResult("thread", base.value, accessor("record", recordSlot("thread", "t-1"))));
+    refused(() => projectRecordResult("thread", base.value, accessor("project", projectSlot)));
+    const hiddenRef = Object.defineProperty({ ...recordSlot("thread", "t-1") }, "ref", { enumerable: true, get: () => { calls++; return knowledgeRecordRef(P, "thread", "t-1"); } });
+    refused(() => projectRecordResult("thread", base.value, slots(P, hiddenRef)));
+    expect(calls).toBe(0);
+  });
 });
 
 // Forged, hidden and malformed data ---------------------------------------------------
@@ -337,6 +418,39 @@ describe("projectRecordResult: forged fields", () => {
     refused(() => projectRecordResult("tasks", { ...(cases.tasks.value as object), items: [untitled] }, projectOnly()));
   });
 
+  it("refuses finding values the assessment never adds, including nested synthetic markers", () => {
+    const task = on("task", "k-1");
+    const [claim, stale] = assessment.findings;
+    const withFinding = (finding: object) => ({ ...view, assessment: { ...assessment, findings: [finding] } });
+    for (const finding of [
+      { ...stale, values: { count: "1", marker: "synthetic-marker" } },
+      { ...claim, values: { synthetic_marker: "x" } },
+      { ...claim, values: { blocker: "x" } },
+      { ...stale, values: {} },
+      { ...stale, values: { method: "unknown" } },
+      { ...stale, values: { count: { synthetic_marker: "1" } } },
+      { ...stale, values: { count: ["1"] } },
+      { ...stale, values: { count: "1", nested: { synthetic_marker: "x" } } },
+      { ...stale, values: [["count", "1"]] },
+      { ...stale, values: null },
+      { ...stale, values: undefined },
+      { ...stale, values: { count: "0" } },
+      { ...stale, values: { count: "01" } },
+      { ...stale, values: { count: "1e3" } },
+      { code: "ci_not_merged_head", severity: "attention", fields: ["delivery.ci"], values: { ci: "abcdef0" } },
+      { code: "ci_not_merged_head", severity: "attention", fields: ["delivery.ci"], values: { ci: "a".repeat(40), merged: "1234567" } },
+      { code: "deploy_not_merged_head", severity: "attention", fields: ["delivery.deploy"], values: { ci: "abcdef0", merged: "1234567" } },
+      { code: "open_blocker_not_blocked", severity: "attention", fields: ["status"], values: { blocker: "x", status: "deleted" } },
+      { code: "done_with_open_blocker", severity: "conflict", fields: ["status"], values: { blocker: "x".repeat(201) } },
+      { code: "done_with_open_blocker", severity: "conflict", fields: ["status"], values: { blocker: "" } },
+      { code: "evidence_missing", severity: "conflict", fields: ["delivery.evidence"], values: { attachment: "x".repeat(161) } },
+      { code: "consent_method_not_accepted", severity: "attention", fields: ["ownerDecision"], values: { method: "password" } },
+    ]) refused(() => projectRecordResult("task_state", withFinding(finding), task));
+    // A value key hidden as a symbol or behind the prototype never reaches the check.
+    refused(() => projectRecordResult("task_state", withFinding({ ...stale, values: { count: "1", [Symbol("synthetic-marker")]: "x" } }), task));
+    refused(() => projectRecordResult("task_state", withFinding({ ...stale, values: Object.assign(Object.create({ synthetic_marker: "x" }) as object, { count: "1" }) }), task));
+  });
+
   it("refuses previousJson that is not the original text", () => {
     const thread = on("thread", "t-1");
     for (const previousJson of [{ id: "t-1" }, ["x"], 1, true, "x".repeat(KNOWLEDGE_PREVIOUS_JSON_LENGTH + 1)]) {
@@ -353,6 +467,8 @@ describe("projectRecordResult: hidden behaviour", () => {
     refused(() => projectRecordResult("threads", { items: [getter(threadSummary, "projectId", P)], nextOffset: null }, projectOnly()));
     refused(() => projectRecordResult("task_state", { ...view, state: getter(state, "changeNote", "x") }, on("task", "k-1")));
     refused(() => projectRecordResult("create_task", getter({}, "value", taskRow), projectOnly()));
+    const stale = assessment.findings[1];
+    refused(() => projectRecordResult("task_state", { ...view, assessment: { ...assessment, findings: [{ ...stale, values: getter({}, "count", "1") }] } }, on("task", "k-1")));
     const items = [replyRow];
     Object.defineProperty(items, "0", { enumerable: true, get: () => { calls++; return replyRow; } });
     refused(() => projectRecordResult("replies", { items, nextOffset: null, offset: 0 }, on("thread", "t-1")));
@@ -438,7 +554,9 @@ describe("projectRecordResult: malformed data", () => {
     refused(() => reply({ ...verified, sourceDate: null, sourceDateStatus: "valid" }));
     refused(() => reply({ ...verified, sourceDateStatus: "missing" }));
     refused(() => reply({ ...verified, sourceAuthor: "" }));
-    refused(() => reply({ ...verified, sourceAuthor: "x".repeat(16 * 1024 + 1) }));
+    refused(() => reply({ ...verified, sourceAuthor: "x".repeat(KNOWLEDGE_IMPORTED_TEXT_LENGTH + 1) }));
+    refused(() => reply({ ...verified, sourceDate: "x".repeat(KNOWLEDGE_IMPORTED_TEXT_LENGTH + 1) }));
+    refused(() => reply({ ...verified, sourceDate: "" }));
     refused(() => reply({ ...unverifiedReply.historicalImport, sourceAuthor: "Ada" }));
     refused(() => reply({ ...unverifiedReply.historicalImport, sourceDateStatus: "valid" }));
     refused(() => reply({ ...verified, sourceOrder: "maybe" }));
