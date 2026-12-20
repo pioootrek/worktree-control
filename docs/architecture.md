@@ -1594,9 +1594,12 @@ unchanged with no publication or file synchronization.
 ### Operator authorship, schema step 56 (integration branch only)
 
 Step 56 reserves the active `remote_principals` row with ID and kind
-`operator`. It rebuilds that table and `knowledge_history` inside the schema
-transaction. The history constraint pairs the reserved ID exclusively with
-`local_socket` or `local_lock`. Other authors keep their existing methods.
+`operator`. It rebuilds that table, `knowledge_history` and
+`knowledge_import_batches` inside the schema transaction. The history
+constraint pairs the reserved ID exclusively with `local_socket` or
+`local_lock`. Hub import runs offline, so its batch constraint pairs
+the reserved ID exclusively with `local_lock`. Other authors keep their
+existing methods, including `legacy_unknown` on old batches.
 The rebuild copies row IDs and foreign keys, restores the full 64-bit history
 sequence even when the highest history row has been deleted,
 and re-creates the indexes and triggers, including the step-54 fence triggers

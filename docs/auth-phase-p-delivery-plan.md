@@ -195,6 +195,18 @@ registry. Reconcile any uncertain legacy write before switching clients.
 Prevention of new invalid project IDs leaves existing IDs untouched. Release
 still requires the agreed manual repair procedure and conforming stored IDs.
 
+**Hub import dependency discovered in D3-2b.** The step-26 constraint on
+`knowledge_import_batches.authentication_method` excludes `local_lock`.
+Publishing a new project also tried to give its author a legacy grant,
+which the step-56 guards forbid for the reserved operator. Row 7.41
+therefore needs both a storage and a publication change in D3-2b. Extend
+the provisional step-56 rebuild to pair the operator with `local_lock` on
+import batches. Keep existing batch authors, methods, staging rows and
+source references intact. Create no grant for the operator. A batch that
+belongs to a different author still fails the identity check on resume
+or replay. Rebuild integration fixtures and check the released baseline
+through the explicit upgrade. The released steps through 49 stay frozen.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
