@@ -11,7 +11,7 @@ import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/i
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
-import { TASK_STATE_MAX_BYTES, type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput } from "@/shared/contracts/knowledge-task-state";
+import { TASK_STATE_MAX_BYTES, type KnowledgeContentTaskStateView, type TaskCurrentState, type TaskStateInput } from "@/shared/contracts/knowledge-task-state";
 import { OPERATOR_PRINCIPAL_ID, type KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import type { KnowledgeContentScope } from "./content-scope";
 import type { KnowledgeOperationsMutationContext, KnowledgeReply, KnowledgeTask, KnowledgeThread } from "./contracts";
@@ -170,7 +170,7 @@ describe("runTaskStateContent: update_task_state", () => {
     expect(f.history().slice(before)).toEqual([{ kind: "task", id: TASK, operation: "updated", principal: actor.principalId, method: actor.authenticationMethod, revision: 2 }]);
     expect(f.idempotency()).toEqual([]);
     // The stored state reads back with its attribution.
-    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeTaskStateView;
+    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
     expect(view.stateUnreadable).toBe(false);
     expect(view.state?.writtenBy).toEqual(actor);
   });
@@ -315,7 +315,7 @@ describe("runTaskStateContent: update_task_state", () => {
 });
 
 describe("runTaskStateContent: task_state", () => {
-  it("returns the legacy view, never commits and discloses nothing of another project", () => {
+  it("returns the legacy view with reply parents as a list, never commits and discloses nothing of another project", () => {
     const f = fixture();
     // Project B: an approved decision and a state on its own task.
     const decisionB = f.store.getMemory(B, "decision-b")!;
@@ -327,13 +327,19 @@ describe("runTaskStateContent: task_state", () => {
     runTaskStateContent(f.store, update(baseState()), scope(f.actors.agent).scope);
 
     const { commits, scope: s } = scope(f.actors.agent);
-    const view = runTaskStateContent(f.store, read(), s) as KnowledgeTaskStateView;
+    const view = runTaskStateContent(f.store, read(), s) as KnowledgeContentTaskStateView;
     expect(commits).toEqual([]);
     const identity = { authorizeKnowledge: () => undefined } as unknown as Pick<IdentityService, "authorizeKnowledge">;
     const legacy = new KnowledgeTaskStateService(f.store, identity, () => { throw new Error("a read has no clock"); }, () => { throw new Error("a read notifies nothing"); });
-    expect(view).toEqual(legacy.read({ projectId: A, taskId: TASK }, {} as AuthenticatedPrincipal));
+    // Every field but the reply parents is the legacy value; the parents are the legacy map as entries.
+    const legacyView = legacy.read({ projectId: A, taskId: TASK }, {} as AuthenticatedPrincipal);
+    const { replyThreadIds: legacyParents, ...legacyRest } = legacyView;
+    const { replyThreadIds, ...rest } = view;
+    expect(rest).toEqual(legacyRest);
+    expect(Object.keys(view)).toEqual(Object.keys(legacyView));
+    expect(legacyParents).toEqual({ "reply-a": "thread-a" });
+    expect(replyThreadIds).toEqual([{ replyId: "reply-a", threadId: "thread-a" }]);
     expect(view.task).not.toHaveProperty("description");
-    expect(view.replyThreadIds).toEqual({ "reply-a": "thread-a" });
     // No memory cites this task; one attachment belongs to it.
     expect(view.systemFacts).toEqual({ approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 1 });
     expect(view.assessment).toMatchObject({ ownerConsent: "needed", evidence: { listed: 1, present: 1, missing: [] } });
@@ -345,11 +351,25 @@ describe("runTaskStateContent: task_state", () => {
     expect(observed(failure(() => runTaskStateContent(f.store, read(B, TASK), scope().scope)))).toMatchObject({ code: "not_found" });
   });
 
+  it("lists each cited reply once, in citation order, where the legacy map orders integer-like IDs first", () => {
+    const f = fixture();
+    for (const id of ["z-reply", "12", "3"]) f.store.createReply(reply(id, A, "thread-a"), f.context(A));
+    const cite = (id: string) => ({ kind: "reply" as const, id, revision: 1 });
+    runTaskStateContent(f.store, update({ ...baseState(),
+      outcome: { known: true, text: "x", sources: [cite("z-reply"), cite("12")] },
+      nextStep: { known: true, action: "y", actor: "agent", sources: [cite("3"), cite("z-reply")] } }), scope(f.actors.agent).scope);
+    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
+    expect(view.replyThreadIds).toEqual(["z-reply", "12", "3"].map(replyId => ({ replyId, threadId: "thread-a" })));
+    const identity = { authorizeKnowledge: () => undefined } as unknown as Pick<IdentityService, "authorizeKnowledge">;
+    const legacy = new KnowledgeTaskStateService(f.store, identity, () => NOW, () => undefined).read({ projectId: A, taskId: TASK }, {} as AuthenticatedPrincipal);
+    expect(Object.keys(legacy.replyThreadIds)).toEqual(["3", "12", "z-reply"]);
+  });
+
   it("reports a stored state that fails validation as unreadable, as the legacy read does", () => {
     const f = fixture();
     const database = ownedFixtureDatabase(f.store);
     database.prepare("UPDATE knowledge_tasks SET current_state_json=? WHERE id=?").run(JSON.stringify({ formatVersion: 1 }), TASK);
-    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeTaskStateView;
+    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
     expect(view).toMatchObject({ state: null, stateUnreadable: true, assessment: { freshness: "missing" } });
   });
 });
@@ -378,7 +398,7 @@ describe("owner consent through the operations path", () => {
     const approved = f.approve("decision-a", { principalId: f.actors[who].principalId, authenticationMethod: method });
     // A person with write access records the decision; their own method plays no part in consent.
     runTaskStateContent(f.store, update({ ...baseState(), ownerDecision: { state: "recorded", decisionRef: { id: "decision-a", revision: approved.revision } } }), scope(f.actors.human).scope);
-    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeTaskStateView;
+    const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
     expect(view.assessment).toMatchObject({ ownerConsent: tier, approvalMethod: method });
     const codes = view.assessment.findings.map(finding => finding.code);
     if (tier === "approved") expect(codes).not.toContain("consent_method_not_accepted");
@@ -392,7 +412,7 @@ describe("owner consent through the operations path", () => {
       const revision = f.store.getTask(A, TASK)!.revision;
       runTaskStateContent(f.store, update({ ...baseState(), changeNote: "Owner agreed in chat (agent report)",
         ownerDecision: { state: "recorded", decisionRef: { id: "decision-a", revision: 1 } } }, { expectedRevision: revision }), scope(actor).scope);
-      const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeTaskStateView;
+      const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
       expect(view.assessment).toMatchObject({ ownerConsent: "proposal_only", approvalMethod: null });
       expect(view.assessment.findings.map(finding => finding.code)).toContain("consent_missing");
     }

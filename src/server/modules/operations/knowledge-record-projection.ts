@@ -18,7 +18,8 @@ import type { ResolvedResources } from "./requirements";
  * The runner calls {@link projectRecordResult} on the candidate before the
  * commit point, on release and on replay. The result looks exactly like the
  * legacy DTO of `KnowledgeService.dispatch` (`modules/knowledge/content.ts`
- * and `task-state-service.ts`); a write is `{ value }`, never `replayed`.
+ * and `task-state-service.ts`), except the reply parents of a task-state
+ * view, which are a list (below); a write is `{ value }`, never `replayed`.
  *
  * The value is first copied by the strict release serializer, so no
  * accessor, proxy, `toJSON`, class instance or cycle reaches a check, and
@@ -42,11 +43,19 @@ import type { ResolvedResources } from "./requirements";
  * the stored task state (`taskCurrentStateSchema`) and memory history
  * comparisons are released as the store derived them.
  *
+ * The task-state view carries reply parents as a list of strict
+ * `{ replyId, threadId }` entries (`KnowledgeContentTaskStateView`), never as
+ * a map: a stored reply ID such as `__proto__` or `toJSON` is a string value,
+ * which the serializer releases, not a key it refuses. Each entry names a
+ * reply the state cites, once, and at most {@link TASK_STATE_MAX_SOURCES}
+ * appear.
+ *
  * `previousJson` is the history row's original text: the stored
- * `previous_json` column, a string or `null`, bounded by
- * {@link KNOWLEDGE_PREVIOUS_JSON_LENGTH} and never parsed, re-encoded or
- * replaced by an object. A history comparison appears only on memory
- * history, as `listHistory` adds it.
+ * `previous_json` column, a string or `null`, never parsed, re-encoded or
+ * replaced by an object. It has no length bound of its own: a legacy or
+ * transferred snapshot can be longer than any guessed ceiling, and the page
+ * size and the transport's response limit bound the whole result. A history
+ * comparison appears only on memory history, as `listHistory` adds it.
  *
  * Any fault, whatever throws it, is `internal`/`invalid_projection`.
  */
@@ -58,13 +67,6 @@ export const KNOWLEDGE_RECORD_PROJECTION_NAMES = Object.freeze([
 ] as const satisfies readonly KnowledgeContentName[]);
 export type KnowledgeRecordProjectionName = typeof KNOWLEDGE_RECORD_PROJECTION_NAMES[number];
 
-/**
- * The longest `previousJson`, in UTF-16 code units. A task's previous form
- * holds a description of up to 64 KiB (up to six times longer once JSON
- * escaped) and its previous state; a memory's holds a body of the same bound
- * and its sources. One MiB leaves room for both and still bounds the row.
- */
-export const KNOWLEDGE_PREVIOUS_JSON_LENGTH = 1024 * 1024;
 /**
  * The longest imported attribution text (`sourceAuthor`, `sourceDate`) of a
  * reply, in UTF-16 code units. The store releases the `author` and `date` of
@@ -159,7 +161,8 @@ const historyEntry = z.strictObject({
   recordKind: z.enum(["thread", "reply", "task", "memory", "project", "relation"]),
   recordId,
   operation: z.enum(["created", "updated", "archived", "linked", "unlinked", "approved", "superseded"]),
-  previousJson: z.string().max(KNOWLEDGE_PREVIOUS_JSON_LENGTH).nullable(),
+  // Opaque original text: only its type is checked.
+  previousJson: z.string().nullable(),
   principalId: recordId,
   authenticationMethod: z.enum(KNOWLEDGE_PROVENANCE_METHODS),
   revision,
@@ -236,11 +239,13 @@ const assessment = z.strictObject({
   approvalMethod: z.enum(KNOWLEDGE_PROVENANCE_METHODS).nullable(),
   evidence: z.strictObject({ listed: count, present: count, missing: z.array(recordId).max(50) }).nullable(),
 });
+/** A cited reply and its parent discussion; the list form keeps every stored ID a value. */
+const replyThread = z.strictObject({ replyId: recordId, threadId: recordId });
 const taskStateView = z.strictObject({
   task: taskSummary,
   state: taskCurrentStateSchema.nullable(),
   stateUnreadable: z.boolean(),
-  replyThreadIds: z.record(z.string(), recordId),
+  replyThreadIds: z.array(replyThread).max(TASK_STATE_MAX_SOURCES),
   assessment,
   systemFacts: z.strictObject({ approvedDecisions: count, proposals: count, openQuestions: count, attachments: count }),
 });
@@ -339,9 +344,10 @@ const PROJECTIONS: ReadonlyMap<string, Projection> = new Map<KnowledgeRecordProj
   ["task_state", define(TASK, taskStateView, (value, scope) => {
     isResolved(value.task, scope);
     ensure(!(value.state !== null && value.stateUnreadable));
+    // Each entry is a reply the state cites, named once.
     const cited = value.state === null ? new Set<string>() : citedReplies(value.state, new Set());
-    const replies = Object.keys(value.replyThreadIds);
-    ensure(replies.length <= TASK_STATE_MAX_SOURCES && replies.every(id => recordId.safeParse(id).success && cited.has(id)));
+    const replies = value.replyThreadIds.map(entry => entry.replyId);
+    ensure(new Set(replies).size === replies.length && replies.every(id => cited.has(id)));
   })],
   ["update_task_state", define(TASK, written(z.strictObject({ task, state: taskCurrentStateSchema })), ({ value }, scope) => {
     const { task: updated, state } = value;

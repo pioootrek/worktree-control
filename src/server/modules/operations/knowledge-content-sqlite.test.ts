@@ -10,7 +10,7 @@ import type {
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames, parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import type { KnowledgeMemory, KnowledgeMemorySummary, KnowledgeSearchHit, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
-import type { KnowledgeTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
+import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { none, NOW } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
@@ -345,8 +345,9 @@ describe("Knowledge content operations over the real store, runner and compositi
 
     // The task state: the nested state as written, the cited reply's thread, the evidence present, and an approval
     // by a provider session that does not establish owner consent.
-    const view = await released<KnowledgeTaskStateView>("task_state", { projectId: P, taskId: T });
-    expect(view).toMatchObject({ task: summaryT, state: stateWrite.value.state, stateUnreadable: false, replyThreadIds: { [R]: "thread-1" } });
+    const view = await released<KnowledgeContentTaskStateView>("task_state", { projectId: P, taskId: T });
+    expect(view).toMatchObject({ task: summaryT, state: stateWrite.value.state, stateUnreadable: false });
+    expect(view.replyThreadIds).toEqual([{ replyId: R, threadId: "thread-1" }]);
     expect(OWNER_CONSENT_METHODS.has("provider_session")).toBe(false);
     expect(view.assessment).toMatchObject({ ownerConsent: "approved_method_not_accepted", approvalMethod: "provider_session", evidence: { listed: 1, present: 1, missing: [] } });
 

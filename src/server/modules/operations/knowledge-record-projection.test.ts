@@ -3,7 +3,7 @@ import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content"
 import { OperationError } from "./errors";
 import { knowledgeRecordRef, type KnowledgeRecordRefKind } from "./knowledge-record";
 import {
-  KNOWLEDGE_IMPORTED_TEXT_LENGTH, KNOWLEDGE_PREVIEW_CODE_POINTS, KNOWLEDGE_PREVIOUS_JSON_LENGTH, KNOWLEDGE_RECORD_PROJECTION_NAMES,
+  KNOWLEDGE_IMPORTED_TEXT_LENGTH, KNOWLEDGE_PREVIEW_CODE_POINTS, KNOWLEDGE_RECORD_PROJECTION_NAMES,
   projectRecordResult, recordPublicKeys,
 } from "./knowledge-record-projection";
 import type { ResolvedResource, ResolvedResources } from "./requirements";
@@ -82,7 +82,7 @@ const assessment = {
 const updatedTask = { ...taskRow, status: "in_progress", revision: 2, updatedAt: T1 };
 const view = {
   task: { ...taskSummary, status: "in_progress", revision: 2, updatedAt: T1 },
-  state, stateUnreadable: false, replyThreadIds: { "r-1": "t-1", "r-9": "t-2" }, assessment,
+  state, stateUnreadable: false, replyThreadIds: [{ replyId: "r-1", threadId: "t-1" }, { replyId: "r-9", threadId: "t-2" }], assessment,
   systemFacts: { approvedDecisions: 1, proposals: 0, openQuestions: 2, attachments: 0 },
 };
 
@@ -221,10 +221,10 @@ describe("projectRecordResult: legacy shapes", () => {
       destination: { kind: "reply", id: "r-1", title: "Imported topic", threadId: "t-1" } }], nextOffset: null }, on("task", "k-1"));
     projectRecordResult("relations", { items: [{ ...relationRow, type: "relates_to", sourceKind: "thread", sourceId: "t-1", targetKind: "thread", targetId: "t-3",
       destination: { kind: "thread", id: "t-3", title: "Other" } }], nextOffset: null }, on("thread", "t-1"));
-    projectRecordResult("task_state", { ...view, state: null, stateUnreadable: true, replyThreadIds: {},
+    projectRecordResult("task_state", { ...view, state: null, stateUnreadable: true, replyThreadIds: [],
       assessment: { ...assessment, freshness: "missing", findings: [], ownerConsent: "unknown" } }, on("task", "k-1"));
-    projectRecordResult("task_state", { ...view, state: null, stateUnreadable: false, replyThreadIds: {} }, on("task", "k-1"));
-    projectRecordResult("task_state", { ...view, replyThreadIds: {}, assessment: { ...assessment, approvalMethod: "provider_session",
+    projectRecordResult("task_state", { ...view, state: null, stateUnreadable: false, replyThreadIds: [] }, on("task", "k-1"));
+    projectRecordResult("task_state", { ...view, replyThreadIds: [], assessment: { ...assessment, approvalMethod: "provider_session",
       evidence: { listed: 2, present: 1, missing: ["a-1"] }, ownerConsent: "approved_method_not_accepted" } }, on("task", "k-1"));
     projectRecordResult("task_from_thread", { value: { task: { ...taskRow, priority: "now" }, relation: relationRow } }, on("thread", "t-1"));
   });
@@ -234,7 +234,7 @@ describe("projectRecordResult: legacy shapes", () => {
     const task = projectRecordResult("history", { items: [
       { ...historyRow, recordKind: "task", recordId: "k-1", operation: "updated", previousJson, revision: 2 },
       { ...historyRow, id: 8, recordKind: "task", recordId: "k-1", operation: "archived", previousJson: "not even json", principalId: "operator", authenticationMethod: "local_socket", revision: 3 },
-      { ...historyRow, id: 9, recordKind: "task", recordId: "k-1", operation: "updated", previousJson: "x".repeat(KNOWLEDGE_PREVIOUS_JSON_LENGTH), principalId: "hub", authenticationMethod: "none", revision: 4 },
+      { ...historyRow, id: 9, recordKind: "task", recordId: "k-1", operation: "updated", previousJson: "x".repeat(2 * 1024 * 1024 + 1), principalId: "hub", authenticationMethod: "none", revision: 4 },
     ], nextOffset: 3 }, on("task", "k-1"));
     expect((task.items as Array<{ previousJson: string }>)[0].previousJson).toBe(previousJson);
     projectRecordResult("history", { items: [{ ...historyRow, recordKind: "project", recordId: P, operation: "linked", principalId: "operator", authenticationMethod: "local_lock" }], nextOffset: null },
@@ -251,6 +251,53 @@ describe("projectRecordResult: legacy shapes", () => {
       { ...historyRow, id: 9, recordKind: "memory", recordId: "m-1", operation: "updated", previousJson: "{}", revision: 3, comparison: null },
     ];
     expect(projectRecordResult("history", { items, nextOffset: null }, on("memory", "m-1"))).toEqual({ items, nextOffset: null });
+  });
+
+  it("releases a legacy memory snapshot longer than a million characters as the same string, unparsed", () => {
+    // 20 repository sources whose repository and path hold 4096 control characters each, and a 65,536-character body:
+    // JSON escaping writes each control character as six characters.
+    const control = "\u0001".repeat(4096);
+    const legacy = { ...snapshot, body: "\u0001".repeat(65_536),
+      sources: Array.from({ length: 20 }, (_, index) => ({ kind: "repository", sourceId: `s-${index}`, repository: control, commit: "b".repeat(40), path: control })) };
+    const previousJson = JSON.stringify(legacy);
+    expect(previousJson.length).toBeGreaterThan(1_376_256);
+    const items = [{ ...historyRow, id: 8, recordKind: "memory", recordId: "m-1", operation: "updated", previousJson, revision: 2, comparison: null }];
+    const released = projectRecordResult("history", { items, nextOffset: null }, on("memory", "m-1"));
+    expect((released.items as Array<{ previousJson: unknown }>)[0].previousJson).toBe(previousJson);
+    // Text that is not JSON at all is released as it is, too.
+    const text = `{not json${"\u0000".repeat(1024 * 1024)}`;
+    const raw = projectRecordResult("history", { items: [{ ...historyRow, recordKind: "task", recordId: "k-1", operation: "updated", previousJson: text, revision: 2 }], nextOffset: null }, on("task", "k-1"));
+    expect((raw.items as Array<{ previousJson: unknown }>)[0].previousJson).toBe(text);
+  });
+
+  it("releases reply parents as a list, imported IDs such as __proto__ and toJSON included", () => {
+    const special = ["__proto__", "toJSON", "constructor", "hasOwnProperty", " r spaced "];
+    const value = {
+      ...view,
+      state: { ...state, outcome: { known: true, text: "Merged.", sources: special.map(id => ({ kind: "reply", id, revision: 1 })) } },
+      replyThreadIds: special.map((replyId, index) => ({ replyId, threadId: index === 0 ? "toJSON" : `t-${index}` })),
+    };
+    const released = projectRecordResult("task_state", value, on("task", "k-1"));
+    expect(released).toEqual(value);
+    expect(JSON.stringify(released)).toBe(JSON.stringify(value));
+    expect(Object.keys(released.replyThreadIds as object)).toEqual(["0", "1", "2", "3", "4"]);
+    // The same parents as a map are refused: a `__proto__` key never reaches a reader.
+    refused(() => projectRecordResult("task_state", { ...value, replyThreadIds: JSON.parse('{"__proto__":"t-0"}') as object }, on("task", "k-1")));
+    refused(() => projectRecordResult("task_state", { ...value, replyThreadIds: { toJSON: "t-1" } }, on("task", "k-1")));
+  });
+
+  it("accepts up to the source bound of reply parents and refuses one more", () => {
+    const reply = (index: number) => ({ kind: "reply", id: `r-${index}`, revision: 1 });
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_, offset) => reply(from + offset));
+    const many = (total: number) => ({ ...state,
+      outcome: { known: true, text: "Merged.", sources: range(0, 20) },
+      nextStep: { known: true, action: "Deploy", actor: "owner", sources: range(20, 40) },
+      delivery: { ...state.delivery, merge: { ...state.delivery.merge, sources: range(40, Math.min(total, 60)) },
+        ...(total > 60 ? { ci: { applies: true, state: "passed", observedAt: T1, sources: range(60, total) } } : {}) } });
+    const entries = (total: number) => Array.from({ length: total }, (_, index) => ({ replyId: `r-${index}`, threadId: "t-1" }));
+    const atBound = { ...view, state: many(60), replyThreadIds: entries(60) };
+    expect(projectRecordResult("task_state", atBound, on("task", "k-1"))).toEqual(atBound);
+    refused(() => projectRecordResult("task_state", { ...view, state: many(61), replyThreadIds: entries(61) }, on("task", "k-1")));
   });
 });
 
@@ -453,9 +500,13 @@ describe("projectRecordResult: forged fields", () => {
 
   it("refuses previousJson that is not the original text", () => {
     const thread = on("thread", "t-1");
-    for (const previousJson of [{ id: "t-1" }, ["x"], 1, true, "x".repeat(KNOWLEDGE_PREVIOUS_JSON_LENGTH + 1)]) {
+    for (const previousJson of [{ id: "t-1" }, ["x"], 1, true, undefined]) {
       refused(() => projectRecordResult("history", { items: [{ ...historyRow, previousJson }], nextOffset: null }, thread));
     }
+    // A history row without the field is not one either.
+    const { previousJson: _previousJson, ...withheld } = historyRow;
+    void _previousJson;
+    refused(() => projectRecordResult("history", { items: [withheld], nextOffset: null }, thread));
   });
 });
 
@@ -582,9 +633,28 @@ describe("projectRecordResult: malformed data", () => {
     refused(() => projectRecordResult("task_state", { ...view, state: { ...state, writtenBy: { principalId: "acct-1", authenticationMethod: "local_lock" } } }, task));
     refused(() => projectRecordResult("task_state", { ...view, state: { ...state, ownerDecision: { state: "recorded" } } }, task));
     refused(() => projectRecordResult("task_state", { ...view, state: { ...state, delivery: { ...state.delivery, ci: { applies: true } } } }, task));
-    refused(() => projectRecordResult("task_state", { ...view, replyThreadIds: { ...view.replyThreadIds, "r-404": "t-9" } }, task));
-    refused(() => projectRecordResult("task_state", { ...view, state: null, replyThreadIds: { "r-1": "t-1" } }, task));
-    refused(() => projectRecordResult("task_state", { ...view, replyThreadIds: { "r-1": 1 } }, task));
+    // Reply parents: only cited replies, each once, as strict entries with record IDs; the legacy map is not the new DTO.
+    for (const replyThreadIds of [
+      [...view.replyThreadIds, { replyId: "r-404", threadId: "t-9" }],
+      [{ replyId: "r-1", threadId: "t-1" }, { replyId: "r-1", threadId: "t-1" }],
+      [{ replyId: "r-1", threadId: "t-1" }, { replyId: "r-1", threadId: "t-2" }],
+      [{ replyId: "r-1", threadId: 1 }],
+      [{ replyId: "r-1" }],
+      [{ threadId: "t-1" }],
+      [{ replyId: "r-1", threadId: "t-1", title: "Plan" }],
+      [{ replyId: "r-1", threadId: "" }],
+      [{ replyId: "r-1", threadId: "t".repeat(161) }],
+      [{ replyId: "r-1", threadId: "t-\uD800" }],
+      [["r-1", "t-1"]],
+      ["r-1"],
+      [null],
+      { "r-1": "t-1", "r-9": "t-2" },
+      null,
+    ]) refused(() => projectRecordResult("task_state", { ...view, replyThreadIds }, task));
+    refused(() => projectRecordResult("task_state", { ...view, state: null, replyThreadIds: [{ replyId: "r-1", threadId: "t-1" }] }, task));
+    const { replyThreadIds: _parents, ...withoutParents } = view;
+    void _parents;
+    refused(() => projectRecordResult("task_state", withoutParents, task));
     refused(() => projectRecordResult("task_state", { ...view, assessment: { ...assessment, findings: [{ ...assessment.findings[0], code: "made_up" }] } }, task));
     refused(() => projectRecordResult("task_state", { ...view, assessment: { ...assessment, findings: [{ ...assessment.findings[1], values: { count: 1 } }] } }, task));
     refused(() => projectRecordResult("task_state", { ...view, assessment: { ...assessment, ownerConsent: "granted" } }, task));

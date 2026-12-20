@@ -4,7 +4,7 @@ import type { KnowledgeInput } from "@/shared/contracts/knowledge";
 import { knowledgeContentSchemas, type KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import {
   taskCurrentStateSchema, TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES,
-  type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput,
+  type KnowledgeContentTaskStateView, type KnowledgeTaskStateReplyThread, type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput,
 } from "@/shared/contracts/knowledge-task-state";
 import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import { nextRevision, type KnowledgeContentScope } from "./content-scope";
@@ -52,6 +52,28 @@ export function readTaskStateView(store: KnowledgeStore, projectId: string, task
   const { description: _description, ...summary } = task;
   void _description;
   return { task: summary, state, stateUnreadable, replyThreadIds, assessment, systemFacts: store.taskSystemFacts(projectId, taskId) };
+}
+
+/**
+ * The operations-runner form of {@link readTaskStateView}: the same view,
+ * with reply parents as `{ replyId, threadId }` entries instead of a map, so
+ * no stored reply ID (an imported `__proto__` or `toJSON` included) becomes
+ * an object key. The legacy read resolves the parents; this keeps each cited
+ * reply it resolved once, in citation order. Every other field is the legacy
+ * value as is.
+ */
+export function readContentTaskStateView(store: KnowledgeStore, projectId: string, taskId: string): KnowledgeContentTaskStateView {
+  const view = readTaskStateView(store, projectId, taskId);
+  // `Object.fromEntries` defines own data properties, `__proto__` included, so an own lookup finds every resolved parent.
+  const parents = view.replyThreadIds;
+  const seen = new Set<string>();
+  const replyThreadIds: KnowledgeTaskStateReplyThread[] = [];
+  for (const source of view.state ? taskStateSources(view.state) : []) {
+    if (source.kind !== "reply" || seen.has(source.id)) continue;
+    seen.add(source.id);
+    if (Object.hasOwn(parents, source.id)) replyThreadIds.push({ replyId: source.id, threadId: parents[source.id] });
+  }
+  return { task: view.task, state: view.state, stateUnreadable: view.stateUnreadable, replyThreadIds, assessment: view.assessment, systemFacts: view.systemFacts };
 }
 
 /**
@@ -146,7 +168,8 @@ function trustedWriter(actor: KnowledgeContentScope["actor"]): KnowledgeOperatio
  * project and the record, and owns replay, retention and notifications; this
  * function applies the service invariants against the store.
  *
- * A read returns the same view as the legacy read and never commits. A write
+ * A read returns the legacy view with reply parents as a list
+ * ({@link readContentTaskStateView}) and never commits. A write
  * requires `scope.actor`, checks everything `prepareTaskStateWrite` checks and
  * that the complete stored state is readable, passes the complete candidate
  * `{ value: { task, state } }` to `scope.commit`, then writes once under an
@@ -156,7 +179,7 @@ function trustedWriter(actor: KnowledgeContentScope["actor"]): KnowledgeOperatio
  * from a decision memory's approval and `OWNER_CONSENT_METHODS`.
  */
 export function runTaskStateContent(store: KnowledgeStore, request: TaskStateContentRequest, scope: KnowledgeContentScope): object {
-  if (request.operation === "task_state") return readTaskStateView(store, request.input.projectId, request.input.taskId);
+  if (request.operation === "task_state") return readContentTaskStateView(store, request.input.projectId, request.input.taskId);
   if (request.operation !== "update_task_state") throw new TypeError("Unsupported task-state operation.");
   const actor = trustedWriter(scope.actor);
   const parsed = updateInputSchema.safeParse(request.input);
