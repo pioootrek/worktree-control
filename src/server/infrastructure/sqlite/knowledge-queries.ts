@@ -9,6 +9,7 @@ import {
   type KnowledgeHistoryEntry,
   type KnowledgeMutationContext,
   type KnowledgeMutationResult,
+  type KnowledgeOperationsMutationContext,
   type KnowledgePage,
   type KnowledgeRelation,
   type KnowledgeReply,
@@ -26,6 +27,7 @@ import { searchExcerpt } from "./knowledge-search-snippet";
 import { compactPreview, importedRecordId, importedTaskPreview, importedTaskTopic, verifiedThreadSourceSql } from "./knowledge-thread-presentation";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
 import { collectTaskStateFacts, collectTaskSystemFacts, readTaskStateJson, taskChangedOnlyByState } from "./knowledge-task-state-queries";
+import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 
 type ThreadRow = { id: string; project_id: string; title: string; body: string; revision: number; created_by: string; created_at: string; updated_at: string; display_title?: string | null; source_preview?: string | null; reply_count?: number };
 type ReplyRow = { id: string; project_id: string; thread_id: string; body: string; revision: number; created_by: string; created_at: string; updated_at: string; source_count: number; source_ordinal: number | null; source_attribution_verified: number; source_author: unknown; source_date: unknown };
@@ -40,6 +42,26 @@ const safeArray = (value: string): unknown => safeJson(value);
 const safeObject = (value: string | null): unknown => value === null ? null : (safeJson(value) ?? undefined);
 
 type IdempotencyRow = { request_hash: string; result_json: string };
+
+/**
+ * Selects the operations-runner path. A context without a marker is legacy and
+ * is not inspected further. The exact marker must come with a well-formed
+ * provenance actor and without legacy idempotency fields; any other marker or
+ * a mixed context is refused before a read or write.
+ */
+function operationsContext(context: KnowledgeMutationContext): context is KnowledgeOperationsMutationContext {
+  const value = context as { via?: unknown; idempotencyKey?: unknown; requestHash?: unknown; projectId?: unknown; actor?: { principalId?: unknown; authenticationMethod?: unknown } | null };
+  if (value.via === undefined) return false;
+  const actor = value.actor;
+  if (value.via !== "operations" || value.idempotencyKey !== undefined || value.requestHash !== undefined
+    || typeof value.projectId !== "string" || !value.projectId || typeof actor !== "object" || actor === null
+    || typeof actor.principalId !== "string" || !actor.principalId
+    || !(KNOWLEDGE_PROVENANCE_METHODS as readonly unknown[]).includes(actor.authenticationMethod)
+    || !operatorProvenanceConsistent(actor.principalId, actor.authenticationMethod)) {
+    throw new TypeError("Invalid Knowledge mutation context.");
+  }
+  return true;
+}
 
 const mapThread = (row: ThreadRow): KnowledgeThread => ({ id: row.id, projectId: row.project_id, title: row.title, body: row.body, revision: row.revision, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
   ...(row.reply_count === undefined ? {} : { presentation: { displayTitle: row.display_title ?? row.title,
@@ -502,7 +524,9 @@ export class KnowledgeQueries implements KnowledgeStore {
     return { items, nextOffset: rows.length > limit ? offset + limit : null };
   }
 
+  /** Always null for an operations context: that path never reads `knowledge_idempotency`. */
   findIdempotentResult<T>(operation: string, context: KnowledgeMutationContext): KnowledgeMutationResult<T> | null {
+    if (operationsContext(context)) return null;
     const previous = this.database.prepare(`SELECT request_hash, result_json FROM knowledge_idempotency WHERE principal_id = ? AND project_id = ? AND operation = ? AND idempotency_key = ?`).get(context.actor.principalId, context.projectId, operation, context.idempotencyKey) as IdempotencyRow | undefined;
     if (!previous) return null;
     if (previous.request_hash !== context.requestHash) throw new KnowledgeError("idempotency_conflict", "Klucz idempotencji został użyty z inną treścią.");
@@ -618,8 +642,15 @@ export class KnowledgeQueries implements KnowledgeStore {
     this.database.prepare("INSERT INTO knowledge_tasks(id, project_id, title, description, status, priority, revision, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(task.id, task.projectId, task.title, task.description, task.status, task.priority, task.revision, task.createdBy, task.createdAt, task.updatedAt);
   }
 
+  /**
+   * One immediate transaction per write. A legacy context replays or records
+   * its idempotency row inside it; an operations context runs the same work
+   * and history without touching `knowledge_idempotency` and is never a
+   * replay, because the operations runner owns retention.
+   */
   private mutate<T>(operation: string, context: KnowledgeMutationContext, work: () => T): KnowledgeMutationResult<T> {
     return this.database.transaction(() => {
+      if (operationsContext(context)) return { value: work(), replayed: false };
       const previous = this.findIdempotentResult<T>(operation, context);
       if (previous) return previous;
       const value = work();

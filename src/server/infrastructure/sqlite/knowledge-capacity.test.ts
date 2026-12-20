@@ -118,6 +118,8 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     // Simulate another admitted write between the optimistic check and save.
     const g = fixture({ fileBytes: 10, projectBytes: 10, projectFiles: 1 }), original = g.store.saveAttachment.bind(g.store);
     const spy = vi.spyOn(g.store, "saveAttachment").mockImplementationOnce((value, context, admit) => {
+      // The legacy attachment service writes with a legacy context; the synthetic competitor reuses it under its own key.
+      if (context.via === "operations") throw new Error("Expected a legacy Knowledge mutation context.");
       original({ ...value, id: "competitor" }, { ...context, idempotencyKey: "competitor", requestHash: "c".repeat(64) });
       return original(value, context, admit);
     });

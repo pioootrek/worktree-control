@@ -11,9 +11,12 @@ import { initializeSchema } from "@/server/infrastructure/sqlite/migrations";
 import { inspectSchema } from "@/server/infrastructure/sqlite/schema-inspection";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite/migration-registry";
 import { schemaAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
+import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
+import { calculateHubImportPlanHash, executeHubImport, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { resourceKinds, type ResourceKind, type ResourceRef } from "../requirements";
-import { resolveAll } from "../resolver";
-import { MAX_LISTED_PROJECTS, PROJECT_VERSION, SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
+import { resolveAll, sameResolution } from "../resolver";
+import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
+import { KNOWLEDGE_RECORD_VERSION, MAX_LISTED_PROJECTS, PROJECT_VERSION, SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
 
 /**
  * C4 of slice 3: the `ResourceResolver` adapter for `project` and
@@ -241,8 +244,8 @@ describe("SQLite resolver: namespaces and refusals", () => {
   it("fails closed with internal for every other kind, never not found, whatever exists", () => {
     const { resolver, project: create } = freshInstall();
     const id = create("project-a");
-    const unsupported = resourceKinds.filter(kind => kind !== "project" && kind !== "registration");
-    expect(unsupported).toHaveLength(10);
+    const unsupported = resourceKinds.filter(kind => kind !== "project" && kind !== "registration" && kind !== "knowledge_record");
+    expect(unsupported).toHaveLength(9);
     for (const kind of unsupported) {
       expect(() => resolver.resolve({ kind, id }), kind).toThrowError(internal("resource_kind_unsupported"));
       expect(() => resolver.resolve({ kind, id: "missing" }), kind).toThrowError(internal("resource_kind_unsupported"));
@@ -251,6 +254,9 @@ describe("SQLite resolver: namespaces and refusals", () => {
     expect(() => resolver.resolve({ kind: "other" as ResourceKind, id })).toThrowError(internal("resource_kind_unsupported"));
     expect(() => resolver.resolve(null as unknown as ResourceRef)).toThrowError(internal("invalid_resource_reference"));
     expect(() => resolver.resolve({ kind: "project", id: "" })).toThrowError(internal("invalid_resource_reference"));
+    // A Knowledge record ID that is not the helper's encoding is malformed, never a lookup of an existing project or record.
+    expect(() => resolver.resolve({ kind: "knowledge_record", id })).toThrowError(internal("invalid_resource_reference"));
+    expect(() => resolveAll(resolver, { a: { kind: "knowledge_record", id }, b: registration("missing") })).toThrowError(internal("invalid_resource_reference"));
   });
 
   it("is structurally the SQLite directory, and refuses every reader fault and malformed row as internal", () => {
@@ -285,5 +291,306 @@ describe("SQLite resolver: namespaces and refusals", () => {
     expect(() => with_({ projects: () => Array.from({ length: MAX_LISTED_PROJECTS + 1 }, (_, index) => ({ id: `p${index}`, status: "active" })) }).listProjects())
       .toThrowError(internal("project_list_limit_exceeded"));
     expect(() => new SqliteResourceResolver({} as ProjectDirectoryReader)).toThrow(TypeError);
+  });
+});
+
+/**
+ * D3-2: `knowledge_record` over the Knowledge content tables, through the
+ * product's own reader (`ProjectDirectoryQueries`, and the store's port).
+ * Rows are written on the store's guarded handle like the rows above.
+ */
+function knowledgeInstall() {
+  const f = freshInstall();
+  const a = f.project("project-a"), b = f.project("project-b");
+  f.store.savePrincipal({ id: "author", kind: "agent", status: "active" }, "fixture");
+  const db = f.database;
+  const thread = (id: string, project: string) => db.prepare(`INSERT INTO knowledge_threads(id,project_id,title,body,revision,created_by,created_at,updated_at)
+    VALUES(?,?,'Title','Secret body',1,'author',?,?)`).run(id, project, AT, AT);
+  const task = (id: string, project: string, status = "open") => db.prepare(`INSERT INTO knowledge_tasks(id,project_id,title,description,status,priority,revision,created_by,created_at,updated_at)
+    VALUES(?,?,'Task','Secret description',?,'next',1,'author',?,?)`).run(id, project, status, AT, AT);
+  thread("t-1", a); thread("shared", a); thread("t-b", b);
+  task("k-1", a); task("shared", a); task("k-archived", a, "archived");
+  db.prepare(`INSERT INTO knowledge_replies(id,project_id,thread_id,body,revision,created_by,created_at,updated_at) VALUES('r-1',?,'t-1','Secret reply',1,'author',?,?)`).run(a, AT, AT);
+  const memory = (id: string, status: string) => db.prepare(`INSERT INTO knowledge_memories(id,project_id,title,body,category,tags_json,legacy_id,sources_json,status,superseded_by_json,approval_json,revision,created_by,created_at,updated_at)
+    VALUES(?,?,'Memory','Secret memory','note','[]',NULL,'[]',?,NULL,NULL,1,'author',?,?)`).run(id, a, status, AT, AT);
+  memory("m-1", "active"); memory("m-archived", "archived");
+  db.prepare(`INSERT INTO knowledge_relations(id,project_id,type,source_kind,source_id,target_kind,target_id,revision,created_by,created_at)
+    VALUES('rel-1',?,'relates_to','thread','t-1','task','k-1',1,'author',?)`).run(a, AT);
+  db.prepare(`INSERT INTO knowledge_attachments(id,project_id,record_kind,record_id,filename,media_type,size,sha256,created_by,created_at)
+    VALUES('att-1',?,'task','k-1','file.txt','text/plain',3,?,'author',?)`).run(a, "0".repeat(64), AT);
+  return { ...f, a, b };
+}
+const record = (project: string, kind: KnowledgeRecordRefKind, id: string) => knowledgeRecordRef(project, kind, id);
+const resolvedRecord = (project: string, kind: KnowledgeRecordRefKind, id: string, version = KNOWLEDGE_RECORD_VERSION) => ({
+  ref: { kind: "knowledge_record", id: JSON.stringify([project, kind, id]) }, projectId: project, version, relation: null,
+});
+const revisionOf = (database: Database.Database, project: string) => database.prepare("SELECT revision FROM knowledge_projects WHERE id=?").pluck().get(project) as number;
+
+describe("SQLite resolver: Knowledge records", () => {
+  it("resolves every kind in its own table to the named project, with the constant version and a relation with its project's revision", () => {
+    const { resolver, a, database, project: create } = knowledgeInstall();
+    // A revision other than the constant, so the relation's version is visibly read from its project.
+    create(a); create(a);
+    expect(revisionOf(database, a)).toBe(3);
+    const present: Array<[KnowledgeRecordRefKind, string]> = [
+      ["thread", "t-1"], ["reply", "r-1"], ["task", "k-1"], ["memory", "m-1"], ["relation", "rel-1"], ["attachment", "att-1"], ["project", a],
+    ];
+    expect(present.map(([kind]) => kind).sort()).toEqual([...KNOWLEDGE_RECORD_KINDS].sort());
+    for (const [kind, id] of present) {
+      const resolved = resolver.resolve(record(a, kind, id));
+      expect(resolved, kind).toEqual(resolvedRecord(a, kind, id, kind === "relation" ? 3 : KNOWLEDGE_RECORD_VERSION));
+      expect(Object.isFrozen(resolved) && Object.isFrozen(resolved?.ref), kind).toBe(true);
+    }
+  });
+
+  it("keeps kinds apart: an ID of one kind is not found as any other, and one ID in two tables resolves twice, separately", () => {
+    const { resolver, a } = knowledgeInstall();
+    const owners: Record<string, KnowledgeRecordRefKind> = { "t-1": "thread", "r-1": "reply", "k-1": "task", "m-1": "memory", "rel-1": "relation", "att-1": "attachment" };
+    for (const [id, owner] of Object.entries(owners)) {
+      for (const kind of KNOWLEDGE_RECORD_KINDS) {
+        if (kind !== owner) expect(resolver.resolve(record(a, kind, id)), `${id} as ${kind}`).toBeNull();
+      }
+    }
+    expect(resolver.resolve(record(a, "thread", "shared"))).toEqual(resolvedRecord(a, "thread", "shared"));
+    expect(resolver.resolve(record(a, "task", "shared"))).toEqual(resolvedRecord(a, "task", "shared"));
+    expect(resolver.resolve(record(a, "memory", "shared"))).toBeNull();
+    // Through `resolveAll`, both slots stay distinct references.
+    const both = resolveAll(resolver, { thread: record(a, "thread", "shared"), task: record(a, "task", "shared") });
+    expect(both.thread.ref.id).not.toBe(both.task.ref.id);
+    // The record namespace is not the project or registration namespace.
+    expect(resolver.resolve(project("t-1"))).toBeNull();
+    expect(resolver.resolve(registration("t-1"))).toBeNull();
+  });
+
+  it("answers null for another project's record and for a missing one, so resolveAll gives not_found to every caller", () => {
+    const { resolver, a, b, project: create } = knowledgeInstall();
+    const c = create("project-c");
+    for (const ref of [record(b, "thread", "t-1"), record(c, "attachment", "att-1"), record(a, "thread", "t-b"), record(a, "thread", "missing"),
+      record("project-missing", "thread", "t-1"), record(b, "reply", "r-1"), record(b, "relation", "rel-1"), record(b, "memory", "m-1")]) {
+      expect(resolver.resolve(ref), ref.id).toBeNull();
+      // The resolver has no caller: full authority gets the same `not_found` as any account.
+      expect(() => resolveAll(resolver, { record: ref }), ref.id).toThrowError(expect.objectContaining({ category: "not_found", reason: "resource_not_found" }));
+    }
+    expect(resolver.resolve(record(b, "thread", "t-b"))).toEqual(resolvedRecord(b, "thread", "t-b"));
+  });
+
+  it("resolves a project's own history only when the record ID is that project, archived ones included", () => {
+    const { resolver, a, b, project: create } = knowledgeInstall();
+    expect(resolver.resolve(record(a, "project", a))).toEqual(resolvedRecord(a, "project", a));
+    // Another existing project as the record, and a missing one: not found, never the other project.
+    expect(resolver.resolve(record(a, "project", b))).toBeNull();
+    expect(resolver.resolve(record(b, "project", a))).toBeNull();
+    expect(resolver.resolve(record("project-missing", "project", "project-missing"))).toBeNull();
+    create(b, "archived");
+    expect(resolver.resolve(record(b, "project", b))).toEqual(resolvedRecord(b, "project", b));
+  });
+
+  it("resolves archived records and the records of an archived project", () => {
+    const { resolver, a, project: create } = knowledgeInstall();
+    expect(resolver.resolve(record(a, "task", "k-archived"))).toEqual(resolvedRecord(a, "task", "k-archived"));
+    expect(resolver.resolve(record(a, "memory", "m-archived"))).toEqual(resolvedRecord(a, "memory", "m-archived"));
+    create(a, "archived");
+    for (const [kind, id] of [["thread", "t-1"], ["attachment", "att-1"], ["memory", "m-1"]] as Array<[KnowledgeRecordRefKind, string]>) {
+      expect(resolver.resolve(record(a, kind, id)), kind).toEqual(resolvedRecord(a, kind, id));
+    }
+  });
+
+  it("keeps the version across content, status and approval writes, so a write never invalidates its own resolution", () => {
+    const { resolver, a, b, database } = knowledgeInstall();
+    const refs = { thread: record(a, "thread", "t-1"), task: record(a, "task", "k-1"), memory: record(a, "memory", "m-1"), project: record(a, "project", a),
+      edge: record(a, "relation", "rel-1") };
+    const before = resolveAll(resolver, refs);
+    database.prepare("UPDATE knowledge_threads SET body='Edited',revision=revision+1 WHERE id='t-1'").run();
+    database.prepare("UPDATE knowledge_tasks SET status='done',description='Edited',revision=revision+5 WHERE id='k-1'").run();
+    database.prepare("UPDATE knowledge_memories SET status='superseded',approval_json='{}',revision=revision+1 WHERE id='m-1'").run();
+    database.prepare("UPDATE knowledge_replies SET body='Edited',revision=revision+1 WHERE id='r-1'").run();
+    // Another project's revision is not this relation's.
+    database.prepare("UPDATE knowledge_projects SET name='Renamed',revision=revision+1 WHERE id=?").run(b);
+    const edited = resolveAll(resolver, refs);
+    expect(sameResolution(before, edited)).toBe(true);
+    expect(edited.edge.version).toBe(revisionOf(database, a));
+    // The owning project's revision moves only the relation, and to a value it never had: conservative, never reused.
+    database.prepare("UPDATE knowledge_projects SET name='Renamed',revision=revision+1 WHERE id=?").run(a);
+    const after = resolveAll(resolver, refs);
+    expect(sameResolution(before, after)).toBe(false);
+    expect(after.edge.version).toBe(revisionOf(database, a));
+    expect(after.edge.version).toBeGreaterThan(before.edge.version);
+    const others = { thread: refs.thread, task: refs.task, memory: refs.memory, project: refs.project };
+    expect(sameResolution(resolveAll(resolver, others), { thread: before.thread, task: before.task, memory: before.memory, project: before.project })).toBe(true);
+    expect(after.task.version).toBe(KNOWLEDGE_RECORD_VERSION);
+    expect(after.project.version).toBe(KNOWLEDGE_RECORD_VERSION);
+  });
+
+  it("answers null once a relation is gone, and gives one recreated under its ID a version it never had, as each import publication advances the project", () => {
+    const { resolver, a, database } = knowledgeInstall();
+    const ref = record(a, "relation", "rel-1");
+    const seen = [resolveAll(resolver, { ref }).ref.version];
+    // As `publishHubImport` does: the project's revision and the relation's deletion or insertion in one transaction.
+    const publish = (change: () => void) => database.transaction(() => {
+      database.prepare("UPDATE knowledge_projects SET revision=revision+1 WHERE id=?").run(a);
+      change();
+    })();
+    publish(() => database.prepare("DELETE FROM knowledge_relations WHERE id='rel-1' AND project_id=?").run(a));
+    expect(resolver.resolve(ref)).toBeNull();
+    expect(() => resolveAll(resolver, { ref })).toThrowError(expect.objectContaining({ category: "not_found", reason: "resource_not_found" }));
+    publish(() => database.prepare(`INSERT INTO knowledge_relations(id,project_id,type,source_kind,source_id,target_kind,target_id,revision,created_by,created_at)
+      VALUES('rel-1',?,'relates_to','thread','t-1','task','k-1',1,'author',?)`).run(a, AT));
+    const recreated = resolveAll(resolver, { ref }).ref;
+    expect(recreated).toEqual(resolvedRecord(a, "relation", "rel-1", revisionOf(database, a)));
+    expect(seen).not.toContain(recreated.version);
+    expect(recreated.version).toBeGreaterThan(seen[0]!);
+  });
+
+  it("refuses a relation whose project revision SQLite holds as no positive safe integer, and still resolves the other kinds", () => {
+    const { resolver, a, database } = knowledgeInstall();
+    // The schema checks only `revision > 0`: a fraction and text that is no number (which SQLite orders above every number) pass it.
+    for (const stored of [1.5, "x"]) {
+      database.prepare("UPDATE knowledge_projects SET revision=? WHERE id=?").run(stored, a);
+      expect(() => resolver.resolve(record(a, "relation", "rel-1")), String(stored)).toThrowError(internal("knowledge_record_read_failed"));
+      expect(resolver.resolve(record(a, "thread", "t-1")), String(stored)).toEqual(resolvedRecord(a, "thread", "t-1"));
+    }
+    database.prepare("UPDATE knowledge_projects SET revision=4 WHERE id=?").run(a);
+    expect(resolver.resolve(record(a, "relation", "rel-1"))).toEqual(resolvedRecord(a, "relation", "rel-1", 4));
+  });
+
+  it("reads only identity columns (and a relation's project revision), by primary key and project, from one fixed statement per kind", () => {
+    const { database, a } = knowledgeInstall();
+    const statements: string[] = [];
+    const spy = { prepare: (sql: string) => { statements.push(sql); return database.prepare(sql); } } as unknown as Database.Database;
+    const resolver = new SqliteResourceResolver(new ProjectDirectoryQueries(spy));
+    for (const kind of KNOWLEDGE_RECORD_KINDS) resolver.resolve(record(a, kind, kind === "project" ? a : "t-1"));
+    expect(statements).toHaveLength(KNOWLEDGE_RECORD_KINDS.length);
+    for (const sql of statements.filter(each => !each.includes("knowledge_relations"))) {
+      expect(sql).toMatch(/^SELECT id,(?:id AS )?project_id FROM knowledge_(?:threads|replies|tasks|memories|attachments|projects) WHERE (?:project_)?id=\? AND id=\?$/);
+    }
+    // The relation's one statement: the relation by ID in its project, joined to that project for its revision only.
+    expect(statements.filter(each => each.includes("knowledge_relations"))).toEqual([
+      "SELECT r.id,r.project_id,p.revision AS mapping_version FROM knowledge_relations r JOIN knowledge_projects p ON p.id=r.project_id WHERE r.project_id=? AND r.id=?",
+    ]);
+    // A mismatched project record never reaches storage.
+    statements.length = 0;
+    expect(resolver.resolve(record(a, "project", "project-b"))).toBeNull();
+    expect(statements).toEqual([]);
+    expect(() => new ProjectDirectoryQueries(database).knowledgeRecord(a as never, "registration" as never, "t-1")).toThrow("Unknown Knowledge record kind.");
+    expect(() => new ProjectDirectoryQueries(database).knowledgeRecord(a as never, "__proto__" as never, "t-1")).toThrow("Unknown Knowledge record kind.");
+  });
+
+  it("serves the same answers through the store's project directory port", () => {
+    const { store, a, b, database } = knowledgeInstall();
+    const resolver = new SqliteResourceResolver(store.projectDirectoryReader());
+    expect(resolver.resolve(record(a, "attachment", "att-1"))).toEqual(resolvedRecord(a, "attachment", "att-1"));
+    expect(resolver.resolve(record(a, "relation", "rel-1"))).toEqual(resolvedRecord(a, "relation", "rel-1", revisionOf(database, a)));
+    expect(resolver.resolve(record(b, "relation", "rel-1"))).toBeNull();
+    expect(resolver.resolve(record(b, "attachment", "att-1"))).toBeNull();
+    expect(resolver.resolve(record(a, "project", a))).toEqual(resolvedRecord(a, "project", a));
+  });
+
+  it("refuses a malformed reference, a missing port, every reader fault and every answer that does not repeat the request, as internal", () => {
+    const base: ProjectDirectoryReader = { registration: () => null, project: () => null, projects: () => [] };
+    const calls: unknown[][] = [];
+    const answering = (answer: () => unknown) => new SqliteResourceResolver({ ...base, knowledgeRecord: (...args: unknown[]) => { calls.push(args); return answer(); } } as ProjectDirectoryReader);
+    const ref = record("project-a", "thread", "t-1");
+    const row = { projectId: "project-a", kind: "thread", id: "t-1" };
+    expect(answering(() => row).resolve(ref)).toEqual(resolvedRecord("project-a", "thread", "t-1"));
+    expect(calls).toEqual([["project-a", "thread", "t-1"]]);
+    expect(answering(() => null).resolve(ref)).toBeNull();
+    // Malformed references never reach the reader.
+    calls.length = 0;
+    for (const id of ["t-1", '["project-a", "thread", "t-1"]', '["project-a","thread"]', '["project-a","thread","t-1",""]', '["../p","thread","t-1"]',
+      '["project-a","registration","t-1"]', '["project-a","thr\\u0065ad","t-1"]', '{"0":"project-a"}']) {
+      expect(() => answering(() => row).resolve({ kind: "knowledge_record", id }), id).toThrowError(internal("invalid_resource_reference"));
+    }
+    expect(calls).toEqual([]);
+    // No port: the reader serves no Knowledge record, so the kind fails closed rather than answering not found.
+    expect(() => new SqliteResourceResolver(base).resolve(ref)).toThrowError(internal("knowledge_record_reader_missing"));
+    expect(() => new SqliteResourceResolver(base).resolve(record("project-a", "project", "project-b"))).toThrowError(internal("knowledge_record_reader_missing"));
+    expect(() => new SqliteResourceResolver({ ...base, knowledgeRecord: "no" } as unknown as ProjectDirectoryReader).resolve(ref)).toThrowError(internal("knowledge_record_reader_missing"));
+    const trap = Object.defineProperty({ ...base }, "knowledgeRecord", { get() { throw new Error("/secret"); } }) as ProjectDirectoryReader;
+    expect(() => new SqliteResourceResolver(trap).resolve(ref)).toThrowError(internal("knowledge_record_read_failed"));
+    // Storage faults and asynchronous answers.
+    expect(() => answering(() => { throw new Error("disk /secret"); }).resolve(ref)).toThrowError(internal("knowledge_record_read_failed"));
+    expect(() => answering(() => Promise.resolve(row)).resolve(ref)).toThrowError(internal("resolver_not_synchronous"));
+    expect(() => resolveAll(answering(() => { throw new Error("disk"); }), { a: ref, b: registration("missing") })).toThrowError(internal("knowledge_record_read_failed"));
+    // Every answer that is not exactly the requested record.
+    const accessor = Object.defineProperty({ kind: "thread", id: "t-1" }, "projectId", { get: () => "project-a", enumerable: true });
+    for (const bad of [undefined, "row", 7, { ...row, projectId: "project-b" }, { ...row, kind: "task" }, { ...row, id: "t-2" }, { ...row, id: "T-1" },
+      { kind: "thread", id: "t-1" }, { projectId: "project-a", id: "t-1" }, accessor, Object.create(row)]) {
+      expect(() => answering(() => bad).resolve(ref), String(JSON.stringify(bad))).toThrowError(internal("invalid_stored_knowledge_record"));
+    }
+    // Only a relation carries a mapping version; any other kind's answer with the key, even undefined, is not the stored record.
+    for (const extra of [{ mappingVersion: 7 }, { mappingVersion: 1 }, { mappingVersion: undefined }]) {
+      expect(() => answering(() => ({ ...row, ...extra })).resolve(ref), JSON.stringify(extra)).toThrowError(internal("invalid_stored_knowledge_record"));
+    }
+  });
+
+  it("takes a relation's version from its stored mapping version, exactly a positive safe integer, and refuses every other value as internal", () => {
+    const base: ProjectDirectoryReader = { registration: () => null, project: () => null, projects: () => [] };
+    const answering = (answer: () => unknown) => new SqliteResourceResolver({ ...base, knowledgeRecord: () => answer() } as ProjectDirectoryReader);
+    const ref = record("project-a", "relation", "rel-1");
+    const row = { projectId: "project-a", kind: "relation", id: "rel-1" };
+    for (const version of [1, 2, 41, Number.MAX_SAFE_INTEGER]) {
+      expect(answering(() => ({ ...row, mappingVersion: version })).resolve(ref), String(version)).toEqual(resolvedRecord("project-a", "relation", "rel-1", version));
+    }
+    const accessor = Object.defineProperty({ ...row }, "mappingVersion", { get: () => 5, enumerable: true });
+    const inherited = Object.assign(Object.create({ mappingVersion: 5 }), row);
+    const bad: unknown[] = [row, { ...row, mappingVersion: undefined }, { ...row, mappingVersion: null }, { ...row, mappingVersion: 0 }, { ...row, mappingVersion: -1 },
+      { ...row, mappingVersion: 1.5 }, { ...row, mappingVersion: "7" }, { ...row, mappingVersion: Number.NaN }, { ...row, mappingVersion: Number.POSITIVE_INFINITY },
+      { ...row, mappingVersion: Number.MAX_SAFE_INTEGER + 1 }, { ...row, mappingVersion: 7n }, { ...row, mappingVersion: [7] }, accessor, inherited];
+    bad.forEach((answer, index) => {
+      expect(() => answering(() => answer).resolve(ref), `bad answer ${index}`).toThrowError(internal("invalid_stored_knowledge_record"));
+    });
+    // The identity checks still come first: another relation with a valid version is not this one.
+    expect(() => answering(() => ({ ...row, id: "rel-2", mappingVersion: 3 })).resolve(ref)).toThrowError(internal("invalid_stored_knowledge_record"));
+  });
+});
+
+/** A plan of two Hub tasks, the first related to the second or not, at one source commit (as `hub-import-execution.test.ts` builds them). */
+function hubPlan(related: boolean, commit: string): HubImportPlan {
+  const mapping = (path: string, payload: Record<string, unknown>): HubImportMapping => ({ sourcePath: path, sourceKind: "task", targetKind: "task", legacyId: String(payload.id),
+    disposition: "mapped", sourceSha256: "a".repeat(64), size: 10, mappedFields: Object.keys(payload), sourceOnlyFields: [], originalPayload: payload });
+  const mappings = [mapping("docs/backlog/feature/one.json", { id: "one", title: "One", ...(related ? { links: { related_ids: ["two"] } } : {}) }),
+    mapping("docs/backlog/feature/two.json", { id: "two", title: "Two" })];
+  const value: HubImportPlan = { formatVersion: 1, mappingVersion: 2, planId: "", planHash: "",
+    source: { sourceId: "fixture", repository: "/source", commit, backlogPath: "docs/backlog" },
+    validator: { repository: "/validator", commit: "e".repeat(40), command: ["validate"], valid: true, diagnostics: [] },
+    counts: { files: 2, bytes: 20, tasks: 2, embeddedNotes: 0, done: 0, notes: 0, attachments: 0, documents: 0, configurations: 0, schemas: 0, derived: 0, unclassified: 0,
+      mapped: 2, sourceOnly: 0, skipped: 0, missing: 0, conflicts: 0, unresolvedRelations: 0 },
+    mappings, missing: [], conflicts: [], unresolvedRelations: [], guarantees: { dataWritten: false, sourceReadFromCommit: true, importedRepositoryScriptsExecuted: false } };
+  value.planHash = calculateHubImportPlanHash(value);
+  value.planId = `hub:fixture:${commit}:${value.planHash.slice(0, 16)}`;
+  return value;
+}
+
+describe("SQLite resolver: a Hub import relation deleted and recreated", () => {
+  it("resolves the relation recreated under the same project, kind and ID with a version it never had, through the product's import", () => {
+    const root = mkdtempSync(join(tmpdir(), "sqlite-resolver-hub-")); roots.push(root);
+    const store = new SqliteStateStore(join(root, "state.sqlite3")); closers.push(() => store.close());
+    const { identity, installation } = tokenModeIdentity(store);
+    const target = "hub-relations";
+    const revision = () => store.getKnowledgeProject(target)!.revision;
+    const publish = (plan: HubImportPlan, first = false) => executeHubImport(store, identity, installation,
+      { plan, targetProjectId: target, targetProjectName: "Hub relations", ...(first ? {} : { expectedTargetRevision: revision() }) }, () => AT, value => value);
+    publish(hubPlan(true, "d".repeat(40)), true);
+    const one = store.listTasks(target, 25, 0).items.find(task => task.title === "One")!;
+    const relations = () => store.listRelations(target, "task", one.id, 25, 0).items.map(relation => relation.id);
+    const [id] = relations();
+    expect(relations()).toEqual([id]);
+    const resolver = new SqliteResourceResolver(store.projectDirectoryReader());
+    const ref = record(target, "relation", id!);
+    const created = resolveAll(resolver, { edge: ref });
+    expect(created.edge).toEqual(resolvedRecord(target, "relation", id!, revision()));
+    // A later source commit without the link: the import deletes the relation.
+    publish(hubPlan(false, "f".repeat(40)));
+    expect(relations()).toEqual([]);
+    expect(resolver.resolve(ref)).toBeNull();
+    // The link again: the same deterministic ID in the same project.
+    publish(hubPlan(true, "c".repeat(40)));
+    expect(relations()).toEqual([id]);
+    const recreated = resolveAll(resolver, { edge: ref });
+    expect(recreated.edge).toEqual(resolvedRecord(target, "relation", id!, revision()));
+    expect(recreated.edge.version).toBeGreaterThan(created.edge.version);
+    expect(sameResolution(created, recreated)).toBe(false);
+    // Negative control: the tasks, never deleted, keep the constant version across all three publications.
+    expect(resolver.resolve(record(target, "task", one.id))?.version).toBe(KNOWLEDGE_RECORD_VERSION);
   });
 });

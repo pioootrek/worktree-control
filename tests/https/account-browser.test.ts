@@ -255,18 +255,14 @@ function bindingOf(secret: unknown): Binding | "malformed" {
 }
 const presentationOf = (value: string | null | undefined): Presentation => value === null || value === undefined ? null : bindingOf(value);
 
-/** A lifecycle answer; an open's secret is already reduced to its binding. */
-interface LifecycleAnswer { status: number; body: unknown }
-function lifecycleBody(path: string, body: unknown): unknown {
-  if (path !== OPEN || typeof body !== "object" || body === null || Array.isArray(body) || !("secret" in body)) return body;
-  return { ...body, secret: bindingOf((body as { secret: unknown }).secret) };
-}
 /**
  * One request of the context to the operations or the provider routes: the page that sent it, its path and presentation,
- * and for a lifecycle request its body (always `{}`, never a credential) and its answer. No other header and no other
- * body is read, so no cookie, password or secret is captured.
+ * and for a lifecycle request its body (always `{}`, never a credential) and the status Playwright saw it answered with.
+ * No other header and no body of an answer is read here, so no cookie, password or secret is captured. Chromium may no
+ * longer hold a lifecycle answer's body when Playwright asks for it (`observeGuiReads`); its page keeps a reduced copy
+ * instead (`observeLifecycle`).
  */
-interface Sent { page: Page | null; path: string; session: Presentation; body: string | null; answer: Promise<LifecycleAnswer | null> | null }
+interface Sent { page: Page | null; path: string; session: Presentation; body: string | null; status: Promise<number | null> | null }
 function recordRequests(context: BrowserContext): Sent[] {
   const sent: Sent[] = [];
   context.on("request", request => {
@@ -275,30 +271,155 @@ function recordRequests(context: BrowserContext): Sent[] {
     let page: Page | null;
     try { page = request.frame().page(); } catch { page = null; }
     const lifecycle = path.startsWith(LIFECYCLE);
-    const answer = !lifecycle ? null : request.response()
-      .then(async response => response ? { status: response.status(), body: lifecycleBody(path, await response.json().catch(() => null)) } : null)
-      .catch(() => null);
-    sent.push({ page, path, session: presentationOf(request.headers()[COORDINATION_HEADER]), body: lifecycle ? request.postData() : null, answer });
+    const status = !lifecycle ? null : request.response().then(response => response ? response.status() : null).catch(() => null);
+    sent.push({ page, path, session: presentationOf(request.headers()[COORDINATION_HEADER]), body: lifecycle ? request.postData() : null, status });
   });
   return sent;
 }
 const lifecycleOf = (sent: Sent[], page: Page) => sent.filter(entry => entry.page === page && entry.path.startsWith(LIFECYCLE));
 
+/** Where each document keeps its reduced copies of the dashboard's open and renew answers (`observeLifecycle`). */
+const LIFECYCLE_OBSERVER = "__lifecycleObserver";
+/** The exact keys, sorted, of a successful answer of each observed lifecycle operation. */
+const LIFECYCLE_KEYS: Readonly<Record<string, readonly string[]>> = { [OPEN]: ["expiresAt", "secret", "sessionId"], [RENEW]: ["expiresAt", "sessionId"] };
+/**
+ * A lifecycle answer as its page reduced it: `unread` when no copy of the body could be read, `invalid` when it is not a
+ * JSON object, otherwise whether its keys are exactly the operation's, its session ID and deadline when each is
+ * well-formed (else null), and its secret (null when absent) reduced to its binding or `malformed`. No other value of
+ * the answer is kept.
+ */
+type LifecycleBody = "pending" | "unread" | "invalid" | { exactKeys: boolean; sessionId: string | null; expiresAt: string | null; secret: Binding | "malformed" | null };
+interface LifecycleCopy { path: string; input: "{}" | "other"; session: Presentation; status: number | null; body: LifecycleBody }
+interface ObservedLifecycle extends LifecycleCopy { seq: number; done: Promise<void> }
+interface LifecycleObserver { document: string; seq: number; entries: ObservedLifecycle[] }
+/**
+ * Before the dashboard's own scripts, every document of `context` keeps a reduced copy of each open and renew it sends
+ * (POST, same origin) from a `Response.clone()` of the answer. The page still gets the very promise and response
+ * `fetch` returned, and no request is added or changed. Each copy is reduced in the page as soon as it is read: the
+ * presented `Coordination-Session` and an answered secret to their binding (a SHA-256 digest computed with
+ * `crypto.subtle`), the request body to whether it is exactly `{}`, and the answer to `LifecycleBody`. No raw body,
+ * secret or other text of the answer is kept or leaves the page. A document keeps its newest 64.
+ */
+async function observeLifecycle(context: BrowserContext): Promise<void> {
+  await context.addInitScript(({ key, keys, header, keep }) => {
+    const original = window.fetch;
+    const observer: LifecycleObserver = { document: `${performance.timeOrigin}:${Math.random()}`, seq: 0, entries: [] };
+    (window as unknown as Record<string, unknown>)[key] = observer;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+    /** A secret becomes the public session ID it names and its digest; any other value is only `malformed`. */
+    const reduce = async (secret: unknown): Promise<Binding | "malformed"> => {
+      if (typeof secret !== "string") return "malformed";
+      const match = /^wcs_([0-9a-f-]{36})_[0-9a-f]{64}$/.exec(secret);
+      if (!match || !uuid.test(match[1]!)) return "malformed";
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+      return { sessionId: match[1]!, digest: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") };
+    };
+    window.fetch = function (this: unknown, ...args: [RequestInfo | URL, RequestInit?]): Promise<Response> {
+      const answer = Reflect.apply(original, this, args) as Promise<Response>;
+      try {
+        const [input, init] = args;
+        // The page's own Request; this file's `Request` is Playwright's type.
+        const request = input instanceof globalThis.Request ? input : null;
+        const url = new URL(request ? request.url : String(input), location.href);
+        const expected = Object.hasOwn(keys, url.pathname) ? keys[url.pathname]! : null;
+        if ((init?.method ?? request?.method ?? "GET").toUpperCase() === "POST" && url.origin === location.origin && expected) {
+          const entry: ObservedLifecycle = { seq: ++observer.seq, path: url.pathname, input: init?.body === "{}" ? "{}" : "other",
+            session: "malformed", status: null, body: "pending", done: Promise.resolve() };
+          let presented: Promise<Presentation>;
+          try {
+            const value = new Headers(init?.headers ?? request?.headers).get(header);
+            presented = value === null ? Promise.resolve(null) : reduce(value);
+          } catch { presented = Promise.resolve("malformed"); }
+          // Registered before the page's own continuation, so the clone is taken before the page reads the body.
+          const body = answer.then(response => { entry.status = response.status; return response.clone().text(); })
+            .then(async text => {
+              let record: Record<string, unknown> | null = null;
+              try {
+                const value: unknown = JSON.parse(text);
+                if (typeof value === "object" && value !== null && !Array.isArray(value)) record = value as Record<string, unknown>;
+              } catch { record = null; }
+              if (!record) { entry.body = "invalid"; return; }
+              const names = Object.keys(record).sort();
+              const { sessionId, expiresAt } = record;
+              entry.body = {
+                exactKeys: names.length === expected.length && names.every((name, index) => name === expected[index]),
+                sessionId: typeof sessionId === "string" && uuid.test(sessionId) ? sessionId : null,
+                expiresAt: typeof expiresAt === "string" && instant.test(expiresAt) ? expiresAt : null,
+                secret: Object.hasOwn(record, "secret") ? await reduce(record.secret) : null,
+              };
+            })
+            .catch(() => { entry.body = "unread"; });
+          entry.done = Promise.all([presented.then(value => { entry.session = value; }, () => { entry.session = "malformed"; }), body]).then(() => undefined);
+          observer.entries.push(entry);
+          if (observer.entries.length > keep) observer.entries.shift();
+        }
+      } catch { /* The observer never changes what the page sees. */ }
+      return answer;
+    };
+  }, { key: LIFECYCLE_OBSERVER, keys: LIFECYCLE_KEYS, header: COORDINATION_HEADER, keep: 64 });
+}
+/** The current document and how many opens and renews it has sent, or null before the observer runs. */
+const lifecycleMark = (page: Page): Promise<ObserverMark | null> => page.evaluate(key => {
+  const observer = (window as unknown as Record<string, LifecycleObserver | undefined>)[key];
+  return observer ? { document: observer.document, seq: observer.seq } : null;
+}, LIFECYCLE_OBSERVER);
+/**
+ * The page's reduced copies, in order and once complete, of the opens and renews its current document sent after
+ * `mark` (in a document that started after the mark, all of them), or null before the observer runs.
+ */
+const observedLifecycle = (page: Page, mark: ObserverMark | null): Promise<LifecycleCopy[] | null> => page.evaluate(async ({ key, after }) => {
+  const observer = (window as unknown as Record<string, LifecycleObserver | undefined>)[key];
+  if (!observer) return null;
+  const since = after !== null && after.document === observer.document ? after.seq : 0;
+  const entries = observer.entries.filter(entry => entry.seq > since);
+  await Promise.all(entries.map(entry => entry.done));
+  return entries.map(({ path, input, session, status, body }) => ({ path, input, session, status, body }));
+}, { key: LIFECYCLE_OBSERVER, after: mark });
+
+/** An open or renew answer: the status Playwright saw and the page's reduced copy of the same request's body. */
+interface LifecycleAnswer { status: number | null; body: LifecycleBody }
+/**
+ * The answers of the opens and renews `page` sent in `sent`, in order, where `mark` was taken with `sent`'s start. The
+ * dashboard sends one lifecycle request at a time, so its document's copies since the mark come in the same order;
+ * each pair must agree on path, presentation, input and status, so no answer of another request is taken. A copy the
+ * document sent after `sent` was taken is not used.
+ */
+async function lifecycleAnswers(sent: Sent[], page: Page, mark: ObserverMark | null): Promise<LifecycleAnswer[]> {
+  const calls = sent.filter(entry => entry.page === page && Object.hasOwn(LIFECYCLE_KEYS, entry.path));
+  const statuses = await Promise.all(calls.map(call => call.status));
+  const copies = await observedLifecycle(page, mark);
+  if (!copies) throw new Error("The page has no lifecycle observer.");
+  if (copies.length < calls.length) throw new Error(`The page kept ${copies.length} copies of its ${calls.length} open and renew answers.`);
+  return calls.map((call, index) => {
+    const copy = copies[index]!;
+    expect([copy.path, copy.session, copy.input, copy.status], `the page's copy ${index} is of the same lifecycle request`)
+      .toEqual([call.path, call.session, call.body === "{}" ? "{}" : "other", statuses[index]]);
+    return { status: statuses[index] ?? null, body: copy.body };
+  });
+}
+/** The fields of a reduced answer; a copy that could not be read or is not a JSON object fails with only that word. */
+function answered(body: LifecycleBody, what: string): Exclude<LifecycleBody, string> {
+  if (typeof body === "string") throw new Error(`The ${what} answer was ${body}.`);
+  return body;
+}
+
 /**
  * The only lifecycle request `page` sent in `sent` is one fresh open: exactly `{}` with no presentation, answered once
- * with a secret for the session it names and its first-use deadline.
+ * with exactly a secret for the session it names and its first-use deadline. `mark` is the page's `lifecycleMark` when
+ * `sent` started, or null for a page that had not loaded the dashboard yet.
  */
-async function freshOpen(sent: Sent[], page: Page): Promise<{ binding: Binding; expiresAt: string }> {
+async function freshOpen(sent: Sent[], page: Page, mark: ObserverMark | null): Promise<{ binding: Binding; expiresAt: string }> {
   const calls = lifecycleOf(sent, page);
   expect(calls.map(call => [call.path, call.session, call.body]), "one fresh open").toEqual([[OPEN, null, "{}"]]);
-  const answer = await calls[0]!.answer;
-  expect(answer?.status, "the open was answered").toBe(200);
-  const body = answer!.body as Record<string, unknown>;
-  expect(Object.keys(body).sort()).toEqual(["expiresAt", "secret", "sessionId"]);
-  expect(body.sessionId).toMatch(SESSION_ID);
+  const [answer] = await lifecycleAnswers(calls, page, mark);
+  expect(answer!.status, "the open was answered").toBe(200);
+  const body = answered(answer!.body, "open");
+  expect(body.exactKeys, "the open answers exactly expiresAt, secret and sessionId").toBe(true);
+  expect(body.sessionId, "the opened session").toEqual(expect.stringMatching(SESSION_ID));
   expect(body.secret, "the secret names the opened session").toEqual({ sessionId: body.sessionId, digest: expect.stringMatching(DIGEST) });
-  expect(body.expiresAt).toMatch(INSTANT);
-  return { binding: body.secret as Binding, expiresAt: body.expiresAt as string };
+  expect(body.expiresAt, "the first-use deadline").toEqual(expect.stringMatching(INSTANT));
+  return { binding: body.secret as Binding, expiresAt: body.expiresAt! };
 }
 
 /**
@@ -713,6 +834,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       const sent = recordRequests(context);
       await noteInheritedEntry(context);
       await observeGuiReads(context);
+      await observeLifecycle(context);
       const seen = recordRuntimeRequests(page);
       // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
       let direct = 0;
@@ -729,6 +851,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(await tabStorage(page, maintainerId)).toEqual(STORES_NOTHING);
 
       let mark = sent.length;
+      let since = await lifecycleMark(page);
       const listed = await guiRead(page, "project.list", () => signIn(page, maintainerEmail, maintainerPassword));
       fromPage(listed);
       expect(listed.body).toEqual(noProjects);
@@ -737,7 +860,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // Once the cookie proved the account, the first list opened the tab's binding with exactly `{}`, a bound describe
       // confirmed its account, and every project read presented it; the provider routes never saw it.
       const signedIn = sent.slice(mark);
-      const opened = await freshOpen(signedIn, page);
+      const opened = await freshOpen(signedIn, page, since);
       const first = opened.binding;
       expect(listed.session).toEqual(first);
       presentsOnly(signedIn, page, first);
@@ -771,6 +894,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // A reload continues the same binding: the new document inherited the entry, renewed it with exactly `{}` and no new
       // open, and its reads present it. The renewal after the first bound use extends the first-use deadline.
       mark = sent.length;
+      since = await lifecycleMark(page);
       const reloaded = await guiRead(page, "project.list", () => page.reload());
       fromPage(reloaded);
       expect(reloaded.body).toEqual(noProjects);
@@ -779,11 +903,14 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(await inheritedEntry(page)).toEqual({ present: true, sessionId: first.sessionId });
       const renewals = lifecycleOf(sent.slice(mark), page);
       expect(renewals.length, "the reload renewed").toBeGreaterThanOrEqual(1);
-      for (const call of renewals) {
-        expect([call.path, call.session, call.body]).toEqual([RENEW, first, "{}"]);
-        const answer = await call.answer;
-        expect(answer).toEqual({ status: 200, body: { sessionId: first.sessionId, expiresAt: expect.stringMatching(INSTANT) } });
-        expect(Date.parse((answer!.body as { expiresAt: string }).expiresAt)).toBeGreaterThan(Date.parse(opened.expiresAt));
+      expect(renewals.map(call => [call.path, call.session, call.body]), "only renewals of the inherited binding")
+        .toEqual(renewals.map(() => [RENEW, first, "{}"]));
+      // The reloaded document sent every one of them: the copies since the mark are its own.
+      for (const answer of await lifecycleAnswers(renewals, page, since)) {
+        expect(answer.status, "the renewal was answered").toBe(200);
+        const body = answered(answer.body, "renewal");
+        expect(body).toEqual({ exactKeys: true, sessionId: first.sessionId, expiresAt: expect.stringMatching(INSTANT), secret: null });
+        expect(Date.parse(body.expiresAt!)).toBeGreaterThan(Date.parse(opened.expiresAt));
       }
       presentsOnly(sent.slice(mark), page, first);
       await pwExpect.poll(() => tabStorage(page, maintainerId)).toEqual(storesOnly(first));
@@ -799,7 +926,8 @@ describe("account GUI against the real controller over HTTPS", () => {
         expect(secondList.body).toEqual(noProjects);
         await onProjects(second);
         expect(await inheritedEntry(second)).toEqual({ present: false, sessionId: null });
-        const own = (await freshOpen(sent.slice(mark), second)).binding;
+        // The tab loaded nothing before the dashboard, so every copy its document kept is of this slice.
+        const own = (await freshOpen(sent.slice(mark), second, null)).binding;
         expect(own.sessionId).not.toBe(first.sessionId);
         expect(own.digest).not.toBe(first.digest);
         expect(secondList.session).toEqual(own);
@@ -821,7 +949,7 @@ describe("account GUI against the real controller over HTTPS", () => {
         await onProjects(copy);
         await pwExpect.poll(() => sent.slice(mark).some(entry => entry.page === copy && entry.path === LIST), "the copy listed the projects").toBe(true);
         expect(await inheritedEntry(copy)).toEqual({ present: true, sessionId: first.sessionId });
-        const own = (await freshOpen(sent.slice(mark), copy)).binding;
+        const own = (await freshOpen(sent.slice(mark), copy, null)).binding;
         expect([first, ...others].map(binding => binding.sessionId)).not.toContain(own.sessionId);
         expect([first, ...others].map(binding => binding.digest)).not.toContain(own.digest);
         presentsOnly(sent.slice(mark), copy, own);

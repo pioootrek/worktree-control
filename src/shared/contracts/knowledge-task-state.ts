@@ -172,3 +172,17 @@ export interface KnowledgeTaskStateView {
   /** Facts known to the system without a recorded state. */
   systemFacts: { approvedDecisions: number; proposals: number; openQuestions: number; attachments: number };
 }
+
+/** A cited reply and its parent discussion, resolved in the task's project. */
+export interface KnowledgeTaskStateReplyThread { replyId: string; threadId: string }
+
+/**
+ * The `knowledge.task_state` result of the operations runner: the legacy view
+ * with reply parents as a list, so an imported reply ID such as `__proto__`
+ * or `toJSON` travels as a string value and never becomes an object key. Each
+ * cited reply with a known parent appears once, in citation order. The
+ * dashboard keeps the legacy map until the client switch.
+ */
+export interface KnowledgeContentTaskStateView extends Omit<KnowledgeTaskStateView, "replyThreadIds"> {
+  replyThreadIds: KnowledgeTaskStateReplyThread[];
+}

@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -1471,8 +1471,10 @@ errors are `UpgradeError` bodies (`code`, `error`, `nextStep`, `state`,
 
 `upgrade inspect` also names every Knowledge project whose ID does not match
 the contract grammar `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`, active and
-archived alike. Knowledge accepts any trimmed ID of up to 160 characters, so an
-older installation may hold IDs with spaces, slashes or other characters. The
+archived alike. Project creation and Hub import now enforce that grammar.
+Pass the exact ID to `knowledge execute-import --target-id`. Surrounding
+spaces cause a refusal, including on resume. An older installation may
+hold IDs with spaces, slashes or other characters. The
 new authorization cannot name such a project: the resolver leaves it out, and
 one grant on it makes the grants snapshot refuse the whole account. There is no
 supported way to rename a project ID yet, and the release is blocked until

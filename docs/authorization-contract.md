@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-20"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -1202,8 +1202,8 @@ API, worker and unix session description.
   still re-validates the recipient. A stored value outside the schema's
   domain, a reader fault, more than 5001 grants for one account or more than
   64 accounts in one snapshot is `internal`.
-- `SqliteResourceResolver` resolves `registration` and `project` only. Every
-  other kind is `internal`/`resource_kind_unsupported`, never `not_found`. A
+- `SqliteResourceResolver` resolves `registration`, `project` and
+  `knowledge_record`. Other kinds give `internal`/`resource_kind_unsupported`. A
   registration resolves to its parent project, or to `null` when it has none.
   Its version is its `mapping_version`, which the mapping clock advances on
   every parent change and on re-creation. An unstamped row is `internal`. A
@@ -1212,9 +1212,23 @@ API, worker and unix session description.
   test pins that. Archived projects resolve and are listed, because archiving
   changes no mapping. `listProjects` refuses more than 1000 projects. It
   leaves out a project whose stored Knowledge ID the contract grammar cannot
-  carry (Knowledge accepts any trimmed ID of up to 160 characters), because no
-  operation can name it; a lookup of such a project is `internal` for that
-  project alone.
+  carry. A direct lookup of such a project gives `internal` for that project
+  alone.
+- A Knowledge record reference encodes the project ID, kind and record ID as
+  a canonical JSON array in the reference's ID field. This keeps all three
+  values in the retained resource snapshot. The resolver selects a fixed
+  table for each of thread, reply, task, memory, attachment, relation and
+  project. It checks both IDs. A project's own history requires the record
+  ID to equal the project ID. A missing row, a foreign ID and a different
+  record kind all give the same missing-resource result for every caller.
+  The service checks revisions separately so that editing content does not
+  invalidate its own authorization at release or its retained result.
+  The mapping version is 1 except for relations. Hub import can delete a
+  relation and recreate it under the same ID. The resolver therefore reads
+  the owning project's revision in the same query as the relation. Hub
+  publication advances that revision in the transaction that replaces the
+  relations. Other project changes, including archival, can also invalidate
+  a pending relation history read.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
@@ -2229,6 +2243,107 @@ these rows over the real store and its content tables:
 - The cookie POST cases in `http-boundary-conformance.test.ts`, the request
   adapter's cases in `mcp-request-adapter.test.ts` and the CLI cases in
   `src/cli/session-describe.test.ts`.
+
+### Knowledge content and approvals (D3-2a)
+
+This step prepares the content definitions in isolation. Until the
+[client switch](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries),
+`knowledge.create_thread` remains the only mounted Knowledge operation.
+The [dispositions](authorization-operation-dispositions.md#38-knowledge)
+specify the grants for each operation. The new definitions cover the
+following suffixes under `knowledge.`.
+
+| Group | Reads | Retained mutations |
+| --- | --- | --- |
+| Memory | `memories`, `memory` | `create_memory`, `update_memory`, `approve_memory`, `archive_memory`, `restore_memory`, `supersede_memory` |
+| Search and context | `search`, `task_context`, `check_context_export`, `export_context` | None |
+| Discussions | `threads`, `thread`, `replies`, `reply` | `create_reply` |
+| Tasks | `tasks`, `task`, `task_state` | `create_task`, `task_from_thread`, `update_task`, `update_task_state` |
+| Links and history | `relations`, `history` | None |
+
+**Inputs.** Each operation accepts its own strict object. The project ID and
+top-level record IDs pass through unchanged. A record ID can contain spaces
+and other imported characters. It must contain a non-space character and
+fit in 160 UTF-16 code units. Invalid Unicode, extra keys, caller-supplied
+attribution and an idempotency key in the application input are refused.
+The transport hands the optional mutation key to the runner separately.
+
+| Value | Bound |
+| --- | --- |
+| Raw input to the content parser | 8 levels of containers, 4,096 values and 524,288 UTF-16 code units across keys and strings |
+| Trimmed title, tag, body or description | 200, 80, 65,536 or 65,536 UTF-8 bytes respectively |
+| Body or description as a JSON string | 192 KiB |
+| Parsed mutation input as JSON | 224 KiB |
+| Current task state, including server attribution when stored | 16 KiB, at most 60 distinct sources |
+| Supersession history per context page | 8 levels, 50 predecessors and 32 KiB |
+| Context or context export | 256 KiB for the whole result |
+
+**Record checks.** A request resolves its project and each primary record
+before the service reads content. A replacement has a separate slot.
+Both memory revisions must match at supersession. The service validates
+citations against the same project and requires delivery evidence to belong
+to the task. The read of a task state resolves reply parents and assesses
+sources within that project. Reading an archived project is allowed.
+Writing to one gives `conflict` / `project_archived`.
+
+The new `knowledge.task_state` result carries `replyThreadIds` as a list
+of `{ replyId, threadId }` pairs. Each cited reply with a known parent
+appears once, up to 60 distinct sources. Imported reply IDs such as
+`__proto__` and `toJSON` travel as string values. The existing dashboard
+still receives a map from the legacy service until the client switch.
+
+On `knowledge.history`, `previousJson` is the original stored string or
+`null`. JSON escaping of a legacy memory and its repository citations can
+take a single snapshot past a million characters. The projection preserves
+the string without parsing it. Page limits and the transport response
+limit still apply, so a valid snapshot may be too large to send.
+
+A memory or task at revision 9,007,199,254,740,991 can still be read or
+cited. A mutation that would increment it returns `invalid_request` /
+`invalid_input` before the commit point. A stale expected revision still
+gives `revision_conflict`.
+
+**Approval.** The caller needs both `knowledge:approve` and `knowledge:read`.
+Agents cannot approve. A human must present a fresh provider login.
+Installation and local operator authority have the usual exemption. The
+approval and its history use the verified principal and the method of that
+request. Writing a task state can cite a decision but cannot grant consent.
+An approval recorded as `provider_session`, `none`, `local_socket` or
+`local_lock` gives `approved_method_not_accepted` in the
+[owner consent assessment](knowledge-current-state-design.md#owner-consent-tiers).
+
+**Write and replay.** One synchronous admitted phase verifies the stored
+author, validates revisions and prepares the complete result. Before the
+declared commit point it checks the public projection and the 256 KiB
+retention bound, including the resolved resources. This also applies when
+the input is small but the stored record is large. The store writes content
+and history in one transaction. A successful fresh write publishes a
+project change. The new mutations return `{ value }`. A replay passes
+through current authorization and projection without another transaction or
+notification. The operations runner owns retention. A legacy
+`knowledge_idempotency` entry cannot deduplicate a request on this surface.
+
+For example, approving a legacy memory returns its entire body. Escaped
+control characters can take that result over the retention limit even
+when the stored text fits the old character limit. In that case the caller
+gets `payload_too_large` / `result_too_large` before the write. No approval
+or history event is stored. The key is available again. An editor can
+replace the body with a smaller one and submit the new revision for
+approval.
+
+**Context time.** On MCP the two reads that stage and release one answer
+share the display time in `generatedAt`. Each phase still checks access,
+session deadlines and content again. A new request gets a new display time.
+The context fingerprint excludes that time.
+
+**Markdown context exports.** A displayed task or memory ID uses UTF-8
+percent encoding for characters that could change the structure of the
+document. Decode it once to recover the stored ID. The same rule covers
+supersession history. Generated links encode parentheses in record IDs
+so that a closing parenthesis cannot end a link early. A memory link
+must identify the record displayed beside it, including in supersession
+history. The JSON export keeps the original IDs. Both the existing
+Knowledge service and the new operations use this export format.
 
 ### Account administration (D3-1a)
 
@@ -3306,7 +3421,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 
 - Store adapters. Two SQLite adapters exist (see
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
-  the `registration` and `project` kinds only. The store exposes their read
+  the `registration`, `project` and `knowledge_record` kinds. The store exposes their read
   ports for the mounted operations. Every other resource kind has
   no resolver and answers `internal`. The SQLite idempotency store (D1b) is
   composed by the controller only. All three mounted mutations declare
@@ -3400,9 +3515,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - Enforcement of the project ID grammar. A project ID in the contract matches
   `^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$` (`src/shared/contracts/operations.ts`),
   and the owner decided on 2026-11-17 that Knowledge project IDs must follow it
-  as part of the breaking release. Nothing enforces it on Knowledge yet: the
-  Knowledge create path and the Hub import still accept any trimmed ID of up
-  to 160 characters. The two read adapters treat such an ID differently.
+  as part of the breaking release. D3-2a enforces this for newly generated
+  project IDs and the exact target of a Hub import, including a resumed
+  batch. Older installations may contain IDs outside this grammar.
+  The two read adapters treat such an ID differently.
   The resolver leaves the project out of its listing. The grants snapshot
   fails harder: `account_grants.project_id` checks length only, so a grant on
   such a project is a valid stored row, and the adapter validates every row
@@ -3412,9 +3528,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   project at all. `upgrade inspect` now names such IDs, active and archived
   alike, in "upgrade needed" and in "current" (see
   [the explicit upgrade](authentication.md#the-explicit-upgrade-unreleased-integration-build));
-  `upgrade apply` neither refuses on them nor changes them. Still missing are
-  prevention in the Knowledge create path and the Hub import, and an approved
-  repair procedure: there is no supported way to rename a project ID. The
+  `upgrade apply` neither refuses on them nor changes them. D3-10 owns
+  enforcement on logical project transfer. Repair still needs approval.
+  There is no supported way to rename a project ID. The
   owner decided on 2026-11-19 that hand migration is due before the release,
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
