@@ -116,6 +116,37 @@ describe("installation draft session", () => {
     expect(store.read()).toBeNull();
   });
 
+  for (const access of ["installation", "open", "account"] as const) {
+    it(`keeps a newer draft of a reopened editor when the closed editor's late save answers (${access})`, () => {
+      const identity = access === "account" ? accountTaskDraft : taskDraft;
+      const saved = { title: "Held", body: "held body", idempotencyKey: "k1", error: null };
+      const newer = { ...saved, body: "newer body" };
+      // The editor stores its draft and sends the save; the person closes it while the answer is held.
+      const closed = openKnowledgeDraftStore(access, identity);
+      closed.write(saved);
+      // The same editor opens again, restores the draft and changes it under the same retry key.
+      const reopened = openKnowledgeDraftStore(access, identity);
+      expect(reopened.read()).toEqual(saved);
+      reopened.write(newer);
+      // The late answer may discard only the draft its save stored.
+      closed.discardSaved(saved);
+      expect(reopened.read()).toEqual(newer);
+      expect(closed.read()).toEqual(newer);
+      // The draft the current editor saved is removed on its own success.
+      reopened.discardSaved(newer);
+      expect(reopened.read()).toBeNull();
+      // A reopened editor that changed nothing still loses the saved draft to the late answer.
+      closed.write(saved);
+      expect(reopened.read()).toEqual(saved);
+      closed.discardSaved(saved);
+      expect(reopened.read()).toBeNull();
+      // A value storage cannot serialize never removes a draft.
+      reopened.write(saved);
+      expect(() => closed.discardSaved({ value: 1n })).not.toThrow();
+      expect(reopened.read()).toEqual(saved);
+    });
+  }
+
   it("ends the session: removes its drafts, keeps unrelated ones and silences open stores", () => {
     storage.setItem(ACCOUNT_KEY, "{}");
     storage.setItem("unrelated", "kept");
@@ -133,6 +164,7 @@ describe("installation draft session", () => {
     // A late write or discard of the old editor neither restores its draft nor starts a scope.
     before.write({ body: "late", idempotencyKey: "k1" });
     before.discard();
+    before.discardSaved({ body: "late", idempotencyKey: "k1" });
     expect(before.read()).toBeNull();
     expect(storage.getItem(SCOPE_KEY)).toBeNull();
     expect(entries()).toEqual([]);
@@ -170,6 +202,7 @@ describe("installation draft session", () => {
     expect(() => store.write({ body: "in memory", idempotencyKey: "k1" })).not.toThrow();
     expect(store.read()).toBeNull();
     expect(() => store.discard()).not.toThrow();
+    expect(() => store.discardSaved({ body: "in memory", idempotencyKey: "k1" })).not.toThrow();
     expect(store.live()).toBe(true);
     const account = openKnowledgeDraftStore("account", accountTaskDraft);
     expect(() => account.write({ body: "in memory" })).not.toThrow();

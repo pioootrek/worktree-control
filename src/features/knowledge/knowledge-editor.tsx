@@ -100,7 +100,8 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
         else if (mode === "from_thread") result = await knowledgeRequest(token, "task_from_thread", { ...task, threadId: record!.id });
         else result = await knowledgeRequest(token, "create_task", task);
       }
-      store.discard(draft.idempotencyKey);
+      // Only the draft this save stored: an editor opened again meanwhile may have changed it under the same key.
+      store.discardSaved(draft);
       if (!current()) return;
       onSaved(mode === "reply" ? record!.id : result.value.task?.id ?? result.value.id, mode === "reply" || mode === "thread" ? "discussions" : "backlog");
     } catch (error) {

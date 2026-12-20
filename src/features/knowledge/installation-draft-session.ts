@@ -124,6 +124,13 @@ export interface KnowledgeDraftStore {
   write(value: unknown): void;
   /** Removes the stored draft; with `retryKey`, only while it still carries that idempotency key. */
   discard(retryKey?: string): void;
+  /**
+   * Removes the stored draft only while it is exactly `saved`, the value the
+   * editor stored when it sent its save. A late answer of a closed editor
+   * may arrive after the same editor was opened again and its draft changed
+   * under the same retry key: that newer draft stays.
+   */
+  discardSaved(saved: unknown): void;
   /** False after the draft session ended: results of requests started before must not reach the dashboard. */
   live(): boolean;
 }
@@ -156,6 +163,14 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
           if (storedRetryKey(stored) !== retryKey) return;
         }
         target.store.removeItem(target.key);
+      } catch { /* The draft stays; its retry key makes a resubmission idempotent. */ }
+    },
+    discardSaved(saved) {
+      const target = resolve(false);
+      if (!target) return;
+      try {
+        // `write` stores `JSON.stringify(value)`, so an unchanged draft is the same string.
+        if (target.store.getItem(target.key) === JSON.stringify(saved)) target.store.removeItem(target.key);
       } catch { /* The draft stays; its retry key makes a resubmission idempotent. */ }
     },
     live,

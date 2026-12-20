@@ -57,7 +57,8 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
       const result = record
         ? await knowledgeRequest<{ value: KnowledgeMemory }>(token, "update_memory", { ...input, memoryId: record.id, expectedRevision: draft.revision })
         : await knowledgeRequest<{ value: KnowledgeMemory }>(token, "create_memory", input);
-      store.discard(draft.key);
+      // Only the draft this save stored: an editor opened again meanwhile may have changed it under the same key.
+      store.discardSaved(draft);
       if (!current()) return;
       onSaved(result.value.id);
     } catch (error) {

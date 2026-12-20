@@ -1928,3 +1928,188 @@ for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
     expect(f.errors).toEqual([]);
   });
 }
+
+// A save keeps its answer pending while the person closes its editor and opens the same editor again (#43).
+// The reopened editor restores the stored draft with the held save's retry key; a change it makes must
+// survive the late answer, whether that answer is a commit or a refusal. The page never repeats the save
+// by itself. Each step waits on an observed request or a rendered state, and the held save is answered in `finally`.
+
+/**
+ * Holds the first `operation` request until `release`. A released success is answered like any completed
+ * write: the fixture retains it under the request's key, so that key with other input is refused as
+ * `idempotency_conflict` and the same input is replayed. `commit` adds the committed record to the model first.
+ */
+function holdCommittedSave(f: Pick<KnowledgeMount, "knowledge">, operation: string, value: Record<string, unknown>, commit: () => void) {
+  let signal!: () => void;
+  const present = new Promise<void>(resolve => { signal = resolve; });
+  type Held = { answer: (outcome: KnowledgeOutcome) => void; request: import("@playwright/test").Request };
+  let held: Held | null = null;
+  let taken = false;
+  f.knowledge.handle((call, request) => {
+    if (call.name !== operation || taken) return undefined;
+    taken = true;
+    return new Promise<KnowledgeOutcome>(answer => { held = { answer, request }; signal(); });
+  });
+  return {
+    present,
+    async release(outcome: LateOutcome) {
+      const entry = held as Held | null;
+      if (!entry) return;
+      held = null;
+      const delivered = entry.request.response().then(response => response?.finished());
+      if (outcome === "success") commit();
+      entry.answer(outcome === "success" ? { result: structuredClone(value) } : knowledgeRefusal.unavailable("not_started"));
+      await delivered;
+    },
+  };
+}
+
+const HELD_TASK = { title: "Held task", body: "Held task body" };
+const NEWER_TASK_BODY = "Newer task body after reopening";
+
+for (const outcome of LATE_OUTCOMES) {
+  test(`a late save ${outcome} of a closed task editor keeps the draft its reopened editor changed`, async ({ page }) => {
+    const f = await mountKnowledge(page);
+    const committed = { id: "late-task", projectId: "knowledge-only", title: HELD_TASK.title, description: HELD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT };
+    const save = holdCommittedSave(f, "create_task", committed, () => { f.records.push({ ...committed }); });
+    const creates = () => f.calls.filter(call => call.name === "create_task");
+    const title = page.getByLabel("Title", { exact: true }), body = page.getByLabel("Body", { exact: true });
+    try {
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await title.fill(HELD_TASK.title);
+      await body.fill(HELD_TASK.body);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await save.present;
+      await expect(page.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+
+      // The person leaves the editor with its save in flight, opens it again and changes the restored draft.
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await expect(title).toHaveValue(HELD_TASK.title);
+      await expect(body).toHaveValue(HELD_TASK.body);
+      await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+      await body.fill(NEWER_TASK_BODY);
+      await closeEditor(page);
+      expect((await traces(page)).stored).toContain(NEWER_TASK_BODY);
+
+      // The closed editor's answer arrives only now; a read the page sends afterwards lands after it.
+      await save.release(outcome);
+      f.records.push({ id: "fresh-read", projectId: "knowledge-only", title: "Fresh read task", description: "Fresh read body", status: "open", priority: "now", revision: 1, createdBy: "owner" });
+      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await expect(page.getByRole("link", { name: "Fresh read task", exact: true })).toBeVisible();
+      await expect(page.getByText("Saved.", { exact: true })).toHaveCount(0);
+      await expect(page.getByText(SAVE_FAILED, { exact: false })).toHaveCount(0);
+      await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toHaveCount(0);
+      expect((await traces(page)).stored).toContain(NEWER_TASK_BODY);
+
+      // The newer draft resumes with the held save's key; nothing was sent again by itself.
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await expect(title).toHaveValue(HELD_TASK.title);
+      await expect(body).toHaveValue(NEWER_TASK_BODY);
+      expect(creates()).toHaveLength(1);
+      const key = creates()[0].idempotencyKey;
+      expect(key).toMatch(EDITOR_KEY);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      if (outcome === "success") {
+        // The committed save holds the key: other input is refused and keeps the draft, the held input is replayed.
+        await expect(page.getByText("This draft was already saved with different content.", { exact: false })).toBeVisible();
+        await expect(body).toHaveValue(NEWER_TASK_BODY);
+        await body.fill(HELD_TASK.body);
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+      }
+      await expect(page.getByRole("heading", { name: HELD_TASK.title, exact: true })).toBeVisible();
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+      expect(creates().map(call => call.idempotencyKey)).toEqual(Array(outcome === "success" ? 3 : 2).fill(key));
+      expect(f.records.filter(record => record.title === HELD_TASK.title)).toHaveLength(1);
+
+      // The current editor's success removed its draft.
+      await page.getByRole("button", { name: "Add task", exact: true }).click();
+      await expect(title).toHaveValue("");
+      await expect(body).toHaveValue("");
+      await closeEditor(page);
+      expect((await traces(page)).stored).not.toContain(NEWER_TASK_BODY);
+    } finally {
+      await save.release(outcome);
+    }
+    expect(f.errors).toEqual([]);
+  });
+}
+
+const HELD_MEMORY = { title: "Held memory", body: "Held memory body" };
+const NEWER_MEMORY_BODY = "Newer memory body after reopening";
+const storedMemory = (id: string, title: string, body: string) => ({
+  id, projectId: "knowledge-only", title, body, category: "decision", tags: [], legacyId: null, sources: [{ kind: "task", id: "k0", revision: 1 }],
+  status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT,
+});
+
+for (const outcome of LATE_OUTCOMES) {
+  test(`a late save ${outcome} of a closed memory editor keeps the draft its reopened editor changed`, async ({ page }) => {
+    const f = await mountMemory(page);
+    type Memory = typeof f.memories[number];
+    const committed = storedMemory("late-memory", HELD_MEMORY.title, HELD_MEMORY.body);
+    const save = holdCommittedSave(f, "create_memory", committed, () => { f.memories.push(structuredClone(committed) as unknown as Memory); });
+    const creates = () => f.calls.filter(call => call.name === "create_memory");
+    const title = page.getByLabel("Title", { exact: true }), body = page.getByLabel("Body", { exact: true });
+    try {
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await title.fill(HELD_MEMORY.title);
+      await body.fill(HELD_MEMORY.body);
+      await page.getByLabel("Source record ID", { exact: true }).fill("k0");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await save.present;
+      await expect(page.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+
+      // The person leaves the editor with its save in flight, opens it again and changes the restored draft.
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(title).toHaveValue(HELD_MEMORY.title);
+      await expect(body).toHaveValue(HELD_MEMORY.body);
+      await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+      await body.fill(NEWER_MEMORY_BODY);
+      await closeEditor(page);
+      expect((await traces(page)).stored).toContain(NEWER_MEMORY_BODY);
+
+      // The closed editor's answer arrives only now; a read the page sends afterwards lands after it.
+      await save.release(outcome);
+      f.memories.push(storedMemory("fresh-memory", "Fresh read memory", "Fresh read memory body") as unknown as Memory);
+      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await expect(page.getByRole("link", { name: "Fresh read memory", exact: true })).toBeVisible();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(page.getByText(SAVE_FAILED, { exact: false })).toHaveCount(0);
+      await expect(page.getByText(OUTCOME_UNKNOWN, { exact: false })).toHaveCount(0);
+      expect((await traces(page)).stored).toContain(NEWER_MEMORY_BODY);
+
+      // The newer draft resumes with the held save's key; nothing was sent again by itself.
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(title).toHaveValue(HELD_MEMORY.title);
+      await expect(body).toHaveValue(NEWER_MEMORY_BODY);
+      expect(creates()).toHaveLength(1);
+      const key = creates()[0].idempotencyKey;
+      expect(key).toMatch(EDITOR_KEY);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      if (outcome === "success") {
+        // The committed save holds the key: other input is refused and keeps the draft, the held input is replayed.
+        await expect(page.getByText("This draft was already saved with different content.", { exact: false })).toBeVisible();
+        await expect(body).toHaveValue(NEWER_MEMORY_BODY);
+        await body.fill(HELD_MEMORY.body);
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+      }
+      await expect(page.getByRole("heading", { name: HELD_MEMORY.title, exact: true })).toBeVisible();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(creates().map(call => call.idempotencyKey)).toEqual(Array(outcome === "success" ? 3 : 2).fill(key));
+      expect(f.memories.filter(memory => memory.title === HELD_MEMORY.title)).toHaveLength(1);
+
+      // The current editor's success removed its draft.
+      await page.getByRole("button", { name: "Add memory", exact: true }).click();
+      await expect(title).toHaveValue("");
+      await expect(body).toHaveValue("");
+      await closeEditor(page);
+      expect((await traces(page)).stored).not.toContain(NEWER_MEMORY_BODY);
+    } finally {
+      await save.release(outcome);
+    }
+    expect(f.errors).toEqual([]);
+  });
+}

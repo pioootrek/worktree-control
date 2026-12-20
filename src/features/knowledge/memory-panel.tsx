@@ -14,6 +14,7 @@ import type { KnowledgePage, KnowledgeInput, KnowledgeOperation } from "@/shared
 import { knowledgeRequest, KnowledgeClientError, KnowledgeWriteOutcomeError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import type { KnowledgeApprovalHint } from "./knowledge-hints";
 import { MemoryEditor, knowledgeRetryKey } from "./memory-editor";
+import { knowledgeDraftIdentity } from "./installation-draft-session";
 import { fieldClass } from "./knowledge-editor";
 import type { KnowledgeTab } from "./use-knowledge";
 import { clearMemorySearch, defaultMemorySearch, memoryResultHref, memoryResultKey, memorySearchScope, readMemorySearch, writeMemorySearch, type MemorySearchState } from "./memory-navigation";
@@ -171,7 +172,7 @@ function MemoryPanelContent({ token, access, principalId, projectId, recordId, w
     <Dialog open={Boolean(editor)} onOpenChange={open => { if (!open) setEditor(null); }}>
       {editor && (editor === "new" || record) && <DialogContent className="sm:max-w-2xl" aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (focusReaderAfterSaveRef.current) { focusReaderAfterSaveRef.current = false; requestAnimationFrame(() => (document.querySelector<HTMLElement>("[data-memory-detail] h3") ?? document.querySelector<HTMLElement>("[data-memory-detail]"))?.focus()); return; } const trigger = editorTriggerRef.current; (trigger?.isConnected && trigger.getClientRects().length ? trigger : readerRef.current?.querySelector<HTMLElement>("h3") ?? document.getElementById("memory-query"))?.focus(); }}>
         <DialogTitle className="sr-only">{t(editor === "new" ? "knowledge.addMemory" : "knowledge.editMemory")}</DialogTitle>
-        <MemoryEditor key={`${projectId}:${editor === "new" ? "new" : recordId}`} token={token} access={access} principalId={principalId} projectId={projectId} record={editor === "edit" ? record! : undefined} onClose={() => setEditor(null)} onConflict={() => setVersion(v => v + 1)} onSaved={id => { focusReaderAfterSaveRef.current = true; setEditor(null); setVersion(v => v + 1); onSelect("memory", id); }} />
+        <MemoryEditor key={knowledgeDraftIdentity({ kind: "memory", principalId, projectId, recordId: editor === "edit" ? record!.id : undefined })} token={token} access={access} principalId={principalId} projectId={projectId} record={editor === "edit" ? record! : undefined} onClose={() => setEditor(null)} onConflict={() => setVersion(v => v + 1)} onSaved={id => { focusReaderAfterSaveRef.current = true; setEditor(null); setVersion(v => v + 1); onSelect("memory", id); }} />
       </DialogContent>}
     </Dialog>
     <div className={`grid min-w-0 flex-1 grid-cols-1 rounded-xl border border-border bg-card/30 lg:min-h-0 lg:overflow-hidden ${recordId && !readerExpanded ? "lg:grid-cols-[minmax(320px,360px)_minmax(0,1fr)]" : ""}`} data-memory-layout>
