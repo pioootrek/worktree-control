@@ -4,12 +4,13 @@ import { runKnowledgeContent, type KnowledgeStore } from "@/server/modules/knowl
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeContextMemory, KnowledgeExport, KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
+import { projectId } from "@/shared/contracts/operations";
 import { OperationError } from "./errors";
 import {
   KNOWLEDGE_CONTEXT_MAX_BYTES, KNOWLEDGE_HISTORY_MAX_BYTES, memoryPublicKeys, projectMemoryResult,
 } from "./knowledge-memory-projection";
 import { knowledgeRecordRef, type KnowledgeRecordRefKind } from "./knowledge-record";
-import type { ResolvedResources } from "./requirements";
+import type { ResolvedResource, ResolvedResources } from "./requirements";
 
 const NOW = "2026-12-20T10:00:00.000Z";
 const P = "project-1";
@@ -21,8 +22,13 @@ const invalid = expect.objectContaining({ category: "internal", reason: "invalid
 // ---------------------------------------------------------------------------
 
 const projectSlot = (id = P) => ({ ref: { kind: "project", id }, projectId: id, version: 1, relation: null });
-const recordSlot = (kind: KnowledgeRecordRefKind, id: string, project = P) =>
-  ({ ref: knowledgeRecordRef(project, kind, id), projectId: project, version: 1, relation: null });
+const recordSlot = (kind: KnowledgeRecordRefKind, id: string, project = P): ResolvedResource =>
+  ({ ref: knowledgeRecordRef(project, kind, id), projectId: projectId(project), version: 1, relation: null });
+/** Exactly the given well-typed slots, frozen and without a prototype, as the runner builds them. */
+function exactly(slots: Readonly<Record<string, ResolvedResource>>): ResolvedResources {
+  const record: Record<string, ResolvedResource> = Object.create(null);
+  return Object.freeze(Object.assign(record, slots));
+}
 const resources = (slots: Record<string, unknown> = {}): ResolvedResources =>
   Object.freeze(Object.assign(Object.create(null) as Record<string, unknown>, { project: projectSlot(), ...slots })) as ResolvedResources;
 const forMemory = (id = "memory-1", extra: Record<string, unknown> = {}) => resources({ record: recordSlot("memory", id), ...extra });
@@ -181,7 +187,7 @@ describe("memory", () => {
     refused("memory", memory("memory-1"), resources());
     refused("memory", memory("memory-1"), forMemory("memory-1", { replacement: recordSlot("memory", "memory-2") }));
     refused("memory", memory("memory-1"), forMemory("memory-1", { other: projectSlot() }));
-    refused("memory", memory("memory-1"), Object.freeze({ record: recordSlot("memory", "memory-1") }) as unknown as ResolvedResources);
+    refused("memory", memory("memory-1"), exactly({ record: recordSlot("memory", "memory-1") }));
     refused("memory", memory("memory-1"), forMemory("memory-1", { project: { ...projectSlot(), ref: { kind: "registration", id: P } } }));
     refused("memory", memory("memory-1"), forMemory("memory-1", { project: { ...projectSlot(), projectId: OTHER } }));
     refused("memory", memory("memory-1"), forMemory("memory-1", { project: projectSlot(" project-1") }));
@@ -471,11 +477,15 @@ describe("task_context", () => {
 describe("check_context_export", () => {
   const value = { current: true, fingerprint: "f".repeat(64), generatedAt: NOW };
 
-  it("releases the check, with or without the named task", () => {
+  it("releases the check of the named task", () => {
     const real = read<typeof value>("check_context_export", { projectId: P, taskId: "task-1", fingerprint: "0".repeat(64) });
     expect(real.current).toBe(false);
     expect(project("check_context_export", real, forTask())).toEqual(real);
-    expect(project("check_context_export", value, resources())).toEqual(value);
+    expect(project("check_context_export", value, forTask())).toEqual(value);
+  });
+
+  it("refuses a check without the resolved task", () => {
+    refused("check_context_export", value, resources());
   });
 
   it("refuses forged fields and a task of another kind or project", () => {
@@ -494,19 +504,18 @@ describe("export_context", () => {
     const value = exported("json");
     expect(JSON.parse(value.content)).toEqual(context());
     expect(project("export_context", value, forTask())).toEqual(value);
-    expect(project("export_context", value, resources())).toEqual(value);
   });
 
   it("releases a Markdown export, inert prose that mentions another project included", () => {
     const value = exported("markdown");
     expect(value.content).toContain("&amp;knowledgeProject=project\\-2");
     expect(project("export_context", value, forTask())).toEqual(value);
-    expect(project("export_context", value, resources())).toEqual(value);
   });
 
-  it("refuses an export of another project or task", () => {
+  it("refuses an export of another project or task, or without the resolved task", () => {
     for (const format of ["json", "markdown"] as const) {
       const value = exported(format);
+      refused("export_context", value, resources());
       refused("export_context", value, forTask("task-2"));
       refused("export_context", { ...value, projectId: OTHER }, forTask());
       refused("export_context", value, resources({ project: projectSlot(OTHER), record: recordSlot("task", "task-1", OTHER) }));
@@ -529,7 +538,7 @@ describe("export_context", () => {
     refused("export_context", withContent(copy => { copy.decisions[0]!.projectId = OTHER; }), forTask());
     refused("export_context", withContent(copy => { copy.evidence[0]!.href = knowledgeSourceHref(OTHER, copy.evidence[0]!.source); }), forTask());
     refused("export_context", withContent(copy => { Object.assign(copy.decisions[0]!, { body: "Full body" }); }), forTask());
-    refused("export_context", withContent(copy => { copy.task.id = "task-2"; }), resources());
+    refused("export_context", withContent(copy => { copy.task.id = "task-2"; }), forTask());
     refused("export_context", withContent(copy => { copy.generatedAt = "2026-12-21T10:00:00.000Z"; }), forTask());
     refused("export_context", withContent(copy => { copy.nextOffset = 5; }), forTask());
     refused("export_context", { ...value, fingerprint: "0".repeat(64) }, forTask());

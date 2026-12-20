@@ -155,7 +155,7 @@ const ensure = (condition: boolean) => { if (!condition) throw fail(); };
 // ---------------------------------------------------------------------------
 
 interface Scope { readonly project: ProjectId; readonly record: string | null; readonly replacement: string | null }
-type Slot = "required" | "optional" | "absent";
+type Slot = "required" | "absent";
 
 const RECORD_SLOTS: Readonly<Record<MemoryOperation, { kind: KnowledgeRecordRefKind; record: Slot; replacement: Slot }>> = Object.freeze(Object.assign(Object.create(null) as Record<MemoryOperation, { kind: KnowledgeRecordRefKind; record: Slot; replacement: Slot }>, {
   memories: { kind: "memory", record: "absent", replacement: "absent" },
@@ -168,9 +168,9 @@ const RECORD_SLOTS: Readonly<Record<MemoryOperation, { kind: KnowledgeRecordRefK
   supersede_memory: { kind: "memory", record: "required", replacement: "required" },
   search: { kind: "memory", record: "absent", replacement: "absent" },
   task_context: { kind: "task", record: "required", replacement: "absent" },
-  // Dispositions 3.8 name only the project for these two; a named task is still checked.
-  check_context_export: { kind: "task", record: "optional", replacement: "absent" },
-  export_context: { kind: "task", record: "optional", replacement: "absent" },
+  // The contract and the operation require the task of both: a missing task slot is refused, never treated as project-wide.
+  check_context_export: { kind: "task", record: "required", replacement: "absent" },
+  export_context: { kind: "task", record: "required", replacement: "absent" },
 }));
 
 /** A plain copy of one resolved slot, or `undefined` when the slot is absent. */
@@ -357,7 +357,8 @@ function projectContext(value: unknown, scope: Scope): void {
   checkTaskContext(value, scope.project, scope.record);
 }
 
-function projectCheck(value: unknown): void {
+function projectCheck(value: unknown, scope: Scope): void {
+  ensure(scope.record !== null);
   check(checkResult, value);
 }
 
@@ -387,7 +388,7 @@ function checkMarkdown(content: string, result: { generatedAt: string; projectId
 
 function projectExport(value: unknown, scope: Scope): void {
   const result = check<{ generatedAt: string; projectId: string; taskId: string; fingerprint: string; format: "json" | "markdown"; content: string; nextOffset: number | null }>(exportResult, value);
-  ensure(result.projectId === scope.project && (scope.record === null || result.taskId === scope.record));
+  ensure(scope.record !== null && result.projectId === scope.project && result.taskId === scope.record);
   ensure(bytes(result) <= KNOWLEDGE_CONTEXT_MAX_BYTES);
   if (result.format === "markdown") { checkMarkdown(result.content, result, scope.project); return; }
   // The JSON export is the context itself, indented by two spaces: parse it, require that exact spelling and project it.

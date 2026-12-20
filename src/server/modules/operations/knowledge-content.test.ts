@@ -191,8 +191,12 @@ function phase(name: KnowledgeContentName, extra: { authority?: CurrentAuthority
   };
 }
 function commitScope(name: KnowledgeContentName, extra: Parameters<typeof phase>[1] = {}): AdmittedCommitScope & { commits: number } {
-  const scope = { ...phase(name, extra), commits: 0, transition: () => { throw new Error("no transitions"); } } as AdmittedCommitScope & { commits: number };
-  scope.commit = () => { scope.commits++; };
+  const scope: AdmittedCommitScope & { commits: number } = {
+    ...phase(name, extra),
+    commits: 0,
+    transition: () => { throw new Error("no transitions"); },
+    commit: () => { scope.commits++; },
+  };
   return scope;
 }
 const request = (name: KnowledgeContentName, overrides: Record<string, unknown> = {}) =>
