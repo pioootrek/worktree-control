@@ -12,6 +12,7 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { IdentityService } from "@/server/modules/identity";
 import { KnowledgeService } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeInput, KnowledgeOperation, KnowledgeMutationResult, KnowledgePage, KnowledgeTask } from "@/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeTaskContext, KnowledgeExport } from "@/shared/contracts/knowledge-memory";
 
@@ -30,7 +31,7 @@ function setup() {
   const actor = agent.actor;
   const changed = vi.fn();
   let next = 0;
-  const service = new KnowledgeService(store, identity, undefined, () => `record-${++next}`, changed);
+  const service = new LegacyKnowledgeContentService(store, identity, undefined, () => `record-${++next}`, changed);
   const call = <T>(operation: KnowledgeOperation, input: Record<string, unknown> = {}, who = actor): T => service.execute({ operation, input: { projectId: project.id, ...input } }, who) as T;
   const task = call<KnowledgeMutationResult<KnowledgeTask>>("create_task", { title: "Task", description: "Deliver one verified change", idempotencyKey: "task" }).value;
   const input = { title: "Decision", body: "Use SQLite", category: "decision" as KnowledgeMemory["category"], tags: ["żółć"], legacyId: "NOTE-42", sources: [{ kind: "task" as const, id: task.id, revision: task.revision }], idempotencyKey: "memory" };

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { userScheduleMutationKey, type UserSchedule, type UserScheduleCommand } from "@/shared/contracts/user-backups";
 import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema } from "./index";
 import { legacyKnowledgeAccess } from "../../infrastructure/sqlite/fixtures/token-mode-identity";
@@ -28,7 +28,7 @@ function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Reco
   const aliceAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"], label: "schedule owner" });
   const bobAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:export"], label: "other user" });
   const alice = aliceAgent.actor, bob = bobAgent.actor;
-  const knowledge = new KnowledgeService(store, identity);
+  const knowledge = new LegacyKnowledgeContentService(store, identity);
   const thread = knowledge.createThread(project.id, { title: "Visible topic", body: "Visible content" }, { idempotencyKey: "thread" }, alice);
   let now = Date.now(), maintenance = false, failExport = false;
   const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "service"), ...serviceOptions }), { source: store, databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", estimateBytes: () => store.backupEstimateBytes(), authorize: () => true, maintenance: () => maintenance, clock: () => now });

@@ -10,7 +10,8 @@ import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeService, exportKnowledgeProject, importKnowledgeProject } from "@/server/modules/knowledge";
+import { exportKnowledgeProject, importKnowledgeProject } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { initializeSchema } from "./migrations";
 import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -148,7 +149,7 @@ describe("provider session history migration 39", () => {
     // The released owner recovers a session (test-only legacy seed of the retired recovery) and writes as it, with its owner-session provenance.
     const store = openStoreAt49(f.path), session = seedLegacyOwnerRecovery(ownedFixtureDatabase(store)), actor = legacyOwnerActor(session);
     const identity = legacyOwnerAuthority(identityFor(store), session);
-    const knowledge = new KnowledgeService(store, identity);
+    const knowledge = new LegacyKnowledgeContentService(store, identity);
     const task = knowledge.createTask("kept", { title: "New", description: "Kept" }, { idempotencyKey: "new" }, actor);
     // The real-provider suite writes this method through the public application; here verify persistence formats.
     store.close();

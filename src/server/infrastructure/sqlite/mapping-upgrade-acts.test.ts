@@ -9,7 +9,7 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
 import { IdentityService, type AuthenticatedPrincipal } from "../../modules/identity";
-import { KnowledgeService } from "../../modules/knowledge";
+import { LegacyKnowledgeContentService } from "../../modules/knowledge/legacy-content-fixture";
 import { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "../../modules/backups";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { SecurityFence, securityFenceRoot } from "./security-fence";
@@ -104,7 +104,7 @@ async function failure(operation: () => Promise<unknown> | unknown) {
 }
 
 interface World {
-  store: SqliteStateStore; owner: AuthenticatedPrincipal; knowledge: KnowledgeService;
+  store: SqliteStateStore; owner: AuthenticatedPrincipal; knowledge: LegacyKnowledgeContentService;
   register(name: string): string;
   project(name: string): string;
   link(project: string, registration: string): void;
@@ -126,7 +126,7 @@ function installation(build?: (world: World) => void): AppPaths {
   try {
     const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner = legacyOwnerActor(seeded);
-    const knowledge = new KnowledgeService(store, legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded), () => PAST);
+    const knowledge = new LegacyKnowledgeContentService(store, legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded), () => PAST);
     const world: World = {
       store, owner, knowledge,
       register: name => store.addProject({ name, repositoryPath: `${SECRET_PATH}/${name}-${ports}`, port: ports++, executable: "node", args: [] }).id,

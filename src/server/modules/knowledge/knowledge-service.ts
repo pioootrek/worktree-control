@@ -1,25 +1,8 @@
-import type { KnowledgeTaskPage } from "@/shared/contracts/knowledge";
-import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, knowledgeRequestLimit, type LegacyKnowledgeRequest, type KnowledgeFilters, type KnowledgeRelationView } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, knowledgeRequestLimit, type LegacyKnowledgeRequest } from "@/shared/contracts/knowledge";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
-import type {
-  KnowledgeMutationContext,
-  KnowledgeMutationResult,
-  KnowledgeHistoryEntry,
-  KnowledgeHistoryOptions,
-  KnowledgePage,
-  KnowledgePageOptions,
-  KnowledgeRelation,
-  KnowledgeRecordKind,
-  KnowledgeReply,
-  KnowledgeRuntimeLinkResult,
-  KnowledgeStore,
-  KnowledgeTask,
-  KnowledgeTaskPriority,
-  KnowledgeTaskStatus,
-  KnowledgeThread,
-} from "./contracts";
+import type { KnowledgeMutationContext, KnowledgeMutationResult, KnowledgeRuntimeLinkResult, KnowledgeStore } from "./contracts";
 
 import { KnowledgeError } from "./knowledge-error";
 export { KnowledgeError } from "./knowledge-error";
@@ -41,12 +24,20 @@ function canonicalHash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
 }
 
+/**
+ * The eight operations left on the legacy `/api/knowledge` routers and `/mcp`
+ * tools (D3-2b): project archive, restore and runtime linking, and the
+ * attachment family. Knowledge content runs through `runKnowledgeContent` on
+ * the operations path; the direct content methods this class carried before
+ * D3-2b are gone. The constructor keeps its positional shape for existing
+ * compositions: `id` is no longer read here.
+ */
 export class KnowledgeService {
   constructor(
-    private readonly store: KnowledgeStore,
-    private readonly identity: Pick<IdentityService, "authorizeKnowledge" | "describeIdentity" | "authorizeKnowledgeRuntimeLink">,
-    private readonly clock: () => string = () => new Date().toISOString(),
-    private readonly id: () => string = randomUUID,
+    protected readonly store: KnowledgeStore,
+    protected readonly identity: Pick<IdentityService, "authorizeKnowledge" | "describeIdentity" | "authorizeKnowledgeRuntimeLink">,
+    protected readonly clock: () => string = () => new Date().toISOString(),
+    protected readonly id: () => string = randomUUID,
     private readonly changed: (projectId: string) => void = () => undefined,
     private readonly attachments?: KnowledgeAttachmentService,
   ) {}
@@ -92,133 +83,9 @@ export class KnowledgeService {
     return this.attachments;
   }
 
-  createTask(projectId: string, input: { title: string; description: string; priority?: KnowledgeTaskPriority }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    const title = this.text(input.title, "Tytuł", 200);
-    const description = this.text(input.description, "Opis", 65536);
-    const priority = input.priority ?? "later";
-    if (!["now", "next", "later"].includes(priority)) throw new KnowledgeError("invalid_request", "Nieprawidłowy priorytet.");
-    const context = this.context("task.create", projectId, { title, description, priority }, options, actor);
-    const replay = this.store.findIdempotentResult<KnowledgeTask>("task.create", context);
-    if (replay) return replay;
-    this.requireActiveProject(projectId);
-    const now = this.clock();
-    return this.notify(projectId, this.store.createTask({ id: this.id(), projectId, title, description, priority, status: "open", revision: 1, createdBy: actor.principalId, createdAt: now, updatedAt: now }, context));
-  }
-
-  private notify<T>(projectId: string, result: KnowledgeMutationResult<T>): KnowledgeMutationResult<T> {
+  protected notify<T>(projectId: string, result: KnowledgeMutationResult<T>): KnowledgeMutationResult<T> {
     if (!result.replayed) this.changed(projectId);
     return result;
-  }
-
-  listThreads(projectId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgePage<KnowledgeThread> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const page = this.page(options);
-    return this.store.listThreads(projectId, page.limit, page.offset, options);
-  }
-
-  thread(projectId: string, threadId: string, actor: AuthenticatedPrincipal): KnowledgeThread {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const thread = this.store.getThread(projectId, threadId);
-    if (!thread) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
-    return thread;
-  }
-
-  listReplies(projectId: string, threadId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & { targetReplyId?: string } = {}) {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    if (!this.store.getThread(projectId, threadId)) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
-    const page = this.page(options);
-    return this.store.listReplies(projectId, threadId, page.limit, page.offset, options.targetReplyId);
-  }
-
-  listTasks(projectId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions & KnowledgeFilters = {}): KnowledgeTaskPage<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const page = this.page(options);
-    return this.store.listTasks(projectId, page.limit, page.offset, options);
-  }
-
-  task(projectId: string, taskId: string, actor: AuthenticatedPrincipal): KnowledgeTask {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const task = this.store.getTask(projectId, taskId);
-    if (!task) throw new KnowledgeError("not_found", "Nie znaleziono zadania.");
-    return task;
-  }
-
-  relations(projectId: string, recordKind: KnowledgeRecordKind, recordId: string, actor: AuthenticatedPrincipal, options: KnowledgePageOptions = {}): KnowledgePage<KnowledgeRelationView> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const page = this.page(options);
-    const relations = this.store.listRelations(projectId, recordKind, recordId, page.limit, page.offset);
-    const endpoints = relations.items.map(relation => relation.sourceKind === recordKind && relation.sourceId === recordId
-      ? { kind: relation.targetKind, id: relation.targetId } : { kind: relation.sourceKind, id: relation.sourceId });
-    const destinations = this.store.relationDestinations(projectId, endpoints);
-    return { ...relations, items: relations.items.map((relation, index) => ({ ...relation, destination: destinations[index] ?? null })) };
-  }
-
-  history(projectId: string, recordKind: KnowledgeHistoryEntry["recordKind"], recordId: string, actor: AuthenticatedPrincipal, options: KnowledgeHistoryOptions = {}): KnowledgePage<KnowledgeHistoryEntry> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read");
-    const page = this.page(options);
-    return this.store.listHistory(projectId, recordKind, recordId, page.limit, page.offset, options.includeComparison === true);
-  }
-
-  createThread(projectId: string, input: { title: string; body: string }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeThread> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    const title = this.text(input.title, "Tytuł", 200);
-    const body = this.text(input.body, "Treść", 65_536);
-    const context = this.context("thread.create", projectId, { title, body }, options, actor);
-    const replay = this.store.findIdempotentResult<KnowledgeThread>("thread.create", context);
-    if (replay) return replay;
-    this.requireActiveProject(projectId);
-    const now = this.clock();
-    const thread: KnowledgeThread = { id: this.id(), projectId, title, body, revision: 1, createdBy: actor.principalId, createdAt: now, updatedAt: now };
-    return this.notify(projectId, this.store.createThread(thread, context));
-  }
-
-  createReply(projectId: string, threadId: string, input: { body: string }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeReply> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    const body = this.text(input.body, "Treść", 65_536);
-    const context = this.context("reply.create", projectId, { threadId, body }, options, actor);
-    const replay = this.store.findIdempotentResult<KnowledgeReply>("reply.create", context);
-    if (replay) return replay;
-    this.requireActiveProject(projectId);
-    if (!this.store.getThread(projectId, threadId)) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
-    const now = this.clock();
-    const reply: KnowledgeReply = { id: this.id(), projectId, threadId, body, revision: 1, createdBy: actor.principalId, createdAt: now, updatedAt: now };
-    return this.notify(projectId, this.store.createReply(reply, context));
-  }
-
-  createTaskFromThread(projectId: string, threadId: string, input: { title: string; description: string; priority?: KnowledgeTaskPriority }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<{ task: KnowledgeTask; relation: KnowledgeRelation }> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    const title = this.text(input.title, "Tytuł", 200);
-    const description = this.text(input.description, "Opis", 65_536);
-    const priority = input.priority ?? "later";
-    if (!["now", "next", "later"].includes(priority)) throw new KnowledgeError("invalid_request", "Nieprawidłowy priorytet.");
-    const context = this.context("task.create_from_thread", projectId, { threadId, title, description, priority }, options, actor);
-    const replay = this.store.findIdempotentResult<{ task: KnowledgeTask; relation: KnowledgeRelation }>("task.create_from_thread", context);
-    if (replay) return replay;
-    this.requireActiveProject(projectId);
-    if (!this.store.getThread(projectId, threadId)) throw new KnowledgeError("not_found", "Nie znaleziono wątku.");
-    const now = this.clock();
-    const task: KnowledgeTask = { id: this.id(), projectId, title, description, priority, status: "open", revision: 1, createdBy: actor.principalId, createdAt: now, updatedAt: now };
-    const relation: KnowledgeRelation = { id: this.id(), projectId, type: "derived_from", sourceKind: "task", sourceId: task.id, targetKind: "thread", targetId: threadId, revision: 1, createdBy: actor.principalId, createdAt: now };
-    return this.notify(projectId, this.store.createTaskFromThread(task, relation, context));
-  }
-
-  updateTask(projectId: string, taskId: string, input: { title: string; description: string; status: KnowledgeTaskStatus; priority: KnowledgeTaskPriority; expectedRevision: number }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeTask> {
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1) throw new KnowledgeError("invalid_request", "Oczekiwana rewizja musi być dodatnia.");
-    const title = this.text(input.title, "Tytuł", 200);
-    const description = this.text(input.description, "Opis", 65_536);
-    if (!["open", "in_progress", "blocked", "done", "archived"].includes(input.status)) throw new KnowledgeError("invalid_request", "Nieprawidłowy stan.");
-    if (!["now", "next", "later"].includes(input.priority)) throw new KnowledgeError("invalid_request", "Nieprawidłowy priorytet.");
-    const payload = { taskId, title, description, status: input.status, priority: input.priority, expectedRevision: input.expectedRevision };
-    const context = this.context("task.update", projectId, payload, options, actor);
-    const replay = this.store.findIdempotentResult<KnowledgeTask>("task.update", context);
-    if (replay) return replay;
-    this.requireActiveProject(projectId);
-    const current = this.store.getTask(projectId, taskId);
-    if (!current) throw new KnowledgeError("not_found", "Nie znaleziono zadania.");
-    const task = { ...current, title, description, status: input.status, priority: input.priority, revision: input.expectedRevision + 1, updatedAt: this.clock() };
-    return this.notify(projectId, this.store.updateTask(task, input.expectedRevision, context));
   }
 
   archiveProject(projectId: string, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeProject> {
@@ -261,31 +128,17 @@ export class KnowledgeService {
     return this.notify(projectId, this.store.setKnowledgeProjectRuntimeLink(link, expectedRevision, context));
   }
 
-  private context(operation: string, projectId: string, payload: unknown, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationContext {
+  protected context(operation: string, projectId: string, payload: unknown, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationContext {
     const key = options.idempotencyKey.trim();
     if (!key || key.length > 200) throw new KnowledgeError("invalid_request", "Klucz idempotencji musi mieć od 1 do 200 znaków.");
     return { actor, projectId, idempotencyKey: key, requestHash: canonicalHash({ operation, projectId, payload }) };
   }
 
-  private requireActiveProject(projectId: string): void {
+  protected requireActiveProject(projectId: string): void {
     if (this.store.getKnowledgeProject(projectId)?.status !== "active") throw new KnowledgeError("invalid_request", "Projekt wiedzy jest zarchiwizowany.");
-  }
-
-  private text(value: string, label: string, maximum: number): string {
-    const normalized = value.trim();
-    if (!normalized || Buffer.byteLength(normalized, "utf8") > maximum) throw new KnowledgeError("invalid_request", `${label} ma nieprawidłową długość.`);
-    return normalized;
   }
 
   private revision(value: number): void {
     if (!Number.isInteger(value) || value < 1) throw new KnowledgeError("invalid_request", "Oczekiwana rewizja musi być dodatnia.");
-  }
-
-  private page(options: KnowledgePageOptions): { limit: number; offset: number } {
-    const limit = options.limit ?? 25;
-    const offset = options.offset ?? 0;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new KnowledgeError("invalid_request", "Limit musi wynosić od 1 do 100.");
-    if (!Number.isInteger(offset) || offset < 0) throw new KnowledgeError("invalid_request", "Offset musi być nieujemny.");
-    return { limit, offset };
   }
 }

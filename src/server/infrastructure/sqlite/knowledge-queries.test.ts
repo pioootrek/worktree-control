@@ -10,7 +10,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, type AuthenticatedPrincipal, type CredentialAuthenticationRecord } from "@/server/modules/identity";
-import { KnowledgeError, KnowledgeService } from "@/server/modules/knowledge";
+import { KnowledgeError } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 
 const NOW = "2026-09-13T20:00:00.000Z";
 /** A synthetic agent credential ID in the shape the `wts_<credential id>_<64 hex>` wire token carries. */
@@ -30,7 +31,7 @@ function setup(ids: string[] = []) {
   let next = 0;
   const providerSessions = { isCurrentProviderSession: () => true };
   const identityUnder = (authority: AuthenticationService) => new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions);
-  const knowledge = (identity: IdentityService) => new KnowledgeService(store, identity, () => NOW, () => ids[next++] ?? `id-${next}`);
+  const knowledge = (identity: IdentityService) => new LegacyKnowledgeContentService(store, identity, () => NOW, () => ids[next++] ?? `id-${next}`);
   const identity = identityUnder(authentication);
   // The agent holds a real wire token whose stored verifier is the one this token-mode identity service expects
   // (the synthetic agent verifier, OPEN-19); the test never picks it. The actor is what that same service returns
@@ -359,7 +360,7 @@ describe("knowledge service SQLite flow", () => {
     // The restarted controller keeps the persisted token mode; the agent presents its token again to the restarted
     // identity service, which refuses the actor retained from the previous process until then.
     const restartedIdentity=new IdentityService(reopened,()=>NOW,undefined,undefined,new AuthenticationService(reopened));
-    const reader=new KnowledgeService(reopened,restartedIdentity,()=>NOW);
+    const reader=new LegacyKnowledgeContentService(reopened,restartedIdentity,()=>NOW);
     expect(()=>reader.relations("project-1","task",task.id,actor)).toThrowError(expect.objectContaining({code:"invalid_credential"}));
     const restarted=restartedIdentity.authenticateBearer(agentToken);
     expect(restarted).toEqual(actor);

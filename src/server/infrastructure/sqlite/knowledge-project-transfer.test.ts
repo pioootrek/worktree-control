@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
-import { assessTaskState, exportKnowledgeProject, importKnowledgeProject, KnowledgeAttachmentService, KnowledgeService, OWNER_CONSENT_METHODS, runKnowledgeContent } from "@/server/modules/knowledge";
+import { assessTaskState, exportKnowledgeProject, importKnowledgeProject, KnowledgeAttachmentService, OWNER_CONSENT_METHODS, runKnowledgeContent } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { taskCurrentStateSchema } from "@/shared/contracts/knowledge-task-state";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
@@ -27,7 +28,7 @@ function fixture(root:string){
   let next=0; const id=()=>ids[next++]!; const store=new SqliteStateStore(join(root,"state.sqlite3")); const accounts=tokenModeIdentity(store,()=>"2026-09-14T10:00:00.000Z",id,()=>"a".repeat(64)),{identity,installation,installationToken:token}=accounts;
   const project=identity.createKnowledgeProject({name:"Portable"},installation);
   const writer=scopedAgent(store,accounts,{id:WRITER,projectId:project.id,permissions:["knowledge:read","knowledge:write","knowledge:export","knowledge:import","attachments:read","attachments:write"]}).actor;
-  const knowledge=new KnowledgeService(store,identity,()=>"2026-09-14T10:00:00.000Z",id); const thread=knowledge.createThread(project.id,{title:"Decision","body":"Keep knowledge separate."},{idempotencyKey:"thread"},writer).value;
+  const knowledge=new LegacyKnowledgeContentService(store,identity,()=>"2026-09-14T10:00:00.000Z",id); const thread=knowledge.createThread(project.id,{title:"Decision","body":"Keep knowledge separate."},{idempotencyKey:"thread"},writer).value;
   knowledge.createReply(project.id,thread.id,{body:"Agreed."},{idempotencyKey:"reply"},writer); const task=knowledge.createTaskFromThread(project.id,thread.id,{title:"Implement","description":"Round trip","priority":"now"},{idempotencyKey:"task"},writer).value.task;
   knowledge.execute({operation:"create_memory",input:{projectId:project.id,idempotencyKey:"memory",title:"Boundary",body:"No runtime state",category:"decision",tags:["k5"],legacyId:null,sources:[{kind:"task",id:task.id,revision:task.revision}]}},writer);
   const attachmentDirectory=join(root,"knowledge-attachments"); new KnowledgeAttachmentService(store,identity,attachmentDirectory,undefined,()=>"2026-09-14T10:00:00.000Z",id).upload(project.id,"task",task.id,{filename:"proof.txt",mediaType:"text/plain",data:Buffer.from("evidence"),idempotencyKey:"attachment"},writer);

@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { scopedAgent, tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledge";
+import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
@@ -51,6 +52,8 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   cleanups.push(() => events.close());
   const attachmentDirectory=join(directory,"attachments"); const attachmentService=new KnowledgeAttachmentService(store,identity,attachmentDirectory,limits);
   const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge,attachmentService);
+  /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
+  const seed = new LegacyKnowledgeContentService(store, identity, undefined, undefined, events.publishKnowledge);
   const git = { list: vi.fn(() => { throw new Error("Knowledge must not scan Git"); }) };
   const processes = new ProcessManager();
   const service = new ControlService(store, git as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, knowledge);
@@ -78,7 +81,7 @@ async function setup(clock?: () => string, limits?: import("@/shared/contracts/k
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
   // Historical agent tokens by the installation actor, on the setup clock (D3-1c removed the identity service's writers).
   const tokens = accounts.agentTokens;
-  return { store, identity, knowledge, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
+  return { store, identity, knowledge, seed, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
 }
 
 /**
@@ -118,11 +121,11 @@ type Fixture = Awaited<ReturnType<typeof setup>>;
 
 /**
  * A task to attach files to. The legacy routes no longer create content
- * (D3-2b), so the fixture writes it through the service's retained direct
- * method as the installation, never through a transport under test.
+ * (D3-2b), so the fixture writes it through the test-only legacy content
+ * fixture as the installation, never through a transport under test.
  */
 function seedTask(f: Fixture, title: string) {
-  return f.knowledge.createTask(f.project.id, { title, description: title }, { idempotencyKey: `seed-${title}` }, f.installation).value;
+  return f.seed.createTask(f.project.id, { title, description: title }, { idempotencyKey: `seed-${title}` }, f.installation).value;
 }
 
 const textUpload = (projectId: string, recordId: string, filename: string, content: string, idempotencyKey: string) =>
@@ -134,7 +137,7 @@ const RETIRED = ["create_thread", "project", "projects", ...knowledgeContentName
 describe("real knowledge HTTP, MCP and CLI", () => {
   it("serves exactly the eight remaining operations and refuses every retired one after authentication with no effect", async () => {
     const f = await setup(), projectId = f.project.id;
-    const thread = f.knowledge.createThread(projectId, { title: "Seed", body: "Seed" }, { idempotencyKey: "seed-thread" }, f.installation).value;
+    const thread = f.seed.createThread(projectId, { title: "Seed", body: "Seed" }, { idempotencyKey: "seed-thread" }, f.installation).value;
     const task = seedTask(f, "Retired");
     expect(RETIRED).toHaveLength(29);
     expect(Object.keys(legacyKnowledgeSchemas)).toHaveLength(8);

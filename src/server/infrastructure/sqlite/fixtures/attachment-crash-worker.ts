@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
 import { AuthenticationService } from "../../../modules/authentication";
 import { IdentityService } from "../../../modules/identity";
-import { KnowledgeAttachmentService, KnowledgeService, executeHubImport, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
+import { KnowledgeAttachmentService, executeHubImport, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
+import { LegacyKnowledgeContentService } from "../../../modules/knowledge/legacy-content-fixture";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
 const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: true }), store = new SqliteStateStore(database, owned);
@@ -14,7 +15,7 @@ const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: tru
 const authentication = new AuthenticationService(store), token = authentication.generateToken("fixture").token;
 const identity = new IdentityService(store, undefined, undefined, undefined, authentication), installation = authentication.authenticateInstallation(token)!;
 const project = identity.createKnowledgeProject({ name: "Original" }, installation);
-const knowledge = new KnowledgeService(store, identity);
+const knowledge = new LegacyKnowledgeContentService(store, identity);
 const task = knowledge.createTask(project.id, { title: "Target", description: "Test", priority: "later" }, { idempotencyKey: "task" }, installation).value;
 const bytes = Buffer.from("process interruption attachment"), sha256 = createHash("sha256").update(bytes).digest("hex");
 const upload = () => new KnowledgeAttachmentService(store, identity, attachments).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);

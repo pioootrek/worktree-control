@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { knowledgeMarkdownId } from "@/shared/contracts/knowledge-markdown";
 import type { KnowledgeExport, KnowledgeMemory, KnowledgeSearchHit, KnowledgeSource, KnowledgeTaskContext } from "@/shared/contracts/knowledge-memory";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import type { KnowledgeMutationContext, KnowledgeReply, KnowledgeStore, KnowledgeTask, KnowledgeThread } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
-import { KnowledgeMemoryService, runMemoryContent } from "./knowledge-memory-service";
+import * as memoryModule from "./knowledge-memory-service";
+
+const { runMemoryContent } = memoryModule;
 
 const NOW = "2026-12-20T10:00:00.000Z";
 const LATER = "2026-12-20T11:00:00.000Z";
@@ -84,9 +85,7 @@ function fixture() {
     commit: vi.fn((candidate: object) => { events.push("commit"); commits.push(structuredClone(candidate)); }),
   };
   const run = (operation: string, input: object) => runMemoryContent(store as unknown as KnowledgeStore, { operation, input } as never, scope as never);
-  const legacy = (changed = vi.fn()) => new KnowledgeMemoryService(store as unknown as KnowledgeStore,
-    { authorizeKnowledge: () => undefined, describeIdentity: () => { throw new Error("unused"); } } as never, () => LATER, () => ids.shift()!, changed);
-  return { store, scope, run, legacy, events, saves, commits, searches, memories, tasks, put };
+  return { store, scope, run, events, saves, commits, searches, memories, tasks, put, hit };
 }
 
 const external: KnowledgeSource = { kind: "external", label: "Doc", url: "https://example.com/doc" };
@@ -279,14 +278,39 @@ describe("runMemoryContent reads", () => {
   ];
 
   it("returns the legacy DTOs with scope.now as generatedAt and never commits", () => {
+    // The legacy memory service (retired in D3-2b) returned these same DTOs from the same reads.
+    const summary = (value: KnowledgeMemory) => { const { body: _body, sources: _sources, ...rest } = value; void _body; void _sources; return rest; };
+    const expected: Record<string, (f: ReturnType<typeof fixture>, input: object) => void> = {
+      memory: (f, input) => expect(f.run("memory", input)).toEqual(memory("memory-1")),
+      memories: (f, input) => expect(f.run("memories", input)).toEqual({ items: [summary(memory("memory-2")), summary(memory("memory-archived", PROJECT, { status: "archived" }))], nextOffset: 3 }),
+      search: (f, input) => {
+        expect(f.run("search", input)).toEqual({ items: [f.hit], nextOffset: null });
+        expect(f.searches).toEqual([[PROJECT, 5, 0, input]]);
+      },
+      task_context: (f, input) => {
+        const context = f.run("task_context", input) as KnowledgeTaskContext;
+        expect(context).toMatchObject({ formatVersion: 1, generatedAt: LATER, projectId: PROJECT, page: { limit: 25, offset: 0 }, scope: "Scope of the task", scopeTruncated: false,
+          proposals: [], openQuestions: [], evidence: [], nextOffset: null,
+          supersessionHistory: { maxDepth: 8, maxItems: 50, maxBytes: 32768, truncated: false, chains: [{ decisionId: "memory-task", predecessors: [], truncated: false }] } });
+        expect(context.task).toEqual((({ description: _description, ...rest }) => { void _description; return rest; })(task("task-1")));
+        expect(context.decisions.map(item => item.id)).toEqual(["memory-task"]);
+        expect(context.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      },
+      export_context: (f, input) => {
+        const exported = f.run("export_context", input) as KnowledgeExport;
+        const context = f.run("task_context", { projectId: PROJECT, taskId: "task-1" }) as KnowledgeTaskContext;
+        const format = (input as { format: "json" | "markdown" }).format;
+        expect(exported).toMatchObject({ formatVersion: 1, generatedAt: LATER, projectId: PROJECT, taskId: "task-1", fingerprint: context.fingerprint, format, nextOffset: null });
+        if (format === "json") expect(exported.content).toBe(JSON.stringify(context, null, 2));
+        else expect(exported.content.split("\n\n").slice(0, 9)).toEqual(["# Task context", "Format: 1", `Generated: ${LATER}`, `Project: ${PROJECT}`,
+          "[Open task](?view=knowledge&knowledgeProject=project-1&knowledgeTab=backlog&record=task-1)", "Page: 0; limit: 25", "Task: task-1 (revision 2)", `Fingerprint: ${context.fingerprint}`, "Next offset: none"]);
+      },
+    };
     for (const [operation, input] of reads) {
       const f = fixture();
-      const actual = f.run(operation, input);
-      const expected = f.legacy().execute({ operation, input } as never, { principalId: "agent-1" } as AuthenticatedPrincipal);
-      expect(actual).toEqual(expected);
+      expected[operation]!(f, input);
       expect(f.scope.commit).not.toHaveBeenCalled();
       expect(f.store.saveMemory).not.toHaveBeenCalled();
-      if (f.searches.length) expect(f.searches[0]).toEqual(f.searches[1]);
     }
     const f = fixture();
     const context = f.run("task_context", { projectId: PROJECT, taskId: "task-1" }) as { generatedAt: string; fingerprint: string; decisions: Array<{ id: string }> };
@@ -296,27 +320,19 @@ describe("runMemoryContent reads", () => {
   });
 });
 
-describe("legacy memory service", () => {
-  it("keeps the legacy idempotency context, notification and replay flag", () => {
-    const f = fixture();
-    const changed = vi.fn();
-    const actor = { principalId: "agent-1", principalKind: "agent", credentialId: "credential-1", authenticationMethod: "agent_token" } as AuthenticatedPrincipal;
-    const result = f.legacy(changed).execute({ operation: "create_memory", input: { ...created, tags: [...created.tags], sources: [...created.sources], idempotencyKey: "key-1" } }, actor);
-    expect(result).toEqual({ value: expect.objectContaining({ id: "memory-new", createdBy: "agent-1", createdAt: LATER, tags: ["a", "b"] }), replayed: false });
-    expect(f.store.findIdempotentResult).toHaveBeenCalledTimes(1);
-    expect(f.saves[0]!.context).toEqual({ actor, projectId: PROJECT, idempotencyKey: "key-1", requestHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
-    expect(changed).toHaveBeenCalledWith(PROJECT);
-    expect(f.scope.commit).not.toHaveBeenCalled();
+describe("retired legacy memory service (D3-2b)", () => {
+  it("leaves only the operations entry point in the module", () => {
+    expect(memoryModule).not.toHaveProperty("KnowledgeMemoryService");
+    expect(Object.keys(memoryModule).filter(name => name !== "runMemoryContent")).toEqual([]);
+    expect(typeof memoryModule.runMemoryContent).toBe("function");
   });
 
-  it("builds the same candidate as the operations path for the same input and actor", () => {
-    const viaOperations = fixture();
-    viaOperations.scope.actor = { principalId: "agent-1", authenticationMethod: "agent_token" };
-    const operations = (viaOperations.run("approve_memory", change("memory-1")) as { value: KnowledgeMemory }).value;
-    const viaLegacy = fixture();
-    const legacy = viaLegacy.legacy().execute({ operation: "approve_memory", input: { ...change("memory-1"), idempotencyKey: "key-1" } },
-      { principalId: "agent-1", principalKind: "agent", credentialId: "c", authenticationMethod: "agent_token" } as AuthenticatedPrincipal) as { value: KnowledgeMemory };
-    expect(operations).toEqual(legacy.value);
+  it("builds an approval from the trusted actor alone, as the legacy service did for the same input and actor", () => {
+    const f = fixture();
+    f.scope.actor = { principalId: "agent-1", authenticationMethod: "agent_token" };
+    const value = (f.run("approve_memory", change("memory-1")) as { value: KnowledgeMemory }).value;
+    expect(value).toEqual({ ...memory("memory-1"), revision: 2, updatedAt: LATER, approval: { revision: 2, principalId: "agent-1", approvedAt: LATER } });
+    expect(f.saves).toEqual([{ memory: value, expectedRevision: 1, operation: "approve_memory", context: { via: "operations", projectId: PROJECT, actor: f.scope.actor } }]);
   });
 });
 
@@ -417,7 +433,5 @@ describe("Markdown export of imported record IDs", () => {
     const exported = f.run("export_context", { ...input, format: "markdown" }) as KnowledgeExport;
     expect(exported).toMatchObject({ taskId: TASK, fingerprint: context.fingerprint, generatedAt: LATER });
     expect(f.run("check_context_export", { ...input, fingerprint: exported.fingerprint })).toEqual({ current: true, fingerprint: context.fingerprint, generatedAt: LATER });
-    // Both paths produce the same export.
-    expect(exported).toEqual(f.legacy().execute({ operation: "export_context", input: { ...input, format: "markdown" } } as never, { principalId: "agent-1" } as AuthenticatedPrincipal));
   });
 });

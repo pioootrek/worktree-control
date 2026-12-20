@@ -47,6 +47,15 @@ describe("legacy Knowledge allowlist (D3-2b)", () => {
     for (const value of [undefined, null, 1, true, ["attachments"], { operation: "attachments" }, Symbol("attachments")]) expect(isLegacyKnowledgeOperation(value)).toBe(false);
   });
 
+  it("keeps no direct content method beside the eight operations", () => {
+    // Content runs through `runKnowledgeContent`; seeding suites use the test-only `LegacyKnowledgeContentService`.
+    expect(Object.getOwnPropertyNames(KnowledgeService.prototype).sort()).toEqual(["archiveProject", "constructor", "context", "dispatch", "execute", "notify",
+      "requireActiveProject", "requireAttachments", "restoreProject", "revision", "setProjectStatus", "setRuntimeLink"]);
+    for (const name of ["createTask", "listThreads", "thread", "listReplies", "listTasks", "task", "relations", "history", "createThread", "createReply", "createTaskFromThread", "updateTask"]) {
+      expect(name in KnowledgeService.prototype, name).toBe(false);
+    }
+  });
+
   it("refuses every retired or unknown operation before limits, parsing, authorization and storage", () => {
     const service = new KnowledgeService(untouchable<KnowledgeStore>("store"), untouchable("identity"),
       () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, () => { throw new Error("changed touched"); },

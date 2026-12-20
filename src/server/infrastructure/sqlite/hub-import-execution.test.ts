@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { calculateHubImportPlanHash, executeHubImport, exportKnowledgeProject, importKnowledgeProject, KnowledgeService, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { KnowledgeQueries, replyReadSql } from "./knowledge-queries";
@@ -47,7 +48,7 @@ describe("legacyId search provenance", () => {
 
   it("finds exact imported task/thread IDs without borrowing titles, text or native relations", () => {
     const f = fixture(), { taskId, threadId } = importTask(f);
-    const service = new KnowledgeService(f.store, f.identity);
+    const service = new LegacyKnowledgeContentService(f.store, f.identity);
     const native = service.createThread("legacy", { title: "Imported discussion: A", body: `Historical comments imported from ${sourcePath}` }, { idempotencyKey: "native-thread" }, f.installation).value;
     const nativeTask = service.createTaskFromThread("legacy", threadId, { title: "A", description: "Storage decision A" }, { idempotencyKey: "native-task" }, f.installation).value.task;
     const db = ownedFixtureDatabase(f.store);

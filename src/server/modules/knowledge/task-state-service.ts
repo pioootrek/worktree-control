@@ -1,6 +1,3 @@
-import { createHash } from "node:crypto";
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
-import type { KnowledgeInput } from "@/shared/contracts/knowledge";
 import { knowledgeContentSchemas, type KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import {
   taskCurrentStateSchema, TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES,
@@ -8,15 +5,9 @@ import {
 } from "@/shared/contracts/knowledge-task-state";
 import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
 import { nextRevision, type KnowledgeContentScope } from "./content-scope";
-import type { KnowledgeMutationContext, KnowledgeMutationResult, KnowledgeOperationsMutationContext, KnowledgeStore, KnowledgeTask } from "./contracts";
+import type { KnowledgeOperationsMutationContext, KnowledgeStore, KnowledgeTask } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
 import { assessTaskState, taskStateSources } from "./task-state-assessment";
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  return JSON.stringify(value);
-}
 
 type TaskStateWriter = TaskCurrentState["writtenBy"];
 interface TaskStateWriteInput { projectId: string; taskId: string; expectedRevision: number; status?: KnowledgeTask["status"]; state: TaskStateInput }
@@ -192,34 +183,4 @@ export function runTaskStateContent(store: KnowledgeStore, request: TaskStateCon
   const context: KnowledgeOperationsMutationContext = { via: "operations", actor, projectId: input.projectId };
   const result = store.updateTaskState(task, state, input.expectedRevision, context);
   return { value: result.value };
-}
-
-/** Current task state: explicit writes, deterministic read-time assessment, no generated text. */
-export class KnowledgeTaskStateService {
-  constructor(
-    private readonly store: KnowledgeStore,
-    private readonly identity: Pick<IdentityService, "authorizeKnowledge">,
-    private readonly clock: () => string,
-    private readonly changed: (projectId: string) => void,
-  ) {}
-
-  read(input: KnowledgeInput<"task_state">, actor: AuthenticatedPrincipal): KnowledgeTaskStateView {
-    this.identity.authorizeKnowledge(actor, input.projectId, "knowledge:read");
-    return readTaskStateView(this.store, input.projectId, input.taskId);
-  }
-
-  update(input: KnowledgeInput<"update_task_state">, actor: AuthenticatedPrincipal): KnowledgeMutationResult<{ task: KnowledgeTask; state: TaskCurrentState }> {
-    const { projectId, taskId, expectedRevision } = input;
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
-    // Responses contain retained record content, as with other mutations.
-    this.identity.authorizeKnowledge(actor, projectId, "knowledge:read", { allowArchived: true });
-    const context: KnowledgeMutationContext = { actor, projectId, idempotencyKey: input.idempotencyKey,
-      requestHash: createHash("sha256").update(canonical({ operation: "task.update_state", projectId, taskId, expectedRevision, status: input.status ?? null, state: input.state })).digest("hex") };
-    const replay = this.store.findIdempotentResult<{ task: KnowledgeTask; state: TaskCurrentState }>("task.update_state", context);
-    if (replay) return replay;
-    const { task, state } = prepareTaskStateWrite(this.store, input, this.clock, { principalId: actor.principalId, authenticationMethod: actor.authenticationMethod });
-    const result = this.store.updateTaskState(task, state, expectedRevision, context);
-    if (!result.replayed) this.changed(projectId);
-    return result;
-  }
 }
