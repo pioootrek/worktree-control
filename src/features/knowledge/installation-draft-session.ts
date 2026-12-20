@@ -8,11 +8,18 @@ import type { KnowledgeAccess } from "./knowledge-client";
  * tab's session storage: it contains no credential and nothing derived from
  * one, survives a reload of the same session, and ends only when the
  * dashboard calls `endInstallationDraftSession`. Account mode keeps its
- * account-principal keys and never creates installation storage.
+ * drafts under the account principal and never creates installation storage.
  */
 
 const SCOPE_KEY = "knowledge:installation-draft-scope:v1";
 const ENTRY_PREFIX = "knowledge:installation-draft:v1:";
+/**
+ * Account drafts keyed by `knowledgeDraftIdentity`. The earlier account keys
+ * (`knowledge:draft:` and `knowledge:memory-draft:v1:`) joined raw values with
+ * `:`, so one key could belong to several editors: they are never read here
+ * and never removed.
+ */
+const ACCOUNT_PREFIX = "knowledge:account-draft:v1:";
 const SCOPE_PATTERN = /^[0-9a-f]{32}$/;
 
 /** Ends with each session; a store opened before the end can no longer read, write or report success. */
@@ -71,6 +78,45 @@ export function endInstallationDraftSession(): void {
   purgeEntries(store);
 }
 
+/**
+ * The editor a draft belongs to. A memory editor has no mode; a task, thread
+ * or reply editor names its mode. `recordId` is absent when the editor creates
+ * a record.
+ */
+export type KnowledgeDraftTarget = { principalId: string; projectId: string; recordId?: string }
+  & ({ kind: "memory" } | { kind: "record"; mode: string });
+
+/** A collision-free editor identity: built only by `knowledgeDraftIdentity`. */
+export type KnowledgeDraftIdentity = string & { readonly __brand: "KnowledgeDraftIdentity" };
+
+/**
+ * The record segment. `encodeURIComponent` escapes `@`, so the two reserved
+ * forms below never equal an encoded identifier. An absent record and a record
+ * whose identifier is literally `new` both had the segment `new` in earlier
+ * keys; each now has a reserved form of its own, so neither adopts a draft of
+ * the other. Every other identifier keeps its earlier encoded segment.
+ */
+const ABSENT_RECORD = "@none";
+const LITERAL_NEW_RECORD = "@new";
+function recordSegment(recordId: string | undefined): string {
+  if (recordId === undefined) return ABSENT_RECORD;
+  return recordId === "new" ? LITERAL_NEW_RECORD : encodeURIComponent(recordId);
+}
+
+/**
+ * The identity of one editor's draft: its editor key and, under a prefix
+ * of the access mode, its storage key. Every value is percent-encoded and
+ * the kind fixes the number of segments, so distinct targets never share an
+ * identity, whatever `:` or `%` their values contain. Installation entries
+ * whose earlier key named a record other than `new` keep that key.
+ */
+export function knowledgeDraftIdentity(target: KnowledgeDraftTarget): KnowledgeDraftIdentity {
+  const fields = target.kind === "memory"
+    ? ["memory", target.principalId, target.projectId]
+    : ["record", target.principalId, target.projectId, target.mode];
+  return [...fields.map(field => encodeURIComponent(field)), recordSegment(target.recordId)].join(":") as KnowledgeDraftIdentity;
+}
+
 /** One editor's draft slot. Every method fails safely when session storage is unavailable. */
 export interface KnowledgeDraftStore {
   /** The stored draft, parsed but not validated, or null. */
@@ -117,24 +163,24 @@ function slot(resolve: (create: boolean) => { store: Storage; key: string } | nu
 }
 
 /**
- * The draft slot of one Knowledge editor. Account access uses `accountKey`
- * unchanged. Every other access uses the current installation draft session,
- * keyed by the access mode and `parts`; the session scope is created on the
- * first write only, and a store never adopts a scope other than the first one
- * it used.
+ * The draft slot of one Knowledge editor. Account access stores under the
+ * account prefix and `identity`. Every other access uses the current
+ * installation draft session, keyed by the access mode and `identity`; the
+ * session scope is created on the first write only, and a store never adopts a
+ * scope other than the first one it used.
  */
-export function openKnowledgeDraftStore(access: KnowledgeAccess, accountKey: string, parts: readonly string[]): KnowledgeDraftStore {
+export function openKnowledgeDraftStore(access: KnowledgeAccess, identity: KnowledgeDraftIdentity): KnowledgeDraftStore {
   if (access === "account") {
     return slot(() => {
       const store = storage();
-      return store ? { store, key: accountKey } : null;
+      return store ? { store, key: `${ACCOUNT_PREFIX}${identity}` } : null;
     }, () => true);
   }
   const opened = epoch;
   let pinned: string | null = null;
   let ended = false;
   const live = () => !ended && opened === epoch;
-  const suffix = [access, ...parts].map(part => encodeURIComponent(part)).join(":");
+  const suffix = `${encodeURIComponent(access)}:${identity}`;
   return slot(create => {
     if (!live()) return null;
     const store = storage();

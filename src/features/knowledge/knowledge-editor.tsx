@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFailure, KnowledgeTask, KnowledgeTaskPriority, KnowledgeTaskStatus, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { KnowledgeClientError, KnowledgeWriteOutcomeError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
-import { openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
+import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
 
 function retryKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -53,15 +53,15 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
 }) {
   const { t } = useI18n();
   const id = useId();
-  const storageKey = `knowledge:draft:${principalId}:${projectId}:${mode}:${record?.id ?? "new"}`;
+  const identity = knowledgeDraftIdentity({ kind: "record", principalId, projectId, mode, recordId: record?.id });
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const storeRef = useRef<KnowledgeDraftStore | null>(null);
   const mountedRef = useRef(false);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => {
-    // Installation drafts belong to one dashboard session; account drafts keep their principal key.
-    const store = openKnowledgeDraftStore(access, storageKey, ["record", principalId, projectId, mode, record?.id ?? "new"]);
+    // Installation drafts belong to one dashboard session; account drafts stay under the account principal.
+    const store = openKnowledgeDraftStore(access, identity);
     storeRef.current = store;
     const timer = setTimeout(() => {
       const initial: Draft = { title: record?.title ?? "", body: record ? ("description" in record ? record.description : mode === "from_thread" ? record.body : "") : "", priority: record && "priority" in record ? record.priority : "later", status: record && "status" in record ? record.status : "open", expectedRevision: record?.revision ?? 1, idempotencyKey: retryKey(), error: null };
@@ -74,7 +74,7 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
     return () => clearTimeout(timer);
     // Only a different editor identity initializes the draft. Live records do not replace local edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [access, storageKey]);
+  }, [access, identity]);
 
   const persist = (value: Draft) => {
     setDraft(value);

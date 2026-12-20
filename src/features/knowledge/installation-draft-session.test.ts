@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { endInstallationDraftSession, openKnowledgeDraftStore } from "./installation-draft-session";
+import { endInstallationDraftSession, knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftTarget } from "./installation-draft-session";
 
 const SCOPE_KEY = "knowledge:installation-draft-scope:v1";
 const ENTRY_PREFIX = "knowledge:installation-draft:v1:";
-const ACCOUNT_KEY = "knowledge:draft:account-1:p:task:new";
+const ACCOUNT_PREFIX = "knowledge:account-draft:v1:";
+/** Keys the editors wrote before the identity builder: raw values joined with `:`. */
+const LEGACY_ACCOUNT_TASK_KEY = "knowledge:draft:account-1:p:task:new";
+const LEGACY_ACCOUNT_MEMORY_KEY = "knowledge:memory-draft:v1:account-1:p:new";
 const LEGACY_INSTALLATION_KEY = "knowledge:draft:installation:p:task:new";
-const parts = ["record", "installation", "p", "task", "new"] as const;
+const taskDraft = knowledgeDraftIdentity({ kind: "record", principalId: "installation", projectId: "p", mode: "task" });
+const accountTaskDraft = knowledgeDraftIdentity({ kind: "record", principalId: "account-1", projectId: "p", mode: "task" });
+const ACCOUNT_KEY = `${ACCOUNT_PREFIX}${accountTaskDraft}`;
 
 // Structural stand-in for the browser Storage, stubbed onto globalThis.
 class MemoryStorage {
@@ -38,70 +43,72 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("installation draft session", () => {
   it("creates an opaque scope lazily, on the first write only", () => {
-    const store = openKnowledgeDraftStore("installation", ACCOUNT_KEY, parts);
+    const store = openKnowledgeDraftStore("installation", taskDraft);
     expect(store.read()).toBeNull();
     expect(storage.getItem(SCOPE_KEY)).toBeNull();
     store.write({ body: "draft", idempotencyKey: "k1" });
     const scope = storage.getItem(SCOPE_KEY);
     expect(scope).toMatch(/^[0-9a-f]{32}$/);
-    expect(entries()).toEqual([`${ENTRY_PREFIX}${scope}:installation:record:installation:p:task:new`]);
+    expect(entries()).toEqual([`${ENTRY_PREFIX}${scope}:installation:record:installation:p:task:@none`]);
     expect(storage.getItem(ACCOUNT_KEY)).toBeNull();
   });
 
   it("separates access modes and never adopts an unscoped installation draft", () => {
     storage.setItem(LEGACY_INSTALLATION_KEY, JSON.stringify({ body: "before tracking", idempotencyKey: "old" }));
-    const installation = openKnowledgeDraftStore("installation", LEGACY_INSTALLATION_KEY, parts);
+    const installation = openKnowledgeDraftStore("installation", taskDraft);
     expect(installation.read()).toBeNull();
     installation.write({ body: "token draft", idempotencyKey: "k1" });
-    expect(openKnowledgeDraftStore("open", LEGACY_INSTALLATION_KEY, parts).read()).toBeNull();
-    expect(openKnowledgeDraftStore("installation", LEGACY_INSTALLATION_KEY, ["record", "installation", "p", "task", "other"]).read()).toBeNull();
-    expect(openKnowledgeDraftStore("installation", LEGACY_INSTALLATION_KEY, parts).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
+    expect(openKnowledgeDraftStore("open", taskDraft).read()).toBeNull();
+    expect(openKnowledgeDraftStore("installation", knowledgeDraftIdentity({ kind: "record", principalId: "installation", projectId: "p", mode: "task", recordId: "other" })).read()).toBeNull();
+    expect(openKnowledgeDraftStore("installation", taskDraft).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
     expect(JSON.parse(storage.getItem(LEGACY_INSTALLATION_KEY)!)).toEqual({ body: "before tracking", idempotencyKey: "old" });
   });
 
   it("never reads a draft of the retired scoped access, even inside the current session", () => {
-    const installation = openKnowledgeDraftStore("installation", "", parts);
+    const installation = openKnowledgeDraftStore("installation", taskDraft);
     installation.write({ body: "token draft", idempotencyKey: "k1" });
     const scope = storage.getItem(SCOPE_KEY);
     // Negative control: the entry the removed separate Knowledge credential would have written in this scope.
-    const scopedKey = `${ENTRY_PREFIX}${scope}:scoped:${parts.join(":")}`;
+    const scopedKey = `${ENTRY_PREFIX}${scope}:scoped:${taskDraft}`;
     storage.setItem(scopedKey, JSON.stringify({ body: "separate credential draft", idempotencyKey: "s1" }));
     expect(storage.getItem(scopedKey)).not.toBeNull();
-    expect(openKnowledgeDraftStore("installation", "", parts).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
-    expect(openKnowledgeDraftStore("open", "", parts).read()).toBeNull();
-    expect(openKnowledgeDraftStore("account", "knowledge:draft:account-1:p:task:new", parts).read()).toBeNull();
+    expect(openKnowledgeDraftStore("installation", taskDraft).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
+    expect(openKnowledgeDraftStore("open", taskDraft).read()).toBeNull();
+    expect(openKnowledgeDraftStore("account", taskDraft).read()).toBeNull();
     endInstallationDraftSession();
     expect(storage.getItem(scopedKey)).toBeNull();
     expect(entries()).toEqual([]);
   });
 
-  it("keeps account drafts on their principal key and adds no installation storage", () => {
-    const store = openKnowledgeDraftStore("account", ACCOUNT_KEY, parts);
+  it("keeps account drafts under the account principal and adds no installation storage", () => {
+    const store = openKnowledgeDraftStore("account", accountTaskDraft);
     store.write({ body: "account draft", idempotencyKey: "a1" });
     expect(JSON.parse(storage.getItem(ACCOUNT_KEY)!)).toEqual({ body: "account draft", idempotencyKey: "a1" });
     expect(storage.getItem(SCOPE_KEY)).toBeNull();
     expect(entries()).toEqual([]);
-    expect(openKnowledgeDraftStore("installation", ACCOUNT_KEY, parts).read()).toBeNull();
+    expect(openKnowledgeDraftStore("installation", accountTaskDraft).read()).toBeNull();
     endInstallationDraftSession();
     expect(store.live()).toBe(true);
-    expect(openKnowledgeDraftStore("account", ACCOUNT_KEY, parts).read()).toEqual({ body: "account draft", idempotencyKey: "a1" });
+    expect(openKnowledgeDraftStore("account", accountTaskDraft).read()).toEqual({ body: "account draft", idempotencyKey: "a1" });
   });
 
   it("recovers a draft after a reload of the same session, with its retry key", async () => {
-    openKnowledgeDraftStore("open", "", parts).write({ body: "unsent", idempotencyKey: "retry-1", error: { code: "network_error" } });
+    openKnowledgeDraftStore("open", taskDraft).write({ body: "unsent", idempotencyKey: "retry-1", error: { code: "network_error" } });
     vi.resetModules();
     const reloaded = await import("./installation-draft-session");
-    const store = reloaded.openKnowledgeDraftStore("open", "", parts);
+    const identity = reloaded.knowledgeDraftIdentity({ kind: "record", principalId: "installation", projectId: "p", mode: "task" });
+    expect(identity).toBe(taskDraft);
+    const store = reloaded.openKnowledgeDraftStore("open", identity);
     expect(store.live()).toBe(true);
     expect(store.read()).toEqual({ body: "unsent", idempotencyKey: "retry-1", error: { code: "network_error" } });
   });
 
   it("discards a saved draft only while it still carries the saved retry key", () => {
-    const store = openKnowledgeDraftStore("installation", "", parts);
+    const store = openKnowledgeDraftStore("installation", taskDraft);
     store.write({ body: "newer", idempotencyKey: "k2" });
     store.discard("k1");
     expect(store.read()).toEqual({ body: "newer", idempotencyKey: "k2" });
-    const memory = openKnowledgeDraftStore("installation", "", ["memory", "installation", "p", "new"]);
+    const memory = openKnowledgeDraftStore("installation", knowledgeDraftIdentity({ kind: "memory", principalId: "installation", projectId: "p" }));
     memory.write({ body: "memory", key: "m1" });
     memory.discard("m1");
     expect(memory.read()).toBeNull();
@@ -112,7 +119,7 @@ describe("installation draft session", () => {
   it("ends the session: removes its drafts, keeps unrelated ones and silences open stores", () => {
     storage.setItem(ACCOUNT_KEY, "{}");
     storage.setItem("unrelated", "kept");
-    const before = openKnowledgeDraftStore("installation", "", parts);
+    const before = openKnowledgeDraftStore("installation", taskDraft);
     before.write({ body: "secret plan", idempotencyKey: "k1" });
     const oldScope = storage.getItem(SCOPE_KEY);
 
@@ -130,7 +137,7 @@ describe("installation draft session", () => {
     expect(storage.getItem(SCOPE_KEY)).toBeNull();
     expect(entries()).toEqual([]);
 
-    const after = openKnowledgeDraftStore("installation", "", parts);
+    const after = openKnowledgeDraftStore("installation", taskDraft);
     expect(after.live()).toBe(true);
     expect(after.read()).toBeNull();
     after.write({ body: "new session", idempotencyKey: "k2" });
@@ -139,7 +146,7 @@ describe("installation draft session", () => {
   });
 
   it("does not adopt a scope that replaced the one a store already used", () => {
-    const store = openKnowledgeDraftStore("installation", "", parts);
+    const store = openKnowledgeDraftStore("installation", taskDraft);
     store.write({ body: "first", idempotencyKey: "k1" });
     storage.setItem(SCOPE_KEY, "f".repeat(32));
     expect(store.read()).toBeNull();
@@ -147,24 +154,24 @@ describe("installation draft session", () => {
   });
 
   it("discards entries of an ended scope whose cleanup was refused when a new scope starts", () => {
-    storage.setItem(`${ENTRY_PREFIX}${"a".repeat(32)}:installation:record:installation:p:task:new`, "{\"body\":\"orphan\"}");
-    storage.setItem("knowledge:draft:account-1:p:task:new", "{}");
-    const store = openKnowledgeDraftStore("installation", "", parts);
+    storage.setItem(`${ENTRY_PREFIX}${"a".repeat(32)}:installation:${taskDraft}`, "{\"body\":\"orphan\"}");
+    storage.setItem(ACCOUNT_KEY, "{}");
+    const store = openKnowledgeDraftStore("installation", taskDraft);
     expect(store.read()).toBeNull();
     store.write({ body: "fresh", idempotencyKey: "k1" });
     expect(entries()).toHaveLength(1);
     expect(store.read()).toEqual({ body: "fresh", idempotencyKey: "k1" });
-    expect(storage.getItem("knowledge:draft:account-1:p:task:new")).toBe("{}");
+    expect(storage.getItem(ACCOUNT_KEY)).toBe("{}");
   });
 
   it("fails safely when the browser refuses session storage", () => {
     vi.stubGlobal("sessionStorage", new RefusingStorage());
-    const store = openKnowledgeDraftStore("installation", "", parts);
+    const store = openKnowledgeDraftStore("installation", taskDraft);
     expect(() => store.write({ body: "in memory", idempotencyKey: "k1" })).not.toThrow();
     expect(store.read()).toBeNull();
     expect(() => store.discard()).not.toThrow();
     expect(store.live()).toBe(true);
-    const account = openKnowledgeDraftStore("account", ACCOUNT_KEY, parts);
+    const account = openKnowledgeDraftStore("account", accountTaskDraft);
     expect(() => account.write({ body: "in memory" })).not.toThrow();
     expect(account.read()).toBeNull();
     expect(() => endInstallationDraftSession()).not.toThrow();
@@ -175,7 +182,7 @@ describe("installation draft session", () => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
     Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get() { throw new DOMException("denied", "SecurityError"); } });
     try {
-      const store = openKnowledgeDraftStore("open", "", parts);
+      const store = openKnowledgeDraftStore("open", taskDraft);
       expect(() => store.write({ body: "in memory" })).not.toThrow();
       expect(store.read()).toBeNull();
       expect(() => endInstallationDraftSession()).not.toThrow();
@@ -184,5 +191,98 @@ describe("installation draft session", () => {
       if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor);
       else delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
     }
+  });
+});
+
+describe("knowledge draft identity", () => {
+  const memory = (principalId: string, projectId: string, recordId?: string): KnowledgeDraftTarget => ({ kind: "memory", principalId, projectId, ...(recordId === undefined ? {} : { recordId }) });
+  const record = (principalId: string, projectId: string, mode: string, recordId?: string): KnowledgeDraftTarget => ({ kind: "record", principalId, projectId, mode, ...(recordId === undefined ? {} : { recordId }) });
+
+  it("encodes every field and gives an absent record and a literal `new` reserved forms", () => {
+    // Both of these were `knowledge:memory-draft:v1:ada:a:b:new` before.
+    expect(knowledgeDraftIdentity(memory("ada", "a:b"))).toBe("memory:ada:a%3Ab:@none");
+    expect(knowledgeDraftIdentity(memory("ada", "a", "b:new"))).toBe("memory:ada:a:b%3Anew");
+    expect(knowledgeDraftIdentity(memory("ada", "a", "new"))).toBe("memory:ada:a:@new");
+    expect(knowledgeDraftIdentity(memory("ada", "a", "@none"))).toBe("memory:ada:a:%40none");
+    expect(knowledgeDraftIdentity(memory("ada", "a", "@new"))).toBe("memory:ada:a:%40new");
+    expect(knowledgeDraftIdentity(memory("ada", "a", ":"))).toBe("memory:ada:a:%3A");
+    expect(knowledgeDraftIdentity(memory("ada", "a", "%3A"))).toBe("memory:ada:a:%253A");
+    // Both of these were `knowledge:draft:a:b:c:task:new` before.
+    expect(knowledgeDraftIdentity(record("a:b", "c", "task"))).toBe("record:a%3Ab:c:task:@none");
+    expect(knowledgeDraftIdentity(record("a", "b:c", "task"))).toBe("record:a:b%3Ac:task:@none");
+    expect(knowledgeDraftIdentity(record("installation", "p", "edit", "new"))).toBe("record:installation:p:edit:@new");
+    expect(knowledgeDraftIdentity(record("installation", "p", "edit"))).toBe("record:installation:p:edit:@none");
+  });
+
+  it("gives distinct targets distinct identities", () => {
+    const targets = [
+      memory("ada", "a:b"), memory("ada", "a", "b:new"), memory("ada", "a", "b"), memory("ada:a", "b"), memory("ada", "a", "new"), memory("ada", "a"),
+      memory("ada", "a", "@none"), memory("ada", "a", "@new"), memory("ada", "a", ""), memory("ada", "a", ":"), memory("ada", "a", "%3A"), memory("ada", "a", "%253A"),
+      memory("ada", "a", "new:x"), memory("bob", "a"), record("ada", "a", "task"), record("ada", "a", "task", "new"), record("ada", "a", "thread"),
+      record("ada:a", "task", "new"), record("ada", "a:task", "new"), record("ada", "a", "task:new"), record("a:b", "c", "task"), record("a", "b:c", "task"),
+      record("ada", "a", "edit", "x"), record("ada", "a", "reply", "x"), record("memory", "ada", "a"),
+    ];
+    const identities = targets.map(knowledgeDraftIdentity);
+    expect(new Set(identities).size).toBe(targets.length);
+  });
+
+  it("separates creation from a record named `new`, and accounts and tuples, on the account path", () => {
+    const create = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b")));
+    create.write({ body: "new memory", key: "m1" });
+    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a", "b:new"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b", "new"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("bob", "a:b"))).read()).toBeNull();
+    openKnowledgeDraftStore("account", knowledgeDraftIdentity(record("a:b", "c", "task"))).write({ body: "task", idempotencyKey: "t1" });
+    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(record("a", "b:c", "task"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("ada", "a:b"))).read()).toEqual({ body: "new memory", key: "m1" });
+    expect(Array.from(storage.values.keys()).sort()).toEqual([`${ACCOUNT_PREFIX}memory:ada:a%3Ab:@none`, `${ACCOUNT_PREFIX}record:a%3Ab:c:task:@none`]);
+  });
+
+  it("never reads the earlier account keys and leaves them in place", () => {
+    storage.setItem(LEGACY_ACCOUNT_TASK_KEY, JSON.stringify({ body: "old task", idempotencyKey: "old" }));
+    storage.setItem(LEGACY_ACCOUNT_MEMORY_KEY, JSON.stringify({ body: "old memory", key: "old" }));
+    const task = openKnowledgeDraftStore("account", accountTaskDraft);
+    const created = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("account-1", "p")));
+    const literal = openKnowledgeDraftStore("account", knowledgeDraftIdentity(memory("account-1", "p", "new")));
+    expect([task.read(), created.read(), literal.read()]).toEqual([null, null, null]);
+    task.write({ body: "task", idempotencyKey: "t1" });
+    created.write({ body: "created", key: "m1" });
+    literal.discard();
+    endInstallationDraftSession();
+    expect(JSON.parse(storage.getItem(LEGACY_ACCOUNT_TASK_KEY)!)).toEqual({ body: "old task", idempotencyKey: "old" });
+    expect(JSON.parse(storage.getItem(LEGACY_ACCOUNT_MEMORY_KEY)!)).toEqual({ body: "old memory", key: "old" });
+    expect(task.read()).toEqual({ body: "task", idempotencyKey: "t1" });
+    expect(literal.read()).toBeNull();
+  });
+
+  it("separates creation from a record named `new` in the installation session and keeps unambiguous earlier entries", () => {
+    const create = openKnowledgeDraftStore("installation", knowledgeDraftIdentity(memory("installation", "p")));
+    create.write({ body: "created", key: "m1" });
+    const scope = storage.getItem(SCOPE_KEY)!;
+    // Entries an earlier build wrote in this scope: `new` named either the creation or the record `new`; `t%3A1` named only record `t:1`.
+    const ambiguous = `${ENTRY_PREFIX}${scope}:installation:memory:installation:p:new`;
+    const unambiguous = `${ENTRY_PREFIX}${scope}:installation:record:installation:p:edit:t%3A1`;
+    storage.setItem(ambiguous, JSON.stringify({ body: "either", key: "old" }));
+    storage.setItem(unambiguous, JSON.stringify({ body: "edit before upgrade", idempotencyKey: "e1" }));
+
+    const literal = openKnowledgeDraftStore("installation", knowledgeDraftIdentity(memory("installation", "p", "new")));
+    expect(literal.read()).toBeNull();
+    literal.write({ body: "record new", key: "m2" });
+    expect(openKnowledgeDraftStore("installation", knowledgeDraftIdentity(memory("installation", "p"))).read()).toEqual({ body: "created", key: "m1" });
+    expect(openKnowledgeDraftStore("installation", knowledgeDraftIdentity(memory("installation", "p", "new"))).read()).toEqual({ body: "record new", key: "m2" });
+    expect(openKnowledgeDraftStore("installation", knowledgeDraftIdentity(record("installation", "p", "edit", "t:1"))).read()).toEqual({ body: "edit before upgrade", idempotencyKey: "e1" });
+    expect(JSON.parse(storage.getItem(ambiguous)!)).toEqual({ body: "either", key: "old" });
+
+    create.discard("m1");
+    expect(literal.read()).toEqual({ body: "record new", key: "m2" });
+    endInstallationDraftSession();
+    expect(entries()).toEqual([]);
+  });
+
+  it("separates percent and colon record identifiers in the installation session", () => {
+    openKnowledgeDraftStore("open", knowledgeDraftIdentity(record("installation", "p", "edit", ":"))).write({ body: "colon", idempotencyKey: "c" });
+    expect(openKnowledgeDraftStore("open", knowledgeDraftIdentity(record("installation", "p", "edit", "%3A"))).read()).toBeNull();
+    expect(openKnowledgeDraftStore("open", knowledgeDraftIdentity(record("installation", "p", "edit", ":"))).read()).toEqual({ body: "colon", idempotencyKey: "c" });
+    expect(entries()).toEqual([`${ENTRY_PREFIX}${storage.getItem(SCOPE_KEY)}:open:record:installation:p:edit:%3A`]);
   });
 });
