@@ -2286,6 +2286,18 @@ to the task. The read of a task state resolves reply parents and assesses
 sources within that project. Reading an archived project is allowed.
 Writing to one gives `conflict` / `project_archived`.
 
+The new `knowledge.task_state` result carries `replyThreadIds` as a list
+of `{ replyId, threadId }` pairs. Each cited reply with a known parent
+appears once, up to 60 distinct sources. Imported reply IDs such as
+`__proto__` and `toJSON` travel as string values. The existing dashboard
+still receives a map from the legacy service until the client switch.
+
+On `knowledge.history`, `previousJson` is the original stored string or
+`null`. JSON escaping of a legacy memory and its repository citations can
+take a single snapshot past a million characters. The projection preserves
+the string without parsing it. Page limits and the transport response
+limit still apply, so a valid snapshot may be too large to send.
+
 A memory or task at revision 9,007,199,254,740,991 can still be read or
 cited. A mutation that would increment it returns `invalid_request` /
 `invalid_input` before the commit point. A stale expected revision still
