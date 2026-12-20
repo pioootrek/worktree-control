@@ -227,6 +227,26 @@ when the kernel exposes it. These samples cover the isolated trial
 only. They cannot establish production peaks or a per-session memory
 cost.
 
+On 2026-12-20 the D1c-3 trial passed all nine scenarios on `a25abb91`
+with MCP SDK 1.30.0 and `mcp-remote` 0.8.2. The four proxies sent eight
+initializations in 241 ms. The direct SDK client's ninth attempt received
+HTTP 503 with `Retry-After: 10`. Established clients could still list
+tools and make calls. The five readings matched the relay observations.
+At startup the controller used 206,144 KiB RSS and 152,971 KiB PSS.
+The four proxies together used 482,560 KiB RSS and 271,899 KiB PSS.
+
+The control write and the write with a lost reply each created one
+thread. The expired session's write created none. Its cancellation
+notification received one HTTP 409 with no further discovery or resend.
+A fresh proxy could call a tool. A used session still worked on its
+original handle after 129 seconds of inactivity.
+
+Keep the current rate limits for this workload. Four simultaneous
+starts on an otherwise idle installation consume the entire owner burst.
+Stagger additional starts and allow two attempts per proxy. At the
+current refill rate, an empty owner bucket needs 20 seconds to regain
+both attempts. Other clients on either endpoint can spend them first.
+
 On 2026-12-20 the D1c-2 trial passed on `b6376463` with Node 24.19.0, MCP SDK
 1.30.0 and `mcp-remote` 0.8.2. Each of the three writes produced one HTTP
 attempt. The control created one thread. When the relay discarded the
