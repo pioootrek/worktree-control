@@ -13,7 +13,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { calculateHubImportPlanHash, executeHubImport, exportKnowledgeProject, importKnowledgeProject, KnowledgeService, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, KnowledgeService, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";

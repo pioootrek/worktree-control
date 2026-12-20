@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeAttachmentService, executeHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentService, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
+import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { SqliteStateStore } from "./index";
 
 const roots: string[] = [];

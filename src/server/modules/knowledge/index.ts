@@ -9,7 +9,7 @@ export type { KnowledgeProjectSnapshot } from "./contracts";
 export { exportKnowledgeProject, importKnowledgeProject } from "./project-transfer";
 export { PINNED_HUB_VALIDATOR_COMMIT, calculateHubImportPlanHash, planHubImport } from "./hub-import-plan";
 export type { HubImportPlan, HubImportPlanOptions, HubImportMapping } from "./hub-import-plan";
-export { executeLocalHubImport, executeHubImport, newImportTargetId, HubImportLockError, HUB_IMPORT_OPERATOR_METHOD } from "./hub-import-execution";
+export { executeLocalHubImport, newImportTargetId, HubImportLockError, HUB_IMPORT_OPERATOR_METHOD } from "./hub-import-execution";
 export type { HubImportBatch, HubImportBatchStatus, HubImportAuthenticationMethod, HubImportCreationMethod, HubImportExecutionStore, HubImportWriteGuard, NewHubImportBatch, ExecuteHubImportInput } from "./hub-import-execution";
 export { publishKnowledgeAttachment } from "./durable-attachments";
 export { assessTaskState, OWNER_CONSENT_METHODS, taskStateSources } from "./task-state-assessment";

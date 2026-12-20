@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
 import { AuthenticationService } from "../../../modules/authentication";
 import { IdentityService } from "../../../modules/identity";
-import { KnowledgeAttachmentService, executeHubImport, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
+import { KnowledgeAttachmentService, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
+import { executeHubImport } from "../../../modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "../../../modules/knowledge/legacy-content-fixture";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");

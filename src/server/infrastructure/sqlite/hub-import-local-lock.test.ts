@@ -1,17 +1,19 @@
 // test-tier: heavy (durable SQLite stores and controller lock files)
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, posix, relative, resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { acquireControllerLock, type ControllerLock } from "@/server/controller-lock";
 import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
+import * as knowledgeIndex from "@/server/modules/knowledge";
 import {
-  calculateHubImportPlanHash, executeHubImport, executeLocalHubImport, HubImportLockError,
+  calculateHubImportPlanHash, executeLocalHubImport, HubImportLockError,
   type ExecuteHubImportInput, type HubImportMapping, type HubImportPlan,
 } from "@/server/modules/knowledge";
+import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { ownedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { OPERATOR_AUTHORITY_COLUMNS } from "./operator-principal-migration";
@@ -315,15 +317,111 @@ describe("Hub import batch authors", () => {
   });
 });
 
+/**
+ * The repository's source inventory for the reachability guards below:
+ * `src`, `packages`, `scripts` and `tests`, without build or dependency
+ * trees. `unmounted.test.ts` already fails on any non-literal module
+ * specifier outside its allowlist, so the literal specifiers read here are
+ * every static edge.
+ */
+const REPOSITORY = resolve(".");
+const INVENTORY = ["src", "packages", "scripts", "tests"];
+const SKIPPED = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
+const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
+const EXECUTION = "src/server/modules/knowledge/hub-import-execution.ts";
+const INDEX = "src/server/modules/knowledge/index.ts";
+const HISTORY_FIXTURE = "src/server/modules/knowledge/hub-import-history-fixture.ts";
+const THIS_FILE = "src/server/infrastructure/sqlite/hub-import-local-lock.test.ts";
+/** The six suites and the crash worker that still create batches of earlier authors and methods. */
+const HISTORY_CONSUMERS = [
+  "src/server/attachment-backup.test.ts",
+  "src/server/infrastructure/sqlite/durable-attachments.test.ts",
+  "src/server/infrastructure/sqlite/fixtures/attachment-crash-worker.ts",
+  "src/server/infrastructure/sqlite/hub-import-execution.test.ts",
+  THIS_FILE,
+  "src/server/modules/operations/adapters/sqlite-resolver.test.ts",
+];
+
+function inventory(): string[] {
+  const files: string[] = [];
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(join(REPOSITORY, directory), { withFileTypes: true })) {
+      const path = posix.join(directory, entry.name);
+      if (entry.isDirectory()) { if (!SKIPPED.has(entry.name)) walk(path); }
+      else if (entry.isFile() && SOURCE.test(entry.name)) files.push(path);
+    }
+  };
+  for (const directory of INVENTORY) if (existsSync(join(REPOSITORY, directory))) walk(directory);
+  return files.sort();
+}
+
+/** Test files, fixture directories and `*-fixture` modules, and the test trees: never production. */
+const testOnly = (file: string) => /\.test\.[cm]?[jt]sx?$/.test(file) || /(^|\/)(fixtures|test|tests)\//.test(file) || /(^|[/-])fixture\.[cm]?[jt]sx?$/.test(file);
+
+const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire\.resolve\s*\(\s*|\bimport\.meta\.resolve\s*\(\s*)["'`]([^"'`\n]+)["'`]/g;
+const EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
+function resolveSpecifier(from: string, specifier: string): string | null {
+  const base = specifier.startsWith("@/") ? join(REPOSITORY, "src", specifier.slice(2))
+    : specifier.startsWith(".") ? join(REPOSITORY, dirname(from), specifier) : null;
+  if (!base) return null;
+  const candidates = EXTENSIONS.map(extension => base + extension);
+  if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, "ts"));
+  const found = candidates.find(candidate => existsSync(candidate) && statSync(candidate).isFile());
+  return found ? relative(REPOSITORY, found).replaceAll("\\", "/") : null;
+}
+
+/** Every resolved local import edge, as importer → imported files. */
+function importGraph(files: string[]): Map<string, Set<string>> {
+  const graph = new Map<string, Set<string>>();
+  for (const file of files) {
+    const edges = new Set<string>();
+    for (const match of readFileSync(join(REPOSITORY, file), "utf8").matchAll(SPECIFIER)) {
+      const target = resolveSpecifier(file, match[1]!);
+      if (target) edges.add(target);
+    }
+    graph.set(file, edges);
+  }
+  return graph;
+}
+const importersOf = (graph: Map<string, Set<string>>, target: string) => [...graph].filter(([, edges]) => edges.has(target)).map(([file]) => file).sort();
+/** Every file that reaches `target` through one or more imports. */
+function reaching(graph: Map<string, Set<string>>, target: string): string[] {
+  const reached = new Set<string>(), pending = [target];
+  while (pending.length) {
+    const current = pending.pop()!;
+    for (const importer of importersOf(graph, current)) if (!reached.has(importer)) { reached.add(importer); pending.push(importer); }
+  }
+  return [...reached].sort();
+}
+
 describe("the production entry point of Hub import execution", () => {
-  it("is executeLocalHubImport: no production source outside the coordinator calls the historical executeHubImport", () => {
-    const root = resolve("src");
-    const definitions = new Set(["server/modules/knowledge/hub-import-execution.ts", "server/modules/knowledge/index.ts"]);
-    const testOnly = (file: string) => /\.test\.tsx?$/.test(file) || /(^|\/)fixtures\//.test(file) || /(^|[/-])fixture\.tsx?$/.test(file);
-    const offenders = (readdirSync(root, { recursive: true, encoding: "utf8" }) as string[])
-      .map(file => file.replaceAll("\\", "/"))
-      .filter(file => /\.tsx?$/.test(file) && !testOnly(file) && !definitions.has(file))
-      .filter(file => /\bexecuteHubImport\b/.test(readFileSync(join(root, file), "utf8")));
+  const files = inventory();
+  const graph = importGraph(files);
+
+  it("is executeLocalHubImport: the module index offers no credential-based or author-supplied coordinator", () => {
+    expect(knowledgeIndex.executeLocalHubImport).toBe(executeLocalHubImport);
+    for (const name of ["executeHubImport", "runHubImportAsAuthor", "runHubImport"]) expect(name in knowledgeIndex, name).toBe(false);
+    expect(readFileSync(join(REPOSITORY, INDEX), "utf8")).not.toMatch(/\b(executeHubImport|runHubImportAsAuthor|hub-import-history-fixture)\b/);
+  });
+
+  it("keeps the historical credential-based fixture out of every production source, directly and transitively", () => {
+    const reached = reaching(graph, HISTORY_FIXTURE);
+    // The scan sees the known consumers, so an empty result cannot pass by mistake.
+    expect(reached).toEqual(expect.arrayContaining(HISTORY_CONSUMERS));
+    expect(reached.filter(file => !testOnly(file))).toEqual([]);
+    expect(testOnly(HISTORY_FIXTURE)).toBe(true);
+  });
+
+  it("lets only the module index and the historical fixture import the coordinator module, and only they name the private coordinator", () => {
+    expect(importersOf(graph, EXECUTION)).toEqual([INDEX, HISTORY_FIXTURE].sort());
+    // A file of any kind, tests included, that names the private coordinator: only its definition, the fixture and this guard.
+    const naming = files.filter(file => /\brunHubImportAsAuthor\b/.test(readFileSync(join(REPOSITORY, file), "utf8")));
+    expect(naming).toEqual([EXECUTION, HISTORY_FIXTURE, THIS_FILE].sort());
+  });
+
+  it("finds no production source that names the historical executeHubImport", () => {
+    const offenders = files.filter(file => !testOnly(file) && /\bexecuteHubImport\b/.test(readFileSync(join(REPOSITORY, file), "utf8")));
     expect(offenders).toEqual([]);
+    expect(files).toContain("src/cli/knowledge-management.ts");
   });
 });

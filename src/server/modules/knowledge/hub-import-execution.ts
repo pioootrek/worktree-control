@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
 import { heldControllerLock, type ControllerLock } from "@/server/controller-lock";
-import { isKnowledgeProjectId, OPERATOR_PRINCIPAL_ID, type AuthenticatedPrincipal, type AuthenticationMethod, type IdentityService } from "@/server/modules/identity";
+import { isKnowledgeProjectId, OPERATOR_PRINCIPAL_ID, type AuthenticationMethod } from "@/server/modules/identity";
 import { calculateHubImportPlanHash, planHubImport, type HubImportMapping, type HubImportPlan } from "./hub-import-plan";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { DEFAULT_ATTACHMENT_LIMITS, attachmentLimits, assertAttachmentCapacity } from "./attachment-policy";
@@ -12,7 +12,9 @@ export type HubImportBatchStatus = "staging" | "published" | "failed";
 /**
  * The method a new batch records: `local_lock` for the reserved operator under
  * the offline controller lock (the only production path from schema 56), or
- * a historical credential method that the older, test-facing path still writes.
+ * a historical credential method that only the test-only
+ * `hub-import-history-fixture.ts` still writes, for suites that need batches
+ * the released builds created.
  */
 export type HubImportCreationMethod = AuthenticationMethod | typeof HUB_IMPORT_OPERATOR_METHOD;
 /** Existing batches predate method attribution; their method cannot be inferred from the principal. */
@@ -134,8 +136,10 @@ function validate(input: ExecuteHubImportInput): void {
   }
 }
 
-type VerifyHubImportPlan = (plan: HubImportPlan) => HubImportPlan;
-type ReadHubImportSourceFile = (plan: HubImportPlan, path: string) => Buffer;
+/** Re-plans the approved source; the result must keep the plan's ID and hash. */
+export type VerifyHubImportPlan = (plan: HubImportPlan) => HubImportPlan;
+/** Reads one approved attachment object of the plan's source commit. */
+export type ReadHubImportSourceFile = (plan: HubImportPlan, path: string) => Buffer;
 const defaultVerifyPlan = (input: ExecuteHubImportInput): VerifyHubImportPlan => plan => planHubImport({
   repository: plan.source.repository,
   commit: plan.source.commit,
@@ -149,7 +153,7 @@ const defaultReadSourceFile: ReadHubImportSourceFile = (plan, path) => {
 };
 
 /** Who a new batch is attributed to; a stored batch keeps its own author and method. */
-interface HubImportAuthor { principalId: string; authenticationMethod: HubImportCreationMethod }
+export interface HubImportAuthor { principalId: string; authenticationMethod: HubImportCreationMethod }
 
 /**
  * Execute a Hub import plan as the reserved operator (`operator`, `local_lock`)
@@ -182,38 +186,27 @@ export function executeLocalHubImport(
 ): HubImportBatch {
   const guard: HubImportWriteGuard = () => { if (!heldControllerLock(lock)) throw new HubImportLockError(); };
   guard();
-  return runHubImport(store, { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: HUB_IMPORT_OPERATOR_METHOD }, input, clock, verifyPlan, readSourceFile, guard);
+  return runHubImportAsAuthor(store, { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: HUB_IMPORT_OPERATOR_METHOD }, input, clock, verifyPlan, readSourceFile, guard);
 }
 
 /**
- * Historical, test-facing coordinator: attributes a batch to a supplied actor
- * after `identity.requireOwnerSession`. Kept only so existing fixtures can
- * create batches of earlier authors and methods; production code, the CLI
- * included, uses {@link executeLocalHubImport}. It takes no lock and checks none.
+ * Durable K6b coordinator. Every call is resumable and stages at most
+ * chunkSize mappings. It attributes a new batch to `author` as given and
+ * checks no identity, credential or lock of its own: `guard`, when given, is
+ * the only lock check.
  *
- * @deprecated Test fixtures only; slated to move behind a test-only module.
+ * @internal Private implementation, not on the module index. Its only callers
+ * are {@link executeLocalHubImport} and the test-only
+ * `hub-import-history-fixture.ts`; a guard in `hub-import-local-lock.test.ts`
+ * fails when any other source names it or imports this file directly.
  */
-export function executeHubImport(
+export function runHubImportAsAuthor(
   store: HubImportExecutionStore,
-  identity: Pick<IdentityService, "requireOwnerSession">,
-  actor: AuthenticatedPrincipal,
+  author: HubImportAuthor,
   input: ExecuteHubImportInput,
   clock: () => string = () => new Date().toISOString(),
   verifyPlan: VerifyHubImportPlan = defaultVerifyPlan(input),
   readSourceFile: ReadHubImportSourceFile = defaultReadSourceFile,
-): HubImportBatch {
-  identity.requireOwnerSession(actor);
-  return runHubImport(store, { principalId: actor.principalId, authenticationMethod: actor.authenticationMethod }, input, clock, verifyPlan, readSourceFile);
-}
-
-/** Durable K6b coordinator. Every call is resumable and stages at most chunkSize mappings. */
-function runHubImport(
-  store: HubImportExecutionStore,
-  author: HubImportAuthor,
-  input: ExecuteHubImportInput,
-  clock: () => string,
-  verifyPlan: VerifyHubImportPlan,
-  readSourceFile: ReadHubImportSourceFile,
   guard?: HubImportWriteGuard,
 ): HubImportBatch {
   const check = guard ?? (() => {});

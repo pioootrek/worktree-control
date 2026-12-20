@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./infrastructure/sqlite";
 import { tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
-import { KnowledgeAttachmentService, calculateHubImportPlanHash, executeHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "./modules/knowledge";
+import { KnowledgeAttachmentService, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "./modules/knowledge";
+import { executeHubImport } from "./modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { createControllerBackup } from "./controller-backup";
 

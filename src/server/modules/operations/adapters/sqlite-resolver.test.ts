@@ -12,7 +12,8 @@ import { inspectSchema } from "@/server/infrastructure/sqlite/schema-inspection"
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite/migration-registry";
 import { schemaAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
-import { calculateHubImportPlanHash, executeHubImport, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { calculateHubImportPlanHash, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { resourceKinds, type ResourceKind, type ResourceRef } from "../requirements";
 import { resolveAll, sameResolution } from "../resolver";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
