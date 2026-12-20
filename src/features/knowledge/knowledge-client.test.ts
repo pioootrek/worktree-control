@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isKnowledgeContentWrite, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { legacyKnowledgeSchemas, knowledgeSchemas } from "@/shared/contracts/knowledge";
+import { legacyKnowledgeSchemas, knowledgeSchemas, type LegacyKnowledgeOperation } from "@/shared/contracts/knowledge";
 
 type Client = typeof import("./knowledge-client");
 type Tabs = typeof import("@/features/coordination/tab-coordination");
@@ -692,6 +692,113 @@ describe("knowledge client: effects of a submitted write", () => {
     const released = await rejection(archive());
     expect(released).toBeInstanceOf(client.KnowledgeClientError);
     expect(released).toMatchObject({ status: 409, failure: { code: "revision_conflict", currentRevision: 2 } });
+    expect(server.ops()).toEqual(["legacy", "legacy", "legacy"]);
+  });
+
+  /** One input of each legacy write, with its key, and of a legacy read. */
+  const LEGACY_WRITES: readonly [LegacyKnowledgeOperation, Input][] = [
+    ["archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
+    ["restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
+    ["link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null }],
+    ["create_attachment", { projectId: "alpha", recordId: "t", recordKind: "task", idempotencyKey: KEY, filename: "a.txt", mediaType: "text/plain", dataBase64: "YQ==" }],
+  ];
+  const LEGACY_READ: readonly [LegacyKnowledgeOperation, Input] = ["attachment_policy", { projectId: "alpha" }];
+  const textual = (status: number, body: string) => () => new Response(body, { status, headers: { "Content-Type": "text/plain" } });
+
+  it("keeps the effect of a legacy write open after a torn or foreign 401, and reports the lost login once", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const answers = [
+      textual(401, "Unauthorized"),
+      // The route's own body in another media type is not the route's answer.
+      textual(401, JSON.stringify({ code: "invalid_credential", error: "Denied." })),
+      () => new Response('{"code":"invalid_cred', { status: 401, headers: JSON_HEADERS }),
+      // The operations envelope is not a legacy refusal.
+      () => lostLogin("not_started"),
+    ];
+    for (const answer of answers) {
+      server.overrides.splice(0, server.overrides.length, answer);
+      for (const [operation, input] of LEGACY_WRITES) {
+        const error = await rejection(client.knowledgeRequest(token, operation, input as never));
+        expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+        expect(error).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 401 });
+        expect(client.isKnowledgeSessionLoss(error)).toBe(false);
+      }
+    }
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.ops()).toEqual(Array.from({ length: answers.length * LEGACY_WRITES.length }, () => "legacy"));
+    // A foreign refusal of another status keeps the effect open as well.
+    server.overrides.splice(0, server.overrides.length, textual(409, JSON.stringify({ code: "revision_conflict", error: "Changed." })));
+    expect(await rejection(client.knowledgeRequest(token, "archive_project", LEGACY_WRITES[0]![1] as never)))
+      .toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
+  });
+
+  it("keeps a released legacy 401 a definite lost login, and a read's 401 a refusal", async () => {
+    const { server, client, token, lost } = await setup("token");
+    server.overrides.push(() => json(401, { code: "invalid_credential", error: "An active knowledge credential is required." }));
+    for (const [operation, input] of LEGACY_WRITES) {
+      const error = await rejection(client.knowledgeRequest(token, operation, input as never));
+      expect(error).toBeInstanceOf(client.KnowledgeClientError);
+      expect(error).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
+      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
+    }
+    server.overrides.splice(0, 1, textual(401, "Unauthorized"));
+    const read = await rejection(client.knowledgeRequest(token, LEGACY_READ[0], LEGACY_READ[1] as never));
+    expect(read).toBeInstanceOf(client.KnowledgeClientError);
+    expect(read).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.ops()).toEqual(Array.from({ length: LEGACY_WRITES.length + 1 }, () => "legacy"));
+  });
+
+  it("delivers nothing of a legacy answer after the tab handle ended, and keeps a sent write's possible effect", async () => {
+    const [archive, archiveInput] = LEGACY_WRITES[0]!;
+    const [attach, attachInput] = LEGACY_WRITES[3]!;
+    const cases: readonly [LegacyKnowledgeOperation, Input, () => Response, "committed" | "unknown" | null][] = [
+      [archive, archiveInput, () => json(200, { project: { id: "alpha", revision: 2 } }), "committed"],
+      [attach, attachInput, () => json(200, { attachment: { id: "a1" } }), "committed"],
+      [archive, archiveInput, () => json(200, [1]), "unknown"],
+      [archive, archiveInput, textual(200, "OK"), "unknown"],
+      [archive, archiveInput, () => json(500, { code: "internal_error", error: "Failed." }), "unknown"],
+      [attach, attachInput, () => json(503, {}), "unknown"],
+      [archive, archiveInput, textual(401, "Unauthorized"), "unknown"],
+      [attach, attachInput, () => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }), "unknown"],
+      // A definite refusal stays a refusal, without its body or a lost login.
+      [archive, archiveInput, () => json(401, { code: "invalid_credential", error: "Denied." }), null],
+      [archive, archiveInput, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }), null],
+      [LEGACY_READ[0], LEGACY_READ[1], () => json(200, { limits: { fileBytes: 1, projectBytes: 1, projectFiles: 1 } }), null],
+      [LEGACY_READ[0], LEGACY_READ[1], () => json(500, { code: "internal_error", error: "Failed." }), null],
+      [LEGACY_READ[0], LEGACY_READ[1], textual(401, "Unauthorized"), null],
+    ];
+    for (const [operation, input, answer, effect] of cases) {
+      const { server, client, tabs, token, lost } = await setup("token");
+      server.overrides.push(() => { tabs.endTabCoordination(); return answer(); });
+      const error = await rejection(client.knowledgeRequest(token, operation, input as never));
+      if (effect === null) {
+        expect(error).toBeInstanceOf(client.KnowledgeClientError);
+        expect(error).not.toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+        expect(error).toMatchObject({ status: 0, reason: "coordination_ended" });
+        expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "coordination_ended", error: "Knowledge request refused." });
+      } else {
+        expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+        expect(error).toMatchObject({ effect, reason: "coordination_ended", status: 0 });
+      }
+      expect(client.isKnowledgeSessionLoss(error)).toBe(false);
+      expect(lost).not.toHaveBeenCalled();
+      expect(server.ops()).toEqual(["legacy"]);
+    }
+  });
+
+  it("keeps a live legacy write's answers as before", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const [archive, archiveInput] = LEGACY_WRITES[0]!;
+    server.overrides.push(() => json(200, { project: { id: "alpha", revision: 2 } }));
+    await expect(client.knowledgeRequest(token, archive, archiveInput as never)).resolves.toEqual({ project: { id: "alpha", revision: 2 } });
+    server.overrides.splice(0, 1, () => json(500, { code: "internal_error", error: "Failed." }));
+    const failed = await rejection(client.knowledgeRequest(token, archive, archiveInput as never));
+    expect(failed).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(failed).toMatchObject({ effect: "unknown", reason: "internal_error", status: 500 });
+    server.overrides.splice(0, 1, () => json(200, [1]));
+    expect(await rejection(client.knowledgeRequest(token, archive, archiveInput as never))).toMatchObject({ effect: "unknown", reason: "malformed_response", status: 0 });
+    expect(lost).not.toHaveBeenCalled();
     expect(server.ops()).toEqual(["legacy", "legacy", "legacy"]);
   });
 

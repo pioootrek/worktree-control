@@ -171,6 +171,8 @@ function viewFailure(session: Session, error: unknown, write: boolean, signal: A
 /** Legacy writes: their effect is never ruled out without a trustworthy answer. */
 const LEGACY_WRITES: ReadonlySet<string> = new Set(["archive_project", "restore_project", "link_runtime", "create_attachment"]);
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+/** The media type the legacy route answers with; a refusal in any other is not the route's own. */
+const JSON_TYPE = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
 const MAX_FAILURE_TEXT = 1000;
 const MAX_VIOLATIONS = 100;
 
@@ -204,6 +206,14 @@ function legacyFailure(value: unknown): KnowledgeFailure {
  * input }` with the key inside the input and the route's own request and
  * response allowances (D3-2c owns the attachment limits). Only the
  * credential is the session's, exclusively, and only while its tab handle is live.
+ *
+ * A sent write's refusal rules its effect out only when it is definite: the
+ * route's own (its JSON media type and a body in its grammar) and not a
+ * server failure. Any other refusal, a 401 included, is a
+ * `KnowledgeWriteOutcomeError` with the effect `unknown`; a 401 still reports
+ * the lost login. An answer after the tab handle ended delivers nothing and
+ * reports no lost login: a write keeps `committed` for a valid success,
+ * `unknown` for any other answer except a definite refusal.
  */
 async function legacyRequest<T>(session: Session, operation: string, input: unknown, signal: AbortSignal | undefined): Promise<T> {
   const write = LEGACY_WRITES.has(operation);
@@ -226,21 +236,27 @@ async function legacyRequest<T>(session: Session, operation: string, input: unkn
     if (signal?.aborted) throw signal.reason;
     value = undefined;
   }
-  // An answer that arrives after the tab handle ended belongs to no current view.
-  if (!transport.live()) throw response.ok ? uncertain("coordination_ended", "committed") : localFailure("coordination_ended");
+  const success = response.status === 200 && typeof value === "object" && value !== null && !Array.isArray(value);
+  // A torn or foreign refusal (another media type or body) is not the route's own.
+  const released = !response.ok && JSON_TYPE.test(response.headers.get("Content-Type") ?? "") && releasedLegacyFailure(value);
+  const definite = released && response.status < 500;
+  // An answer that arrives after the tab handle ended belongs to no current view: nothing of it is delivered.
+  if (!transport.live()) throw write && !definite ? uncertain("coordination_ended", success ? "committed" : "unknown") : localFailure("coordination_ended");
   // HTTP status is authoritative even if an expired-session answer has no JSON body.
   if (response.status === 401) {
     session.lost(signal);
+    // Only the route's own refusal shows that a sent write was refused before its effect.
+    if (write && !definite) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", 401);
     throw new KnowledgeClientError({ ...legacyFailure(value), code: "invalid_credential" }, 401);
   }
   if (!response.ok) {
     const failure = legacyFailure(value);
     if (write && response.status >= 500) throw new KnowledgeWriteOutcomeError(failure.code, "unknown", response.status);
     // A torn or foreign refusal of a sent write cannot show that nothing was written.
-    if (write && !releasedLegacyFailure(value)) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", response.status);
+    if (write && !released) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", response.status);
     throw new KnowledgeClientError(failure, response.status);
   }
-  if (response.status !== 200 || typeof value !== "object" || value === null || Array.isArray(value)) throw uncertain("malformed_response");
+  if (!success) throw uncertain("malformed_response");
   return value as T;
 }
 
