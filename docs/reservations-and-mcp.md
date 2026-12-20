@@ -110,6 +110,13 @@ status reconciliation must continue to report external changes.
 MCP is an adapter over the same application services used by UI and CLI. It
 does not receive direct filesystem, Git, process, or persistence access.
 
+On the integration branch, use the configured `/mcp/operations` connection
+for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
+Use `project_list` and `project_status` for project discovery. The original
+`/mcp` connection still serves attachment tools, project archive and restore,
+and runtime linking. A session ID belongs to one endpoint. If a write loses
+its response, check its outcome before changing clients.
+
 The primary local transport is MCP Streamable HTTP on a dedicated loopback-only
 listener:
 

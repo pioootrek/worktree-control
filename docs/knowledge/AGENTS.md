@@ -15,6 +15,13 @@ Use the configured MCP connection, which may still be named
 `worktree-switcher`. Keep credentials in private client configuration. If
 Knowledge is unavailable, report the failure and pause backlog writes.
 
+Choose the tools by the running controller's catalogue. When Knowledge
+content runs on `/mcp/operations`, use `project_status` in place of
+`knowledge_project` and read `knowledge_tasks` there. Keep each session on
+its own endpoint. After a client upgrade, reconcile any uncertain write
+against the stored record and history before sending it again. The old
+and new endpoints keep separate idempotency records.
+
 ## Context handoffs
 
 For a handoff that needs replaced alternatives, pass `includeSuperseded: true`
