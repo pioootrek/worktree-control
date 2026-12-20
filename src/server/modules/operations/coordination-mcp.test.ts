@@ -404,8 +404,15 @@ describe("coordination handle on /mcp/operations (D1c-2)", () => {
       // plus 10 s) stays ahead of the one-millisecond step to expiry below.
       w.f.clock.now = at + FIRST_USE_MS - 1;
       const witness = w.arm("session.describe", "initial");
-      const sent = w.send(body, { handle: secret, label });
-      await witness.reached;
+      // The case label stays out of the request: a header value must be ASCII, and the default label is unique.
+      const sent = w.send(body, { handle: secret });
+      // A reply or rejection before the initial hold fails this case at once, without exposing the response.
+      const early = sent.reply.then(
+        () => { throw new Error(`${label}: reply settled before the initial describe witness`); },
+        () => { throw new Error(`${label}: request failed before the initial describe witness`); },
+      );
+      void early.catch(() => undefined);
+      await Promise.race([witness.reached, early]);
       // The bound mint succeeded; only then does the first-use deadline pass, before the witness's admitted phase.
       expect(w.mints.slice(mints), label).toEqual([{ kind: "active", secret, refusal: null }]);
       w.f.clock.now = at + FIRST_USE_MS;
