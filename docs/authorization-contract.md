@@ -1223,6 +1223,12 @@ API, worker and unix session description.
   record kind all give the same missing-resource result for every caller.
   The service checks revisions separately so that editing content does not
   invalidate its own authorization at release or its retained result.
+  The mapping version is 1 except for relations. Hub import can delete a
+  relation and recreate it under the same ID. The resolver therefore reads
+  the owning project's revision in the same query as the relation. Hub
+  publication advances that revision in the transaction that replaces the
+  relations. Other project changes, including archival, can also invalidate
+  a pending relation history read.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
