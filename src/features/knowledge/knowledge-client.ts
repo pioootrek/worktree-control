@@ -26,6 +26,19 @@ import {
  * binding, which is a retryable failure of its own (status 0). A late answer
  * of an ended tab handle is never delivered.
  *
+ * The account reads of one mounted session (`knowledgeIdentity`,
+ * `knowledgeProjects`, `knowledgeProject` and the reads of
+ * `knowledgeRequest`) take turns: the controller refuses a cookie request
+ * whose session check overlaps another one's (`busy`, `admission_refused`),
+ * so the parallel discovery, selection and detail reads of a view are sent
+ * one after another, in the order they were made, each with all of its own
+ * checks when its turn comes. Nothing is retried, and no timer delays a read.
+ * A read whose signal is aborted before or while it waits is never sent and
+ * rejects at once with the signal's reason; one that waited while the
+ * session saw a lost login is refused as a lost login without being sent, so
+ * no queued read goes out under another account. Writes and installation or
+ * open sessions are not queued.
+ *
  * A submitted write keeps whatever effect it may have had through every
  * mapping: a coordination refusal released after the effect (such as
  * `coordination_session_not_live` with `committed` when the binding closed
@@ -76,11 +89,22 @@ export interface KnowledgeCredential { readonly access: KnowledgeAccess | null }
  */
 export interface KnowledgeIdentity { principal: { id: string; kind: string }; installationAuthority: boolean; description: SessionDescription }
 
+/** A read waiting for its turn; `start` is called once, when the turn is its own. */
+interface Waiter { start(): void }
+
+/** The turns of a session's account reads: whether one holds the turn, and the reads waiting, oldest first. */
+interface Turns { active: boolean; readonly waiting: Waiter[] }
+
 interface Session {
   readonly credential: ProjectReadCredential;
   readonly tab: TabCoordination;
   /** The local refusal of a credential that may not be used with this view, or null. */
   readonly refusal: string | null;
+  /** Whether this session's reads take turns: an account session's. */
+  readonly serial: boolean;
+  readonly turns: Turns;
+  /** How many lost logins this session has seen, reported or not. */
+  losses(): number;
   lost(signal?: AbortSignal): void;
 }
 
@@ -116,12 +140,17 @@ export function createKnowledgeSession(credential: ProjectReadCredential, coordi
   }
   let active = false;
   let reported = false;
+  let losses = 0;
   const handle: KnowledgeCredential = Object.freeze({ access });
   sessions.set(handle, {
     credential: copy ?? Object.freeze<ProjectReadCredential>({ kind: "open" }),
     tab: coordination,
     refusal,
+    serial: access === "account",
+    turns: { active: false, waiting: [] },
+    losses: () => losses,
     lost(signal) {
+      losses++;
       if (!active || reported || signal?.aborted || !onSessionLost) return;
       reported = true;
       onSessionLost();
@@ -143,6 +172,66 @@ function sessionOf(token: KnowledgeCredential): Session {
   if (session.refusal === "invalid_credential") throw accessDenied(401);
   if (session.refusal) throw localFailure(session.refusal);
   return session;
+}
+
+/** The most account reads of one session that may wait for their turn; a view makes at most seven at once. */
+export const MAX_WAITING_KNOWLEDGE_READS = 32;
+
+const abortReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+
+/** Hands the turn to the oldest waiting read, or frees it. */
+function release(turns: Turns): void {
+  const next = turns.waiting.shift();
+  if (next) next.start(); else turns.active = false;
+}
+
+/** Calls `read` now, holding the turn until it settles, however it settles. */
+function holdTurn<T>(turns: Turns, read: () => Promise<T>): Promise<T> {
+  const sent = (async () => read())();
+  void sent.then(() => release(turns), () => release(turns));
+  return sent;
+}
+
+/**
+ * Runs `read` in its turn among the session's account reads (see the module
+ * comment); the read of any other session runs at once. `read` is called at
+ * most once, only in its turn and never after its signal aborted.
+ */
+function inTurn<T>(session: Session, signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+  if (!session.serial) return read();
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  const { turns } = session;
+  if (!turns.active) {
+    turns.active = true;
+    return holdTurn(turns, read);
+  }
+  if (turns.waiting.length >= MAX_WAITING_KNOWLEDGE_READS) return Promise.reject(localFailure("too_many_reads"));
+  const losses = session.losses();
+  return new Promise<T>((resolve, reject) => {
+    const waiter: Waiter = {
+      start() {
+        signal?.removeEventListener("abort", abandon);
+        if (signal?.aborted) { reject(abortReason(signal)); release(turns); return; }
+        if (session.losses() !== losses) {
+          // The login this read was made under is gone: it is never sent, perhaps under another account.
+          session.lost(signal);
+          reject(accessDenied(401, "session_lost"));
+          release(turns);
+          return;
+        }
+        holdTurn(turns, read).then(resolve, reject);
+      },
+    };
+    /** A read abandoned while it waits leaves the line at once; the one holding the turn keeps it. */
+    function abandon() {
+      const index = turns.waiting.indexOf(waiter);
+      if (index < 0) return;
+      turns.waiting.splice(index, 1);
+      reject(abortReason(signal!));
+    }
+    turns.waiting.push(waiter);
+    signal?.addEventListener("abort", abandon, { once: true });
+  });
 }
 
 /** Effects a write refusal can report that leave the request's outcome open. */
@@ -271,19 +360,26 @@ const IDEMPOTENCY_FIELD = "idempotencyKey";
  */
 export async function knowledgeRequest<T, K extends KnowledgeOperation = KnowledgeOperation>(token: KnowledgeCredential, operation: K, input: KnowledgeInput<K>, signal?: AbortSignal): Promise<T> {
   const session = sessionOf(token);
-  if (isLegacyKnowledgeOperation(operation)) return legacyRequest<T>(session, operation, input, signal);
+  if (isLegacyKnowledgeOperation(operation)) {
+    if (LEGACY_WRITES.has(operation)) return legacyRequest<T>(session, operation, input, signal);
+    return inTurn(session, signal, () => legacyRequest<T>(session, operation, input, signal));
+  }
   if (!isKnowledgeOperationName(operation)) throw localFailure("unsupported_operation");
   const write = isKnowledgeWrite(operation);
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw localFailure("invalid_input");
   const { [IDEMPOTENCY_FIELD]: key, ...rest } = input as unknown as Record<string, unknown>;
   const present = Object.prototype.hasOwnProperty.call(input, IDEMPOTENCY_FIELD);
   if (write ? typeof key !== "string" : present) throw localFailure("invalid_idempotency_key");
-  try {
-    const result: unknown = await knowledgeOperation(session.credential, operation, rest, { signal, tab: session.tab, ...(write ? { idempotencyKey: key as string } : {}) });
-    return result as T;
-  } catch (error) {
-    throw viewFailure(session, error, write, signal);
-  }
+  const send = async (): Promise<T> => {
+    try {
+      const result: unknown = await knowledgeOperation(session.credential, operation, rest, { signal, tab: session.tab, ...(write ? { idempotencyKey: key as string } : {}) });
+      return result as T;
+    } catch (error) {
+      throw viewFailure(session, error, write, signal);
+    }
+  };
+  // A write is never queued: it is sent at once, as the person submitted it.
+  return write ? send() : inTurn(session, signal, send);
 }
 
 /** A refusal of the identity read is an access error; anything untrustworthy is a load failure, never an identity. */
@@ -303,23 +399,25 @@ function describeFailure(session: Session, error: unknown, signal: AbortSignal |
 export async function knowledgeIdentity(token: KnowledgeCredential, access: KnowledgeAccess, signal?: AbortSignal): Promise<KnowledgeIdentity> {
   const session = sessionOf(token);
   if (token.access !== access) throw accessDenied(401);
-  let description: SessionDescription;
-  try {
-    checkTabCoordination(session.credential, session.tab);
-    description = await describeSession(session.credential, signal);
-    checkTabCoordination(session.credential, session.tab);
-  } catch (error) {
-    throw describeFailure(session, error, signal);
-  }
-  if (access === "account" && description.actor.accountId !== session.tab.accountId) {
-    session.lost(signal);
-    throw accessDenied(401, "account_changed");
-  }
-  return {
-    principal: { id: description.actor.accountId ?? "installation", kind: description.actor.kind },
-    installationAuthority: description.fullAuthority === true,
-    description,
-  };
+  return inTurn(session, signal, async () => {
+    let description: SessionDescription;
+    try {
+      checkTabCoordination(session.credential, session.tab);
+      description = await describeSession(session.credential, signal);
+      checkTabCoordination(session.credential, session.tab);
+    } catch (error) {
+      throw describeFailure(session, error, signal);
+    }
+    if (access === "account" && description.actor.accountId !== session.tab.accountId) {
+      session.lost(signal);
+      throw accessDenied(401, "account_changed");
+    }
+    return {
+      principal: { id: description.actor.accountId ?? "installation", kind: description.actor.kind },
+      installationAuthority: description.fullAuthority === true,
+      description,
+    };
+  });
 }
 
 /** Projects per discovery page, as the legacy `projects` default. */
@@ -338,8 +436,9 @@ export interface KnowledgeProjectHeader extends KnowledgeProjectEntry { revision
 export async function knowledgeProjects(token: KnowledgeCredential, offset: number, signal?: AbortSignal): Promise<KnowledgePage<KnowledgeProjectEntry>> {
   const session = sessionOf(token);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_PROJECT_OFFSET) throw localFailure("invalid_offset");
-  let listed: Awaited<ReturnType<typeof listAllProjects>>;
-  try { listed = await listAllProjects(session.credential, signal, session.tab); } catch (error) { throw viewFailure(session, error, false, signal); }
+  const listed = await inTurn(session, signal, async () => {
+    try { return await listAllProjects(session.credential, signal, session.tab); } catch (error) { throw viewFailure(session, error, false, signal); }
+  });
   const projects: KnowledgeProjectEntry[] = [];
   for (const item of listed) if (item.projectId !== null && item.status !== null) projects.push({ id: item.projectId, name: item.name, status: item.status });
   projects.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -350,12 +449,14 @@ export async function knowledgeProjects(token: KnowledgeCredential, offset: numb
 /** The header of one project from its detailed `project.status`; nothing the status does not report. */
 export async function knowledgeProject(token: KnowledgeCredential, projectId: string, signal?: AbortSignal): Promise<KnowledgeProjectHeader> {
   const session = sessionOf(token);
-  try {
-    const status = await projectStatus(session.credential, projectId, signal, session.tab);
-    return { id: status.projectId, name: status.name, status: status.status, revision: status.revision, writable: status.writable };
-  } catch (error) {
-    throw viewFailure(session, error, false, signal);
-  }
+  return inTurn(session, signal, async () => {
+    try {
+      const status = await projectStatus(session.credential, projectId, signal, session.tab);
+      return { id: status.projectId, name: status.name, status: status.status, revision: status.revision, writable: status.writable };
+    } catch (error) {
+      throw viewFailure(session, error, false, signal);
+    }
+  });
 }
 
 export function isKnowledgeAccessError(error: unknown): boolean {

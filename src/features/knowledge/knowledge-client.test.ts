@@ -1028,3 +1028,197 @@ describe("knowledge client: write confirmations", () => {
     expect(error).toMatchObject({ status: 409, failure: { code: "revision_conflict" } });
   });
 });
+
+describe("knowledge client: account reads take turns", () => {
+  /** Lets every answer that is not held arrive: an observation window, never part of the client. */
+  const flush = async () => { for (let round = 0; round < 5; round++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  /**
+   * Holds the first request of `op` until `answer` is called; later ones reach the controller double. An
+   * abort of the held request's own signal rejects it, as `fetch` does.
+   */
+  const hold = (server: Server, op: string) => {
+    let answer: (response: Response) => void = () => { throw new Error(`${op} was not sent.`); };
+    let reached: () => void = () => undefined;
+    const arrived = new Promise<void>(resolve => { reached = resolve; });
+    let used = false;
+    server.overrides.unshift(call => {
+      if (used || call.op !== op) return undefined;
+      used = true;
+      reached();
+      return new Promise<Response>((resolve, reject) => {
+        answer = resolve;
+        const signal = call.init.signal;
+        if (signal) signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    return { arrived, answer: (response: Response) => answer(response) };
+  };
+  const listed = () => json(200, { items: [project("alpha", "Alpha")], nextCursor: null });
+  const tasks = { projectId: "alpha" };
+
+  it("sends the identity, discovery, header and selection reads of an account session one at a time, in the order made", async () => {
+    const { server, client, token } = await setup("account");
+    const held = hold(server, "session.describe");
+    const identity = client.knowledgeIdentity(token, "account");
+    const page = client.knowledgeProjects(token, 0);
+    const header = client.knowledgeProject(token, "alpha");
+    const rows = client.knowledgeRequest(token, "tasks", tasks);
+    await held.arrived;
+    await flush();
+    expect(server.ops()).toEqual(["session.describe"]);
+    held.answer(json(200, humanDescription("ada")));
+    await expect(identity).resolves.toMatchObject({ principal: { id: "ada", kind: "human" } });
+    await expect(page).resolves.toEqual({ items: [{ id: "alpha", name: "Alpha", status: "active" }], nextOffset: null });
+    await expect(header).resolves.toMatchObject({ id: "alpha", revision: 7 });
+    await expect(rows).resolves.toEqual({ items: [], nextOffset: null });
+    expect(server.ops()).toEqual(["session.describe", "coordination.open", "session.describe", "project.list", "project.status", "knowledge.tasks"]);
+    // Each read keeps its own binding check: the bound ones present the tab's one binding.
+    expect(server.presented().slice(2)).toEqual([
+      ["session.describe", secretOf(1)], ["project.list", secretOf(1)], ["project.status", secretOf(1)], ["knowledge.tasks", secretOf(1)],
+    ]);
+  });
+
+  it("passes the turn on after a refused or locally refused read: the header still follows a tasks 404", async () => {
+    const { server, client, token } = await setup("account");
+    server.overrides.push(call => call.op === "knowledge.tasks" ? refusal("not_found", 404, "project_not_found", "none") : undefined);
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
+    const invalid = rejection(client.knowledgeProject(token, "-bad"));
+    const header = client.knowledgeProject(token, "alpha");
+    await held.arrived;
+    held.answer(listed());
+    await page;
+    expect(await rows).toMatchObject({ status: 404, failure: { code: "project_not_found" } });
+    expect(await invalid).toMatchObject({ status: 0, failure: { code: "invalid_project_id" } });
+    await expect(header).resolves.toMatchObject({ id: "alpha", name: "Alpha" });
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.tasks", "project.status"]);
+    // A manual refresh reads again, in turn.
+    await expect(client.knowledgeProject(token, "alpha")).resolves.toMatchObject({ id: "alpha" });
+    expect(server.ops().at(-1)).toBe("project.status");
+  });
+
+  it("never sends a read aborted before or while it waits, and rejects it at once with its reason", async () => {
+    const { server, client, token } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    const waiting = new AbortController();
+    const header = client.knowledgeProject(token, "alpha", waiting.signal);
+    const rows = client.knowledgeRequest(token, "tasks", tasks);
+    const before = new AbortController();
+    before.abort(new Error("left before"));
+    await held.arrived;
+    const reason = new Error("left while waiting");
+    waiting.abort(reason);
+    // Both settle while the read holding the turn is still unanswered.
+    expect(await rejection(header)).toBe(reason);
+    expect(await rejection(client.knowledgeIdentity(token, "account", before.signal))).toBe(before.reason);
+    await flush();
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
+    held.answer(listed());
+    await page;
+    await rows;
+    // A free turn does not send an aborted read either.
+    expect(await rejection(client.knowledgeRequest(token, "threads", tasks, before.signal))).toBe(before.reason);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.tasks"]);
+  });
+
+  it("frees the turn when the read holding it is cancelled", async () => {
+    const { server, client, token, lost } = await setup("account");
+    const held = hold(server, "project.list");
+    const cancel = new AbortController();
+    const page = rejection(client.knowledgeProjects(token, 0, cancel.signal));
+    const header = client.knowledgeProject(token, "alpha");
+    await held.arrived;
+    const reason = new Error("view left");
+    cancel.abort(reason);
+    expect(await page).toBe(reason);
+    await expect(header).resolves.toMatchObject({ id: "alpha" });
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "project.status"]);
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it("refuses the reads that waited through a lost login without sending them, and sends a later refresh", async () => {
+    const { server, client, token, lost } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = rejection(client.knowledgeProjects(token, 0));
+    const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
+    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    await held.arrived;
+    held.answer(lostLogin());
+    expect(await page).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
+    for (const error of [await rows, await identity]) {
+      expect(error).toMatchObject({ status: 401, reason: "session_lost", failure: { code: "invalid_credential" } });
+      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
+    }
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
+    await expect(client.knowledgeIdentity(token, "account")).resolves.toMatchObject({ principal: { id: "ada" } });
+    expect(server.ops().at(-1)).toBe("session.describe");
+  });
+
+  it("never sends a waiting read after the identity read found another account", async () => {
+    const { server, client, token, lost } = await setup("account");
+    const held = hold(server, "session.describe");
+    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const page = rejection(client.knowledgeProjects(token, 0));
+    await held.arrived;
+    held.answer(json(200, humanDescription("bob")));
+    expect(await identity).toMatchObject({ status: 401, reason: "account_changed" });
+    expect(await page).toMatchObject({ status: 401, reason: "session_lost" });
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.ops()).toEqual(["session.describe"]);
+  });
+
+  it("refuses a read that waited past the end of its tab handle without sending it", async () => {
+    const { server, client, tabs, token } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = rejection(client.knowledgeProjects(token, 0));
+    const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
+    await held.arrived;
+    tabs.endTabCoordination();
+    held.answer(listed());
+    expect(await page).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    expect(await rows).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    expect(server.ops()).not.toContain("knowledge.tasks");
+  });
+
+  it("queues neither writes, nor another session's reads, nor installation reads", async () => {
+    const { server, client, tab, token, credential } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    await held.arrived;
+    const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" };
+    await expect(client.knowledgeRequest(token, "create_task", input)).resolves.toMatchObject({ value: { id: "k1" } });
+    await expect(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 })).resolves.toBeDefined();
+    const other = client.createKnowledgeSession(credential, tab);
+    other.activate();
+    await expect(client.knowledgeIdentity(other.credential, "account")).resolves.toMatchObject({ principal: { id: "ada" } });
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.create_task", "legacy", "session.describe"]);
+    held.answer(listed());
+    await page;
+
+    const installed = await setup("token");
+    const blocked = hold(installed.server, "project.list");
+    const listing = installed.client.knowledgeProjects(installed.token, 0);
+    await blocked.arrived;
+    await expect(installed.client.knowledgeProject(installed.token, "alpha")).resolves.toMatchObject({ id: "alpha" });
+    blocked.answer(listed());
+    await listing;
+  });
+
+  it("refuses a read beyond the bound of waiting reads locally", async () => {
+    const { server, client, token } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    await held.arrived;
+    const leave = new AbortController();
+    const waiting = Array.from({ length: client.MAX_WAITING_KNOWLEDGE_READS }, () => rejection(client.knowledgeRequest(token, "tasks", tasks, leave.signal)));
+    expect(await rejection(client.knowledgeRequest(token, "tasks", tasks))).toMatchObject({ status: 0, failure: { code: "too_many_reads" } });
+    leave.abort(new Error("left"));
+    for (const error of await Promise.all(waiting)) expect(error).toBe(leave.signal.reason);
+    held.answer(listed());
+    await page;
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
+  });
+});
