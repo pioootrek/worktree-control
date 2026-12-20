@@ -544,10 +544,13 @@ uses the provider cookie. In token mode it sends the installation token.
 In open mode it sends no credential. There is no separate Knowledge sign-in.
 The controller checks access to the content and decides each approval.
 
-If a session expires while the controller is saving a change, the write
-can finish before the controller refuses to return the result. Check the
-record and its history before editing again. When retrying an unchanged
-request, keep the same idempotency key.
+If a session expires during a save, the controller can finish the write
+before it refuses to return the result. An incomplete error response can
+also leave the outcome unknown. The dashboard never resends a content
+write automatically. Check the record and its history before editing
+again. If the memory panel still offers a retry, it sends the original
+request with the same idempotency key. A failure to open a session before
+the dashboard sent the write leaves the record unchanged.
 
 In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
