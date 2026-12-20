@@ -9,7 +9,7 @@ import {
   isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, KNOWLEDGE_READ_INPUT_BYTES, KNOWLEDGE_WRITE_INPUT_BYTES, legacyKnowledgeRefusal,
   parseKnowledgeOperationCommand, readKnowledgeOperationInput, runKnowledgeOperationCommand,
 } from "./knowledge-operations";
-import { LEGACY_HTTP_OPERATIONS } from "./knowledge-management";
+import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas } from "../shared/contracts/knowledge";
 import { answersKnowledgeRequest } from "./session-describe";
 
 const cleanup: (() => void)[] = [];
@@ -60,13 +60,17 @@ describe("knowledge <name> parsing (D3-2b)", () => {
   });
 
   it("leaves Hub imports, the attachment family and project archive, restore and linking to the legacy command", () => {
-    for (const name of ["plan-import", "execute-import", ...LEGACY_HTTP_OPERATIONS]) {
+    const legacy = Object.keys(legacyKnowledgeSchemas);
+    for (const name of ["plan-import", "execute-import", ...legacy]) {
       expect(isKnowledgeOperationsCommand([name]), name).toBe(false);
       expect(isKnowledgeOperationsCommand(["--data-dir", "/d", name, "--json", "{}"]), name).toBe(false);
       expect(legacyKnowledgeRefusal(name), name).toBeUndefined();
     }
-    expect(LEGACY_HTTP_OPERATIONS).toEqual(["archive_project", "restore_project", "link_runtime",
-      "attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"]);
+    // The legacy command's one allowlist is the shared contract's: the attachment family and project archive, restore and linking.
+    expect([...legacy].sort()).toEqual(["archive_project", "attachment", "attachment_policy", "attachments", "check_attachment_batch",
+      "create_attachment", "link_runtime", "restore_project"]);
+    // No moved or removed name is in it, so neither command can serve one twice.
+    for (const name of ["project", "projects", "create_thread", ...knowledgeContentNames]) expect(isLegacyKnowledgeOperation(name), name).toBe(false);
     // `threads create` is routed before this command; `threads` alone is the read.
     expect(isKnowledgeOperationsCommand(["threads", "--json", "{}"])).toBe(true);
   });
@@ -171,6 +175,27 @@ describe("knowledge <name> socket answers (D3-2b)", () => {
     expect(answersKnowledgeRequest("task", { ...input, extra: 1 }, task)).toBe(false);
     expect(answersKnowledgeRequest("task", input, null)).toBe(false);
     expect(answersKnowledgeRequest("task", input, [task])).toBe(false);
+  });
+
+  it("refuses invalid data, tampered fields and names outside the content operations", () => {
+    // Invalid data: a wrong type, a value outside the release domain, a malformed project ID in the input.
+    expect(answersKnowledgeRequest("task", input, { ...task, revision: "1" })).toBe(false);
+    expect(answersKnowledgeRequest("task", input, { ...task, createdAt: new Date(at) })).toBe(false);
+    expect(answersKnowledgeRequest("task", input, { ...task, title: undefined })).toBe(false);
+    expect(answersKnowledgeRequest("task", { ...input, projectId: " project-a" }, task)).toBe(false);
+    expect(answersKnowledgeRequest("task", {}, task)).toBe(false);
+    // Tampered fields: the row's own project or ID, a nested addition.
+    expect(answersKnowledgeRequest("task", input, { ...task, projectId: "project-b" })).toBe(false);
+    expect(answersKnowledgeRequest("task", input, { ...task, id: "task-2" })).toBe(false);
+    expect(answersKnowledgeRequest("create_task", { projectId: "project-a", title: "Task", description: "Body" }, { value: { ...task, projectId: "project-b" } })).toBe(false);
+    // The same row answered for a list in another project.
+    const { description: _description, ...summary } = task;
+    expect(answersKnowledgeRequest("tasks", { projectId: "project-b" }, { items: [summary], nextOffset: null,
+      counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 }, total: 1 })).toBe(false);
+    // Names that are not content operations are never accepted, whatever the value.
+    for (const name of ["attachments", "archive_project", "project", "constructor", "__proto__", "toString"]) {
+      expect(answersKnowledgeRequest(name as never, input, task), name).toBe(false);
+    }
   });
 
   it("keeps the strict thread DTO for create_thread, in the requested project", () => {

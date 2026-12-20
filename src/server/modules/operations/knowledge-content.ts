@@ -344,6 +344,48 @@ function writeOperation(name: KnowledgeContentName, spec: Spec, ports: Knowledge
 }
 
 /**
+ * The resource slots of a request resolved in the request's own project, as
+ * the runner resolves them for any answer it can release: every slot of a
+ * content operation must belong to that project (`same_project`), so a
+ * record elsewhere is `not_found` and never projected.
+ */
+function resolvedInOwnProject(refs: Readonly<Record<string, ResourceRef>>): ResolvedResources {
+  const project = own(refs, "project") as ResourceRef | undefined;
+  if (project === undefined || project.kind !== "project") throw corrupt("invalid_projection");
+  const projectId = contractProjectId(project.id);
+  const resolved = Object.create(null) as Record<string, ResolvedResources[string]>;
+  for (const [slot, ref] of Object.entries(refs)) resolved[slot] = Object.freeze({ ref, projectId, version: 0, relation: null });
+  return Object.freeze(resolved);
+}
+
+/**
+ * Whether `value` is exactly the result `knowledge.<name>` releases for
+ * `input` (D3-2b): the operator CLI checks a private socket reply with it
+ * before printing anything. Pure: the shared parser of the operation, its
+ * resource slots resolved in the input's own project, its single projection
+ * (the one reads and writes release through) and its release allowlist must
+ * reproduce `value` unchanged, compared as canonical JSON. No definition,
+ * registry, port or authority is constructed or consulted.
+ *
+ * False, never a throw, for an unknown name, an input the operation refuses
+ * (an embedded key, an unknown field), a result about another project or
+ * record, a field outside the allowlist, a missing or changed field, or a
+ * value outside the release domain.
+ */
+export function isReleasedKnowledgeContentResult(name: KnowledgeContentName, input: unknown, value: unknown): boolean {
+  if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(SPECS, name)) return false;
+  try {
+    const request = parserOf(name)(input);
+    const resources = resolvedInOwnProject(resourcesOf(request, SPECS[name]));
+    const { keys, project } = projector(name);
+    const released = releaseValue<Record<string, unknown>>(project(value, resources), keys);
+    return canonicalJson(released) === canonicalJson(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The 26 frozen definitions, keyed by suffix, over bootstrap's ports. Throws
  * `TypeError` for incomplete ports.
  */

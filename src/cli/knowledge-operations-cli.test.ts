@@ -128,6 +128,67 @@ describe("knowledge <name> offline under the controller lock (D3-2b)", () => {
   });
 });
 
+/** `value` with every string equal to `from` replaced by `to`, at any depth. */
+function replaced(value: unknown, from: string, to: unknown): unknown {
+  if (value === from) return to;
+  if (Array.isArray(value)) return value.map(item => replaced(item, from, to));
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replaced(item, from, to)]));
+  return value;
+}
+
+describe("knowledge <name> answers of real stores (D3-2b)", () => {
+  it("accepts each family's real answer only for its own request, project and record", async () => {
+    const f = fixture();
+    const last = () => JSON.parse(f.lines.pop()!) as Record<string, unknown>;
+    const P = "project-a";
+    await f.run(["create_thread", "--json", JSON.stringify({ projectId: P, title: "Thread", body: "Body" })]);
+    const threadId = (last().thread as { id: string }).id;
+    const memoryInput = { projectId: P, title: "Memory", body: "Body", category: "note", tags: ["tag"], legacyId: null, sources: [{ kind: "thread", id: threadId, revision: 1 }] };
+    await f.run(["create_memory", "--json", JSON.stringify(memoryInput)]);
+    const created = last();
+    const memoryId = (created.value as { id: string }).id;
+    const reads = [
+      ["memory", { projectId: P, memoryId }, "memoryId"],
+      ["thread", { projectId: P, threadId }, "threadId"],
+      ["relations", { projectId: P, recordId: memoryId, recordKind: "memory" }, null],
+    ] as const;
+    const answers: Array<[name: Parameters<typeof answersKnowledgeRequest>[0], input: Record<string, unknown>, answer: Record<string, unknown>, record: string | null]> = [
+      ["create_memory", memoryInput, created, null],
+    ];
+    for (const [name, input, record] of reads) {
+      await f.run([name, "--json", JSON.stringify(input)]);
+      answers.push([name, input, last(), record]);
+    }
+    expect(f.errors).toEqual([]);
+    for (const [name, input, answer, record] of answers) {
+      expect(answersKnowledgeRequest(name, input, answer), name).toBe(true);
+      // Another project in the request: every slot resolves there, so no row of project-a can be its answer.
+      if (name !== "relations") expect(answersKnowledgeRequest(name, { ...input, projectId: "project-b" }, answer), name).toBe(false);
+      // Another record in the request.
+      if (record !== null) expect(answersKnowledgeRequest(name, { ...input, [record]: "other-record" }, answer), name).toBe(false);
+      if (name === "relations") continue;
+      // Tampered fields: the row moved to another project, an unlisted top-level field, a field of the wrong type.
+      const moved = replaced(answer, P, "project-b");
+      expect(JSON.stringify(moved), name).not.toBe(JSON.stringify(answer));
+      expect(answersKnowledgeRequest(name, input, moved), name).toBe(false);
+      expect(answersKnowledgeRequest(name, input, { ...answer, unlisted: true }), name).toBe(false);
+      expect(answersKnowledgeRequest(name, input, replaced(answer, name === "thread" ? threadId : memoryId, 42)), name).toBe(false);
+      // Invalid input: the operation's own parse refuses it, so nothing can answer it.
+      expect(answersKnowledgeRequest(name, { ...input, unknownField: 1 }, answer), name).toBe(false);
+    }
+
+    // Through a socket that answers with the real memory: printed for its own request, refused for another record.
+    const memory = answers[1]![2];
+    const requests = await fakeController(f, () => ({ status: 200, body: memory }));
+    await expect(f.run(["memory", "--json", JSON.stringify({ projectId: P, memoryId: "other-record" })]))
+      .rejects.toMatchObject({ error: { category: "unavailable", reason: "admin_invalid_response", effect: null } });
+    expect(f.lines).toEqual([]);
+    await f.run(["memory", "--json", JSON.stringify({ projectId: P, memoryId })]);
+    expect(last()).toEqual(memory);
+    expect(requests.map(request => request.url)).toEqual(["/api/operations/knowledge.memory", "/api/operations/knowledge.memory"]);
+  });
+});
+
 describe("knowledge <name> through the private socket (D3-2b)", () => {
   it("the key is the header, a replay is the same DTO, a changed request conflicts, and nothing runs offline", async () => {
     const f = fixture();

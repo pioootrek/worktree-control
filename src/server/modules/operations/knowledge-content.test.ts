@@ -9,7 +9,8 @@ import { IDEMPOTENCY_RECORD_BYTES } from "./adapters/sqlite-idempotency";
 import type { CurrentAuthority } from "./authentication-context";
 import { OperationError } from "./errors";
 import {
-  createKnowledgeContentOperations, KNOWLEDGE_CONTENT_RELEASED_BYTES, KNOWLEDGE_CONTENT_RETAINED_BYTES, type KnowledgeContentPorts,
+  createKnowledgeContentOperations, isReleasedKnowledgeContentResult, KNOWLEDGE_CONTENT_RELEASED_BYTES, KNOWLEDGE_CONTENT_RETAINED_BYTES,
+  type KnowledgeContentPorts,
 } from "./knowledge-content";
 import { knowledgeRecordRef } from "./knowledge-record";
 import { OperationRegistry, type AdmittedCommitScope, type AnyOperation, type MutationOperation, type PhaseScope, type ReadOperation } from "./operation";
@@ -643,6 +644,89 @@ describe("knowledge content: the candidate before the commit point", () => {
     const resources = resolvedFor("update_task_state");
     expect(op.project({ value: { task: 1 } }, { resources } as unknown as ReleaseContext)).toEqual({ echo: { value: { task: 1 } } });
     expect(projection.calls).toEqual([{ family: "record", name: "update_task_state", value: { value: { task: 1 } }, resources }]);
+  });
+});
+
+describe("knowledge content: the released-result check of the operator CLI", () => {
+  /** The projection reproduces its input: the check then accepts exactly what passes the allowlist and equality. */
+  const identity = () => { projection.override = (_, value) => value as Record<string, unknown>; };
+
+  it("accepts the released result of every operation, projected over its slots resolved in the input's project", () => {
+    identity();
+    for (const name of knowledgeContentNames) {
+      projection.calls.length = 0;
+      expect(isReleasedKnowledgeContentResult(name, samples()[name], { echo: { name } }), name).toBe(true);
+      expect(projection.calls, name).toHaveLength(1);
+      const [call] = projection.calls;
+      expect(call!.family, name).toBe(MEMORY_FAMILY.includes(name) ? "memory" : "record");
+      // The same slots the definition names, each resolved in the input's project, nothing else.
+      const op = harness().operations[name] as Read;
+      const refs = op.resources(op.parse(samples()[name]));
+      const resources = call!.resources as ResolvedResources;
+      expect(Object.keys(resources).sort(), name).toEqual(Object.keys(refs).sort());
+      for (const [slot, ref] of Object.entries(refs)) expect(resources[slot], `${name}.${slot}`).toMatchObject({ ref, projectId: P, relation: null });
+      expect(Object.isFrozen(resources)).toBe(true);
+    }
+  });
+
+  it("resolves the slots in the request's project and record, so an answer about another is the projection's to refuse", () => {
+    identity();
+    expect(isReleasedKnowledgeContentResult("supersede_memory", { ...samples().supersede_memory, projectId: "project-b", memoryId: "m9" }, { echo: 1 })).toBe(true);
+    const resources = projection.calls[0]!.resources as ResolvedResources;
+    expect(resources.project).toMatchObject({ ref: { kind: "project", id: "project-b" }, projectId: "project-b" });
+    expect(resources.record).toMatchObject({ ref: knowledgeRecordRef("project-b" as ProjectId, "memory", "m9"), projectId: "project-b" });
+    expect(resources.replacement).toMatchObject({ ref: knowledgeRecordRef("project-b" as ProjectId, "memory", "m2"), projectId: "project-b" });
+    // The record of `relations` and `history` is of the input's own kind.
+    projection.calls.length = 0;
+    expect(isReleasedKnowledgeContentResult("relations", { projectId: P, recordId: "t7", recordKind: "task" }, { echo: 1 })).toBe(true);
+    expect((projection.calls[0]!.resources as ResolvedResources).record!.ref).toEqual(knowledgeRecordRef(P as ProjectId, "task", "t7"));
+    // A projection that refuses the answer for these resources is a refusal here, never a throw.
+    projection.override = () => { throw new OperationError("internal", "invalid_projection"); };
+    expect(isReleasedKnowledgeContentResult("memory", samples().memory, { echo: 1 })).toBe(false);
+  });
+
+  it("refuses an input the operation's parse refuses, before any projection", () => {
+    identity();
+    const refused: Array<[KnowledgeContentName, unknown]> = [
+      ["create_task", { ...samples().create_task, idempotencyKey: "k" }],
+      ["task", { ...samples().task, unknown: 1 }],
+      ["task", { taskId: "t1" }],
+      ["task", { ...samples().task, projectId: " project-a" }],
+      ["relations", { ...samples().relations, recordKind: "attachment" }],
+      ["memories", null],
+      ["memories", [samples().memories]],
+    ];
+    for (const [name, input] of refused) expect(isReleasedKnowledgeContentResult(name, input, { echo: 1 }), JSON.stringify(input)).toBe(false);
+    expect(projection.calls).toEqual([]);
+  });
+
+  it("refuses names outside the 26 without projecting", () => {
+    identity();
+    for (const name of ["create_thread", "attachments", "archive_project", "project", "constructor", "__proto__", "hasOwnProperty", "", 1, null]) {
+      expect(isReleasedKnowledgeContentResult(name as KnowledgeContentName, { projectId: P }, { echo: 1 }), String(name)).toBe(false);
+    }
+    expect(projection.calls).toEqual([]);
+  });
+
+  it("refuses a value the projection changes, a field outside the allowlist and a value outside the release domain", () => {
+    projection.override = (_, value) => ({ echo: (value as { echo: unknown }).echo === "tampered" ? "projected" : (value as { echo: unknown }).echo });
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: "kept" })).toBe(true);
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: "tampered" })).toBe(false);
+    identity();
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: 1, extra: 2 })).toBe(false);
+    for (const value of [{ echo: new Date(0) }, { echo: () => 1 }, null, "text", [{ echo: 1 }]]) {
+      expect(isReleasedKnowledgeContentResult("task", samples().task, value), String(value)).toBe(false);
+    }
+    // Key order does not matter: the comparison is canonical.
+    projection.override = () => ({ echo: { b: 2, a: 1 } });
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: { a: 1, b: 2 } })).toBe(true);
+  });
+
+  it("calls no port: the check needs no definition, store or authority", () => {
+    identity();
+    const h = harness();
+    for (const name of knowledgeContentNames) isReleasedKnowledgeContentResult(name, samples()[name], { echo: 1 });
+    expect(h.calls).toEqual([]);
   });
 });
 

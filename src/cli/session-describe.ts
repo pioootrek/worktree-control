@@ -14,12 +14,12 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { AuthenticationService, ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  canonicalJson, createKnowledgeContentOperations, isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult,
-  isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, releaseValue, sessionDescribe,
-  type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult, type ReleaseContext, type ResolvedResources, type ResourceRef,
+  isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedKnowledgeContentResult,
+  isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
+  type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
-  projectId as contractProjectId, projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type ProjectId, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+  projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
 import { AUTH_CLI_ACTOR } from "./auth-management";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
@@ -498,74 +498,21 @@ export function knowledgeInputRefusal(write: boolean, category: "invalid_request
   return new SessionDescribeError(publicError(new OperationError(category, reason, { effect: write ? "not_started" : null })));
 }
 
-/** The parts of a content definition the answer check uses: its own parse, resources, projection and allowlist. */
-interface KnowledgeContentDefinition {
-  parse(raw: unknown): unknown;
-  resources(input: unknown): Readonly<Record<string, ResourceRef>>;
-  project(result: unknown, release: ReleaseContext): unknown;
-  publicKeys: readonly string[];
-}
-
-let knowledgeDefinitions: Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>> | undefined;
-/**
- * The 26 definitions over ports that are never reached: only their pure
- * parse, resource, projection and allowlist members are used here, never a
- * read, an effect or a notification.
- */
-function knowledgeContentDefinitions(): Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>> {
-  const unreachable = (): never => { throw new OperationError("internal", "answer_check_only"); };
-  knowledgeDefinitions ??= createKnowledgeContentOperations({ projectStatus: unreachable, principal: unreachable, id: unreachable,
-    changed() { /* never called */ }, execute: unreachable }) as unknown as Readonly<Record<KnowledgeContentName, KnowledgeContentDefinition>>;
-  return knowledgeDefinitions;
-}
-
-/**
- * The resources a definition names for the input, resolved as the runner
- * resolves them in the input's own project. Every slot of a content
- * operation must belong to that project (`same_project`), so an answer about
- * a record elsewhere could never have been released.
- */
-function resolvedInProject(refs: Readonly<Record<string, ResourceRef>>): ResolvedResources {
-  const project = Object.prototype.hasOwnProperty.call(refs, "project") ? refs.project : undefined;
-  if (!project || project.kind !== "project") throw new OperationError("internal", "invalid_projection");
-  const projectId: ProjectId = contractProjectId(project.id);
-  const resolved = Object.create(null) as Record<string, ResolvedResources[string]>;
-  for (const [slot, ref] of Object.entries(refs)) resolved[slot] = Object.freeze({ ref, projectId, version: 0, relation: null });
-  return Object.freeze(resolved);
-}
-
-/**
- * The release context of the answer check. The content projections read only
- * `resources`; every authority question fails closed, so a projection that
- * ever asked one could never accept an answer here.
- */
-function answerContext(resources: ResolvedResources): ReleaseContext {
-  const closed = (): never => { throw new OperationError("internal", "invalid_projection"); };
-  return Object.freeze({ actorKind: "operator" as const, fullAuthority: true, resources,
-    ownsSession: closed, can: closed, owns: closed, canInstallation: closed, visible: closed, filter: closed, page: closed });
-}
-
 /**
  * Whether a socket reply is exactly what `knowledge.<name>` releases for this
- * input: the definition's own parse and resources, its projection over them
- * and its release allowlist reproduce the reply unchanged, as the runner
- * releases a fresh answer and a replay. A reply about another record or
- * project fails the projection's resource checks. `create_thread` keeps the
- * strict DTO of `knowledge threads create`, in the requested project.
+ * input. A content operation is checked by `isReleasedKnowledgeContentResult`:
+ * the operation's own parse, its resource slots resolved in the input's
+ * project, its projection and its release allowlist must reproduce the reply
+ * unchanged, as the runner releases a fresh answer and a replay; a reply
+ * about another record or project fails the projection's resource checks. No
+ * definition or port is constructed here. `create_thread` keeps the strict
+ * DTO of `knowledge threads create`, in the requested project.
  */
 export function answersKnowledgeRequest(name: KnowledgeContentName | "create_thread", input: Record<string, unknown>, value: unknown): boolean {
   if (name === "create_thread") {
     return isReleasedThreadResult(value) && (value as { thread: { projectId: unknown } }).thread.projectId === input.projectId;
   }
-  try {
-    const definition = knowledgeContentDefinitions()[name];
-    if (definition === undefined) return false;
-    const resources = resolvedInProject(definition.resources(definition.parse(input)));
-    const released = releaseValue<object>(definition.project(value, answerContext(resources)), definition.publicKeys);
-    return canonicalJson(released) === canonicalJson(value);
-  } catch {
-    return false;
-  }
+  return isReleasedKnowledgeContentResult(name, input, value);
 }
 
 /** One parsed `knowledge <name>` request, its input already read and bounded. */
