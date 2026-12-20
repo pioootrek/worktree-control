@@ -11,7 +11,8 @@ import { useI18n } from "@/i18n/provider";
 import { knowledgeSourceHref as sourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeMemory, KnowledgeSearchHit } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgePage, KnowledgeInput, KnowledgeOperation } from "@/shared/contracts/knowledge";
-import { knowledgeRequest, KnowledgeClientError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, KnowledgeClientError, KnowledgeWriteOutcomeError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import type { KnowledgeApprovalHint } from "./knowledge-hints";
 import { MemoryEditor, knowledgeRetryKey } from "./memory-editor";
 import { fieldClass } from "./knowledge-editor";
 import type { KnowledgeTab } from "./use-knowledge";
@@ -21,10 +22,12 @@ import { MemoryHistory } from "./memory-history";
 export { knowledgeSourceHref as sourceHref } from "@/shared/contracts/knowledge-links";
 
 type MemoryPanelProps = {
-  token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; writable: boolean; approvable: boolean; changeVersion: number;
+  token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; writable: boolean; changeVersion: number;
+  /** Which approval control to offer, from the session description, or `unavailable` outside an active project; the controller decides each approval. */
+  approval: KnowledgeApprovalHint | "unavailable";
   /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
   access: KnowledgeAccess;
-  /** Token-only attachment routes are hidden when the session cannot authorize them (account mode). */
+  /** Attachment views are hidden for the account session until its attachment operations exist (D3-2c). */
   attachments?: boolean;
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
 };
@@ -60,7 +63,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
   return <MemoryPanelContent key={props.recordId} {...props} onSelect={(tab, id, replyId, fromSearch) => { setReaderExpanded(false); props.onSelect(tab, id, replyId, fromSearch); }} search={search} setSearch={setSearch} filtersOpen={filtersOpen} setFiltersOpen={setFiltersOpen} readerExpanded={readerExpanded} setReaderExpanded={setReaderExpanded} listScrollRef={listScrollRef} returnFocusIdRef={returnFocusIdRef} />;
 }
 
-function MemoryPanelContent({ token, access, principalId, projectId, recordId, writable, approvable, attachments = true, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
+function MemoryPanelContent({ token, access, principalId, projectId, recordId, writable, approval, attachments = true, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
   search: MemorySearchState; setSearch: (value: MemorySearchState) => void;
   filtersOpen: boolean; setFiltersOpen: (value: boolean) => void; readerExpanded: boolean; setReaderExpanded: (value: boolean) => void;
   listScrollRef: React.RefObject<number>; returnFocusIdRef: React.RefObject<string>;
@@ -137,12 +140,18 @@ function MemoryPanelContent({ token, access, principalId, projectId, recordId, w
       await knowledgeRequest(token, attempt.operation, attempt.input);
       setPending(null); setVersion(v => v + 1);
     } catch (error) {
-      if (error instanceof KnowledgeClientError && error.status < 500) setPending(null);
-      setError(error instanceof KnowledgeClientError && error.failure.code === "revision_conflict" ? "knowledge.conflict" : "knowledge.saveFailed");
+      // A definite refusal releases the key. An uncertain outcome keeps the attempt: only the person's retry repeats it, with the same key.
+      if (error instanceof KnowledgeClientError) setPending(null);
+      setError(error instanceof KnowledgeClientError
+        ? error.failure.code === "revision_conflict" ? "knowledge.conflict"
+          : error.reason === "fresh_login_required" ? "knowledge.approveRelogin"
+          : error.failure.code === "invalid_credential" ? "knowledge.sessionExpired" : "knowledge.saveFailed"
+        : error instanceof KnowledgeWriteOutcomeError ? "knowledge.outcomeUnknown" : "knowledge.saveFailed");
       setVersion(v => v + 1);
     } finally { setBusy(false); }
   };
   const editorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const approvalHelp = Boolean(record && (approval === "relogin" || approval === "denied") && record.status === "active" && !record.approval);
   const activeFilterCount = Number(Boolean(kind)) + Number(Boolean(tag)) + Number(Boolean(legacyId)) + Number(Boolean(status)) + Number(inactive);
   return <div className="flex min-h-0 flex-1 flex-col gap-3">
     <form key={`${query}\0${tag}\0${legacyId}\0${kind}\0${status}\0${inactive}`} className={`space-y-3 ${recordId ? "hidden lg:block" : ""}`} onSubmit={event => { event.preventDefault(); const data = new FormData(event.currentTarget); changeSearch({ query: String(data.get("query") ?? ""), tag: String(data.get("tag") ?? ""), legacyId: String(data.get("legacy") ?? ""), kind: String(data.get("kind")) as typeof kind, status: String(data.get("status") ?? "") as typeof status, inactive: data.has("inactive"), offset: 0 }); setError(""); setVersion(v => v + 1); }}>
@@ -202,9 +211,10 @@ function MemoryPanelContent({ token, access, principalId, projectId, recordId, w
         {!documentOpen && <>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!writable || record.status !== "active" || busy || Boolean(pending)} onClick={event => { editorTriggerRef.current = event.currentTarget; setEditor("edit"); }}>{t("knowledge.editMemory")}</Button>
-          <Button disabled={!approvable || record.status !== "active" || Boolean(record.approval) || busy || Boolean(pending)} onClick={() => void mutate("approve_memory")}>{t("knowledge.approve")}</Button>
+          <Button disabled={approval !== "allowed" || record.status !== "active" || Boolean(record.approval) || busy || Boolean(pending)} aria-describedby={approvalHelp ? `memory-approval-help-${record.id}` : undefined} onClick={() => void mutate("approve_memory")}>{t("knowledge.approve")}</Button>
           <Button variant="outline" disabled={!writable || record.status === "superseded" || busy || Boolean(pending)} onClick={() => void mutate(record.status === "archived" ? "restore_memory" : "archive_memory")}>{t(record.status === "archived" ? "knowledge.restoreMemory" : "knowledge.archiveMemory")}</Button>
         </div>
+        {approvalHelp && <p id={`memory-approval-help-${record.id}`} className="text-sm text-muted-foreground">{t(approval === "relogin" ? "knowledge.approveRelogin" : "knowledge.approveNotPermitted")}</p>}
         {record.status === "active" && <div className="space-y-2"><Label htmlFor="memory-replacement">{t("knowledge.replacementId")}</Label><Input id="memory-replacement" value={replacement} onChange={e => setReplacement(e.target.value)} /><Button variant="outline" disabled={!writable || !replacement.trim() || busy || Boolean(pending)} onClick={() => void mutate("supersede_memory")}>{t("knowledge.supersede")}</Button></div>}
         <details className="border-t border-border pt-4"><summary className="cursor-pointer font-medium">{t("knowledgeLayout.moreDetails")}</summary><div className="space-y-3 pt-3"><p className="text-sm text-muted-foreground">{t("knowledge.attribution", { author: record.createdBy, revision: record.revision })}</p><p className="break-all text-xs text-muted-foreground">{record.id}</p><p className="break-words text-sm">{record.tags.join(", ")}{record.legacyId ? ` · ${record.legacyId}` : ""}</p><h4 className="font-medium">{t("knowledge.sources")}</h4><ul className="space-y-2">{record.sources.map((source, index) => <li className="break-all text-sm" key={index}>{source.kind === "repository" ? `${source.sourceId} · ${source.repository} · ${source.commit}:${source.path}` : source.kind === "reply" ? `${source.id} · r${source.revision}` : <a className="underline" href={sourceHref(projectId, source)}>{source.kind === "external" ? source.label : `${source.id} · r${source.revision}`}</a>}</li>)}</ul>{record.supersededBy && <a className="block break-all underline" href={sourceHref(projectId, { kind: "memory", ...record.supersededBy })}>{t("knowledge.replacement")}: {record.supersededBy.id} · r{record.supersededBy.revision}</a>}</div></details>
         {record.reading?.kind === "imported-note" && record.reading.bodyFormat !== "text" && <details className="border-t border-border pt-4"><summary className="cursor-pointer font-medium">{t("knowledge.originalPayload")}</summary><pre className="mt-3 max-h-80 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/50 p-3 text-xs">{record.body}</pre></details>}

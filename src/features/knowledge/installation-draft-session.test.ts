@@ -54,10 +54,25 @@ describe("installation draft session", () => {
     expect(installation.read()).toBeNull();
     installation.write({ body: "token draft", idempotencyKey: "k1" });
     expect(openKnowledgeDraftStore("open", LEGACY_INSTALLATION_KEY, parts).read()).toBeNull();
-    expect(openKnowledgeDraftStore("scoped", LEGACY_INSTALLATION_KEY, parts).read()).toBeNull();
     expect(openKnowledgeDraftStore("installation", LEGACY_INSTALLATION_KEY, ["record", "installation", "p", "task", "other"]).read()).toBeNull();
     expect(openKnowledgeDraftStore("installation", LEGACY_INSTALLATION_KEY, parts).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
     expect(JSON.parse(storage.getItem(LEGACY_INSTALLATION_KEY)!)).toEqual({ body: "before tracking", idempotencyKey: "old" });
+  });
+
+  it("never reads a draft of the retired scoped access, even inside the current session", () => {
+    const installation = openKnowledgeDraftStore("installation", "", parts);
+    installation.write({ body: "token draft", idempotencyKey: "k1" });
+    const scope = storage.getItem(SCOPE_KEY);
+    // Negative control: the entry the removed separate Knowledge credential would have written in this scope.
+    const scopedKey = `${ENTRY_PREFIX}${scope}:scoped:${parts.join(":")}`;
+    storage.setItem(scopedKey, JSON.stringify({ body: "separate credential draft", idempotencyKey: "s1" }));
+    expect(storage.getItem(scopedKey)).not.toBeNull();
+    expect(openKnowledgeDraftStore("installation", "", parts).read()).toEqual({ body: "token draft", idempotencyKey: "k1" });
+    expect(openKnowledgeDraftStore("open", "", parts).read()).toBeNull();
+    expect(openKnowledgeDraftStore("account", "knowledge:draft:account-1:p:task:new", parts).read()).toBeNull();
+    endInstallationDraftSession();
+    expect(storage.getItem(scopedKey)).toBeNull();
+    expect(entries()).toEqual([]);
   });
 
   it("keeps account drafts on their principal key and adds no installation storage", () => {

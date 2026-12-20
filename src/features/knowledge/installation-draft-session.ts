@@ -1,11 +1,10 @@
 import type { KnowledgeAccess } from "./knowledge-client";
 
 /**
- * Knowledge editor drafts of the installation dashboard (open, installation
- * and scoped access) are kept per dashboard session. Every view of that
- * dashboard reports the principal `installation` (or one agent account), so a
- * principal-keyed draft would outlive sign-out, a refused credential or a
- * switch to open mode. The session is a random, opaque scope stored in this
+ * Knowledge editor drafts of the installation dashboard (open and
+ * installation access) are kept per dashboard session. Every view of that
+ * dashboard reports the principal `installation`, so a principal-keyed draft
+ * would outlive sign-out, a refused credential or a switch to open mode. The session is a random, opaque scope stored in this
  * tab's session storage: it contains no credential and nothing derived from
  * one, survives a reload of the same session, and ends only when the
  * dashboard calls `endInstallationDraftSession`. Account mode keeps its
@@ -60,6 +59,8 @@ function createScope(store: Storage): string | null {
  * discarded, editors opened during it can no longer write storage or deliver
  * late results, and the next editor starts a new scope. Call it on a refused
  * credential, on an explicit sign-in (including a sign-in link) and on sign-out.
+ * Entries of any access mode under the session prefix are removed, including
+ * ones no current mode writes.
  */
 export function endInstallationDraftSession(): void {
   epoch += 1;

@@ -5,13 +5,14 @@ import type { KnowledgeAttachmentPolicy } from "@/shared/contracts/knowledge-att
 import { useI18n } from "@/i18n/provider";
 import { Button } from "@/components/ui/button";
 import { knowledgeRequest, isKnowledgeAccessError, type KnowledgeCredential } from "./knowledge-client";
+import { credentialKey } from "./knowledge-hints";
 
 export function AttachmentCapacity({ token, projectId, refreshVersion }: { token: KnowledgeCredential; projectId: string; refreshVersion: number }) {
   const { t, locale } = useI18n();
   const [open, setOpen] = useState(false);
   const [retry, setRetry] = useState(0);
   const [state, setState] = useState<{ version: string; policy?: KnowledgeAttachmentPolicy; error?: "denied" | "failed" }>();
-  const version = `${token}:${projectId}:${refreshVersion}:${retry}`;
+  const version = `${credentialKey(token)}:${projectId}:${refreshVersion}:${retry}`;
   useEffect(() => {
     if (!open) return;
     const abort = new AbortController();

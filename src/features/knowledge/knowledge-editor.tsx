@@ -7,11 +7,38 @@ import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFailure, KnowledgeTask, KnowledgeTaskPriority, KnowledgeTaskStatus, KnowledgeThread } from "@/shared/contracts/knowledge";
-import { KnowledgeClientError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { KnowledgeClientError, KnowledgeWriteOutcomeError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import { openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
 
 function retryKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** The code an editor stores for a write whose effect the client cannot rule out. */
+export const WRITE_OUTCOME_UNKNOWN = "write_outcome_unknown";
+
+/**
+ * The failure an editor keeps with its draft. An uncertain write keeps the
+ * draft's key: only the person's next save repeats it, with the same key, so
+ * a completed write is replayed rather than written twice. A refusal the
+ * client made before sending anything (`invalid_idempotency_key`) is the
+ * only case that may replace the key, because no request carried it.
+ */
+export function editorFailure(error: unknown): KnowledgeFailure {
+  if (error instanceof KnowledgeWriteOutcomeError) return { code: WRITE_OUTCOME_UNKNOWN, error: "Write outcome unknown" };
+  if (error instanceof KnowledgeClientError) return error.failure;
+  return { code: WRITE_OUTCOME_UNKNOWN, error: "Write outcome unknown" };
+}
+export const unsentKeyRefusal = (error: unknown) => error instanceof KnowledgeClientError && error.status === 0 && error.reason === "invalid_idempotency_key";
+const sessionLostCode = (code: string) => code === "credential_invalid" || code === "invalid_credential";
+
+/** The message key of a stored editor failure. */
+export function editorFailureMessage(code: string): "knowledge.conflict" | "knowledge.retryConflict" | "knowledge.sessionExpired" | "knowledge.outcomeUnknown" | "knowledge.saveFailed" {
+  if (code === "revision_conflict") return "knowledge.conflict";
+  if (code === "idempotency_conflict") return "knowledge.retryConflict";
+  if (sessionLostCode(code)) return "knowledge.sessionExpired";
+  if (code === WRITE_OUTCOME_UNKNOWN) return "knowledge.outcomeUnknown";
+  return "knowledge.saveFailed";
 }
 
 export const fieldClass = "w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -78,15 +105,15 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
       onSaved(mode === "reply" ? record!.id : result.value.task?.id ?? result.value.id, mode === "reply" || mode === "thread" ? "discussions" : "backlog");
     } catch (error) {
       if (!current()) return;
-      const failure = error instanceof KnowledgeClientError ? error.failure : { code: "network_error", error: "Network error" };
-      persist({ ...draft, error: failure });
+      const failure = editorFailure(error);
+      persist({ ...draft, ...(unsentKeyRefusal(error) ? { idempotencyKey: retryKey() } : {}), error: failure });
       if (failure.code === "revision_conflict") onConflict();
     } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
   const conflict = draft.error?.code === "revision_conflict";
   return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
     <h3 className="text-lg font-semibold">{t(mode === "reply" ? "knowledge.reply" : mode === "edit" ? "knowledge.edit" : mode === "from_thread" ? "knowledge.fromThread" : mode === "thread" ? "knowledge.addDiscussion" : "knowledge.addTask")}</h3>
-    {draft.error && <Alert variant="destructive"><AlertDescription>{t(conflict ? "knowledge.conflict" : draft.error.code === "idempotency_conflict" ? "knowledge.retryConflict" : draft.error.code === "credential_invalid" || draft.error.code === "invalid_credential" ? "knowledge.sessionExpired" : "knowledge.saveFailed")}</AlertDescription></Alert>}
+    {draft.error && <Alert variant="destructive"><AlertDescription>{t(editorFailureMessage(draft.error.code))}</AlertDescription></Alert>}
     {conflict && record && <div className="space-y-2">
       <p>{t("knowledge.savedVersion", { revision: record.revision })}</p>
       <p className="font-medium">{record.title}</p>

@@ -1,20 +1,22 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { KnowledgeTaskCounts, KnowledgeTaskPage, KnowledgeFilters, KnowledgeRelationView, KnowledgePage, KnowledgeProjectSummary, KnowledgeReplyPage, KnowledgeTask, KnowledgeTaskSummary, KnowledgeThread, KnowledgeThreadSummary } from "@/shared/contracts/knowledge";
-import { isKnowledgeAccessError, knowledgeIdentity, knowledgeRequest, type KnowledgeAccess, type KnowledgeIdentity, type KnowledgeCredential } from "./knowledge-client";
+import type { KnowledgeTaskCounts, KnowledgeTaskPage, KnowledgeFilters, KnowledgeRelationView, KnowledgePage, KnowledgeReplyPage, KnowledgeTask, KnowledgeTaskSummary, KnowledgeThread, KnowledgeThreadSummary } from "@/shared/contracts/knowledge";
+import {
+  isKnowledgeAccessError, knowledgeIdentity, knowledgeProject, knowledgeProjects, knowledgeRequest,
+  type KnowledgeAccess, type KnowledgeCredential, type KnowledgeIdentity, type KnowledgeProjectEntry, type KnowledgeProjectHeader,
+} from "./knowledge-client";
+import { sameKnowledgeIdentity } from "./knowledge-hints";
 
 export type KnowledgeTab = "backlog" | "discussions" | "memory";
 export interface KnowledgeSelection { projectId: string; tab: KnowledgeTab; recordId: string; replyId?: string }
 const emptyPage = <T,>(): KnowledgePage<T> => ({ items: [], nextOffset: null });
-/** Keep the current object when nothing changed, so reads keyed on the identity do not repeat. */
-const sameIdentity = (current: KnowledgeIdentity | null, next: KnowledgeIdentity) => current !== null && current.principal.id === next.principal.id
-  && current.principal.kind === next.principal.kind && current.installationAuthority === next.installationAuthority;
 
 export function useKnowledge(token: KnowledgeCredential, change: { version: number; projectIds: string[] }, access: KnowledgeAccess) {
   const [identity, setIdentity] = useState<KnowledgeIdentity | null>(null);
-  const [project, setProject] = useState<KnowledgeProjectSummary | null>(null);
-  const [projects, setProjects] = useState(emptyPage<KnowledgeProjectSummary>);
+  // Only the fields `project.list` and `project.status` report; nothing is filled in for the rest.
+  const [project, setProject] = useState<KnowledgeProjectHeader | null>(null);
+  const [projects, setProjects] = useState(emptyPage<KnowledgeProjectEntry>);
   const [projectOffset, setProjectOffset] = useState(0);
   const [selection, setSelection] = useState<KnowledgeSelection>({ projectId: "", tab: "backlog", recordId: "" });
   const [ready, setReady] = useState(false);
@@ -90,10 +92,10 @@ export function useKnowledge(token: KnowledgeCredential, change: { version: numb
     const abort = new AbortController();
     void Promise.all([
       knowledgeIdentity(token, access, abort.signal),
-      knowledgeRequest<KnowledgePage<KnowledgeProjectSummary>>(token, "projects", { offset: projectOffset }, abort.signal),
+      knowledgeProjects(token, projectOffset, abort.signal),
     ]).then(([who, page]) => {
       if (abort.signal.aborted) return;
-      setIdentity(current => sameIdentity(current, who) ? current : who); setProjects(page); setSessionError(false); setDiscoveryError(false);
+      setIdentity(current => sameKnowledgeIdentity(current, who) ? current : who); setProjects(page); setSessionError(false); setDiscoveryError(false);
       if (!selectionRef.current.projectId && page.items[0]) {
         const projectId = page.items[0].id;
         changeSelection({ ...selectionRef.current, projectId });
@@ -120,7 +122,7 @@ export function useKnowledge(token: KnowledgeCredential, change: { version: numb
           selection.tab === "memory" ? Promise.resolve(emptyPage<KnowledgeTaskSummary | KnowledgeThreadSummary>()) : knowledgeRequest<KnowledgePage<KnowledgeTaskSummary | KnowledgeThreadSummary>>(token, selection.tab === "backlog" ? "tasks" : "threads", { projectId, offset, ...(selection.tab === "backlog" ? filters : { query: filters.query }) }, abort.signal),
           selection.recordId && selection.tab !== "memory" ? knowledgeRequest<KnowledgeTask | KnowledgeThread>(token, selection.tab === "backlog" ? "task" : "thread", { projectId, ...(selection.tab === "backlog" ? { taskId: selection.recordId } : { threadId: selection.recordId }) }, abort.signal) : Promise.resolve(null),
           selection.recordId && selection.tab === "discussions" ? knowledgeRequest<KnowledgeReplyPage>(token, "replies", { projectId, threadId: selection.recordId, offset: replyOffset, ...(selection.replyId ? { targetReplyId: selection.replyId } : {}) }, abort.signal) : Promise.resolve<KnowledgeReplyPage>({ items: [], nextOffset: null, offset: 0 }),
-          knowledgeRequest<KnowledgeProjectSummary>(token, "project", { projectId }, abort.signal),
+          knowledgeProject(token, projectId, abort.signal),
           selection.recordId && selection.tab !== "memory" ? knowledgeRequest<KnowledgePage<KnowledgeRelationView>>(token, "relations", { projectId, recordKind: selection.tab === "backlog" ? "task" : "thread", recordId: selection.recordId, offset: relationOffset }, abort.signal) : Promise.resolve(emptyPage<KnowledgeRelationView>()),
         ]);
         if (abort.signal.aborted || selectionRef.current !== selection) return;

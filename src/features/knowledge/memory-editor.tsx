@@ -7,9 +7,9 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeMemory, KnowledgeSource } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeFailure } from "@/shared/contracts/knowledge";
-import { knowledgeRequest, KnowledgeClientError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import { openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
-import { fieldClass } from "./knowledge-editor";
+import { editorFailure, editorFailureMessage, fieldClass, unsentKeyRefusal } from "./knowledge-editor";
 
 export const knowledgeRetryKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
 type Draft = { title: string; body: string; category: KnowledgeMemory["category"]; tags: string; legacyId: string; sources: KnowledgeSource[]; revision: number; key: string; error: KnowledgeFailure | null };
@@ -62,14 +62,14 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
       onSaved(result.value.id);
     } catch (error) {
       if (!current()) return;
-      persist({ ...draft, error: error instanceof KnowledgeClientError ? error.failure : { code: "network_error", error: "Network error" } });
+      persist({ ...draft, ...(unsentKeyRefusal(error) ? { key: knowledgeRetryKey() } : {}), error: editorFailure(error) });
       onConflict();
     } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
   return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
     <h3 className="font-semibold">{t(record ? "knowledge.editMemory" : "knowledge.addMemory")}</h3>
     <p className="text-sm text-muted-foreground">{t("knowledge.approvalHelp")}</p>
-    {draft.error && <p role="alert">{t(conflict ? "knowledge.conflict" : draft.error.code === "idempotency_conflict" ? "knowledge.retryConflict" : "knowledge.saveFailed")}</p>}
+    {draft.error && <p role="alert">{t(editorFailureMessage(draft.error.code))}</p>}
     {draft.error?.code === "idempotency_conflict" && <div className="space-y-2">
       <p className="text-sm">{t("knowledge.discardDraftHelp")}</p>
       <Button type="button" variant="outline" disabled={busy} onClick={() => {
