@@ -10,7 +10,6 @@ export { openRemoteRecoveryInspection } from "./remote-connection-inspection";
 export { OWNER_CONTINUITY_GUIDANCE, SecurityFence, SecurityFenceBackupError, SecurityFenceError, SecurityFenceOwnerContinuityError, SecurityFenceOwnerContinuityOpeningError, securityRecoveryBoundary } from "./security-fence";
 export { loadOperationKey, OperationKeyError, operationKeyPath } from "./operation-fingerprint-key";
 export { OPERATION_IDEMPOTENCY_LIMITS, type OperationIdempotencyRepair } from "./operation-idempotency-queries";
-export { COORDINATION_FIRST_USE_MS, COORDINATION_LIMITS } from "./coordination-session-queries";
 export { establishSqliteSecurityFence, maintainSqliteSecurityFence, type SecurityMaintenanceCommand, type SecurityMaintenanceResult } from "./security-maintenance";
 export type { MaintenanceBackup, MaintenanceBackupSource } from "./backup-binding";
 export { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeApplyResult, type UpgradeInspection, type UpgradeStatus } from "./upgrade-maintenance";

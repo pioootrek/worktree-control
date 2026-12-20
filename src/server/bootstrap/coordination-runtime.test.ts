@@ -11,7 +11,6 @@ import {
   COORDINATION_RETRY_AFTER_LIMIT, createCoordinationRevocation, initializeRefusal, operatorBindingOf, presentationKind, retryAfterSeconds,
 } from "@/server/bootstrap/coordination-runtime";
 import { buildOperationsRuntime, COORDINATION_DIAGNOSTICS_ADMISSION_MS, type CoordinationLease, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
-import { COORDINATION_FIRST_USE_MS, COORDINATION_LIMITS } from "@/server/infrastructure/sqlite";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { ProviderSessionVerifier, type AuthenticationContext, type CoordinationRow, type MutationReleaseOptions, type PresentedCredentials } from "@/server/modules/operations";
 import { hash, iso, none, presentedBearer, token, NOW } from "@/server/modules/operations/adapters/credential-verifier-fixture";
@@ -736,7 +735,7 @@ describe("provider sessions", () => {
 
 describe("coordination diagnostics (D1c-3)", () => {
   const empty = { slots: 0, live: 0, unused: 0, pending: 0, legacy: 0, draining: 0, largestOwnerSlots: 0, oldestUnusedSeconds: null };
-  const bounds = { limit: COORDINATION_LIMITS.mcpGlobal, ownerLimit: COORDINATION_LIMITS.mcpOwner, firstUseSeconds: COORDINATION_FIRST_USE_MS / 1000 };
+  const bounds = { limit: 64, ownerLimit: 32, firstUseSeconds: FIRST_USE_MS / 1000 };
 
   it("takes the budget on its first read, before any mint, and observes live rows stored before a restart", async () => {
     const f = await fixture(), a = await f.agent("agent-a");
@@ -790,7 +789,7 @@ describe("coordination diagnostics (D1c-3)", () => {
     expect(await f.row(opened!.sessionId)).toMatchObject({ closedAt: null });
 
     // Past first use the row is no longer live, but its pin keeps the slot while the work drains; nothing is expired.
-    f.clock.now = NOW + COORDINATION_FIRST_USE_MS + 1000;
+    f.clock.now = NOW + FIRST_USE_MS + 1000;
     expect(await f.built.coordinationDiagnostics()).toMatchObject({ slots: 3, live: 0, unused: 0, pending: 1, legacy: 1, draining: 1, oldestUnusedSeconds: null });
     (working as { coordination: CoordinationLease }).coordination.release();
     (pending as { coordination: CoordinationLease }).coordination.release();

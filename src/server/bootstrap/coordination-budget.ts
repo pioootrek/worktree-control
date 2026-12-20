@@ -1,5 +1,5 @@
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
-import { COORDINATION_FIRST_USE_MS, type SqliteStateStore } from "../infrastructure/sqlite";
+import type { SqliteStateStore } from "../infrastructure/sqlite";
 import { McpInitializeLimiter } from "../modules/mcp-sessions";
 
 /**
@@ -101,7 +101,7 @@ export const COORDINATION_BUDGET_LIMITS = Object.freeze({
 /** Retry guidance for a capacity refusal, as the legacy admission's 503 gives it. */
 export const COORDINATION_BUDGET_RETRY_SECONDS = 60;
 /** The store's deadline for the first use of a new session, in seconds, as diagnostics report it. */
-export const COORDINATION_BUDGET_FIRST_USE_SECONDS = COORDINATION_FIRST_USE_MS / 1000;
+export const COORDINATION_BUDGET_FIRST_USE_SECONDS = 120;
 
 /** The diagnostic read could not observe the budget; carries no detail of the cause. */
 export class CoordinationBudgetDiagnosticsUnavailable extends Error {
