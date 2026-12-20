@@ -12,7 +12,6 @@ import { BoundaryError, parseStrictJson, readBoundedBody } from "./authenticatio
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure,
   presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
   type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
-import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { parseOperationsPath } from "./operations-path";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
@@ -65,8 +64,9 @@ const PROVIDER_TEXT_SCHEMA = Object.freeze({ type: "string" as const, minLength:
 const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an error or a retained record. The answer, and a replay under the same idempotencyKey while it is retained, is the receipt { accountId, revision } alone; revision names this change in the audit history. Without a configured provider a valid call answers unavailable/provider_unavailable. ${ACCOUNTS_NOTE}`;
 /**
  * One tool descriptor of the operations catalogue. `KNOWLEDGE_CONTENT_MCP_TOOLS`
- * entries have this shape; the catalogue adds the reserved `idempotencyKey`
- * property to each write's schema and sets `fullAuthorityOnly` itself.
+ * entries are used as built: that module already advertises the reserved
+ * `idempotencyKey` on each write only, marks `knowledge_approve_memory` alone
+ * as `fullAuthorityOnly` and deeply freezes every descriptor.
  */
 export type OperationsMcpToolDescriptor = {
   readonly name: string; readonly operation: string; readonly description: string;
@@ -76,33 +76,12 @@ export type OperationsMcpToolDescriptor = {
   };
   readonly fullAuthorityOnly?: true;
 };
-/** The one `M†` tool of the Knowledge content family (dispositions 3.8): approval is human-only with a fresh login. */
-const KNOWLEDGE_FULL_AUTHORITY_OPERATIONS: ReadonlySet<string> = new Set(["knowledge.approve_memory"]);
-const KNOWLEDGE_OPERATION_PREFIX = "knowledge.";
-const knowledgeContentName = (operation: string): KnowledgeContentName | undefined => {
-  const name = operation.startsWith(KNOWLEDGE_OPERATION_PREFIX) ? operation.slice(KNOWLEDGE_OPERATION_PREFIX.length) : undefined;
-  return knowledgeContentNames.find(each => each === name);
-};
 /**
- * A Knowledge content tool as the catalogue lists it. Only the 26 content
- * operations are accepted (attachments are not mounted here); a write takes
- * the optional `idempotencyKey` as `knowledge_create_thread` does, and only
- * `knowledge.approve_memory` is `M†`, whatever the descriptor carries.
+ * The 26 Knowledge content tools as catalogue entries. The annotation is the
+ * type check that they have the catalogue's shape; their `operation` type
+ * admits the content names only, never `knowledge.create_thread`.
  */
-function knowledgeContentTool(tool: OperationsMcpToolDescriptor): OperationsMcpToolDescriptor {
-  const name = knowledgeContentName(tool.operation);
-  if (name === undefined || tool.operation === "knowledge.create_thread") throw new TypeError("Unknown Knowledge content tool.");
-  const schema = tool.inputSchema;
-  // A read's arguments are its whole input, which has no key: the reserved name is never advertised there.
-  const input = Object.fromEntries(Object.entries(schema.properties).filter(([key]) => key !== MCP_IDEMPOTENCY_ARGUMENT));
-  const properties = Object.freeze(isKnowledgeContentWrite(name) ? { ...input, [MCP_IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA } : input);
-  const required = schema.required?.filter(each => each !== MCP_IDEMPOTENCY_ARGUMENT);
-  // Every other keyword of the generated schema is kept as it is; the top level stays a strict object.
-  const inputSchema = Object.freeze({ ...schema, type: "object" as const, additionalProperties: false,
-    ...(required === undefined ? {} : { required: Object.freeze(required) }), properties });
-  const base = { name: tool.name, operation: tool.operation, description: tool.description, inputSchema };
-  return Object.freeze(KNOWLEDGE_FULL_AUTHORITY_OPERATIONS.has(tool.operation) ? { ...base, fullAuthorityOnly: true as const } : base);
-}
+const KNOWLEDGE_CONTENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDGE_CONTENT_MCP_TOOLS;
 
 /**
  * Explicit descriptors of this module, sorted by operation ID; with the
@@ -254,7 +233,7 @@ const LOCAL_TOOLS = Object.freeze([
 ]);
 /** The local descriptors and the Knowledge content tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_MCP_TOOLS.map(knowledgeContentTool)].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {

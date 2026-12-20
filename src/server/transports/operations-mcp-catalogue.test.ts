@@ -7,8 +7,8 @@ import { isFullAuthorityTool, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_TOOLS, op
 /**
  * D3-2b: the operations catalogue with the 26 Knowledge content tools beside
  * the existing `knowledge_create_thread`. The descriptors come from
- * `knowledge-content-mcp-tools.ts`; this catalogue fixes the reserved key on
- * writes and the one `M†` tool.
+ * `knowledge-content-mcp-tools.ts` and are listed as built, the same frozen
+ * objects: the reserved key on writes only and the one `M†` tool are theirs.
  */
 const content = knowledgeContentNames.map(name => `knowledge.${name}`);
 const byCodeUnits = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -33,6 +33,22 @@ describe("operations MCP catalogue with the Knowledge content tools", () => {
     expect(toolOf("knowledge.create_thread").name).toBe("knowledge_create_thread");
     expect(Object.isFrozen(OPERATIONS_MCP_TOOLS)).toBe(true);
     for (const tool of OPERATIONS_MCP_TOOLS) expect(Object.isFrozen(tool) && Object.isFrozen(tool.inputSchema) && Object.isFrozen(tool.inputSchema.properties), tool.name).toBe(true);
+    // The content descriptors are the built ones, not copies, so their deep freeze holds in the catalogue.
+    for (const tool of KNOWLEDGE_CONTENT_MCP_TOOLS) expect(toolOf(tool.operation), tool.name).toBe(tool);
+    const unfrozen: string[] = [];
+    const visit = (value: unknown, path: string) => {
+      if (typeof value !== "object" || value === null) return;
+      if (!Object.isFrozen(value)) unfrozen.push(path);
+      for (const [key, each] of Object.entries(value)) visit(each, `${path}.${key}`);
+    };
+    for (const tool of KNOWLEDGE_CONTENT_MCP_TOOLS) visit(toolOf(tool.operation), tool.name);
+    expect(unfrozen).toEqual([]);
+  });
+
+  it("lists 44 tools for full authority and 30 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(44);
+    expect(operationsMcpCatalogue(true)).toHaveLength(44);
+    expect(operationsMcpCatalogue(false)).toHaveLength(30);
   });
 
   it("advertises the reserved key on every content write as on the thread write, and on no read", () => {

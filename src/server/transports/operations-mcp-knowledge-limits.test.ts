@@ -112,6 +112,15 @@ function sixtySourceTaskState() {
     },
   };
 }
+/** A valid memory write at its largest shape: every top-level field, 20 tags and 20 repository sources of 5 fields. */
+function largestMemory(operation: "create_memory" | "update_memory") {
+  const sources = Array.from({ length: 20 }, (_, index) => ({
+    kind: "repository", sourceId: `source-${index}`, repository: "github.com/example/project", commit: "a".repeat(40), path: `docs/evidence-${index}.md` }));
+  return {
+    projectId: "project-a", ...(operation === "update_memory" ? { memoryId: "memory-1", expectedRevision: 3 } : {}),
+    title: "Decision", body: "Evidence.", category: "decision", tags: Array.from({ length: 20 }, (_, index) => `tag-${index}`), legacyId: "legacy-1", sources,
+  };
+}
 const memory = (body = "Evidence.") => ({ projectId: "project-a", title: "Decision", body, category: "note", tags: [], legacyId: null,
   sources: [{ kind: "thread", id: "thread-1", revision: 1 }] });
 
@@ -134,6 +143,8 @@ describe("operations MCP Knowledge content request allowances", () => {
       ["a listing", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { arguments: args } })],
       ["a read tool", JSON.stringify(call(toolOf("knowledge.task_state"), args))],
       ["a content write without a declared shape", JSON.stringify(call(toolOf("knowledge.create_reply"), args))],
+      ["a memory create", JSON.stringify(call(toolOf("knowledge.create_memory"), args))],
+      ["a memory update", JSON.stringify(call(toolOf("knowledge.update_memory"), args))],
       ["an unrelated tool", JSON.stringify(call(toolOf("project.status"), args))],
       ["an unknown tool", JSON.stringify(call("knowledge_update_task_states", args))],
       ["empty task metadata", JSON.stringify(call(tool, args, 1, { task: {} }))],
@@ -150,6 +161,33 @@ describe("operations MCP Knowledge content request allowances", () => {
     for (const [name, text] of messages) expect(await t.send(text), name).toMatchObject(invalidRequest);
     expect(t.minted.count).toBe(0);
     expect(t.released).toEqual([]);
+  });
+
+  it("releases the largest valid memory writes with the key and a 16-field envelope under the default ceiling, and refuses a field over 128 before mint", async () => {
+    const t = await adapter();
+    // Outside arguments: jsonrpc, id, method, params, name and _meta with ten fields, the 16 of a normal envelope.
+    for (const [index, operation] of (["create_memory", "update_memory"] as const).entries()) {
+      const args = { ...largestMemory(operation), [MCP_IDEMPOTENCY_ARGUMENT]: `${operation}-1` };
+      const reply = await t.send(JSON.stringify(call(toolOf(`knowledge.${operation}`), args, index + 1, { _meta: flat(10) })));
+      expect(reply.status, operation).toBe(200);
+      expect(reply.body, operation).toMatchObject({ jsonrpc: "2.0", id: index + 1, result: { structuredContent: { ok: true } } });
+    }
+    expect(t.released).toEqual([
+      { operation: "knowledge.create_memory", input: largestMemory("create_memory"), key: "create_memory-1" },
+      { operation: "knowledge.update_memory", input: largestMemory("update_memory"), key: "update_memory-1" },
+    ]);
+    expect(t.minted.count).toBe(2);
+    // The update is 127 fields: 110 arguments, the arguments key and 16 more. No extra allowance: 128 is released, 129 never reaches mint.
+    const tool = toolOf("knowledge.update_memory");
+    const update = (meta: number, key: string) => JSON.stringify(call(tool, { ...largestMemory("update_memory"), [MCP_IDEMPOTENCY_ARGUMENT]: key }, 3, { _meta: flat(meta) }));
+    expect((await t.send(update(11, "update_memory-2"))).status).toBe(200);
+    expect(t.minted.count).toBe(3);
+    expect(await t.send(update(12, "update_memory-3"))).toMatchObject(invalidRequest);
+    // Also inside arguments, where a shaped operation would admit 4096 fields: 13 more arguments without _meta make 129.
+    const extra = Object.fromEntries(Array.from({ length: 13 }, (_, index) => [`extra${index}`, index]));
+    expect(await t.send(JSON.stringify(call(tool, { ...largestMemory("update_memory"), [MCP_IDEMPOTENCY_ARGUMENT]: "update_memory-4", ...extra }, 4)))).toMatchObject(invalidRequest);
+    expect(t.minted.count).toBe(3);
+    expect(t.released.map(each => each.key)).toEqual(["create_memory-1", "update_memory-1", "update_memory-2"]);
   });
 
   it("bounds the arguments of a shaped call exactly: 4096 fields and 8 levels reach the operation, one more is refused before mint", async () => {

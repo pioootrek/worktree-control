@@ -16,8 +16,10 @@ const readOnlyOperations: ReadonlySet<string> = new Set(["attachments", "attachm
 /**
  * Scoped sessions expose knowledge only; legacy runtime sessions never enter here.
  * Only the operations the legacy listener still serves are registered (D3-2b):
- * the content operations, thread creation and the project reads are
- * `knowledge_<name>` on `/mcp/operations` and unknown tools here.
+ * the content operations and thread creation are `knowledge_<name>` on
+ * `/mcp/operations`, and the former project reads are replaced there by
+ * `project_list` and `project_status` (dispositions rows 7.13 and 7.14); all
+ * are unknown tools here.
  */
 export function registerKnowledgeTools(server: McpServer, service: ControlService, actor: AuthenticatedPrincipal): void {
   for (const [operation, schema] of Object.entries(legacyKnowledgeSchemas)) {

@@ -83,8 +83,15 @@ const KNOWLEDGE_WRITE_BODY_BYTES = 256 * 1024;
  * The request body of these operations on API and unix is their input.
  */
 const KNOWLEDGE_CONTENT_JSON: OperationsJsonCeiling = Object.freeze({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES });
-/** The content writes whose valid inputs exceed the default field ceiling: memory sources and task state sources. */
-const KNOWLEDGE_CONTENT_SHAPED_WRITES = Object.freeze(["create_memory", "update_memory", "update_task_state"] as const);
+/**
+ * The one content write whose valid inputs exceed the default field ceiling:
+ * a task state cites up to 60 sources. A memory write fits the default: at
+ * most 20 sources of at most 5 fields (100) and 9 top-level fields, 109 on
+ * API and unix. On MCP the optional `idempotencyKey`, the `arguments` key and
+ * an envelope of 16 fields outside it make 127 of the 128, within the default
+ * depth.
+ */
+const KNOWLEDGE_CONTENT_SHAPED_WRITES = Object.freeze(["update_task_state"] as const);
 
 /**
  * API's existing 64 KiB ceiling; unix's ordinary-command ceiling is stricter.

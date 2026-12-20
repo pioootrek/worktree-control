@@ -98,6 +98,17 @@ function sixtySourceTaskState() {
     },
   };
 }
+/** A valid memory write at its largest shape: every top-level field, 20 tags and 20 repository sources of 5 fields. */
+function largestMemory(operation: "create_memory" | "update_memory") {
+  const sources = Array.from({ length: 20 }, (_, index) => ({
+    kind: "repository", sourceId: `source-${index}`, repository: "github.com/example/project", commit: "a".repeat(40), path: `docs/evidence-${index}.md` }));
+  return {
+    projectId: "project-a", ...(operation === "update_memory" ? { memoryId: "memory-1", expectedRevision: 3 } : {}),
+    title: "Decision", body: "Evidence.", category: "decision", tags: Array.from({ length: 20 }, (_, index) => `tag-${index}`), legacyId: "legacy-1", sources,
+  };
+}
+/** `count` extra top-level fields that no input names. */
+const extra = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`extra${index}`, index]));
 const memory = (body = "Evidence.") => ({ projectId: "project-a", title: "Decision", body, category: "note", tags: [], legacyId: null,
   sources: [{ kind: "thread", id: "thread-1", revision: 1 }] });
 
@@ -110,10 +121,32 @@ describe("operations HTTP Knowledge content request allowances", () => {
     expect(t.released).toEqual([{ operation: "knowledge.update_task_state", input, key: "state-1" }]);
     expect(t.minted.count).toBe(1);
     // The same body on a write without a declared shape, a read and an unrelated operation: refused before mint.
-    for (const operation of ["knowledge.create_reply", "knowledge.task_state", "project.status"]) {
+    for (const operation of ["knowledge.create_memory", "knowledge.update_memory", "knowledge.create_reply", "knowledge.task_state", "project.status"]) {
       expect(await t.post(listener, operation, JSON.stringify(input)), operation).toMatchObject(invalidRequest);
     }
     expect(t.minted.count).toBe(1);
+  });
+
+  it.each(["api", "unix"] as const)("%s: releases the largest valid memory writes under the default shape, and refuses a field over 128 before mint", async listener => {
+    const t = await adapters();
+    // 107 and 109 fields: 20 sources of 5 fields and every top-level field.
+    for (const operation of ["create_memory", "update_memory"] as const) {
+      expect(await t.post(listener, `knowledge.${operation}`, JSON.stringify(largestMemory(operation)), `${operation}-1`), operation).toEqual({ status: 200, body: { ok: true } });
+    }
+    expect(t.released).toEqual([
+      { operation: "knowledge.create_memory", input: largestMemory("create_memory"), key: "create_memory-1" },
+      { operation: "knowledge.update_memory", input: largestMemory("update_memory"), key: "update_memory-1" },
+    ]);
+    expect(t.minted.count).toBe(2);
+    // No extra allowance: 128 fields reach the content parser, which refuses the unknown fields after mint; 129 never reach mint.
+    const update = (fields: number) => JSON.stringify({ ...largestMemory("update_memory"), ...extra(fields - 109) });
+    expect(await t.post(listener, "knowledge.update_memory", update(128), "update_memory-2"))
+      .toMatchObject({ status: 400, body: { error: { category: "invalid_request", reason: "invalid_input" } } });
+    expect(t.minted.count).toBe(3);
+    expect(await t.post(listener, "knowledge.update_memory", update(129), "update_memory-3")).toMatchObject(invalidRequest);
+    expect(await t.post(listener, "knowledge.create_memory", JSON.stringify({ ...largestMemory("create_memory"), ...extra(129 - 107) }), "create_memory-2")).toMatchObject(invalidRequest);
+    expect(t.minted.count).toBe(3);
+    expect(t.released).toHaveLength(2);
   });
 
   it.each(["api", "unix"] as const)("%s: admits 256 KiB for a content write, and keeps the ceiling of reads and other operations", async listener => {

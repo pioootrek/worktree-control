@@ -14,7 +14,7 @@ import { OPERATIONS_HTTP_LIMITS, operationsBodyLimit, operationsJsonLimit } from
 const KIB = 1024;
 const writes = knowledgeContentNames.filter(name => isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
 const reads = knowledgeContentNames.filter(name => !isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
-const shaped = ["knowledge.create_memory", "knowledge.update_memory", "knowledge.update_task_state"];
+const shaped = ["knowledge.update_task_state"];
 
 /** Object fields of a JSON text as the strict parser counts them. */
 function fieldsOf(value: unknown): number {
@@ -45,6 +45,15 @@ function sixtySourceTaskState() {
         ci: { applies: false }, review: { known: false }, evidence: { applies: false }, deploy: { applies: false },
       },
     },
+  };
+}
+/** A valid memory write at its largest shape: every top-level field, 20 tags and 20 repository sources of 5 fields. */
+function largestMemory(operation: "create_memory" | "update_memory") {
+  const sources = Array.from({ length: 20 }, (_, index) => ({
+    kind: "repository", sourceId: `source-${index}`, repository: "github.com/example/project", commit: "a".repeat(40), path: `docs/evidence-${index}.md` }));
+  return {
+    projectId: "project-a", ...(operation === "update_memory" ? { memoryId: "memory-1", expectedRevision: 3 } : {}),
+    title: "Decision", body: "Evidence.", category: "decision", tags: Array.from({ length: 20 }, (_, index) => `tag-${index}`), legacyId: "legacy-1", sources,
   };
 }
 /** An object of `fields` fields in total, its leaves one level below the root. */
@@ -81,19 +90,36 @@ describe("operations HTTP per-operation request allowances", () => {
     }
   });
 
-  it("widens the JSON shape to the content parser's own bounds for the memory and task state writes only", () => {
+  it("widens the JSON shape to the content parser's own bounds for the task state write only", () => {
     expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationJson).sort()).toEqual(shaped);
     for (const operation of shaped) {
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toEqual({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES });
     }
     expect({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES }).toEqual({ maxDepth: 8, maxFields: 4096 });
-    // The thread write and the other content writes keep the default shape.
+    // The thread write and the other content writes, the memory writes included, keep the default shape.
     for (const operation of ["knowledge.create_thread", ...writes.filter(each => !shaped.includes(each))]) {
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toBe(OPERATIONS_HTTP_LIMITS.json);
     }
     // Never below the default in either dimension.
     const limits = { json: { maxDepth: 12, maxFields: 9000 }, operationJson: { "knowledge.update_task_state": { maxDepth: 8, maxFields: 4096 } } };
     expect(operationsJsonLimit(limits, "knowledge.update_task_state")).toEqual({ maxDepth: 12, maxFields: 9000 });
+  });
+
+  it("keeps the default shape for the memory writes: their largest valid input fits, one field over 128 is refused", () => {
+    for (const operation of ["create_memory", "update_memory"] as const) {
+      const input = largestMemory(operation);
+      expect(() => parseKnowledgeContent(operation, input), operation).not.toThrow();
+      const ceiling = operationsJsonLimit(OPERATIONS_HTTP_LIMITS, `knowledge.${operation}`);
+      expect(ceiling, operation).toBe(OPERATIONS_HTTP_LIMITS.json);
+      // 100 source fields and the top-level fields; on MCP the key, `arguments` and a 16-field envelope add 18.
+      expect(fieldsOf(input), operation).toBe(operation === "update_memory" ? 109 : 107);
+      expect(depthOf(input), operation).toBe(3);
+      expect(parseStrictJson(JSON.stringify(input), ceiling)).toEqual(input);
+      // No extra allowance: extra fields up to 128 still parse, one more is refused.
+      const padded = (total: number) => JSON.stringify({ ...input, ...flat(total - fieldsOf(input)) });
+      expect(() => parseStrictJson(padded(128), ceiling), operation).not.toThrow();
+      expect(() => parseStrictJson(padded(129), ceiling), operation).toThrow();
+    }
   });
 
   it("admits a valid task state with 60 sources under its shape and refuses it under the default", () => {
@@ -105,7 +131,9 @@ describe("operations HTTP per-operation request allowances", () => {
     expect(parseStrictJson(text, operationsJsonLimit(OPERATIONS_HTTP_LIMITS, "knowledge.update_task_state"))).toEqual(input);
     expect(() => parseStrictJson(text, OPERATIONS_HTTP_LIMITS.json)).toThrow();
     // The same body on a content write without a declared shape keeps the default refusal.
-    expect(() => parseStrictJson(text, operationsJsonLimit(OPERATIONS_HTTP_LIMITS, "knowledge.create_reply"))).toThrow();
+    for (const operation of ["knowledge.create_reply", "knowledge.create_memory", "knowledge.update_memory"]) {
+      expect(() => parseStrictJson(text, operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation)), operation).toThrow();
+    }
   });
 
   it("bounds the declared shape exactly: 4096 fields and 8 levels pass, one more of either is refused", () => {
