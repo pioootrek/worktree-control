@@ -544,6 +544,11 @@ uses the provider cookie. In token mode it sends the installation token.
 In open mode it sends no credential. There is no separate Knowledge sign-in.
 The controller checks access to the content and decides each approval.
 
+On the integration branch, the account dashboard hides attachment files
+and capacity until [D3-2c](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries).
+Project roles already control content access. Attachment requests still
+use the legacy grants. The installation dashboard keeps its attachment views.
+
 If a session expires during a save, the controller can finish the write
 before it refuses to return the result. An incomplete error response can
 also leave the outcome unknown. The dashboard never resends a content
