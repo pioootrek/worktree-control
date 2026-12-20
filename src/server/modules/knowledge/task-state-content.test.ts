@@ -83,7 +83,7 @@ function fixture() {
   }
   const database = ownedFixtureDatabase(store);
   const history = (projectId = A) => database.prepare(`SELECT record_kind kind, record_id id, operation, principal_id principal, authentication_method method, revision
-    FROM knowledge_history WHERE project_id=? ORDER BY id`).all(projectId) as Array<{ kind: string; id: string; operation: string; principal: string; method: string; revision: number }>;
+    FROM knowledge_history history WHERE project_id=? ORDER BY history.id`).all(projectId) as Array<{ kind: string; id: string; operation: string; principal: string; method: string; revision: number }>;
   const idempotency = () => database.prepare("SELECT * FROM knowledge_idempotency").all();
   const snapshot = () => ({ task: store.getTask(A, TASK), state: store.getTaskStateJson(A, TASK), history: history(), other: history(B), idempotency: idempotency() });
   /** Approves a decision memory with the given provenance, as `approve_memory` stores it. */

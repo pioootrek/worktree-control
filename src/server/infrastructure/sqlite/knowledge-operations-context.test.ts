@@ -46,7 +46,7 @@ function fixture() {
   const idempotency = () => database.prepare(`SELECT principal_id, project_id, operation, idempotency_key, request_hash, result_json, created_at
     FROM knowledge_idempotency ORDER BY rowid`).all();
   const history = () => database.prepare(`SELECT record_kind kind, record_id id, operation, principal_id principal, authentication_method method, revision
-    FROM knowledge_history WHERE project_id=? ORDER BY id`).all(PROJECT) as Array<{ kind: string; id: string; operation: string; principal: string; method: string; revision: number }>;
+    FROM knowledge_history history WHERE project_id=? ORDER BY history.id`).all(PROJECT) as Array<{ kind: string; id: string; operation: string; principal: string; method: string; revision: number }>;
   const count = (table: string, id: string) => (database.prepare(`SELECT count(*) total FROM ${table} WHERE id=?`).get(id) as { total: number }).total;
   return { store, idempotency, history, count };
 }

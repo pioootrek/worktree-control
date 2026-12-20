@@ -7,7 +7,7 @@ import { OperationError, type KnowledgeContentPorts } from "../modules/operation
  * The ports of the Knowledge content family (D3-2a) over the store owner's
  * connection. Unmounted: nothing in production calls it yet, and the
  * composition registers none of the 26 definitions until the client switch
- * (D3-2b). Its tests build `createKnowledgeContentOperations` over it.
+ * (D3-2b). Its tests build the family's operations over it.
  *
  * - `projectStatus` and `principal` are the two write-free reads of the
  *   store's thread writer (`knowledgeThreadWriter`), the same rows

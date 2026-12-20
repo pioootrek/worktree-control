@@ -497,7 +497,7 @@ describe("SQLite resolver: Knowledge records", () => {
     // Malformed references never reach the reader.
     calls.length = 0;
     for (const id of ["t-1", '["project-a", "thread", "t-1"]', '["project-a","thread"]', '["project-a","thread","t-1",""]', '["../p","thread","t-1"]',
-      '["project-a","registration","t-1"]', '["project-a","thr\u0065ad","t-1"]', '{"0":"project-a"}']) {
+      '["project-a","registration","t-1"]', '["project-a","thr\\u0065ad","t-1"]', '{"0":"project-a"}']) {
       expect(() => answering(() => row).resolve({ kind: "knowledge_record", id }), id).toThrowError(internal("invalid_resource_reference"));
     }
     expect(calls).toEqual([]);
