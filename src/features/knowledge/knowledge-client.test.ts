@@ -1112,14 +1112,14 @@ describe("knowledge client: account reads take turns", () => {
     waiting.abort(reason);
     // Both settle while the read holding the turn is still unanswered.
     expect(await rejection(header)).toBe(reason);
-    expect(await rejection(client.knowledgeIdentity(token, "account", before.signal))).toBe(before.reason);
+    expect(await rejection(client.knowledgeIdentity(token, "account", before.signal))).toBe(before.signal.reason);
     await flush();
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
     held.answer(listed());
     await page;
     await rows;
     // A free turn does not send an aborted read either.
-    expect(await rejection(client.knowledgeRequest(token, "threads", tasks, before.signal))).toBe(before.reason);
+    expect(await rejection(client.knowledgeRequest(token, "threads", tasks, before.signal))).toBe(before.signal.reason);
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.tasks"]);
   });
 
@@ -1188,7 +1188,7 @@ describe("knowledge client: account reads take turns", () => {
     const held = hold(server, "project.list");
     const page = client.knowledgeProjects(token, 0);
     await held.arrived;
-    const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" };
+    const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" as const };
     await expect(client.knowledgeRequest(token, "create_task", input)).resolves.toMatchObject({ value: { id: "k1" } });
     await expect(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 })).resolves.toBeDefined();
     const other = client.createKnowledgeSession(credential, tab);
