@@ -1260,6 +1260,10 @@ Run it in a terminal, save the token, then repeat the command.
 - **MCP:** send `Authorization: Bearer <token>`. `config mcp` prints a
   placeholder, or the real token when `WORKTREE_CONTROL_TOKEN` is set.
 
+On the integration branch, [Knowledge content commands](#use-knowledge-content-integration-branch)
+use local operator authority even when a token is set. [Hub import](#import-a-hub-plan-locally)
+requires the controller to be stopped.
+
 Before the 2026-10-05 rename these variables were named `WORKTREE_SWITCHER_*`
 and the dashboard header `X-Worktree-Switcher-Token`. The CLI still reads a
 legacy variable when its `WORKTREE_CONTROL_*` name is unset and prints a
@@ -1281,6 +1285,13 @@ The explicit restart activates the selection. Until then, the running controller
 continues to enforce its previous mode.
 
 ### CLI in open mode
+
+On the integration branch, an open browser or MCP client writes Knowledge as
+`installation` with method `none`. The [content CLI](#use-knowledge-content-integration-branch)
+writes as `operator` with method `local_socket` or `local_lock` in every mode.
+[Hub import](#import-a-hub-plan-locally) records `operator` and `local_lock`.
+
+The following rules describe the 0.2.0 release candidate.
 
 CLI commands need no token environment variable in `open` mode. The online
 knowledge CLI and identity administration omit the `Authorization` header and
@@ -2217,6 +2228,11 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 
 ### Transport contract
 
+On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
+with the current project roles. The old `/api/knowledge` endpoint still
+handles attachments, project archive and restore, and runtime linking.
+The table below describes the release candidate unless marked otherwise.
+
 | Entry point in active RBAC | Application enforcement |
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
@@ -2498,8 +2514,11 @@ and a failed probe shows a retry state rather than the token dashboard.
 - **Projects** shows the runtime permissions above on the release candidate.
   The integration branch shows [projects and registrations](#replace-old-browser-and-cli-reads-integration-branch)
   according to the current project roles. The server checks each read.
-- **Knowledge:** tasks, discussions and memory within the person's Knowledge
-  membership.
+- **Knowledge** shows tasks, discussions and memory within the person's
+  Knowledge membership on the release candidate. On the integration branch,
+  [project roles](#manage-roles-integration-branch) determine access.
+  Maintainers can export task context. Approving a memory also requires a
+  recent sign-in. See [Knowledge content](#use-knowledge-content-integration-branch).
 - **Security:** change password, enable TOTP, register a passkey (two steps:
   create, then confirm). Enabling a method ends every session of the account,
   including the current one.
@@ -2512,12 +2531,13 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 (`worktree-control.signOutUnconfirmed`) in web storage keeps an unconfirmed
 sign-out across a reload; it is never authority.
 
-Not available in account mode: Knowledge attachments and exports, live updates
+Account mode excludes Knowledge attachments, live updates
 (server-sent events), downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,
-invitation or recovery; those stay with the protected CLI.
+invitation or recovery. Those stay with the protected CLI. The release
+candidate also excludes Knowledge context exports in account mode.
 
 Known limits accepted for `0.2.0`:
 
