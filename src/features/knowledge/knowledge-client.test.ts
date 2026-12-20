@@ -1055,6 +1055,23 @@ describe("knowledge client: account reads take turns", () => {
   };
   const listed = () => json(200, { items: [project("alpha", "Alpha")], nextCursor: null });
   const tasks = { projectId: "alpha" };
+  /** The value of a promise that settled within the observation window, while every held request is unanswered. */
+  const settledNow = async <T>(promise: Promise<T>): Promise<T> => {
+    let done = false;
+    let value: unknown;
+    void promise.then(result => { done = true; value = result; }, (error: unknown) => { done = true; value = error; });
+    await flush();
+    expect(done).toBe(true);
+    return value as T;
+  };
+  /** Counts the listeners the client adds to and removes from the tab handle's end signal. */
+  const endListeners = (reads: Reads, tab: ReturnType<Tabs["beginTabCoordination"]>) => {
+    const signal = reads.tabCoordinationEnd(tab)!;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    const added = vi.spyOn(signal, "addEventListener");
+    const removed = vi.spyOn(signal, "removeEventListener");
+    return { added: () => added.mock.calls.length, removed: () => removed.mock.calls.filter(([type]) => type === "abort").length };
+  };
 
   it("sends the identity, discovery, header and selection reads of an account session one at a time, in the order made", async () => {
     const { server, client, token } = await setup("account");
@@ -1168,6 +1185,61 @@ describe("knowledge client: account reads take turns", () => {
     expect(await page).toMatchObject({ status: 401, reason: "session_lost" });
     expect(lost).toHaveBeenCalledTimes(1);
     expect(server.ops()).toEqual(["session.describe"]);
+  });
+
+  it("refuses the reads waiting at a lost login of an overlapping write at once, reports it once, and sends a refresh made afterwards", async () => {
+    const { server, client, reads, tab, token, lost } = await setup("account");
+    const listeners = endListeners(reads, tab);
+    server.overrides.push(call => call.op === "knowledge.create_task" ? lostLogin("not_started") : undefined);
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    const rows = rejection(client.knowledgeRequest(token, "tasks", tasks));
+    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    await held.arrived;
+    expect(listeners.added()).toBe(1);
+    const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" as const };
+    expect(client.isKnowledgeSessionLoss(await rejection(client.knowledgeRequest(token, "create_task", input)))).toBe(true);
+    // Both waiting reads are refused while project.list is still unanswered, and the loss is reported once.
+    for (const error of [await settledNow(rows), await settledNow(identity)]) {
+      expect(error).toMatchObject({ status: 401, reason: "session_lost", failure: { code: "invalid_credential" } });
+    }
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(listeners.removed()).toBe(1);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.create_task"]);
+    // A refresh made after the loss waits behind the held read and is not refused by the loss before it.
+    const refresh = client.knowledgeRequest(token, "tasks", tasks);
+    await flush();
+    expect(server.ops()).not.toContain("knowledge.tasks");
+    held.answer(listed());
+    await expect(page).resolves.toMatchObject({ items: [{ id: "alpha" }] });
+    await expect(refresh).resolves.toEqual({ items: [], nextOffset: null });
+    expect(server.ops().slice(-1)).toEqual(["knowledge.tasks"]);
+    expect(lost).toHaveBeenCalledTimes(1);
+    // The queue emptied each time: the session keeps no listener on the tab handle's end.
+    expect(listeners.added()).toBe(2);
+    expect(listeners.removed()).toBeGreaterThanOrEqual(listeners.added());
+  });
+
+  it("refuses the reads waiting at the end of the tab handle at once, before the read holding the turn is answered", async () => {
+    const { server, client, reads, tabs, tab, token, lost } = await setup("account");
+    const listeners = endListeners(reads, tab);
+    const held = hold(server, "session.describe");
+    const identity = rejection(client.knowledgeIdentity(token, "account"));
+    const page = rejection(client.knowledgeProjects(token, 0));
+    const again = rejection(client.knowledgeIdentity(token, "account"));
+    await held.arrived;
+    tabs.endTabCoordination();
+    expect(await settledNow(page)).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    // A waiting identity read is refused as the identity read itself meets an ended handle.
+    expect(await settledNow(again)).toMatchObject({ status: 0, reason: "coordination_ended", failure: { code: "load_failed" } });
+    // A read made after the end while the turn is still held is refused at once as well.
+    expect(await settledNow(rejection(client.knowledgeProject(token, "alpha")))).toMatchObject({ status: 0, failure: { code: "coordination_ended" } });
+    expect(server.ops()).toEqual(["session.describe"]);
+    held.answer(json(200, humanDescription("ada")));
+    expect(await identity).toMatchObject({ status: 0, reason: "coordination_ended" });
+    expect(server.ops()).toEqual(["session.describe"]);
+    expect(lost).not.toHaveBeenCalled();
+    expect(listeners.added()).toBe(1);
   });
 
   it("refuses a read that waited past the end of its tab handle without sending it", async () => {

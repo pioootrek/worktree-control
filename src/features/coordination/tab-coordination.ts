@@ -10,7 +10,7 @@
  *   first, without a close.
  * - `endTabCoordination()` invalidates the instance: memory, the tab storage
  *   entry, the Web Lock and every lifecycle request still pending, whose late
- *   answer is dropped. With `close: true` it first dispatches one bounded,
+ *   answer is dropped, and aborts the instance's end signal. With `close: true` it first dispatches one bounded,
  *   best-effort `coordination.close` with the last in-memory credential and
  *   returns at once, so a sign-out that follows is never delayed.
  *
@@ -79,6 +79,8 @@ export interface CoordinationPort {
   readonly accountId: string | null;
   /** False once the instance ended. */
   readonly live: boolean;
+  /** Aborts with `TabCoordinationEnded` once the instance ended, so work waiting on the handle can stop at once. */
+  readonly ended: AbortSignal;
   /**
    * The binding to present with `credential`, or `capacity`. Concurrent
    * callers share one lifecycle request; the caller's `signal` rejects only
@@ -280,6 +282,8 @@ function sendClose(credential: CoordinationCredential, secret: string): void {
 
 class Instance {
   live = true;
+  /** Aborted by `end`, after everything else of the instance was stopped. */
+  readonly ending = new AbortController();
   readonly tab: TabCoordination;
   readonly port: CoordinationPort;
   private binding: Held | null = null;
@@ -467,6 +471,7 @@ class Instance {
     this.forgetAdopted(this.adopted);
     this.adoption = null;
     removeStored();
+    this.ending.abort(new TabCoordinationEnded());
   }
 }
 
@@ -475,6 +480,7 @@ function portOf(instance: Instance): CoordinationPort {
   return Object.freeze({
     scope: instance.scope, accountId: instance.accountId,
     get live() { return instance.live; },
+    ended: instance.ending.signal,
     acquire: (credential: CoordinationCredential, establish: CoordinationEstablish, signal?: AbortSignal) => instance.acquire(credential, establish, signal),
     discard: (binding: CoordinationSecret) => { instance.discard(binding); },
     interrupt: (reason: unknown) => { instance.interrupt(reason); },

@@ -2,7 +2,7 @@ import { isLegacyKnowledgeOperation, type KnowledgeFailure, type KnowledgeInput,
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import {
   checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, legacyKnowledgeTransport, listAllProjects,
-  ProjectReadError, projectStatus, type ProjectReadCredential, type SessionDescription,
+  ProjectReadError, projectStatus, tabCoordinationEnd, type ProjectReadCredential, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
 /**
@@ -22,9 +22,10 @@ import {
  * A credential belongs to one mounted session (`createKnowledgeSession`): the
  * dashboard credential and tab handle it was made with, and the callback it
  * reports a lost login to. Its report is made at most once, only while it is
- * active, never for a cancelled request, and never for a stale coordination
- * binding, which is a retryable failure of its own (status 0). A late answer
- * of an ended tab handle is never delivered.
+ * active, never for a cancelled request that refused no waiting read (see
+ * below), and never for a stale coordination binding, which is a retryable
+ * failure of its own (status 0). A late answer of an ended tab handle is
+ * never delivered.
  *
  * The account reads of one mounted session (`knowledgeIdentity`,
  * `knowledgeProjects`, `knowledgeProject` and the reads of
@@ -34,10 +35,14 @@ import {
  * one after another, in the order they were made, each with all of its own
  * checks when its turn comes. Nothing is retried, and no timer delays a read.
  * A read whose signal is aborted before or while it waits is never sent and
- * rejects at once with the signal's reason; one that waited while the
- * session saw a lost login is refused as a lost login without being sent, so
- * no queued read goes out under another account. Writes and installation or
- * open sessions are not queued.
+ * rejects at once with the signal's reason. A lost login the session sees
+ * (any of its requests, a write included) refuses every read waiting at that
+ * moment as a lost login at once, without sending it and without waiting for
+ * the read that holds the turn, so no queued read goes out under another
+ * account; the loss is reported once, and a read made afterwards waits and is
+ * sent as usual. An end of the tab handle refuses every waiting read at once
+ * as `coordination_ended`, and a read made after it while the turn is held.
+ * Writes and installation or open sessions are not queued.
  *
  * A submitted write keeps whatever effect it may have had through every
  * mapping: a coordination refusal released after the effect (such as
@@ -89,11 +94,24 @@ export interface KnowledgeCredential { readonly access: KnowledgeAccess | null }
  */
 export interface KnowledgeIdentity { principal: { id: string; kind: string }; installationAuthority: boolean; description: SessionDescription }
 
-/** A read waiting for its turn; `start` is called once, when the turn is its own. */
-interface Waiter { start(): void }
+/**
+ * A read waiting for its turn. Exactly one of its members is called, once:
+ * `start` when the turn is its own, or `refuse` when it leaves the line
+ * unsent (a lost login or the end of the tab handle).
+ */
+interface Waiter { start(): void; refuse(cause: "lost" | "ended"): void }
 
-/** The turns of a session's account reads: whether one holds the turn, and the reads waiting, oldest first. */
-interface Turns { active: boolean; readonly waiting: Waiter[] }
+/**
+ * The turns of a session's account reads: whether one holds the turn, the
+ * reads waiting, oldest first, and the tab handle's end signal, listened to
+ * only while a read waits.
+ */
+interface Turns {
+  active: boolean;
+  readonly waiting: Waiter[];
+  readonly ended: AbortSignal | null;
+  readonly onEnded: () => void;
+}
 
 interface Session {
   readonly credential: ProjectReadCredential;
@@ -103,8 +121,7 @@ interface Session {
   /** Whether this session's reads take turns: an account session's. */
   readonly serial: boolean;
   readonly turns: Turns;
-  /** How many lost logins this session has seen, reported or not. */
-  losses(): number;
+  /** A lost login: refuses the waiting reads and reports it, at most once (see `createKnowledgeSession`). */
   lost(signal?: AbortSignal): void;
 }
 
@@ -126,9 +143,10 @@ function copyCredential(credential: ProjectReadCredential): ProjectReadCredentia
 
 /**
  * The credential of one mounted session. `onSessionLost` is called at most
- * once, for a lost login of a request that was not cancelled, and only while
- * `activate`'s registration stands. The tab handle must belong to the
- * credential's scope (and in account scope name the account).
+ * once, for a lost login of a request that was not cancelled or that refused
+ * waiting reads, and only while `activate`'s registration stands. The tab
+ * handle must belong to the credential's scope (and in account scope name
+ * the account).
  */
 export function createKnowledgeSession(credential: ProjectReadCredential, coordination: TabCoordination, onSessionLost?: () => void) {
   const copy = copyCredential(credential);
@@ -140,18 +158,20 @@ export function createKnowledgeSession(credential: ProjectReadCredential, coordi
   }
   let active = false;
   let reported = false;
-  let losses = 0;
+  const serial = access === "account" && refusal === null;
+  const ended = serial ? tabCoordinationEnd(coordination) : null;
+  const turns: Turns = { active: false, waiting: [], ended, onEnded: () => { refuseWaiting(turns, "ended"); } };
   const handle: KnowledgeCredential = Object.freeze({ access });
   sessions.set(handle, {
     credential: copy ?? Object.freeze<ProjectReadCredential>({ kind: "open" }),
     tab: coordination,
     refusal,
-    serial: access === "account",
-    turns: { active: false, waiting: [] },
-    losses: () => losses,
+    serial,
+    turns,
     lost(signal) {
-      losses++;
-      if (!active || reported || signal?.aborted || !onSessionLost) return;
+      // The reads that waited under this login leave the line now; the one holding the turn settles on its own.
+      const refused = refuseWaiting(turns, "lost");
+      if (!active || reported || (signal?.aborted && refused === 0) || !onSessionLost) return;
       reported = true;
       onSessionLost();
     },
@@ -174,14 +194,34 @@ function sessionOf(token: KnowledgeCredential): Session {
   return session;
 }
 
-/** The most account reads of one session that may wait for their turn; a view makes at most seven at once. */
+/** The most account reads of one session that may wait for their turn. */
 export const MAX_WAITING_KNOWLEDGE_READS = 32;
 
 const abortReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 
+/** Stops listening for the tab handle's end once no read waits, so a session never keeps a listener it does not need. */
+function idle(turns: Turns): void {
+  if (turns.waiting.length === 0) turns.ended?.removeEventListener("abort", turns.onEnded);
+}
+
+/** Adds a read at the end of the line; the first one waiting starts listening for the tab handle's end. */
+function enqueue(turns: Turns, waiter: Waiter): void {
+  turns.waiting.push(waiter);
+  if (turns.waiting.length === 1) turns.ended?.addEventListener("abort", turns.onEnded, { once: true });
+}
+
+/** Refuses every read waiting now, oldest first, without sending any; returns how many there were. */
+function refuseWaiting(turns: Turns, cause: "lost" | "ended"): number {
+  const refused = turns.waiting.splice(0);
+  idle(turns);
+  for (const waiter of refused) waiter.refuse(cause);
+  return refused.length;
+}
+
 /** Hands the turn to the oldest waiting read, or frees it. */
 function release(turns: Turns): void {
   const next = turns.waiting.shift();
+  idle(turns);
   if (next) next.start(); else turns.active = false;
 }
 
@@ -195,9 +235,12 @@ function holdTurn<T>(turns: Turns, read: () => Promise<T>): Promise<T> {
 /**
  * Runs `read` in its turn among the session's account reads (see the module
  * comment); the read of any other session runs at once. `read` is called at
- * most once, only in its turn and never after its signal aborted.
+ * most once, only in its turn and never after its signal aborted. `ended` is
+ * the refusal of a read that waited past the end of the tab handle: the one
+ * the read itself would have met.
  */
-function inTurn<T>(session: Session, signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+function inTurn<T>(session: Session, signal: AbortSignal | undefined, read: () => Promise<T>,
+  ended: () => unknown = () => localFailure("coordination_ended")): Promise<T> {
   if (!session.serial) return read();
   if (signal?.aborted) return Promise.reject(abortReason(signal));
   const { turns } = session;
@@ -205,21 +248,19 @@ function inTurn<T>(session: Session, signal: AbortSignal | undefined, read: () =
     turns.active = true;
     return holdTurn(turns, read);
   }
+  if (turns.ended?.aborted) return Promise.reject(ended());
   if (turns.waiting.length >= MAX_WAITING_KNOWLEDGE_READS) return Promise.reject(localFailure("too_many_reads"));
-  const losses = session.losses();
   return new Promise<T>((resolve, reject) => {
     const waiter: Waiter = {
       start() {
         signal?.removeEventListener("abort", abandon);
         if (signal?.aborted) { reject(abortReason(signal)); release(turns); return; }
-        if (session.losses() !== losses) {
-          // The login this read was made under is gone: it is never sent, perhaps under another account.
-          session.lost(signal);
-          reject(accessDenied(401, "session_lost"));
-          release(turns);
-          return;
-        }
         holdTurn(turns, read).then(resolve, reject);
+      },
+      refuse(cause) {
+        signal?.removeEventListener("abort", abandon);
+        // After a lost login the read is never sent, perhaps under another account; after an end, under no view.
+        reject(cause === "lost" ? accessDenied(401, "session_lost") : ended());
       },
     };
     /** A read abandoned while it waits leaves the line at once; the one holding the turn keeps it. */
@@ -227,9 +268,10 @@ function inTurn<T>(session: Session, signal: AbortSignal | undefined, read: () =
       const index = turns.waiting.indexOf(waiter);
       if (index < 0) return;
       turns.waiting.splice(index, 1);
+      idle(turns);
       reject(abortReason(signal!));
     }
-    turns.waiting.push(waiter);
+    enqueue(turns, waiter);
     signal?.addEventListener("abort", abandon, { once: true });
   });
 }
@@ -417,7 +459,7 @@ export async function knowledgeIdentity(token: KnowledgeCredential, access: Know
       installationAuthority: description.fullAuthority === true,
       description,
     };
-  });
+  }, () => identityUnavailable(0, "coordination_ended"));
 }
 
 /** Projects per discovery page, as the legacy `projects` default. */

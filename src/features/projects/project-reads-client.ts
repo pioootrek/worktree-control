@@ -110,7 +110,8 @@ import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from 
  * stopped the shared lifecycle request) never carries another request's
  * effect: it is `not_started` when one was attached. `legacyKnowledgeTransport`
  * prepares the same exclusive credential for the deferred legacy route and
- * checks the tab handle; it sends nothing.
+ * checks the tab handle; it sends nothing. `tabCoordinationEnd` gives the
+ * handle's end signal alone, never its port.
  */
 
 export type {
@@ -1010,6 +1011,15 @@ export function legacyKnowledgeTransport(credential: ProjectReadCredential, tab:
   const prepared = prepare(credential);
   const port = portFor(tab, prepared);
   return { headers: { ...prepared.headers }, credentials: prepared.credentials, live: () => port.live };
+}
+
+/**
+ * The signal that aborts when `tab` ends, for callers that hold reads back
+ * until their turn; `null` for a handle the tab coordination did not create.
+ * It carries nothing of the binding and cannot end the handle.
+ */
+export function tabCoordinationEnd(tab: TabCoordination): AbortSignal | null {
+  return coordinationPort(tab)?.ended ?? null;
 }
 
 /** Throws the same local refusal a bound read would when `tab` cannot be used with `credential`. */
