@@ -39,7 +39,6 @@ import type {
   RemoteWorkerRegistration,
 } from "@/server/modules/remote-verification";
 import type {
-  AuthenticationMethod,
   CredentialAuthenticationRecord,
   IdentityStore,
   KnowledgeProject,
@@ -49,7 +48,7 @@ import type {
   PrincipalCredential,
   RuntimeAccessStore,
 } from "@/server/modules/identity";
-import { isKnowledgeProjectId } from "@/server/modules/identity";
+import { isKnowledgeProjectId, OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND } from "@/server/modules/identity";
 import type { RuntimeCredentialScope, RuntimeDelegation } from "@/shared/contracts/runtime-access";
 import { RuntimeAccessQueries } from "./runtime-access-queries";
 import { AccountProtection, recoverIssuedSessions, validateSessionRowPolicy, type AuthenticationPolicy, type AuthenticationProviderStorage, type AuthenticationStore, type SessionRowPolicy } from "@/server/modules/authentication";
@@ -60,8 +59,8 @@ import { AuthenticationProviderQueries } from "./authentication-provider-queries
 import { AuthenticationProtectionQueries } from "./authentication-protection-queries";
 import { AuthenticationSessionIssuanceQueries } from "./authentication-session-issuance-queries";
 import { AUTHENTICATION_PROVIDER_STORAGE_REVISION } from "./authentication-provider-migration";
-import type { HubImportBatch, HubImportExecutionStore, HubImportMapping, KnowledgeHistoryEntry, KnowledgeMutationContext, KnowledgeMutationResult, KnowledgePage, KnowledgeProjectSnapshot, KnowledgeRelation, KnowledgeReply, KnowledgeRuntimeLinkResult, KnowledgeStore, KnowledgeTask, KnowledgeThread } from "@/server/modules/knowledge";
-import { KnowledgeError, publishKnowledgeAttachment, DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity } from "@/server/modules/knowledge";
+import type { HubImportBatch, HubImportExecutionStore, HubImportMapping, HubImportWriteGuard, NewHubImportBatch, KnowledgeHistoryEntry, KnowledgeMutationContext, KnowledgeMutationResult, KnowledgePage, KnowledgeProjectSnapshot, KnowledgeRelation, KnowledgeReply, KnowledgeRuntimeLinkResult, KnowledgeStore, KnowledgeTask, KnowledgeThread } from "@/server/modules/knowledge";
+import { KnowledgeError, publishKnowledgeAttachment, DEFAULT_ATTACHMENT_LIMITS, assertAttachmentCapacity, HUB_IMPORT_OPERATOR_METHOD } from "@/server/modules/knowledge";
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
@@ -217,8 +216,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return row ? this.mapHubImportBatch(row) : null;
   }
 
-  beginHubImport(input: Omit<HubImportBatch, "status" | "cursor" | "createdAt" | "updatedAt" | "publishedAt" | "error" | "authenticationMethod"> & {authenticationMethod: AuthenticationMethod}, now: string): HubImportBatch {
+  beginHubImport(input: NewHubImportBatch, now: string, guard?: HubImportWriteGuard): HubImportBatch {
     return this.database.transaction(() => {
+      guard?.();
       const existing = this.findHubImport(input);
       if (existing) return existing;
       // A new batch only for a target ID inside the contract's grammar, checked before any write; stored batches stay as they are.
@@ -237,8 +237,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return row ? this.mapHubImportBatch(row) : null;
   }
 
-  resetHubImport(batchId: string, expectedTargetRevision: number | null, now: string): HubImportBatch {
+  resetHubImport(batchId: string, expectedTargetRevision: number | null, now: string, guard?: HubImportWriteGuard): HubImportBatch {
     return this.database.transaction(()=>{
+      guard?.();
       const batch=this.getHubImport(batchId);if(!batch) throw new KnowledgeError("not_found","Import batch not found.");
       if(batch.status!=="failed") throw new KnowledgeError("revision_conflict","Only a failed import batch can be reset.");
       const target=this.database.prepare("SELECT name,revision FROM knowledge_projects WHERE id = ?").get(batch.targetProjectId) as {name:string;revision:number}|undefined;
@@ -249,8 +250,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     }).immediate();
   }
 
-  stageHubImportChunk(batchId: string, expectedCursor: number, mappings: HubImportMapping[], now: string): HubImportBatch {
+  stageHubImportChunk(batchId: string, expectedCursor: number, mappings: HubImportMapping[], now: string, guard?: HubImportWriteGuard): HubImportBatch {
     return this.database.transaction(() => {
+      guard?.();
       const batch=this.getHubImport(batchId); if(!batch||batch.status!=="staging"||batch.cursor!==expectedCursor) throw new KnowledgeError("revision_conflict","Import cursor changed.");
       if(expectedCursor+mappings.length>batch.totalItems) throw new KnowledgeError("invalid_request","Import chunk exceeds its plan.");
       const statement=this.database.prepare("INSERT INTO knowledge_import_staging(batch_id,ordinal,mapping_json) VALUES (?,?,?)");
@@ -260,10 +262,19 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     }).immediate();
   }
 
-  publishHubImport(batchId: string, now: string, attachmentDirectory?: string, limits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS): HubImportBatch {
+  publishHubImport(batchId: string, now: string, attachmentDirectory?: string, limits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS, guard?: HubImportWriteGuard): HubImportBatch {
+    // A guard refusal (a lost offline lock) is not a publication failure: it records nothing and leaves the batch staging.
+    let refused: unknown;
+    const admit = () => { if (!guard) return; try { guard(); } catch (cause) { refused = cause; throw cause; } };
     try{return this.database.transaction(() => {
+      admit();
       const batch=this.getHubImport(batchId); if(!batch) throw new KnowledgeError("not_found","Import batch not found.");
       if(this.identity.getPrincipal(batch.actorPrincipalId)?.kind === "human") throw new KnowledgeError("invalid_request", "Human imports are unavailable.");
+      // The reserved operator authors only with the offline lock method, and only while its stored row is the active operator.
+      const operatorAuthor=batch.actorPrincipalId===OPERATOR_PRINCIPAL_ID;
+      if(operatorAuthor!==(batch.authenticationMethod===HUB_IMPORT_OPERATOR_METHOD)) throw new KnowledgeError("invalid_request","Import batch author and method do not match.");
+      if(operatorAuthor){const row=this.database.prepare("SELECT kind,status FROM remote_principals WHERE id=?").get(OPERATOR_PRINCIPAL_ID) as {kind:string;status:string}|undefined;
+        if(row?.kind!==OPERATOR_PRINCIPAL_KIND||row.status!=="active") throw new KnowledgeError("invalid_request","The reserved operator author is unavailable.");}
       if(batch.status==="published") return batch;
       if(batch.status!=="staging"||batch.cursor!==batch.totalItems) throw new KnowledgeError("revision_conflict","Import batch is incomplete.");
       const target=this.database.prepare("SELECT name,revision FROM knowledge_projects WHERE id = ?").get(batch.targetProjectId) as {name:string;revision:number}|undefined;
@@ -276,7 +287,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       if(stagedCount!==batch.totalItems) throw new KnowledgeError("invalid_request","Import staging is incomplete.");
       if(batch.expectedTargetRevision===null&&!isKnowledgeProjectId(batch.targetProjectId)) throw new KnowledgeError("invalid_request","Import target project ID is outside the project ID grammar.");
       if(batch.expectedTargetRevision===null){this.database.prepare("INSERT INTO knowledge_projects(id,name,status,revision,created_at,updated_at) VALUES (?,?,'active',1,?,?)").run(batch.targetProjectId,batch.targetProjectName,now,now);
-        this.database.prepare("INSERT INTO knowledge_project_grants(principal_id,project_id,permissions_json,revoked_at) VALUES (?,?,?,NULL)").run(batch.actorPrincipalId,batch.targetProjectId,JSON.stringify(["attachments:read","attachments:write","knowledge:approve","knowledge:export","knowledge:import","knowledge:read","knowledge:write"]));
+        // Historical authors receive their legacy grant; the reserved operator is provenance only and receives none.
+        if(!operatorAuthor) this.database.prepare("INSERT INTO knowledge_project_grants(principal_id,project_id,permissions_json,revoked_at) VALUES (?,?,?,NULL)").run(batch.actorPrincipalId,batch.targetProjectId,JSON.stringify(["attachments:read","attachments:write","knowledge:approve","knowledge:export","knowledge:import","knowledge:read","knowledge:write"]));
       }else this.database.prepare("UPDATE knowledge_projects SET revision=revision+1,updated_at=? WHERE id=? AND revision=?").run(now,batch.targetProjectId,batch.expectedTargetRevision);
       const stable=(kind:string,mapping:HubImportMapping)=>createHash("sha256").update(`${batch.targetProjectId}\0${batch.sourceId}\0${mapping.sourcePath}\0${kind}`).digest("hex").slice(0,32);
       // Evaluate the final logical records, including replaced imports, under the publication transaction.
@@ -352,6 +364,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
           if(!parent) throw new KnowledgeError("invalid_request",`Attachment has no imported note: ${mapping.sourcePath}`); const memoryId=stable("memory",parent);
           const encoded=typeof payload.dataBase64==="string"?payload.dataBase64:"",bytes=Buffer.from(encoded,"base64"),hash=createHash("sha256").update(bytes).digest("hex");
           if(bytes.byteLength!==mapping.size||hash!==mapping.sourceSha256||bytes.toString("base64")!==encoded) throw new KnowledgeError("revision_conflict",`Staged attachment is invalid: ${mapping.sourcePath}`);
+          admit();
           publishKnowledgeAttachment(attachmentDirectory, { sha256: hash, size: bytes.byteLength }, bytes);
           targetId=stable("attachment",mapping);this.database.prepare("INSERT INTO knowledge_attachments(id,project_id,record_kind,record_id,filename,media_type,size,sha256,created_by,created_at) VALUES (?,?,'memory',?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET filename=excluded.filename,media_type=excluded.media_type,size=excluded.size,sha256=excluded.sha256")
             .run(targetId,batch.targetProjectId,memoryId,text(payload.fileName,mapping.sourcePath.slice(slash+1),255,"Attachment filename"),text(payload.mediaType,"application/octet-stream",255,"Attachment media type"),bytes.byteLength,hash,batch.actorPrincipalId,now);
@@ -393,8 +406,15 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       }
       this.database.prepare("DELETE FROM knowledge_import_staging WHERE batch_id=?").run(batchId);
       this.database.prepare("UPDATE knowledge_import_batches SET status='published', published_at=?, updated_at=? WHERE id=?").run(now,now,batchId);
+      admit();
       return this.getHubImport(batchId)!;
-    }).immediate();}catch(error){this.database.transaction(()=>{this.database.prepare("DELETE FROM knowledge_import_staging WHERE batch_id=?").run(batchId);this.database.prepare("UPDATE knowledge_import_batches SET status='failed',error=?,updated_at=? WHERE id=? AND status='staging'").run(error instanceof Error?error.message.slice(0,2000):"Import publication failed.",now,batchId);}).immediate();throw error;}
+    }).immediate();}catch(error){
+      if(refused===undefined){
+        try{this.database.transaction(()=>{admit();this.database.prepare("DELETE FROM knowledge_import_staging WHERE batch_id=?").run(batchId);this.database.prepare("UPDATE knowledge_import_batches SET status='failed',error=?,updated_at=? WHERE id=? AND status='staging'").run(error instanceof Error?error.message.slice(0,2000):"Import publication failed.",now,batchId);}).immediate();}
+        catch(markError){if(markError!==refused) throw markError;}
+      }
+      throw refused??error;
+    }
   }
 
   /** S4u projection: current discussion content only, never raw history or installation data. */
