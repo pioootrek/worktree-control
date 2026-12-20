@@ -601,6 +601,31 @@ only to full authority. An approval from a provider session or a local
 operator records who approved that revision. It does not establish owner
 consent in the task assessment.
 
+### Import a Hub plan locally
+
+Run `knowledge plan-import` on the host that holds the source and validator
+repositories. It reads the pinned commit and produces a plan without
+writing project data. Review the plan before executing it.
+
+Stop the controller before running `knowledge execute-import`. This command
+requires the exclusive controller lock in every authentication mode. It
+does not use a token or connect to a running controller. For a new project,
+use an exact, unpadded [project ID](#the-explicit-upgrade-unreleased-integration-build).
+
+```bash
+worktree-control knowledge execute-import --plan-file plan.json \
+  --target-id example --target-name "Example"
+```
+
+For an existing project, also supply `--expected-target-revision` with its
+current revision and keep the project name unchanged. If the result says
+`staging`, repeat the command with the same plan and target until it says
+`published`. A batch created under another identity cannot be resumed or
+replayed by the local operator. Inspect its state before planning another
+import. The batch records `operator` and `local_lock`. Publication grants
+no project role to the operator. [Assign roles](#manage-roles-integration-branch)
+to the people and agents who need access to the new project.
+
 ## Write a Knowledge thread through each listener (integration branch)
 
 `knowledge.create_thread` (D2b-2) is the first write on the new surface. It is
