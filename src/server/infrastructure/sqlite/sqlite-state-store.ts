@@ -73,7 +73,7 @@ import { IdentityQueries } from "./identity-queries";
 import { MachineCredentialQueries } from "./machine-credential-queries";
 import { AccountGrantsQueries } from "./account-grants-queries";
 import { OperationIdempotencyQueries } from "./operation-idempotency-queries";
-import { ProjectCatalogQueries, ProjectDirectoryQueries, type ProjectId, type RegistrationId } from "./project-directory-queries";
+import { ProjectCatalogQueries, ProjectDirectoryQueries, type KnowledgeRecordKind, type ProjectId, type RegistrationId } from "./project-directory-queries";
 import { KnowledgeQueries } from "./knowledge-queries";
 import { KnowledgeThreadWriterQueries } from "./knowledge-thread-writer";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
@@ -1092,6 +1092,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       registration: (id: string) => directory.registration(id as RegistrationId),
       project: (id: string) => directory.project(id as ProjectId),
       projects: () => directory.projects(),
+      knowledgeRecord: (projectId: string, kind: KnowledgeRecordKind, id: string) => directory.knowledgeRecord(projectId as ProjectId, kind, id),
     };
   }
 

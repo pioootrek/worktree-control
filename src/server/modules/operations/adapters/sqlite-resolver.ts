@@ -1,5 +1,6 @@
 import { projectId, registrationId, type ProjectId } from "@/shared/contracts/operations";
 import { OperationError } from "../errors";
+import { knowledgeRecordAddress, type KnowledgeRecordRefKind } from "../knowledge-record";
 import type { ResolvedResource, ResourceRef } from "../requirements";
 import type { ResourceResolver } from "../resolver";
 import { absorb, isThenable } from "../synchronous";
@@ -9,13 +10,21 @@ import { absorb, isThenable } from "../synchronous";
  * owned connection. Structurally the SQLite `ProjectDirectoryQueries`
  * (`src/server/infrastructure/sqlite/project-directory-queries.ts`): each
  * lookup reads only its own table (`projects` for a registration,
- * `knowledge_projects` for a project) and answers `null` when no row has the
- * ID. This adapter opens nothing itself and validates everything it reads.
+ * `knowledge_projects` for a project, the kind's own Knowledge table for a
+ * Knowledge record) and answers `null` when no row has the ID. This adapter
+ * opens nothing itself and validates everything it reads.
  */
 export interface ProjectDirectoryReader {
   registration(id: string): { readonly id: unknown; readonly projectId: unknown; readonly incarnation: unknown; readonly mappingVersion: unknown } | null;
   project(id: string): { readonly id: unknown; readonly status: unknown } | null;
   projects(): ReadonlyArray<{ readonly id: unknown; readonly status: unknown }>;
+  /**
+   * The record of this kind with this ID in this project, or `null` when that
+   * project has none (another project's record included). Only the identity
+   * and the project, never content. Optional for readers that serve no
+   * Knowledge record; without it every `knowledge_record` is `internal`.
+   */
+  knowledgeRecord?(projectId: string, kind: KnowledgeRecordRefKind, id: string): { readonly projectId: unknown; readonly kind: unknown; readonly id: unknown } | null;
 }
 
 /**
@@ -29,6 +38,16 @@ export interface ProjectDirectoryReader {
  * see the module comment of `ProjectDirectoryQueries`.
  */
 export const PROJECT_VERSION = 1;
+/**
+ * The version of every `knowledge_record` resolution. The reference names its
+ * project (`knowledgeRecordRef`), and the resolver answers only with that
+ * project or not-found, so the mapping of one reference can never change: a
+ * record recreated in another project is another reference. No relation is
+ * reported. Content revisions, status changes (archive, restore, supersede,
+ * approval, task state) and edits never change it, so a write never
+ * invalidates its own resolution at release or replay.
+ */
+export const KNOWLEDGE_RECORD_VERSION = 1;
 /**
  * The most projects `listProjects` returns; a reader answering more is
  * refused (`internal`), never truncated. Equal to the SQLite reader's own
@@ -66,7 +85,7 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
 
 /**
  * `ResourceResolver` over the SQLite project directory, for the kinds
- * `project` and `registration` only. Every other kind throws
+ * `project`, `registration` and `knowledge_record` only. Every other kind throws
  * `internal`/`resource_kind_unsupported`: it fails closed and never answers
  * `not_found`, so an operation that names such a kind cannot be mistaken for
  * one on a missing resource (those kinds arrive with slice 4).
@@ -85,6 +104,18 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  *   operations on an archived project (reading it, restoring it) must be able
  *   to name it. Whether an operation accepts an archived project is that
  *   operation's state rule, not a resolution.
+ * - `knowledge_record`: the ID is the canonical encoding of `knowledgeRecordRef`
+ *   (project, kind, record ID); any other ID is `internal`/
+ *   `invalid_resource_reference`. The record is looked up in its kind's own
+ *   table and only in the named project: another project's record, another
+ *   kind's record with the same ID, and a missing one are all `null`. The
+ *   resolver has no caller, so that holds for full authority too. A `project`
+ *   record (a project's own history) exists only when its record ID equals its
+ *   project and the project exists. Archived records and records of archived
+ *   projects resolve. The resolution is the named project with
+ *   {@link KNOWLEDGE_RECORD_VERSION}. A reader without `knowledgeRecord`, a
+ *   reader fault and a stored answer that does not repeat the request exactly
+ *   are `internal`.
  *
  * The versions are unique within one linear history of the database. A
  * restore rewinds the mapping clock; the quarantine (`auth fence resume`) is
@@ -108,6 +139,7 @@ export class SqliteResourceResolver implements ResourceResolver {
     switch (kind) {
       case "registration": return this.#registration(id);
       case "project": return this.#project(id);
+      case "knowledge_record": return this.#knowledgeRecord(id);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
   }
@@ -160,6 +192,26 @@ export class SqliteResourceResolver implements ResourceResolver {
     const project = this.#projectRow(row);
     if (project.id !== id) throw new OperationError("internal", "invalid_stored_project");
     return Object.freeze({ ref: Object.freeze({ kind: "project" as const, id }), projectId: project.id, version: PROJECT_VERSION, relation: null });
+  }
+
+  #knowledgeRecord(encoded: string): ResolvedResource | null {
+    const address = knowledgeRecordAddress(encoded);
+    if (address === null) throw new OperationError("internal", "invalid_resource_reference");
+    const reader = this.#reader;
+    let lookup: unknown;
+    try { lookup = reader.knowledgeRecord; } catch { throw new OperationError("internal", "knowledge_record_read_failed"); }
+    if (typeof lookup !== "function") throw new OperationError("internal", "knowledge_record_reader_missing");
+    // A project's own history: the record is the project, never another one, and storage is not asked.
+    if (address.kind === "project" && address.id !== address.projectId) return null;
+    const row: unknown = read(() => Reflect.apply(lookup as (...values: unknown[]) => unknown, reader, [address.projectId, address.kind, address.id]),
+      "knowledge_record_read_failed");
+    if (row === null) return null;
+    const invalid = () => new OperationError("internal", "invalid_stored_knowledge_record");
+    if (typeof row !== "object") throw invalid();
+    if (own(row, "projectId") !== address.projectId || own(row, "kind") !== address.kind || own(row, "id") !== address.id) throw invalid();
+    return Object.freeze({
+      ref: Object.freeze({ kind: "knowledge_record" as const, id: encoded }), projectId: address.projectId, version: KNOWLEDGE_RECORD_VERSION, relation: null,
+    });
   }
 
   #projectRow(row: unknown): { id: ProjectId } {

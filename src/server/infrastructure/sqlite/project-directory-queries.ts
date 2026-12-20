@@ -35,6 +35,31 @@ export type RegistrationMapping = StoredMapping<RegistrationId>;
 export type RemoteIdentityMapping = StoredMapping<RemoteIdentityId>;
 export interface StoredProject { readonly id: ProjectId; readonly status: "active" | "archived" }
 
+/**
+ * The record kinds of a Knowledge record lookup. The names match the
+ * operations module's `KNOWLEDGE_RECORD_KINDS`; they are declared here for the
+ * same reason as the IDs above.
+ */
+export type KnowledgeRecordKind = "thread" | "reply" | "task" | "memory" | "relation" | "project" | "attachment";
+/** A Knowledge record's identity and project, as stored: no content, no revision, no status. */
+export interface StoredKnowledgeRecord { readonly projectId: ProjectId; readonly kind: KnowledgeRecordKind; readonly id: string }
+
+/*
+ * One fixed statement per kind, bound as (project ID, record ID); no table or
+ * column name is ever built from input. Each reads its own table by its
+ * primary key and selects only the ID and the project. A `project` record is
+ * the project itself, so it is found only when both IDs name the same row.
+ */
+const KNOWLEDGE_RECORD_STATEMENTS: Readonly<Record<KnowledgeRecordKind, string>> = Object.freeze({
+  thread: "SELECT id,project_id FROM knowledge_threads WHERE project_id=? AND id=?",
+  reply: "SELECT id,project_id FROM knowledge_replies WHERE project_id=? AND id=?",
+  task: "SELECT id,project_id FROM knowledge_tasks WHERE project_id=? AND id=?",
+  memory: "SELECT id,project_id FROM knowledge_memories WHERE project_id=? AND id=?",
+  relation: "SELECT id,project_id FROM knowledge_relations WHERE project_id=? AND id=?",
+  attachment: "SELECT id,project_id FROM knowledge_attachments WHERE project_id=? AND id=?",
+  project: "SELECT id,id AS project_id FROM knowledge_projects WHERE id=? AND id=?",
+});
+
 /** The most rows one project's listing returns; more is refused, never truncated. */
 export const PROJECT_DIRECTORY_LIMIT = 1000;
 /** The most projects the listing of every project returns; more is refused, never truncated. */
@@ -122,6 +147,19 @@ export class ProjectDirectoryQueries {
       if (row.status !== "active" && row.status !== "archived") throw new Error("Malformed project status.");
       return { id: text(row.id) as ProjectId, status: row.status };
     });
+  }
+
+  /**
+   * The Knowledge record of this kind with this ID in this project, or null
+   * when its table has no such row in that project. A record of another
+   * project, of another kind, or a missing one are all null: the lookup never
+   * falls back to another project or table. Archived records are returned like
+   * any other; only the ID and the project are read.
+   */
+  knowledgeRecord(projectId: ProjectId, kind: KnowledgeRecordKind, id: string): StoredKnowledgeRecord | null {
+    if (!Object.hasOwn(KNOWLEDGE_RECORD_STATEMENTS, kind)) throw new Error("Unknown Knowledge record kind.");
+    const row = this.database.prepare(KNOWLEDGE_RECORD_STATEMENTS[kind]).get(text(projectId), text(id)) as { id: unknown; project_id: unknown } | undefined;
+    return row ? { projectId: text(row.project_id) as ProjectId, kind, id: text(row.id) } : null;
   }
 
   /** The registrations whose parent is this project, by ID. */
