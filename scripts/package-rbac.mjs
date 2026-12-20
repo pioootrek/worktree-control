@@ -15,7 +15,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { installProductionPrefix, installedSqlite, productionInstallEnvironment } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
-import { createKnowledgeAcceptance, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, withKnowledgeContentTools } from "./package-rbac-knowledge.mjs";
+import { createKnowledgeAcceptance, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, withKnowledgeContentTools } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
 // Baselines: `public-0.1.1` (default) fetches the exact registry release and checks
@@ -90,24 +90,34 @@ let directoryArgs = ["--data-dir", data, "--state-dir", state];
 const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" };
 const bounded = (file, args, options = {}) => exec(file, args, { cwd: root, env, timeout: 120_000, maxBuffer: 2 * 1024 * 1024, ...options });
 /**
- * Where a failure happened, without its message: at most four line numbers of this script, innermost first, read
- * from the error's stack frames that name this script's own URL. Only the integers leave this function: never the
+ * Where a failure happened, without its message: at most four line numbers of one module, innermost first, read
+ * from the error's stack frames that name exactly that module's URL. Only the integers leave this function: never the
  * message, a frame's text, a path, an argument or a value.
  */
-const SCRIPT_URL_PATTERN = import.meta.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const SCRIPT_FRAME = new RegExp(`${SCRIPT_URL_PATTERN}:(\\d{1,6}):\\d{1,6}\\)?$`);
-function scriptLines(error) {
+const moduleFrame = url => {
+  const pattern = url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${pattern}:(\\d{1,6}):\\d{1,6}\\)?$`);
+};
+const SCRIPT_FRAME = moduleFrame(import.meta.url);
+/** The Knowledge checks module's URL as that module reports it: only a local file URL of that name is accepted. */
+assert.match(KNOWLEDGE_MODULE_URL, /^file:\/\/\/[^\s?#]*\/package-rbac-knowledge\.mjs$/, "The Knowledge checks module is a local file.");
+const KNOWLEDGE_FRAME = moduleFrame(KNOWLEDGE_MODULE_URL);
+function frameLines(error, pattern) {
   let stack = "";
   try { if (typeof error?.stack === "string") stack = error.stack; } catch { /* no location */ }
   const lines = [];
   for (const frame of stack.split("\n")) {
     if (lines.length === 4) break;
     if (!/^\s+at /.test(frame)) continue;
-    const match = SCRIPT_FRAME.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
+    const match = pattern.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
     if (Number.isSafeInteger(line) && line > 0 && lines.at(-1) !== line) lines.push(line);
   }
   return lines;
 }
+/** This script's lines of a failure. */
+const scriptLines = error => frameLines(error, SCRIPT_FRAME);
+/** The lines of package-rbac-knowledge.mjs of a failure inside its checks: reported under the fixed name `knowledge`. */
+const knowledgeLines = error => frameLines(error, KNOWLEDGE_FRAME);
 /** The stage markers a step may report (see {@link mark}): fixed names, never data. */
 const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "token-refusals-revoke", "token-refusals-input", "token-refusals-agent-and-worker",
   "token-refusals-wrote-nothing", "token-issue-replaces-connected", "token-issue-replay-and-conflict", "token-repair-by-operator", "token-repair-replays",
@@ -116,10 +126,11 @@ const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "toke
 /** The last stage the running step reached; each step starts without one. */
 let stage = null;
 const mark = name => { assert(STAGES.has(name), "Unknown stage marker."); stage = name; };
-const located = (lines, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}; stage ${reached ?? "none"})`;
+const located = (lines, knowledge, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}`
+  + `${knowledge.length ? `; knowledge lines ${knowledge.join(" < ")}` : ""}; stage ${reached ?? "none"})`;
 // Each step records its duration: the hosted runner is about twice as slow as a workstation and
 // the job has a 25-minute limit, so the report shows where the time goes. A failed step also records
-// where it failed (script line numbers and its last stage marker), never the error's text.
+// where it failed (script line numbers, those of the Knowledge checks module and its last stage marker), never the error's text.
 const step = async (name, action) => {
   process.stderr.write(`rbac acceptance: ${name}\n`);
   const started = performance.now(), outer = stage; stage = null;
@@ -127,9 +138,9 @@ const step = async (name, action) => {
     const value = await action(), ms = Math.round(performance.now() - started); stage = outer;
     steps.push({ name, ok: true, ms }); process.stderr.write(`rbac acceptance: ${name} done in ${ms} ms\n`); return value;
   } catch (error) {
-    const safe = acceptanceError(error), at = scriptLines(error), reached = stage; stage = outer;
-    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, stage: reached });
-    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, reached)}\n`);
+    const safe = acceptanceError(error), at = scriptLines(error), knowledge = knowledgeLines(error), reached = stage; stage = outer;
+    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, ...(knowledge.length ? { knowledgeAt: knowledge } : {}), stage: reached });
+    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, knowledge, reached)}\n`);
     throw error;
   }
 };

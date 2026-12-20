@@ -2,6 +2,9 @@
 // fixture-owned: every request goes to the fixture's own controller, socket or CLI, and nothing is retried.
 import assert from "node:assert/strict";
 
+/** This module's own URL: package-rbac.mjs reads only the line numbers of its stack frames that name exactly this URL. */
+export const KNOWLEDGE_MODULE_URL = import.meta.url;
+
 /**
  * The 26 Knowledge content operations of dispositions section 3.8 (rows 7.1 to 7.12 and 7.15 to 7.29), in the
  * matrix's row order. `knowledgeContentNames` of src/shared/contracts/knowledge-content.ts; the installed
@@ -74,7 +77,26 @@ export function createKnowledgeAcceptance(ctx) {
     assert.equal(reply.error, undefined, `${label}: no JSON-RPC error`); assert.notEqual(reply.result?.isError, true, `${label}: no tool error`);
     return reply.result.structuredContent;
   };
+  /** A mutation's refusal on /mcp/operations: a JSON-RPC -32000 error with the reason as message and the public error as data. */
   const rpcRefusal = (id, error) => ({ jsonrpc: "2.0", id, error: { code: -32000, message: error.reason, data: error } });
+  /** What a caller is answered for a tool it cannot call: the refusal of a tool that does not exist. */
+  const unknownTool = operationRefusal("operation_not_found", "not_found", 404, "none");
+  /**
+   * A tool's own refusal on /mcp/operations (operations-mcp.ts): a read's refusal, staged like its success, and an
+   * unknown or hidden tool. Over HTTP 200 a JSON-RPC result, not an error: isError, one text item holding the
+   * refusal's JSON and the same refusal as structuredContent. `refusal` is the API body, `{ error }`.
+   */
+  const toolRefusal = (id, refusal) => ({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: refusal }], structuredContent: refusal } });
+  /** Text that is not JSON is compared as this fixed marker, so a failure never carries the text itself. */
+  const parseText = text => { try { return JSON.parse(text); } catch { return "text that is not JSON"; } };
+  /** The whole reply with each text item's text parsed, so the comparison covers every field and does not depend on key order. */
+  const withParsedText = reply => !Array.isArray(reply?.result?.content) ? reply : { ...reply, result: { ...reply.result,
+    content: reply.result.content.map(item => item?.type === "text" && typeof item.text === "string" ? { ...item, text: parseText(item.text) } : item) } };
+  /** `reply` is exactly the tool refusal `refusal` with RPC ID `id`, and its text is the serialized structuredContent. */
+  const assertToolRefusal = (reply, id, refusal, label) => {
+    assert.deepEqual(withParsedText(reply), toolRefusal(id, refusal), label);
+    assert.equal(reply.result.content[0].text, JSON.stringify(reply.result.structuredContent), `${label}: the text is the structured refusal's JSON`);
+  };
 
   /** Rows a refusal must leave as they were: content, history, both idempotency tables and attachments. */
   const knowledgeState = () => observe(db => {
@@ -134,7 +156,7 @@ export function createKnowledgeAcceptance(ctx) {
   /**
    * A task read on the operations API and /mcp/operations. `visible`: both release the same task, exactly
    * `expected` when given (otherwise the task of that ID and `title`), and it is returned; otherwise both answer
-   * like a missing project.
+   * like a missing project: the API's 404 and, on MCP, the read's own isError result with the same body.
    */
   async function taskRead(label, secret, { projectId, taskId, expected, title, visible }) {
     const input = { projectId, taskId }, overApi = await api(secret)("knowledge.task", input), overMcp = await rpc(secret)("knowledge_task", input, 62);
@@ -146,7 +168,7 @@ export function createKnowledgeAcceptance(ctx) {
       return overApi.body;
     }
     assert.deepEqual(overApi, { status: 404, body: readNotFound }, `${label}: knowledge.task answers like a missing project`);
-    assert.deepEqual(overMcp, rpcRefusal(62, readNotFound.error), `${label}: knowledge_task answers like a missing project`);
+    assertToolRefusal(overMcp, 62, readNotFound, `${label}: knowledge_task answers like a missing project`);
     return "resource_not_found";
   }
 
@@ -156,7 +178,8 @@ export function createKnowledgeAcceptance(ctx) {
    * over the API and MCP, a changed request under it conflicts, and the read releases the same task on both. A
    * missing memory's approval is dispatched for full authority (resource_not_found, not an unknown tool). The
    * better-auth agent without a role is refused the same write and every read like a missing project, reserves no
-   * key, and its call of the hidden approval tool is answered exactly like an unknown tool.
+   * key, and its call of the hidden approval tool is answered exactly like an unknown tool. Over MCP a write's
+   * refusal is a JSON-RPC error, a read's and the unknown tool's an isError result.
    */
   async function network(label, mode, secret, projectId) {
     const call = api(secret), tool = rpc(secret), installation = mode !== "better-auth";
@@ -166,11 +189,13 @@ export function createKnowledgeAcceptance(ctx) {
       assert.deepEqual(first, { status: 404, body: writeNotFound }, `${label}: the zero-role agent cannot write`);
       assert.deepEqual(ctx.idempotencyRecords(key), [], `${label}: the refusal reserved no key`);
       assert.deepEqual(await call("knowledge.tasks", { projectId }), { status: 404, body: readNotFound }, `${label}: tasks like a missing project`);
-      assert.deepEqual(await tool("knowledge_tasks", { projectId }, 63), rpcRefusal(63, readNotFound.error), `${label}: knowledge_tasks like a missing project`);
-      const approve = { projectId, memoryId: "missing-memory", expectedRevision: 1 };
-      assert.deepEqual(await tool("knowledge_approve_memory", approve, 64), await tool("no_such_tool", approve, 64), `${label}: the hidden approval tool is an unknown tool`);
+      assertToolRefusal(await tool("knowledge_tasks", { projectId }, 63), 63, readNotFound, `${label}: knowledge_tasks like a missing project`);
+      const approve = { projectId, memoryId: "missing-memory", expectedRevision: 1 }, hidden = await tool("knowledge_approve_memory", approve, 64);
+      assert.deepEqual(hidden, await tool("no_such_tool", approve, 64), `${label}: the hidden approval tool is an unknown tool`);
+      assertToolRefusal(hidden, 64, unknownTool, `${label}: the hidden approval tool's answer`);
       assert.deepEqual(knowledgeState(), before, `${label}: the refusals wrote nothing`);
-      evidence.network.push({ label, mode, actor: "agent (no role)", write: "resource_not_found", reads: "resource_not_found", approveTool: "unknown tool", written: false });
+      evidence.network.push({ label, mode, actor: "agent (no role)", write: "resource_not_found", reads: "resource_not_found (API 404, MCP isError result)",
+        approveTool: "unknown tool (isError operation_not_found)", written: false });
       return;
     }
     assert.equal(first.status, 200, `${label}: the installation writes a task`);
@@ -304,8 +329,9 @@ export function createKnowledgeAcceptance(ctx) {
     assert.deepEqual(await agentApi("knowledge.export_context", { projectId, taskId: task.id, format: "json" }), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") });
     const unchanged = knowledgeState(), approveInput = { projectId, memoryId: memory.id, expectedRevision: memory.revision };
     assert.deepEqual(await agentApi("knowledge.approve_memory", approveInput, `${key}-approve`), { status: 403, body: mutationRefusal("human_only", "forbidden", 403) }, `${label}: an agent cannot approve`);
-    assert.deepEqual(await agentRpc("knowledge_approve_memory", { ...approveInput, idempotencyKey: `${key}-approve` }, 66), await agentRpc("no_such_tool", approveInput, 66),
-      `${label}: the approval tool is unknown to an agent`);
+    const hiddenApproval = await agentRpc("knowledge_approve_memory", { ...approveInput, idempotencyKey: `${key}-approve` }, 66);
+    assert.deepEqual(hiddenApproval, await agentRpc("no_such_tool", approveInput, 66), `${label}: the approval tool is unknown to an agent`);
+    assertToolRefusal(hiddenApproval, 66, unknownTool, `${label}: the hidden approval tool's answer`);
     assert.deepEqual(ctx.idempotencyRecords(`${key}-approve`), []); assert.deepEqual(knowledgeState(), unchanged, `${label}: the refused approvals wrote nothing`);
     // Cross-project: the neighbour, and the agent's own task named under it, answer like a missing project.
     assert.deepEqual(await agentApi("knowledge.tasks", { projectId: neighbourId }), await agentApi("knowledge.tasks", { projectId: "missing-project" }), `${label}: the neighbour's tasks`);
