@@ -34,9 +34,11 @@ async function mountDocuments(page: Page) {
   let listingGate: Promise<void> | null = null;
   let completedListings = 0;
   let pendingListings = 0;
-  knowledge.handle(({ name }) => {
+  knowledge.handle(({ name, input }) => {
     if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
     const result = (items: unknown[]) => ({ result: { items, nextOffset: null } });
+    // The view opens on the backlog first; this project has no tasks.
+    if (name === "tasks" && input.projectId === project.id) return { result: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
     if (name === "search") return result([{ ...note, kind: "memory", excerpt: note.body, threadId: null }]);
     if (name === "memory") return { result: note };
     if (name === "history") return result([]);

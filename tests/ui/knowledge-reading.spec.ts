@@ -21,6 +21,8 @@ async function mountReading(page: Page) {
   knowledge.handle(({ name, input }) => {
     if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
     const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+    // The view opens on the backlog first; this project has no tasks.
+    if (name === "tasks" && input.projectId === project.id) return { result: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
     if (name === "search") {
       const items = memories.filter(memory => !query || `${memory.title} ${memory.body}`.toLowerCase().includes(query)).map(memory => ({ ...memory, kind: "memory", excerpt: memory.body, threadId: null }));
       return { result: { items, nextOffset: null } };

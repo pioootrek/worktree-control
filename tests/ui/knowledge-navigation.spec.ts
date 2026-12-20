@@ -40,6 +40,14 @@ async function mountNavigation(page: Page) {
     if (input.projectId !== projectId) return knowledgeRefusal.forbidden();
     if (name === "tasks") return { result: { items: [task], nextOffset: null, total: 1, counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 } } };
     if (name === "task") return { result: task };
+    // The task reader shows its current state; this task has none recorded, as the controller releases it.
+    if (name === "task_state" && input.taskId === taskId) {
+      const { description: _description, ...summary } = task;
+      void _description;
+      return { result: { task: summary, state: null, stateUnreadable: false, replyThreadIds: [],
+        assessment: { freshness: "missing", changes: { taskRevisions: 0, statusChanged: false, descriptionChanged: false, memoriesChanged: 0, attachmentsAdded: 0, repliesAdded: 0, staleSources: 0, inactiveSources: 0 }, changeCount: 0, findings: [], ownerConsent: "unknown", approvalMethod: null, evidence: null },
+        systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } };
+    }
     if (name === "threads") return { result: { items: [thread, otherThread], nextOffset: null } };
     if (name === "thread") return { result: input.threadId === otherThread.id ? otherThread : thread };
     if (name === "replies") {
