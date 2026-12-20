@@ -5,8 +5,10 @@
 // foreign process and installs nothing. No ordinary gate runs it: the fixture is provided outside the repository at
 // node_modules/.wtc-coordination-proxy. Secrets (the installation token, every coordination handle) stay in memory,
 // child environments and request headers; the report and the console carry labels, counts and public reasons only.
-// D1c-3 adds, on the same controller: four proxies starting on the shared token, the real initialize limiter reached
-// by a bounded burst of direct SDK initializes, recovery from a stale first use through a fresh proxy, a used session
+// D1c-3 adds, on the same controller: four proxies starting concurrently on the shared token (a bounded barrier holds
+// each relay's first initialize until all four arrive, and all eight initializes are forwarded within one owner
+// refill interval), the real initialize limiter refusing the ninth initialize at once (a direct SDK client), bound
+// reads while limited, recovery from a stale first use through a fresh proxy, a used session
 // called after more than 120 s of idle time, aggregate `mcp.coordination` diagnostics and per-process memory
 // (only the trial's own process, its controller and its proxies, each by verified start identity and parent).
 import { execFile, spawn } from 'node:child_process';
@@ -64,6 +66,8 @@ const MAX_RETRY_AFTER_S = EXPECTED.limiter.ownerBurst * EXPECTED.limiter.ownerRe
 const MAX_PROXIES = 5, MAX_BURST = 24, MAX_CHECKPOINTS = 8, DIAGNOSTICS_BYTES = 256 * 1024, DIAGNOSTICS_SETTLE_MS = 5_000;
 /** An unused session this close to its first-use deadline may be live or expired at one read. */
 const EXPIRY_MARGIN_MS = 5_000;
+/** D1c-3: the proxies started together, and how long the startup barrier waits for all of their first initializes. */
+const STARTUP_PROXIES = Object.freeze(['stale', 'positive', 'lost', 'fourth']), BARRIER_MS = 20_000;
 const CHECKPOINTS = Object.freeze(['ready', 'startup', 'limited', 'afterIdle', 'final']);
 const COORDINATION_KEYS = Object.freeze(['observedAt', 'slots', 'limit', 'ownerLimit', 'largestOwnerSlots', 'legacy', 'pending', 'live', 'unused',
   'draining', 'oldestUnusedSeconds', 'firstUseSeconds', 'limiter', 'attempts']);
@@ -76,6 +80,8 @@ const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'tra
 
 const t0 = performance.now();
 const now = () => Math.round(performance.now() - t0);
+/** Event order across relays for held initializes: forwards and answers, which rounded times cannot order strictly. */
+let relayTick = 0;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 /** Exact secret values seen by this process, for redaction and leak scans only; never serialized. */
 const sensitive = new Set();
@@ -181,15 +187,47 @@ function readAll(stream, limit) {
 }
 
 /**
+ * D1c-3: holds the first POST initialize of each of `parties` relays until every one of them holds one, then
+ * releases all of them in the same turn, so that they are forwarded to the controller together. Bounded: at `ms`
+ * after creation, or on cancel, each held request is answered 502 by its relay and the barrier records why.
+ */
+function createBarrier(parties, ms) {
+  const waiters = new Map();
+  const state = { parties, boundMs: ms, createdAt: now(), status: 'waiting', arrivals: 0, releasedAt: null };
+  const timer = setTimeout(() => fail('timeout'), ms); timer.unref();
+  function fail(status) {
+    if (state.status !== 'waiting') return;
+    state.status = status; clearTimeout(timer);
+    for (const waiter of waiters.values()) waiter.reject(new Error(`relay_barrier_${status}`));
+  }
+  return {
+    state,
+    arrive(label) {
+      if (state.status !== 'waiting' || waiters.has(label)) return Promise.reject(new Error('relay_barrier_closed'));
+      const waiting = new Promise((accept, reject) => { waiters.set(label, { accept, reject }); });
+      state.arrivals = waiters.size;
+      if (waiters.size === parties) {
+        state.status = 'released'; state.releasedAt = now(); clearTimeout(timer);
+        for (const waiter of waiters.values()) waiter.accept();
+      }
+      return waiting;
+    },
+    cancel: () => fail('cancelled'),
+  };
+}
+
+/**
  * A bounded loopback relay in front of the controller's MCP listener, one per client so attempts are attributed
  * exactly. It records every HTTP attempt (method, JSON-RPC method, tool, synthetic title, status, public outcome)
- * and, for `Mcp-Session-Id`, only a label of the handle in issue order. Armed for one title, it forwards that
- * thread creation, reads the whole answer and, only when it is a committed success, closes the client's socket
- * without writing a byte.
+ * and, for `Mcp-Session-Id`, only a label of the handle in issue order. `at` is when the relay forwarded the
+ * request and `answeredAt` when it had read the controller's whole answer; handle issue times are forwarding times.
+ * With a barrier, the relay's first POST initialize is held (`held`, `receivedAt`) until the barrier releases it.
+ * Armed for one title, it forwards that thread creation, reads the whole answer and, only when it is a committed
+ * success, closes the client's socket without writing a byte.
  */
-async function createRelay(label, upstreamPort) {
+async function createRelay(label, upstreamPort, barrier) {
   const attempts = [], issued = new Map(), sockets = new Set();
-  let armed;
+  let armed, barrierUsed = false;
   const labelOf = handle => handle === undefined ? null : issued.get(sha256(handle))?.label ?? 'unknown';
   const forward = (request, body) => new Promise((accept, reject) => {
     const headers = {};
@@ -223,7 +261,15 @@ async function createRelay(label, upstreamPort) {
           record.title = typeof title === 'string' && Object.values(TITLES).includes(title) ? title : null;
         }
       }
+      if (barrier && !barrierUsed && request.method === 'POST' && record.rpc === 'initialize') {
+        barrierUsed = true; record.held = true; record.receivedAt = record.at;
+        await barrier.arrive(label);
+      }
+      record.at = now();
+      if (record.held) record.forwardTick = ++relayTick;
       const upstream = await forward(request, body);
+      record.answeredAt = now();
+      if (record.held) record.answerTick = ++relayTick;
       record.status = upstream.status;
       // Retry guidance is public: only a bounded whole number of seconds is kept.
       const retryAfter = upstream.headers['retry-after'];
@@ -314,7 +360,7 @@ const report = {
   memory: { metric: { rssKiB: '/proc/PID/status VmRSS', pssKiB: '/proc/PID/smaps_rollup Pss, null when unreadable' }, checkpoints: [] },
   cleanup: {},
 };
-const owned = { controller: undefined, controllerIdentity: undefined, selfIdentity: undefined, proxies: [], clients: [], relays: [], base: undefined };
+const owned = { controller: undefined, controllerIdentity: undefined, selfIdentity: undefined, proxies: [], clients: [], relays: [], barrier: undefined, base: undefined };
 
 /**
  * What the relays saw at trial time `at`: initialize outcomes, and bounds for live and unused sessions. A handle
@@ -489,22 +535,28 @@ const backstop = setTimeout(() => {
 }, OVERALL_MS + CLEANUP_MS);
 backstop.unref();
 
+/**
+ * Starts one proxy. The slot is taken synchronously, so concurrent starts cannot pass the process bound together.
+ * The SDK spawns the child synchronously inside `connect`, so its PID and start identity are recorded before the
+ * initialize settles, and cleanup owns the process even when that initialize fails or times out.
+ */
 async function startProxy(name, relay, proxy, base, token) {
   check(owned.proxies.length < MAX_PROXIES, 'The trial would exceed its proxy process bound.');
+  const entry = { name, client: undefined, transport: undefined, stderr: bounded(), pid: undefined, identity: undefined };
+  owned.proxies.push(entry);
   const configDirectory = join(base, 'proxy', name);
   await mkdir(configDirectory, { recursive: true, mode: 0o700 });
-  const transport = new StdioClientTransport({
+  const transport = entry.transport = new StdioClientTransport({
     command: process.execPath, cwd: base, stderr: 'pipe',
     args: [proxy.entry, relay.url, ...PROXY_FLAGS, '--header', `Authorization:\${${PROXY_HEADER_ENV}}`],
     env: isolatedEnv(base, { MCP_REMOTE_CONFIG_DIR: configDirectory, [PROXY_HEADER_ENV]: `Bearer ${token}` }),
   });
-  const stderr = bounded();
-  transport.stderr?.on('data', stderr.add);
-  const client = new Client({ name: `coordination-proxy-${name}`, version: '1' });
-  const entry = { name, client, transport, stderr, pid: undefined, identity: undefined };
-  owned.proxies.push(entry);
-  await within(client.connect(transport), 30_000, `The ${name} proxy did not initialize.`);
-  entry.pid = transport.pid; entry.identity = await startTicks(entry.pid);
+  transport.stderr?.on('data', entry.stderr.add);
+  const client = entry.client = new Client({ name: `coordination-proxy-${name}`, version: '1' });
+  const connecting = client.connect(transport); void connecting.catch(() => undefined);
+  entry.pid = transport.pid;
+  if (entry.pid) entry.identity = await startTicks(entry.pid);
+  await within(connecting, 30_000, `The ${name} proxy did not initialize.`);
   return entry;
 }
 
@@ -570,83 +622,15 @@ async function trial() {
   await coordinationCheckpoint('ready', apiPort, token);
   await memoryCheckpoint('ready', 0);
 
-  // Stale first use: initialize and discovery now, then nothing on that session for more than 120 s.
-  const staleRelay = await createRelay('stale', mcpPort); owned.relays.push(staleRelay);
-  const stale = await startProxy('stale', staleRelay, proxy, base, token);
-  const staleTools = (await within(stale.client.listTools(), 15_000, 'Stale discovery timed out.')).tools.map(tool => tool.name);
-  const staleList = staleRelay.attempts.find(entry => entry.rpc === 'tools/list');
-  check(staleList && staleList.handle !== null && staleList.handle !== 'unknown', 'Discovery did not present an issued handle.');
-  const staleIssuedAt = staleRelay.issuedAt(staleList.handle);
-  log(`Stale session issued; discovery listed ${staleTools.length} tools; idle until ${staleIssuedAt + FIRST_USE_MS + IDLE_MARGIN_MS} ms.`);
-
-  // Genuine proxy success, while the stale session idles.
-  const positiveRelay = await createRelay('positive', mcpPort); owned.relays.push(positiveRelay);
-  const positive = await startProxy('positive', positiveRelay, proxy, base, token);
-  const positiveTools = (await within(positive.client.listTools(), 15_000, 'Positive discovery timed out.')).tools.map(tool => tool.name);
-  const positiveResult = await within(createThread(positive.client, TITLES.positive), 20_000, 'The positive control timed out.');
-  await within(delay(SETTLE_MS), SETTLE_MS + 1_000, 'Settle wait failed.');
-  const positiveEffects = effects(await titles());
-  const positiveCalls = positiveRelay.attempts.filter(entry => entry.title === TITLES.positive);
-  report.scenarios.positive = { attempts: attemptSummary(positiveRelay), effects: positiveEffects.positive, ...verdict({
-    discoveryListedTool: positiveTools.includes('knowledge_create_thread'),
-    callSucceeded: positiveResult?.isError !== true,
-    oneAttempt: positiveCalls.length === 1 && positiveCalls[0].status === 200 && positiveCalls[0].outcome?.kind === 'result',
-    oneEffect: positiveEffects.positive === 1,
-    issuedThenPresented: handleFlow(positiveRelay).issuedThenPresented,
-  }) };
-  log(`Positive control: ${positiveCalls.length} call attempt(s), ${positiveEffects.positive} effect(s), match ${report.scenarios.positive.observed_match}.`);
-
-  // Lost answer: the relay discards the committed success of one write; the proxy must not resend it.
-  const lostRelay = await createRelay('lost', mcpPort); owned.relays.push(lostRelay);
-  const lost = await startProxy('lost', lostRelay, proxy, base, token);
-  const lostTools = (await within(lost.client.listTools(), 15_000, 'Lost-answer discovery timed out.')).tools.map(tool => tool.name);
-  const lostArmedAt = lostRelay.attempts.length;
-  lostRelay.arm(TITLES.lost);
-  let lostError, lostResult;
-  try { lostResult = await within(createThread(lost.client, TITLES.lost), 40_000, 'The lost-answer call did not settle.'); } catch (error) { lostError = error; }
-  await within(delay(SETTLE_MS * 2), SETTLE_MS * 2 + 1_000, 'Settle wait failed.');
-  const lostCalls = lostRelay.attempts.filter(entry => entry.title === TITLES.lost);
-  const afterLoss = lostRelay.attempts.slice(lostArmedAt);
-  let lostRead, lostReadError;
-  try { lostRead = await within(lost.client.callTool({ name: 'session_describe', arguments: {} }), 15_000, 'The read after the lost answer timed out.'); } catch (error) { lostReadError = error; }
-  const lostReadAttempt = lostRelay.attempts.filter(entry => entry.tool === 'session_describe').at(-1);
-  const lostEffects = effects(await titles());
-  report.scenarios.lostAnswer = { attempts: attemptSummary(lostRelay), effects: lostEffects.lost, clientError: publicOf(lostError),
-    clientErrorKind: lostError === undefined ? null : lostError?.name ?? 'Error', readAfter: publicOf(lostReadError), ...verdict({
-      committedAnswerDiscarded: lostRelay.armed?.discarded === true && lostCalls[0]?.discarded === true,
-      // The proxy's own JSON-RPC error for a failed send, not this trial's timeout.
-      proxyAnsweredError: lostResult === undefined && typeof lostError?.code === 'number',
-      oneAttemptNoResend: lostCalls.length === 1,
-      noReinitialize: afterLoss.every(entry => entry.rpc !== 'initialize'),
-      oneDurableEffect: lostEffects.lost === 1,
-      sameSessionStillBound: lostReadError === undefined && lostRead?.isError !== true && lostReadAttempt?.handle === lostCalls[0]?.handle,
-      issuedThenPresented: handleFlow(lostRelay).issuedThenPresented,
-    }) };
-  log(`Lost answer: ${lostCalls.length} call attempt(s), discarded ${lostRelay.armed?.discarded === true}, client error code ${report.scenarios.lostAnswer.clientError?.code ?? 'none'}, ${lostEffects.lost} effect(s), match ${report.scenarios.lostAnswer.observed_match}.`);
-
-  // D1c-3 normal startup: a fourth proxy on the same installation token, so four `mcp-remote` processes are alive at
-  // once. Each relay counts that proxy's initializes (its unused twin and the forwarded one), discovery and retries.
-  const fourthRelay = await createRelay('fourth', mcpPort); owned.relays.push(fourthRelay);
-  const fourth = await startProxy('fourth', fourthRelay, proxy, base, token);
-  const fourthTools = (await within(fourth.client.listTools(), 15_000, 'Fourth discovery timed out.')).tools.map(tool => tool.name);
-  const startupClients = { stale: proxyStartup(staleRelay, staleTools), positive: proxyStartup(positiveRelay, positiveTools),
-    lost: proxyStartup(lostRelay, lostTools), fourth: proxyStartup(fourthRelay, fourthTools) };
-  const startupEntries = Object.values(startupClients);
-  report.scenarios.startup = { credential: 'one shared installation token', clients: startupClients, ...verdict({
-    fourProxiesAlive: [stale, positive, lost, fourth].every(entry => entry.pid && entry.identity && sameProcessSync(entry.pid, entry.identity)),
-    discoveryListedTool: startupEntries.every(entry => entry.listedTool),
-    twoAdmittedInitializesEach: startupEntries.every(entry => entry.initializeAttempts === 2 && entry.admittedInitializes === 2),
-    oneDiscoveryBindingEach: startupEntries.every(entry => entry.discoveryHandles === 1),
-    oneUnusedTwinEach: startupEntries.every(entry => entry.twins === 1 && entry.twinApplicationRequests === 0),
-    noPost404: startupEntries.every(entry => entry.post404 === 0),
-  }) };
-  log(`Startup: 4 proxies on one token, initializes ${startupEntries.map(entry => entry.initializeAttempts).join('/')}, match ${report.scenarios.startup.observed_match}.`);
-  await coordinationCheckpoint('startup', apiPort, token);
-  await memoryCheckpoint('startup', 4);
-
-  // D1c-3 limiter: distinct direct SDK clients initialize on the same token until the real limiter refuses one; no
-  // sleep reaches it. The owner bucket admits at most its burst plus one attempt per refill interval since the first
-  // initialize, so the bound always contains a refusal. The configured limits are not changed.
+  // D1c-3 concurrent startup: four real `mcp-remote` proxies start at once on the one installation token, each behind
+  // its own relay. The barrier holds every relay's first POST initialize (the proxy's connection-test twin) until all
+  // four hold one, then forwards them in the same turn; each proxy then forwards its own client's initialize. The
+  // eight initializes empty the owner bucket (burst 8), and the trial requires all of them within one refill interval.
+  const barrier = owned.barrier = createBarrier(STARTUP_PROXIES.length, BARRIER_MS);
+  const startupRelays = {};
+  for (const name of STARTUP_PROXIES) { const relay = startupRelays[name] = await createRelay(name, mcpPort, barrier); owned.relays.push(relay); }
+  const { stale: staleRelay, positive: positiveRelay, lost: lostRelay, fourth: fourthRelay } = startupRelays;
+  // The direct SDK initializer is ready before the start, so only its own connect follows the startup.
   const burstRelay = await createRelay('burst', mcpPort); owned.relays.push(burstRelay);
   const burstOpen = [], connects = [];
   const connectBurst = async () => {
@@ -657,7 +641,7 @@ async function trial() {
     let failure;
     try { await within(client.connect(transport), 15_000, 'A burst initialize did not settle.'); } catch (error) { failure = error ?? new Error('failed'); }
     const attempt = burstRelay.attempts.slice(from).find(entry => entry.method === 'POST' && entry.rpc === 'initialize');
-    const observed = { seq: attempt?.seq ?? null, at: attempt?.at ?? null, status: attempt?.status ?? null };
+    const observed = { seq: attempt?.seq ?? null, at: attempt?.at ?? null, answeredAt: attempt?.answeredAt ?? null, status: attempt?.status ?? null };
     if (failure === undefined) {
       check(typeof transport.sessionId === 'string', 'A burst initialize issued no handle.');
       sensitive.add(transport.sessionId);
@@ -670,11 +654,74 @@ async function trial() {
     if (typeof failure.code !== 'number') throw /^(A burst|Absolute)/.test(failure.message ?? '') ? failure : new Error('A burst initialize failed without an HTTP status.');
     return { admitted: false, clientCode: failure.code, ...observed, retryAfter: attempt?.retryAfter ?? null, outcome: attempt?.outcome ?? null };
   };
+  // allSettled: every launch has spawned (or failed) and settled before anything else runs, so no late start races
+  // the checks or cleanup, and cleanup owns every spawned process whatever its initialize did.
+  const started = await Promise.allSettled(STARTUP_PROXIES.map(name => startProxy(name, startupRelays[name], proxy, base, token)));
+  check(barrier.state.status === 'released', 'The startup barrier did not gather the four first initializes within its bound.');
+  check(started.every(entry => entry.status === 'fulfilled'), 'A concurrently started proxy did not initialize.');
+  const [stale, positive, lost, fourth] = started.map(entry => entry.value);
+  const startupInitializes = STARTUP_PROXIES.flatMap(name => initializesOf(startupRelays[name])).sort((a, b) => a.at - b.at);
+
+  // D1c-3 limiter, at once: the direct SDK client's initialize, the ninth on the token, must meet the bucket the
+  // startup emptied. Its answer arriving less than one refill interval after the first forwarded initialize brackets
+  // the limiter's own readings, so no refill can have been granted in between. Should the limiter admit it, the loop
+  // continues within the bound the bucket implies and the startup verdict fails; the configured limits are unchanged.
   const firstInitializeAt = Math.min(...owned.relays.flatMap(relay => initializesOf(relay).map(entry => entry.at)));
   const burstBound = Math.min(MAX_BURST, EXPECTED.limiter.ownerBurst + Math.ceil((now() - firstInitializeAt) / EXPECTED.limiter.ownerRefillMs) + 1);
   while (connects.length < burstBound && connects.every(entry => entry.admitted)) connects.push(await connectBurst());
+  const ninth = connects[0];
+  const held = STARTUP_PROXIES.map(name => {
+    const entry = startupRelays[name].attempts.find(attempt => attempt.held === true);
+    return { proxy: name, receivedAt: entry?.receivedAt ?? null, forwardedAt: entry?.at ?? null, answeredAt: entry?.answeredAt ?? null,
+      forwardTick: entry?.forwardTick ?? null, answerTick: entry?.answerTick ?? null, status: entry?.status ?? null };
+  });
+  const forwardedMs = startupInitializes.map(entry => entry.at);
+  const firstForwardedAt = forwardedMs[0] ?? null;
+  const startupWindow = { barrier: { ...barrier.state }, held, forwardedMs, statuses: startupInitializes.map(entry => entry.status),
+    spanMs: firstForwardedAt === null ? null : forwardedMs.at(-1) - firstForwardedAt, refillMs: EXPECTED.limiter.ownerRefillMs,
+    ninth: ninth === undefined ? null : { forwardedAt: ninth.at, answeredAt: ninth.answeredAt, admitted: ninth.admitted, status: ninth.status,
+      afterFirstMs: typeof ninth.answeredAt === 'number' && firstForwardedAt !== null ? ninth.answeredAt - firstForwardedAt : null } };
+  report.scenarios.startup = { window: startupWindow };
+  log(`Startup: barrier released at ${startupWindow.barrier.releasedAt} ms; ${forwardedMs.length} initializes forwarded within ${startupWindow.spanMs} ms; ninth ${ninth?.admitted ? 'admitted' : 'refused'}, answered ${startupWindow.ninth?.afterFirstMs} ms after the first.`);
   const firstRefusal = connects.find(entry => !entry.admitted);
   check(firstRefusal, 'The initialize limiter refused no attempt within its bound.');
+
+  // Discovery on each proxy, after the limiter's answer. The stale session then idles: no request of it for 120 s.
+  const staleTools = (await within(stale.client.listTools(), 15_000, 'Stale discovery timed out.')).tools.map(tool => tool.name);
+  const positiveTools = (await within(positive.client.listTools(), 15_000, 'Positive discovery timed out.')).tools.map(tool => tool.name);
+  const lostTools = (await within(lost.client.listTools(), 15_000, 'Lost-answer discovery timed out.')).tools.map(tool => tool.name);
+  const fourthTools = (await within(fourth.client.listTools(), 15_000, 'Fourth discovery timed out.')).tools.map(tool => tool.name);
+  const staleList = staleRelay.attempts.find(entry => entry.rpc === 'tools/list');
+  check(staleList && staleList.handle !== null && staleList.handle !== 'unknown', 'Discovery did not present an issued handle.');
+  const staleIssuedAt = staleRelay.issuedAt(staleList.handle);
+  log(`Stale session issued; discovery listed ${staleTools.length} tools; idle until ${staleIssuedAt + FIRST_USE_MS + IDLE_MARGIN_MS} ms.`);
+
+  // Each relay counts that proxy's initializes (its unused twin and the forwarded one), discovery and retries.
+  const startupClients = { stale: proxyStartup(staleRelay, staleTools), positive: proxyStartup(positiveRelay, positiveTools),
+    lost: proxyStartup(lostRelay, lostTools), fourth: proxyStartup(fourthRelay, fourthTools) };
+  const startupEntries = Object.values(startupClients);
+  const numeric = list => list.length > 0 && list.every(value => typeof value === 'number');
+  const received = held.map(entry => entry.receivedAt), heldForwarded = held.map(entry => entry.forwardedAt);
+  const forwardTicks = held.map(entry => entry.forwardTick), answerTicks = held.map(entry => entry.answerTick);
+  const heldMeasured = startupWindow.barrier.status === 'released' && [received, heldForwarded, forwardTicks, answerTicks].every(numeric);
+  report.scenarios.startup = { credential: 'one shared installation token', window: startupWindow, clients: startupClients, ...verdict({
+    fourProxiesAlive: [stale, positive, lost, fourth].every(entry => entry.pid && entry.identity && sameProcessSync(entry.pid, entry.identity)),
+    barrierHeldEveryFirstInitialize: heldMeasured && startupWindow.barrier.arrivals === STARTUP_PROXIES.length,
+    heldUntilAllArrived: heldMeasured && Math.max(...received) <= startupWindow.barrier.releasedAt && Math.min(...heldForwarded) >= startupWindow.barrier.releasedAt,
+    // Every held initialize was forwarded before the controller answered any of them.
+    inFlightTogether: heldMeasured && Math.max(...forwardTicks) < Math.min(...answerTicks),
+    eightForwardedWithinRefill: startupInitializes.length === 2 * STARTUP_PROXIES.length && startupInitializes.every(entry => entry.status === 200)
+      && typeof startupWindow.spanMs === 'number' && startupWindow.spanMs < EXPECTED.limiter.ownerRefillMs,
+    discoveryListedTool: startupEntries.every(entry => entry.listedTool),
+    twoAdmittedInitializesEach: startupEntries.every(entry => entry.initializeAttempts === 2 && entry.admittedInitializes === 2),
+    oneDiscoveryBindingEach: startupEntries.every(entry => entry.discoveryHandles === 1),
+    oneUnusedTwinEach: startupEntries.every(entry => entry.twins === 1 && entry.twinApplicationRequests === 0),
+    noPost404: startupEntries.every(entry => entry.post404 === 0),
+  }) };
+  log(`Startup: 4 concurrent proxies on one token, initializes ${startupEntries.map(entry => entry.initializeAttempts).join('/')}, match ${report.scenarios.startup.observed_match}.`);
+  await coordinationCheckpoint('startup', apiPort, token);
+  await memoryCheckpoint('startup', 4);
+
   // Bindings that already exist keep working while new initializes are refused. Each round of reads is followed by
   // one more initialize: a refused one brackets the reads between two refusals, so no refill arrived in between. If a
   // refill did arrive, that probe consumes it and the second round's probe meets the emptied bucket.
@@ -700,6 +747,8 @@ async function trial() {
   const refusals = connects.filter(entry => !entry.admitted), lastRefusal = refusals.at(-1);
   const burstInitializes = initializesOf(burstRelay);
   const limiterChecks = {
+    ninthRefused: ninth !== undefined && ninth.admitted === false,
+    ninthWithinRefill: typeof startupWindow.ninth?.afterFirstMs === 'number' && startupWindow.ninth.afterFirstMs < EXPECTED.limiter.ownerRefillMs,
     refusedWithinBound: connects.indexOf(firstRefusal) < burstBound,
     refusal503WithRetryAfter: refusals.every(entry => entry.status === 503 && entry.clientCode === 503
       && Number.isInteger(entry.retryAfter) && entry.retryAfter >= 1 && entry.retryAfter <= MAX_RETRY_AFTER_S),
@@ -720,6 +769,45 @@ async function trial() {
   const limiterData = { bound: burstBound, connects: connects.length, admitted: burstAdmitted, refused: refusals.length,
     retryAfterSeconds: refusals.map(entry => entry.retryAfter), boundReads, attempts: attemptSummary(burstRelay) };
   log(`Limiter: ${burstAdmitted} burst initialize(s) admitted, ${refusals.length} refused (Retry-After ${limiterData.retryAfterSeconds.join('/')} s), bound reads ${limiterChecks.boundReadsContinued}.`);
+
+  // Genuine proxy success on a proxy already running; the stale session keeps idling.
+  const positiveResult = await within(createThread(positive.client, TITLES.positive), 20_000, 'The positive control timed out.');
+  await within(delay(SETTLE_MS), SETTLE_MS + 1_000, 'Settle wait failed.');
+  const positiveEffects = effects(await titles());
+  const positiveCalls = positiveRelay.attempts.filter(entry => entry.title === TITLES.positive);
+  report.scenarios.positive = { attempts: attemptSummary(positiveRelay), effects: positiveEffects.positive, ...verdict({
+    discoveryListedTool: positiveTools.includes('knowledge_create_thread'),
+    callSucceeded: positiveResult?.isError !== true,
+    oneAttempt: positiveCalls.length === 1 && positiveCalls[0].status === 200 && positiveCalls[0].outcome?.kind === 'result',
+    oneEffect: positiveEffects.positive === 1,
+    issuedThenPresented: handleFlow(positiveRelay).issuedThenPresented,
+  }) };
+  log(`Positive control: ${positiveCalls.length} call attempt(s), ${positiveEffects.positive} effect(s), match ${report.scenarios.positive.observed_match}.`);
+
+  // Lost answer: the relay discards the committed success of one write; the proxy must not resend it.
+  const lostArmedAt = lostRelay.attempts.length;
+  lostRelay.arm(TITLES.lost);
+  let lostError, lostResult;
+  try { lostResult = await within(createThread(lost.client, TITLES.lost), 40_000, 'The lost-answer call did not settle.'); } catch (error) { lostError = error; }
+  await within(delay(SETTLE_MS * 2), SETTLE_MS * 2 + 1_000, 'Settle wait failed.');
+  const lostCalls = lostRelay.attempts.filter(entry => entry.title === TITLES.lost);
+  const afterLoss = lostRelay.attempts.slice(lostArmedAt);
+  let lostRead, lostReadError;
+  try { lostRead = await within(lost.client.callTool({ name: 'session_describe', arguments: {} }), 15_000, 'The read after the lost answer timed out.'); } catch (error) { lostReadError = error; }
+  const lostReadAttempt = lostRelay.attempts.filter(entry => entry.tool === 'session_describe').at(-1);
+  const lostEffects = effects(await titles());
+  report.scenarios.lostAnswer = { attempts: attemptSummary(lostRelay), effects: lostEffects.lost, clientError: publicOf(lostError),
+    clientErrorKind: lostError === undefined ? null : lostError?.name ?? 'Error', readAfter: publicOf(lostReadError), ...verdict({
+      committedAnswerDiscarded: lostRelay.armed?.discarded === true && lostCalls[0]?.discarded === true,
+      // The proxy's own JSON-RPC error for a failed send, not this trial's timeout.
+      proxyAnsweredError: lostResult === undefined && typeof lostError?.code === 'number',
+      oneAttemptNoResend: lostCalls.length === 1,
+      noReinitialize: afterLoss.every(entry => entry.rpc !== 'initialize'),
+      oneDurableEffect: lostEffects.lost === 1,
+      sameSessionStillBound: lostReadError === undefined && lostRead?.isError !== true && lostReadAttempt?.handle === lostCalls[0]?.handle,
+      issuedThenPresented: handleFlow(lostRelay).issuedThenPresented,
+    }) };
+  log(`Lost answer: ${lostCalls.length} call attempt(s), discarded ${lostRelay.armed?.discarded === true}, client error code ${report.scenarios.lostAnswer.clientError?.code ?? 'none'}, ${lostEffects.lost} effect(s), match ${report.scenarios.lostAnswer.observed_match}.`);
 
   // The late first use: a write on the stale session after more than 120 s of real idle time.
   const wait = staleIssuedAt + FIRST_USE_MS + IDLE_MARGIN_MS - now();
@@ -868,8 +956,8 @@ async function cleanup() {
     // Up to five proxies close concurrently, so the step stays within its bound; each is still verified on its own.
     const exits = (await Promise.all(owned.proxies.map(async entry => {
       // A proxy whose initialize failed still has a child: take its identity before the transport forgets the PID.
-      if (!entry.identity && entry.transport.pid) { entry.pid = entry.transport.pid; entry.identity = await startTicks(entry.pid); }
-      await entry.client.close().catch(() => undefined);
+      if (!entry.identity && entry.transport?.pid) { entry.pid = entry.transport.pid; entry.identity = await startTicks(entry.pid); }
+      await entry.client?.close().catch(() => undefined);
       if (!entry.pid || !entry.identity) return null;
       let exited = await poll(() => exitedOwned(entry.pid, entry.identity), 10_000, 'proxy exit', bound).catch(() => false);
       if (!exited && sameProcessSync(entry.pid, entry.identity)) {
@@ -884,7 +972,7 @@ async function cleanup() {
   });
   // Recorded after every proxy closed: a proxy's own DELETE on close, if any, is counted here.
   report.proxyCloseDeletes = Object.fromEntries(owned.relays.map(relay => [relay.label, relay.attempts.filter(entry => entry.method === 'DELETE').length]));
-  await step('relays', async () => { for (const relay of owned.relays) await relay.close(); });
+  await step('relays', async () => { owned.barrier?.cancel(); for (const relay of owned.relays) await relay.close(); });
   await step('controller', async () => {
     const child = owned.controller;
     if (!child) return;
