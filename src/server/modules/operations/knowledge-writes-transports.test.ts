@@ -25,7 +25,7 @@ import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntim
 import { createOperationsMcp, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, withoutIdempotencyArgument } from "@/server/transports/operations-mcp";
 import type { OperationRetention } from "@/server/bootstrap/operation-retention";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type StoredMode } from "./knowledge-writes-fixture";
-import { EXPECTED_KNOWLEDGE_CONTENT_WRITES } from "./knowledge-expectations-fixture";
+import { EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
 import { NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { IdempotencyStore, MutationReleaseResult } from "./runner";
 
@@ -519,9 +519,10 @@ describe("knowledge.create_thread on MCP", () => {
   it("carries the reserved idempotencyKey argument; the buffered success and the replay are the same tool result", async () => {
     const t = await transports("token");
     const c = await t.client(t.f.installationSecret);
-    // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too.
+    // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too,
+    // with all 27 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included) from the independent fixture list.
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
+      ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
