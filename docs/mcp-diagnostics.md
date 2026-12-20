@@ -187,7 +187,26 @@ then starts a separate session and closes it with DELETE. Check the
 cleanup and secret scan results before sharing evidence. These checks
 apply to the pinned proxy with `--silent` and debug logging disabled.
 
-On 2026-12-20 the trial passed on `b6376463` with Node 24.19.0, MCP SDK
+The D1c-3 trial also checks four proxy clients on a shared installation
+token. Count both initializations per proxy, including the connection
+test. The direct SDK then attempts new connections until it receives a
+503 with a bounded `Retry-After`. The clients already connected must
+still be able to list tools and make a call. After the first-use deadline,
+compare an unused binding with a used one. The used client should keep
+its session. Start a fresh proxy to replace the expired binding and
+confirm it can call a tool without replaying the refused write.
+
+In report version 2, compare `diagnostics.checkpoints` with the relay
+observations at the same stage. Check the per-scenario `observed_match`
+values as well as the final result. For memory, use the matching
+`memory.checkpoints` entries. They report the controller, all proxy
+processes and the test process hosting the SDK clients separately, in
+KiB. RSS includes shared pages in each process. PSS apportions them
+when the kernel exposes it. These samples cover the isolated trial
+only. They cannot establish production peaks or a per-session memory
+cost.
+
+On 2026-12-20 the D1c-2 trial passed on `b6376463` with Node 24.19.0, MCP SDK
 1.30.0 and `mcp-remote` 0.8.2. Each of the three writes produced one HTTP
 attempt. The control created one thread. When the relay discarded the
 successful reply, the client reported an error and the controller still
