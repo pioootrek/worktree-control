@@ -14,6 +14,7 @@ import { IdentityService, OPERATOR_PRINCIPAL_ID, type ProviderSessionActor } fro
 import { KnowledgeService } from "@/server/modules/knowledge";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, count, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
@@ -46,8 +47,9 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);
     const author = seedAgentWithToken(store, "history author"), legacyBearer = existingIdentity.authenticateBearer(author.token);
     seedAgentKnowledgeGrant(store, author.agentId, project.id, ["knowledge:read", "knowledge:write"]);
-    new KnowledgeService(store, existingIdentity).execute({ operation: "create_task", input: { projectId: project.id,
-      title: "Before enrollment", description: "Preserved history", idempotencyKey: "before-provider" } }, legacyBearer);
+    // The history row is a legacy project status write by the agent bearer (D3-2b retired the legacy content writes):
+    // a restore of the active project at revision 1, which leaves it active at revision 2.
+    new KnowledgeService(store, existingIdentity).execute(projectStatusWrite(project.id, "before-provider", 1, "restore_project"), legacyBearer);
     const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     const token = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
     return { project, legacyBearer, token };
@@ -120,9 +122,9 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     browser, listen, activeRuntime, stop, cleanup };
 }
 type Fixture = Awaited<ReturnType<typeof compositionFixture>>;
-const mutation = (f: Fixture, key = "provider-composition") => ({ operation: "create_task", input: {
-  projectId: f.project.id, title: "After enrollment", description: "Current provider authority", idempotencyKey: key,
-} });
+/** The human's legacy write after enrollment: archive at the revision the seeded history left (2). */
+const mutation = (f: Fixture, key = "provider-composition") => projectStatusWrite(f.project.id, key, 2, "archive_project");
+const projectState = (f: Fixture) => f.run(() => { const project = f.store.getKnowledgeProject(f.project.id)!; return { status: project.status, revision: project.revision }; });
 async function actor(f: Fixture, client: BrowserClient): Promise<ProviderSessionActor> {
   const result = await f.activeRuntime().authenticate(new Headers({ cookie: client.cookie }));
   expect(result).not.toBeNull(); return result!;
@@ -135,6 +137,7 @@ describe("production shared provider composition", () => {
     try {
       const before = await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
+      expect(history).toMatchObject([{ record_kind: "project", principal_id: f.legacyBearer.principalId }]);
       const mode = await f.run(() => f.authentication.status());
       const enrolled = await f.enroll(); expect(enrolled).toMatchObject(f.receipt());
       expect(await f.run(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }))).toEqual(before);
@@ -145,8 +148,9 @@ describe("production shared provider composition", () => {
       const retained = await actor(f, http.client);
       expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: before.principal, credential: null });
       await expect(f.run(() => f.composition.identity.requireOwnerSession(retained))).rejects.toMatchObject({ code: "owner_authentication_required" });
-      expect(await http.client.call("/api/knowledge", { body: mutation(f) })).toMatchObject({ status: 200, body: { replayed: false } });
+      expect(await http.client.call("/api/knowledge", { body: mutation(f) })).toMatchObject({ status: 200, body: { replayed: false, value: { status: "archived", revision: 3 } } });
       expect(await f.app.execute(mutation(f), retained)).toMatchObject({ replayed: true });
+      expect(await projectState(f)).toEqual({ status: "archived", revision: 3 });
       const recovered = await f.recover("replacement-owner-password-1"); expect(recovered).toMatchObject(f.receipt());
       await expect(f.app.execute(mutation(f), retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect(await http.client.session()).toMatchObject({ status: 200, body: { authenticated: false } });
@@ -202,7 +206,7 @@ describe("production shared provider composition", () => {
       if (reason === "disposal") await f.composition.dispose();
       resume.open(); expect(await afterWait).toMatchObject({ code: "invalid_credential" });
       await expect(f.app.execute(mutation(f, reason), retained)).rejects.toMatchObject({ code: "invalid_credential" });
-      expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
+      expect(await projectState(f)).toEqual({ status: "active", revision: 2 });
     } finally { resume.open(); await http?.close(); await f.cleanup(); }
   });
 

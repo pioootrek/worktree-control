@@ -5,7 +5,8 @@ import type { ControlService } from "@/server/control-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import { ORIGIN, HUMAN_PASSWORD, HUMAN_EMAIL, count, readCommitted } from "./fixture";
-import { aroundBrowser, BrowserClient, browserFixture, write, type BrowserFixture } from "./browser-authentication-fixture";
+import { aroundBrowser, BrowserClient, browserFixture, projectState, write, type BrowserFixture } from "./browser-authentication-fixture";
+import { afterStatusWrites, retiredContentWrite } from "./legacy-knowledge-probes";
 import { cleanupStrictRoots, gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 
@@ -27,11 +28,19 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const session = await client.session();
       expect(session).toMatchObject({ status: 200, body: { authenticated: true, principal: { id: f.human.principalId, kind: "human" }, authentication: { method: "password", factors: 1 } } });
       expect(Object.keys(session.body).sort()).toEqual(["authenticated", "authentication", "expiresAt", "principal"]);
+      // D3-2b: a retired content name is invalid for an authenticated cookie, before authorization, with or without a grant.
+      const retired = retiredContentWrite(f.project.id);
+      expect(await client.call("/api/knowledge", { body: retired })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
       expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
       await f.grant();
-      expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: false } });
+      expect(await client.call("/api/knowledge", { body: retired })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
+      expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: false, value: { id: f.project.id, status: "archived", revision: 2 } } });
       expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: true } });
-      expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
+      expect(await projectState(f)).toEqual(afterStatusWrites(1));
+      expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toEqual([]);
+      // Without a current session the retired name stays a credential failure.
+      expect(await f.client().call("/api/knowledge", { body: retired, cookie: "__Secure-wtc.session_token=forged-fixture" }))
+        .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       expect(await client.call("/api/auth/status", { method: "GET" })).toMatchObject({ status: 200, body: { mode: "open", loginAvailable: true } });
       for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events", "/mcp"]) {
         expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
@@ -48,20 +57,16 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     try {
       await f.grant();
       expect(await client.call("/api/knowledge", { body: {} })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
-      const created = await client.call("/api/knowledge", { body: write(f) });
-      expect(created.status).toBe(200);
-      const task = created.body.value as { id: string; revision: number };
-      const update = { operation: "update_task", input: { projectId: f.project.id, taskId: task.id,
-        title: "Updated", description: "One update", priority: "now", status: "in_progress",
-        expectedRevision: task.revision, idempotencyKey: "browser-update" } };
-      expect((await client.call("/api/knowledge", { body: update })).status).toBe(200);
-      expect(await client.call("/api/knowledge", { body: { ...update, input: { ...update.input, idempotencyKey: "stale-update" } } }))
-        .toMatchObject({ status: 409, body: { code: "revision_conflict", currentRevision: task.revision + 1 } });
-      expect(await client.call("/api/knowledge", { body: { ...write(f), input: { ...write(f).input, title: "Different" } } }))
+      // The legacy project status writes (D3-2b): archive at revision 1, then restore at the revision it returned.
+      const archived = await client.call("/api/knowledge", { body: write(f) });
+      expect(archived).toMatchObject({ status: 200, body: { replayed: false, value: { status: "archived", revision: 2 } } });
+      const restore = write(f, "browser-update", 2);
+      expect(await client.call("/api/knowledge", { body: restore })).toMatchObject({ status: 200, body: { replayed: false, value: { status: "active", revision: 3 } } });
+      expect(await client.call("/api/knowledge", { body: { ...restore, input: { ...restore.input, idempotencyKey: "stale-update" } } }))
+        .toMatchObject({ status: 409, body: { code: "revision_conflict", currentRevision: 3 } });
+      expect(await client.call("/api/knowledge", { body: { ...write(f), input: { ...write(f).input, expectedRevision: 3 } } }))
         .toMatchObject({ status: 409, body: { code: "idempotency_conflict" } });
-      const tasks = await f.run(() => f.store.listTasks(f.project.id, 10, 0));
-      expect(tasks.items).toHaveLength(1);
-      expect(tasks.items[0]).toMatchObject({ id: task.id, title: "Updated", revision: task.revision + 1 });
+      expect(await projectState(f)).toEqual(afterStatusWrites(2));
     } finally { await f.close(); }
   });
 
@@ -178,7 +183,7 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       await f.revokeGrant();
       held.send(JSON.stringify(write(f)));
       expect((await held.completed).status).toBe(403);
-      expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
+      expect(await projectState(f)).toEqual(afterStatusWrites(1));
     } finally { await f.close(); }
   });
 

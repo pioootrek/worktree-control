@@ -20,6 +20,7 @@ import type { ProofFaultInjection } from "../src/index";
 import { readCommitted } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, pauseThenExpire, strictProof } from "./strict-fixture";
 import { seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 
 afterEach(cleanupStrictRoots);
 async function listen(server: Server, path: string) {
@@ -104,7 +105,8 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
     let closing: Promise<void> | undefined;
     try {
       await hold.paused;
-      const http = post(f.httpPath, machine.token, { operation: "create_task", input: { projectId: project.id, title: "Accepted", description: "once", idempotencyKey: "cli-once" } });
+      // The surviving legacy write (D3-2b): it would archive the project at revision 1 if dispatch entered.
+      const http = post(f.httpPath, machine.token, projectStatusWrite(project.id, "cli-once"));
       const admin = requestAdminSocket(f.adminPath, { command: "fixture" });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
       let settled = false; closing = f.shutdown().then(() => { settled = true; });
@@ -119,7 +121,8 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
       expect(await http).toMatchObject({ status: 503, body: { code: "backup_busy" } }); expect(await admin).toEqual({ ok: true });
       await closing;
       expect(f.adminEffect).toHaveBeenCalledOnce();
-      expect(readCommitted(f.path, db => (db.prepare("SELECT count(*) n FROM knowledge_tasks").get() as { n: number }).n)).toBe(0);
+      expect(readCommitted(f.path, db => db.prepare("SELECT status,revision FROM knowledge_projects WHERE id=?").get(project.id))).toEqual({ status: "active", revision: 1 });
+      expect(readCommitted(f.path, db => (db.prepare("SELECT count(*) n FROM knowledge_history").get() as { n: number }).n)).toBe(0);
       expect(f.accessRemoved).toHaveBeenCalledOnce(); expect(f.schedules.close).toHaveBeenCalledOnce(); expect(f.backups.close).toHaveBeenCalledOnce();
       expect(existsSync(f.lockPath)).toBe(false); expect(existsSync(`${f.path}.owner.lock`)).toBe(false);
     } finally { hold.resume(); await hold.pending; await closing; await f.cleanup(); }

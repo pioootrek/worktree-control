@@ -34,7 +34,16 @@ export async function integrated(faults: ProofFaultInjection = {}, limits?: Prov
   // The human's explicit reader membership: grant and role binding together.
   const grant = () => f.run(() => seedHumanKnowledge(f.store, f.human.principalId, project.id, ["knowledge:read"]));
   const authenticate = (browser: Browser) => f.runtime.authenticate(new Headers({ cookie: browser.cookieHeader() }));
-  const read = (actor: ProviderSessionActor) => app.execute({ operation: "tasks", input: { projectId: project.id } }, actor);
+  /**
+   * The reader's current-authority probe. The legacy `tasks` read left the envelope in D3-2b and no surviving legacy
+   * operation is open to an ordinary human with knowledge:read, so this is the decision that read made: the
+   * application's admitted provider-actor and authentication recheck (`describeIdentity`), then the identity's
+   * knowledge:read on the project in the next admitted phase. Nothing is written.
+   */
+  const read = async (actor: ProviderSessionActor) => {
+    await app.describeIdentity(actor);
+    return f.run(() => { identity.authorizeKnowledge(actor, project.id, "knowledge:read"); return { projectId: project.id, readable: true }; });
+  };
   return { ...f, storage: f.store.authenticationProviderStorage(), subject, project, knowledge, identity, app, grant, authenticate, read, browser: () => new Browser(f) };
 }
 export type Integrated = Awaited<ReturnType<typeof integrated>>;

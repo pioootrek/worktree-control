@@ -10,6 +10,7 @@ import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, sleep, strictP
 
 import { request } from "./server-request";
 import { revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
+import { afterStatusWrites, projectStatusWrite, retiredContentWrite } from "./legacy-knowledge-probes";
 
 afterEach(cleanupStrictRoots);
 
@@ -38,7 +39,8 @@ describe("strict HTTP admission with a real paused provider", () => {
       seedAgentKnowledgeGrant(f.store, machine.agentId, project.id, ["knowledge:read", "knowledge:write"]);
       return { project, machine };
     });
-    const body = JSON.stringify({ operation: "create_task", input: { projectId: project.id, title: "Once", description: "boundary", idempotencyKey: "http-once" } });
+    // The surviving legacy write (D3-2b): archive at revision 1, retained for replay under the legacy key.
+    const body = JSON.stringify(projectStatusWrite(project.id, "http-once"));
     const hold = pauseProvisioning(f, faults, outcome);
     try {
       await hold.paused;
@@ -48,9 +50,14 @@ describe("strict HTTP admission with a real paused provider", () => {
       hold.resume(); await hold.pending;
       expect((await call.completed).status).toBe(200);
       expect(http.execute).toHaveBeenCalledOnce();
-      expect((await request(http.server, "/api/knowledge", machine.token, body).completed).status).toBe(200);
-      expect((await f.run(() => f.store.listTasks(project.id, 50, 0))).items).toHaveLength(1);
+      expect(await request(http.server, "/api/knowledge", machine.token, body).completed).toMatchObject({ status: 200, body: { replayed: true } });
+      expect(await f.run(() => f.store.getKnowledgeProject(project.id))).toMatchObject(afterStatusWrites(1));
       expect((await request(http.server, "/api/knowledge", "invalid-fixture", body).completed).status).toBe(401);
+      // A retired content name: invalid after bearer authentication, a credential failure without it, never written.
+      const retired = JSON.stringify(retiredContentWrite(project.id));
+      expect(await request(http.server, "/api/knowledge", machine.token, retired).completed).toMatchObject({ status: 400, body: { code: "invalid_request" } });
+      expect(await request(http.server, "/api/knowledge", "invalid-fixture", retired).completed).toMatchObject({ status: 401 });
+      expect((await f.run(() => f.store.listTasks(project.id, 50, 0))).items).toEqual([]);
       expect(await request(http.server, "/api/knowledge", machine.token, "{").completed).toMatchObject({ status: 400, body: { code: "invalid_request" } });
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
@@ -62,6 +69,7 @@ describe("strict HTTP admission with a real paused provider", () => {
     try {
       await hold.paused;
       const revoke = f.run(() => revokeSeededToken(f.store, credential.credential.id));
+      // `projects` left the legacy envelope in D3-2b: a revoked bearer is still refused as a credential before the name counts.
       const call = request(http.server, "/api/knowledge", credential.token, JSON.stringify({ operation: "projects", input: {} }));
       hold.resume(); await hold.pending; await revoke;
       expect(await call.completed).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
