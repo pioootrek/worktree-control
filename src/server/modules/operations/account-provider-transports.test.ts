@@ -545,7 +545,13 @@ describe("provider account operations in better-auth mode", () => {
       expect(await w.post("api", id, inputs[id]("bot"), { secret: bot }).reply, id).toMatchObject({ status: 403, body: humanOnly });
     }
     const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
-    expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
+    // D1c-2: connecting is the SDK's initialize, which opens exactly one coordination session, protocol only and never a
+    // tool. From here no mutation release may run at all.
+    const connected = await w.client(bot);
+    expect(releases.mutation.mock.calls.map(([operation]) => operation.id)).toEqual(["coordination.open"]);
+    await expect(releases.mutation.mock.results[0]!.value).resolves.toEqual({ status: "committed" });
+    releases.mutation.mockClear();
+    expect((await connected.listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
     const unknown = await w.call("no_such_tool", {}, bot);
     expect(mcpError(unknown)).toEqual(notFound);
     for (const id of ACCOUNT_PROVIDER_OPERATION_IDS) {

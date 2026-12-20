@@ -436,7 +436,13 @@ describe("role operations in better-auth mode", () => {
     /** The MCP view of the agent: ordinary tools only, and every direct M† call answered like an unknown tool, reaching no role operation. */
     const refusedOnMcp = async (phase: string) => {
       releases.read.mockClear(); releases.mutation.mockClear();
-      expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name), phase).toEqual(ORDINARY_TOOLS);
+      // D1c-2: connecting is the SDK's initialize, which opens exactly one new coordination session in each phase,
+      // protocol only and never a tool. From here no mutation release may run at all.
+      const connected = await w.client(bot);
+      expect(releases.mutation.mock.calls.map(([operation]) => operation.id), phase).toEqual(["coordination.open"]);
+      await expect(releases.mutation.mock.results[0]!.value, phase).resolves.toEqual({ status: "committed" });
+      releases.mutation.mockClear();
+      expect((await connected.listTools()).tools.map(tool => tool.name), phase).toEqual(ORDINARY_TOOLS);
       const unknown = await w.call("no_such_tool", {}, bot);
       expect(unknown.status, phase).toBe(200);
       expect(mcpError(unknown), phase).toEqual(error("not_found", 404, "operation_not_found", "none", null));

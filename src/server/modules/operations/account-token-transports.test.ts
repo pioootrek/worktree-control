@@ -447,7 +447,13 @@ describe("token operations in better-auth mode", () => {
     expect(await w.post("api", "account.token_issue", { accountId: "bot" }, { secret: bot, key: "a-1" })).toMatchObject({ status: 403, body: humanOnly });
     expect(await w.post("api", "account.token_revoke", { accountId: "bot", tokenId }, { secret: bot })).toMatchObject({ status: 403, body: humanOnly });
     const releases = { read: vi.spyOn(w.runtime.runner, "readRelease"), mutation: vi.spyOn(w.runtime.runner, "mutationRelease") };
-    expect((await (await w.client(bot)).listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
+    // D1c-2: connecting is the SDK's initialize, which opens exactly one coordination session, protocol only and never a
+    // tool. From here no mutation release may run at all.
+    const connected = await w.client(bot);
+    expect(releases.mutation.mock.calls.map(([operation]) => operation.id)).toEqual(["coordination.open"]);
+    await expect(releases.mutation.mock.results[0]!.value).resolves.toEqual({ status: "committed" });
+    releases.mutation.mockClear();
+    expect((await connected.listTools()).tools.map(tool => tool.name)).toEqual(ORDINARY_TOOLS);
     const unknown = await w.call("no_such_tool", {}, bot);
     expect(mcpError(unknown)).toEqual(error("not_found", 404, "operation_not_found", "none", null));
     for (const id of TOKEN_OPERATION_IDS) {
