@@ -6,15 +6,39 @@ import type { AuthenticatedPrincipal, KnowledgeProject, KnowledgeProjectRuntimeL
 import type { KnowledgeRecordKind, KnowledgeThread, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeRelation, KnowledgeRelationDestination, KnowledgeHistoryEntry, KnowledgeMutationResult, KnowledgePage, KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
+import type { KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import type { TaskStateFacts } from "./task-state-assessment";
 export type { KnowledgeRecordKind, KnowledgeTaskStatus, KnowledgeTaskPriority, KnowledgeRelationType, KnowledgeThread, KnowledgeReply, KnowledgeTask, KnowledgeRelation, KnowledgeHistoryEntry, KnowledgeMutationResult, KnowledgePage, KnowledgePageOptions, KnowledgeHistoryOptions, KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
 
-export interface KnowledgeMutationContext {
+/**
+ * The legacy Knowledge write context: the store consults and writes
+ * `knowledge_idempotency` under the caller's key and request hash.
+ */
+export interface KnowledgeLegacyMutationContext {
+  via?: never;
   actor: AuthenticatedPrincipal;
   projectId: string;
   idempotencyKey: string;
   requestHash: string;
 }
+
+/**
+ * The context of a write by the shared operations runner, which alone owns
+ * retention and retries: the store neither reads nor writes
+ * `knowledge_idempotency`, never replays, and records the actor verbatim as
+ * history provenance (including the reserved operator author). Only trusted
+ * server code builds it from an admitted authority; no transport input is
+ * parsed into it.
+ */
+export interface KnowledgeOperationsMutationContext {
+  via: "operations";
+  projectId: string;
+  actor: { principalId: string; authenticationMethod: KnowledgeProvenanceMethod };
+  idempotencyKey?: never;
+  requestHash?: never;
+}
+
+export type KnowledgeMutationContext = KnowledgeLegacyMutationContext | KnowledgeOperationsMutationContext;
 
 export interface KnowledgeRuntimeLinkResult {
   link: KnowledgeProjectRuntimeLink;
