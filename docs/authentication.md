@@ -608,10 +608,16 @@ an optional key as the HTTP `Idempotency-Key` header, the MCP
 `idempotencyKey` argument or the online CLI `--idempotency-key` option.
 Omit it from the JSON input for the API and CLI.
 
-If you reopened a draft after upgrading and the old dashboard lost the
-answer to a save, check the project history before saving again. The draft
-can still contain the original key, but the new operation would treat it
-as a fresh request.
+Before upgrading, copy any unsaved text you want to keep. Older account
+drafts can have the same storage key for different projects or records.
+The new dashboard leaves those entries in the tab's session storage and
+does not reopen them automatically. New drafts identify the account,
+project and editor separately. Creating a memory has its own draft even
+when the project already has a memory with the ID `new`.
+
+If the old dashboard lost the answer to a save, check the project history
+before saving again. Even a recovered draft with the original key would
+start a fresh request after the switch.
 
 For a longer input, replace `--json` and its argument with `--input-file PATH`
 or `--input-file -` to read standard input. The content CLI uses the
