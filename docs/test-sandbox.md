@@ -1,6 +1,6 @@
 ---
 audience: "authors of external test suites that exercise Knowledge or MCP against a real controller"
-last_reviewed: "2026-12-18"
+last_reviewed: "2026-12-20"
 source_of_truth: "the worktree-control sandbox command and its descriptor format"
 status: "active"
 ---
@@ -8,8 +8,8 @@ status: "active"
 # Test sandbox
 
 `worktree-control sandbox` runs a throwaway controller for one test suite. The
-suite talks to it through the same `POST /api/knowledge` and `/mcp` endpoints
-that production clients use, on its own empty database. It never reads internal
+suite talks to it through the same HTTP and MCP endpoints that production
+clients use, on its own empty database. It never reads internal
 modules from the installed package, so a release that changes only internal
 code or the CLI cannot break the suite.
 
@@ -80,15 +80,26 @@ that needs the controller's full log must read standard error continuously.
 ```
 
 Check `format` before reading other fields. It changes only when the
-descriptor changes incompatibly. Use the agent token for scoped calls.
-The installation token can approve Knowledge records, create additional
-projects and grant the sandbox agent access to them.
+descriptor changes incompatibly. On the released version, use the agent
+token for scoped calls. The installation token can approve Knowledge
+records, create additional projects and grant the sandbox agent access
+to them.
 
 On the **integration branch**, the command creates its one agent only when
 initializing a fresh sandbox in empty directories. The descriptor stays at
 version 1. Suites that used `create-agent` through `/api/identity/admin` can
 no longer add agents that way. The new [account commands](authentication.md#manage-accounts-integration-branch)
 require `better-auth`, and the sandbox runs in token mode.
+
+On that branch, use the sandbox's `installationToken` for
+[Knowledge content](authentication.md#use-knowledge-content-integration-branch).
+Send the input object directly to `POST /api/operations/knowledge.<name>`
+or call `knowledge_<name>` at `new URL("/mcp/operations", sandbox.mcpUrl)`.
+The descriptor's `mcpUrl` still points to the older listener. The sandbox
+agent token remains scoped to the older endpoints and cannot authenticate
+on the operations endpoints. Use a separate `better-auth` fixture to test
+content access by role. A suite testing agent access must treat a refusal
+as final and must never retry it with the installation token.
 
 These tokens exist only inside the sandbox database and stop working when the
 sandbox ends. They are still secrets while it runs, so do not log the
@@ -165,10 +176,11 @@ const [line] = await createInterface({ input: child.stdout })[Symbol.asyncIterat
 const sandbox = JSON.parse(line);
 if (sandbox.format !== "worktree-control-sandbox/1") throw new Error(`unsupported sandbox ${sandbox.format}`);
 
-const response = await fetch(`${sandbox.url}/api/knowledge`, {
+// Integration branch. This call tests full installation access.
+const response = await fetch(`${sandbox.url}/api/operations/project.list`, {
   method: "POST",
-  headers: { Authorization: `Bearer ${sandbox.agent.token}`, "Content-Type": "application/json" },
-  body: JSON.stringify({ operation: "projects", input: {} }),
+  headers: { Authorization: `Bearer ${sandbox.installationToken}`, "Content-Type": "application/json" },
+  body: JSON.stringify({}),
 });
 
 child.stdin.end(); // stops the controller and removes its files
