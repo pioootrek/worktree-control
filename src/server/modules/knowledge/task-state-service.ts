@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
-import { knowledgeSchemas, type KnowledgeInput } from "@/shared/contracts/knowledge";
-import type { KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
+import type { KnowledgeInput } from "@/shared/contracts/knowledge";
+import { knowledgeContentSchemas, type KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import {
   taskCurrentStateSchema, TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES,
   type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput,
@@ -124,8 +124,8 @@ function requireCurrent(store: KnowledgeStore, projectId: string, kind: "thread"
 
 export type TaskStateContentRequest = Extract<KnowledgeContentRequest, { operation: "task_state" | "update_task_state" }>;
 
-/** The legacy write input without its idempotency key: the runner owns replay. */
-const updateInputSchema = knowledgeSchemas.update_task_state.omit({ idempotencyKey: true });
+/** The runner's strict write input (no idempotency key: the runner owns replay); parsed again here, idempotently. */
+const updateInputSchema = knowledgeContentSchemas.update_task_state;
 
 /** The verified author as Knowledge provenance; anything else is a server fault, never a caller refusal. */
 function trustedWriter(actor: KnowledgeContentScope["actor"]): KnowledgeOperationsMutationContext["actor"] {

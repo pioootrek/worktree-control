@@ -11,7 +11,7 @@ import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/i
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
-import type { KnowledgeTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
+import { TASK_STATE_MAX_BYTES, type KnowledgeTaskStateView, type TaskCurrentState, type TaskStateInput } from "@/shared/contracts/knowledge-task-state";
 import { OPERATOR_PRINCIPAL_ID, type KnowledgeProvenanceMethod } from "@/shared/contracts/operator-provenance";
 import type { KnowledgeContentScope } from "./content-scope";
 import type { KnowledgeOperationsMutationContext, KnowledgeReply, KnowledgeTask, KnowledgeThread } from "./contracts";
@@ -130,6 +130,18 @@ function baseState(): TaskStateInput {
   };
 }
 
+/** A valid state whose JSON is exactly `target` UTF-8 bytes, padded with external sources (at most 20, URLs at most 2048 characters). */
+function stateOfBytes(target: number): TaskStateInput {
+  const sources: Array<{ kind: "external"; label: string; url: string }> = [];
+  const make = (): TaskStateInput => ({ ...baseState(), outcome: { known: true, text: "x", sources } });
+  const size = () => Buffer.byteLength(JSON.stringify(make()), "utf8");
+  while (size() + 2000 < target) sources.push({ kind: "external", label: `Log ${sources.length}`, url: `https://example.invalid/${sources.length}/${"a".repeat(1500)}` });
+  const last = { kind: "external" as const, label: `Log ${sources.length}`, url: `https://example.invalid/${sources.length}/` };
+  sources.push(last);
+  last.url += "a".repeat(target - size());
+  return make();
+}
+
 function failure(call: () => unknown): unknown {
   try { call(); } catch (error) { return error; }
   throw new Error("expected a refusal");
@@ -217,6 +229,9 @@ describe("runTaskStateContent: update_task_state", () => {
     const f = fixture();
     const before = f.snapshot();
     const big = Array.from({ length: 20 }, (_, index) => ({ kind: "external" as const, label: `Log ${index}`, url: `https://example.invalid/${"a".repeat(1900)}/${index}` }));
+    // Exactly the bound as input; the server-owned fields push the stored form over it.
+    const atBound = stateOfBytes(TASK_STATE_MAX_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(atBound), "utf8")).toBe(TASK_STATE_MAX_BYTES);
     const many = Array.from({ length: 20 }, (_, index) => ({ kind: "external" as const, label: `Link ${index}`, url: `https://example.invalid/${index}` }));
     const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
       ["stale task revision", { expectedRevision: 2 }, { code: "revision_conflict", currentRevision: 1 }],
@@ -227,7 +242,8 @@ describe("runTaskStateContent: update_task_state", () => {
         nextStep: { known: true, action: "y", actor: "agent", sources: many.map(source => ({ ...source, label: `${source.label} next` })) },
         // 20 + 20 + 20 external sources and the evidence attachment: 61 unique, one over the bound.
         delivery: { ...baseState().delivery, deploy: { applies: true, state: "pending", observedAt: NOW, sources: many.map(source => ({ ...source, label: `${source.label} deploy` })) } } } }, { code: "invalid_request" }],
-      ["oversized state", { state: { ...baseState(), outcome: { known: true, text: "x", sources: big } } }, { code: "limit_exceeded" }],
+      ["oversized input state", { state: { ...baseState(), outcome: { known: true, text: "x", sources: big } } }, { code: "invalid_request" }],
+      ["oversized stored state", { state: atBound }, { code: "limit_exceeded" }],
       ["evidence of another record in this project", { state: { ...baseState(), delivery: { ...baseState().delivery, evidence: { applies: true, state: "stored", attachments: ["thread-file-a"], observedAt: NOW, sources: [] } } } }, { code: "invalid_request" }],
       ["evidence on the wrong stage", { state: { ...baseState(), delivery: { ...baseState().delivery, deploy: { applies: true, state: "pending", attachments: ["evidence-a"], observedAt: NOW, sources: [] } } } }, { code: "invalid_request" }],
       ["a recorded decision that is a note", { state: { ...baseState(), ownerDecision: { state: "recorded", decisionRef: { id: "note-a", revision: 1 } } } }, { code: "invalid_request" }],
