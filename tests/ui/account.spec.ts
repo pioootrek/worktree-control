@@ -564,7 +564,105 @@ test("a Knowledge record-read 401 ends the account session while the identity pr
   }
 });
 
-const linkedMemory = { id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], legacyId: null, sources: [], supersededBy: null, approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
+// Without a readable project the owner's help is shown once, and only after the identity and the listing both answered.
+// A refresh refused by either is the one localized alert in place of the help, on every tab, and nothing repeats it.
+// The manual refresh after the owner grants a first role, on a project without registrations, selects that project and
+// reads its backlog under the tab's original binding.
+for (const failing of ["session.describe", "project.list"] as const) {
+  test(`account Knowledge without projects reports a ${failing} 503 and shows a first granted project after a manual refresh`, async ({ page }) => {
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
+    const workspace = page.locator("[data-knowledge-workspace]");
+    const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
+    const alerts = workspace.getByRole("alert");
+    const select = page.getByLabel("Knowledge project", { exact: true });
+    const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
+    const knowledgeTab = (key: TranslationKey) => workspace.getByRole("tab", { name: en(key), exact: true });
+    // The view's own identity reads are unbound; a bound `session.describe` only confirms a binding.
+    const identityReads = () => fixture.coordination.reads.filter(read => read.operation === "session.describe" && read.session === null).length;
+    const listReads = () => fixture.projectCalls.filter(call => call.operation === "project.list").length;
+    const statusReads = () => fixture.projectCalls.filter(call => call.operation === "project.status");
+
+    await expect(help).toHaveCount(1);
+    await expect(alerts).toHaveCount(0);
+    await expect(select).toHaveValue("");
+    // The empty Memory tab repeats nothing: the same help, once.
+    await knowledgeTab("knowledge.memory").click();
+    await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
+    await expect(help).toHaveCount(1);
+    await knowledgeTab("knowledge.backlog").click();
+    await expect(knowledgeTab("knowledge.backlog")).toHaveAttribute("aria-selected", "true");
+    await expect(help).toHaveCount(1);
+    const live = fixture.coordination.sessions.filter(session => session.state === "live");
+    expect(live).toHaveLength(1);
+    const secret = live[0]!.secret;
+    expect(fixture.knowledgeCalls).toEqual([]);
+    expect(statusReads()).toEqual([]);
+    const emptyPhase = fixture.coordination.reads.length;
+    const [identities, lists] = [identityReads(), listReads()];
+
+    fixture.projectReadOverride = call => call.operation === failing ? publicError("unavailable", 503, "service_unavailable", "retry", null) : null;
+    await refresh.click();
+    await expect(alerts).toHaveCount(1);
+    await expect(alerts).toHaveText(en("knowledge.loadFailed"));
+    await expect(help).toHaveCount(0);
+    // The refresh sent the identity and the listing together, each once.
+    await expect.poll(() => [identityReads(), listReads()]).toEqual([identities + 1, lists + 1]);
+    await knowledgeTab("knowledge.memory").click();
+    await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
+    await expect(alerts).toHaveCount(1);
+    await expect(help).toHaveCount(0);
+    await knowledgeTab("knowledge.backlog").click();
+    await expect(knowledgeTab("knowledge.backlog")).toHaveAttribute("aria-selected", "true");
+    await expect(alerts).toHaveCount(1);
+    await expect(help).toHaveCount(0);
+    await expect(select).toHaveValue("");
+    expect(fixture.knowledgeCalls).toEqual([]);
+    expect(statusReads()).toEqual([]);
+    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
+    expect(fixture.session).not.toBeNull();
+
+    // The owner grants a first role, reader, on a project without registrations; the view learns of it on a manual refresh.
+    fixture.projectReadOverride = null;
+    fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
+    const refreshPhase = fixture.coordination.reads.length;
+    await refresh.click();
+    await expect(select).toHaveValue(linkedProject.id);
+    await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
+    await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
+    await expect(alerts).toHaveCount(0);
+    await expect(help).toHaveCount(0);
+    // One refused and one manual refresh: neither read was repeated on its own.
+    expect([identityReads(), listReads()]).toEqual([identities + 2, lists + 2]);
+
+    // The identity is read unbound; the listing, the header and the backlog present the tab's original binding.
+    const refreshed = fixture.coordination.reads.slice(refreshPhase);
+    const presented = (operation: string) => refreshed.filter(read => read.operation === operation);
+    expect(presented("session.describe").length).toBeGreaterThan(0);
+    expect(presented("session.describe").every(read => read.session === null && read.outcome === "unbound")).toBe(true);
+    for (const operation of ["project.list", "project.status", "knowledge.tasks"]) {
+      expect(presented(operation).length, operation).toBeGreaterThan(0);
+      expect(presented(operation).every(read => read.session === secret && read.outcome === "bound"), operation).toBe(true);
+    }
+    const sinceEmpty = fixture.coordination.reads.slice(emptyPhase);
+    expect(sinceEmpty.filter(read => read.session === null).every(read => read.operation === "session.describe" && read.outcome === "unbound")).toBe(true);
+    expect(sinceEmpty.filter(read => read.session !== null).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
+    // The header is the granted project's, and a backlog list reads only its tasks, with the cookie and the binding alone.
+    expect(statusReads().length).toBeGreaterThan(0);
+    expect(statusReads().every(call => call.body.projectId === linkedProject.id)).toBe(true);
+    expect(fixture.knowledgeCalls.length).toBeGreaterThan(0);
+    for (const call of fixture.knowledgeCalls) {
+      expect(call).toMatchObject({ operation: "tasks", input: { projectId: linkedProject.id, offset: 0 }, authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
+    }
+    expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
+    await expectOnlyTabBinding(page, fixture);
+    expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
+    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+const linkedMemory ={ id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], legacyId: null, sources: [], supersededBy: null, approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
 const memorySearch = knowledgeSourceHref(linkedProject.id, { kind: "memory", id: linkedMemory.id, revision: 1 });
 const independentOperations = ["task_context", "export_context", "search", "memory", "history", "task_state", "archive_memory"] as const;
 type IndependentOperation = typeof independentOperations[number];
