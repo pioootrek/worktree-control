@@ -1887,7 +1887,7 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
-      // D3-2b, against the independent fixture: the Knowledge operations served on MCP and their tools.
+      // D3-2b and D3-2c, against the independent fixture: the Knowledge operations served on MCP and their tools.
       checkKnowledgeExpectations();
       expect(served.filter(id => id.startsWith("knowledge."))).toEqual(EXPECTED_KNOWLEDGE_IDS);
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("knowledge.")).map(tool => tool.name)).toEqual(EXPECTED_KNOWLEDGE_TOOLS);
@@ -1895,10 +1895,12 @@ describe("MCP listener boundary conformance", () => {
     const calls = mint.mock.calls.length;
     const legacy = await f.client(true, mode === "legacy" ? "synthetic-mcp-secret" : mode === "token" ? f.installation : mode === "better-auth" ? f.agent : undefined);
     const legacyTools = (await legacy.listTools()).tools.map(tool => tool.name);
-    // Legacy authentication is unchanged: the better-auth agent reaches its remaining Knowledge tools, every other mode the installation runtime tools.
-    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_attachments" : "wait_for_status_change");
-    // D3-2b: /mcp keeps exactly the eight legacy Knowledge tools that D3-2c and D3-3 replace; the content tools, thread creation and
-    // the project reads left it with no alias. Their replacements are the /mcp/operations tools above and project_status/project_list.
+    // Legacy authentication is unchanged: the better-auth agent reaches its remaining Knowledge tools (a project lifecycle write
+    // that D3-3 replaces), every other mode the installation runtime tools.
+    expect(legacyTools).toContain(mode === "better-auth" ? "knowledge_archive_project" : "wait_for_status_change");
+    // D3-2c: /mcp keeps exactly the three legacy Knowledge tools that D3-3 replaces; the content tools, thread creation, the
+    // project reads (D3-2b) and the five attachment tools (D3-2c) left it with no alias. Their replacements are the
+    // /mcp/operations tools above and project_status/project_list.
     const legacyKnowledge = legacyTools.filter(name => name.startsWith("knowledge_")).sort();
     if (mode === "better-auth") expect(legacyKnowledge).toEqual(REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.map(name => `knowledge_${name}`).sort());
     else for (const name of legacyKnowledge) expect(REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.map(each => `knowledge_${each}`), name).toContain(name);
