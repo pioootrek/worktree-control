@@ -130,6 +130,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
   [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by no production file and never constructing the operations until D3-3b: the module's public index only",
+  "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -156,7 +157,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * reach the public index alone, the account UI fixture the contract alone.
  *
  * D3-3a adds the project mutation ports: the public index only, never the
- * operation definitions, the projection or the runner behind it.
+ * operation definitions, the projection or the runner behind it. Its shared
+ * project mutation contract test reaches the shared contract alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -191,6 +193,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
   [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
+  "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";

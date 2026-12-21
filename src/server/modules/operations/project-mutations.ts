@@ -56,7 +56,8 @@ import { absorb, isThenable } from "./synchronous";
  *    `execute` runs. Each refusal so far is before the commit point.
  * 3. After a synchronous `execute` that committed, the result must pass the
  *    shared projection over this phase's resolution and name the requested
- *    IDs (`internal`/`inconsistent_result` otherwise, an unknown outcome);
+ *    IDs (`outcome_unknown`/`inconsistent_result` otherwise: raised with an
+ *    unknown effect, which `errors.ts` always classifies `outcome_unknown`);
  *    `run` returns the projection's fresh copy, which is what is retained
  *    and what `changed` receives. Only then are the declared transitions reported: detach
  *    `registration` removed, move `source` changed to the destination
