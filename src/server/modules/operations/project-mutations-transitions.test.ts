@@ -562,3 +562,69 @@ describe("parentless registrations: full authority only", () => {
     expect(await w.f.records()).toEqual(["k installation completed", "k-2 installation completed"]);
   });
 });
+
+describe("a detach receipt across a recreation under another project", () => {
+  it("the retained removal (null) answers resource_changed while the ID is under B, never reaches B for the A maintainer, and after B's own detach replays only A's receipt to A and only B's to B", async () => {
+    const w = await world();
+    const ada = await w.person("ada", [["maintainer", "project-a"]]);
+    const bob = await w.person("bob", [["maintainer", "project-b"]]);
+    const v1 = await w.register("reg-x", "project-a");
+    const receiptA = released(detachedFrom("reg-x", "project-a"));
+    const first = await w.detach(ada, detachInput("reg-x", v1), "k");
+    expect(first.result).toEqual(committed);
+    expect(first.writes).toEqual(receiptA);
+    expect(await w.mapping("reg-x")).toBeNull();
+    const removal = [{ operation: "registration.detach", state: "completed", result: detachedFrom("reg-x", "project-a"), transitions: { registration: null } }];
+    expect(await w.retained("k")).toEqual(removal);
+
+    // Recreated under B by the fixture: a new incarnation and stamp, a new port.
+    const v2 = await w.register("reg-x", "project-b");
+    expect(v2).toBeGreaterThan(v1);
+    expect(await w.mapping("reg-x")).toEqual({ parent: "project-b", incarnation: v2, version: v2, port: 41_001 });
+    const present = await w.snapshot();
+    // Ada still holds A, so the historical decision passes; the confirmed removal no longer matches the present ID.
+    expect((await w.detach(ada, detachInput("reg-x", v1), "k")).writes).toEqual(refused(CHANGED));
+    // Fresh requests from Ada resolve the registration under B, which she cannot see.
+    expect((await w.detach(ada, detachInput("reg-x", v2))).writes).toEqual(refused(MASKED));
+    expect((await w.detach(ada, detachInput("reg-x", v2), "k-ada-2")).writes).toEqual(refused(MASKED));
+    expect((await w.move(ada, moveInput("reg-x", v2, "project-a"), "k-ada-3")).writes).toEqual(refused(MASKED));
+    expect(await w.snapshot()).toEqual(present);
+    expect(await w.retained("k")).toEqual(removal);
+    expect(w.holds.acquired).toEqual(["reg-x"]);
+    expect(w.notified).toEqual(notices("registration.detach", "reg-x", "project-a"));
+
+    // Bob detaches the recreation from B under his own key.
+    const receiptB = released(detachedFrom("reg-x", "project-b"));
+    const second = await w.detach(bob, detachInput("reg-x", v2), "k-bob");
+    expect(second.result).toEqual(committed);
+    expect(second.writes).toEqual(receiptB);
+    expect(await w.mapping("reg-x")).toBeNull();
+    expect(await w.retained("k-bob")).toEqual([{ operation: "registration.detach", state: "completed", result: detachedFrom("reg-x", "project-b"), transitions: { registration: null } }]);
+    const gone = await w.snapshot();
+
+    // The ID is absent again: Ada's original key and version replay the original A receipt, and nothing of B.
+    const replayA = await w.detach(ada, detachInput("reg-x", v1), "k");
+    expect(replayA).toEqual(first);
+    expect(JSON.stringify(replayA.writes)).not.toContain("project-b");
+    // Bob replays only his own B receipt; Ada's key under Bob's principal is a fresh request for an absent ID.
+    const replayB = await w.detach(bob, detachInput("reg-x", v2), "k-bob");
+    expect(replayB).toEqual(second);
+    expect(JSON.stringify(replayB.writes)).not.toContain("project-a");
+    expect((await w.detach(bob, detachInput("reg-x", v1), "k")).writes).toEqual(refused(MASKED));
+    // The replay is still decided on the original commit point: without A, Ada's key reveals nothing.
+    await w.f.admitted(() => { w.cut("ada", "project-a"); });
+    expect((await w.detach(ada, detachInput("reg-x", v1), "k")).writes).toEqual(refused(MASKED));
+    expect(await w.detach(bob, detachInput("reg-x", v2), "k-bob")).toEqual(second);
+
+    // No write, hold, notice, audit or record beyond the two removals.
+    const end = await w.snapshot();
+    expect({ ...end, grants: gone.grants }).toEqual(gone);
+    expect(end.grants).toEqual((gone.grants as Row[]).filter(row => !(row.account_id === "ada" && row.project_id === "project-a")));
+    expect((await w.audits()).map(row => [row.event, row.actor, row.details.projectId, row.details.port]))
+      .toEqual([["project.removed", "ada", "reg-x", 41_000], ["project.removed", "bob", "reg-x", 41_001]]);
+    expect(w.notified).toEqual([...notices("registration.detach", "reg-x", "project-a"), ...notices("registration.detach", "reg-x", "project-b")]);
+    expect(w.holds).toMatchObject({ acquired: ["reg-x", "reg-x"], released: ["reg-x", "reg-x"] });
+    expect(w.holds.active.size).toBe(0);
+    expect(await w.f.records()).toEqual(["k account:ada completed", "k-bob account:bob completed"]);
+  });
+});
