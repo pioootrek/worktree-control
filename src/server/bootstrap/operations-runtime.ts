@@ -67,6 +67,14 @@ export type MintResult =
   | { readonly ok: true; readonly context: AuthenticationContext; readonly coordination?: CoordinationLease }
   | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number };
 
+/**
+ * The answer of `largeRequestCredentials` (D3-2c): whether the presented
+ * credential authenticates now on that listener. It carries no context; the
+ * request still mints after its body.
+ */
+export type LargeRequestCheck = { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError };
+const LARGE_REQUEST_ADMITTED: LargeRequestCheck = Object.freeze({ ok: true as const });
+
 export interface OperationsRuntimeOptions {
   store: SqliteStateStore;
   /** The immutable start snapshot. Never the stored next-start selection. */
@@ -496,6 +504,34 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       return mintFailure(error, admissionOptions);
     }
   };
+  /**
+   * The credential-only check before a large request takes one of the shared
+   * large slots (D3-2c), on the API and MCP listeners alone. Synchronous: one
+   * core admission now or `busy`/`admission_refused`, never queued, so a
+   * reader's `onLargeBody` can ask it. Inside it, as `refusedMcpPresentation`:
+   * the unbound preflight, the staged credentials and the credential-only
+   * listener boundary's mint and revalidation; the context is discarded. No
+   * coordination row, budget ticket, lease, activity, initialize decision,
+   * reservation or effect. Typed refusals keep their public error.
+   */
+  const largeRequestCredentials = (listener: unknown, presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null): LargeRequestCheck => {
+    if (listener !== "api" && listener !== "mcp") return refused("large_request_listener_excluded") as LargeRequestCheck;
+    let checked: { ran: true; value: LargeRequestCheck } | { ran: false };
+    try {
+      checked = store.admission.tryRun((): LargeRequestCheck => {
+        const failed = preflight(listener, presented);
+        if (failed) return failed as LargeRequestCheck;
+        const credentials = stagedCredentials(presented, resolvedSession);
+        if (!credentials) return refused("invalid_credential") as LargeRequestCheck;
+        boundaries[listener]!.mint(credentials).revalidate();
+        return LARGE_REQUEST_ADMITTED;
+      });
+    } catch (error) {
+      return Object.freeze({ ok: false as const, error: publicError(error) });
+    }
+    if (!checked.ran) return Object.freeze({ ok: false as const, error: publicError(new OperationError("busy", "admission_refused")) });
+    return checked.value;
+  };
   /** Releases a ticket that no lease took over. Never throws. */
   const discard = (ticket: CoordinationTicket): void => {
     try { ticket.release(); } catch {
@@ -598,6 +634,13 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     providerSessionEligibility,
     resolveSession,
     requestBudget: options.requestBudget,
+    /**
+     * See `largeRequestCredentials` above: `listener` is `api` or `mcp` (any
+     * other is refused), `presented` the request's raw credentials, and
+     * `resolvedSession` the provider's resolution of its cookie, trusted
+     * server evidence staged for this check alone. Never rejects or throws.
+     */
+    largeRequestCredentials,
     /** Offline callers must mint through this composition, never call
      * mintOfflineContext themselves: controller eligibility and the synchronous owner lock
      * must hold at mint and every revalidation, inside core admission.

@@ -47,6 +47,13 @@ export type OperationsMintResult =
 type Mint = (listener: "api" | "mcp" | "unix" | "worker", presented: PresentedCredentials, session: VerifiedProviderSession | null, options: DatabaseAdmissionOptions,
   presentation?: OperationsCoordinationPresentation, operatorBinding?: string) => Promise<OperationsMintResult>;
 /**
+ * The credential-only check of a large API or MCP request before it takes a
+ * shared large slot (D3-2c): synchronous, at most one core admission now,
+ * `busy`/`admission_refused` under contention; never a context or an effect.
+ */
+export type OperationsLargeRequestCredentials = (listener: "api" | "mcp", presented: PresentedCredentials, session: VerifiedProviderSession | null) =>
+  { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError };
+/**
  * The shared legacy/new logical-session budget's hold for one legacy MCP
  * session of a credential. `accountId` is the owner whose allowance the
  * session uses (`null`: the installation). `principalId` is the verified
@@ -62,6 +69,12 @@ export type OperationsLegacyCoordination = (accountId: string | null, credential
 /** Value supplied by the one bootstrap composition. No boundary is constructed here. */
 export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   supported: true; mint: Mint; eligible(): boolean;
+  /**
+   * Asked before a large API or MCP request takes a shared large slot. Absent
+   * (a composition without it): every such request is refused before a slot,
+   * while ordinary requests and the unix listener are unchanged.
+   */
+  largeRequestCredentials?: OperationsLargeRequestCredentials;
   legacyCoordination?: OperationsLegacyCoordination;
   /**
    * The shared budget's MCP observations for the owner diagnostics read
@@ -244,6 +257,33 @@ export function operationsResponseLimit(limits: { readonly responseBytes: number
   if (operation === undefined || !Object.prototype.hasOwnProperty.call(limits.operationResponseBytes, operation)) return base;
   const declared = limits.operationResponseBytes[operation];
   return base < OPERATIONS_HTTP_LIMITS.responseBytes ? Math.min(base, declared) : Math.max(base, declared);
+}
+
+/**
+ * The runtime's large-request credential check of one request, fail closed
+ * (D3-2c): a missing method, a throw or a malformed answer refuses as
+ * `internal`/`large_request_check_unavailable`; a refusal keeps its public
+ * error. Shared by the API and MCP adapters; never throws.
+ */
+export function operationsLargeRequestCredentials(runtime: OperationsHttpRuntime, listener: "api" | "mcp", presented: PresentedCredentials,
+  session: VerifiedProviderSession | null): { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError } {
+  const unavailable = () => Object.freeze({ ok: false as const, error: failure("internal", "large_request_check_unavailable") });
+  try {
+    const check: unknown = runtime.supported ? runtime.largeRequestCredentials : undefined;
+    if (typeof check !== "function") return unavailable();
+    const answer: unknown = Reflect.apply(check, runtime, [listener, presented, session]);
+    if (typeof answer !== "object" || answer === null) {
+      Promise.resolve(answer).catch(() => undefined);
+      return unavailable();
+    }
+    const { ok, error } = answer as { ok?: unknown; error?: unknown };
+    if (ok === true) return Object.freeze({ ok: true as const });
+    if (ok === false && typeof error === "object" && error !== null) return Object.freeze({ ok: false as const, error: error as PublicOperationError });
+    if (typeof (answer as { then?: unknown }).then === "function") Promise.resolve(answer).catch(() => undefined);
+    return unavailable();
+  } catch {
+    return unavailable();
+  }
 }
 
 /**
@@ -518,7 +558,21 @@ export function createOperationsHttp(options: {
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers["content-type"] ?? "")) throw new BoundaryError(400, "invalid_request");
       // A large operation holds one of the runtime's shared large slots from before its body until its work
       // and response settled; without one it is refused before any byte of the body is read.
+      // The provider's resolution of a large API request's cookie, taken before its slot; the mint after the body stages it afresh.
+      let resolved: { readonly session: VerifiedProviderSession | null } | undefined;
       if (isLargeOperation(parsed.operation)) {
+        // On API, only a caller whose credential authenticates now may take a slot. The private unix socket
+        // keeps its own owner unchanged, and no large operation is served on the worker listener.
+        if (listener === "api") {
+          if (nativeHeaders) {
+            // Within the browser request budget taken above, after every origin and header guard.
+            const resolution = runtime.resolveSession(nativeHeaders, { signal: abort.signal });
+            started.push(resolution.settled);
+            resolved = { session: (await resolution.result)?.session ?? null };
+          }
+          const checked = operationsLargeRequestCredentials(runtime, "api", presented, resolved?.session ?? null);
+          if (!checked.ok) { writeRefusal(checked.error); return; }
+        }
         const large = acquireLargeOperation(runtime);
         if (!large) { writeRefusal(failure("busy", "listener_capacity")); return; }
         leases.push(large);
@@ -530,8 +584,9 @@ export function createOperationsHttp(options: {
         timeoutMs: limits.deadlineMs, signal: abort.signal,
       }), operationsJsonLimit(limits, parsed.operation));
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new BoundaryError(400, "invalid_request");
-      let session: VerifiedProviderSession | null = null;
-      if (nativeHeaders) {
+      // The mint verifies the current credential again, a cookie resolved before the slot included.
+      let session: VerifiedProviderSession | null = resolved?.session ?? null;
+      if (nativeHeaders && !resolved) {
         const resolution = runtime.resolveSession(nativeHeaders, { signal: abort.signal });
         started.push(resolution.settled);
         session = (await resolution.result)?.session ?? null;

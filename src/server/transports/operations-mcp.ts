@@ -9,7 +9,7 @@ import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
-import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure,
+import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsLargeRequestCredentials, operationsRequestFailure,
   operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
   type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
@@ -654,8 +654,23 @@ export function createOperationsMcp(options: {
     // A large operations slot (`operations-large-body.ts`), shared with API and unix: taken once, by a body past the
     // ordinary allowance or by a classified call of a large operation, and given back only after this request settled.
     let largeSlot: (() => void) | undefined;
+    // The request's raw credentials, read before its body; the large-slot check verifies them without a context.
+    let largeCredentials: ReturnType<typeof presentedCredentials> | undefined;
+    // The public refusal of the credential check that kept this request from a large slot, answered once instead of
+    // the reader's generic `listener_capacity`.
+    let largeRefusal: PublicOperationError | undefined;
+    /**
+     * Takes the large slot once. First, synchronously, the runtime's credential-only check of this request: an
+     * absent, invalid or revoked credential (or a missing check) never occupies a slot. Then the shared budget.
+     */
     const holdLargeSlot = (): boolean => {
-      largeSlot ??= acquireLargeOperation(runtime) ?? undefined;
+      if (largeSlot) return true;
+      if (largeRefusal) return false;
+      const checked = largeCredentials === undefined
+        ? { ok: false as const, error: failure("internal", "large_request_check_unavailable") }
+        : operationsLargeRequestCredentials(runtime, "mcp", largeCredentials, null);
+      if (!checked.ok) { largeRefusal = checked.error; return false; }
+      largeSlot = acquireLargeOperation(runtime) ?? undefined;
       return largeSlot !== undefined;
     };
     // A request has one network write. `wired` is set before that attempt starts, so nothing is written after it,
@@ -843,7 +858,15 @@ export function createOperationsMcp(options: {
       // Same bearer order as HTTP: strict bounded body, then admitted mint.
       // The operation is unknown before the body: a body past the ordinary allowance takes a large slot before the
       // reader retains more, and an exhausted budget refuses it as busy/listener_capacity.
-      const text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal, onLargeBody: holdLargeSlot });
+      largeCredentials = presented;
+      let text: string;
+      try {
+        text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal, onLargeBody: holdLargeSlot });
+      } catch (error) {
+        // The reader reports any refused `onLargeBody` as `listener_capacity`; a credential refusal keeps its own answer.
+        if (largeRefusal && error instanceof BoundaryError && error.status === 503 && error.code === "listener_capacity") { refuse(largeRefusal); return; }
+        throw error;
+      }
       // The streamed bytes: the reader decodes strictly and keeps a byte order mark, so this is the count it read.
       const streamed = Buffer.byteLength(text, "utf8");
       const body = parseOperationsMcpJson(text, limits.json, limits.operationJson);
@@ -862,7 +885,7 @@ export function createOperationsMcp(options: {
       if (declaredResponse) responseBytes = responseLimitOf(classified!);
       if (declared !== undefined || declaredResponse) envelopeBytes = operationsMcpEnvelopeLimit(responseBytes, (body as { id: unknown }).id);
       // Every classified call of a large operation holds a slot before mint and the SDK, also with a small input.
-      if (isLargeOperation(classified) && !holdLargeSlot()) { refuse(failure("busy", "listener_capacity")); return; }
+      if (isLargeOperation(classified) && !holdLargeSlot()) { refuse(largeRefusal ?? failure("busy", "listener_capacity")); return; }
       const message = body as Record<string, unknown>;
       // The typed ID of a request the SDK's strict JSON-RPC schema accepts; `undefined` for anything else.
       const validId = JSONRPCRequestSchema.safeParse(message).success ? message.id as string | number : undefined;
