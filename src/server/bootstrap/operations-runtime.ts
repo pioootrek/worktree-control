@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -13,6 +13,7 @@ import {
   type CoordinationRow, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
   type ProviderDecisionPhase, type RegistrationPlacementReader, type WorktreeGit,
 } from "../modules/operations";
+import { StatusWaitPool } from "../modules/status";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diagnostics";
 import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
@@ -34,6 +35,12 @@ export type ConfiguredProjectMutationOptions = ProjectMutationOptions
   & Required<Pick<ProjectMutationOptions, "registrationSettled" | "registrationDetached">>;
 
 type ServedListener = Exclude<ListenerKind, "offline">;
+/**
+ * The wait pool port of `project.wait` (D3-3c), typed by the operation's own
+ * ports: `epoch` and `openProject`. The controller's `StatusWaitPool`
+ * (`ControlService.statusWaitPool()`) satisfies it.
+ */
+export type ProjectWaitPool = Parameters<typeof createProjectWait>[0]["pool"];
 /**
  * Upper bound of the wait for core admission of one coordination diagnostics
  * read (D1c-3). Past it the read answers `null`; it never queues longer and
@@ -100,8 +107,16 @@ export interface OperationsRuntimeOptions {
    * Runtime facts of the project reads. The controller passes its process
    * manager's in-memory placement and its Git reader; offline callers pass a
    * stopped placement (no controller runs managed servers) and their own reader.
+   *
+   * `waitPool` is the one wait budget and sampler of `project.wait` (D3-3c).
+   * The controller passes `ControlService.statusWaitPool()`, so project waits
+   * and legacy run waits share its counts, epoch and shutdown. Absent
+   * (fixtures, offline callers, where `project.wait` is excluded anyway): each
+   * composition gets its own `StatusWaitPool`, which starts no timer until a
+   * wait opens. Throws `TypeError` at composition when a given pool has no
+   * string `epoch` or no `openProject` function.
    */
-  projectReads: { placement: RegistrationPlacementReader; git: WorktreeGit };
+  projectReads: { placement: RegistrationPlacementReader; git: WorktreeGit; waitPool?: ProjectWaitPool };
   /**
    * The controller's idempotency store and fingerprint key, from
    * `initializeOperationRetention` (once per database-owner lifetime, before
@@ -274,14 +289,23 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(sessionDescribe);
   // The first project read family (D2a). The catalog is the store's write-free
   // reader on its core connection; discovery is coalesced per repository.
+  const catalog = store.projectCatalogReader();
+  const placement = options.projectReads.placement;
   const projectReads = createProjectReads({
-    catalog: store.projectCatalogReader(),
-    placement: options.projectReads.placement,
+    catalog,
+    placement,
     discovery: new CoalescingWorktreeDiscovery(options.projectReads.git),
   });
   registry.register(projectReads.list);
   registry.register(projectReads.status);
   registry.register(projectReads.worktrees);
+  // The project wait (D3-3c) over the same catalog, placement and runtime clock as the reads, so its compact status page
+  // and cursor observe what `project.status` releases. It excludes the worker and offline listeners.
+  const configuredPool = options.projectReads.waitPool;
+  if (configuredPool !== undefined && (typeof configuredPool?.epoch !== "string" || typeof configuredPool.openProject !== "function")) {
+    throw new TypeError("Invalid project wait pool.");
+  }
+  registry.register(createProjectWait({ catalog, placement, now, pool: configuredPool ?? new StatusWaitPool() }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
   const configuredMutations = options.projectMutations;

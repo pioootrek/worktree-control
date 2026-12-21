@@ -521,7 +521,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     eligibility: providerAdministration, provider: providerAdministration.operationSessionAuthority(), requestBudget: providerAdministration.requestBudget,
     // Enrollment and recovery (D3-1d) on this controller's one provider lifetime; shutdown drains it.
     accountProvider: providerAdministration.accountProviderPort(),
-    projectReads: { placement: processes, git }, knowledge: { changed: events.publishKnowledge },
+    // project.wait (D3-3c) takes the service's one wait pool: its counts, epoch and shutdown are shared with run waits.
+    projectReads: { placement: processes, git, waitPool: service.statusWaitPool() }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
     // The six project and registration mutations (D3-3b) over this controller's Git reader, launch commands and Godot
