@@ -2162,8 +2162,11 @@ place. This preserves the local result that detachment would delete.
 If the run no longer identifies a registration, the uncertainty blocks
 all moves and detachments. The existing recovery policy verifies audited
 reconciliations under the controller lock, outside database admission.
-Only unchanged receipts retain that confirmation during the controller
-session or offline command. A change to a receipt requires a new assessment.
+That confirmation lasts for the controller session or offline command
+while the assignment, local run ID and recovery evidence remain unchanged.
+Collecting a report or acknowledging its delivery preserves the confirmation.
+A change to the assignment, run ID, provenance or audit requires a new
+assessment.
 
 **Retained size.** A move can return an older registration name longer than
 the current input limit. It must fit in 131072 UTF-16 code units and its

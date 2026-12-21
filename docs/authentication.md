@@ -430,7 +430,10 @@ For a registration without a parent, choose **Assign to a project**.
 If the mapping changes while the dialog is open, review the new owner
 before choosing **Use the current state**. You still have to confirm
 the change. If the result is uncertain, check the refreshed list before
-trying again. Closing the dialog discards the key for that attempt.
+trying again. Within the same dialog session, retrying the same change
+reuses its key while the outcome remains uncertain, even if an intervening
+attempt reports that the operation is still in progress or the controller
+is busy. Closing the dialog discards the key for that attempt.
 
 The local operator can create a project with or without a repository.
 For example, in a disposable installation with a Git repository at
@@ -482,7 +485,9 @@ Archive the project separately if needed.
 If cleanup of a remote test is still unconfirmed, the controller and
 offline CLI both refuse to move or detach its registration. If the
 local run is missing and ownership is unclear, the refusal applies to
-all registrations. Restarting alone cannot confirm cleanup.
+all registrations. A configured worker can collect a completed local
+result on its next poll or when it next starts. Without that worker,
+restarting the controller alone cannot collect the result.
 
 For online retries supply `--idempotency-key KEY` on the first attempt
 and reuse it with exactly the same command. Offline writes cannot use
