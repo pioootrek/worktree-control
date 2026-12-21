@@ -1634,6 +1634,53 @@ test("Add project creates a project with or without its repository; Manage proje
   expect(errors).toEqual([]);
 });
 
+// A change succeeded but the read after it failed before reaching the project the change landed on. That project is
+// not left loading: the success stays shown, the failure is stated beside a refresh, nothing is sent again on its own,
+// and the user's refresh reads everything and shows the project.
+for (const failing of ["session.describe", "project.list"] as const) {
+  test(`a create whose following ${failing} fails keeps its success and recovers the new project on the user's refresh`, async ({ page }) => {
+    const registry: FixtureRegistry = { projects: [{ projectId: "k-web", name: "Web knowledge", registrationIds: ["web"] }] };
+    const { operations, coordination, errors } = await mountDashboard(page, dashboardFixture(), { registry });
+    const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
+    await expect(switcher).toContainText("Fixture Web");
+    await switcher.click();
+    await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
+    await expect(viewHeading(page, en("add.trigger"))).toBeFocused();
+    await manageDialog(page).getByRole("switch", { name: en("projectManage.withRepository") }).click();
+    await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Notes only");
+
+    // From the create on, every read of this operation fails, the dialog's and the dashboard's alike.
+    const failingRoute = `**/api/operations/${failing}`;
+    await page.route(failingRoute, route => route.fulfill(refusal("unavailable", 503, "temporarily_unavailable", "retry")));
+    await dialogButton(page, "add.submit").click();
+    await expectDone(page, "projectManage.done.created", { name: "Notes only" });
+    const created = registry.projects!.find(project => project.name === "Notes only")!;
+    // The stale list does not know the new project, so its view is named by its ID until a read reaches it.
+    const project = manageDialog(page).getByRole("region", { name: created.projectId, exact: true });
+    await expect(viewHeading(page, created.projectId)).toBeVisible();
+    await expect(project.getByText(en("projectManage.read.unavailable"), { exact: true })).toBeVisible();
+    await expect(project.getByText(en("projectManage.loadingProject"))).toHaveCount(0);
+    const refresh = project.getByRole("button", { name: en("projectManage.refresh"), exact: true });
+    await expect(refresh).toBeEnabled();
+    expect(mutationBodies(operations)).toEqual([["project.create", { name: "Notes only" }]]);
+
+    // The controller answers again; the user's refresh shows the project, and the success it followed is still shown.
+    await page.unroute(failingRoute);
+    await refresh.click();
+    await expect(viewHeading(page, "Notes only")).toBeFocused();
+    await expect(manageDialog(page).getByText(en("projectManage.noRegistrationsDetail"))).toBeVisible();
+    await expect(manageDialog(page).getByText(en("projectManage.stale"))).toHaveCount(0);
+    await expect(project).toHaveCount(0);
+    await expectDone(page, "projectManage.done.created", { name: "Notes only" });
+
+    // The create was sent once; neither the failed read nor the refresh repeated it.
+    expect(mutationBodies(operations)).toEqual([["project.create", { name: "Notes only" }]]);
+    expect(created.registrationIds).toEqual([]);
+    expectMutationTransport(operations, coordination);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("Manage projects moves a parentless registration and detaches one beyond the first 16 and another parentless one", async ({ page }) => {
   const data = dashboardFixture();
   const wide = Array.from({ length: 18 }, (_, index) => extraSnapshot(data, `wide-${String(index).padStart(2, "0")}`, `Wide ${index}`, 3100 + index));

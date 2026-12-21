@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ProjectId, ProjectListItem, RegistrationId, RegistrationSummary } from "@/features/projects/project-reads-client";
 import {
   BLOCKER_KEYS, READ_FAILURE_KEYS, combineHints, confirmBlockers, createHint, manageHint, moveDestinations, registrationWarnings,
-  type ConfirmView, type Hint, type ManagementSnapshot, type ObservedRegistration,
+  type ConfirmView, type Hint, type ManagementSnapshot, type ObservedRegistration, type ReadFailure,
 } from "@/features/projects/project-management-model";
 import { useI18n } from "@/i18n/provider";
 
@@ -146,10 +146,21 @@ function RegistrationRow({ registration, pending, hint, moveLabel, noDestination
 
 // Project ------------------------------------------------------------------------
 
-export function ProjectDetailView({ snapshot, projectId, loading, pending, headingRef, onBack, onAttach, onArchive, onRestore, onMove, onDetach, onRetry }: {
+/**
+ * One project. Its registrations come from a read of this project. Until a
+ * read reaches it the view shows progress, unless the last load failed before
+ * reaching it (a change landed here and the read after it failed): then
+ * nothing more will arrive, and the view states the failure and offers a
+ * refresh, which `onReadAgain` performs on request only.
+ */
+export function ProjectDetailView({
+  snapshot, projectId, loading, readFailure, pending, headingRef, onBack, onAttach, onArchive, onRestore, onMove, onDetach, onRetry, onReadAgain,
+}: {
   snapshot: ManagementSnapshot;
   projectId: ProjectId;
   loading: boolean;
+  /** The last load failed; `snapshot` is from an earlier one. */
+  readFailure: ReadFailure | null;
   pending: boolean;
   headingRef: Heading;
   onBack: () => void;
@@ -158,12 +169,18 @@ export function ProjectDetailView({ snapshot, projectId, loading, pending, headi
   onRestore: () => void;
   onMove: (registrationId: RegistrationId) => void;
   onDetach: (registrationId: RegistrationId) => void;
+  /** Reads this project's registrations again after their read failed. */
   onRetry: () => void;
+  /** Reads everything again when no read reached this project. */
+  onReadAgain: () => void;
 }) {
   const { t } = useI18n();
   const listed = snapshot.items.find(item => item.projectId === projectId) ?? null;
-  const detail = snapshot.detailFor === projectId ? snapshot.detail : null;
-  const failure = snapshot.detailFor === projectId ? snapshot.detailFailure : null;
+  const read = snapshot.detailFor === projectId;
+  const detail = read ? snapshot.detail : null;
+  const failure = read ? snapshot.detailFailure : null;
+  /** Why no read reached this project when the last load failed before it: nothing will arrive unless the user asks. */
+  const unread = !read && !loading ? readFailure : null;
   const name = detail?.name ?? listed?.name ?? projectId;
   const status = detail?.status ?? listed?.status ?? null;
   const hint = manageHint(snapshot.description, projectId);
@@ -193,7 +210,16 @@ export function ProjectDetailView({ snapshot, projectId, loading, pending, headi
           </AlertDescription>
         </Alert>
       )}
-      {!detail && !failure && (
+      {unread && (
+        <Alert variant="destructive">
+          <AlertTriangle aria-hidden />
+          <AlertDescription className="grid gap-2">
+            <span>{t(READ_FAILURE_KEYS[unread])}</span>
+            <Button size="sm" variant="outline" className="w-fit" onClick={onReadAgain} disabled={pending}>{t("projectManage.refresh")}</Button>
+          </AlertDescription>
+        </Alert>
+      )}
+      {!read && unread === null && (
         <p role="status" className="text-sm text-muted-foreground">
           <LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("projectManage.loadingProject")}
         </p>

@@ -59,6 +59,9 @@ import { useI18n } from "@/i18n/provider";
  * Isolation. All state belongs to one dialog session: closing the dialog,
  * another coordination handle or another credential kind discards drafts,
  * reads and keys, and a late answer from an earlier session shows nothing.
+ * The pending hold belongs to the session that took it: only that session
+ * releases it, when its request settles or when it unmounts, so a late answer
+ * of an earlier session never releases the hold of the live one.
  * Nothing is stored in the browser.
  */
 
@@ -91,12 +94,13 @@ export function ProjectManagementDialog({
   open, onOpenChange, credential, coordination, onSessionLost, onChanged, returnFocus, initialProjectId, initialRegistrationId, initialAction,
 }: ProjectManagementDialogProps) {
   const { t } = useI18n();
-  const pendingRef = useRef(false);
+  /** The dialog session whose request is pending, if any; only that session releases it. */
+  const hold = useRef<object | null>(null);
   const change = (next: boolean) => {
-    if (!next && pendingRef.current) return;
+    if (!next && hold.current !== null) return;
     onOpenChange(next);
   };
-  const holdWhilePending = (event: Event) => { if (pendingRef.current) event.preventDefault(); };
+  const holdWhilePending = (event: Event) => { if (hold.current !== null) event.preventDefault(); };
   return (
     <Dialog open={open} onOpenChange={change}>
       <DialogContent
@@ -122,7 +126,7 @@ export function ProjectManagementDialog({
             coordination={coordination}
             onSessionLost={onSessionLost}
             onChanged={onChanged}
-            pendingRef={pendingRef}
+            hold={hold}
             initial={initialView(initialAction, initialProjectId, initialRegistrationId)}
           />
         )}
@@ -146,12 +150,12 @@ function focusKey(view: View, ready: boolean): string {
   return parts.join(" ");
 }
 
-function ManagementSession({ credential, coordination, onSessionLost, onChanged, pendingRef, initial }: {
+function ManagementSession({ credential, coordination, onSessionLost, onChanged, hold, initial }: {
   credential: ProjectReadCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   onChanged: () => void;
-  pendingRef: RefObject<boolean>;
+  hold: RefObject<object | null>;
   initial: View;
 }) {
   const { t } = useI18n();
@@ -160,6 +164,8 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState(false);
   const [keys] = useState(() => new IntentKeys());
+  /** This session's identity in `hold`. */
+  const [holder] = useState<object>(() => ({}));
   const current = useRef<View>(initial);
   const mounted = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -205,9 +211,10 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
     mounted.current = true;
     return () => {
       mounted.current = false;
-      pendingRef.current = false;
+      // Only this session's own hold: a session that replaced it may hold one already.
+      if (hold.current === holder) hold.current = null;
     };
-  }, [pendingRef]);
+  }, [hold, holder]);
 
   useEffect(() => {
     void readAndApply(detailTarget(initial), "all", load);
@@ -231,11 +238,19 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
     setNotice(null);
     void readAndApply(detailTarget(current.current), "all", refresh);
   };
+  /**
+   * Reads everything again for a view the last read did not reach; the outcome of a change stays shown. The refresh
+   * that asked is replaced by progress, so focus returns to the view's heading once the read settles.
+   */
+  const readAgain = async () => {
+    await readAndApply(detailTarget(current.current), "all", refresh);
+    if (mounted.current) heading.current?.focus();
+  };
 
   const submit = async <N extends ProjectMutationId>(operation: N, input: object,
     done: (result: ProjectMutationResults[N]) => { view: View; notice: Notice }) => {
-    if (pendingRef.current) return;
-    pendingRef.current = true;
+    if (hold.current !== null) return;
+    hold.current = holder;
     setPending(true);
     setNotice(null);
     const key = keys.keyFor(operation, input);
@@ -260,7 +275,8 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       if (failure.kind === "committed" || failure.kind === "unknown") onChanged();
       if (failure.refresh) await readAndApply(detailTarget(current.current), "all", refresh);
     } finally {
-      pendingRef.current = false;
+      // A late answer of a replaced session leaves the live session's hold alone.
+      if (hold.current === holder) hold.current = null;
       if (mounted.current) setPending(false);
     }
   };
@@ -350,9 +366,10 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
     case "project": {
       const projectId = view.projectId;
       body = (
-        <ProjectDetailView snapshot={snapshot} projectId={projectId} loading={reads.loading} pending={pending} headingRef={heading}
+        <ProjectDetailView snapshot={snapshot} projectId={projectId} loading={reads.loading} readFailure={reads.failure} pending={pending} headingRef={heading}
           onBack={() => navigate({ kind: "list" })}
           onRetry={() => navigate(view, projectId)}
+          onReadAgain={() => void readAgain()}
           onAttach={() => navigate({ kind: "attach", projectId })}
           onArchive={() => navigate(confirmView("archive", projectId))}
           onRestore={() => navigate(confirmView("restore", projectId))}
