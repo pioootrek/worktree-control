@@ -10,19 +10,19 @@ import { startControllerFixture, waitFor, type ControllerFixture } from "../supp
  * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
  * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
  * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not,
- * and since D3-2c the legacy Knowledge route serves only project archive, restore and runtime linking. So a scoped
- * token is checked on the legacy `restore_project` of a project it holds no grant for: the service authorizes
- * before anything else, so a live credential reaches the grant check (403 `knowledge_forbidden`) and an invalid one
- * does not (401). The deliberately unreached `expectedRevision` keeps the probe from writing should a grant ever
- * exist: the update would stop at the revision check inside its transaction and roll back. It carries that token
- * in both of the fixture's credential headers and nothing else.
+ * and D3-3b retired the legacy Knowledge route with its last cases, project archive, restore and runtime linking:
+ * it answers the same 404 to every credential. So a scoped token is checked by opening a session on the legacy
+ * `/mcp` listener, which authenticates it now and serves it no tool: a live credential opens one (the fixture closes
+ * it again), an invalid one is refused before any session (401). The probe reads and writes nothing.
  */
 const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
-const scopedProbe = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "restore_project", input: { projectId: "ungranted-project", expectedRevision: 1_000_000, idempotencyKey: "scoped-probe" } }) });
+const scopedProbe = (f: ControllerFixture, token: string) => f.legacyMcpSession(token);
 const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
 const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
-const scopedLive = { status: 403, body: { code: "knowledge_forbidden" } };
-const scopedRefused = { status: 401, body: { code: "invalid_credential" } };
+const scopedLive = { status: 200, message: null };
+const scopedRefused = { status: 401, message: "A valid MCP bearer token is required." };
+/** The retired legacy Knowledge route (D3-3b): a 404 before authentication for every credential and body. */
+const retiredKnowledge = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "restore_project", input: { projectId: "ungranted-project", expectedRevision: 1_000_000, idempotencyKey: "scoped-probe" } }) });
 /** Both removed routes are a 404 before authentication, whatever credential the exact headers carry: no old DTO, no fallback. */
 async function expectRetiredClientRoutes(f: ControllerFixture, headers: Record<string, string>, label: string): Promise<void> {
   const probes = [["/api/identity", { method: "GET" }], ["/api/runtime/read", { method: "POST", body: JSON.stringify({ operation: "list-projects" }) }]] as const;
@@ -74,7 +74,9 @@ describe("operational backups in the packaged controller", () => {
     const f = fixture, project = f.projects[0]!, [principalId] = f.agentPrincipalIds, scopedCredential = f.agentTokens[0]!;
     expect(scopedCredential.principalId).toBe(principalId);
     // Positive controls before the copy: the live scoped token and the installation token that will be restored.
-    expect(await scopedProbe(f, scopedCredential.token)).toMatchObject(scopedLive);
+    expect(await scopedProbe(f, scopedCredential.token)).toEqual(scopedLive);
+    // The retired Knowledge route no longer tells a live scoped token from anything else.
+    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
     expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     const key = "live-copy";
     const copy = await f.request<BackupOperation>("/api/backups", { method: "POST", body: JSON.stringify({ action: "create", idempotencyKey: key }) });
@@ -111,7 +113,8 @@ describe("operational backups in the packaged controller", () => {
     const dashboard = await f.request<ControllerDashboardResponse>("/api/dashboard");
     expect(dashboard.capacity.enabled).toBe(false);
     expect(dashboard.projects[0]?.runtime.phase).toBe("stopped");
-    expect(await scopedProbe(f, scopedCredential.token)).toMatchObject(scopedRefused);
+    expect(await scopedProbe(f, scopedCredential.token)).toEqual(scopedRefused);
+    expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
     // The removed routes answer the same 404 to the fresh, the stale and the revoked scoped credential alike.
     await expectRetiredClientRoutes(f, { "x-worktree-control-token": f.installationToken }, "fresh installation token");
     await expectRetiredClientRoutes(f, { "x-worktree-control-token": previousToken }, "pre-restore installation token");
