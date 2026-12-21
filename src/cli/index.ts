@@ -407,7 +407,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
   // Remains enforced even if the worker configuration is omitted on restart. The trusted recovery policy reads the host,
   // so it assesses the audited receipts once here, under the lock and outside admission; the test admission block and
-  // every registration settlement in this boot recognize only those receipts, unchanged.
+  // every registration settlement in this boot recognize only those receipts with the policy's inputs (assignment, local
+  // run ID, recovery journal) unchanged; reports and ACKs the worker collects later do not invalidate them.
   const startupReceipts = store.remoteConnection.receipts();
   const reconciledReceipts = assessReconciledReceipts(startupReceipts, receipt => recovery.isReconciled(receipt));
   if (hasUnconfirmedRemoteExecution(startupReceipts, id => store.getTestRun(id), receipt => reconciledReceipts.has(receipt))) {

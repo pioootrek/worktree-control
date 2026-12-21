@@ -24,8 +24,9 @@ export interface OfflineProjectMutationConfig {
   /**
    * The audited reconciliations the trusted recovery policy verified before
    * the runner ran, under the held lock and outside admission
-   * (`readReconciledReceipts`). Settlement recognizes only those receipts,
-   * unchanged.
+   * (`readReconciledReceipts`). Settlement recognizes only those receipts
+   * with the policy's inputs unchanged; report and acknowledgement progress
+   * is not one of them.
    */
   reconciled: ReconciledReceipts;
 }

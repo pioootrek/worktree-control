@@ -8,21 +8,35 @@ import type { TestRun } from "../shared/contracts";
  * (`WorkerRecoveryService.isReconciled`) verified once, when this evidence was
  * taken: under the controller lock, outside admission, because the policy
  * reads the host. Settlement runs in an admitted phase and does no filesystem
- * I/O, so it recognizes only a receipt that is still exactly one of these.
+ * I/O, so it recognizes only a receipt whose policy inputs are still exactly
+ * those it verified.
  *
- * An audit alone is never trusted: a receipt that gained an audit after the
- * evidence was taken, or whose stored summary changed in any way (another
- * report, a cancellation, a rewritten journal), is not recognized and keeps
- * blocking until a later boot assesses it again. Recovery's own records are
- * read only; nothing here writes them.
+ * Those inputs are the receipt's own part of the policy's answer: the whole
+ * assignment, the local run ID and the whole recovery journal, provenance and
+ * audit (`LinuxWorkerRecoveryHost.assess` reads nothing else of the receipt).
+ * Report and acknowledgement progress (report count, last phase, cleanup,
+ * acknowledged sequence, cancellation) is not one of them, so a report the
+ * worker collected after the assessment, or an ACK, keeps the receipt
+ * recognized. An audit alone is never trusted: a receipt that gained an audit
+ * after the evidence was taken, lost or changed it, or whose provenance,
+ * assignment or local run ID changed, is not recognized and keeps blocking
+ * until a later boot assesses it again. Recovery's own records are read only;
+ * nothing here writes them.
  */
 export interface ReconciledReceipts {
-  /** Whether this receipt is unchanged since the policy verified it as reconciled. */
+  /** Whether this receipt's policy inputs are unchanged since the policy verified it as reconciled. */
   has(receipt: WorkerReceiptSummary): boolean;
 }
 
-/** Of the whole projected summary, so any change to the stored receipt changes it. */
-const digest = (receipt: WorkerReceiptSummary): string => createHash("sha256").update(JSON.stringify(receipt)).digest("hex");
+/**
+ * Of every receipt field the recovery policy reads, so any change to one of
+ * them changes it; a missing journal is bound as `null`, distinct from any
+ * journal. Report and acknowledgement progress, which the policy does not
+ * read, is left out.
+ */
+const digest = (receipt: WorkerReceiptSummary): string => createHash("sha256")
+  .update(JSON.stringify({ assignment: receipt.assignment, localRunId: receipt.localRunId, recovery: receipt.recovery ?? null }))
+  .digest("hex");
 
 /**
  * Takes the evidence from receipts the caller read: runs the policy on each
@@ -41,7 +55,7 @@ export function assessReconciledReceipts(receipts: readonly WorkerReceiptSummary
   return Object.freeze({
     has(receipt: WorkerReceiptSummary): boolean {
       try {
-        // Only an attempt the policy confirmed is hashed again.
+        // Only an attempt the policy confirmed is hashed again; its digest binds the attempt and the journal's boots.
         const expected = verified.get(receipt.assignment.attemptId);
         return expected !== undefined && expected === digest(receipt);
       } catch { return false; }

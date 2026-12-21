@@ -278,16 +278,58 @@ describe("offline project mutation composition (D3-3b)", () => {
     const c = composition({ receipts: [audited], runs, reconciled: verified });
     expect(c.options.registrationSettled("reg-a")).toBe(true);
     expect(c.options.registrationSettled("reg-b")).toBe(true);
-    // Any change to the stored receipt after the assessment, or an audit added later, is no longer recognized.
+    // Reports and ACKs collected after the assessment are not policy inputs: the reconciliation stays recognized.
     c.state.receipts = [{ ...audited, reportCount: 2, cleanup: "unknown" }];
-    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+    // A change to any policy input after the assessment is no longer recognized: the audit, the assignment, the local
+    // run ID, the provenance, or the audit or the whole journal removed.
     c.state.receipts = [{ ...audited, recovery: { ...audited.recovery!, audit: { operationId: "op-2", principalId: "owner" } } } as unknown as WorkerReceiptSummary];
     expect(c.options.registrationSettled("reg-a")).toBe(false);
     c.state.receipts = [{ ...audited, assignment: { attemptId: "attempt-2" } } as unknown as WorkerReceiptSummary];
     expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...audited, assignment: { attemptId: "attempt-1", workerId: "worker-2" } } as unknown as WorkerReceiptSummary];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...audited, recovery: { ...audited.recovery!, provenance: { attemptId: "attempt-1", boot: "boot-2" } } } as unknown as WorkerReceiptSummary];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...audited, recovery: { provenance: audited.recovery!.provenance } }];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [interrupted];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    // A changed local run ID names a run that cannot be read: the owner is unknown and every registration is refused.
+    c.state.receipts = [{ ...audited, localRunId: "run-2" }];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    expect(c.options.registrationSettled("reg-b")).toBe(false);
     // The same content read again is recognized: the evidence compares content, not object identity.
     c.state.receipts = [JSON.parse(JSON.stringify(audited)) as WorkerReceiptSummary];
     expect(c.options.registrationSettled("reg-a")).toBe(true);
+  });
+
+  it("a running receipt verified before the runner stays settled through every later report and ACK of the session", () => {
+    // The worker's constructor collects the outcome after the assessment, then ACKs advance the counters.
+    const verified = assessReconciledReceipts([audited], receipt => !!receipt.recovery?.audit);
+    const c = composition({ receipts: [audited], runs: { "run-1": terminal }, reconciled: verified });
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+    const later: Partial<WorkerReceiptSummary>[] = [
+      { ...audited, lastPhase: "succeeded", cleanup: "confirmed", reportCount: 2, acknowledgedSequence: 1 },
+      { ...audited, lastPhase: "succeeded", cleanup: "confirmed", reportCount: 2, acknowledgedSequence: 2 },
+      { ...audited, lastPhase: "uncertain", cleanup: "unknown", reportCount: 2, acknowledgedSequence: 1 },
+      { ...audited, lastPhase: "uncertain", cleanup: "unknown", reportCount: 2, acknowledgedSequence: 2 },
+      { ...audited, cancellationRequested: true, acknowledgedSequence: 2 },
+    ];
+    for (const receipt of later) {
+      c.state.receipts = [receipt];
+      for (const id of ["reg-a", "reg-b"]) expect(c.options.registrationSettled(id), `${receipt.lastPhase} ${receipt.acknowledgedSequence} ${id}`).toBe(true);
+      // Also once the local run is gone, as after a detach that removed it.
+      c.state.runs = {};
+      expect(c.options.registrationSettled("reg-a")).toBe(true);
+      c.state.runs = { "run-1": terminal };
+    }
+    // The uncollected receipt without an audit, which the policy never confirms, still blocks its owner.
+    const finished = { projectId: "reg-a", phase: "passed", telemetry: { finalizedAt: "2026-12-01T00:00:00.000Z", cleanup: "confirmed" } };
+    const uncollected = { ...interrupted, cleanup: null, lastPhase: "running" } as unknown as WorkerReceiptSummary;
+    const unaudited = composition({ receipts: [uncollected], runs: { "run-1": finished }, reconciled: assessReconciledReceipts([uncollected], receipt => !!receipt.recovery?.audit) });
+    expect(unaudited.options.registrationSettled("reg-a")).toBe(false);
+    expect(unaudited.options.registrationSettled("reg-b")).toBe(true);
   });
 
   it("a receipt store that cannot be read at settlement leaves the registration unsettled, and the composition needs the evidence", () => {
