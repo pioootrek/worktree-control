@@ -256,7 +256,12 @@ const legacyKnowledgeCall = secret => async (operation, input) => {
   const { status, body } = await cookieJar().call("/api/knowledge", { operation, input }, secret ? { Authorization: `Bearer ${secret}` } : {});
   return { status, body };
 };
-async function freePort() { return new Promise((accept, reject) => { const server = createServer(); server.once("error", reject); server.listen(0, "127.0.0.1", () => { const port = server.address().port; server.close(error => error ? reject(error) : accept(port)); }); }); }
+/** An ephemeral loopback port the kernel just released, other than each one in `excluded`; at most eight draws. */
+async function freePort(excluded = []) {
+  const draw = () => new Promise((accept, reject) => { const server = createServer(); server.once("error", reject); server.listen(0, "127.0.0.1", () => { const port = server.address().port; server.close(error => error ? reject(error) : accept(port)); }); });
+  for (let attempt = 0; attempt < 8; attempt += 1) { const port = await draw(); if (!excluded.includes(port)) return port; }
+  assert.fail("No distinct ephemeral port within eight draws.");
+}
 async function wait(read, milliseconds = 20_000) {
   const end = Date.now() + milliseconds;
   while (Date.now() < end) { const value = await read(); if (value) return value; await new Promise(accept => setTimeout(accept, 30)); }
@@ -472,12 +477,18 @@ async function retiredClientRoutes(label, mode, credential, call) {
   assert.equal(projects(), before, `${label}: the removed routes created no project`);
 }
 /**
+ * Each packaged controller that exited before readiness: its exit code and `address_in_use` or `other`, read from
+ * its retained output. Never its text, a path, a port or a secret; a failed start is not retried.
+ */
+const startExits = [];
+/**
  * Starts the controller: the installed CLI itself as the Node entry point. With `fault`, the same entry
  * point and arguments run with the trusted fixture preload package-installed-fence-fault.mjs, which arms
  * one test-only security-fence fault in that process only; see there.
  */
 async function start(cli = currentCli, assets = currentRoot, fault) {
-  const port = await freePort(), mcpPort = await freePort(); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
+  // The fixture's own three listeners never share a port: each later draw excludes the earlier ones.
+  const port = await freePort(), mcpPort = await freePort([port]); endpoint = `http://127.0.0.1:${port}`; mcpURL = `http://127.0.0.1:${mcpPort}/mcp`;
   const workerArgs = [];
   if (cli === currentCli) {
     const key = join(root, "worker.key"), cert = join(root, "worker.crt"), config = join(root, "worker-listener.json");
@@ -486,7 +497,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
         "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
       workerCa = await readFile(cert);
     }
-    workerPort = await freePort();
+    workerPort = await freePort([port, mcpPort]);
     await writeFile(config, JSON.stringify({ version: 1, listener: { host: "127.0.0.1", port: workerPort, keyFile: key, certFile: cert } }));
     workerArgs.push("--remote-verification-config", config);
   }
@@ -494,6 +505,7 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
     "--public-url", origin, "--web-root", join(assets, "out"), "--no-open"];
   const child = spawn(process.execPath, fault ? faultedNodeArgs(cli, assets, fault, args) : [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   controller = child; children.add(child);
+  const closed = new Promise(accept => child.once("close", accept));
   // Each stream is scanned on its own: every byte of every chunk, against the delivered agent tokens and the fixture
   // credentials known at that moment. A token delivered later is checked against the retained windows by delivered().
   const tails = { stdout: "", stderr: "" };
@@ -511,7 +523,14 @@ async function start(cli = currentCli, assets = currentRoot, fault) {
   }
   const holds = needle => tails.stdout.includes(needle) || tails.stderr.includes(needle);
   controllerOutputHolds = holds;
-  await wait(async () => { assert.equal(child.exitCode, null, "Packaged controller exited before readiness."); try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
+  await wait(async () => {
+    if (child.exitCode !== null) {
+      // Wait briefly for the last output, then record only the exit code and a fixed classification, never the text.
+      await Promise.race([closed, new Promise(accept => setTimeout(accept, 1_000))]);
+      startExits.push({ code: child.exitCode, cause: /\bEADDRINUSE\b/.test(tails.stdout + tails.stderr) ? "address_in_use" : "other" });
+    }
+    assert.equal(child.exitCode, null, "Packaged controller exited before readiness.");
+    try { const access = JSON.parse(await readFile(join(directoryArgs[3], "service-access.json"), "utf8")); return access.pid === child.pid; } catch { return false; } });
   assert(!credentialSeen, "No fixture credentials in controller output.");
   for (const value of secretValues) assert(!holds(value), "No fixture credentials in controller output.");
 }
@@ -1502,6 +1521,22 @@ const cliRead = async (operation, input) => {
  */
 const projectWaitEvidence = { probes: [], recheck: [], offline: [] };
 const waitCursorNeedles = new Set();
+/** Each visible probe's issued cursor by its label: kept here only, for the distinctness checks at the end. */
+const waitIssued = new Map();
+/**
+ * The visible probes, in the order they run: per installed mode (token, then open) `mcp/` (the SDK client's
+ * coordination session), `api-bearer/` (the installation) and `cli-socket/` (the operator, which open and token
+ * mode record as the installation); in better-auth the operator on the socket, then the reader agent on the API (its
+ * account) and on MCP (its SDK session), both on the reader's one project.
+ */
+const WAIT_VISIBLE_PROBES = Object.freeze(["mcp/token", "api-bearer/token", "cli-socket/token", "mcp/open", "api-bearer/open", "cli-socket/open",
+  "cli-socket/better-auth", "api-bearer/better-auth reader", "mcp/better-auth reader"]);
+/**
+ * The only probes that may be issued one cursor: in open and token mode the API caller and the socket operator are
+ * one durable principal (decide.ts `durablePrincipal`), so the same project, epoch and view issue them the same
+ * digest. Every other pair differs in its binding (session, account, operator or installation) or its controller run.
+ */
+const WAIT_SHARED_PRINCIPAL = Object.freeze([["api-bearer/token", "cli-socket/token"], ["api-bearer/open", "cli-socket/open"]]);
 /** A cursor the controller never issued: it differs from every issued one, so it answers at once as a change. */
 const WAIT_SEED = "unobserved";
 /** The short authorized timeout of the unchanged answer, and the 10 s default that the seed must not wait for. */
@@ -1573,6 +1608,7 @@ async function projectWaits(label, call, projectId, { visible, hidden = [], inva
   const { cursor, epoch } = seeded.body;
   assert(typeof cursor === "string" && WAIT_CURSOR.test(cursor) && cursor !== WAIT_SEED, `${label}: the seed issues a cursor`);
   waitCursorNeedles.add(cursor);
+  assert(!waitIssued.has(label), `${label}: one visible probe per label`); waitIssued.set(label, cursor);
   assert(typeof epoch === "string" && WAIT_EPOCH.test(epoch), `${label}: the seed names the controller epoch`);
   assert.deepEqual(Object.keys(seeded.body).sort(), [...WAIT_KEYS, "status"], `${label}: the seed's keys`);
   assert(seeded.body.projectId === projectId && seeded.body.changed === true && seeded.body.retryAfterMs === 1_000, `${label}: the seed is a change of this project`);
@@ -5185,7 +5221,8 @@ try {
     knowledge: knowledgeEvidence,
     projectMutations: { tools: PROJECT_MUTATION_TOOLS, catalogue: { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length }, registry: REGISTRY_OPERATIONS, ...projectMutationEvidence },
     projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
-      timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: "issued per caller binding, never reported",
+      timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: { binding: "issued per caller binding, never reported",
+        issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },
       refusals: { api: "the HTTP refusal of a missing project", mcp: "JSON-RPC -32000, data = public error (never an isError result)", cli: "the same public error on stderr" },
       notCovered: "access changes during an open wait, waiter limits, cancellation and shutdown stay with the unit and end-to-end wait tests", ...projectWaitEvidence },
     legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
@@ -5214,7 +5251,22 @@ try {
   for (const mode of ["open", "token", "better-auth"]) assert(waited(`cli-socket/${mode}`, true), `cli-socket/${mode}: the operator waited`);
   assert.deepEqual(projectWaitEvidence.offline.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The offline CLI refused projects wait in every mode.");
   assert(projectWaitEvidence.recheck.length >= 1, "The revoked reader's issued cursor was refused.");
-  assert(waitCursorNeedles.size >= 9, "Every visible wait issued its cursor.");
+  // Issued cursors are counted per probe, apart from the distinct values: two probes of one durable principal may share
+  // a cursor. Cursors are compared only inside boolean checks, so no assertion can print one.
+  assert.deepEqual([...waitIssued.keys()].sort(), [...WAIT_VISIBLE_PROBES].sort(), "Exactly the documented visible probes issued a cursor.");
+  assert(waitIssued.size === WAIT_VISIBLE_PROBES.length, "Every visible wait issued its cursor.");
+  const issuedValues = new Set(waitIssued.values());
+  assert(waitCursorNeedles.size === issuedValues.size && [...issuedValues].every(cursor => waitCursorNeedles.has(cursor)), "Every issued cursor is a needle.");
+  const mayShare = (left, right) => WAIT_SHARED_PRINCIPAL.some(([a, b]) => (a === left && b === right) || (a === right && b === left));
+  for (const [index, left] of WAIT_VISIBLE_PROBES.entries()) for (const right of WAIT_VISIBLE_PROBES.slice(index + 1)) {
+    if (!mayShare(left, right)) assert(waitIssued.get(left) !== waitIssued.get(right), `${left} and ${right}: different bindings or controller runs issue different cursors`);
+  }
+  // In particular each coordination session differs from its mode's API caller on the same project, the reader's
+  // MCP session included.
+  for (const [session, api] of [["mcp/token", "api-bearer/token"], ["mcp/open", "api-bearer/open"], ["mcp/better-auth reader", "api-bearer/better-auth reader"]]) {
+    assert(waitIssued.get(session) !== waitIssued.get(api), `${session}: a coordination session's cursor differs from ${api}`);
+  }
+  assert(issuedValues.size >= WAIT_VISIBLE_PROBES.length - WAIT_SHARED_PRINCIPAL.length, "Only the shared-principal pairs may share a cursor.");
   for (const needle of waitCursorNeedles) assert(!evidenceText.includes(needle) && !JSON.stringify(steps).includes(needle), "The report carries no issued wait cursor.");
   // D1c-2: every installed mode ran the unix lifecycle and the MCP handle, with a restart in open and token mode.
   assert.deepEqual(coordinationEvidence.unix.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The unix coordination lifecycle ran in every mode.");
@@ -5235,6 +5287,7 @@ try {
   report = failureReport(baseline, steps, error);
   // Also for a failure outside any step: script line numbers and the stage marker only.
   report.failureAt = { lines: scriptLines(error), stage };
+  if (startExits.length) report.startExits = startExits.map(({ code, cause }) => ({ code: Number.isSafeInteger(code) ? code : null, cause: cause === "address_in_use" ? cause : "other" }));
   process.exitCode = 1;
 } finally {
   let forced = false, graceful = true;
