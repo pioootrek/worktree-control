@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -2068,7 +2068,8 @@ for a later start. The writer checks path and port again before commitment
 and inside the transaction. Creating both rows is atomic.
 
 **Changes of parent.** Full authority is required for a registration without
-a parent. Moving to the same parent is refused. A move changes only the
+a parent. The source project can be archived. A destination must be active
+and different from the source. A move changes only the
 `source` mapping and confirms its destination and fresh version. A detach
 confirms removal of the `registration` mapping. The runner checks historical
 and resulting authority on release and replay. Moving back or recreating a
@@ -2076,6 +2077,23 @@ registration under the same ID cannot make an earlier receipt current again.
 Moving a registration keeps its historical Vault data with it, as agreed
 in `ce8aa214`. An existing Vault prevents detachment. Detachment preserves
 the project, its grants, Knowledge content and history.
+
+**Lifecycle.** Moving and detaching take the existing lifecycle lock without
+waiting. A live or still owned process, pending start, scan or maintenance
+operation prevents the change. The caller must stop the server separately.
+This keeps a failed change of parent from interrupting a running server.
+The writer checks for active claims and pending tests inside admission and
+again in the transaction. An active legacy runtime grant or worker binding
+must be retired before moving its registration. An old runtime link cannot
+assign the new parent. The audit records the change and the upgrade journal
+keeps its original entries.
+
+**Retained size.** A move can return an older registration name longer than
+the current input limit. It must fit in 131072 UTF-16 code units and its
+JSON string must fit in 224 KiB. That leaves 32 KiB of the 256 KiB budget
+for the remaining summary, the two bounded resource slots and transition
+evidence. The size check precedes the commit point. New names fit even if
+every code unit needs a six-byte JSON escape.
 
 ### Knowledge thread write (D2b-2)
 
