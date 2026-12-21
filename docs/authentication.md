@@ -2333,10 +2333,10 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
 with the current project roles. The old `/api/knowledge` endpoint is
 retired. Use the [project operations](#manage-projects-and-registrations-integration-branch)
-to manage projects and registrations. A provider cookie on the retired
-route gets `401 invalid_credential` from the browser adapter. A request
-without a cookie reaches the API router and gets 404. Neither response
-invokes the provider or runs a Knowledge operation.
+to manage projects and registrations. The usual request and credential
+checks run first. A provider cookie on the retired route gets
+`401 invalid_credential` from the browser adapter. Requests that reach
+the API router get 404. Neither response runs a Knowledge operation.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |

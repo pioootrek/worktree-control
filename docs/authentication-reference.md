@@ -18,8 +18,8 @@ status: "reference"
 > validated readiness, mounts the closed routes in an account-mode boot and
 > ships the account dashboard. Constraints that still hold are repeated in the
 > operator guide. On the authorization integration branch D3-3b also
-> removes the historical `ProviderKnowledgeApplication` examples' entry
-> points. See the [current transport contract](authentication.md#transport-contract)
+> retires the `ProviderKnowledgeApplication` shown below.
+> See the [current transport contract](authentication.md#transport-contract)
 > before adapting a client.
 
 ## Account dashboard implementation
