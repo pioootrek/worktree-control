@@ -2369,6 +2369,46 @@ so that a closing parenthesis cannot end a link early. A memory link
 must identify the record displayed beside it, including in supersession
 history. The JSON export keeps the original IDs.
 
+### Knowledge attachments (D3-2c)
+
+The [five attachment operations](authorization-operation-dispositions.md#38-knowledge)
+use the installation's [capacity policy](knowledge-evidence.md). Listing and
+policy reads require project read access to attachments. A download also
+resolves the attachment in that project. An upload and a batch check resolve
+the target thread, reply, task or memory under the same project and kind.
+A caller with access to two projects gets the same refusal for a missing
+target and a target in the other project.
+
+**Upload.** The operation checks the active project, verified author, target,
+canonical base64, decoded size, digest and logical quota before publishing
+an object. The object can already exist because its name comes from its
+SHA-256 digest. Every new attachment record still charges its full size.
+
+After publication, the runner rechecks authority and target resolution and
+the operation checks capacity again. Only then can it mark the attempt
+started. This marker must survive a rollback of the subsequent metadata
+transaction. The transaction repeats the access and capacity checks before
+inserting the record. A refusal after publication can leave an unreferenced
+object. Its presence proves neither a successful upload nor the right to
+download it. A failure after the declared commit point can leave an unknown
+outcome. A successful fresh write publishes one project change.
+
+**Manifest retries.** A batch check needs both attachment permissions.
+It reserves no space and writes no retention records. A manifest entry
+can name a previous upload key and media type. For each such key the
+runner checks only this principal's `knowledge.create_attachment` result.
+It checks access to the historical resources as well as the current
+resources before using that result. The target must still resolve to the
+same project and record. Only a completed upload with matching filename,
+media type, digest and byte count can reduce the incoming total. A missing
+key counts as new work. No check consults `knowledge_idempotency`.
+
+The manifest contains no file bytes. A match in a preflight report cannot
+replace a keyed upload's full input comparison. A repeated upload must
+carry the same input, including the same choice of optional fields.
+Retention stores the public attachment metadata and resolved resources.
+Downloaded bytes never enter the retained result.
+
 ### Account administration (D3-1a)
 
 The four operations in `src/server/modules/operations/accounts.ts` share the
