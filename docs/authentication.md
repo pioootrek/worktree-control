@@ -2333,13 +2333,16 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
 with the current project roles. The old `/api/knowledge` endpoint is
 retired. Use the [project operations](#manage-projects-and-registrations-integration-branch)
-to manage projects and registrations.
+to manage projects and registrations. A provider cookie on the retired
+route gets `401 invalid_credential` from the browser adapter. A request
+without a cookie reaches the API router and gets 404. Neither response
+invokes the provider or runs a Knowledge operation.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
-| Cookie `/api/knowledge` | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
+| Cookie `/api/knowledge` (release candidate only) | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
 | Cookie `/api/runtime/read` (release candidate only) | The integration branch uses [project operations](#replace-old-browser-and-cli-reads-integration-branch) with `project:read` |
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
 | Cookie `/api/runtime/tests` | `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |

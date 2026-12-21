@@ -826,8 +826,11 @@ The bounded browser adapter is dispatched outside blanket core admission in
 explicit isolated composition. It reads strict bounded bodies, borrows the
 provider, then checks current authority and releases safe DTOs/cookies in a
 synchronous admitted phase. Sensitive password changes recheck the exact actor
-inside the actual queued borrow. Converted Knowledge effects/results use
-`ProviderKnowledgeApplication.executeAdmitted` in that same synchronous phase.
+inside the actual queued borrow. In the original browser adapter,
+`ProviderKnowledgeApplication.executeAdmitted` released Knowledge results
+in that same synchronous phase. D3-3b removes that adapter's Knowledge
+route and application on the integration branch. The shared operations
+runner checks authority at admission and again before releasing a result.
 Unconverted HTTP and separate MCP requests carrying provider cookies are denied
 before compatible installation authority, including open mode. Production main
 has no browser-composition caller. Provider maintenance is reached only through
