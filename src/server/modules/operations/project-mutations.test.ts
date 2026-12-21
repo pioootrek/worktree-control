@@ -466,7 +466,7 @@ describe("project mutations: the commit point, the result and the transitions", 
       const w = world({ execute: (_request, scope) => { scope.commit(); return value; } });
       const { definition, input } = await prepared(w, id, raw ?? INPUTS[id]);
       const { scope, recorder } = phase(RESOURCES[id]);
-      expect(refusal(() => definition.effect.run(input, scope)), `${id} ${JSON.stringify(value)}`).toBe("internal:inconsistent_result:unknown");
+      expect(refusal(() => definition.effect.run(input, scope)), `${id} ${JSON.stringify(value)}`).toBe("outcome_unknown:inconsistent_result:unknown");
       expect(recorder.transitions, id).toEqual([]);
       definition.finalize!(input, { ok: true, value }, { resources: RESOURCES[id] });
       expect(w.log.changed, id).toEqual([]);

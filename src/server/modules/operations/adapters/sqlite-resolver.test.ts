@@ -221,7 +221,13 @@ describe("SQLite resolver: projects", () => {
       "src/server/infrastructure/sqlite/migrations.ts",
       // S2-1: step 56 rebuilds knowledge_history with its foreign key to the table, copying rows; it never writes a project.
       "src/server/infrastructure/sqlite/operator-principal-migration.ts",
+      // D3-3a: creates a project with one plain INSERT of a new ID (refused when any project, registration or remote identity holds it)
+      // and reads ids, count and status for its refusals; it never deletes, replaces or renames a project.
+      "src/server/infrastructure/sqlite/project-creation-queries.ts",
       "src/server/infrastructure/sqlite/project-directory-queries.ts",
+      // D3-3a: reads the destination project's status (`SELECT status`) before a move; it writes only registrations, the mapping clock,
+      // runtime links and audit events, and detach goes through the store's existing registration removal.
+      "src/server/infrastructure/sqlite/registration-transition-queries.ts",
       // D3-1b: reads a project's status (`SELECT status`) for the stored facts of a project-scoped role change; it writes only account_grants and audit events.
       "src/server/infrastructure/sqlite/role-administration-queries.ts",
       "src/server/infrastructure/sqlite/schema-inspection.ts",
