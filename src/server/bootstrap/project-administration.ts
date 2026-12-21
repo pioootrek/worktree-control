@@ -1,12 +1,9 @@
 import type { DashboardChangeKind, DashboardResponse, ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
 import type { DatabaseAdmission } from "../database-admission";
-import { parseAddProject } from "../http-server";
 
 export interface ProjectAdministrationService {
   dashboard(): Promise<DashboardResponse>;
-  addProject(input: ReturnType<typeof parseAddProject>): Promise<ProjectView>;
-  removeProject(projectId: string): Promise<ProjectView>;
   configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView>;
   rebuildWebExport(projectId: string): Promise<WebExportStatus>;
 }
@@ -18,12 +15,17 @@ export interface ProjectAdministrationDependencies {
   maintenance(): boolean;
 }
 
-export type ProjectAdminAction = "dashboard" | "add" | "remove" | "configure-godot-web" | "rebuild-web-export";
+export type ProjectAdminAction = "dashboard" | "configure-godot-web" | "rebuild-web-export";
 
 /**
- * Project registration over the owner-only admin socket. Operating-system permissions are the
+ * Project administration over the owner-only admin socket. Operating-system permissions are the
  * credential, as for offline CLI access with the controller lock, so a running controller in an
  * account mode stays manageable from the CLI. Validation and change events match the HTTP routes.
+ *
+ * The overview serves the local `doctor` report until D3-8; the Godot Web configuration and
+ * rebuild stay until their families move. `add` and `remove` were retired with no alias (D3-3b),
+ * replaced by `project.create`, `registration.attach` and `registration.detach`: either spelling
+ * is an unknown action here, refused before any service call or change event.
  */
 export function projectAdminHandler(dependencies: ProjectAdministrationDependencies) {
   const { service, admission, publish, maintenance } = dependencies;
@@ -33,16 +35,6 @@ export function projectAdminHandler(dependencies: ProjectAdministrationDependenc
     switch (request.action) {
       case "dashboard":
         return projectOverview(await service.dashboard());
-      case "add": {
-        const project = await service.addProject(parseAddProject(request.input));
-        publish({ kinds: ["topology", "metadata"], projectIds: [project.id] });
-        return { project: projectSummary(project) };
-      }
-      case "remove": {
-        const project = await service.removeProject(request.projectId);
-        publish({ kinds: ["topology"] });
-        return { project: projectSummary(project) };
-      }
       case "configure-godot-web": {
         const project = await service.configureGodotWeb(request.projectId, request.config);
         publish({ kinds: ["topology", "metadata"], projectIds: [request.projectId] });
@@ -133,8 +125,7 @@ function projectOverview(dashboard: DashboardResponse): { projects: ProjectOverv
 
 type ProjectAdminRequest =
   | { action: "dashboard" }
-  | { action: "add"; input: unknown }
-  | { action: "remove" | "rebuild-web-export"; projectId: string }
+  | { action: "rebuild-web-export"; projectId: string }
   | { action: "configure-godot-web"; projectId: string; config: unknown };
 
 function parseRequest(body: unknown): ProjectAdminRequest {
@@ -147,10 +138,6 @@ function parseRequest(body: unknown): ProjectAdminRequest {
     case "dashboard":
       if (keys !== "action,command") throw invalid();
       return { action: "dashboard" };
-    case "add":
-      if (keys !== "action,command,input") throw invalid();
-      return { action: "add", input: record.input };
-    case "remove":
     case "rebuild-web-export":
       if (keys !== "action,command,projectId") throw invalid();
       return { action: record.action, projectId: projectId(record.projectId, invalid) };

@@ -2,13 +2,11 @@ import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "
 import type { DevVaultOperations } from "./modules/dev-vault";
 import { devVaultFailure, executeDevVault } from "./transports/dev-vault";
 import { testPresetTimeoutSchema } from "./modules/verification";
-import { parseGodotWebConfig } from "@/shared/contracts/godot-web";
 import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { BackupError, type BackupOperations, type RestoreOperations, type UserSchedules } from "./modules/backups";
-import { KnowledgeError, knowledgeFailure } from "./modules/knowledge";
 import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
@@ -17,7 +15,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
-import type { DashboardLiveResponse, DashboardResponse, DashboardSection, LaunchPreset, McpStatus, ProjectSnapshot, TestEnvironmentMode, TestEnvironmentProfile } from "@/shared/contracts";
+import type { DashboardLiveResponse, DashboardResponse, DashboardSection, McpStatus, ProjectSnapshot, TestEnvironmentMode, TestEnvironmentProfile } from "@/shared/contracts";
 import { ControlService } from "./control-service";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
@@ -25,7 +23,7 @@ import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
-import { identityAdministration, IdentityError, type AuthenticatedPrincipal, type ControllerAuthentication, type IdentityService } from "./modules/identity";
+import { IdentityError, type AuthenticatedPrincipal, type ControllerAuthentication, type IdentityService } from "./modules/identity";
 
 const JSON_LIMIT = 64 * 1024;
 const MIME_TYPES: Record<string, string> = {
@@ -60,22 +58,6 @@ function optionalString(record: JsonRecord, key: string, max: number): string | 
   if (value === undefined) return undefined;
   if (typeof value !== "string" || value.length > max) throw new Error(`Nieprawidłowe pole ${key}.`);
   return value;
-}
-
-export function parseAddProject(value: unknown) {
-  const record = strictRecord(value, ["name", "repositoryPath", "port", "launchPreset", "godotWeb"]);
-  const port = record.port;
-  if (typeof port !== "number" || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Nieprawidłowe pole port.");
-  const launchPreset = record.launchPreset ?? "auto";
-  if (launchPreset !== "auto" && launchPreset !== "node" && launchPreset !== "django" && launchPreset !== "none" && launchPreset !== "godot-web") throw new Error("Nieprawidłowy preset uruchomienia.");
-  if (record.godotWeb !== undefined && launchPreset !== "godot-web") throw new Error("Godot Web configuration requires the godot-web preset.");
-  return {
-    name: requiredString(record, "name", 80),
-    repositoryPath: requiredString(record, "repositoryPath", 4096),
-    port,
-    launchPreset: launchPreset as LaunchPreset,
-    ...(record.godotWeb !== undefined ? { godotWeb: parseGodotWebConfig(record.godotWeb) } : {}),
-  };
 }
 
 function parseOperation(value: unknown): {
@@ -312,16 +294,29 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
 }
 
 /**
- * Retired with no alias or fallback (D3-1e): `GET /api/identity` (row 11.1, replaced by
- * `session.describe`) and the cookie route `POST /api/runtime/read` (rows 1.1, 1.2 and 1.4,
- * replaced by the project family). The pathname is derived exactly as the legacy router derives
- * it, so every spelling that once reached a handler is refused.
+ * Retired with no alias or fallback, for every method and credential:
+ *
+ * - D3-1e: `GET /api/identity` (row 11.1, replaced by `session.describe`) and the cookie route
+ *   `POST /api/runtime/read` (rows 1.1, 1.2 and 1.4, replaced by the project family).
+ * - D3-3b: `POST /api/projects` (replaced by `project.create` with a registration),
+ *   `/api/identity/admin`, whose last action `create-knowledge-project` is `project.create`
+ *   without one, and the legacy Knowledge envelope `/api/knowledge`, whose last cases
+ *   `archive_project`, `restore_project` and `link_runtime` are `project.archive`,
+ *   `project.restore`, `registration.attach` and `registration.move`.
+ *
+ * The pathname is derived exactly as the legacy router derives it, so every spelling that once
+ * reached a handler is refused. The match is exact: `/api/projects/<id>/...` subpaths and
+ * `GET /api/directories` stay on the legacy router.
  */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read"]);
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
+/** D3-3b: `DELETE /api/projects/<id>`, replaced by `registration.detach`. One segment only, as the legacy route matched it. */
+const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+$/;
 
 function retiredApiPath(request: IncomingMessage): boolean {
-  try { return RETIRED_API_PATHS.has(new URL(request.url ?? "/", "http://retired.invalid").pathname); }
+  let pathname: string;
+  try { pathname = new URL(request.url ?? "/", "http://retired.invalid").pathname; }
   catch { return false; }
+  return RETIRED_API_PATHS.has(pathname) || RETIRED_PROJECT_PATH.test(pathname);
 }
 
 export interface ControllerServer {
@@ -496,69 +491,10 @@ export function createControllerServer(options: {
           } catch (error) { if (databaseAdmissionFailure(error)) throw error; const failure = devVaultFailure(error); json(response, failure.status, failure.body); }
           return;
         }
-        if (url.pathname === "/api/knowledge") {
-          if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { code: "origin_forbidden", error: "Request origin rejected." });
-            return;
-          }
-          if (request.method !== "POST") {
-            response.setHeader("Allow", "POST");
-            json(response, 405, { code: "method_not_allowed", error: "Use POST." });
-            return;
-          }
-          const actor = authenticateActor(request);
-          if (!actor) {
-            json(response, 401, { code: "invalid_credential", error: "An active knowledge credential is required." });
-            return;
-          }
-          try {
-            let input: unknown;
-            // The ordinary 64 KiB body: attachments moved to `/api/operations` (D3-2c).
-            try { input = await readJson(request); }
-            catch (error) {
-              if (databaseAdmissionFailure(error)) throw error;
-              throw new KnowledgeError(error instanceof Error && error.message === "Żądanie jest zbyt duże." ? "limit_exceeded" : "invalid_request", "Invalid knowledge JSON request.");
-            }
-            json(response, 200, options.service.executeKnowledge(input, actor));
-          } catch (error) {
-            if (databaseAdmissionFailure(error)) throw error;
-            const failure = knowledgeFailure(error);
-            json(response, failure.status, failure.body);
-          }
-          return;
-        }
-        // `/api/identity/bootstrap` was removed with owner sessions (D3-1a);
-        // it is an unknown endpoint behind runtime authentication below.
-        // The admin route keeps one action, `create-knowledge-project`; every
-        // retired action, the token and runtime credential ones of D3-1c
-        // included, is refused as unknown after authentication and before any
-        // service call.
-        if (url.pathname === "/api/identity/admin") {
-          if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-            return;
-          }
-          const actor = authenticateActor(request);
-          if (!actor || !options.identity) {
-            json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
-            return;
-          }
-          if (request.method !== "POST") {
-            response.setHeader("Allow", "POST");
-            json(response, 405, { error: "Method not allowed." });
-            return;
-          }
-          try {
-            json(response, 200, identityAdministration(options.identity, actor, await readJson(request)));
-          } catch (error) {
-            if (error instanceof IdentityError && error.code === "owner_authentication_required") {
-              json(response, 403, { error: localizeServerMessage(error.message, locale) });
-              return;
-            }
-            throw error;
-          }
-          return;
-        }
+        // `/api/knowledge` and `/api/identity/admin` were retired (D3-3b) and
+        // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
+        // never reach this router, the last is an unknown endpoint behind
+        // runtime authentication below.
         if (url.pathname === "/api/mcp/diagnostics") {
           if (!hasValidOrigin(request, options.publicOrigin)) {
             json(response, 403, { code: "origin_forbidden", error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
@@ -670,12 +606,6 @@ export function createControllerServer(options: {
           } : undefined);
           return;
         }
-        if (request.method === "POST" && url.pathname === "/api/projects") {
-          const project = await options.service.addProject(parseAddProject(await readJson(request)));
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [project.id] });
-          json(response, 201, { project });
-          return;
-        }
         const metadataRefreshMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/metadata\/refresh$/);
         if (request.method === "POST" && metadataRefreshMatch) {
           strictRecord(await readJson(request), []);
@@ -683,13 +613,6 @@ export function createControllerServer(options: {
           const snapshot = await options.service.refreshProjectMetadata(projectId);
           options.events.publish({ kinds: ["metadata", "storage"], projectIds: [projectId] });
           json(response, 200, { snapshot: localizedProjectSnapshot(snapshot, locale) });
-          return;
-        }
-        const projectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
-        if (request.method === "DELETE" && projectMatch) {
-          const project = await options.service.removeProject(decodeURIComponent(projectMatch[1]));
-          options.events.publish({ kinds: ["topology"] });
-          json(response, 200, { project });
           return;
         }
         if (request.method === "POST" && url.pathname === "/api/settings/capacity") {
