@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
-import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledge";
+import { KnowledgeService } from "./modules/knowledge";
 import { AgentTokenVerifier } from "./modules/operations";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
@@ -75,8 +75,8 @@ async function setup(mode: "token" | "open" = "token") {
 
   const events = new EventStream();
   cleanups.push(() => events.close());
-  const attachments = new KnowledgeAttachmentService(store, identity, join(directory, "attachments"));
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge, attachments);
+  // D3-2c: no attachment service; the legacy route serves the three project lifecycle writes only.
+  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
   const git = { list: vi.fn(async () => []) };
   const service = new ControlService(store, git as never, new ProcessManager(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, knowledge);
   const web = createControllerServer({
@@ -114,6 +114,14 @@ async function setup(mode: "token" | "open" = "token") {
   /** The legacy route's remaining writes are project lifecycle ones; each takes the current revision. */
   const lifecycle = (idempotencyKey: string) =>
     ({ projectId: project.id, expectedRevision: store.getKnowledgeProject(project.id)!.revision, idempotencyKey });
+  /**
+   * The non-mutating probe of those writes: the current revision plus seven
+   * under a fresh key. A caller who is authorized reaches the revision check
+   * (`revision_conflict`, rolled back, nothing written); every other caller is
+   * refused before it.
+   */
+  let probes = 0;
+  const stale = () => ({ projectId: project.id, expectedRevision: store.getKnowledgeProject(project.id)!.revision + 7, idempotencyKey: `stale-${++probes}` });
   /** History of the project lifecycle writes only, not of the setup's project creation. */
   const lifecycleHistory = () => {
     const database = unmanagedFixtureDatabase(databasePath, { readonly: true });
@@ -121,11 +129,18 @@ async function setup(mode: "token" | "open" = "token") {
       return database.prepare("SELECT operation, principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'project' AND operation IN ('archived', 'updated') ORDER BY id").all();
     } finally { database.close(); }
   };
-  return { store, service, web, databasePath, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, mcpClient, mcp, events, cli, lifecycle, lifecycleHistory };
+  return { store, service, web, databasePath, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, mcpClient, mcp, events, cli, lifecycle, stale, lifecycleHistory };
 }
 
-/** Thread creation, the two project reads and the 26 content operations left both legacy routes (D3-2b). */
-const RETIRED_KNOWLEDGE = ["create_thread", "project", "projects", ...knowledgeContentNames] as const;
+/**
+ * Thread creation, the two project reads and the 26 content operations
+ * (D3-2b) and the five attachment operations (D3-2c, declared here by hand)
+ * left both legacy routes.
+ */
+const RETIRED_KNOWLEDGE = ["create_thread", "project", "projects", ...knowledgeContentNames,
+  "attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"] as const;
+/** The Knowledge tools the legacy `/mcp` listener still registers until D3-3, sorted. */
+const LEGACY_KNOWLEDGE_TOOLS = ["knowledge_archive_project", "knowledge_link_runtime", "knowledge_restore_project"] as const;
 
 describe("installation token mode across transports", () => {
   it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
@@ -157,11 +172,18 @@ describe("installation token mode across transports", () => {
     expect(denied.status).toBe(403);
     expect(f.store.getKnowledgeProject(f.project.id)!.revision).toBe(revision);
     expect((await f.knowledgeCall(f.installationToken, "restore_project", f.lifecycle("installation-restore"))).status).toBe(200);
-    // Both callers still read through a remaining operation.
-    for (const token of [f.installationToken, f.agentToken]) {
-      expect(await (await f.knowledgeCall(token, "attachment_policy", { projectId: f.project.id })).json()).toMatchObject({ used: { bytes: 0, files: 0 } });
-    }
+    // The stale probe: the installation is authorized and stopped at the revision check; the reader is authenticated
+    // and refused before it. Neither writes anything.
+    const conflict = await f.knowledgeCall(f.installationToken, "archive_project", f.stale());
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ code: "revision_conflict", currentRevision: revision + 1 });
+    const refused = await f.knowledgeCall(f.agentToken, "archive_project", f.stale());
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ code: "knowledge_forbidden" });
+    expect(f.store.getKnowledgeProject(f.project.id)!.revision).toBe(revision + 1);
     // The retired operations are one authenticated refusal for this authority and the reader alike, with no effect.
+    expect(RETIRED_KNOWLEDGE).toHaveLength(34);
+    expect(Object.keys(legacyKnowledgeSchemas).map(name => `knowledge_${name}`).sort()).toEqual([...LEGACY_KNOWLEDGE_TOOLS]);
     const before = f.store.getKnowledgeProject(f.project.id);
     for (const operation of RETIRED_KNOWLEDGE) for (const token of [f.installationToken, f.agentToken]) {
       const retired = await f.knowledgeCall(token, operation, { projectId: f.project.id });
@@ -236,10 +258,10 @@ describe("installation token mode across transports", () => {
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "list_test_presets", "get_server_capacity"]));
-    // Only the remaining legacy Knowledge operations are tools here; the retired ones are unknown (D3-2b).
-    const legacyTools = Object.keys(legacyKnowledgeSchemas).map(name => `knowledge_${name}`).sort();
+    // Only the remaining legacy Knowledge operations are tools here; the retired ones are unknown (D3-2b, D3-2c).
+    const legacyTools = [...LEGACY_KNOWLEDGE_TOOLS];
     expect(tools.filter(name => name.startsWith("knowledge_")).sort()).toEqual(legacyTools);
-    for (const name of ["knowledge_create_task", "knowledge_projects", "knowledge_create_thread"]) {
+    for (const name of ["knowledge_create_task", "knowledge_projects", "knowledge_create_thread", "knowledge_attachment_policy", "knowledge_create_attachment"]) {
       expect(await client.callTool({ name, arguments: { projectId: randomUUID() } })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
     }
     await expectRetiredTools(client, randomUUID());
@@ -274,7 +296,9 @@ describe("installation token mode across transports", () => {
       accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
-    expect((await f.knowledgeCall(accountToken, "attachment_policy", { projectId: f.project.id })).status).toBe(401);
+    const refusedAccount = await f.knowledgeCall(accountToken, "archive_project", f.stale());
+    expect(refusedAccount.status).toBe(401);
+    expect(await refusedAccount.json()).toMatchObject({ code: "invalid_credential" });
     expect((await fetch(`${f.base}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ action: "create-knowledge-project", name: "Account" }),
@@ -287,8 +311,13 @@ describe("installation token mode across transports", () => {
     expect(initialize.status).toBe(401);
     // Refused before usage: the credential is untouched, still active and never marked used.
     expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
-    // Positive controls in the same token-mode controller: the synthetic agent over HTTP and MCP.
-    expect((await f.knowledgeCall(f.agentToken, "attachment_policy", { projectId: f.project.id })).status).toBe(200);
+    // Positive controls in the same token-mode controller: the synthetic agent authenticates over HTTP (its missing
+    // knowledge:write is a grant refusal, not a credential one), the installation reaches the revision check, and the
+    // agent opens an MCP session.
+    const authenticated = await f.knowledgeCall(f.agentToken, "archive_project", f.stale());
+    expect(authenticated.status).toBe(403);
+    expect(await authenticated.json()).toMatchObject({ code: "knowledge_forbidden" });
+    expect((await f.knowledgeCall(f.installationToken, "archive_project", f.stale())).status).toBe(409);
     expect((await (await f.mcpClient(f.agentToken)).listTools()).tools.length).toBeGreaterThan(0);
     // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
@@ -368,7 +397,8 @@ describe("installation token mode across transports", () => {
     const f = await setup("open");
     const archived = (await f.cli("knowledge", ["archive_project", "--json", JSON.stringify(f.lifecycle("open-cli-archive"))])).value as { id: string; status: string };
     expect(archived).toMatchObject({ id: f.project.id, status: "archived" });
-    expect(await f.cli("knowledge", ["attachment_policy", "--json", JSON.stringify({ projectId: f.project.id })])).toMatchObject({ used: { bytes: 0, files: 0 } });
+    // A second request without token variables reaches the revision check as the anonymous installation, writing nothing.
+    await expect(f.cli("knowledge", ["restore_project", "--json", JSON.stringify(f.stale())])).rejects.toThrow("revision_conflict");
     // Agents have no supported creator in this cut: the principal is established through the store.
     f.store.savePrincipal({ id: "open-agent", kind: "agent", status: "active" }, "fixture");
     expect((await f.cli("identity", ["create-knowledge-project", "--name", "Open CLI"])).project).toMatchObject({ name: "Open CLI" });
@@ -392,7 +422,8 @@ describe("installation token mode across transports", () => {
   it("keeps CLI credentials mandatory in token mode and scoped agent tokens within their grants", async () => {
     const f = await setup();
     const create = (environment: Record<string, string>, key: string) => f.cli("knowledge", ["archive_project", "--json", JSON.stringify(f.lifecycle(key))], environment);
-    const read = (environment: Record<string, string>) => f.cli("knowledge", ["attachment_policy", "--json", JSON.stringify({ projectId: f.project.id })], environment);
+    /** The stale probe through the CLI: authorized callers get revision_conflict, nothing is written. */
+    const probe = (environment: Record<string, string>) => f.cli("knowledge", ["restore_project", "--json", JSON.stringify(f.stale())], environment);
     await expect(create({}, "missing")).rejects.toThrow(/WORKTREE_CONTROL_KNOWLEDGE_TOKEN.*worktree-control MCP server.*Never ask the user/);
     const administer = ["create-knowledge-project", "--name", "Administered"];
     await expect(f.cli("identity", administer)).rejects.toThrow(OWNER_CREDENTIAL_REQUIRED);
@@ -400,13 +431,15 @@ describe("installation token mode across transports", () => {
     await expect(create({ WORKTREE_CONTROL_TOKEN: forged }, "forged")).rejects.toThrow("invalid_credential");
     await expect(f.cli("identity", administer, { WORKTREE_CONTROL_TOKEN: forged })).rejects.toThrow("A valid access token is required.");
 
-    // A read-only agent reads through the CLI but cannot write or administer identity.
+    // A read-only agent authenticates through the CLI but cannot write or administer identity: a grant refusal, not a
+    // credential one.
     const reader = { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentToken };
-    expect(await read(reader)).toMatchObject({ used: { bytes: 0, files: 0 } });
+    await expect(probe(reader)).rejects.toThrow("knowledge_forbidden");
     await expect(create(reader, "reader")).rejects.toThrow("knowledge_forbidden");
     await expect(f.cli("identity", administer, { WORKTREE_CONTROL_OWNER_TOKEN: f.agentToken })).rejects.toThrow("uprawnień instalacji");
 
     const installation = { WORKTREE_CONTROL_TOKEN: f.installationToken };
+    await expect(probe(installation)).rejects.toThrow("revision_conflict");
     expect((await f.cli("identity", administer, installation)).project).toMatchObject({ name: "Administered" });
     // The pre-rename variable is still honored (with a deprecation warning on stderr).
     expect((await f.cli("identity", administer, { WORKTREE_SWITCHER_TOKEN: f.installationToken })).project).toMatchObject({ name: "Administered" });
@@ -417,11 +450,11 @@ describe("installation token mode across transports", () => {
     for (const environment of callers) {
       await expect(f.cli("identity", retired, environment)).rejects.toThrow("Available identity commands");
     }
-    expect(await read(reader)).toMatchObject({ used: { bytes: 0, files: 0 } });
+    await expect(probe(reader)).rejects.toThrow("knowledge_forbidden");
     // Historical token mode (deferred): the agent token is revoked by the test-only writer as the current
     // installation actor, and the CLI refuses it at once.
     legacyAgentTokens(f.store, f.identity, f.authentication.authenticateInstallation(f.installationToken)!).revoke(f.agentCredential.id);
-    await expect(read(reader)).rejects.toThrow("invalid_credential");
+    await expect(probe(reader)).rejects.toThrow("invalid_credential");
     expect(f.store.getKnowledgeProject(f.project.id)).toMatchObject({ status: "active" });
     expect((await create(installation, "installation")).value).toMatchObject({ status: "archived" });
   });

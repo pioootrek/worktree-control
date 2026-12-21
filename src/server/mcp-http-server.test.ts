@@ -14,10 +14,14 @@ const controllers: McpControllerServer[] = [];
 /** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
 const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
 const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
-/** The Knowledge tools a scoped session still lists on the legacy /mcp listener (D3-2b), in registration order. */
-const LEGACY_KNOWLEDGE_TOOLS = [
-  "knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime", "knowledge_attachment_policy",
-  "knowledge_check_attachment_batch", "knowledge_attachments", "knowledge_attachment", "knowledge_create_attachment",
+/**
+ * The Knowledge tools a scoped session still lists on the legacy /mcp listener until D3-3, in registration order:
+ * the project lifecycle writes. The attachment tools moved to /mcp/operations (D3-2c).
+ */
+const LEGACY_KNOWLEDGE_TOOLS = ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime"] as const;
+/** The five attachment tools retired from this listener (D3-2c), declared here by hand. */
+const RETIRED_ATTACHMENT_TOOLS = [
+  "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment", "knowledge_create_attachment",
 ] as const;
 
 const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
@@ -138,10 +142,12 @@ describe("MCP loopback server", () => {
     await client.connect(transport);
 
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(LEGACY_KNOWLEDGE_TOOLS);
-    // Every other Knowledge operation moved to /mcp/operations (D3-2b): an unknown tool here, never a dispatch.
+    // Every other Knowledge operation moved to /mcp/operations (D3-2b, and the attachment family in D3-2c): an unknown
+    // tool here, never a dispatch.
     const kept = new Set<string>(LEGACY_KNOWLEDGE_TOOLS);
     const removedKnowledgeTools = Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`).filter(name => !kept.has(name));
-    expect(removedKnowledgeTools).toHaveLength(29);
+    expect(removedKnowledgeTools).toHaveLength(34);
+    expect(removedKnowledgeTools).toEqual(expect.arrayContaining([...RETIRED_ATTACHMENT_TOOLS]));
     for (const name of removedKnowledgeTools) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
     // get_identity and the project reads are unknown tools; the identity reader is never consulted.
     for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
