@@ -372,20 +372,20 @@ parents. Permitted callers read each project's exact worktrees (path, branch,
 head and dirty state) and nothing of the other project: installation authority
 over HTTP and MCP, the local operator through the CLI socket, and the admin
 cookie. Callers without a role get, for both existing projects, the same
-refusal as for a missing project, and no answer contains a fixture path. In the
-fresh lane nothing gives a registration a parent: only an accepted upgrade link
-does. Both registrations therefore stay parentless. Only full authority lists
-them as `projectId: null` items. Before the first admin grant, the human
-account sees no projects.
+refusal as for a missing project, and no answer contains a fixture path.
+In the fresh lane the operator creates both projects and attaches their
+repositories through the project commands. Each registration has a parent
+from creation. Before the first admin grant, the human account sees no
+projects. A registration left without a parent by an upgrade appears as
+a separate `projectId: null` item to callers with full authority only.
 
 To give an account read access to a single project, [grant the project
 role](#manage-roles-integration-branch) `reader`. Check the result using that
 account's session or agent token. The private unix socket always acts as
 the local operator and can read all projects. The installed package test
 grants an agent `reader` and checks over the API and MCP that it sees just
-that project. The upgraded installation shows the linked worktrees. On a
-fresh installation the project has no registrations. In both cases the
-neighbouring project gives the same response as a missing project.
+that project and its worktrees. In both lanes the neighbouring project
+gives the same response as a missing project.
 
 Over MCP, `tools/list` includes `project_list`, `project_status` and
 `project_worktrees`. Call a project tool with the same
