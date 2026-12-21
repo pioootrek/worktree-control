@@ -99,12 +99,12 @@ export function ProjectManagementDialog({
 }: ProjectManagementDialogProps) {
   const { t } = useI18n();
   /** The dialog session whose request is pending, if any; only that session releases it. */
-  const hold = useRef<object | null>(null);
+  const holdRef = useRef<object | null>(null);
   const change = (next: boolean) => {
-    if (!next && hold.current !== null) return;
+    if (!next && holdRef.current !== null) return;
     onOpenChange(next);
   };
-  const holdWhilePending = (event: Event) => { if (hold.current !== null) event.preventDefault(); };
+  const holdWhilePending = (event: Event) => { if (holdRef.current !== null) event.preventDefault(); };
   return (
     <Dialog open={open} onOpenChange={change}>
       <DialogContent
@@ -130,7 +130,7 @@ export function ProjectManagementDialog({
             coordination={coordination}
             onSessionLost={onSessionLost}
             onChanged={onChanged}
-            hold={hold}
+            holdRef={holdRef}
             initial={initialView(initialAction, initialProjectId, initialRegistrationId)}
           />
         )}
@@ -154,12 +154,12 @@ function focusKey(view: View, ready: boolean): string {
   return parts.join(" ");
 }
 
-function ManagementSession({ credential, coordination, onSessionLost, onChanged, hold, initial }: {
+function ManagementSession({ credential, coordination, onSessionLost, onChanged, holdRef, initial }: {
   credential: ProjectReadCredential;
   coordination: TabCoordination;
   onSessionLost: () => void;
   onChanged: () => void;
-  hold: RefObject<object | null>;
+  holdRef: RefObject<object | null>;
   initial: View;
 }) {
   const { t } = useI18n();
@@ -168,7 +168,7 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState(false);
   const [keys] = useState(() => new IntentKeys());
-  /** This session's identity in `hold`. */
+  /** This session's identity in `holdRef`. */
   const [holder] = useState<object>(() => ({}));
   const current = useRef<View>(initial);
   const mounted = useRef(false);
@@ -216,9 +216,9 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
     return () => {
       mounted.current = false;
       // Only this session's own hold: a session that replaced it may hold one already.
-      if (hold.current === holder) hold.current = null;
+      if (holdRef.current === holder) holdRef.current = null;
     };
-  }, [hold, holder]);
+  }, [holdRef, holder]);
 
   useEffect(() => {
     void readAndApply(detailTarget(initial), "all", load);
@@ -253,8 +253,8 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
 
   const submit = async <N extends ProjectMutationId>(operation: N, input: object,
     done: (result: ProjectMutationResults[N]) => { view: View; notice: Notice }) => {
-    if (hold.current !== null) return;
-    hold.current = holder;
+    if (holdRef.current !== null) return;
+    holdRef.current = holder;
     setPending(true);
     setNotice(null);
     const key = keys.keyFor(operation, input);
@@ -280,7 +280,7 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       if (failure.refresh) await readAndApply(detailTarget(current.current), "all", refresh);
     } finally {
       // A late answer of a replaced session leaves the live session's hold alone.
-      if (hold.current === holder) hold.current = null;
+      if (holdRef.current === holder) holdRef.current = null;
       if (mounted.current) setPending(false);
     }
   };
