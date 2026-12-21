@@ -557,6 +557,70 @@ describe("registration.move and registration.detach", () => {
     await ports.prepare(detach, undefined);
     expect(ports.execute(detach, scope(fake).scope)).toEqual({ registrationId: "registration-a", projectId: "project-a", detached: true });
   });
+
+  it.each([
+    ["registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 }],
+    ["registration.move", moveInput],
+  ] as const)("%s refuses a stored row the store cannot map before the commit point, without its detail", async (operation, input) => {
+    const fake = fakeStore();
+    // As `mapProject` on a malformed stored configuration.
+    fake.raw.getProject.mockImplementation(() => { throw new SyntaxError(`Unexpected token in JSON of ${HIDDEN}`); });
+    const { ports, holds } = build(fake);
+    const mutation = request(operation, input);
+    const lease = await ports.prepare(mutation, undefined);
+    const { scope: phase, commit } = scope(fake);
+    const failure = (() => { try { ports.execute(mutation, phase); return null; } catch (error) { return error; } })();
+    expect(failure).toEqual(refusal("internal", "invalid_stored_registration"));
+    expect(String((failure as Error).message)).not.toContain(HIDDEN);
+    expect((failure as Error).cause).toBeUndefined();
+    // Read after the transition preflight, before the commit point; no write.
+    expect(fake.events).toEqual(["preflight"]);
+    expect(fake.raw.getProject).toHaveBeenCalledWith("registration-a");
+    expect(commit).not.toHaveBeenCalled();
+    expect(fake.transitions.detach).not.toHaveBeenCalled();
+    expect(fake.transitions.move).not.toHaveBeenCalled();
+    lease.release();
+    expect(holds[0]!.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the transition refusal ahead of an unreadable stored row on detach", async () => {
+    const fake = fakeStore();
+    fake.transitions.preflight.mockImplementation(() => "vault_present");
+    fake.raw.getProject.mockImplementation(() => { throw new SyntaxError(HIDDEN); });
+    const { ports } = build(fake);
+    const detach = request("registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 });
+    await ports.prepare(detach, undefined);
+    const { scope: phase, commit } = scope(fake);
+    expect(() => ports.execute(detach, phase)).toThrow(refusal("conflict", "vault_present"));
+    expect(fake.raw.getProject).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses a detach whose stored row is gone before the commit point as not found", async () => {
+    const fake = fakeStore();
+    fake.raw.getProject.mockImplementation(() => null);
+    const { ports } = build(fake);
+    const detach = request("registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 });
+    await ports.prepare(detach, undefined);
+    const { scope: phase, commit } = scope(fake);
+    expect(() => ports.execute(detach, phase)).toThrow(refusal("not_found", "resource_not_found"));
+    expect(commit).not.toHaveBeenCalled();
+    expect(fake.transitions.detach).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an over-long name", "x".repeat(STORED_REGISTRATION_NAME_MAX_LENGTH + 1)],
+    ["an empty name", ""],
+    ["a name that is not text", 42],
+  ])("detaches a registration with %s: its result carries no name", async (_name, name) => {
+    const fake = fakeStore();
+    fake.registrations.get("registration-a")!.name = name;
+    const { ports } = build(fake);
+    const detach = request("registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 });
+    await ports.prepare(detach, undefined);
+    expect(ports.execute(detach, scope(fake).scope)).toEqual({ registrationId: "registration-a", projectId: "project-a", detached: true });
+    expect(fake.events).toEqual(["preflight", "commit", "detach"]);
+  });
 });
 
 describe("project.archive and project.restore", () => {

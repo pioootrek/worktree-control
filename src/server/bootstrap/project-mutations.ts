@@ -53,6 +53,9 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
  * 2. `execute`, synchronous, in the admitted phase: every check, the DTO
  *    read and the store preflight before `scope.commit()`, which is called
  *    exactly once, then one store write. Only the shared typed DTOs leave it.
+ *    Move and detach read the registration row as the store maps it after
+ *    the transition preflight, so the removal behind a detach cannot fail on
+ *    an unreadable row past the commit point.
  * 3. `changed`, after a successful fresh finalize only: one call of the
  *    `changed` option per affected parent (both on a move; `null` for a
  *    parentless registration). Total: a throw or a rejection stays here.
@@ -74,7 +77,8 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
  * | archive, restore: another revision | `conflict` / `revision_conflict` |
  * | archive of an archived, restore of an active project | `conflict` / `project_already_archived`, `project_already_active` |
  * | archive, restore at the largest safe revision | `conflict` / `revision_exhausted` |
- * | a stored registration name too long for a result | `payload_too_large` / `result_too_large` |
+ * | move: a stored registration name too long for a result | `payload_too_large` / `result_too_large` |
+ * | move, detach: a stored registration row the store cannot map (its JSON configuration), an unreadable parent, name or port | `internal` / `invalid_stored_registration` |
  *
  * Construction touches no store method. Throws `TypeError` when
  * `acquireRegistration` or `changed` is not a function.
@@ -415,13 +419,31 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
     return { registration };
   };
 
-  /** The registration's current parent, name and port, read before the commit point for the result. */
-  const current = (registrationId: string) => {
+  /**
+   * The registration row as `getProject` maps it, stored JSON configuration
+   * included, read before the commit point. The detach writer's removal reads
+   * the row the same way after it, so a row that does not map is refused
+   * here, with nothing written, rather than after the commit point. Fixed and
+   * detail-free: the parser's message never leaves.
+   */
+  const storedRow = (registrationId: string): object => {
+    let row: unknown;
+    try { row = store.getProject(registrationId); } catch { throw internal("invalid_stored_registration"); }
+    if (typeof row !== "object" || row === null) throw notFound();
+    return row;
+  };
+
+  /** The registration's current parent, read before the commit point. */
+  const currentParent = (registrationId: string): string | null => {
     const mapping = store.projectDirectoryReader().registration(registrationId);
     if (!mapping) throw notFound();
-    const parent = storedParent(own(mapping, "projectId"));
-    const row = store.getProject(registrationId);
-    if (!row) throw notFound();
+    return storedParent(own(mapping, "projectId"));
+  };
+
+  /** The registration's current parent, name and port, read before the commit point for the result. */
+  const current = (registrationId: string) => {
+    const parent = currentParent(registrationId);
+    const row = storedRow(registrationId);
     return { parent, name: storedRegistrationName(own(row, "name")), port: storedPort(own(row, "port")) };
   };
 
@@ -442,9 +464,9 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
     if (slot.value.registrationId !== input.registrationId) throw internal("preparation_missing");
     const writer = store.registrationTransitionWriter();
     transitionRefusal(writer.preflight(input.registrationId, input.expectedMappingVersion, null, now));
-    const mapping = store.projectDirectoryReader().registration(input.registrationId);
-    if (!mapping) throw notFound();
-    const parent = storedParent(own(mapping, "projectId"));
+    const parent = currentParent(input.registrationId);
+    // The removal's own read of the row, done first. No name is checked: a detach result carries none.
+    storedRow(input.registrationId);
     scope.commit();
     writer.detach(input.registrationId, input.expectedMappingVersion, author.principalId, now);
     return { registrationId: input.registrationId, projectId: parent, detached: true };
