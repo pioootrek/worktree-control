@@ -400,9 +400,18 @@ export function writeOperationsResponse(response: ServerResponse, status: number
 }
 const failure = (category: ConstructorParameters<typeof OperationError>[0], reason: string) => publicError(new OperationError(category, reason));
 
-/** A total deadline wins; cancellation only replaces the reader's explicit abort. */
+/**
+ * The body reader's own deadline (`readBoundedBody`'s 408 `request_timeout`), exactly that status and code.
+ * API, unix and MCP start every body read after the request timer, within the original, unextended budget
+ * (a wait extends only after its body was read) and with the same `deadlineMs`, so its expiry is the request's
+ * total deadline. It may run first: the request timer re-measures on its monotonic clock and can re-arm for
+ * a remainder while the reader's timer of the same duration already refused.
+ */
+const bodyReadTimedOut = (error: unknown) => error instanceof BoundaryError && error.status === 408 && error.code === "request_timeout";
+
+/** A total deadline wins, whichever of its two timers ran first; cancellation only replaces the reader's explicit abort. */
 export function operationsRequestFailure(error: unknown, signal: AbortSignal, timedOut: boolean): PublicOperationError {
-  if (timedOut) return publicError(new OperationError("unavailable", "request_timed_out", { retry: "retry" }));
+  if (timedOut || bodyReadTimedOut(error)) return publicError(new OperationError("unavailable", "request_timed_out", { retry: "retry" }));
   if (signal.aborted && error instanceof BodyReadAbortedError) {
     return publicError(new OperationError("unavailable", "request_cancelled", { retry: "retry" }));
   }
