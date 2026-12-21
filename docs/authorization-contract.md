@@ -3217,8 +3217,11 @@ replay and every stream error item. `run` never rejects.
 ## Contract extensions of slice 4
 
 These implement the planned deltas of `29cf8fa5` and the two additions of the
-same reply (`intent_origin`; coordination sessions are not part of this). One query is
-mounted, `project.worktrees` ([Project reads](#project-reads-d2a)); mutations and streams remain unmounted.
+same reply (`intent_origin`; coordination sessions are not part of this).
+The mounted query is `project.worktrees` ([Project reads](#project-reads-d2a)).
+The [project writes](#project-and-registration-writes-d3-3) use the
+preparation and delivery rules above. The first stream, `project.wait`,
+belongs to D3-3c.
 
 ### Queries
 
@@ -3561,6 +3564,11 @@ module has no imports. The project reads client supplies the wire requests.
 
 Separate guards limit where the application can mount the runtime.
 
+- Only the operations runtime composition can wire the project mutation
+  ports and build the six definitions. The CLI and dashboard share the
+  [result decoder](../src/shared/contracts/project-mutation-results.ts).
+  They check both the allowed fields and whether the answer matches the
+  submitted command. A malformed success leaves the outcome uncertain.
 - Only `src/server/mcp-http-server.ts` may import the MCP request adapter
   in production. It owns the mount, shared Origin policy and shutdown drain.
   The adapter receives the built runtime.
