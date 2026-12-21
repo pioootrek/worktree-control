@@ -69,7 +69,13 @@ async function run(number) {
     controller = launch(['--import', join(root, 'scripts/mcp-resource-probe.mjs'), cli, 'start', '--service-mode', '--host', '127.0.0.1', '--port', String(p), '--mcp-port', String(m), '--no-open', '--web-root', join(root, 'out'), '--browse-root', base], env);
     await wait(async () => { try { await diag(); return true; } catch { return false; } }, 'isolated admin listener');
     const req = async (path, body) => { const r = await fetch(`http://127.0.0.1:${p}${path}`, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'x-worktree-control-token': token, Origin: `http://127.0.0.1:${p}` }, ...(body ? { body: JSON.stringify(body) } : {}) }); assert(r.ok); return r.json(); };
-    const projectId = (await req('/api/projects', { repositoryPath: repo, name: 'owned fixture', port: app, launchPreset: 'node' })).project.id;
+    // D3-3b retired POST /api/projects: the operator's `projects create` (project.create with a registration) reaches the
+    // controller through its private socket. The legacy /mcp runtime tools below take the registration ID as their
+    // projectId, never the ID of the project it was created with.
+    const created = JSON.parse((await exec(process.execPath, [cli, 'projects', 'create', '--name', 'owned fixture', '--repository', repo, '--port', String(app), '--preset', 'node'], { env })).stdout);
+    assert(created.registration?.projectId === created.project?.projectId && created.registration.port === app
+      && created.registration.registrationId !== created.project.projectId, 'projects create did not answer the fixture registration.');
+    const projectId = created.registration.registrationId;
     await delay(3000); await point('baseline');
     for (let i = 0; i < 3; i++) {
       const { c, t } = await direct(); await c.listTools(); await point(`connect-${i + 1}`);

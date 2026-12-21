@@ -329,7 +329,7 @@ curl --fail-with-body "$WTC_API/api/operations/project.worktrees" \
 pagination; pass `nextCursor` back as `cursor` for the next page (`limit` 1 to 100,
 default 50). Each item has `projectId`, `name`, `status` (`active` or `archived`),
 up to 16 `registrations` sorted by ID and `registrationsTruncated`. A registration
-lists `registrationId`, `name`, `port`, `phase`, `worktreePath` and `claim`
+lists `registrationId`, `mappingVersion`, `name`, `port`, `phase`, `worktreePath` and `claim`
 (`none` or `other`; see [limits](authorization-contract.md#project-reads-d2a)).
 A registration without a project appears only to full authority, as an item with
 `projectId: null`.
@@ -340,7 +340,12 @@ write Knowledge there (`writable`), and per registration `selectedWorktreePath`,
 with `config:read` on the project. `claimHolder` appears only with `claims:manage`
 and an active claim, and names only the holder (`kind`, `accountId`), never the
 claim's reason or times. `{"compact":true}` returns the list's registration
-entries instead. `project.worktrees` discovers Git worktrees on every call. For
+entries instead. When `registrationsTruncated` is true, call `project.status`
+with the same project ID and the last registration ID in `afterRegistrationId`.
+Repeat until the flag is false. Use `--after-registration-id` in the CLI.
+Each page reflects the current assignments and permissions.
+
+`project.worktrees` discovers Git worktrees on every call. For
 each registration it returns `discovery` (`complete`, `partial` when Git could
 not read a tree's status within 6 s of the call's start, or `unavailable`) and
 up to 64 worktrees in total with
@@ -367,20 +372,20 @@ parents. Permitted callers read each project's exact worktrees (path, branch,
 head and dirty state) and nothing of the other project: installation authority
 over HTTP and MCP, the local operator through the CLI socket, and the admin
 cookie. Callers without a role get, for both existing projects, the same
-refusal as for a missing project, and no answer contains a fixture path. In the
-fresh lane nothing gives a registration a parent: only an accepted upgrade link
-does. Both registrations therefore stay parentless. Only full authority lists
-them as `projectId: null` items. Before the first admin grant, the human
-account sees no projects.
+refusal as for a missing project, and no answer contains a fixture path.
+In the fresh lane the operator creates both projects and attaches their
+repositories through the project commands. Each registration has a parent
+from creation. Before the first admin grant, the human account sees no
+projects. A registration left without a parent by an upgrade appears as
+a separate `projectId: null` item to callers with full authority only.
 
 To give an account read access to a single project, [grant the project
 role](#manage-roles-integration-branch) `reader`. Check the result using that
 account's session or agent token. The private unix socket always acts as
 the local operator and can read all projects. The installed package test
 grants an agent `reader` and checks over the API and MCP that it sees just
-that project. The upgraded installation shows the linked worktrees. On a
-fresh installation the project has no registrations. In both cases the
-neighbouring project gives the same response as a missing project.
+that project and its worktrees. In both lanes the neighbouring project
+gives the same response as a missing project.
 
 Over MCP, `tools/list` includes `project_list`, `project_status` and
 `project_worktrees`. Call a project tool with the same
@@ -410,6 +415,85 @@ worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp
 worktree-control projects status example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects worktrees example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 ```
+
+### Manage projects and registrations (integration branch)
+
+A project holds Knowledge and roles. A registration connects one repository
+on this machine to a project. Use the project ID to grant access, archive
+or restore. Use the registration ID to move or detach that repository.
+
+In the installation dashboard, open **System → Manage projects**.
+In an account session, open **Projects → Manage projects**. Select a
+project to add a repository or change its status. To move a repository,
+choose **Move** beside its registration and check both project names.
+For a registration without a parent, choose **Assign to a project**.
+If the mapping changes while the dialog is open, review the new owner
+before choosing **Use the current state**. You still have to confirm
+the change. If the result is uncertain, check the refreshed list before
+trying again. Within the same dialog session, retrying the same change
+reuses its key while the outcome remains uncertain, even if an intervening
+attempt reports that the operation is still in progress or the controller
+is busy. Closing the dialog discards the key for that attempt.
+
+The local operator can create a project with or without a repository.
+For example, in a disposable installation with a Git repository at
+`/tmp/wtc-example/game`, the following commands create a project with
+one registration and show its IDs.
+
+```bash
+worktree-control projects create --name Game --repository /tmp/wtc-example/game --preset none --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+```
+
+Omit both `--repository` and `--preset` to create only the project.
+Use `projects attach PROJECT_ID --name NAME --repository PATH` for another
+repository. For a Godot Web registration, use `--preset godot-web` and
+optionally `--godot-web-config FILE`. The CLI accepts up to 64 KiB of
+UTF-8 JSON in this file. Without `--port`, the controller selects a port
+from 3000 through 3999. Registration does not start a development server.
+
+| Former entry point | Operation | Operator command after `worktree-control projects` |
+| --- | --- | --- |
+| `identity create-knowledge-project`, `/api/identity/admin` | `project.create` | `create --name NAME` |
+| `project add`, `POST /api/projects` | `project.create` | `create --name NAME --repository PATH` |
+| `archive_project`, `restore_project` | `project.archive`, `project.restore` | `archive PROJECT_ID --expected-revision N`, `restore PROJECT_ID --expected-revision N` |
+| `link_runtime` with a new repository | `registration.attach` | `attach PROJECT_ID --name NAME --repository PATH` |
+| `link_runtime` with an existing registration | `registration.move` | `move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N` |
+| `project remove`, `DELETE /api/projects/ID` | `registration.detach` | `detach REGISTRATION_ID --expected-mapping-version N` |
+
+Use the [operation inputs](authorization-contract.md#project-and-registration-writes-d3-3)
+on the API and on `/mcp/operations`. The MCP tool names use underscores,
+for example `registration_move`. Creating a project requires
+`projects:create`. The other actions require `project:manage`. A move
+requires it on both projects. Only full authority can act on a registration
+without a parent. The destination must be active.
+
+Before making a change, read `projects status PROJECT_ID`. Archive and
+restore use the project's `revision`. Move and detach use the registration's
+`mappingVersion`. For a parentless registration use `projects list`.
+If the version is null, the registration has no usable stamp. Do not guess
+a value. On a conflict, refresh and check which project owns the repository
+before deciding whether to repeat the action.
+
+Stop the server separately and let pending work finish before moving
+or detaching. **A move transfers access to historical Vault data, test
+history and storage samples with the registration.** A Vault blocks
+detachment. Detaching removes registration data including test runs.
+It preserves the project, grants, Knowledge and Knowledge history.
+Archive the project separately if needed.
+
+If cleanup of a remote test is still unconfirmed, the controller and
+offline CLI both refuse to move or detach its registration. If the
+local run is missing and ownership is unclear, the refusal applies to
+all registrations. A configured worker can collect a local result once
+the run has finished and its cleanup report is final. Collection happens
+on a subsequent poll or when the worker next starts. Restarting the
+controller alone cannot collect the result without that worker.
+
+For online retries supply `--idempotency-key KEY` on the first attempt
+and reuse it with exactly the same command. Offline writes cannot use
+a key. Check the current state before repeating an unkeyed command
+whose answer was lost.
 
 ### Project resources on MCP (integration branch)
 
@@ -481,7 +565,7 @@ again, including after Git discovery.
 
 The dashboard opens a coordination session for the tab when it first
 requests the project list. It sends the handle in `Coordination-Session`
-on the list, status, worktree and Knowledge content requests. The handle is a secret and
+on the list, status, worktree, project management and Knowledge content requests. The handle is a secret and
 works only alongside the original login or open-mode identity. Reloading
 can continue a session if the tab can establish exclusive use. A second
 tab starts its own session. The dashboard keeps the secret in tab storage
@@ -530,10 +614,10 @@ one second to read the reason. If the reply breaks off or the reason
 does not arrive in time, you must sign in again. Only a complete, valid
 `credential_in_open_mode` refusal can switch the dashboard to open mode.
 
-The installation dashboard shows only registrations returned by
-`project.list`, up to 16 per project. If the list is incomplete, the
-dashboard names the affected projects. You cannot start or stop omitted
-registrations from this view. The dashboard hides the project cards when
+The installation dashboard reads `project.list` and uses compact
+`project.status` pages for projects with more than 16 registrations.
+If a listed registration has no corresponding runtime snapshot, the
+dashboard reports the incomplete view. It hides the project cards when
 the controller refuses the list, including during temporary unavailability.
 If the connection fails before the dashboard receives an answer, it can
 keep the last successful view of the same session with a warning.
@@ -590,8 +674,9 @@ In the account dashboard, the **Projects** tab lists projects where your
 role grants `project:read`. A project can appear before anyone attaches
 a server. Open the project to see its registrations. Load worktrees when
 you need a fresh Git scan. A status refresh does not repeat the scan.
-The list can show up to 16 registrations per project and a worktree
-request can return up to 64 worktrees across those registrations.
+The panel follows the status pages to show all registrations. Git
+discovery still covers at most the first 16 registrations and returns
+up to 64 worktrees in total.
 
 The account dashboard no longer shows the old claim, runtime, configuration
 and test controls. They depended on legacy memberships that a role grant
@@ -843,12 +928,14 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 49 tools.
+On `/mcp/operations` in those modes, the installation sees 55 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 35 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 41 tools. Account
 and role administration and memory approval are unavailable to them.
+Project management tools appear in the catalogue, but the roles available
+to agents grant neither `projects:create` nor `project:manage`.
 The worker listener has no account routes.
 
 ## Enroll or recover a human account (integration branch)
@@ -1136,14 +1223,9 @@ the original author IDs on historical records.
 
 Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
 `WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
-The legacy identity CLI still selects the owner variable before
-`WORKTREE_CONTROL_TOKEN`. The remaining legacy Knowledge commands for
-attachments and project management first check
-`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. Local content commands use operator
-authority through the socket or the offline lock. In protected modes a rejected credential
-ends the request without trying another variable. In `open`, legacy identity
-commands run as the anonymous installation even if a credential is present.
-The shared operations reject credentials in that mode.
+Local project and Knowledge content commands use operator authority
+through the socket or the offline lock. Shared operations reject
+credentials in `open` mode.
 
 Update scripts when moving from the release candidate to the integration branch.
 
@@ -1155,7 +1237,7 @@ Update scripts when moving from the release candidate to the integration branch.
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
 | `identity issue-agent-token`, `revoke-token`, `issue-runtime-credential` and `rotate-runtime-credential`, including their HTTP actions | Use [agent tokens](#manage-agent-tokens-integration-branch) in `better-auth`. Replace a credential by issuing a new one. |
-| `identity create-knowledge-project` | This remaining identity command accepts installation authority in `token` and `open`. It is unavailable in `better-auth`. |
+| `identity create-knowledge-project` | Use [`projects create --name NAME`](#manage-projects-and-registrations-integration-branch). |
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
@@ -2270,14 +2352,18 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 ### Transport contract
 
 On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
-with the current project roles. The old `/api/knowledge` endpoint still
-handles project archive and restore, and runtime linking.
+with the current project roles. The old `/api/knowledge` endpoint is
+retired. Use the [project operations](#manage-projects-and-registrations-integration-branch)
+to manage projects and registrations. The usual request and credential
+checks run first. A provider cookie on the retired route gets
+`401 invalid_credential` from the browser adapter. Requests that reach
+the API router get 404. Neither response runs a Knowledge operation.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
-| Cookie `/api/knowledge` | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
+| Cookie `/api/knowledge` (release candidate only) | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
 | Cookie `/api/runtime/read` (release candidate only) | The integration branch uses [project operations](#replace-old-browser-and-cli-reads-integration-branch) with `project:read` |
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
 | Cookie `/api/runtime/tests` | `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |

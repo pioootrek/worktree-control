@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -103,6 +104,34 @@ function generationOf(url: string): string {
 
 interface WebExport { state: string; current: { id: string } | null; lastRunId: string | null; lastFailure: { code: string } | null; activeRunId: string | null; pendingRebuild: boolean }
 
+interface CreatedProject {
+  project: { projectId: string; name: string; status: string; revision: number };
+  registration: { registrationId: string; projectId: string; name: string; port: number; mappingVersion: number } | null;
+}
+
+/**
+ * One Godot Web registration with its new project, through `project.create` on `/api/operations` (D3-3b): the legacy
+ * `POST /api/projects` is retired. The fixture's installation token holds `projects:create`; the key is fresh, so the
+ * answer is a first commit. It is exactly the active project at revision 1 and its one registration, named after the
+ * project, on the requested port, under that project and with a distinct ID. The registration ID addresses the
+ * registration routes that remain: `/api/projects/:id/environment`, `godot-web` and `operation`.
+ */
+async function createGodotRegistration(fixture: ControllerFixture, name: string, repositoryPath: string, port: number, godotWeb: object): Promise<string> {
+  const created = await fixture.requestResult<CreatedProject>("/api/operations/project.create", {
+    method: "POST", headers: { "Idempotency-Key": randomUUID() },
+    body: JSON.stringify({ name, registration: { repositoryPath, port, launchPreset: "godot-web", godotWeb } }),
+  });
+  expect(created.status, JSON.stringify(created.body)).toBe(200);
+  const projectId = created.body.project?.projectId;
+  expect(created.body).toEqual({
+    project: { projectId: expect.any(String), name, status: "active", revision: 1 },
+    registration: { registrationId: expect.any(String), projectId, name, port, mappingVersion: expect.any(Number) },
+  });
+  const { registrationId } = created.body.registration!;
+  expect(registrationId).not.toBe(projectId);
+  return registrationId;
+}
+
 test("a real controller exports through the queue and the browser live-reloads complete generations", async ({ page, browser }, testInfo) => {
   test.setTimeout(150_000);
   const base = await mkdtemp(join(tmpdir(), "wtc-godot-web-e2e-"));
@@ -120,17 +149,17 @@ test("a real controller exports through the queue and the browser live-reloads c
     const port = await freePort();
     const preview = `http://localhost:${port}`;
     const config = { exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "exports/web" }, watch: { paths: ["game"], debounceMs: 200 } };
-    const { project } = await fixture.request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name: "Godot game", repositoryPath: repository, port, launchPreset: "godot-web", godotWeb: config }) });
+    const registrationId = await createGodotRegistration(fixture, "Godot game", repository, port, config);
     // Keep the test listener on loopback; the LAN-like check uses a mapped hostname instead of a real interface.
-    await fixture.request(`/api/projects/${project.id}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
-    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${project.id}/godot-web`)).webExport;
+    await fixture.request(`/api/projects/${registrationId}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
+    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${registrationId}/godot-web`)).webExport;
     const settled = (predicate: (value: WebExport) => boolean, message: string) => waitFor(async () => {
       const value = await status();
       return predicate(value) && !value.activeRunId && !value.pendingRebuild ? value : null;
     }, 60_000, () => `${message}\n${fixture!.diagnostics()}`);
     const edit = (value: string) => writeFile(join(repository, "game/version.txt"), `${value}\n`);
 
-    await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
+    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
     const first = await settled((value) => value.state === "ready" && value.current !== null, "The first export was not published.");
 
     // Every export is a finite job in the shared queue; MCP sees the same state.
@@ -138,7 +167,7 @@ test("a real controller exports through the queue and the browser live-reloads c
     try {
       const run = await mcp.call<{ presetId: string; phase: string; source: { attribution: string } }>("get_test_run", { runId: first.lastRunId });
       expect(run).toMatchObject({ presetId: "godot:web-export", phase: "passed", source: { attribution: "observed_match" } });
-      expect((await mcp.call<{ webExport: WebExport }>("get_web_export_status", { projectId: project.id })).webExport.current?.id).toBe(first.current!.id);
+      expect((await mcp.call<{ webExport: WebExport }>("get_web_export_status", { projectId: registrationId })).webExport.current?.id).toBe(first.current!.id);
     } finally { await mcp.close(); }
 
     // Headers and isolation on localhost, once the static server has observed the publication.
@@ -240,7 +269,7 @@ test("a real controller exports through the queue and the browser live-reloads c
       }
     } finally { await lan.close(); }
 
-    await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
+    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
     await settled((value) => value.state === "stopped", "The preview did not stop.");
     await expect(page.request.get(`${preview}/`, { timeout: 3_000 })).rejects.toThrow();
     testInfo.annotations.push({ type: "engine", description: usesRealEngine ? "real Godot Web export" : "synthetic export" });
@@ -284,16 +313,16 @@ test("the standard preset exporter runs a real Godot export through the queue an
     await git(repository, "commit", "--quiet", "-m", "tiny game");
     const port = await freePort();
     const config = { exporter: { kind: "preset", preset: "Web", godotExecutable }, watch: { paths: ["."], debounceMs: 200 } };
-    const { project } = await fixture.request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name: "Tiny game", repositoryPath: repository, port, launchPreset: "godot-web", godotWeb: config }) });
-    await fixture.request(`/api/projects/${project.id}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
-    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${project.id}/godot-web`)).webExport;
+    const registrationId = await createGodotRegistration(fixture, "Tiny game", repository, port, config);
+    await fixture.request(`/api/projects/${registrationId}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
+    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${registrationId}/godot-web`)).webExport;
     let last: WebExport | null = null;
     const settled = (predicate: (value: WebExport) => boolean, message: string) => waitFor(async () => {
       const value = last = await status();
       return predicate(value) && !value.activeRunId && !value.pendingRebuild ? value : null;
     }, 100_000, () => `${message}\n${JSON.stringify(last)}\n${fixture!.diagnostics()}`);
 
-    await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
+    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
     const first = await settled((current) => current.state === "ready", "The first Godot export was not published.");
     const mcp = await fixture.mcp();
     try {
@@ -315,7 +344,7 @@ test("the standard preset exporter runs a real Godot export through the queue an
     await page.screenshot({ path: testInfo.outputPath("godot-preset-export.png") });
     await settled((current) => current.state === "ready" && current.current?.id !== first.current!.id, "The second Godot export was not published.");
 
-    await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
+    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
     await settled((current) => current.state === "stopped", "The preview did not stop.");
   } finally {
     await testInfo.attach("browser-console.txt", { body: prints.slice(0, 400).join("\n"), contentType: "text/plain" }).catch(() => undefined);
@@ -343,14 +372,14 @@ test("an open tab leaves the previous worktree's build on a runtime switch while
     const port = await freePort();
     const preview = `http://localhost:${port}`;
     const config = { exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "exports/web" }, watch: { paths: ["game"], debounceMs: 200 } };
-    const { project } = await fixture.request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name: "Switched game", repositoryPath: repository, port, launchPreset: "godot-web", godotWeb: config }) });
-    await fixture.request(`/api/projects/${project.id}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
-    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${project.id}/godot-web`)).webExport;
+    const registrationId = await createGodotRegistration(fixture, "Switched game", repository, port, config);
+    await fixture.request(`/api/projects/${registrationId}/environment`, { method: "POST", body: JSON.stringify({ environment: { HOST: "127.0.0.1" } }) });
+    const status = async () => (await fixture!.request<{ webExport: WebExport }>(`/api/projects/${registrationId}/godot-web`)).webExport;
     const settled = (predicate: (value: WebExport) => boolean, message: string) => waitFor(async () => {
       const value = await status();
       return predicate(value) && !value.activeRunId && !value.pendingRebuild ? value : null;
     }, 60_000, () => `${message}\n${fixture!.diagnostics()}`);
-    const operation = (body: Record<string, string>) => fixture!.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify(body) });
+    const operation = (body: Record<string, string>) => fixture!.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify(body) });
     const served = (generation: string) => waitFor(async () => (await fetch(`http://127.0.0.1:${port}/`, { redirect: "manual" }).catch(() => null))?.headers.get("location") === `/g/${generation}/` ? true : null, 15_000, () => `The static server did not serve ${generation}.`);
     const marker = () => page.evaluate(() => (window as unknown as { pageMarker?: string }).pageMarker);
     const mark = (value: string) => page.evaluate((text) => { (window as unknown as { pageMarker?: string }).pageMarker = text; }, value);

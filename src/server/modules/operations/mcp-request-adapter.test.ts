@@ -41,9 +41,11 @@ const notification = { jsonrpc: "2.0", method: "notifications/initialized" };
 /**
  * The tools/list answer by caller, declared here (the Knowledge tools from the independent fixture, never the catalogue):
  * full authority sees every M† tool, an agent every tool but the account, token, role and approval tools (D3-2b); every caller
- * sees the five attachment tools (D3-2c).
+ * sees the five attachment tools (D3-2c) and the six project and registration mutations beside the project reads (D3-3b,
+ * none M†).
  */
-const PROJECT_TOOLS = ["project_list", "project_status", "project_worktrees"];
+const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+  "registration_attach", "registration_detach", "registration_move"];
 const FULL_MCP_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", "session_describe"];
 const AGENT_MCP_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
@@ -137,7 +139,7 @@ describe("request-scoped MCP adapter", () => {
     // M†: the account, provider account, token, role and approval tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(49); expect(AGENT_MCP_TOOLS).toHaveLength(35);
+    expect(FULL_MCP_TOOLS).toHaveLength(55); expect(AGENT_MCP_TOOLS).toHaveLength(41);
     for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });

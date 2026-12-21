@@ -5,7 +5,8 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
 import { memorySchemas } from "@/shared/contracts/knowledge-memory-schemas";
 import { isKnowledgeContentWrite, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import { KnowledgeError, KnowledgeService, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
+import * as knowledgeModule from "@/server/modules/knowledge";
+import type { KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
 import { none, NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
 import { createKnowledgeContentOperations, type KnowledgeContentPorts } from "./knowledge-content";
@@ -591,28 +592,18 @@ describe("knowledge content: reply parents of imported reply IDs", () => {
     expect(await w.call(bot, "task_state", input("task_state", { taskId: FOREIGN.task }), undefined, mounted)).toEqual(notFound("task_state"));
     expect(await w.snapshot()).toEqual(settled);
 
-    // D3-2b retired the legacy envelope of every content name, thread creation and the two project reads, and D3-2c the five
-    // attachment names: the service refuses each as invalid_request before it parses input, authorizes or touches the store,
-    // so its object map is never served again.
-    let touched = 0, authorized = 0;
-    const untouchable = new Proxy({}, { get() { touched++; throw new Error("store reached"); } });
-    const legacyService = new KnowledgeService(untouchable as never, { authorizeKnowledge: () => { authorized++; } } as never);
-    const refusal = (operation: string, raw: unknown): unknown => {
-      try { legacyService.execute({ operation, input: raw }, {} as never); } catch (error) { return error; }
-      return "answered";
-    };
-    // Sibling control: a name the legacy envelope still serves (archive_project, until D3-3) reaches its input parse and is
-    // refused there, with another message.
-    const parsed = refusal("archive_project", {});
-    expect(parsed).toBeInstanceOf(KnowledgeError);
-    expect(parsed).toMatchObject({ code: "invalid_request" });
-    for (const operation of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS) {
-      const error = refusal(operation, { projectId: A, taskId: "tk-a" });
-      expect(error, operation).toBeInstanceOf(KnowledgeError);
-      expect(error, operation).toMatchObject({ code: "invalid_request", currentRevision: undefined, details: undefined });
-      expect((error as Error).message, operation).not.toBe((parsed as Error).message);
-    }
-    expect(touched).toBe(0); expect(authorized).toBe(0);
+    // D3-2b retired the legacy envelope of every content name, thread creation and the two project reads, D3-2c the five
+    // attachment names and D3-3b the envelope itself with its last three names. No legacy Knowledge application is
+    // exported, so the legacy object map cannot be served again; the composition serves none of those names, bare or as
+    // a Knowledge operation, and the project lifecycle runs as project and registration operations.
+    expect("KnowledgeService" in knowledgeModule).toBe(false);
+    // The fixture's retired list ends with the three lifecycle names D3-3b retired.
+    const lifecycle = ["archive_project", "restore_project", "link_runtime"];
+    expect(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS).toHaveLength(37);
+    expect(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.slice(-3)).toEqual(lifecycle);
+    for (const name of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS) expect(w.c.registry.get(name), name).toBeUndefined();
+    for (const name of [...lifecycle, "project", "projects"]) expect(w.c.registry.get(`knowledge.${name}`), name).toBeUndefined();
+    for (const id of ["project.archive", "project.restore", "registration.attach", "registration.move"]) expect(w.c.registry.get(id)?.kind, id).toBe("mutation");
     expect(await w.snapshot()).toEqual(settled);
     expect(w.f.notifications).toEqual([A]);
   });

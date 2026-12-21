@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -22,6 +22,16 @@ import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
 import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
+import { projectMutationPorts, unavailableProjectMutationPorts, type ProjectMutationOptions } from "./project-mutations";
+
+export type { ProjectMutationOptions } from "./project-mutations";
+/**
+ * The project mutation options of a configured runtime (D3-3b): both runtime
+ * hooks, optional on `ProjectMutationOptions` for synthetic fixtures only,
+ * are required here.
+ */
+export type ConfiguredProjectMutationOptions = ProjectMutationOptions
+  & Required<Pick<ProjectMutationOptions, "registrationSettled" | "registrationDetached">>;
 
 type ServedListener = Exclude<ListenerKind, "offline">;
 /**
@@ -128,6 +138,18 @@ export interface OperationsRuntimeOptions {
    * `unavailable`/`provider_unavailable` before anything else.
    */
   accountProvider?: AccountProviderPort | null;
+  /**
+   * The six project and registration mutations (D3-3b): the controller's Git
+   * reader, launch command resolver, Godot Web validator, the lifecycle's
+   * non-waiting registration hold, the registration settlement and detach
+   * hooks of its service, and its change publisher. The definitions are
+   * registered in every supported mode either way. Absent (tests, offline
+   * callers that are no project client): each answers
+   * `unavailable`/`project_mutations_unavailable` before the commit point,
+   * with no Git, port, hold or store write. Throws `TypeError` at composition
+   * when a required callback is not a function.
+   */
+  projectMutations?: ConfiguredProjectMutationOptions;
 }
 
 function holds(call: () => unknown): boolean {
@@ -260,6 +282,16 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(projectReads.list);
   registry.register(projectReads.status);
   registry.register(projectReads.worktrees);
+  // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
+  // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
+  const configuredMutations = options.projectMutations;
+  if (configuredMutations !== undefined && (typeof configuredMutations?.registrationSettled !== "function"
+    || typeof configuredMutations.registrationDetached !== "function")) {
+    throw new TypeError("Configured project mutations need registrationSettled and registrationDetached.");
+  }
+  const projectMutations = createProjectMutations(configuredMutations === undefined
+    ? unavailableProjectMutationPorts(store) : projectMutationPorts(store, configuredMutations));
+  for (const operation of Object.values(projectMutations)) registry.register(operation);
   // The one Knowledge change publisher of every Knowledge write, read once here. Each operation calls it exactly once
   // after a fresh success (its finalize; a replay never gets there). Total: a throw is logged by operation ID without
   // the thrown value, and a returned promise's rejection is absorbed.

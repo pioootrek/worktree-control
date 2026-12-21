@@ -276,6 +276,33 @@ export class TestJobManager implements AdministrableTestJobs {
   }
 
   /**
+   * Whether the queue holds nothing of this registration (D3-3b). Called
+   * synchronously inside database admission, under the registration's
+   * lifecycle hold, immediately before a move or detach. Refuses a durable
+   * queued or running row (the phase index, not run history) and any run this
+   * manager still tracks for it: preparation, owned process, finalization,
+   * staged or scheduled write, or run directory. That covers a run already
+   * recorded as cancelled or failed whose cleanup or final receipt is still
+   * pending, and one whose cleanup stayed unconfirmed. A tracked run whose
+   * project cannot be read refuses every registration. Reads only; it never
+   * cancels, stops, drains or forgets anything.
+   */
+  registrationSettled(projectId: string): boolean {
+    if (this.store.countTestRuns(["queued", "running"], projectId) > 0) return false;
+    const tracked = new Set<string>([
+      ...this.active.keys(), ...this.preparing, ...this.preparationPromises.keys(), ...this.preparationSessions.keys(),
+      ...this.preparations.keys(), ...this.finalizations.keys(), ...this.settlements.keys(), ...this.finalizationObservers.keys(),
+      ...this.runDirectoryPaths.keys(), ...this.logPersistence.keys(),
+    ]);
+    for (const [id, write] of this.writes) if (write.dirty || write.chain) tracked.add(id);
+    for (const id of tracked) {
+      const owner = this.active.get(id)?.run.projectId ?? this.writes.get(id)?.latest.projectId ?? this.store.getTestRun(id)?.projectId;
+      if (owner === undefined || owner === projectId) return false;
+    }
+    return true;
+  }
+
+  /**
    * Protected local-administrator stop of exactly one run. There is no actor
    * parameter: the owner socket's caller is authorized by the bootstrap, and
    * this never reuses or impersonates the run's original requester. The

@@ -7,17 +7,18 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 52 operations.
+**Unreleased breaking change.** The registry contains 58 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
+six [project and registration writes](#project-and-registration-writes-d3-3),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 49 tool descriptors.
+messages. The MCP catalogue contains 55 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -901,12 +902,14 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 49 tool descriptors. Three additional operations
+The adapter declares 55 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 35 tools. These cover session description, three
-project reads and 31 Knowledge operations. Calling a hidden account or role
+Agents in account mode see 41 tools. These cover session description, three
+project reads, six project and registration writes and 31 Knowledge operations.
+The six writes require permissions held by humans or full authority under
+the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
 tool. Each operation parses its own arguments and checks the caller's access.
 For `session_describe`, an initial `readRelease` captures the current public
@@ -942,9 +945,11 @@ witness commit an oversized result receives the same pre-dispatch HTTP 413
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
 64 KiB request, 32 concurrent requests and a total ten-second deadline, with
-strict JSON depth 8 and 128 fields by default. Only a strictly classified
-Knowledge content write, attachment upload or attachment batch check may
-use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
+strict JSON depth 8 and 128 fields by default. Requests above 64 KiB require
+a strictly classified Knowledge content write, attachment upload,
+attachment batch check, `project.create` or `registration.attach`.
+See [Project writes](#project-and-registration-writes-d3-3) for repository
+settings, [Knowledge thread write](#knowledge-thread-write-d2b-2)
 for classification, [Knowledge content](#knowledge-content-and-approvals-d3-2a)
 for task state inputs and [Knowledge attachments](#knowledge-attachments-d3-2c)
 for the outer body bound and larger responses.
@@ -1599,7 +1604,7 @@ success and every refusal of a mutation only through this entry point.
 **Scope.** It accepts a mutation with an `admitted` effect and no `acquire`,
 with or without `transitions` and `secret`. It also accepts the declared
 [`provider` effect](#human-enrollment-and-recovery-d3-1d) without `acquire`.
-The [project mutations](#project-and-registration-writes-d3-3a) introduce
+The [project mutations](#project-and-registration-writes-d3-3) introduce
 one exception for preparation. Only `project.create`, `registration.attach`,
 `registration.move` and `registration.detach` may use `acquire`, and only
 with an admitted effect and a declared commit point. Any other use of
@@ -1871,7 +1876,7 @@ as the resolver's listing does, and so are the registrations of such a project.
 
 **Field allowlists (D5 for these operations).** Every holder of `project:read`
 receives the project's `projectId`, `name` and `status`. Each registration has
-`registrationId`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
+`registrationId`, `mappingVersion`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
 selected, otherwise null), plus `claim`. `project.status` adds `revision`,
 `writable` (`knowledge:write` on the project) and `compact`. Its detailed
 registrations add `selectedWorktreePath`, `startedAt` and `managedServer`. Gated
@@ -1884,7 +1889,19 @@ fields are absent, never null, when not released:
   reason, owner string, times, lease token hash, credential and idempotency key
   are never read into the operation (the catalog query does not select them).
 
-`compact: true` returns the summary registration entries. `project.worktrees`
+The mapping version is a positive safe integer. An older registration
+without a recorded version returns `null`. Clients cannot move or detach
+it using a guessed version or the project's revision.
+
+`compact: true` returns the summary registration entries. In either form,
+`project.status` accepts an optional `afterRegistrationId`. It returns
+the first 16 registrations whose IDs sort strictly after that ID in the
+requested project. The boundary need not exist. When
+`registrationsTruncated` is true, use the last ID returned as the next
+boundary. Each page is a new authorized read. A concurrent change can
+affect later pages. The boundary conveys no authority over a registration.
+
+`project.worktrees`
 releases per registration `discovery` and the worktree allowlist `path`,
 `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and `dirty`.
 `discovery` is `complete` when every released tree has its status, `partial`
@@ -2004,8 +2021,8 @@ schemas of these DTOs.
 Existing credential and browser boundary refusals take precedence. A
 provider session reaching an unknown route gets 401 `invalid_credential`.
 Otherwise the API rejects either retired pathname with 404 `not_found`
-before legacy bearer authentication or database admission. The separate
-`/api/identity/admin` route still serves project creation until D3-3.
+before legacy bearer authentication or database admission. D3-3b also
+retires `/api/identity/admin` in favour of `project.create`.
 
 The browser [project client](../src/features/projects/project-reads-client.ts)
 selects one credential per request. It sends cookies only for a provider
@@ -2017,11 +2034,11 @@ its cursors and checks the order and uniqueness of projects and registrations.
 If a page exceeds the HTTP response limit, the client can request a smaller
 page at the same cursor. A targeted read must return the requested project ID.
 
-### Project and registration writes (D3-3a)
+### Project and registration writes (D3-3)
 
-The six definitions in this step are exercised through the runner before
-registration on the public listeners. D3-3b switches the clients and removes
-the corresponding legacy handlers. The worker listener is excluded. Each
+The API and private socket accept `POST /api/operations/<operation>`.
+On `/mcp/operations` replace the dot in the operation ID with an underscore.
+The worker listener is excluded. Each
 operation accepts a key in transport metadata and retains only its result,
 the runner's resource evidence and the usual key metadata. The
 [input contract](../src/shared/contracts/project-mutations.ts) rejects a key
@@ -2042,6 +2059,28 @@ paths, commands, environment settings or other registrations. The project
 revision tracks edits to the project. The mapping version identifies the
 registration's current association with a project. Neither value can stand
 in for the other.
+
+**Operator CLI.** The plural `projects` command prints a JSON result.
+Use `projects list` to discover IDs and `projects status PROJECT_ID` for
+the project revision and current registration mappings. To continue a
+status page, pass `--after-registration-id ID` with or without `--compact`.
+
+| Command | Effect |
+| --- | --- |
+| `projects create --name NAME [--repository PATH]` | Create a project. With a repository, create its first registration in the same transaction. |
+| `projects attach PROJECT_ID --name NAME --repository PATH` | Register another repository on this machine. |
+| `projects archive PROJECT_ID --expected-revision N` | Archive the project, keeping its registrations. |
+| `projects restore PROJECT_ID --expected-revision N` | Restore the project. |
+| `projects move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N` | Change the registration's parent. |
+| `projects detach REGISTRATION_ID --expected-mapping-version N` | Remove the registration from this machine. |
+
+With a repository, `create` and `attach` also accept `--port N`, `--preset PRESET`
+and, for `godot-web`, `--godot-web-config FILE`. All six writes accept
+`--idempotency-key KEY` while the controller owns the lock. The CLI
+submits once through the private socket. A lost answer does not trigger
+offline execution. With the exclusive lock, the offline CLI refuses a
+key before writing. Inspect the result of an uncertain unkeyed write
+before repeating it.
 
 **Preparation and delivery.** A fresh attempt starts preparation only
 after the runner has authorized it and, for a keyed request, reserved its
@@ -2066,6 +2105,15 @@ choice. The `none` preset can refer to an external server already listening.
 Every preset requires a unique configured port. The probe reserves no port
 for a later start. The writer checks path and port again before commitment
 and inside the transaction. Creating both rows is atomic.
+
+**Request size.** A Godot Web configuration can include paths, ignore
+patterns and command arguments. Its UTF-8 representation can exceed 64 KiB
+even when each field fits. The API and private socket accept up to 256 KiB
+for `project.create` and `registration.attach`. A classified MCP call of
+either tool has another 4 KiB for the JSON-RPC envelope. The other four
+mutations keep the default limits. The CLI reads a configuration file
+of up to 64 KiB before acquiring the lock. The wire limit applies to
+the whole serialized request including the repository settings.
 
 **Changes of parent.** Full authority is required for a registration without
 a parent. The source project can be archived. A destination must be active
@@ -2098,10 +2146,27 @@ waiting. A live or still owned process, pending start, scan or maintenance
 operation prevents the change. The caller must stop the server separately.
 This keeps a failed change of parent from interrupting a running server.
 The writer checks for active claims and pending tests inside admission and
-again in the transaction. An active legacy runtime grant or worker binding
+again in the transaction. The controller also checks that test and Godot
+Web jobs have finished their cleanup. A terminal test row can still have
+an outstanding write. Detaching at that point could delete the row before
+the write completes. An active legacy runtime grant or worker binding
 must be retired before moving its registration. An old runtime link cannot
 assign the new parent. The audit records the change and the upgrade journal
 keeps its original entries.
+
+**Remote verification.** The controller and offline CLI also check current
+worker receipts before a move or detach. Even after local cleanup, the
+worker may still need the local run to record its final report. Until the
+receipt itself confirms cleanup or recovery, the registration stays in
+place. This preserves the local result that detachment would delete.
+If the run no longer identifies a registration, the uncertainty blocks
+all moves and detachments. The existing recovery policy verifies audited
+reconciliations under the controller lock, outside database admission.
+That confirmation lasts for the controller session or offline command
+while the assignment, local run ID and recovery evidence remain unchanged.
+Collecting a report or acknowledging its delivery preserves the confirmation.
+A change to the assignment, run ID, provenance or audit requires a new
+assessment.
 
 **Retained size.** A move can return an older registration name longer than
 the current input limit. It must fit in 131072 UTF-16 code units and its
@@ -3177,8 +3242,11 @@ replay and every stream error item. `run` never rejects.
 ## Contract extensions of slice 4
 
 These implement the planned deltas of `29cf8fa5` and the two additions of the
-same reply (`intent_origin`; coordination sessions are not part of this). One query is
-mounted, `project.worktrees` ([Project reads](#project-reads-d2a)); mutations and streams remain unmounted.
+same reply (`intent_origin`; coordination sessions are not part of this).
+The mounted query is `project.worktrees` ([Project reads](#project-reads-d2a)).
+The [project writes](#project-and-registration-writes-d3-3) use the
+preparation and delivery rules above. The first stream, `project.wait`,
+belongs to D3-3c.
 
 ### Queries
 
@@ -3521,6 +3589,11 @@ module has no imports. The project reads client supplies the wire requests.
 
 Separate guards limit where the application can mount the runtime.
 
+- Only the operations runtime composition can wire the project mutation
+  ports and build the six definitions. The CLI and dashboard share the
+  [result decoder](../src/shared/contracts/project-mutation-results.ts).
+  They check both the allowed fields and whether the answer matches the
+  submitted command. A malformed success leaves the outcome uncertain.
 - Only `src/server/mcp-http-server.ts` may import the MCP request adapter
   in production. It owns the mount, shared Origin policy and shutdown drain.
   The adapter receives the built runtime.

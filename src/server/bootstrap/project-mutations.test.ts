@@ -3,7 +3,8 @@ import type { KnowledgeProject } from "@/shared/contracts/knowledge";
 import { parseProjectMutation, type ProjectMutationId, type ProjectMutationRequest, type ProjectMutationResults } from "@/shared/contracts/project-mutations";
 import type { SqliteStateStore } from "../sqlite-store";
 import {
-  projectMutationPorts, STORED_REGISTRATION_NAME_JSON_BYTES, STORED_REGISTRATION_NAME_MAX_LENGTH, type ProjectMutationOptions,
+  projectMutationPorts, STORED_REGISTRATION_NAME_JSON_BYTES, STORED_REGISTRATION_NAME_MAX_LENGTH, unavailableProjectMutationPorts,
+  type ProjectMutationOptions,
 } from "./project-mutations";
 
 type Ports = ReturnType<typeof projectMutationPorts>;
@@ -717,5 +718,202 @@ describe("changed", () => {
       registration: { registrationId: REGISTRATION_ID, projectId: PROJECT_ID, name: "Alpha", port: 3000, mappingVersion: 7 },
     }, {} as ResolvedResources);
     expect(changed.mock.calls).toEqual([[PROJECT_ID, REGISTRATION_ID, "project.create"]]);
+  });
+});
+
+describe("runtime hooks (D3-3b)", () => {
+  const moveInput = { registrationId: "registration-a", expectedMappingVersion: 3, destinationProjectId: "project-b" };
+  const detachInput = { registrationId: "registration-a", expectedMappingVersion: 3 };
+  const detachResources = { registration: resolved("registration", "registration-a", "project-a", 3) } as unknown as ResolvedResources;
+
+  function hooked(fake: Fake, settledAnswer: () => unknown = () => true, overrides: Partial<ProjectMutationOptions> = {}) {
+    const registrationSettled = vi.fn((_id: string): unknown => { fake.events.push("settled"); return settledAnswer(); });
+    const registrationDetached = vi.fn((_id: string, _path: string): unknown => { fake.events.push("detached"); return undefined; });
+    const built = build(fake, { registrationSettled, registrationDetached, ...overrides } as unknown as Partial<ProjectMutationOptions>);
+    built.changed.mockImplementation(() => { fake.events.push("changed"); return undefined; });
+    return { ...built, registrationSettled, registrationDetached };
+  }
+
+  it("refuses hooks that are given but are not functions", () => {
+    const store = new Proxy({}, { get: () => undefined }) as SqliteStateStore;
+    const options = { git: {}, commands: {}, acquireRegistration: async () => null, changed: () => undefined } as unknown as ProjectMutationOptions;
+    expect(() => projectMutationPorts(store, { ...options, registrationSettled: true } as unknown as ProjectMutationOptions)).toThrow(TypeError);
+    expect(() => projectMutationPorts(store, { ...options, registrationDetached: "later" } as unknown as ProjectMutationOptions)).toThrow(TypeError);
+    expect(() => projectMutationPorts(store, { ...options, registrationSettled: () => true, registrationDetached: () => undefined })).not.toThrow();
+  });
+
+  it.each([
+    ["registration.move", moveInput, "move"],
+    ["registration.detach", detachInput, "detach"],
+  ] as const)("%s asks for settlement once, under the hold, after the preflight and before the commit point", async (operation, input, write) => {
+    const fake = fakeStore();
+    const { ports, registrationSettled, holds } = hooked(fake);
+    const mutation = request(operation, input);
+    const lease = await ports.prepare(mutation, undefined);
+    ports.execute(mutation, scope(fake).scope);
+    expect(fake.events).toEqual(["preflight", "settled", "commit", write]);
+    expect(registrationSettled.mock.calls).toEqual([["registration-a"]]);
+    expect(holds[0]!.release).not.toHaveBeenCalled();
+    lease.release();
+    expect(holds[0]!.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("never asks for settlement after a transition refusal, nor on creation, attachment, archive or restore", async () => {
+    const fake = fakeStore();
+    fake.transitions.preflight.mockImplementation(() => "registration_claimed");
+    const { ports, registrationSettled } = hooked(fake);
+    const move = request("registration.move", moveInput);
+    await ports.prepare(move, undefined);
+    expect(() => ports.execute(move, scope(fake).scope)).toThrow(refusal("conflict", "registration_claimed"));
+    const create = request("project.create", { name: "Alpha" });
+    await ports.prepare(create, undefined);
+    ports.execute(create, scope(fake).scope);
+    ports.execute(request("project.archive", { projectId: "project-a", expectedRevision: 4 }), scope(fake).scope);
+    expect(registrationSettled).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["registration.move", moveInput],
+    ["registration.detach", detachInput],
+  ] as const)("%s refuses an unsettled registration as tests_pending with no write and no cleanup", async (operation, input) => {
+    const fake = fakeStore();
+    const { ports, registrationDetached, changed, holds } = hooked(fake, () => false);
+    const mutation = request(operation, input);
+    const lease = await ports.prepare(mutation, undefined);
+    const { scope: phase, commit } = scope(fake);
+    expect(() => ports.execute(mutation, phase)).toThrow(refusal("conflict", "tests_pending"));
+    expect(commit).not.toHaveBeenCalled();
+    expect(fake.transitions.move).not.toHaveBeenCalled();
+    expect(fake.transitions.detach).not.toHaveBeenCalled();
+    lease.release();
+    expect(holds[0]!.release).toHaveBeenCalledTimes(1);
+    expect(registrationDetached).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a throw", () => { throw new Error(`runtime of ${HIDDEN}`); }],
+    ["a promise of true", () => Promise.resolve(true)],
+    ["a rejected promise", () => Promise.reject(new Error(HIDDEN))],
+    ["no answer", () => undefined],
+    ["a truthy non-boolean", () => 1],
+  ])("never treats %s as settled", async (_case, answer) => {
+    const fake = fakeStore();
+    const { ports } = hooked(fake, answer);
+    const detach = request("registration.detach", detachInput);
+    const lease = await ports.prepare(detach, undefined);
+    const { scope: phase, commit } = scope(fake);
+    const failure = (() => { try { ports.execute(detach, phase); return null; } catch (error) { return error; } })();
+    expect(failure).toEqual(refusal("internal", "registration_settlement_failed"));
+    expect(String((failure as Error).message)).not.toContain(HIDDEN);
+    expect((failure as Error).cause).toBeUndefined();
+    expect(commit).not.toHaveBeenCalled();
+    expect(fake.transitions.detach).not.toHaveBeenCalled();
+    lease.release();
+    // A rejected answer stays absorbed.
+    await Promise.resolve();
+  });
+
+  it("hands a committed detach's repository path to the cleanup once, under the hold, before the notifications", async () => {
+    const fake = fakeStore();
+    const { ports, registrationDetached, changed, holds } = hooked(fake);
+    const detach = request("registration.detach", detachInput);
+    const lease = await ports.prepare(detach, undefined);
+    const result = ports.execute(detach, scope(fake).scope);
+    expect(JSON.stringify(result)).not.toContain(HIDDEN);
+    expect(registrationDetached).not.toHaveBeenCalled();
+    fake.events.length = 0;
+    ports.changed(detach, result, detachResources);
+    expect(fake.events).toEqual(["detached", "changed"]);
+    expect(registrationDetached.mock.calls).toEqual([["registration-a", HIDDEN]]);
+    expect(changed.mock.calls).toEqual([["project-a", "registration-a", "registration.detach"]]);
+    expect(JSON.stringify(changed.mock.calls)).not.toContain(HIDDEN);
+    expect(holds[0]!.release).not.toHaveBeenCalled();
+    // A repeated finalize does not clean up again.
+    ports.changed(detach, result, detachResources);
+    expect(registrationDetached).toHaveBeenCalledTimes(1);
+    lease.release();
+    expect(holds[0]!.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("never cleans up after the hold was released, for a move, or for a detach that did not commit", async () => {
+    const fake = fakeStore();
+    const { ports, registrationDetached } = hooked(fake);
+    const released = request("registration.detach", detachInput);
+    const lease = await ports.prepare(released, undefined);
+    const result = ports.execute(released, scope(fake).scope);
+    lease.release();
+    ports.changed(released, result, detachResources);
+    const move = request("registration.move", moveInput);
+    const moveLease = await ports.prepare(move, undefined);
+    ports.changed(move, ports.execute(move, scope(fake).scope), {} as ResolvedResources);
+    moveLease.release();
+    const unprepared = request("registration.detach", detachInput);
+    ports.changed(unprepared, { registrationId: "registration-a", projectId: "project-a", detached: true }, detachResources);
+    expect(registrationDetached).not.toHaveBeenCalled();
+  });
+
+  it("keeps the notifications when the cleanup throws or rejects", async () => {
+    for (const cleanup of [() => { throw new Error(HIDDEN); }, () => Promise.reject(new Error(HIDDEN))]) {
+      const fake = fakeStore();
+      const { ports, changed } = hooked(fake, () => true, { registrationDetached: vi.fn(cleanup) } as unknown as Partial<ProjectMutationOptions>);
+      const detach = request("registration.detach", detachInput);
+      const lease = await ports.prepare(detach, undefined);
+      const result = ports.execute(detach, scope(fake).scope);
+      expect(() => ports.changed(detach, result, detachResources)).not.toThrow();
+      expect(changed.mock.calls).toEqual([["project-a", "registration-a", "registration.detach"]]);
+      lease.release();
+      await Promise.resolve();
+    }
+  });
+
+  it("refuses a detach whose stored row carries no repository path before the commit point", async () => {
+    const fake = fakeStore();
+    fake.raw.getProject.mockImplementation((id: string) => ({ id, name: "Alpha web", port: 4100 }) as never);
+    const { ports, registrationSettled } = hooked(fake);
+    const detach = request("registration.detach", detachInput);
+    const lease = await ports.prepare(detach, undefined);
+    const { scope: phase, commit } = scope(fake);
+    expect(() => ports.execute(detach, phase)).toThrow(refusal("internal", "invalid_stored_registration"));
+    expect(registrationSettled).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+    lease.release();
+  });
+});
+
+describe("unavailableProjectMutationPorts", () => {
+  it("touches no store method at construction and fails every mutation closed before any work", async () => {
+    const touched: PropertyKey[] = [];
+    const store = new Proxy({}, { get: (_target, key) => { touched.push(key); return undefined; } }) as SqliteStateStore;
+    const ports = unavailableProjectMutationPorts(store);
+    expect(touched).toEqual([]);
+    for (const [operation, input] of [
+      ["project.create", { name: "Alpha", registration: { repositoryPath: "/synthetic/alpha", launchPreset: "node" } }],
+      ["registration.attach", { projectId: "project-a", name: "Alpha", repositoryPath: "/synthetic/alpha", launchPreset: "node" }],
+      ["registration.move", { registrationId: "registration-a", expectedMappingVersion: 3, destinationProjectId: "project-b" }],
+      ["registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 }],
+    ] as const) {
+      await expect(ports.prepare(request(operation, input), undefined), operation).rejects.toEqual(refusal("unavailable", "project_mutations_unavailable"));
+    }
+    const commit = vi.fn();
+    for (const [operation, input] of [
+      ["project.archive", { projectId: "project-a", expectedRevision: 4 }],
+      ["project.restore", { projectId: "project-a", expectedRevision: 4 }],
+    ] as const) {
+      expect(() => ports.execute(request(operation, input), { now: AT, author: AUTHOR, commit } as unknown as ProjectMutationScope))
+        .toThrow(refusal("unavailable", "project_mutations_unavailable"));
+    }
+    expect(commit).not.toHaveBeenCalled();
+    expect(() => ports.changed(request("project.create", { name: "Alpha" }), null as never, {} as ResolvedResources)).not.toThrow();
+    expect(touched).toEqual([]);
+  });
+
+  it("answers principals from the store's thread writer, taken lazily once", () => {
+    const fake = fakeStore();
+    const ports = unavailableProjectMutationPorts(fake.store);
+    expect(fake.raw.knowledgeThreadWriter).not.toHaveBeenCalled();
+    expect(ports.principal("admin-1")).toEqual({ kind: "human", status: "active" });
+    ports.principal("agent-1");
+    expect(fake.raw.knowledgeThreadWriter).toHaveBeenCalledTimes(1);
   });
 });

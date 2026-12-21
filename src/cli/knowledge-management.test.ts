@@ -9,7 +9,8 @@ import { calculateHubImportPlanHash, KnowledgeError, type HubImportMapping, type
 import { resolveAppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { runAuthCommand } from "./auth-management";
-import { parseKnowledgeCommandArgs, runHubImportExecuteCommand, runHubImportPlanCommand, runKnowledgeCommand } from "./knowledge-management";
+import { assertLocalKnowledgeCommand, KNOWLEDGE_USAGE, parseKnowledgeCommandArgs, runHubImportExecuteCommand, runHubImportPlanCommand, runKnowledgeCommand } from "./knowledge-management";
+import { legacyKnowledgeRefusal } from "./knowledge-operations";
 
 describe("knowledge CLI global paths", () => {
   it("extracts path flags around an operation without changing its JSON input", () => {
@@ -28,31 +29,60 @@ describe("knowledge CLI global paths", () => {
   });
 });
 
-describe("knowledge legacy route after D3-2c", () => {
+describe("knowledge local command after the legacy route (D3-3b)", () => {
   const roots: string[] = [];
-  afterEach(() => { roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
   const paths = () => {
-    const root = mkdtempSync(join(tmpdir(), "knowledge-legacy-cli-")); roots.push(root);
+    const root = mkdtempSync(join(tmpdir(), "knowledge-local-cli-")); roots.push(root);
     return { root, paths: resolveAppPaths(join(root, "data"), join(root, "state")) };
   };
+  const credentials = { WORKTREE_CONTROL_TOKEN: "wsi_unused", WORKTREE_CONTROL_KNOWLEDGE_TOKEN: "wsk_unused" };
 
   it("refuses the five attachment operations before any credential, file or request", async () => {
     const { paths: p } = paths(), request = vi.spyOn(globalThis, "fetch");
+    for (const [name, value] of Object.entries(credentials)) vi.stubEnv(name, value);
     for (const name of ["attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"]) {
-      await expect(runKnowledgeCommand([name, "--input-file", "/nonexistent/input.json"], p, { environment: {} }), name)
+      await expect(runKnowledgeCommand([name, "--input-file", "/nonexistent/input.json"], p), name)
         .rejects.toThrow(`knowledge ${name} runs on the operations surface, through the private socket or the controller lock.`);
     }
     expect(request).not.toHaveBeenCalled();
-    request.mockRestore();
   });
 
-  it("bounds an input file at the route's one 64 KiB envelope, the attachment allowance removed", async () => {
-    const { root, paths: p } = paths(), file = join(root, "input.json"), request = vi.spyOn(globalThis, "fetch");
+  it("refuses archive_project, restore_project and link_runtime with their replacements before any file, lock, store or request", async () => {
+    const { root, paths: p } = paths(), request = vi.spyOn(globalThis, "fetch"), file = join(root, "input.json");
     writeFileSync(file, `{"projectId":"p","pad":"${"x".repeat(64 * 1024)}"}`);
-    await expect(runKnowledgeCommand(["archive_project", "--input-file", file], p, { environment: {} }))
-      .rejects.toThrow("limit_exceeded: Knowledge input exceeds the maximum operation size.");
+    for (const [name, value] of Object.entries(credentials)) vi.stubEnv(name, value);
+    const replacements = {
+      archive_project: "Use: projects archive PROJECT_ID --expected-revision N",
+      restore_project: "Use: projects restore PROJECT_ID --expected-revision N",
+      link_runtime: "Use: projects attach PROJECT_ID --name NAME --repository PATH for a new registration,"
+        + " or projects move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N for an existing one",
+    };
+    for (const [name, replacement] of Object.entries(replacements)) {
+      const message = `knowledge ${name} was removed. ${replacement}`;
+      expect(legacyKnowledgeRefusal(name), name).toBe(message);
+      // An oversized file, a missing file, inline JSON and no input are all the same refusal: nothing is read.
+      for (const args of [[name, "--input-file", file], [name, "--input-file", "/nonexistent/input.json"], [name, "--json", "{}"], [name]]) {
+        await expect(runKnowledgeCommand(args, p), args.join(" ")).rejects.toThrow(message);
+        expect(() => assertLocalKnowledgeCommand(args), args.join(" ")).toThrow(message);
+      }
+    }
     expect(request).not.toHaveBeenCalled();
-    request.mockRestore();
+    expect(existsSync(p.controllerLockPath)).toBe(false);
+    expect(existsSync(p.databasePath)).toBe(false);
+  });
+
+  it("accepts only the Hub import commands; every other name is the usage, with no request", async () => {
+    const { paths: p } = paths(), request = vi.spyOn(globalThis, "fetch");
+    for (const name of ["plan-import", "execute-import"]) expect(() => assertLocalKnowledgeCommand([name]), name).not.toThrow();
+    for (const args of [[], ["unknown_operation"], ["--json", "{}"], ["import"], ["create"], ["constructor"], ["__proto__"]]) {
+      expect(() => assertLocalKnowledgeCommand(args), args.join(" ")).toThrow(KNOWLEDGE_USAGE);
+      await expect(runKnowledgeCommand(args, p), args.join(" ")).rejects.toThrow(KNOWLEDGE_USAGE);
+    }
+    expect(KNOWLEDGE_USAGE).toMatch(/^Usage: knowledge plan-import /);
+    for (const text of ["knowledge execute-import", "knowledge threads create", "knowledge OPERATION"]) expect(KNOWLEDGE_USAGE).toContain(text);
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(p.databasePath)).toBe(false);
   });
 });
 
@@ -161,7 +191,7 @@ describe("knowledge execute-import CLI as the local operator (row 7.41)", () => 
     try {
       expect(() => runHubImportExecuteCommand(args(file, "held"), paths, { verifyPlan })).toThrow("already running");
       // The dispatcher forwards no credential either: the same refusal, never the running service.
-      await expect(runKnowledgeCommand(args(file, "held"), paths, { environment: { WORKTREE_CONTROL_TOKEN: token } })).rejects.toThrow("already running");
+      await expect(runKnowledgeCommand(args(file, "held"), paths)).rejects.toThrow("already running");
     } finally { lock.release(); }
     expect(fetch).not.toHaveBeenCalled();
     expect(rows(paths, "held")).toEqual({ batches: [], projects: [], legacyGrants: [], accountGrants: [], tasks: 0 });

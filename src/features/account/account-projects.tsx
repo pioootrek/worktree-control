@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, LoaderCircle, RefreshCw } from "lucide-react";
+import { AlertTriangle, LoaderCircle, RefreshCw, Settings2, Unlink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,16 +11,27 @@ import type { TranslationKey } from "@/i18n/messages";
 import {
   listAllProjects, ProjectReadError, projectStatus, projectWorktrees,
   type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
-  type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
+  type ProjectReadCredential, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
+import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
 /**
- * The account-mode Projects tab: a read-only view of the shared project reads
+ * The account-mode Projects tab: a view of the shared project reads
  * (`project.list`, `project.status`, `project.worktrees`) on the session
- * cookie. Nothing here grants, infers or offers an action: the reads carry no
+ * cookie. Nothing here grants or infers an action: the reads carry no
  * actions, and claims, runtime control, tests and configuration are not
  * available to accounts on this surface yet.
+ *
+ * Project and registration writes belong to the shared project management
+ * dialog. "Manage projects" opens it on the selected project, or to create one
+ * when none is listed, and each registration opens it to detach that
+ * registration. The view never decides whether the account may write: the
+ * dialog reads the session's permissions when it opens and offers only the
+ * writes they allow. It is mounted only once opened, so the tab makes no
+ * request for it before then. After a change the dialog reports, the list and
+ * the selected project's status are read again, through the same single
+ * read of each kind.
  *
  * Polling is bounded: the list every 30 s and the selected project's status
  * every 10 s, only while the page is visible, and never a second read of the
@@ -45,7 +56,6 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * worktrees again.
  */
 
-const SESSION = { kind: "session" } as const;
 const LIST_POLL_MS = 30_000;
 const STATUS_POLL_MS = 10_000;
 
@@ -139,15 +149,36 @@ interface ListView {
   removed: string | null;
 }
 
-export function AccountProjects({ coordination, onSessionLost }: { coordination: TabCoordination; onSessionLost: () => void }) {
+type ManagementAction = "create" | "manage" | "detach";
+
+/** One opening of the management dialog; its target is fixed when it opens, so a later poll never moves it. */
+interface Management {
+  /** Increments with every opening: each one mounts a fresh dialog. */
+  opening: number;
+  open: boolean;
+  action: ManagementAction;
+  projectId?: string;
+  registrationId?: string;
+}
+
+export function AccountProjects({ credential, coordination, onSessionLost }: {
+  /** The account session's cookie credential; the reads and the management dialog present it. */
+  credential: ProjectReadCredential;
+  coordination: TabCoordination;
+  onSessionLost: () => void;
+}) {
   const { t } = useI18n();
   const read = useOwnedReads();
   const [view, setView] = useState<ListView>({ projects: null, selection: null, removed: null });
   const [listFailure, setListFailure] = useState<Failure | null>(null);
   const [refreshes, setRefreshes] = useState(0);
+  const [management, setManagement] = useState<Management | null>(null);
+  const manageButton = useRef<HTMLButtonElement>(null);
+  /** The control that opened the dialog; focus returns to it while it remains, otherwise to "Manage projects". */
+  const opener = useRef<HTMLElement | null>(null);
 
   const readList = useCallback(async () => {
-    const outcome = await read(signal => listAllProjects(SESSION, signal, coordination));
+    const outcome = await read(signal => listAllProjects(credential, signal, coordination));
     if (!outcome) return;
     if (!outcome.ok) {
       if (outcome.failure === "session") onSessionLost();
@@ -166,7 +197,7 @@ export function AccountProjects({ coordination, onSessionLost }: { coordination:
         removed: selected !== null && !kept ? selected.name : current.removed,
       };
     });
-  }, [coordination, onSessionLost, read]);
+  }, [coordination, credential, onSessionLost, read]);
   const loadList = useCoalesced(readList);
   const refreshVisibility = useCallback(() => { void loadList(); }, [loadList]);
 
@@ -186,6 +217,17 @@ export function AccountProjects({ coordination, onSessionLost }: { coordination:
       return next ? { ...current, selection: next.projectId, removed: null } : current;
     });
   };
+  const openManagement = (from: HTMLElement, target: Omit<Management, "opening" | "open">) => {
+    opener.current = from;
+    setManagement(current => ({ ...target, opening: (current?.opening ?? 0) + 1, open: true }));
+  };
+  const managementOpenChange = (open: boolean) => setManagement(current => (current ? { ...current, open } : current));
+  const returnFocus = () => {
+    // A detached registration takes its control with it.
+    const target = opener.current?.isConnected ? opener.current : manageButton.current;
+    target?.focus();
+  };
+  const detach = (from: HTMLElement, projectId: ProjectId, registrationId: string) => openManagement(from, { action: "detach", projectId, registrationId });
 
   const { projects, removed } = view;
   if (projects === null) {
@@ -222,6 +264,10 @@ export function AccountProjects({ coordination, onSessionLost }: { coordination:
           </div>
         )}
         <Button variant="outline" className="h-9" onClick={refresh}><RefreshCw aria-hidden className="size-4" />{t("accountProjects.refresh")}</Button>
+        <Button ref={manageButton} className="h-9" data-manage-projects aria-haspopup="dialog"
+          onClick={event => openManagement(event.currentTarget, selected ? { action: "manage", projectId: selected.projectId } : { action: "create" })}>
+          <Settings2 aria-hidden className="size-4" />{t("project.manage")}
+        </Button>
       </div>
       {removed && <p role="status" className="text-sm" data-project-removed>{t("accountProjects.removed", { name: removed })}</p>}
       {listFailure && (
@@ -232,8 +278,25 @@ export function AccountProjects({ coordination, onSessionLost }: { coordination:
       )}
       <p className="text-sm text-muted-foreground">{t("accountProjects.readOnly")}</p>
       {selected
-        ? <ProjectDetail key={selected.projectId} project={selected} coordination={coordination} refreshes={refreshes} onAccessLost={refreshVisibility} onSessionLost={onSessionLost} />
+        ? <ProjectDetail key={selected.projectId} project={selected} credential={credential} coordination={coordination} refreshes={refreshes}
+            onAccessLost={refreshVisibility} onSessionLost={onSessionLost} onDetach={detach} />
         : <p className="py-10 text-muted-foreground">{t("account.noProjects")}</p>}
+      {management && (
+        <ProjectManagementDialog
+          key={management.opening}
+          open={management.open}
+          onOpenChange={managementOpenChange}
+          credential={credential}
+          coordination={coordination}
+          onSessionLost={onSessionLost}
+          // The list and the selected project's status are read again, each through its single coalesced read.
+          onChanged={refresh}
+          returnFocus={returnFocus}
+          initialAction={management.action}
+          initialProjectId={management.projectId}
+          initialRegistrationId={management.registrationId}
+        />
+      )}
     </div>
   );
 }
@@ -245,19 +308,36 @@ interface Discovery {
 }
 const NO_DISCOVERY: Discovery = { result: null, failure: null, loading: false };
 
-/** The registrations an answer describes, in order, as one comparable value. */
-function registrationsOf(answer: ProjectStatusDetail | ProjectWorktreesResult): string {
-  return JSON.stringify(answer.registrations.map(entry => entry.registrationId));
+/** The registrations an answer describes, in order. */
+function registrationsOf(answer: ProjectStatusDetail | ProjectWorktreesResult): string[] {
+  return answer.registrations.map(entry => entry.registrationId);
 }
 
-function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessionLost }: {
+const sameRegistrations = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((id, index) => id === b[index]);
+
+/**
+ * Whether a discovery describes the registrations the status shows. The status
+ * reads every registration; a discovery covers at most the first 16, so a
+ * truncated one must be exactly the first of them, with more remaining.
+ */
+function discoveryMatches(shown: readonly string[] | null, found: ProjectWorktreesResult): boolean {
+  if (shown === null) return false;
+  const ids = registrationsOf(found);
+  if (found.registrationsTruncated ? ids.length >= shown.length : ids.length !== shown.length) return false;
+  return ids.every((id, index) => id === shown[index]);
+}
+
+function ProjectDetail({ project, credential, coordination, refreshes, onAccessLost, onSessionLost, onDetach }: {
   project: VisibleProject;
+  credential: ProjectReadCredential;
   coordination: TabCoordination;
   /** Incremented by the panel's manual refresh. */
   refreshes: number;
   /** The project became unreadable: the panel refreshes its list once. */
   onAccessLost: () => void;
   onSessionLost: () => void;
+  /** Opens the management dialog to detach one registration of this project. */
+  onDetach: (from: HTMLElement, projectId: ProjectId, registrationId: string) => void;
 }) {
   const { t } = useI18n();
   const read = useOwnedReads();
@@ -271,7 +351,7 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
   /** Advanced by every access loss: a read that started before one never shows its answer. */
   const accessEpoch = useRef(0);
   /** The registrations of the last status shown, kept across an access loss. */
-  const shownRegistrations = useRef<string | null>(null);
+  const shownRegistrations = useRef<readonly string[] | null>(null);
   /** Advanced whenever a status shows other registrations than the one before it (a remap or move). */
   const registrationEpoch = useRef(0);
 
@@ -289,7 +369,7 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
 
   const readStatus = useCallback(async () => {
     const epoch = accessEpoch.current;
-    const outcome = await read(signal => projectStatus(SESSION, projectId, signal, coordination));
+    const outcome = await read(signal => projectStatus(credential, projectId, signal, coordination));
     if (!outcome) return;
     if (epoch !== accessEpoch.current) {
       // Asked before access was lost: its answer, success or failure, predates the loss and shows nothing.
@@ -304,7 +384,7 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
       return;
     }
     const registrations = registrationsOf(outcome.value);
-    if (shownRegistrations.current !== null && registrations !== shownRegistrations.current) {
+    if (shownRegistrations.current !== null && !sameRegistrations(registrations, shownRegistrations.current)) {
       registrationEpoch.current += 1;
       // The worktrees shown were found for registrations that no longer stand: they never show again.
       setDiscovery(current => (current.result ? { ...current, result: null, failure: "changed" } : current));
@@ -313,7 +393,7 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
     setStatus(outcome.value);
     setStatusFailure(null);
     setAccessLost(false);
-  }, [coordination, loseAccess, onSessionLost, projectId, read]);
+  }, [coordination, credential, loseAccess, onSessionLost, projectId, read]);
   const loadStatus = useCoalesced(readStatus);
 
   useEffect(() => {
@@ -335,7 +415,7 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
     const epoch = accessEpoch.current;
     const registrations = registrationEpoch.current;
     setDiscovery(current => ({ ...current, failure: null, loading: true }));
-    const outcome = await read(signal => projectWorktrees(SESSION, projectId, signal, coordination));
+    const outcome = await read(signal => projectWorktrees(credential, projectId, signal, coordination));
     discovering.current = false;
     if (!outcome) return;
     if (epoch !== accessEpoch.current) {
@@ -352,9 +432,10 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
       if (outcome.failure === "changed") void loadStatus();
       return;
     }
-    // A remap was shown while discovery ran, or the answer describes other registrations than the status shows:
-    // its worktrees may belong to registrations that no longer stand, so it is never shown.
-    const mismatched = registrationsOf(outcome.value) !== shownRegistrations.current;
+    // A remap was shown while discovery ran, or the answer describes other registrations than the status shows
+    // (all of them, or the first 16 when it is truncated): its worktrees may belong to registrations that no longer
+    // stand, so it is never shown.
+    const mismatched = !discoveryMatches(shownRegistrations.current, outcome.value);
     if (mismatched || registrations !== registrationEpoch.current) {
       setDiscovery({ result: null, failure: "changed", loading: false });
       // The discovery saw registrations the status does not show yet: read their current state, as after a conflict.
@@ -413,15 +494,12 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
               <ul className="grid min-w-0 gap-3" aria-label={t("accountProjects.registrations")}>
                 {status.registrations.map(registration => (
                   <RegistrationItem key={registration.registrationId} registration={registration}
-                    worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null} />
+                    worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null}
+                    onDetach={from => onDetach(from, projectId, registration.registrationId)} />
                 ))}
               </ul>
             )}
-          {status.registrationsTruncated && (
-            <p className="text-sm text-muted-foreground" data-registrations-truncated>
-              {t("accountProjects.registrationsTruncated", { count: status.registrations.length })}
-            </p>
-          )}
+          {/* The status lists every registration; a discovery covers only the first 16, as the notice says. */}
           {worktrees?.registrationsTruncated && (
             <p className="text-sm text-muted-foreground" data-worktree-registrations-truncated>
               {t("accountProjects.worktreeRegistrationsTruncated", { count: worktrees.registrations.length })}
@@ -433,8 +511,13 @@ function ProjectDetail({ project, coordination, refreshes, onAccessLost, onSessi
   );
 }
 
-function RegistrationItem({ registration, worktrees }: { registration: RegistrationStatus | RegistrationSummary; worktrees: RegistrationWorktrees | null }) {
+function RegistrationItem({ registration, worktrees, onDetach }: {
+  registration: RegistrationStatus | RegistrationSummary;
+  worktrees: RegistrationWorktrees | null;
+  onDetach: (from: HTMLElement) => void;
+}) {
   const { t, locale } = useI18n();
+  const nameId = useId();
   // The client asks for detail entries; a summary entry would simply show fewer fields.
   const detail = "selectedWorktreePath" in registration ? registration : null;
   const holder = detail?.claimHolder;
@@ -449,7 +532,14 @@ function RegistrationItem({ registration, worktrees }: { registration: Registrat
   );
   return (
     <li className="grid min-w-0 gap-3 rounded-lg border border-border p-3" data-project-registration={registration.registrationId}>
-      <h3 className="min-w-0 break-all font-medium">{registration.name}</h3>
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+        <h3 id={nameId} className="min-w-0 break-all font-medium">{registration.name}</h3>
+        {/* The dialog decides whether this account may detach it; the name tells which registration the control acts on. */}
+        <Button variant="outline" size="sm" aria-haspopup="dialog" aria-describedby={nameId} data-detach-registration={registration.registrationId}
+          onClick={event => onDetach(event.currentTarget)}>
+          <Unlink aria-hidden className="size-4" />{t("project.detach")}
+        </Button>
+      </div>
       <dl className="grid min-w-0 gap-x-4 gap-y-2 sm:grid-cols-2">
         {field(t("accountProjects.phase"), t(`phase.${registration.phase}`))}
         {field(t("accountProjects.port"), String(registration.port))}
@@ -472,7 +562,8 @@ function WorktreeList({ name, entry }: { name: string; entry: RegistrationWorktr
     <div className="grid min-w-0 gap-2" data-discovery={entry.discovery}>
       {entry.discovery === "partial" && <p className="text-sm text-muted-foreground">{t("accountProjects.discoveryPartial")}</p>}
       {entry.worktrees.length === 0
-        ? <p className="text-sm text-muted-foreground">{t("accountProjects.noWorktrees")}</p>
+        // The project's budget of 64 worktrees can end before this registration: then it has more than none.
+        ? !entry.worktreesTruncated && <p className="text-sm text-muted-foreground">{t("accountProjects.noWorktrees")}</p>
         : (
           <ul className="grid min-w-0 gap-2" aria-label={t("accountProjects.worktreesOf", { name })}>
             {entry.worktrees.map(tree => <WorktreeItem key={tree.path} tree={tree} />)}

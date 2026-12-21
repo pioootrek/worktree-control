@@ -24,6 +24,8 @@ const MIB = 1024 * KIB;
 const attachmentBodies: Record<string, number> = { "knowledge.create_attachment": 14_100_000, "knowledge.check_attachment_batch": 4 * MIB };
 const attachmentResponses: Record<string, number> = { "knowledge.attachment": 14_100_000, "knowledge.attachments": 2 * MIB, "knowledge.check_attachment_batch": 8 * MIB };
 const batchShape = { maxDepth: 8, maxFields: 50_016 };
+/** D3-3b: the two project mutations that carry a registration, at the ordinary 256 KiB allowance (`operations-http.test.ts`). */
+const projectRegistrationWrites = ["project.create", "registration.attach"];
 
 /** Object fields of a JSON text as the strict parser counts them. */
 function fieldsOf(value: unknown): number {
@@ -71,10 +73,13 @@ const flat = (fields: number) => Object.fromEntries(Array.from({ length: fields 
 const nested = (levels: number): unknown => levels <= 1 ? {} : { next: nested(levels - 1) };
 
 describe("operations HTTP per-operation request allowances", () => {
-  it("declares 256 KiB raw for knowledge.create_thread and the 11 content writes, and the attachment upload and manifest their own", () => {
+  it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes and the two project registration writes, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
-    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort()).toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies)].sort());
-    for (const operation of ["knowledge.create_thread", ...writes]) expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
+    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort())
+      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites].sort());
+    for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites]) {
+      expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
+    }
     for (const read of reads) expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, read), read).toBe(false);
     expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationBodyBytes)).toBe(true);
   });
@@ -93,6 +98,11 @@ describe("operations HTTP per-operation request allowances", () => {
     }
     for (const operation of ["knowledge.create_thread", ...writes]) {
       for (const listener of ["api", "unix", "worker"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(256 * KIB);
+    }
+    // The worker listener serves no project mutation and keeps its default for the two registration writes.
+    for (const operation of projectRegistrationWrites) {
+      for (const listener of ["api", "unix"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(256 * KIB);
+      expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", operation), operation).toBe(64 * KIB);
     }
     // Inherited names are never allowances.
     for (const operation of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {

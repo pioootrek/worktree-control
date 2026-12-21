@@ -185,6 +185,29 @@ export class GodotWebService {
     if (this.ending.get(projectId)?.session === session) this.ending.delete(projectId);
   }
 
+  /**
+   * Whether no preview of this registration remains (D3-3b). Called
+   * synchronously inside database admission, under the registration's
+   * lifecycle hold, immediately before a move or detach. A live session
+   * refuses. An ended session settles under the same condition as
+   * `drainEnding`: no export in flight, and cleanup confirmed by the queue's
+   * finalization observer or by the run's durable receipt. A receipt found
+   * here is cached on the entry, so the `forget` after a detach still drains
+   * it once the registration's run cascade has deleted the row. Nothing is
+   * cancelled, ended, drained or removed.
+   */
+  registrationSettled(projectId: string): boolean {
+    if (this.sessions.has(projectId)) return false;
+    const ended = this.ending.get(projectId);
+    if (!ended) return true;
+    if (ended.session.activeRunId) return false;
+    if (!ended.cleanupFinalized) {
+      if (!cleanupFinalized(this.options.store.getTestRun(ended.runId))) return false;
+      ended.cleanupFinalized = true;
+    }
+    return true;
+  }
+
   async forget(projectId: string): Promise<void> {
     await this.drain(projectId);
     this.stopped.delete(projectId);

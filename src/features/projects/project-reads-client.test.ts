@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects, projectStatus, projectWorktrees,
-  type ProjectReadCredential,
+  ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
+  projectHeader, projectRegistrations, projectStatus, projectWorktrees, type ProjectMutationId, type ProjectReadCredential,
 } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
@@ -157,7 +157,7 @@ const agentDescription = () => ({
 });
 
 const summary = (registrationId: string, extra: Record<string, unknown> = {}) => ({
-  registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", ...extra,
+  registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", mappingVersion: 1, ...extra,
 });
 const item = (projectId: string, registrations: unknown[] = [], extra: Record<string, unknown> = {}) => ({
   projectId, name: `${projectId} project`, status: "active", registrations, registrationsTruncated: false, ...extra,
@@ -911,5 +911,356 @@ describe("project reads client: Knowledge attachment operations (D3-2c)", () => 
     await expect(knowledgeOperation(installation, "attachment_policy", { projectId: "alpha" })).resolves.toEqual(policy);
     stub(() => padded(policy, 256 * 1024 + 1));
     await refused(knowledgeOperation(installation, "attachment_policy", { projectId: "alpha" }), 0, "malformed_response");
+  });
+});
+
+// Registration summaries -------------------------------------------------------
+
+describe("project reads client: observed mapping versions", () => {
+  it("accepts a positive mapping version or null for an unstamped row", async () => {
+    stub(page([item("alpha", [summary("reg-a", { mappingVersion: 7 }), summary("reg-b", { mappingVersion: null })])]));
+    const [alpha] = await listAllProjects(installation);
+    expect(alpha!.registrations.map(registration => registration.mappingVersion)).toEqual([7, null]);
+  });
+
+  it("refuses a missing or invalid mapping version in a list, a detail and a compact entry", async () => {
+    const missing = (registrationId: string) => { const value: Record<string, unknown> = summary(registrationId); delete value.mappingVersion; return value; };
+    for (const bad of [0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1, undefined]) {
+      const entry = bad === undefined ? missing("reg-a") : summary("reg-a", { mappingVersion: bad });
+      stub(page([item("alpha", [entry])]));
+      await refused(listAllProjects(installation), 0, "malformed_response");
+      // An undefined field is left out of the JSON body.
+      stub(json(200, status({ registrations: [{ ...detail("reg-a"), mappingVersion: entry.mappingVersion }] })));
+      await refused(projectStatus(installation, "alpha"), 0, "malformed_response");
+      stub(json(200, status({ compact: true, registrations: [entry] })));
+      await refused(projectRegistrations(installation, "alpha", { compact: true }), 0, "malformed_response");
+    }
+  });
+});
+
+// project.status pages ---------------------------------------------------------
+
+describe("project reads client: every registration through project.status pages", () => {
+  const pageOf = (registrations: unknown[], truncated: boolean, extra: Record<string, unknown> = {}) =>
+    json(200, status({ registrations, registrationsTruncated: truncated, ...extra }));
+  const detailPage = (prefix: string, count: number, truncated: boolean, extra: Record<string, unknown> = {}) =>
+    pageOf(ids(count, prefix).map(id => detail(id)), truncated, extra);
+
+  it("follows each truncated page strictly after its last registration", async () => {
+    const fetch = stub((_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 3, false)));
+    const result = await projectStatus(installation, "alpha");
+    expect(result.registrations).toHaveLength(19);
+    expect(result.registrationsTruncated).toBe(false);
+    expect(result.compact).toBe(false);
+    expect(fetch.mock.calls.map((_call, index) => sent(fetch, index).body)).toEqual([
+      { projectId: "alpha", compact: false }, { projectId: "alpha", compact: false, afterRegistrationId: "a0015" },
+    ]);
+  });
+
+  it("accepts an empty last page", async () => {
+    stub((_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : pageOf([], false)));
+    expect((await projectRegistrations(installation, "alpha")).registrations).toHaveLength(16);
+  });
+
+  it("reads compact summaries when asked", async () => {
+    const fetch = stub((_body, _init, index) => index === 0
+      ? pageOf(ids(16, "a").map(id => summary(id)), true, { compact: true })
+      : pageOf([summary("b0000")], false, { compact: true }));
+    const result = await projectRegistrations(session, "alpha", { compact: true });
+    expect(result.compact).toBe(true);
+    expect(result.registrations.at(-1)).toEqual(summary("b0000"));
+    expect(sent(fetch, 1).body).toEqual({ projectId: "alpha", compact: true, afterRegistrationId: "a0015" });
+  });
+
+  it("refuses a page of the other form, about another project or with a detail among summaries", async () => {
+    const cases: [boolean, Handler, string][] = [
+      [true, () => pageOf([summary("a")], false), "mismatched_response"],
+      [false, () => pageOf([detail("a")], false, { compact: true }), "mismatched_response"],
+      [true, () => pageOf([detail("a")], false, { compact: true }), "malformed_response"],
+      [false, (_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 1, false, { projectId: "beta" })), "mismatched_response"],
+      [false, (_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 1, false, { compact: true })), "mismatched_response"],
+    ];
+    for (const [compact, handler, reason] of cases) {
+      stub(handler);
+      await refused(projectRegistrations(installation, "alpha", { compact }), 0, reason);
+    }
+  });
+
+  it("refuses pages that repeat, reorder or go back, and a short truncated page", async () => {
+    const scenarios: Handler[] = [
+      (_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("a", 1, false)),
+      (_body, _init, index) => (index === 0 ? detailPage("b", 16, true) : detailPage("a", 1, false)),
+      (_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : pageOf([detail("a0015")], false)),
+      (_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : pageOf([detail("b2"), detail("b1")], false)),
+      () => detailPage("a", 15, true),
+      () => pageOf([], true),
+      () => detailPage("a", 17, false),
+    ];
+    for (const handler of scenarios) {
+      stub(handler);
+      await refused(projectRegistrations(installation, "alpha"), 0, "malformed_response");
+    }
+  });
+
+  it("refuses a project whose name, status, revision or authority changed between pages", async () => {
+    for (const change of [{ name: "Renamed" }, { status: "archived" }, { revision: 4 }, { writable: false }]) {
+      const fetch = stub((_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 1, false, change)));
+      await refused(projectRegistrations(session, "alpha"), 0, "project_changed");
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("stops at the catalogue's registration bound instead of paging forever", async () => {
+    const fetch = stub((_body, _init, index) => detailPage(`p${String(index).padStart(3, "0")}-`, 16, true));
+    await refused(projectRegistrations(installation, "alpha"), 0, "too_many_registrations");
+    // 312 full pages hold 4992 registrations; the 313th passes the 5000 bound.
+    expect(fetch).toHaveBeenCalledTimes(313);
+  });
+
+  it("stops paging when cancelled while a page is answered", async () => {
+    const controller = new AbortController();
+    const reason = new Error("left the page");
+    const fetch = stub((_body, _init, index) => {
+      if (index === 0) controller.abort(reason);
+      return detailPage(`a${index}`, 16, true);
+    });
+    await expect(projectRegistrations(installation, "alpha", { signal: controller.signal })).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads a header from the first detail page alone, with the header fields only", async () => {
+    const fetch = stub((_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 1, false)));
+    expect(await projectHeader(installation, "alpha")).toEqual({ projectId: "alpha", name: "Alpha", status: "active", revision: 3, writable: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sent(fetch).path).toBe("/api/operations/project.status");
+    expect(sent(fetch).body).toEqual({ projectId: "alpha", compact: false });
+  });
+
+  it("checks a header's one page as the first page of the paged read", async () => {
+    const cases: [ProjectReadCredential, unknown, string][] = [
+      [installation, status({ projectId: "beta" }), "mismatched_response"],
+      [installation, status({ compact: true }), "mismatched_response"],
+      [installation, status({ writable: false }), "mismatched_response"],
+      [installation, status({ registrations: [detail("reg-a")], registrationsTruncated: true }), "malformed_response"],
+      [installation, status({ registrations: [detail("reg-b"), detail("reg-a")] }), "malformed_response"],
+      [session, status({ revision: 0 }), "malformed_response"],
+    ];
+    for (const [credential, body, reason] of cases) {
+      const fetch = stub(json(200, body));
+      await refused(projectHeader(credential, "alpha"), 0, reason);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    stub(refusal("not_found", 404, "resource_not_found"));
+    await refused(projectHeader(session, "alpha"), 404, "resource_not_found");
+  });
+
+  it("refuses an invalid form or project ID without a request", async () => {
+    const fetch = stub(json(200, status()));
+    await refused(projectHeader(installation, "-alpha"), 0, "invalid_project_id");
+    await refused(projectRegistrations(installation, "alpha", { compact: "yes" as unknown as boolean }), 0, "invalid_input");
+    await refused(projectRegistrations(installation, "-alpha"), 0, "invalid_project_id");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+// Project mutations ------------------------------------------------------------
+
+describe("project reads client: project mutations", () => {
+  const KEY = "create-1";
+  const createInput = () => ({ name: "Project", registration: { repositoryPath: "/work/repo", port: 3000 } });
+  const created = (extra: Record<string, unknown> = {}) => ({
+    project: { projectId: "p-new", name: "Project", status: "active", revision: 1 },
+    registration: { registrationId: "r-new", projectId: "p-new", name: "Project", port: 3000, mappingVersion: 1, ...extra },
+  });
+  const moveInput = () => ({ registrationId: "reg-a", expectedMappingVersion: 3, destinationProjectId: "beta" });
+  const movedAnswer = (extra: Record<string, unknown> = {}) => ({
+    registration: { registrationId: "reg-a", projectId: "beta", name: "reg-a app", port: 3000, mappingVersion: 4, ...extra },
+  });
+  const mutationRefusal = (category: string, status: number, reason: string, retry: string, effect: string | null) =>
+    json(status, { error: { category, status, reason, retry, effect } });
+
+  it("knows the six mutations only", () => {
+    expect(["project.create", "project.archive", "project.restore", "registration.attach", "registration.detach", "registration.move"].every(isProjectMutationId)).toBe(true);
+    for (const name of ["project.delete", "project.status", "constructor", "", 1, null]) expect(isProjectMutationId(name)).toBe(false);
+  });
+
+  it("sends the input once with its key in the header and delivers the checked result", async () => {
+    const fetch = stub(json(200, created()));
+    const result = await projectMutation(installation, "project.create", createInput(), { idempotencyKey: KEY });
+    expect(result).toEqual(created());
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const request = sent(fetch);
+    expect(request.path).toBe("/api/operations/project.create");
+    expect(request.body).toEqual(createInput());
+    expect(request.headers.get("Idempotency-Key")).toBe(KEY);
+    expect(request.init.redirect).toBe("error");
+  });
+
+  it("sends no key header without a key", async () => {
+    const fetch = stub(json(200, movedAnswer()));
+    expect(await projectMutation(session, "registration.move", moveInput())).toEqual(movedAnswer());
+    expect(sent(fetch).headers.has("Idempotency-Key")).toBe(false);
+    expect(sent(fetch).init.credentials).toBe("same-origin");
+  });
+
+  /**
+   * One request and success of each of the six mutations, as the controller's projection releases them, and an
+   * answer that disagrees with the request in one field.
+   */
+  const SIX: readonly (readonly [ProjectMutationId, Record<string, unknown>, () => unknown, () => unknown])[] = [
+    ["project.create", { name: "Solo" },
+      () => ({ project: { projectId: "p-solo", name: "Solo", status: "active", revision: 1 }, registration: null }),
+      () => ({ project: { projectId: "p-solo", name: "Other", status: "active", revision: 1 }, registration: null })],
+    ["project.archive", { projectId: "alpha", expectedRevision: 3 },
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 4 } }),
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 5 } })],
+    ["project.restore", { projectId: "alpha", expectedRevision: 3 },
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "active", revision: 4 } }),
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 4 } })],
+    ["registration.attach", { projectId: "alpha", name: "Web", repositoryPath: "/work/web", port: 3100 },
+      () => ({ registration: { registrationId: "r-web", projectId: "alpha", name: "Web", port: 3100, mappingVersion: 1 } }),
+      () => ({ registration: { registrationId: "r-web", projectId: "alpha", name: "Web", port: 3101, mappingVersion: 1 } })],
+    ["registration.detach", { registrationId: "reg-a", expectedMappingVersion: 3 },
+      () => ({ registrationId: "reg-a", projectId: null, detached: true }),
+      () => ({ registrationId: "reg-b", projectId: null, detached: true })],
+    ["registration.move", moveInput(), () => movedAnswer(), () => movedAnswer({ projectId: "alpha" })],
+  ];
+
+  it("sends each of the six mutations to its own operation once, with the raw input and its key, and delivers the checked result", async () => {
+    expect(SIX.map(([operation]) => operation)).toEqual(["project.create", "project.archive", "project.restore", "registration.attach", "registration.detach", "registration.move"]);
+    for (const credential of [installation, session, open]) {
+      for (const [operation, input, answer] of SIX) {
+        const fetch = stub(json(200, answer()));
+        await expect(projectMutation(credential, operation, input, { idempotencyKey: KEY }), operation).resolves.toEqual(answer());
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const request = sent(fetch);
+        expect(request.path).toBe(`/api/operations/${operation}`);
+        expect(request.init.body).toBe(JSON.stringify(input));
+        expect(request.headers.get("Idempotency-Key")).toBe(KEY);
+        expect(request.headers.has("Coordination-Session")).toBe(false);
+        expect(request.headers.get("Authorization")).toBe(credential === installation ? `Bearer ${INSTALLATION_TOKEN}` : null);
+        expect(request.init).toMatchObject({ method: "POST", mode: "same-origin", cache: "no-store", redirect: "error",
+          credentials: credential === session ? "same-origin" : "omit" });
+      }
+    }
+  });
+
+  it("delivers no success of any mutation that disagrees with its request, after one request and with the effect unknown", async () => {
+    for (const [operation, input, , disagreeing] of SIX) {
+      const fetch = stub(json(200, disagreeing()));
+      const error = await refused(projectMutation(installation, operation, input, { idempotencyKey: KEY }), 0, "mismatched_response");
+      expect(error.effect, operation).toBe("unknown");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("keeps each mutation's released conflict definite and never repeats it", async () => {
+    for (const [operation, input] of SIX) {
+      const fetch = stub(mutationRefusal("conflict", 409, "revision_conflict", "none", "not_started"));
+      const error = await refused(projectMutation(installation, operation, input, { idempotencyKey: KEY }), 409, "revision_conflict");
+      expect([error.category, error.retry, error.effect]).toEqual(["conflict", "none", "not_started"]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("allows create and attach a Godot Web configuration above the listener's 64 KiB default", async () => {
+    const godotWeb = {
+      exporter: { kind: "command", command: ["godot", ...Array.from({ length: 31 }, () => "\u20ac".repeat(512))], outputDirectory: "build" },
+      watch: { paths: Array.from({ length: 16 }, () => "a".repeat(240)), ignore: Array.from({ length: 64 }, () => "b".repeat(240)) },
+    };
+    const registration = { repositoryPath: `/${"\u20ac".repeat(4095)}`, launchPreset: "godot-web", godotWeb };
+    const cases: readonly (readonly [ProjectMutationId, Record<string, unknown>, unknown])[] = [
+      ["project.create", { name: "Game", registration },
+        { project: { projectId: "p-game", name: "Game", status: "active", revision: 1 }, registration: { registrationId: "r-game", projectId: "p-game", name: "Game", port: 3000, mappingVersion: 1 } }],
+      ["registration.attach", { projectId: "alpha", name: "Game", ...registration },
+        { registration: { registrationId: "r-game", projectId: "alpha", name: "Game", port: 3000, mappingVersion: 1 } }],
+    ];
+    for (const [operation, input, answer] of cases) {
+      const fetch = stub(json(200, answer));
+      await expect(projectMutation(installation, operation, input, { idempotencyKey: KEY }), operation).resolves.toEqual(answer);
+      expect(new TextEncoder().encode(String(sent(fetch).init.body)).byteLength).toBeGreaterThan(64 * 1024);
+    }
+  });
+
+  it("refuses an input or key it will not send, without a request", async () => {
+    const fetch = stub(json(200, created()));
+    await refused(projectMutation(installation, "project.delete" as "project.create", createInput()), 0, "unknown_operation");
+    await refused(projectMutation(installation, "project.create", { ...createInput(), idempotencyKey: KEY }), 0, "invalid_input");
+    await refused(projectMutation(installation, "project.create", { name: "" }), 0, "invalid_input");
+    await refused(projectMutation(installation, "registration.move", { registrationId: "reg-a", expectedMappingVersion: 3 }), 0, "invalid_input");
+    await refused(projectMutation(installation, "project.create", [] as unknown as object), 0, "invalid_input");
+    await refused(projectMutation(installation, "project.create", createInput(), { idempotencyKey: "has space" }), 0, "invalid_idempotency_key");
+    await refused(projectMutation(installation, "project.create", createInput(), { idempotencyKey: "" }), 0, "invalid_idempotency_key");
+    await refused(projectMutation({ kind: "installation", token: "wsi_short" }, "project.create", createInput()), 0, "invalid_credential");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("confirms the result against the body sent, not the caller's object", async () => {
+    const input = createInput();
+    stub(() => { input.name = "Changed"; return json(200, created()); });
+    expect(await projectMutation(installation, "project.create", input, { idempotencyKey: KEY })).toEqual(created());
+  });
+
+  it("delivers a malformed or mismatched success as an unknown effect", async () => {
+    const cases: [unknown, string][] = [
+      [created({ port: 3001 }), "mismatched_response"],
+      [{ ...created(), registration: null }, "mismatched_response"],
+      [created({ repositoryPath: "/work/repo" }), "malformed_response"],
+      [created({ mappingVersion: null }), "malformed_response"],
+      [[], "malformed_response"],
+    ];
+    for (const [body, reason] of cases) {
+      const fetch = stub(json(200, body));
+      const error = await refused(projectMutation(installation, "project.create", createInput(), { idempotencyKey: KEY }), 0, reason);
+      expect(error.effect).toBe("unknown");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    for (const body of [movedAnswer({ mappingVersion: 3 }), movedAnswer({ projectId: "alpha" }), movedAnswer({ registrationId: "reg-b" })]) {
+      stub(json(200, body));
+      expect((await refused(projectMutation(installation, "registration.move", moveInput()), 0, "mismatched_response")).effect).toBe("unknown");
+    }
+  });
+
+  it("never resends: a transport failure, a torn answer or a redirect is an unknown effect after one request", async () => {
+    const answers: [() => Response | Promise<Response>, number, string][] = [
+      [() => Promise.reject(new TypeError("network")), 0, "transport_failed"],
+      [() => new Response(tornBody('{"project":'), { status: 200, headers: { "Content-Type": "application/json" } }), 0, "transport_failed"],
+      [() => new Response("<html>", { status: 502, headers: { "Content-Type": "text/html" } }), 502, "malformed_error"],
+      [() => new Response("{}", { status: 409, headers: { "Content-Type": "application/json" } }), 409, "malformed_error"],
+      [() => new Response(null, { status: 302, headers: { Location: "/login" } }), 0, "redirected"],
+    ];
+    for (const [answer, status, reason] of answers) {
+      const fetch = vi.fn(() => Promise.resolve().then(answer));
+      vi.stubGlobal("fetch", fetch);
+      const error = await refused(projectMutation(installation, "project.create", createInput(), { idempotencyKey: KEY }), status, reason);
+      expect(error.effect).toBe("unknown");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("keeps a released refusal's own effect and never repeats the request", async () => {
+    const refusals: [Response, number, string, string | null][] = [
+      [mutationRefusal("conflict", 409, "mapping_version_conflict", "none", "not_started"), 409, "mapping_version_conflict", "not_started"],
+      [mutationRefusal("outcome_unknown", 409, "inconsistent_result", "inspect_first", "unknown"), 409, "inconsistent_result", "unknown"],
+      [mutationRefusal("busy", 503, "registration_busy", "retry", "not_started"), 503, "registration_busy", "not_started"],
+      [mutationRefusal("conflict", 409, "revision_conflict", "none", null), 409, "revision_conflict", null],
+    ];
+    for (const [answer, status, reason, effect] of refusals) {
+      const fetch = stub(answer);
+      const error = await refused(projectMutation(installation, "registration.move", moveInput()), status, reason);
+      expect(error.effect).toBe(effect);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    // `outcome_unknown` is released only with the unknown effect.
+    stub(mutationRefusal("outcome_unknown", 409, "inconsistent_result", "inspect_first", "committed"));
+    expect((await refused(projectMutation(installation, "registration.move", moveInput()), 409, "malformed_error")).effect).toBe("unknown");
+  });
+
+  it("rejects with the signal's reason when cancelled after sending, after one request", async () => {
+    const controller = new AbortController();
+    const reason = new Error("left the page");
+    const fetch = stub(() => { controller.abort(reason); return json(200, created()); });
+    await expect(projectMutation(installation, "project.create", createInput(), { signal: controller.signal })).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

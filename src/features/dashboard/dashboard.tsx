@@ -10,8 +10,9 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { EmptyState } from "@/features/dashboard/empty-state";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { McpStatusDialog } from "@/features/mcp/mcp-status-dialog";
-import { AddProjectDialog } from "@/features/projects/add-project-dialog";
 import { ProjectCard } from "@/features/projects/project-card";
+import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
+import type { ProjectId } from "@/features/projects/project-reads-client";
 import { CapacityDialog } from "@/features/runtime/capacity-dialog";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
@@ -20,7 +21,7 @@ import { TelemetryDashboard } from "@/features/telemetry/telemetry-dashboard";
 import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
 import { dashboardSummary, type TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
-import { AlertTriangle, CheckCircle2, Gauge, Languages, LoaderCircle, LogOut, Moon, Radio, Settings2, Sun, TestTube2, Users, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FolderCog, Gauge, Languages, LoaderCircle, LogOut, Moon, Radio, Settings2, Sun, TestTube2, Users, X } from "lucide-react";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { ProjectNavigation, projectSections, type ProjectSection } from "./project-navigation";
 import { ProjectSwitcher } from "./project-switcher";
@@ -32,6 +33,27 @@ import { AccessTokenForm } from "./access-token-form";
 import { OPEN_ACCESS, refreshFailureHidesProjects, type RefreshFailure, useDashboard } from "./use-dashboard";
 
 type SystemDialog = "capacity" | "queue" | "mcp" | "backups" | "user-backups" | "accounts";
+
+/**
+ * One opening of the project management dialog, for one session. `sequence` grows with every opening and keys the
+ * dialog, so each opening starts from its own initial target without a draft of an earlier one. `trigger` is the
+ * control that asked, when it can take focus back; otherwise focus returns to `origin`'s stable trigger.
+ */
+interface ProjectDialogState {
+  session: number;
+  sequence: number;
+  open: boolean;
+  action: "create" | "manage" | "detach";
+  registrationId: string | null;
+  /**
+   * The registration's parent in the registry read behind its card, or null when that read showed it parentless or
+   * did not show it. The dialog reads this project again and confirms only what that read shows; without a parent it
+   * locates the registration in its own list.
+   */
+  projectId: ProjectId | null;
+  origin: "project" | "system";
+  trigger: HTMLElement | null;
+}
 
 const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   refused: "dashboard.refresh.refused",
@@ -46,7 +68,7 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -57,7 +79,13 @@ export function Dashboard() {
     return () => { clearTimeout(timer); window.removeEventListener("popstate", sync); };
   }, []);
   /**
-   * The system dialogs and the Add project dialog belong to one session.
+   * A control that took focus back from project management and may leave with the change the dialog reported, such
+   * as a detached registration's card or the empty state after a registration was added. Cleared when focus moves on,
+   * when another dialog opens, or when the project or section changes.
+   */
+  const focusFallback = useRef<{ session: number; target: HTMLElement } | null>(null);
+  /**
+   * The system dialogs and the project management dialog belong to one session.
    * `sessionGeneration` changes exactly when a session starts, ends or is
    * refused: a sign-out, a refused credential, a change to open mode or a new
    * sign-in, even with the same token. A dialog state recorded for an older
@@ -67,9 +95,16 @@ export function Dashboard() {
    * answer of a discarded dialog can neither open nor close a newer session's
    * dialog, and its focus return leaves focus where the next view put it.
    */
-  const [addDialog, setAddDialog] = useState({ session: sessionGeneration, open: false });
-  const addDialogOpen = addDialog.session === sessionGeneration && addDialog.open;
-  const openAddDialog = () => setAddDialog({ session: sessionGeneration, open: true });
+  const [projectDialogState, setProjectDialogState] = useState<ProjectDialogState | null>(null);
+  const projectDialog = projectDialogState?.session === sessionGeneration ? projectDialogState : null;
+  /**
+   * Project management needs this session's credential and tab binding, and is offered only after this session's
+   * registry list succeeded, even when it released no registration. Without them no trigger is shown and nothing
+   * opens. An opened dialog stays while the binding does: it reads the registry itself, so a later failed refresh of
+   * the list does not discard its draft.
+   */
+  const projectManagement = knowledge !== null && projectsListed;
+  const projectDialogOpen = knowledge !== null && projectDialog?.open === true;
   const [systemDialogState, setSystemDialogState] = useState<{ session: number; kind: SystemDialog } | null>(null);
   const systemDialog = systemDialogState?.session === sessionGeneration ? systemDialogState.kind : null;
   const openSystemDialog = (kind: SystemDialog) => setSystemDialogState({ session: sessionGeneration, kind });
@@ -83,6 +118,21 @@ export function Dashboard() {
     if (next) return { session: sessionGeneration, kind };
     return current?.kind === kind ? null : current;
   });
+  /**
+   * Starts one opening of project management for this render's session. Like `changeSystemDialog`, an older render's
+   * callback never replaces the state of a newer session.
+   */
+  const openProjectDialog = (action: ProjectDialogState["action"], origin: ProjectDialogState["origin"], options: { registrationId?: string; projectId?: ProjectId | null; trigger?: HTMLElement } = {}) => {
+    if (!projectManagement) return;
+    focusFallback.current = null;
+    setProjectDialogState(current => current && current.session > sessionGeneration ? current : {
+      session: sessionGeneration, sequence: (current?.sequence ?? 0) + 1, open: true, action, origin,
+      registrationId: options.registrationId ?? null, projectId: options.projectId ?? null, trigger: options.trigger ?? null,
+    });
+  };
+  /** Opens or closes one opening only: a late callback of an earlier opening or session changes nothing. */
+  const changeProjectDialog = (sequence: number) => (next: boolean) => setProjectDialogState(current =>
+    current && current.session === sessionGeneration && current.sequence === sequence ? { ...current, open: next } : current);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [systemOpen, setSystemOpen] = useState(false);
   const systemTrigger = useRef<HTMLButtonElement>(null);
@@ -104,12 +154,43 @@ export function Dashboard() {
   const returnToProject = () => {
     if (shouldReturnFocus()) (projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)?.focus();
   };
+  /** Called from the dialog's focus return only: it reads and writes refs, so render never invokes it. */
+  const returnFromProjectDialog = (state: ProjectDialogState) => {
+    if (!shouldReturnFocus()) return;
+    const target = state.trigger;
+    if (!target?.isConnected || target.getClientRects().length === 0) {
+      if (state.origin === "system") returnToSystem();
+      else returnToProject();
+      return;
+    }
+    target.focus();
+    const watch = { session: state.session, target };
+    focusFallback.current = watch;
+    const moved = (event: FocusEvent) => {
+      if (event.relatedTarget === null) return;
+      target.removeEventListener("focusout", moved);
+      if (focusFallback.current === watch) focusFallback.current = null;
+    };
+    target.addEventListener("focusout", moved);
+  };
+  // The refresh after a change removed the control focus returned to: focus moves to a stable trigger of the same
+  // session instead of staying on the page body. Focus the user already moved elsewhere stays.
+  useEffect(() => {
+    const watch = focusFallback.current;
+    if (!watch || watch.target.isConnected) return;
+    focusFallback.current = null;
+    if (watch.session !== sessionGeneration) return;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body) return;
+    (projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)?.focus();
+  }, [data.projects, sessionGeneration]);
   const { dark, toggle: toggleTheme } = useTheme();
   const { selectedProjectId, selectProject } = useProjectSelection();
   const allProjects = selectedProjectId === ALL_PROJECTS;
   const selectedSnapshot = data.projects.find(({ project }) => project.id === selectedProjectId) ?? data.projects[0];
 
   const selectSection = (next: ProjectSection) => {
+    focusFallback.current = null;
     setSection(next);
     const url = new URL(window.location.href);
     if (next === "worktrees") url.searchParams.delete("view");
@@ -144,15 +225,16 @@ export function Dashboard() {
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
             <SidebarTrigger aria-label={t("dashboard.toggleNavigation")} />
             {section !== "knowledge" && data.projects.length > 0 ? (
-              <ProjectSwitcher triggerRef={projectTrigger} projects={data.projects.map(({ project }) => project)} selectedProjectId={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id ?? null} onSelect={(id) => { selectProject(id); window.scrollTo({ top: 0, behavior: "instant" }); }} onAddProject={openAddDialog} />
+              <ProjectSwitcher triggerRef={projectTrigger} projects={data.projects.map(({ project }) => project)} selectedProjectId={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id ?? null} onSelect={(id) => { focusFallback.current = null; selectProject(id); window.scrollTo({ top: 0, behavior: "instant" }); }} onAddProject={projectManagement ? () => openProjectDialog("create", "project") : undefined} />
             ) : null}
             <h1 className={section !== "knowledge" && data.projects.length > 0 ? "sr-only sm:not-sr-only sm:min-w-0 sm:truncate sm:border-l sm:border-border sm:pl-3 sm:text-lg sm:font-semibold" : "min-w-0 truncate text-base font-semibold sm:text-lg"}>{sectionLabel}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             <DropdownMenu open={systemOpen} onOpenChange={setSystemOpen}>
               <DropdownMenuTrigger asChild><Button ref={systemTrigger} variant="ghost" size="sm" aria-label={t("layout.system")} className="px-2 sm:px-3"><Gauge aria-hidden /><span className="hidden sm:inline">{t("layout.system")}</span>{(error || refreshFailure || (!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown"))) && <span className="size-2 rounded-full bg-destructive" aria-hidden />}</Button></DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={(event) => { if (systemDialog) event.preventDefault(); }}>
+              <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={(event) => { if (systemDialog || projectDialogOpen) event.preventDefault(); }}>
                 {!loading && !accessRequired && <DropdownMenuLabel>{dashboardSummary(locale, runningCount, data.projects.length)}</DropdownMenuLabel>}
+                {projectManagement && <DropdownMenuItem onSelect={() => openProjectDialog("manage", "system")}><FolderCog aria-hidden />{t("project.manage")}</DropdownMenuItem>}
                 <DropdownMenuItem onSelect={() => openSystemDialog("capacity")}><Gauge aria-hidden />{t("capacity.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.capacity.enabled ? `${data.capacity.used}/${data.capacity.limit}` : data.capacity.used}</span></DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openSystemDialog("queue")}><TestTube2 aria-hidden />{t("tests.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.testQueue.running}/{data.testQueue.limit}{data.testQueue.queued ? ` +${data.testQueue.queued}` : ""}</span></DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openSystemDialog("user-backups")}><Gauge aria-hidden />{t("userBackups.title")}</DropdownMenuItem>
@@ -183,15 +265,26 @@ export function Dashboard() {
         <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
         <TestQueueDialog key={`queue:${sessionGeneration}`} status={data.testQueue} mutate={mutate} setError={setError} open={systemDialog === "queue"} onOpenChange={changeSystemDialog("queue")} returnFocus={returnToSystem} />
         <McpStatusDialog key={`mcp:${sessionGeneration}`} status={data.mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
-        <AddProjectDialog
-          key={`add-project:${sessionGeneration}`}
-          open={addDialogOpen}
-          onOpenChange={next => setAddDialog(current => current.session === sessionGeneration ? { ...current, open: next } : current)}
-          mutate={mutate}
-          token={token}
-          showTrigger={false}
-          returnFocus={returnToProject}
-        />
+        {/*
+          The one project management dialog: Add project, Manage projects and a card's detach all open it. It reads the
+          registry itself on opening, with this session's credential and tab binding, and reports a change it made,
+          which re-reads this session's bootstrap and nothing for a replaced one.
+        */}
+        {knowledge && projectDialog && (
+          <ProjectManagementDialog
+            key={`project-management:${sessionGeneration}:${projectDialog.sequence}`}
+            open={projectDialog.open}
+            onOpenChange={changeProjectDialog(projectDialog.sequence)}
+            credential={knowledge.credential}
+            coordination={knowledge.coordination}
+            onSessionLost={knowledge.onSessionLost}
+            onChanged={refreshProjects}
+            returnFocus={() => returnFromProjectDialog(projectDialog)}
+            initialAction={projectDialog.action}
+            {...(projectDialog.registrationId === null ? {} : { initialRegistrationId: projectDialog.registrationId })}
+            {...(projectDialog.projectId === null ? {} : { initialProjectId: projectDialog.projectId })}
+          />
+        )}
         {data.authentication?.mode === "open" && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("access.openMode", { listen: data.authentication.listen })}</p>}
         {!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown") && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("layout.mcpUnavailable", { state: t(`mcp.phase.${data.mcp.phase}`) })}</p>}
 
@@ -247,10 +340,10 @@ export function Dashboard() {
           knowledge && <KnowledgeDashboard key={`knowledge:${sessionGeneration}`} credential={knowledge.credential} coordination={knowledge.coordination} access={knowledge.access} change={knowledgeChange} onSessionLost={knowledge.onSessionLost} />
         ) : data.projects.length === 0 && section !== "resources" ? (
           // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
-          projectsUnavailable || incompleteProjects.length > 0 ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={openAddDialog} />
+          projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} />)}
+            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
           </section>
         )}
         </div>

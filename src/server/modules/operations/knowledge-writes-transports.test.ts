@@ -521,9 +521,10 @@ describe("knowledge.create_thread on MCP", () => {
     const c = await t.client(t.f.installationSecret);
     // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too,
     // with all 32 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included; D3-2c: the five
-    // attachment tools) from the independent fixture list.
+    // attachment tools) from the independent fixture list, and the project reads beside the six project and registration mutations (D3-3b).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
+      ...EXPECTED_KNOWLEDGE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
@@ -649,11 +650,19 @@ describe("knowledge.create_thread on MCP", () => {
       "knowledge.update_task": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, title: "Title", description: "Description", priority: "now", status: "done" },
       "knowledge.update_task_state": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, state: TASK_STATE, status: "in_progress" },
       // D3-2c: the one attachment write, the upload; the other four attachment operations are reads.
-      "knowledge.create_attachment": { projectId: "project-a", recordKind: "memory", recordId: "m-1", filename: "notes.txt", mediaType: "text/plain", dataBase64: "aGk=" } };
+      "knowledge.create_attachment": { projectId: "project-a", recordKind: "memory", recordId: "m-1", filename: "notes.txt", mediaType: "text/plain", dataBase64: "aGk=" },
+      // D3-3b: the six project and registration mutations, mounted on MCP for every caller.
+      "project.create": { name: "Project" },
+      "project.archive": { projectId: "project-a", expectedRevision: 1 },
+      "project.restore": { projectId: "project-a", expectedRevision: 1 },
+      "registration.attach": { projectId: "project-a", name: "Registration", repositoryPath: "/repo/project-a" },
+      "registration.detach": { registrationId: "registration-a", expectedMappingVersion: 1 },
+      "registration.move": { registrationId: "registration-a", expectedMappingVersion: 1, destinationProjectId: "project-b" } };
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
     for (const id of ["coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_CONTENT_WRITES,
-      ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(26);
+      ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach", "registration.detach",
+      "registration.move"]) expect(mutations, id).toContain(id);
+    expect(Object.keys(valid)).toHaveLength(32);
     expect(Object.keys(valid).sort()).toEqual(mutations);
     for (const id of mutations) {
       const operation = t.built.registry.get(id)!;

@@ -1,5 +1,4 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
@@ -9,16 +8,21 @@ import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { AuthenticationService, loadAuthenticationProvider, ProviderKnowledgeApplication, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
+import type { ControlService } from "@/server/control-service";
+import type { DirectoryBrowser } from "@/server/directory-browser";
+import { EventStream } from "@/server/events";
+import { createControllerServer } from "@/server/http-server";
+import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type ProviderSessionActor } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { cliFixture } from "./cli-provider-fixture";
-import { BrowserClient } from "./browser-authentication-fixture";
-import { projectStatusWrite } from "./legacy-knowledge-probes";
+import { BrowserClient, refusedWith, trustFixturePeer } from "./browser-authentication-fixture";
+import { lifetimeOperations } from "./isolated-browser-composition";
+import { providerAuthority, RETIRED_KNOWLEDGE_ROUTE } from "./legacy-knowledge-probes";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, count, readCommitted } from "./fixture";
 import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
-import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
+import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedKnowledgeProject, seedProjectRole } from "./account-seeds";
 
 const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 let peerSequence = 1;
@@ -45,11 +49,14 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     seedHuman(store, EXISTING_HUMAN);
     const project = seedKnowledgeProject(store, "Existing project");
     seedHumanKnowledge(store, EXISTING_HUMAN, project.id, ["knowledge:read", "knowledge:write"]);
+    // The human manages the project (project:manage) only through the maintainer role the role writer grants.
+    seedProjectRole(store, EXISTING_HUMAN, project.id, "maintainer");
     const author = seedAgentWithToken(store, "history author"), legacyBearer = existingIdentity.authenticateBearer(author.token);
     seedAgentKnowledgeGrant(store, author.agentId, project.id, ["knowledge:read", "knowledge:write"]);
-    // The history row is a legacy project status write by the agent bearer (D3-2b retired the legacy content writes):
-    // a restore of the active project at revision 1, which leaves it active at revision 2.
-    new KnowledgeService(store, existingIdentity).execute(projectStatusWrite(project.id, "before-provider", 1, "restore_project"), legacyBearer);
+    // The history row is a legacy project status write by the agent bearer, as the released builds wrote it (the
+    // test-only legacy content fixture; D3-3b retired the envelope): a restore of the active project at revision 1,
+    // which leaves it active at revision 2.
+    new LegacyKnowledgeContentService(store, existingIdentity).restoreProject(project.id, 1, { idempotencyKey: "before-provider" }, legacyBearer);
     const setup = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
     const token = setup.generateToken("fixture").token; setup.setMode("token", "fixture");
     return { project, legacyBearer, token };
@@ -72,9 +79,11 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const composition = createControllerAuthentication({ store, dataDirectory: files.paths.dataDirectory, authentication,
     actor: "local-admin", maintenance: () => maintenance, loadProvider: load,
     holdLifetime: () => { const timer = setInterval(() => {}, 60_000); const release = () => clearInterval(timer); releases.push(release); return release; } });
-  const knowledge = new KnowledgeService(store, composition.identity);
-  const app = new ProviderKnowledgeApplication(store.admission, composition.identity, knowledge);
   const run = <T>(operation: () => T | Promise<T>) => store.admission.run(operation);
+  // The operations runtime as src/cli/index.ts composes it over THIS lifetime (its session authority, eligibility and
+  // request budget, and the better-auth start snapshot); only the project mutation ports are the fixture's.
+  let listening = false;
+  const { operations, changes } = await lifetimeOperations({ store, activeMode: await run(() => authentication.mode()), lifetime: composition, listening: () => listening });
   /**
    * The trusted local operator's `account.enroll` or `account.recover`, as `account enroll|recover` runs it under the
    * held controller lock: the offline operations runtime over THIS lifetime's `accountProviderPort()` (its one load,
@@ -98,13 +107,25 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const recover = (newPassword: string, accountId = EXISTING_HUMAN) => operator("account.recover", { accountId, newPassword });
   /** This account's receipt: exactly the account and a fresh revision. */
   const receipt = (accountId = EXISTING_HUMAN) => ({ ok: true, value: { accountId, revision: expect.stringMatching(/^[0-9a-f]{32}$/) } });
-  const browser = () => composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge });
+  const browser = () => composition.prepareBrowserAuthentication({ origin: ORIGIN });
+  /**
+   * The production controller server on a Unix socket: this lifetime's browser adapter for `/api/auth/*` and the
+   * operations runtime above for `/api/operations/*`, behind the same cookie boundary the controller configures.
+   */
   const listen = async () => {
     const socket = join(files.root, "composition.sock");
-    const unixAdapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge, trustedFixturePeer: peer });
-    const unix = createServer((request, response) => { void unixAdapter.handle(request, response); });
-    await new Promise<void>(resolve => unix.listen(socket, resolve));
-    return { client: new BrowserClient(socket), close: () => new Promise<void>((resolve, reject) => unix.close(error => error ? reject(error) : resolve())) };
+    const unixAdapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, trustedFixturePeer: peer });
+    const service = { dashboard: () => { throw new Error("unconverted provider route reached installation authority"); } } as unknown as ControlService;
+    const server = createControllerServer({ service, identity: composition.identity, authentication, admission: store.admission, browserAuthentication: unixAdapter,
+      directoryBrowser: {} as DirectoryBrowser, events: new EventStream(store.admission),
+      mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
+      webRoot: files.root, host: "127.0.0.1", port: 0, accessToken: "fixture", maintenance: () => maintenance,
+      operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
+    // The adapter's explicit peer, also for the operations cookie route on this Unix listener (see `trustFixturePeer`).
+    trustFixturePeer(server.server, peer);
+    await new Promise<void>((resolve, reject) => { server.server.once("error", reject); server.server.listen(socket, resolve); });
+    listening = true;
+    return { client: new BrowserClient(socket), close: async () => { listening = false; await server.close(); } };
   };
   let entries = 0;
   const configure = async (origin = ORIGIN, kind: "generate" | "preserve" = "preserve", source = PROVIDER_ENTRY) => {
@@ -118,12 +139,20 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
     await composition.dispose().catch(() => {});
     await store.closeAfterDrain(); lock.release(); releases.forEach(release => release()); files.remove();
   };
-  return { ...files, configure, store, lock, legacyBearer, project, authentication, token, composition, knowledge, app, load, run, operator, enroll, recover, receipt,
+  return { ...files, configure, store, lock, legacyBearer, project, authentication, token, composition, operations, changes, load, run, operator, enroll, recover, receipt,
     browser, listen, activeRuntime, stop, cleanup };
 }
 type Fixture = Awaited<ReturnType<typeof compositionFixture>>;
-/** The human's legacy write after enrollment: archive at the revision the seeded history left (2). */
-const mutation = (f: Fixture, key = "provider-composition") => projectStatusWrite(f.project.id, key, 2, "archive_project");
+/**
+ * The human's project write after enrollment, the replacement of the retired legacy status write: `project.archive`
+ * at the revision the seeded history left (2), on the operations cookie route.
+ */
+const archive = (client: BrowserClient, f: Fixture, key = "provider-composition", cookie = client.cookieHeader()) =>
+  client.call("/api/operations/project.archive", { body: { projectId: f.project.id, expectedRevision: 2 }, headers: { "idempotency-key": key }, cookie });
+const archived = (f: Fixture) => ({ project: { projectId: f.project.id, name: "Existing project", status: "archived", revision: 3 } });
+/** The provider authority the write needs, decided by the lifetime's production identity, with no effect. */
+const writeAuthority = (f: Fixture, actor: ProviderSessionActor) => providerAuthority(f.store.admission, f.composition.identity, actor, f.project.id);
+const described = (f: Fixture, actor: ProviderSessionActor) => f.run(() => f.composition.identity.describeIdentity(actor));
 const projectState = (f: Fixture) => f.run(() => { const project = f.store.getKnowledgeProject(f.project.id)!; return { status: project.status, revision: project.revision }; });
 async function actor(f: Fixture, client: BrowserClient): Promise<ProviderSessionActor> {
   const result = await f.activeRuntime().authenticate(new Headers({ cookie: client.cookie }));
@@ -146,13 +175,22 @@ describe("production shared provider composition", () => {
       expect(await f.run(() => f.store.listPrincipals("human"))).toEqual([before.principal]);
       http = await f.listen(); expect(await http.client.login()).toMatchObject({ status: 200, body: { authenticated: true } });
       const retained = await actor(f, http.client);
-      expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: before.principal, credential: null });
+      expect(await described(f, retained)).toMatchObject({ principal: before.principal, credential: null });
       await expect(f.run(() => f.composition.identity.requireOwnerSession(retained))).rejects.toMatchObject({ code: "owner_authentication_required" });
-      expect(await http.client.call("/api/knowledge", { body: mutation(f) })).toMatchObject({ status: 200, body: { replayed: false, value: { status: "archived", revision: 3 } } });
-      expect(await f.app.execute(mutation(f), retained)).toMatchObject({ replayed: true });
+      // The retired cookie envelope answers the unknown-route refusal and changes nothing.
+      expect(await http.client.call(RETIRED_KNOWLEDGE_ROUTE, { body: { operation: "archive_project", input: { projectId: f.project.id, expectedRevision: 2 } } }))
+        .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+      expect(await projectState(f)).toEqual({ status: "active", revision: 2 });
+      expect(await archive(http.client, f)).toMatchObject({ status: 200, body: archived(f) });
+      expect(await archive(http.client, f)).toMatchObject({ status: 200, body: archived(f) });
+      expect(f.changes).toEqual([{ projectId: f.project.id, operationId: expect.any(String) }]);
       expect(await projectState(f)).toEqual({ status: "archived", revision: 3 });
+      expect(readCommitted(f.paths.databasePath, db => db.prepare("SELECT principal_id FROM knowledge_history WHERE record_kind='project' ORDER BY rowid").pluck().all()))
+        .toEqual([f.legacyBearer.principalId, EXISTING_HUMAN]);
       const recovered = await f.recover("replacement-owner-password-1"); expect(recovered).toMatchObject(f.receipt());
-      await expect(f.app.execute(mutation(f), retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(writeAuthority(f, retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      expect(await archive(http.client, f, "after-recovery")).toMatchObject({ status: 401, body: refusedWith("unauthenticated", "invalid_credential") });
+      expect(f.changes).toHaveLength(1);
       expect(await http.client.session()).toMatchObject({ status: 200, body: { authenticated: false } });
       expect(f.load).toHaveBeenCalledOnce();
       // Both changes are the operator's, under the lock, each with its own revision in its audit event.
@@ -180,8 +218,8 @@ describe("production shared provider composition", () => {
       expect(f.activeRuntime().issuanceBounded).toBe(true);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
       expect(await f.browser()).toBe(adapter); expect(f.load).toHaveBeenCalledOnce();
-      await expect(f.composition.prepareBrowserAuthentication({ origin: ORIGIN,
-        knowledge: new KnowledgeService(f.store, f.composition.identity) })).rejects.toMatchObject({ code: "configuration_invalid" });
+      // A different binding of the same lifetime is refused, not a second adapter.
+      await expect(f.composition.prepareBrowserAuthentication({ origin: ORIGIN, trustedFixturePeer: "198.18.9.9" })).rejects.toMatchObject({ code: "configuration_invalid" });
     } finally { resume.open(); await f.cleanup(); }
   });
 
@@ -190,9 +228,12 @@ describe("production shared provider composition", () => {
     const waiting = gate(), resume = gate();
     try {
       expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
+      const cookie = http.client.cookieHeader();
+      // The write's authority decision in a fresh admitted operation after the wait, as the runner makes it before an effect.
       const afterWait = f.run(async () => {
         await f.store.admission.idle(async () => { waiting.open(); await resume.opened; });
-        return f.app.executeAdmitted(mutation(f, reason), retained);
+        f.composition.identity.describeIdentity(retained);
+        return f.composition.identity.authorizeKnowledge(retained, f.project.id, "knowledge:write", { allowArchived: true });
       }).catch(error => error);
       await waiting.opened;
       if (reason === "logout") expect((await http.client.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
@@ -205,7 +246,13 @@ describe("production shared provider composition", () => {
       if (reason === "config-change") await f.configure("https://changed.invalid", "preserve");
       if (reason === "disposal") await f.composition.dispose();
       resume.open(); expect(await afterWait).toMatchObject({ code: "invalid_credential" });
-      await expect(f.app.execute(mutation(f, reason), retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(writeAuthority(f, retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      // The retained cookie on the operations route: an invalid session, or no session authority at all once the
+      // configuration changed or the lifetime was disposed. Either way nothing is written.
+      const refused = await archive(http.client, f, reason, cookie);
+      if (reason === "config-change" || reason === "disposal") expect(refused).toMatchObject({ status: 503, body: { error: expect.objectContaining({ category: "unavailable" }) } });
+      else expect(refused).toMatchObject({ status: 401, body: refusedWith("unauthenticated", "invalid_credential") });
+      expect(f.changes).toEqual([]);
       expect(await projectState(f)).toEqual({ status: "active", revision: 2 });
     } finally { resume.open(); await http?.close(); await f.cleanup(); }
   });
@@ -216,11 +263,11 @@ describe("production shared provider composition", () => {
       const human = { principal: { id: await f.run(() => seedHuman(f.store)) } };
       expect(await f.enroll(human.principal.id)).toMatchObject(f.receipt(human.principal.id)); http = await f.listen(); await http.client.authenticated();
       const retained = await actor(f, http.client);
-      expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: { kind: "human" } });
+      expect(await described(f, retained)).toMatchObject({ principal: { kind: "human" } });
       await expect(f.composition.execute({ command: "auth-provider", action: "human-disable", principalId: human.principal.id })).rejects.toMatchObject({ code: "invalid_input" });
-      expect(await f.app.describeIdentity(retained)).toMatchObject({ principal: { kind: "human" } });
+      expect(await described(f, retained)).toMatchObject({ principal: { kind: "human" } });
       await f.run(() => disableSeededAccount(f.store, human.principal.id));
-      await expect(f.app.describeIdentity(retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(described(f, retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect(await http.client.session()).toMatchObject({ status: 200, body: { authenticated: false } });
     } finally { await http?.close(); await f.cleanup(); }
   });
@@ -230,7 +277,7 @@ describe("production shared provider composition", () => {
     try {
       await expect(f.browser()).rejects.toMatchObject({ code: "configuration_missing" }); expect(f.load).not.toHaveBeenCalled();
       await f.configure(ORIGIN, "generate");
-      await expect(f.composition.prepareBrowserAuthentication({ origin: "http://controller.test", knowledge: f.knowledge })).rejects.toMatchObject({ code: "configuration_invalid" });
+      await expect(f.composition.prepareBrowserAuthentication({ origin: "http://controller.test" })).rejects.toMatchObject({ code: "configuration_invalid" });
       const entry = join(f.root, "incompatible.mjs"); writeFileSync(entry, "export const authenticationProvider = {};", { mode: 0o600 });
       await f.configure(ORIGIN, "preserve", entry);
       // The port's fixed refusal, before its commit point: nothing was started or enrolled.
@@ -323,7 +370,7 @@ describe("production shared provider composition", () => {
       expect(await f.enroll()).toMatchObject(f.receipt()); http = await f.listen(); await http.client.authenticated(); const retained = await actor(f, http.client);
       const path = join(f.paths.dataDirectory, "authentication-provider.json"), material = readFileSync(path);
       writeFileSync(path, "{}", { mode: 0o600 });
-      await expect(f.app.describeIdentity(retained)).rejects.toMatchObject({ code: "invalid_credential" });
+      await expect(described(f, retained)).rejects.toMatchObject({ code: "invalid_credential" });
       expect((await http.client.session()).status).toBeGreaterThanOrEqual(400);
       writeFileSync(path, material, { mode: 0o600 });
     } finally { await http?.close(); await f.cleanup(); }

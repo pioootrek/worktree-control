@@ -1,40 +1,128 @@
+import { createHash, randomUUID } from "node:crypto";
 import type { KnowledgeFilters, KnowledgeRelationView, KnowledgeTaskPage } from "@/shared/contracts/knowledge";
 
-import type { AuthenticatedPrincipal } from "@/server/modules/identity";
+import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
 import type {
   KnowledgeHistoryEntry,
   KnowledgeHistoryOptions,
+  KnowledgeMutationContext,
   KnowledgeMutationResult,
   KnowledgePage,
   KnowledgePageOptions,
   KnowledgeRecordKind,
   KnowledgeRelation,
   KnowledgeReply,
+  KnowledgeRuntimeLinkResult,
+  KnowledgeStore,
   KnowledgeTask,
   KnowledgeTaskPriority,
   KnowledgeTaskStatus,
   KnowledgeThread,
 } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
-import { KnowledgeService, type KnowledgeWriteOptions } from "./knowledge-service";
+
+export interface KnowledgeWriteOptions { idempotencyKey: string }
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function canonicalHash(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+}
 
 /**
- * Test-only: the direct content methods `KnowledgeService` carried before
- * D3-2b, for suites that seed or inspect historical records the way the
- * released builds wrote them. Writes keep the legacy semantics: the caller's
- * `knowledge:write` (`allowArchived`), a `knowledge_idempotency` record under
- * the legacy operation names (`task.create`, `thread.create`, `reply.create`,
- * `task.create_from_thread`, `task.update`) and the same request hash as the
- * production `context`, the actor's principal as author, and one change
- * notification unless replayed. Reads check `knowledge:read` and return the
- * store's pages and records unchanged.
+ * Test-only: the direct methods the retired `KnowledgeService` carried, for
+ * suites that seed or inspect historical records the way the released builds
+ * wrote them. D3-3b retired the production service, its `execute` envelope of
+ * `/api/knowledge` and the legacy `/mcp` tools; `project.archive`,
+ * `project.restore`, `registration.attach` and `registration.move` replace
+ * the project lifecycle on the operations surface. This class has no
+ * envelope, dispatcher or transport binding, and no production code imports
+ * it: the module index does not export it, and suites import it by path.
  *
- * It extends the production service, so `execute` and the project lifecycle
- * stay the real ones; it adds no legacy dispatch case. No production code
- * imports it: compositions, live transports and transport refusal tests use
- * `KnowledgeService` itself.
+ * Writes keep the legacy semantics unchanged: the caller's `knowledge:write`
+ * (`allowArchived`), a `knowledge_idempotency` record under the legacy
+ * operation names (`project.archive`, `project.restore`,
+ * `project.runtime_link`, `task.create`, `thread.create`, `reply.create`,
+ * `task.create_from_thread`, `task.update`) with the legacy canonical request
+ * hash, the actor's principal as author, and one change notification unless
+ * replayed. A runtime link also keeps the released check that only the owner
+ * or the installation links (`authorizeKnowledgeRuntimeLink`). Reads check
+ * `knowledge:read` and return the store's pages and records unchanged.
+ *
+ * The constructor keeps the released positional shape; `id` names new
+ * content records.
  */
-export class LegacyKnowledgeContentService extends KnowledgeService {
+export class LegacyKnowledgeContentService {
+  constructor(
+    protected readonly store: KnowledgeStore,
+    protected readonly identity: Pick<IdentityService, "authorizeKnowledge" | "describeIdentity" | "authorizeKnowledgeRuntimeLink">,
+    protected readonly clock: () => string = () => new Date().toISOString(),
+    protected readonly id: () => string = randomUUID,
+    private readonly changed: (projectId: string) => void = () => undefined,
+  ) {}
+
+  archiveProject(projectId: string, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeProject> {
+    return this.setProjectStatus(projectId, "archived", expectedRevision, options, actor);
+  }
+
+  restoreProject(projectId: string, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeProject> {
+    return this.setProjectStatus(projectId, "active", expectedRevision, options, actor);
+  }
+
+  setRuntimeLink(projectId: string, runtimeProjectId: string | null, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeRuntimeLinkResult> {
+    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
+    revision(expectedRevision);
+    this.identity.authorizeKnowledgeRuntimeLink(actor);
+    const context = this.context("project.runtime_link", projectId, { runtimeProjectId, expectedRevision }, options, actor);
+    const replay = this.store.findIdempotentResult<KnowledgeRuntimeLinkResult>("project.runtime_link", context);
+    if (replay) return replay;
+    this.requireActiveProject(projectId);
+    if (runtimeProjectId !== null) {
+      if (!this.store.hasRuntimeProject(runtimeProjectId)) throw new KnowledgeError("not_found", "Nie znaleziono projektu runtime.");
+      const owner = this.store.getRuntimeLinkOwner(runtimeProjectId);
+      if (owner !== null && owner !== projectId) throw new KnowledgeError("invalid_request", "Projekt runtime jest już powiązany z innym projektem wiedzy.");
+    }
+    const now = this.clock();
+    const link = { projectId, runtimeProjectId, linkedAt: now, unlinkedAt: runtimeProjectId === null ? now : null };
+    return this.notify(projectId, this.store.setKnowledgeProjectRuntimeLink(link, expectedRevision, context));
+  }
+
+  private setProjectStatus(projectId: string, status: KnowledgeProject["status"], expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeProject> {
+    this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
+    revision(expectedRevision);
+    const operation = status === "active" ? "project.restore" : "project.archive";
+    const context = this.context(operation, projectId, { expectedRevision }, options, actor);
+    const replay = this.store.findIdempotentResult<KnowledgeProject>(operation, context);
+    if (replay) return replay;
+    const current = this.store.getKnowledgeProject(projectId);
+    if (!current) throw new KnowledgeError("not_found", "Nie znaleziono projektu wiedzy.");
+    if (status === "archived" && current.status !== "active") throw new KnowledgeError("invalid_request", "Projekt wiedzy jest już zarchiwizowany.");
+    const project = { ...current, status, revision: expectedRevision + 1, updatedAt: this.clock() };
+    return this.notify(projectId, this.store.updateKnowledgeProject(project, expectedRevision, context));
+  }
+
+  protected notify<T>(projectId: string, result: KnowledgeMutationResult<T>): KnowledgeMutationResult<T> {
+    if (!result.replayed) this.changed(projectId);
+    return result;
+  }
+
+  protected context(operation: string, projectId: string, payload: unknown, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationContext {
+    const key = options.idempotencyKey.trim();
+    if (!key || key.length > 200) throw new KnowledgeError("invalid_request", "Klucz idempotencji musi mieć od 1 do 200 znaków.");
+    return { actor, projectId, idempotencyKey: key, requestHash: canonicalHash({ operation, projectId, payload }) };
+  }
+
+  protected requireActiveProject(projectId: string): void {
+    if (this.store.getKnowledgeProject(projectId)?.status !== "active") throw new KnowledgeError("invalid_request", "Projekt wiedzy jest zarchiwizowany.");
+  }
+
   createTask(projectId: string, input: { title: string; description: string; priority?: KnowledgeTaskPriority }, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal): KnowledgeMutationResult<KnowledgeTask> {
     this.identity.authorizeKnowledge(actor, projectId, "knowledge:write", { allowArchived: true });
     const title = text(input.title, "Tytuł", 200);
@@ -158,6 +246,10 @@ export class LegacyKnowledgeContentService extends KnowledgeService {
     const task = { ...current, title, description, status: input.status, priority: input.priority, revision: input.expectedRevision + 1, updatedAt: this.clock() };
     return this.notify(projectId, this.store.updateTask(task, input.expectedRevision, context));
   }
+}
+
+function revision(value: number): void {
+  if (!Number.isInteger(value) || value < 1) throw new KnowledgeError("invalid_request", "Oczekiwana rewizja musi być dodatnia.");
 }
 
 function text(value: string, label: string, maximum: number): string {

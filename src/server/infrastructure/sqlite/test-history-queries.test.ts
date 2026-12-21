@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ControlService } from "@/server/control-service";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
@@ -388,12 +389,33 @@ describe("HTTP/MCP verification history parity through real handlers", () => {
       expect((await f.get(operation, query, { Authorization: "Bearer scoped" })).status).toBe(401);
       expect((await f.get(operation, query, { "X-Worktree-Control-Token": "runtime-token", Origin: "https://foreign.invalid" })).status).toBe(403);
     }
+    const tools = ["list_test_runs", "get_test_metrics", "get_test_run_summary", "compare_test_runs"];
+    // Positive control: the installation session on the same listener lists every verification history tool.
+    expect((await f.client.listTools()).tools.map(t => t.name)).toEqual(expect.arrayContaining(tools));
     const scoped = new Client({ name: "scoped-history", version: "1" });
     await scoped.connect(new StreamableHTTPClientTransport(f.endpoint, { requestInit: { headers: { Authorization: "Bearer scoped" } } })); cleanup.push(() => scoped.close());
-    const names = (await scoped.listTools()).tools.map(t => t.name);
-    for (const name of ["list_test_runs", "get_test_metrics", "get_test_run_summary", "compare_test_runs"]) {
-      expect(names).not.toContain(name);
-      expect((await scoped.callTool({ name, arguments: { ...f.filter, runId: run.id, leftRunId: run.id, rightRunId: run.id } })).isError).toBe(true);
+    // The scoped session is admitted and live: the refusals below come from it, not from transport authentication.
+    expect(await scoped.ping()).toEqual({});
+    // Since the legacy Knowledge tools were retired (D3-3b), a scoped agent session without the scoped runtime,
+    // remote verification or a dev vault registers no tool at all, so the SDK server (1.30.0) neither advertises
+    // tools nor installs tools/list or tools/call: each request is the protocol's -32601 refusal without data, and
+    // the SDK client rejects with that McpError. A result instead of the rejection leaves the value undefined.
+    expect(scoped.getServerCapabilities()?.tools).toBeUndefined();
+    const refusal = (request: Promise<unknown>) => request.then(() => undefined, (error: unknown) => error);
+    const expectMethodNotFound = (error: unknown) => {
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({ code: -32601, message: "MCP error -32601: Method not found" });
+      expect((error as McpError).data).toBeUndefined();
+    };
+    expectMethodNotFound(await refusal(scoped.listTools()));
+    for (const name of tools) {
+      const stored = await refusal(scoped.callTool({ name, arguments: { ...f.filter, runId: run.id, leftRunId: run.id, rightRunId: run.id } }));
+      const guessed = await refusal(scoped.callTool({ name, arguments: { ...f.filter, projectId: f.other.id, runId: randomUUID(), leftRunId: randomUUID(), rightRunId: randomUUID(), cursor: "guessed" } }));
+      expectMethodNotFound(stored);
+      expectMethodNotFound(guessed);
+      // A stored run and a guessed project, run or cursor are refused identically.
+      const shape = (error: unknown) => { const { code, message, data } = error as McpError; return { code, message, data }; };
+      expect(shape(stored)).toEqual(shape(guessed));
     }
   });
 });

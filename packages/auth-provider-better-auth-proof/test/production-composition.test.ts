@@ -12,7 +12,6 @@ import { acquireControllerLock, type ControllerLock } from "@/server/controller-
 import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { AuthenticationService } from "@/server/modules/authentication";
 import type { AccountProviderPort } from "@/server/modules/operations";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { createControllerServer } from "@/server/http-server";
 import { EventStream } from "@/server/events";
@@ -74,10 +73,9 @@ async function fixture(enrolled = true) {
   composition = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
   const service = new ControlService(store, { list: async () => [] } as never, new ProcessManager(), undefined, undefined, undefined, undefined,
     undefined, undefined, undefined, undefined, undefined, composition.identity);
-  const knowledge = new KnowledgeService(store, composition.identity);
   await authentication.prepareAccountMode();
   await store.admission.run(() => authentication.assertStartupPolicy());
-  const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test", knowledge,
+  const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test",
     runtimeMutations: service, verification: service, configuration: service });
   const server = createControllerServer({ service, events: new EventStream(store.admission), directoryBrowser: {} as never,
     mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",

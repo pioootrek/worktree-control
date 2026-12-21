@@ -48,9 +48,11 @@ const ORIGIN = "https://controller.test";
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 /**
  * D3-2b and D3-2c: every Knowledge tool but the M† knowledge_approve_memory, the five attachment tools included
- * (independent fixture), the project reads and describe.
+ * (independent fixture), the project reads with the six project and registration mutations of D3-3b (none M†), and
+ * describe.
  */
-const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
+const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "session_describe"];
 const REVISION = /^(?:0|[0-9a-f]{32})$/;
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;

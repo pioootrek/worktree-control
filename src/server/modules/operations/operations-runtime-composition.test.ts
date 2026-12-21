@@ -6,13 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
-import { buildOperationsRuntime, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
+import { buildOperationsRuntime, type ConfiguredProjectMutationOptions, type OperationsRuntimeOptions } from "@/server/bootstrap/operations-runtime";
 import { createControllerOperationEligibility, CONTROLLER_OPERATION_SESSION_POLICY } from "@/server/bootstrap/authentication-provider-lifetime";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { VerifiedProviderSession } from "@/server/modules/authentication";
 import { installationPermissions, projectPermissions, roleDefinitions } from "@/shared/contracts/operations";
+import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
 import { OperationRegistry, type Operation } from "./operation";
@@ -493,18 +494,23 @@ describe("real operations composition under strict admission", () => {
     const roles = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
     // D1c-2: the three coordination lifecycle operations, mounted on API, unix and as MCP protocol (initialize, DELETE) only.
     const coordination = ["coordination.close", "coordination.open", "coordination.renew"];
+    // D3-3b: the six project and registration mutations, declared here independently of the shared contract's list.
+    const projectMutations = ["project.archive", "project.create", "project.restore", "registration.attach", "registration.detach", "registration.move"];
+    expect(projectMutations).toEqual([...projectMutationIds].sort());
     // D3-2b and D3-2c: the 26 Knowledge content operations, knowledge.create_thread and the five attachment operations,
     // from the independent fixture.
     checkKnowledgeExpectations();
-    const all = [...accounts, roles[0], roles[1], ...coordination, ...EXPECTED_KNOWLEDGE_IDS, "project.list", "project.status", "project.worktrees",
+    const all = [...accounts, roles[0], roles[1], ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
+      projectMutations[2], "project.status", "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], "session.describe"];
-    expect(all).toHaveLength(52);
+    expect(all).toHaveLength(58);
     expect([...all].sort()).toEqual(all);
     expect(c.registry.ids()).toEqual(all);
     for (const id of EXPECTED_KNOWLEDGE_IDS) {
       const kind = EXPECTED_KNOWLEDGE_WRITES.includes(id) ? "mutation" : "read";
       expect(c.registry.get(id)?.kind, id).toBe(kind);
     }
+    for (const id of projectMutations) expect(c.registry.get(id)?.kind, id).toBe("mutation");
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
     const another = { ...sessionDescribe, id: "session.another" };
@@ -516,7 +522,7 @@ describe("real operations composition under strict admission", () => {
     expect(ids()).toEqual(all);
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
       // Project reads, every Knowledge operation (the thread write, the 26 content operations of D3-2b and the five
-      // attachment operations of D3-2c), account (enrollment
+      // attachment operations of D3-2c), the six project and registration mutations (D3-3b), account (enrollment
       // and recovery included), token and role administration are HTTP (API and unix), MCP and CLI operations; the worker
       // listener serves describe only. On MCP the account and role tools and knowledge.approve_memory are M†: the request
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
@@ -525,7 +531,7 @@ describe("real operations composition under strict admission", () => {
       if (listener === "offline") expect(expected).toHaveLength(all.length - coordination.length);
       for (const id of coordination) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
       expect([...accounts, ...roles, ...EXPECTED_KNOWLEDGE_IDS].every(id => all.includes(id))).toBe(true);
-      for (const id of [...EXPECTED_KNOWLEDGE_CONTENT_IDS, ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS]) {
+      for (const id of [...EXPECTED_KNOWLEDGE_CONTENT_IDS, ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, ...projectMutations]) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker");
       }
       expect(idsOn(listener)).toEqual(expected);
@@ -540,6 +546,78 @@ describe("real operations composition under strict admission", () => {
     c.runtime.observer.streamDisposalFailed({ operationId: "session.describe", kind: "timed_out" });
     expect(f.logs.controller).toHaveBeenCalledExactlyOnceWith("operations.stream_disposal_failed", { operationId: "session.describe", kind: "timed_out" });
     expect(CONTROLLER_OPERATION_SESSION_POLICY).toEqual({ stagedCapacity: 16, stagedTtlMs: 5000 });
+  });
+});
+
+describe("project and registration mutations (D3-3b)", () => {
+  /** The six mutations, each with an input that passes parsing, authorization and resolution on the fixture below. */
+  const inputs = (repositoryPath: string, mappingVersion: number): ReadonlyArray<readonly [string, Record<string, unknown>]> => [
+    ["project.create", { name: "Alpha", registration: { repositoryPath, launchPreset: "node" } }],
+    ["project.archive", { projectId: "project-a", expectedRevision: 1 }],
+    ["project.restore", { projectId: "project-b", expectedRevision: 1 }],
+    ["registration.attach", { projectId: "project-a", name: "Beta", repositoryPath, launchPreset: "node" }],
+    ["registration.detach", { registrationId: "registration-a", expectedMappingVersion: mappingVersion }],
+    ["registration.move", { registrationId: "registration-a", expectedMappingVersion: mappingVersion, destinationProjectId: "project-c" }],
+  ];
+  const unavailable = { ok: false, error: { category: "unavailable", status: 503, reason: "project_mutations_unavailable", retry: "none", effect: "not_started" } };
+
+  it.each(["open", "token", "better-auth"])("registers all six in %s mode and, without project mutation options, refuses each before any effect", async mode => {
+    const f = await fixture(mode), c = f.composition!;
+    // A registration under project-a and an active destination, written through the store.
+    const repositoryPath = join(f.root, "repository");
+    const mappingVersion = await f.store.admission.run(() => {
+      f.project("project-c");
+      return f.store.projectCreationWriter().attach("project-a", {
+        id: "registration-a", name: "Registration A", repositoryPath, selectedWorktreePath: repositoryPath, port: 41_000,
+        launchPreset: "node", godotWeb: null, executable: "/usr/bin/node", args: ["server.js"],
+      }, "fixture", iso(NOW));
+    });
+    const durable = () => f.store.admission.run(() => ({
+      registrations: f.database.prepare("SELECT * FROM projects ORDER BY id").all(),
+      projects: f.database.prepare("SELECT * FROM knowledge_projects ORDER BY id").all(),
+      history: f.database.prepare("SELECT * FROM knowledge_history ORDER BY id").all(),
+      audits: f.database.prepare("SELECT * FROM controller_audit_events ORDER BY id").all(),
+      grants: f.database.prepare("SELECT * FROM account_grants ORDER BY rowid").all(),
+    }));
+    const before = await durable();
+    const cases = inputs(repositoryPath, mappingVersion);
+    expect(cases.map(([id]) => id)).toEqual([...projectMutationIds]);
+    // The offline operator holds full authority in every mode, so each refusal is the ports' own, not an authorization answer.
+    const offline = await c.mintOffline(() => true, {});
+    if (!offline.ok) throw new Error("expected offline operator");
+    const context = offline.context;
+    for (const [id, input] of cases) {
+      const operation = c.registry.get(id);
+      expect(operation?.kind, id).toBe("mutation");
+      expect(operation?.excludedListeners, id).toEqual(["worker"]);
+      for (const listener of ["api", "mcp", "unix", "offline"] as const) expect(c.registry.availableOn(id, listener), `${id} ${listener}`).toBe(true);
+      expect(c.registry.availableOn(id, "worker"), id).toBe(false);
+      expect(await c.runner.run(operation as unknown as Operation<unknown, unknown, object>, context, input), id).toEqual(unavailable);
+    }
+    expect(await durable()).toEqual(before);
+  });
+
+  it("checks configured project mutation options at composition and registers the six over them", async () => {
+    const f = await fixture("open");
+    const configured = {
+      acquireRegistration: async () => null, changed: () => undefined, registrationSettled: () => true, registrationDetached: () => undefined,
+    } as unknown as ConfiguredProjectMutationOptions;
+    const built = f.build({ projectMutations: configured });
+    for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
+    expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
+    expect(built.registry.ids()).toHaveLength(58);
+    // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
+    for (const projectMutations of [
+      { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },
+      { ...configured, registrationSettled: true }, { ...configured, registrationDetached: "cleanup" }, null,
+    ]) {
+      expect(() => buildOperationsRuntime({ ...f.options, projectMutations: projectMutations as unknown as ConfiguredProjectMutationOptions }),
+        JSON.stringify(projectMutations)).toThrow(TypeError);
+    }
+    // The ports' own checks still apply beneath.
+    for (const projectMutations of [{ ...configured, acquireRegistration: undefined }, { ...configured, changed: "notify" }]) {
+      expect(() => buildOperationsRuntime({ ...f.options, projectMutations: projectMutations as unknown as ConfiguredProjectMutationOptions })).toThrow(TypeError);
+    }
   });
 });
 

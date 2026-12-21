@@ -826,8 +826,11 @@ The bounded browser adapter is dispatched outside blanket core admission in
 explicit isolated composition. It reads strict bounded bodies, borrows the
 provider, then checks current authority and releases safe DTOs/cookies in a
 synchronous admitted phase. Sensitive password changes recheck the exact actor
-inside the actual queued borrow. Converted Knowledge effects/results use
-`ProviderKnowledgeApplication.executeAdmitted` in that same synchronous phase.
+inside the actual queued borrow. In the original browser adapter,
+`ProviderKnowledgeApplication.executeAdmitted` released Knowledge results
+in that same synchronous phase. D3-3b removes that adapter's Knowledge
+route and application on the integration branch. The shared operations
+runner checks authority at admission and again before releasing a result.
 Unconverted HTTP and separate MCP requests carrying provider cookies are denied
 before compatible installation authority, including open mode. Production main
 has no browser-composition caller. Provider maintenance is reached only through
@@ -1000,9 +1003,14 @@ worktree-control upgrade inspect [--decisions <file>]
 worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
 worktree-control config path
 worktree-control config mcp
-worktree-control project add <path> [--name <name>] [--port <port>] [--preset auto|node|django|none]
+worktree-control projects create --name <name> [--repository <path> [--port <port>] [--preset auto|node|django|none|godot-web]]
 worktree-control projects list
-worktree-control project remove <id>
+worktree-control projects status <project-id> [--compact] [--after-registration-id <registration-id>]
+worktree-control projects worktrees <project-id>
+worktree-control projects attach <project-id> --name <name> --repository <path>
+worktree-control projects move <registration-id> --destination-project <project-id> --expected-mapping-version <version>
+worktree-control projects detach <registration-id> --expected-mapping-version <version>
+worktree-control projects archive|restore <project-id> --expected-revision <revision>
 worktree-control doctor
 worktree-control service install [--refresh]
 worktree-control service status|start|stop|restart|open|url|uninstall
@@ -1241,7 +1249,7 @@ enforce this:
 
 - An `INSERT` that brings a stamp of its own is refused. After every other
   `INSERT`, a trigger advances the clock and stamps both columns of the new row.
-  So the existing writers (`project add` and remote provisioning), which do not
+  So the writers (project registration and remote provisioning), which do not
   know these columns, still get a fresh incarnation. Each row of a multi-row
   `INSERT` gets its own advance. A row deleted and created again with the same
   ID gets a new, larger one, including through `INSERT OR REPLACE` on any unique

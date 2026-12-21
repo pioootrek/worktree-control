@@ -9,8 +9,17 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { useI18n } from "@/i18n/provider";
 import type { DirectoryListing } from "@/shared/contracts";
 
+/**
+ * What the installation dashboard browses the controller's directories with,
+ * on the legacy `GET /api/directories`: in token mode the installation token
+ * in the product header; in open mode no credential at all, which the
+ * controller answers as the open installation. The open-mode marker is never
+ * sent, and an open request carries no cookie. No other credential browses.
+ */
+export type DirectoryPickerAccess = { kind: "installation"; token: string } | { kind: "open" };
+
 interface DirectoryPickerProps {
-  token: string;
+  access: DirectoryPickerAccess;
   value: string;
   onChange: (path: string) => void;
 }
@@ -21,15 +30,17 @@ async function parseListing(response: Response, httpError: string): Promise<Dire
   return body;
 }
 
-export function DirectoryPicker({ token, value, onChange }: DirectoryPickerProps) {
+export function DirectoryPicker({ access, value, onChange }: DirectoryPickerProps) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** An installation session without its token yet is pending; an open session needs none. */
+  const ready = access.kind === "open" || access.token !== "";
 
   const load = async (path?: string) => {
-    if (!token) {
+    if (!ready) {
       setError(t("dashboard.sessionPending"));
       return;
     }
@@ -38,13 +49,15 @@ export function DirectoryPicker({ token, value, onChange }: DirectoryPickerProps
     setError(null);
     try {
       const query = path ? `?path=${encodeURIComponent(path)}` : "";
-      const response = await fetch(`/api/directories${query}`, {
-        cache: "no-store",
-        headers: {
-          "Accept-Language": locale,
-          "X-Worktree-Control-Token": token,
-        },
-      });
+      const response = await fetch(`/api/directories${query}`, access.kind === "installation"
+        ? {
+          cache: "no-store",
+          headers: {
+            "Accept-Language": locale,
+            "X-Worktree-Control-Token": access.token,
+          },
+        }
+        : { cache: "no-store", credentials: "omit", headers: { "Accept-Language": locale } });
       setListing(await parseListing(response, t("http.error", { status: response.status })));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -69,7 +82,7 @@ export function DirectoryPicker({ token, value, onChange }: DirectoryPickerProps
           placeholder="/home/me/code/app"
           required
         />
-        <Button type="button" variant="outline" onClick={showBrowser} disabled={!token}>
+        <Button type="button" variant="outline" onClick={showBrowser} disabled={!ready}>
           <FolderOpen aria-hidden />{t("common.browse")}
         </Button>
       </div>

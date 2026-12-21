@@ -48,9 +48,11 @@ const ORIGIN = "https://controller.test";
 const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 /**
  * D3-2b and D3-2c: every Knowledge tool but the M† knowledge_approve_memory, the five attachment tools included
- * (independent fixture), the project reads and describe.
+ * (independent fixture), the project reads with the six project and registration mutations of D3-3b (none M†), and
+ * describe.
  */
-const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
+const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "session_describe"];
 const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A valid token ID that carries hexadecimal letters, so its uppercase form is a different, invalid ID. */

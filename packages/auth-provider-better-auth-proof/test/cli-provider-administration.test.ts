@@ -6,9 +6,8 @@ import { runAccountCommand, SessionDescribeError } from "@/cli/session-describe"
 import { requestAdminSocket } from "@/server/admin-socket";
 import { FileProviderConfiguration } from "@/server/authentication-provider-configuration";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { loadAuthenticationProvider, ProviderKnowledgeApplication } from "@/server/modules/authentication";
+import { loadAuthenticationProvider } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import type { PublicOperationError } from "@/shared/contracts/operations";
 import { Client, count, ISSUANCE, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted, readyIssuance } from "./fixture";
 import { cliFixture, onlineCliFixture, type OnlineCliFixture } from "./cli-provider-fixture";
@@ -19,7 +18,7 @@ import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { projectStatusWrite } from "./legacy-knowledge-probes";
+import { providerAuthority } from "./legacy-knowledge-probes";
 import { disableSeededAccount, seedAgent, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
 afterEach(() => vi.restoreAllMocks());
@@ -180,8 +179,8 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       const current = client(f); expect((await current.signIn(nextPassword)).status).toBe(200);
       const actor = await f.runtime().authenticate(new Headers({ cookie: current.cookieHeader() }));
       expect(actor).toMatchObject({ principalId: f.principalId, credentialId: null, authenticationMethod: "provider_session" });
-      const app = new ProviderKnowledgeApplication(f.store.admission, identity, new KnowledgeService(f.store, identity));
-      expect((await app.describeIdentity(actor!)).knowledgeGrants).toEqual([{ projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }]);
+      const described = (value: typeof actor) => f.runCore(() => identity.describeIdentity(value!));
+      expect((await described(actor)).knowledgeGrants).toEqual([{ projectId: project.id, permissions: ["knowledge:read", "knowledge:write"] }]);
       // The legacy agent token writers are removed (D3-1c); the remaining worker token writer refuses the recovered human.
       for (const retired of ["issueAgentToken", "issueRuntimeCredential", "rotateRuntimeCredential", "revokeCredential"]) expect(retired in identity, retired).toBe(false);
       await expect(f.runCore(() => identity.issueWorkerToken({ principalId: "agent", label: "denied" }, actor!))).rejects.toMatchObject({ code: "owner_authentication_required" });
@@ -193,9 +192,9 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(rows(f.paths.databasePath, "knowledge_role_bindings")).toEqual(tombstones);
       expect(rows(f.paths.databasePath, "knowledge_project_grants")).toEqual(grants);
       const relogin = client(f); await relogin.signIn(); const denied = await f.runtime().authenticate(new Headers({ cookie: relogin.cookieHeader() }));
-      expect((await app.describeIdentity(denied!)).knowledgeGrants).toEqual([]);
-      // The legacy tasks read left the envelope in D3-2b; its surviving status write shows the tombstoned membership.
-      await expect(app.execute(projectStatusWrite(project.id, "after-recovery"), denied!)).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      expect((await described(denied)).knowledgeGrants).toEqual([]);
+      // The tombstoned membership leaves no write authority (legacy-knowledge-probes.ts; the legacy status writes are retired).
+      await expect(providerAuthority(f.store.admission, identity, denied!, project.id)).rejects.toMatchObject({ code: "knowledge_forbidden" });
     } finally { await f.close(); }
   });
 

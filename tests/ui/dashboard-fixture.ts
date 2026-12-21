@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
-import type { Page, Request } from "@playwright/test";
+import type { Page, Request, Route } from "@playwright/test";
 import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
+import {
+  parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
+} from "../../src/shared/contracts/project-mutations";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
@@ -20,6 +23,8 @@ export interface FixtureRegistryProject {
   projectId: string;
   name: string;
   status?: "active" | "archived";
+  /** The project's status revision; 1 when omitted. Archive and restore advance it by one. */
+  revision?: number;
   /** Snapshot (registration) IDs of the project; an empty list is a project without registrations. */
   registrationIds: string[];
 }
@@ -37,6 +42,8 @@ export interface FixtureRegistry {
   withoutSnapshot?: string[];
   /** A `project.list` page larger than this is refused as `payload_too_large` / `response_too_large`. */
   maxPageItems?: number;
+  /** Mapping versions by registration ID: 1 when omitted, null for a row not stamped yet. Mutations keep them. */
+  mappingVersions?: Record<string, number | null>;
 }
 
 /** One request to `/api/operations/*`, as the fixture received it. */
@@ -64,11 +71,19 @@ export type FixtureOperationApi = (request: Request, operation: string) =>
   Promise<OperationAnswer | "abort" | null> | OperationAnswer | "abort" | null;
 
 const MAX_PROJECT_REGISTRATIONS = 16;
+/** The contract's project and registration ID grammar. */
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
 const unauthenticated = (reason: string) => operationError("unauthenticated", 401, reason, "reauthenticate");
 const invalidRequest = () => operationError("invalid_request", 400, "invalid_input", "none");
 const exactKeys = (value: unknown, keys: string[]) => typeof value === "object" && value !== null && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+/** A registration's mapping version in the registry: 1 unless the registry names another, null for an unstamped row. */
+function mappingVersionOf(id: string, registry: FixtureRegistry): number | null {
+  const versions = registry.mappingVersions;
+  return versions && Object.hasOwn(versions, id) ? versions[id]! : 1;
+}
 
 function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistry) {
   const id = snapshot.project.id;
@@ -76,11 +91,14 @@ function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistr
   return {
     registrationId: id, name: registry.names?.[id] ?? snapshot.project.name, port: registry.ports?.[id] ?? snapshot.project.port,
     phase: snapshot.runtime.phase, worktreePath: live ? snapshot.runtime.worktreePath ?? snapshot.project.selectedWorktreePath : snapshot.project.selectedWorktreePath,
-    claim: snapshot.reservation ? "other" : "none",
+    claim: snapshot.reservation ? "other" : "none", mappingVersion: mappingVersionOf(id, registry),
   };
 }
 
-/** Every `project.list` item in the controller's key order (`p:<project>` before `r:<registration>`). */
+/**
+ * Every `project.list` item in the controller's key order (`p:<project>` before `r:<registration>`), with every
+ * registration of a project in `all` (the list releases the first 16).
+ */
 function registryItems(data: ControllerDashboardResponse, registry: FixtureRegistry) {
   const unlisted = new Set(registry.unlisted ?? []);
   const snapshots = data.projects.filter(snapshot => !unlisted.has(snapshot.project.id));
@@ -89,14 +107,14 @@ function registryItems(data: ControllerDashboardResponse, registry: FixtureRegis
   const items = [
     ...(registry.projects ?? []).map(project => {
       const registrations = snapshots.filter(snapshot => project.registrationIds.includes(snapshot.project.id)).map(snapshot => registrationSummary(snapshot, registry)).sort(byId);
-      return { key: `p:${project.projectId}`, project, item: {
+      return { key: `p:${project.projectId}`, project, all: registrations, item: {
         projectId: project.projectId, name: project.name, status: project.status ?? "active",
         registrations: registrations.slice(0, MAX_PROJECT_REGISTRATIONS), registrationsTruncated: registrations.length > MAX_PROJECT_REGISTRATIONS,
       } };
     }),
     ...snapshots.filter(snapshot => !parented.has(snapshot.project.id)).map(snapshot => {
       const registration = registrationSummary(snapshot, registry);
-      return { key: `r:${registration.registrationId}`, project: null, item: { projectId: null, name: registration.name, status: null, registrations: [registration], registrationsTruncated: false } };
+      return { key: `r:${registration.registrationId}`, project: null, all: [registration], item: { projectId: null, name: registration.name, status: null, registrations: [registration], registrationsTruncated: false } };
     }),
   ];
   return items.sort((a, b) => a.key < b.key ? -1 : 1);
@@ -136,6 +154,10 @@ function installationCredential(request: Request, openMode: boolean, accepted: r
  * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
  * once `installationCredential` accepted the request. Exported for a test that answers a mode the
  * mounted fixture does not serve, such as a switch to open mode under an open page.
+ *
+ * `project.status` pages a project's registrations 16 at a time in ID order, strictly after the
+ * optional `afterRegistrationId` (an exclusive keyset: the anchor need not exist), in detail or
+ * `compact` summary form, with the project's own `revision`.
  */
 export function fixtureRegistryAnswer(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
   const headers = request.headers();
@@ -163,11 +185,16 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
     return { status: 200, json: { items: page.map(entry => entry.item), nextCursor: more ? `after:${page.at(-1)!.key}` : null } };
   }
   if (operation === "project.status") {
-    const input = body as { projectId?: unknown; compact?: unknown };
-    if (!exactKeys(body, ["projectId", "compact"]) || typeof input.projectId !== "string" || input.compact !== false) return invalidRequest();
+    const input = body as { projectId?: unknown; compact?: unknown; afterRegistrationId?: unknown };
+    if (!(exactKeys(body, ["projectId", "compact"]) || exactKeys(body, ["projectId", "compact", "afterRegistrationId"]))
+      || typeof input.projectId !== "string" || typeof input.compact !== "boolean") return invalidRequest();
+    const after = input.afterRegistrationId;
+    if (after !== undefined && (typeof after !== "string" || !ID.test(after))) return operationError("invalid_request", 400, "invalid_cursor", "none");
     const entry = items.find(candidate => candidate.project?.projectId === input.projectId);
     if (!entry?.project) return operationError("not_found", 404, "project_not_found", "none");
-    const registrations = entry.item.registrations.map(registration => {
+    const rest = entry.all.filter(registration => after === undefined || registration.registrationId > after);
+    const page = rest.slice(0, MAX_PROJECT_REGISTRATIONS);
+    const registrations = input.compact ? page : page.map(registration => {
       const snapshot = data.projects.find(candidate => candidate.project.id === registration.registrationId)!;
       return {
         ...registration, selectedWorktreePath: snapshot.project.selectedWorktreePath, startedAt: snapshot.runtime.startedAt,
@@ -176,11 +203,166 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
       };
     });
     return { status: 200, json: {
-      projectId: entry.project.projectId, name: entry.project.name, status: entry.project.status ?? "active", revision: 1, writable: true,
-      compact: false, registrations, registrationsTruncated: entry.item.registrationsTruncated,
+      projectId: entry.project.projectId, name: entry.project.name, status: entry.project.status ?? "active", revision: entry.project.revision ?? 1, writable: true,
+      compact: input.compact, registrations, registrationsTruncated: rest.length > MAX_PROJECT_REGISTRATIONS,
     } };
   }
   return operationError("not_found", 404, "unknown_operation", "none");
+}
+
+// Project mutations (D3-3b) ----------------------------------------------------------------------
+
+/** The six project and registration mutations' own IDs. */
+export const isProjectMutation = (operation: string): operation is ProjectMutationId => (projectMutationIds as readonly string[]).includes(operation);
+/** The runner's idempotency key grammar. */
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A released mutation refusal: before any effect unless another effect is named. */
+export const mutationRefusal = (category: string, status: number, reason: string, retry = "none", effect: string | null = "not_started") =>
+  ({ status, json: { error: { category, status, reason, retry, effect } } });
+
+/**
+ * What `mutations.override` makes of one admitted mutation: an answer delivered exactly as given with no effect,
+ * `"abort"` to drop the connection before any effect, or `commit` to apply and retain the store's decision and then
+ * deliver `deliver` instead of its answer (`"abort"`: the effect happened, the page never hears of it). `null` lets
+ * the store decide; an override may wait first, so the page sees a pending request.
+ */
+export type MutationOutcome = { status: number; json: unknown } | "abort" | { commit: true; deliver: { status: number; json: unknown } | "abort" };
+
+/** The fixture's mutation controls: a per-call override and the keys the store committed, with their operations. */
+export interface FixtureMutations {
+  override: ((call: FixtureOperationCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
+  committed: Map<string, ProjectMutationId>;
+}
+
+/** A stopped, unclaimed registration snapshot of a new repository, from the default fixture's template. */
+function registrationSnapshot(id: string, name: string, repositoryPath: string, port: number): ProjectSnapshot {
+  const snapshot = dashboardFixture().projects[0]!;
+  snapshot.project = { ...snapshot.project, id, name, repositoryPath, port, selectedWorktreePath: repositoryPath };
+  snapshot.worktrees = snapshot.worktrees.map(worktree => ({ ...worktree, path: repositoryPath }));
+  snapshot.testPresets = snapshot.testPresets.map(presets => ({ ...presets, worktreePath: repositoryPath }));
+  return snapshot;
+}
+
+/**
+ * The store's decision on one parsed mutation, as the controller makes it for full installation authority
+ * once the request was admitted: visibility (a registration the registry does not list is `not_found`), then
+ * the declared preconditions (revision, mapping version, archived project, repository and port, claim and
+ * running server), then the change. A success changes `data` (the aggregate's snapshots, keyed by
+ * registration ID) and `registry` (projects, membership, revisions and mapping versions) in place, so both
+ * the next bootstrap and the dialog's own reads show it. A created, attached or moved registration is stamped
+ * with a mapping version above every earlier one; a detach removes only the machine registration.
+ */
+function decideMutation(data: ControllerDashboardResponse, registry: FixtureRegistry, clock: { stamp: number; created: number },
+  operation: ProjectMutationId, parsed: unknown): { status: number; json: unknown } {
+  const conflict = (reason: string) => mutationRefusal("conflict", 409, reason);
+  const missing = () => mutationRefusal("not_found", 404, "resource_not_found");
+  const projects = registry.projects ??= [];
+  const unlisted = new Set(registry.unlisted ?? []);
+  const projectOf = (id: string) => projects.find(project => project.projectId === id);
+  const snapshotOf = (id: string) => (unlisted.has(id) ? undefined : data.projects.find(snapshot => snapshot.project.id === id));
+  const parentOf = (id: string) => projects.find(project => project.registrationIds.includes(id)) ?? null;
+  const stamp = () => {
+    const highest = Math.max(0, ...data.projects.map(snapshot => mappingVersionOf(snapshot.project.id, registry) ?? 0));
+    clock.stamp = Math.max(clock.stamp, highest) + 1;
+    registry.mappingVersions ??= {};
+    return clock.stamp;
+  };
+  /** The repository and port checks of a new registration, then its port: the first free one from 3000 when none is given. */
+  const place = (fields: { repositoryPath: string; port?: number }): { port: number } | { status: number; json: unknown } => {
+    if (fields.repositoryPath.startsWith("/missing/")) return mutationRefusal("invalid_request", 400, "repository_unavailable");
+    if (data.projects.some(snapshot => snapshot.project.repositoryPath === fields.repositoryPath)) return conflict("repository_registered");
+    const used = new Set(data.projects.map(snapshot => registry.ports?.[snapshot.project.id] ?? snapshot.project.port));
+    if (fields.port !== undefined) return used.has(fields.port) ? conflict("port_assigned") : { port: fields.port };
+    for (let port = 3000; port <= 3999; port++) if (!used.has(port)) return { port };
+    return conflict("no_available_port");
+  };
+  const register = (name: string, repositoryPath: string, port: number, project: FixtureRegistryProject) => {
+    const registrationId = `created-registration-${++clock.created}`;
+    data.projects.push(registrationSnapshot(registrationId, name, repositoryPath, port));
+    project.registrationIds.push(registrationId);
+    const mappingVersion = stamp();
+    registry.mappingVersions![registrationId] = mappingVersion;
+    return { registrationId, projectId: project.projectId, name, port, mappingVersion };
+  };
+  /** A registration's settlement: a held claim, then a server that has not stopped. */
+  const unsettled = (snapshot: ProjectSnapshot) => snapshot.reservation ? conflict("registration_claimed")
+    : snapshot.runtime.phase === "stopped" || snapshot.runtime.phase === "failed" ? null : conflict("registration_busy");
+  /** The registration's mapping checks: present, stamped and at the expected version. */
+  const mapped = (input: { registrationId: string; expectedMappingVersion: number }) => {
+    const snapshot = snapshotOf(input.registrationId);
+    if (!snapshot) return missing();
+    const version = mappingVersionOf(input.registrationId, registry);
+    if (version === null) return conflict("registration_unstamped");
+    return version === input.expectedMappingVersion ? snapshot : conflict("mapping_version_conflict");
+  };
+
+  switch (operation) {
+    case "project.create": {
+      const input = parsed as ProjectMutationInput<"project.create">;
+      const placed = input.registration ? place(input.registration) : null;
+      if (placed && !("port" in placed)) return placed;
+      const project: FixtureRegistryProject = { projectId: `created-project-${++clock.created}`, name: input.name, status: "active", revision: 1, registrationIds: [] };
+      projects.push(project);
+      const registration = input.registration && placed && "port" in placed ? register(input.name, input.registration.repositoryPath, placed.port, project) : null;
+      const json: ProjectMutationResults["project.create"] = { project: { projectId: project.projectId, name: project.name, status: "active", revision: 1 }, registration };
+      return { status: 200, json };
+    }
+    case "project.archive": case "project.restore": {
+      const input = parsed as ProjectMutationInput<"project.archive">;
+      const project = projectOf(input.projectId);
+      if (!project) return missing();
+      const revision = project.revision ?? 1;
+      if (revision !== input.expectedRevision) return conflict("revision_conflict");
+      const archive = operation === "project.archive";
+      const status = project.status ?? "active";
+      if (archive && status === "archived") return conflict("project_already_archived");
+      if (!archive && status === "active") return conflict("project_already_active");
+      project.status = archive ? "archived" : "active";
+      project.revision = revision + 1;
+      return { status: 200, json: { project: { projectId: project.projectId, name: project.name, status: project.status, revision: project.revision } } };
+    }
+    case "registration.attach": {
+      const input = parsed as ProjectMutationInput<"registration.attach">;
+      const project = projectOf(input.projectId);
+      if (!project) return missing();
+      if (project.status === "archived") return conflict("project_archived");
+      const placed = place(input);
+      if (!("port" in placed)) return placed;
+      return { status: 200, json: { registration: register(input.name, input.repositoryPath, placed.port, project) } };
+    }
+    case "registration.detach": {
+      const input = parsed as ProjectMutationInput<"registration.detach">;
+      const snapshot = mapped(input);
+      if (!("project" in snapshot)) return snapshot;
+      const refused = unsettled(snapshot);
+      if (refused) return refused;
+      // Only the machine registration goes: its former project, the project's history and grants remain.
+      const parent = parentOf(input.registrationId);
+      data.projects = data.projects.filter(candidate => candidate !== snapshot);
+      if (parent) parent.registrationIds = parent.registrationIds.filter(id => id !== input.registrationId);
+      if (registry.mappingVersions) delete registry.mappingVersions[input.registrationId];
+      return { status: 200, json: { registrationId: input.registrationId, projectId: parent?.projectId ?? null, detached: true } };
+    }
+    case "registration.move": {
+      const input = parsed as ProjectMutationInput<"registration.move">;
+      const destination = projectOf(input.destinationProjectId);
+      const snapshot = mapped(input);
+      if (!destination) return missing();
+      if (!("project" in snapshot)) return snapshot;
+      const parent = parentOf(input.registrationId);
+      if (parent === destination) return mutationRefusal("invalid_request", 400, "same_project");
+      if (destination.status === "archived") return conflict("project_archived");
+      const refused = unsettled(snapshot);
+      if (refused) return refused;
+      if (parent) parent.registrationIds = parent.registrationIds.filter(id => id !== input.registrationId);
+      destination.registrationIds.push(input.registrationId);
+      const mappingVersion = stamp();
+      registry.mappingVersions![input.registrationId] = mappingVersion;
+      const summary = registrationSummary(snapshot, registry);
+      return { status: 200, json: { registration: { registrationId: input.registrationId, projectId: destination.projectId, name: summary.name, port: summary.port, mappingVersion } } };
+    }
+  }
+  return mutationRefusal("not_found", 404, "operation_not_found", "none", null);
 }
 
 export function dashboardFixture(): ControllerDashboardResponse {
@@ -218,12 +400,22 @@ export type FixtureReadApi = (url: URL) => Promise<{ status?: number; json: unkn
 /**
  * Loads the real static export into Chromium; no HTTP listener or controller is started.
  * Routes a test registers afterwards take precedence; `route.fallback()` reaches this fixture.
+ *
+ * The six project and registration mutations (D3-3b) run on `/api/operations/<id>` under the
+ * operations credential rules, recorded in `operations` as they arrive (a held one included) and
+ * decided over `data` and `registry` by `decideMutation`: an `Idempotency-Key` in the runner's
+ * grammar, an input the shared `parseProjectMutation` accepts, the tab's coordination admission,
+ * then the store. A success is retained under its key: the same key and body replays the retained
+ * answer, another body is `conflict`/`idempotency_conflict`; a refusal retains nothing.
+ * `mutations.override` replaces the decision for one call. The retired `POST /api/projects` and
+ * `DELETE /api/projects/<id>` answer 404 and are reported in `errors`.
  */
 export async function mountDashboard(
   page: Page,
   data = dashboardFixture(),
   options: {
-    failDashboardRefreshAfterProjectRemoval?: boolean; metadataRefreshFailures?: number; accessToken?: string; openWithToken?: boolean; openMode?: boolean;
+    /** `/api/dashboard` answers 503 once the default `web` registration was detached. */
+    failDashboardRefreshAfterDetach?: boolean; metadataRefreshFailures?: number; accessToken?: string; openWithToken?: boolean; openMode?: boolean;
     readApi?: FixtureReadApi; origin?: string;
     /** Installation bearers the fixture accepts in token mode; the access token alone by default. */
     acceptedTokens?: string[];
@@ -241,6 +433,10 @@ export async function mountDashboard(
   const registry = options.registry ?? {};
   const openMode = options.openMode ?? false;
   const operations: FixtureOperationCall[] = [];
+  const mutations: FixtureMutations = { override: null, committed: new Map() };
+  const mutationClock = { stamp: 0, created: 0 };
+  /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
+  const retained = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
   const coordination = options.coordination ?? createCoordination();
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
@@ -310,6 +506,48 @@ export async function mountDashboard(
       return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
   }, { acceptedTokens, openMode });
+  /** One admitted or refused mutation: see the function comment. Refusals before the store retain nothing. */
+  async function answerMutation(route: Route, operation: ProjectMutationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
+    const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+    // A refused credential is decided before anything else; a refused presentation of a write before any effect.
+    if (refused) {
+      const error = (refused.json as { error?: object }).error;
+      return reply(refused.status === 401 || !error ? refused : { status: refused.status, json: { error: { ...error, effect: "not_started" } } });
+    }
+    const key = call.idempotencyKey;
+    const body = call.body;
+    if (!/^application\/json\b/i.test(call.contentType ?? "") || typeof body !== "object" || body === null || Array.isArray(body) || Object.hasOwn(body, "idempotencyKey") || key === null || !IDEMPOTENCY_KEY.test(key)) {
+      errors.push(`Project mutation ${operation} request outside the contract`);
+      const reason = key === null ? "idempotency_key_required" : IDEMPOTENCY_KEY.test(key) ? "invalid_input" : "invalid_idempotency_key";
+      return reply(mutationRefusal("invalid_request", 400, reason));
+    }
+    const parsed = (() => { try { return parseProjectMutation(operation, body); } catch { return null; } })();
+    if (parsed === null) {
+      errors.push(`Project mutation ${operation} input refused by the contract ${JSON.stringify(body).slice(0, 512)}`);
+      return reply(mutationRefusal("invalid_request", 400, "invalid_input"));
+    }
+    const fingerprint = JSON.stringify(body);
+    const earlier = retained.get(key);
+    // The runner replays a completed request with the same key and input, and refuses another input.
+    if (earlier) return reply(earlier.operation === operation && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+    const decide = () => {
+      const answer = decideMutation(data, registry, mutationClock, operation, parsed);
+      if (answer.status === 200) {
+        retained.set(key!, { operation, body: fingerprint, answer: structuredClone(answer) });
+        mutations.committed.set(key!, operation);
+      }
+      return answer;
+    };
+    const outcome = (await mutations.override?.(call)) ?? null;
+    if (outcome === null) return reply(decide());
+    if (outcome === "abort") return route.abort("connectionreset").catch(() => undefined);
+    if ("commit" in outcome) {
+      decide();
+      return outcome.deliver === "abort" ? route.abort("connectionreset").catch(() => undefined) : reply(outcome.deliver);
+    }
+    return reply(outcome);
+  }
+
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
@@ -334,6 +572,7 @@ export async function mountDashboard(
           idempotencyKey: headers["idempotency-key"] ?? null, coordination: headers[COORDINATION_HEADER] ?? null,
         });
         const refused = coordination.admit(request, operation, credential);
+        if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
         const custom = refused ? null : await options.operationApi?.(request, operation) ?? null;
         // The browser may abort a superseded read before the fixture answers.
         if (custom === "abort") return route.abort("failed").catch(() => undefined);
@@ -345,7 +584,7 @@ export async function mountDashboard(
       }
       if (request.method() === "GET") {
         if (url.pathname === "/api/dashboard") {
-          if (options.failDashboardRefreshAfterProjectRemoval && !data.projects.some(({ project }) => project.id === "web")) {
+          if (options.failDashboardRefreshAfterDetach && !data.projects.some(({ project }) => project.id === "web")) {
             return route.fulfill({ status: 503, json: { error: "Fixture dashboard refresh failed" } });
           }
           const withoutSnapshot = new Set(registry.withoutSnapshot ?? []);
@@ -373,12 +612,13 @@ export async function mountDashboard(
       }
       const body = request.postDataJSON();
       requests.push({ path: url.pathname, method: request.method(), body });
+      // The legacy add and remove routes are retired: project management uses the six mutations.
+      if ((url.pathname === "/api/projects" && request.method() === "POST") || (request.method() === "DELETE" && /^\/api\/projects\/[^/]+$/.test(url.pathname))) {
+        errors.push(`Retired project route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
+      }
       const snapshot = data.projects[0];
       switch (url.pathname) {
-        case "/api/projects/web":
-          if (request.method() !== "DELETE") return route.fulfill({ status: 405, json: { error: "Method not allowed" } });
-          data.projects = data.projects.filter(({ project }) => project.id !== "web");
-          break;
         case "/api/projects/web/metadata/refresh":
           if (metadataRefreshFailures > 0) {
             metadataRefreshFailures -= 1;
@@ -428,7 +668,7 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, coordination };
+  return { requests, errors, operations, coordination, mutations };
 }
 
 export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {

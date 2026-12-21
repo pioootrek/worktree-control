@@ -15,10 +15,11 @@ const controllers: McpControllerServer[] = [];
 const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
 const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 /**
- * The Knowledge tools a scoped session still lists on the legacy /mcp listener until D3-3, in registration order:
- * the project lifecycle writes. The attachment tools moved to /mcp/operations (D3-2c).
+ * The last Knowledge tools of the legacy /mcp listener, the project lifecycle writes, retired with no alias (D3-3b):
+ * `project_archive`, `project_restore`, `registration_attach` and `registration_move` on /mcp/operations replace them.
+ * The shared contract no longer names them, so they are declared here by hand.
  */
-const LEGACY_KNOWLEDGE_TOOLS = ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime"] as const;
+const RETIRED_LIFECYCLE_TOOLS = ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime"] as const;
 /** The five attachment tools retired from this listener (D3-2c), declared here by hand. */
 const RETIRED_ATTACHMENT_TOOLS = [
   "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment", "knowledge_create_attachment",
@@ -99,7 +100,7 @@ afterEach(async () => {
 });
 
 describe("MCP loopback server", () => {
-  it("limits scoped credentials to knowledge, refuses the retired identity read and reauthenticates existing sessions", async () => {
+  it("registers no tool or resource for a scoped credential, refuses every retired Knowledge and identity tool and reauthenticates existing sessions", async () => {
     let active = true;
     const actor = {
       principalId: "agent-1",
@@ -141,16 +142,18 @@ describe("MCP loopback server", () => {
     const client = new Client({ name: "scoped-test", version: "1.0.0" });
     await client.connect(transport);
 
-    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(LEGACY_KNOWLEDGE_TOOLS);
-    // Every other Knowledge operation moved to /mcp/operations (D3-2b, and the attachment family in D3-2c): an unknown
-    // tool here, never a dispatch.
-    const kept = new Set<string>(LEGACY_KNOWLEDGE_TOOLS);
-    const removedKnowledgeTools = Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`).filter(name => !kept.has(name));
-    expect(removedKnowledgeTools).toHaveLength(34);
+    // Every Knowledge operation left this listener: the content, thread and project reads (D3-2b), the attachment
+    // family (D3-2c) and the project lifecycle writes (D3-3b). A scoped session without Vault or remote
+    // verification registers no tool at all, so the tool methods themselves are unknown: never a dispatch.
+    await expect(client.listTools()).rejects.toMatchObject({ code: -32601 });
+    const removedKnowledgeTools = [...Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`), ...RETIRED_LIFECYCLE_TOOLS];
+    expect(new Set(removedKnowledgeTools).size).toBe(37);
     expect(removedKnowledgeTools).toEqual(expect.arrayContaining([...RETIRED_ATTACHMENT_TOOLS]));
-    for (const name of removedKnowledgeTools) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
-    // get_identity and the project reads are unknown tools; the identity reader is never consulted.
-    for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
+    // Arguments the old lifecycle tools accepted, so only the missing tool decides the refusal.
+    const lifecycle = { projectId: "knowledge-a", expectedRevision: 1, idempotencyKey: "retired", runtimeProjectId: projectId };
+    for (const name of removedKnowledgeTools) await expect(client.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
+    // get_identity and the project reads are unknown in the same way; the identity reader is never consulted.
+    for (const name of RETIRED_TOOLS) await expect(client.callTool({ name, arguments: { projectId } }), name).rejects.toMatchObject({ code: -32601 });
     expect(identity.describeIdentity).not.toHaveBeenCalled();
     // This principal registers no resource: every resource method is unknown, the retired URIs included.
     for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: "worktree-switcher://projects" }),

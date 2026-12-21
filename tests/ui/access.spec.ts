@@ -4,6 +4,7 @@ import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } fr
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
+import { translate, type TranslationKey } from "../../src/i18n/messages";
 
 // Knowledge runs on the dashboard session (D3-2b): it describes the session as the shell does, discovers its projects
 // in the registry (`project.list`, `project.status`) and reads its content on `/api/operations/knowledge.*`. Its
@@ -142,7 +143,7 @@ const activeStreams = (page: Page) => page.evaluate(() => (window as unknown as 
 
 /** The default fixture's one parentless registration as `project.list` releases it to full authority. */
 const registryAnswer = (name: string) => ({
-  items: [{ projectId: null, name, status: null, registrations: [{ registrationId: "web", name, port: 3000, phase: "stopped", worktreePath: "/fixture/web", claim: "none" }], registrationsTruncated: false }],
+  items: [{ projectId: null, name, status: null, registrations: [{ registrationId: "web", name, port: 3000, phase: "stopped", worktreePath: "/fixture/web", claim: "none", mappingVersion: 1 }], registrationsTruncated: false }],
   nextCursor: null,
 });
 /** The description of an open installation (the default fixture has no Knowledge project). */
@@ -640,5 +641,62 @@ test("a fresh sign-in link ends the previous session's drafts and separate crede
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   await expect.poll(() => readMarkers(page, keys)).toEqual(endedMarkers("installation"));
   expect(await storedToken(page)).toBe(INSTALLATION_TOKEN);
+  expect(f.errors).toEqual([]);
+});
+
+// An open installation browses the controller's directories as a token one does (#34 review): the same legacy
+// `GET /api/directories`, with no credential at all. The open-mode marker, a bearer and a cookie are never sent.
+test("open mode browses the controller's directories with no credential and creates the project it chose", async ({ page }) => {
+  const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+  const data = dashboardFixture();
+  data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
+  const f = await mountDashboard(page, data, { openMode: true, openWithToken: false });
+  await expect(page.getByText(OPEN_BANNER)).toBeVisible();
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  // A same-origin cookie the page can see, so its absence from the listings is the picker's own choice.
+  await page.context().addCookies([{ name: "fixture-probe", value: "1", url: new URL(page.url()).origin }]);
+  expect(await page.evaluate(() => document.cookie)).toContain("fixture-probe=1");
+  const listings: Array<{ method: string; path: string | null; productToken: string | null; authorization: string | null; cookie: string | null }> = [];
+  await page.route(url => url.pathname === "/api/directories", async route => {
+    const request = route.request();
+    // `allHeaders`, not `headers`: only it reports the cookie the browser attached.
+    const headers = await request.allHeaders();
+    const path = new URL(request.url()).searchParams.get("path");
+    listings.push({ method: request.method(), path, productToken: headers["x-worktree-control-token"] ?? null, authorization: headers.authorization ?? null, cookie: headers.cookie ?? null });
+    const current = path ?? "/fixture";
+    return route.fulfill({ json: {
+      root: "/fixture", current, parent: path ? "/fixture" : null, files: [],
+      directories: path ? [] : [{ name: "app", path: "/fixture/app" }],
+    } });
+  });
+
+  await page.getByRole("combobox", { name: "Choose project" }).click();
+  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: en("project.manage") });
+  await expect(dialog.getByRole("heading", { name: en("add.trigger"), exact: true, level: 3 })).toBeFocused();
+  // The installation's picker, with its fixed input ID and the browse hint, not the typed field of an account.
+  const path = dialog.getByLabel(en("add.repositoryPath"), { exact: true });
+  await expect(path).toHaveAttribute("id", "repositoryPath");
+  await expect(dialog.getByText(en("projectManage.pathHintBrowse"), { exact: true })).toBeVisible();
+  const browse = dialog.getByRole("button", { name: en("common.browse"), exact: true });
+  await expect(browse).toBeEnabled();
+  await browse.click();
+  await dialog.getByRole("button", { name: "app", exact: true }).click();
+  await expect(dialog.getByText(en("picker.noDirectories"), { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true }).click();
+  await expect(path).toHaveValue("/fixture/app");
+  expect(listings).toEqual([
+    { method: "GET", path: null, productToken: null, authorization: null, cookie: null },
+    { method: "GET", path: "/fixture/app", productToken: null, authorization: null, cookie: null },
+  ]);
+
+  // The chosen path registers through the operations surface, which also sends no credential in open mode.
+  await dialog.getByLabel(en("add.name"), { exact: true }).fill("Open app");
+  await dialog.getByRole("button", { name: en("add.submit"), exact: true }).click();
+  await expect(dialog.getByRole("status").filter({ hasText: en("projectManage.done.createdWithRegistration", { name: "Open app", port: 3001 }) })).toBeVisible();
+  const creates = f.operations.filter(call => call.operation === "project.create");
+  expect(creates).toHaveLength(1);
+  expect(creates[0]).toMatchObject({ authorization: null, productToken: null, body: { name: "Open app", registration: { repositoryPath: "/fixture/app", launchPreset: "auto" } } });
+  expect(JSON.stringify(listings)).not.toContain(OPEN_MARKER);
   expect(f.errors).toEqual([]);
 });

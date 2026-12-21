@@ -2,17 +2,6 @@
 
 import { Metric } from "@/components/metric";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
@@ -29,7 +18,7 @@ import { GodotWebSettingsDialog } from "@/features/runtime/godot-web-settings-di
 import { WebExportPanel } from "@/features/runtime/web-export-panel";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot } from "@/shared/contracts";
-import { AlertTriangle, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Trash2, UnlockKeyhole } from "lucide-react";
+import { AlertTriangle, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
 import { WorktreeOverview } from "./worktree-overview";
 
@@ -40,6 +29,7 @@ export function ProjectCard({
   setError,
   token,
   onOpenLogs,
+  onDetach,
 }: {
   snapshot: ProjectSnapshot;
   section: ProjectSection;
@@ -47,6 +37,12 @@ export function ProjectCard({
   setError: (message: string | null) => void;
   token: string;
   onOpenLogs: (projectId: string) => void;
+  /**
+   * Opens project management on this card's registration (`project.id` is the registration ID) to detach it, with
+   * the control that asked as the focus return target. Without it the card offers no removal; the dialog confirms the
+   * detach and reports the change itself.
+   */
+  onDetach?: (registrationId: string, trigger: HTMLElement) => void;
 }) {
   const { locale, t } = useI18n();
   const { project, runtime, reservation, worktrees } = snapshot;
@@ -109,41 +105,11 @@ export function ProjectCard({
     }
   };
 
-  const removeProject = async () => {
-    setPending("remove");
-    try {
-      await mutate(
-        `/api/projects/${project.id}`,
-        {},
-        t("project.removed", { name: project.name }),
-        "DELETE",
-      );
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setPending(null);
-    }
-  };
-
   const projectHeaderActions = <>
     <EnvironmentSettingsDialog project={project} phase={runtime.phase} mutate={mutate} setError={setError} />
     {(project.launchPreset === "none" || project.launchPreset === "godot-web") && <GodotWebSettingsDialog project={project} phase={runtime.phase} mutate={mutate} setError={setError} />}
     {project.launchPreset !== "django" && project.launchPreset !== "none" && project.launchPreset !== "godot-web" && <TlsSettingsDialog project={project} phase={runtime.phase} token={token} mutate={mutate} setError={setError} />}
-    <AlertDialog>
-      <AlertDialogTrigger asChild>
-        <Button variant="ghost" size="icon" disabled={isBusy} aria-label={t("project.remove")}><Trash2 aria-hidden /></Button>
-      </AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t("project.removeTitle", { name: project.name })}</AlertDialogTitle>
-          <AlertDialogDescription>{t("project.removeDescription")}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void removeProject()}>{t("project.confirmRemove")}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    {onDetach && <Button variant="ghost" size="icon" disabled={isBusy} aria-label={t("project.detach")} onClick={(event) => onDetach(project.id, event.currentTarget)}><Unlink aria-hidden /></Button>}
   </>;
 
   return (

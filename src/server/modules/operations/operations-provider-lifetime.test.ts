@@ -8,7 +8,6 @@ import { FileProviderConfiguration } from "@/server/authentication-provider-conf
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { resolveAppPaths } from "@/server/paths";
 import { AuthenticationProviderError, AuthenticationService, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { ProviderSessionVerifier, sessionDescribe, type AuthenticationContext } from "./index";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 import { hash, iso, none, NOW, presentedBearer, token } from "./adapters/credential-verifier-fixture";
@@ -67,8 +66,7 @@ async function fixture(failLoad = false, admission: { admissionTimeoutMs?: numbe
   const configuration = new FileProviderConfiguration(join(paths.dataDirectory, "authentication-provider.json"));
   const entry = join(root, "provider.mjs"); writeFileSync(entry, "export {};\n", { mode: 0o600 });
   const configure = (origin = "https://fixture.example") => configuration.configure({ module: entry, origin, signingSecret: { kind: configuration.read() ? "preserve" : "generate" } }, false);
-  const knowledge = new KnowledgeService(store, admin.identity);
-  const prepare = () => admin.prepareBrowserAuthentication({ origin: "https://fixture.example", knowledge });
+  const prepare = () => admin.prepareBrowserAuthentication({ origin: "https://fixture.example" });
   const mintHuman = () => operations.mint("api", cookie, session, {});
   const retained: AuthenticationContext[] = [];
   const otherPaths = async (open = true) => {
@@ -188,6 +186,35 @@ describe("production provider administration and operations composition", () => 
       expect(f.admin.requestBudget.active).toBe(16);
     } finally {
       for (const slot of slots) { slot.responseFinished(); await slot.settle(Promise.resolve()); }
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("answers the retired cookie Knowledge envelope and unbound runtime routes with the terminal generic refusal", async () => {
+    const f = await fixture(); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve();
+    const browser = await prepared;
+    let handled: boolean | undefined;
+    const server = createServer((req, res) => { void browser.handle(req, res).then(value => { handled = value; if (!value) res.writeHead(418).end(); }); });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      // The D3-3b binding carries no Knowledge application and this fixture binds no runtime application.
+      for (const path of ["/api/knowledge", "/api/runtime/mutate"]) for (const method of ["POST", "GET"]) {
+        handled = undefined;
+        const answer = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const call = request({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path, method,
+            headers: { Host: "fixture.example", Origin: "https://fixture.example", Cookie: "__Secure-wtc.session_token=synthetic",
+              ...(method === "POST" ? { "Content-Type": "application/json" } : {}) } }, response => {
+            let body = ""; response.setEncoding("utf8"); response.on("data", chunk => { body += chunk; });
+            response.on("end", () => resolve({ status: response.statusCode!, body }));
+          });
+          call.on("error", reject); call.end(method === "POST" ? JSON.stringify({ operation: "archive_project", input: { projectId: "p", expectedRevision: 1 } }) : undefined);
+        });
+        await vi.waitFor(() => expect(handled, `${method} ${path}`).toBe(true));
+        expect(answer, `${method} ${path}`).toEqual({ status: 401, body: JSON.stringify({ code: "invalid_credential" }) });
+      }
+      expect(f.resolveRequest).not.toHaveBeenCalled();
+      expect(f.admin.requestBudget.active).toBe(0);
+    } finally {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
   });

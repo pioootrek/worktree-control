@@ -229,8 +229,10 @@ process tree it started. It never terminates an unknown process merely because
 that process occupies a configured port. Leaving managed servers running after
 controller exit is not part of the MVP.
 
-Implemented supporting commands cover `auth`, `identity`, `knowledge`,
-`backup`, `config path`, `config mcp`, `project add|list|remove`, `doctor`, and the
+On the integration branch, supporting commands cover `auth`, `account`,
+`role`, `admin-role`, `knowledge`, `backup`, `config path`, `config mcp`,
+[`projects`](authentication.md#manage-projects-and-registrations-integration-branch),
+`project godot-web|rebuild-web`, `doctor`, and the
 `service install|status|start|stop|restart|open|url|uninstall` lifecycle.
 Project commands delegate to an authenticated running user service or acquire
 the controller singleton lock for offline access. Standalone platform binaries

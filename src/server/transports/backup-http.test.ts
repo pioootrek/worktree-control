@@ -113,7 +113,13 @@ it("requires explicit whole-installation confirmation and gates new writes durin
   const accepted = await response.json();
   expect((await (await f.request("POST", input)).json()).operationId).toBe(accepted.operationId);
   expect((await f.request("POST", { action: "create", idempotencyKey: "blocked" })).status).toBe(503);
-  const write = await fetch(`${f.base}/api/knowledge`, { method: "POST", body: "{}" }); expect(write.status).toBe(503);
+  // A surviving write route is gated before its handler; the retired Knowledge envelope (D3-3b) stays a terminal 404, with no fallback.
+  const write = await fetch(`${f.base}/api/dev-vault`, { method: "POST", body: "{}" });
+  expect(write.status).toBe(503);
+  expect(await write.json()).toEqual({ code: "backup_busy", error: "backup_busy" });
+  const retired = await fetch(`${f.base}/api/knowledge`, { method: "POST", body: "{}" });
+  expect(retired.status).toBe(404);
+  expect(await retired.json()).toEqual({ code: "not_found" });
   expect(f.store.listProjects()).toEqual([]);
 });
 it("keeps HTTP responsive during preview and denies an overlapping validation", async () => {

@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Project, RuntimeSnapshot, Worktree } from "@/shared/contracts";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
 import type { ProcessManager } from "./process-manager";
+import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import type { ProjectTestCommandResolver } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
@@ -96,8 +98,17 @@ function fixture(count = 3, onStart: (project: Project) => Promise<void> = async
       tls: { mode: "off" as const, keyPath: null, certPath: null, caPath: null },
     })),
   };
-  return { service: new ControlService(store, git, processes, undefined, commands), store, projects, runtimes, start, stop, worktrees, directory, git, processes, commands };
+  const service = new ControlService(store, git, processes, undefined, commands);
+  return { service, store, projects, runtimes, start, stop, worktrees, directory, git, processes, commands, ...registrations(store, service, git) };
 }
+
+/** `registration.detach` through the operations runtime over this service, as the offline operator runs it. */
+function registrations(store: SqliteStateStore, service: ControlService, git: GitWorktreeReader) {
+  const operations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
+  return { detach: (id: string) => operations.detach(id) };
+}
+
+const refused = (reason: string) => ({ ok: false, error: { category: "conflict", reason } });
 
 describe("ControlService server capacity", () => {
   it("retains persistent state until managed-process cleanup is confirmed", async () => {
@@ -112,30 +123,41 @@ describe("ControlService server capacity", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it("stops an owned process before removing its project", async () => {
-    const { service, store, projects, stop } = fixture(1);
-    const removed = await service.removeProject(projects[0].id);
-    expect(removed.id).toBe(projects[0].id);
-    expect(stop).toHaveBeenCalledWith(projects[0].id);
+  it("refuses to detach a running registration without stopping it, then detaches it once stopped", async () => {
+    const { service, store, projects, stop, detach } = fixture(1);
+    service.setServerCapacity({ enabled: true, limit: 1 });
+    await service.operate(projects[0].id, "start");
+
+    // A running server blocks the detach; removal no longer stops it.
+    expect(await detach(projects[0].id)).toEqual(refused("registration_busy"));
+    expect(stop).not.toHaveBeenCalled();
+    expect(store.getProject(projects[0].id)).not.toBeNull();
+    expect(service.serverCapacity()).toMatchObject({ used: 1, available: 0 });
+
+    await service.operate(projects[0].id, "stop");
+    expect(stop).toHaveBeenCalledOnce();
+    expect(await detach(projects[0].id)).toEqual({ ok: true, value: { registrationId: projects[0].id, projectId: null, detached: true } });
+    expect(stop).toHaveBeenCalledOnce();
     expect(store.getProject(projects[0].id)).toBeNull();
-    store.close();
+    expect(service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    await service.shutdown();
   });
 
-  it("does not remove a project reserved by another owner", async () => {
-    const { service, store, projects, stop } = fixture(1);
+  it("does not detach a registration reserved by another owner", async () => {
+    const { store, projects, stop, detach } = fixture(1);
     store.acquireReservation({
       projectId: projects[0].id,
       worktreePath: projects[0].repositoryPath,
       kind: "human",
       owner: "another-user",
     });
-    await expect(service.removeProject(projects[0].id)).rejects.toThrow("another-user");
+    expect(await detach(projects[0].id)).toEqual(refused("registration_claimed"));
     expect(stop).not.toHaveBeenCalled();
     expect(store.getProject(projects[0].id)).not.toBeNull();
     store.close();
   });
 
-  it("serializes a concurrent test enqueue before project removal", async () => {
+  it("refuses a detach behind a concurrent test enqueue and while its run is unsettled", async () => {
     const { store, projects, directory, git, processes, commands } = fixture(1);
     let releaseWorktrees!: () => void;
     const worktreesReady = new Promise<void>((resolve) => { releaseWorktrees = resolve; });
@@ -162,19 +184,23 @@ describe("ControlService server capacity", () => {
       })),
     } as unknown as ProjectTestCommandResolver;
     const service = new ControlService(store, git, processes, undefined, commands, undefined, undefined, testCommands, tests);
+    const { detach } = registrations(store, service, git);
 
     const enqueue = service.enqueueTest(projects[0].id, projects[0].repositoryPath, "node:test");
     await vi.waitFor(() => expect(git.list).toHaveBeenCalledTimes(1));
-    const removal = service.removeProject(projects[0].id);
+    // The enqueue holds the registration's lifecycle lock: the detach takes no hold and waits for nothing.
+    expect(await detach(projects[0].id)).toEqual(refused("registration_busy"));
     releaseWorktrees();
     const run = await enqueue;
-
-    await expect(removal).rejects.toThrow("Anuluj testy");
+    // The queued or running run blocks the detach until it settles.
+    expect(await detach(projects[0].id)).toEqual(refused("tests_pending"));
     expect(store.getProject(projects[0].id)).not.toBeNull();
     await tests.cancel(run.id, "local-user");
     await vi.waitFor(() => expect(tests.status().running).toBe(0));
-    await tests.shutdown();
-    store.close();
+    await vi.waitFor(() => expect(service.registrationSettled(projects[0].id)).toBe(true));
+    expect(await detach(projects[0].id)).toMatchObject({ ok: true, value: { registrationId: projects[0].id, detached: true } });
+    expect(store.getProject(projects[0].id)).toBeNull();
+    await service.shutdown();
   });
 
   it("rejects a third server at capacity two and keeps existing servers when the limit is lowered", async () => {

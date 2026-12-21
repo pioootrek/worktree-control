@@ -69,17 +69,40 @@ const KNOWLEDGE_CONTENT_IMPORTERS: Readonly<Record<string, string>> = Object.fre
 
 /**
  * The bootstrap ports of the six project and registration mutations (D3-3a).
- * They reach the module through its public index only. No production file
- * imports them yet and no production file constructs the operations
- * ({@link PROJECT_MUTATIONS_FACTORY}); D3-3b mounts both. Their tests stay
- * exempt while no production file reaches them.
+ * They reach the module through its public index only. Since D3-3b exactly
+ * the composition imports them ({@link PROJECT_MUTATION_PORTS_IMPORTERS}) and
+ * exactly the composition constructs the operations, once
+ * ({@link PROJECT_MUTATIONS_FACTORY}). Every client of the mutations (the CLI
+ * command and its offline composition, the MCP tool descriptors, the browser
+ * client and the shared result decoder) reaches them only as operations of
+ * the composed runtime, never through the ports or the factory. Their tests
+ * stay exempt while no production file reaches them.
  */
 const PROJECT_MUTATION_PORTS = "src/server/bootstrap/project-mutations.ts";
+/** The one production importer of {@link PROJECT_MUTATION_PORTS} (D3-3b). */
+const PROJECT_MUTATION_PORTS_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
+  "src/server/bootstrap/operations-runtime.ts": "D3-3b composition builds the configured or the unavailable ports of the six project mutations once and re-exports their option type",
+});
 /** The module's factory of the six project mutations (D3-3a). */
 const PROJECT_MUTATIONS_FACTORY = "createProjectMutations";
-/** The only production files that may name {@link PROJECT_MUTATIONS_FACTORY}: its one exported declaration and the public index's one re-export. */
+/**
+ * The only production files that may name {@link PROJECT_MUTATIONS_FACTORY}:
+ * its one exported declaration, the public index's one re-export and, since
+ * D3-3b, the composition's one plain import from the public index and its
+ * one call inside `buildOperationsRuntime`.
+ */
 const PROJECT_MUTATIONS_DEFINITION = "src/server/modules/operations/project-mutations.ts";
 const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
+/** The composition's function, the one place the factory may be called. */
+const COMPOSITION_FUNCTION = "buildOperationsRuntime";
+/**
+ * The D3-3b offline project mutation composition of the CLI. It may import the
+ * composition for the configured option type only: a type-only import
+ * declaration, never a value, a re-export or a loader.
+ */
+const OFFLINE_PROJECT_MUTATIONS = "src/cli/project-mutation-offline.ts";
+/** D3-3b browser model of the project management dialog: the shared contract's ID validators only. */
+const PROJECT_MANAGEMENT_MODEL = "src/features/projects/project-management-model.ts";
 
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
@@ -88,7 +111,7 @@ const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
  */
 const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/cli/session-describe.test.ts": "CLI conformance uses real operation runtime and credential fixtures; not a production importer",
-  "src/cli/session-describe.ts": "mounts the one offline CLI read and validates private socket DTOs and public failures",
+  "src/cli/session-describe.ts": "mounts the one offline CLI read and validates private socket DTOs and public failures; since D3-3b it also sends the six project mutations as operations of the offline or online runtime",
   "packages/auth-provider-better-auth-proof/test/cli-provider-lifecycle-operations-cookie.test.ts": "runs cookie listener proofs through production bootstrap and reuses the mounted boundary driver and exact conformance assertions; since D3-1d it also types the account provider port it reads from the composition",
   "src/server/bootstrap/operations-runtime.ts": "composes the runtime from the store owner's read ports and controller policies",
   "src/server/bootstrap/offline-operations-runtime.ts": "binds the real offline owner lock; offline CLI session describe uses the real owner lock",
@@ -116,7 +139,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/production-composition.test.ts": "D3-1d production composition proof types the account provider port it reads from the offline composition; not a production importer",
   "packages/auth-provider-better-auth-proof/test/protected-recovery.test.ts": "D3-1d protected recovery proof reads account CLI refusals by the shared contract's PublicOperationError type; not a production importer",
   "packages/auth-provider-better-auth-proof/test/human-account-administration.test.ts": "D3-1d human account administration proof reads account enroll and recover refusals by the shared contract's PublicOperationError type; not a production importer",
-  "src/features/projects/project-reads-client.ts": "D3-1e browser project reads client validates session.describe and project list, status and worktrees requests and replies against the shared contract only, and since D3-2b sends the Knowledge content operations and knowledge.create_thread on the operations surface the same way; never the module or a server path",
+  "src/features/projects/project-reads-client.ts": "D3-1e browser project reads client validates session.describe and project list, status and worktrees requests and replies against the shared contract only, since D3-2b sends the Knowledge content operations and knowledge.create_thread on the operations surface the same way, and since D3-3b the six project mutations, decoded by the shared result decoder; never the module or a server path",
   "packages/auth-provider-better-auth-proof/test/provider-project-reads.test.ts": "D3-1e provider proof drives the project reads on the mounted operations surface through the test-only boundary driver and its cookie assertions; not a production importer",
   "tests/ui/dashboard-fixture.ts": "test-only full installation session description fixture",
   "src/cli/coordination-file.ts": "D1c-2 private CLI session file validates the stored authentication mode against the shared contract's authenticationModes only",
@@ -129,8 +152,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-http-knowledge-limits.test.ts": "D3-2b HTTP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
-  [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by no production file and never constructing the operations until D3-3b: the module's public index only",
+  [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by the composition alone since D3-3b and never constructing the operations: the module's public index only",
   "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
+  "src/shared/contracts/project-mutation-results.ts": "D3-3b browser-safe decoder of the six project mutation results, shared by the browser client and the CLI, checks IDs with the shared contract's projectId and registrationId only; never the module or a server path",
+  "src/server/transports/operations-mcp-projects.test.ts": "D3-3b MCP project mutation tool test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  "src/server/transports/operations-http.test.ts": "D3-3b HTTP request allowance test of the project mutations builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  [PROJECT_MANAGEMENT_MODEL]: "D3-3b browser project management model checks the dialog's project and registration IDs with the shared contract's projectId and registrationId validators only; never the module or a server path",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -159,6 +186,13 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * D3-3a adds the project mutation ports: the public index only, never the
  * operation definitions, the projection or the runner behind it. Its shared
  * project mutation contract test reaches the shared contract alone.
+ *
+ * D3-3b adds the shared project mutation result decoder, which reaches the
+ * shared contract alone and, like browser code, no builtin and no server or
+ * CLI path, and the MCP project tool and HTTP request allowance tests,
+ * which reach the public index alone. It also adds the browser project
+ * management model, which reaches the shared contract alone and no builtin,
+ * server or CLI path.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -194,6 +228,10 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
   [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-mcp-projects.test.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/transports/operations-http.test.ts": ["src/server/modules/operations/index.ts"],
+  [PROJECT_MANAGEMENT_MODEL]: ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -201,6 +239,17 @@ const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
 const CLI_PROVIDER_FIXTURE = "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts";
 const RUNTIME_READER_FIXTURE = "packages/auth-provider-better-auth-proof/test/runtime-reader-fixture.ts";
+/**
+ * The D3-3b isolated browser proof composition: test support without a test
+ * file name, so the composition guard scans it. It builds the operations
+ * runtime for the provider proofs' isolated listener.
+ */
+const ISOLATED_BROWSER_COMPOSITION = "packages/auth-provider-better-auth-proof/test/isolated-browser-composition.ts";
+/** Test support that imports {@link ISOLATED_BROWSER_COMPOSITION}: the browser proof fixture and the session restart worker. */
+const BROWSER_PROOF_FIXTURE = "packages/auth-provider-better-auth-proof/test/browser-authentication-fixture.ts";
+const SESSION_RESTART_WORKER = "packages/auth-provider-better-auth-proof/test/fixtures/session-restart-worker.ts";
+const BROWSER_FACTOR_HELPERS = "packages/auth-provider-better-auth-proof/test/browser-factor-helpers.ts";
+const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
 interface Analysis { literals: string[]; dynamic: string[] }
 
@@ -387,11 +436,13 @@ function createGuard(root: string, composition = false, target?: string) {
 
 /** Browser code, as `src/architecture.test.ts` names it. */
 const BROWSER = /^src\/(app|features|components|i18n)\//;
+/** Code the browser loads: browser code and the shared contracts (D3-3b), held to the same import rule. */
+const BROWSER_SAFE = /^src\/(app|features|components|i18n|shared)\//;
 
 /**
  * Each narrow importer reaches the module or contract, and only through the
- * listed files; browser code among them also imports no builtin and no
- * server or CLI path, through the contract or otherwise.
+ * listed files; browser code and shared contracts among them also import no
+ * builtin and no server or CLI path, through the contract or otherwise.
  */
 function narrowViolations(root: string, narrow: Readonly<Record<string, readonly string[]>>): string[] {
   const guard = createGuard(root), real = realOrSelf(root), found: string[] = [];
@@ -406,7 +457,7 @@ function narrowViolations(root: string, narrow: Readonly<Record<string, readonly
       const file = local(guard.fileOf(path, specifier));
       if (file === null || !allowed.includes(file)) found.push(`${name}: reaches ${specifier} beyond ${allowed.join(", ")}`);
     }
-    if (BROWSER.test(name)) {
+    if (BROWSER_SAFE.test(name)) {
       for (const specifier of literals) {
         const file = local(guard.fileOf(path, specifier));
         if (isBuiltin(specifier) || (file !== null && /^src\/(server|cli)\//.test(file))) found.push(`${name}: browser code imports ${specifier}`);
@@ -422,14 +473,27 @@ function narrowViolations(root: string, narrow: Readonly<Record<string, readonly
  * or not, type query) or a string or template part containing the name.
  * Comments are not mentions. Production is the inventory of the guard on the
  * ports: every non-test file, the module's own included, and every test file
- * a production file reaches. Allowed are exactly one exported function
- * declaration in {@link PROJECT_MUTATIONS_DEFINITION} and exactly one plain,
- * non-type re-export from `./project-mutations` in {@link OPERATIONS_INDEX};
- * a missing or second one fails, so a rename cannot leave the check empty.
+ * a production file reaches. Allowed are exactly four mentions, each counted
+ * on its own: one exported function declaration in
+ * {@link PROJECT_MUTATIONS_DEFINITION}, one plain, non-type re-export from
+ * `./project-mutations` in {@link OPERATIONS_INDEX} and, in the composition
+ * (D3-3b), one plain, non-type, unaliased import from `../modules/operations`
+ * and one direct call inside the exported {@link COMPOSITION_FUNCTION}. A
+ * missing or second one fails, so a rename, a removed re-export or a dropped
+ * registration cannot leave the check empty; every other form in the
+ * composition (an alias, a reference, a type query, a call elsewhere, an
+ * import from another path) is a mention.
  */
 function factoryMentions(root: string): string[] {
   const found: string[] = [];
-  const allowed = new Map([[PROJECT_MUTATIONS_DEFINITION, 0], [OPERATIONS_INDEX, 0]]);
+  const composition = COMPOSITION;
+  const slots = [[PROJECT_MUTATIONS_DEFINITION, "declaration"], [OPERATIONS_INDEX, "re-export"], [composition, "import"], [composition, "call"]] as const;
+  const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
+  /** The innermost function-like node around `node`, if any. */
+  const enclosingFunction = (node: ts.Node): ts.SignatureDeclaration | undefined => {
+    for (let current = node.parent; current; current = current.parent) if (ts.isFunctionLike(current)) return current;
+    return undefined;
+  };
   for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
     const name = relative(root, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
@@ -442,10 +506,26 @@ function factoryMentions(root: string): string[] {
       const statement = node.parent.parent.parent;
       return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "./project-mutations";
     };
+    const imported = (node: ts.Identifier) => {
+      if (name !== composition || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
+      const clause = node.parent.parent.parent, statement = clause.parent;
+      return clause.phaseModifier === undefined && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "../modules/operations";
+    };
+    const called = (node: ts.Identifier) => {
+      if (name !== composition || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
+      const around = enclosingFunction(node);
+      return !!around && ts.isFunctionDeclaration(around) && around.name?.text === COMPOSITION_FUNCTION && ts.isSourceFile(around.parent)
+        && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    };
+    const count = (kind: string) => allowed.set(`${name} ${kind}`, (allowed.get(`${name} ${kind}`) ?? 0) + 1);
     const mention = (node: ts.Node) => found.push(`${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
     const visit = (node: ts.Node) => {
       if (ts.isIdentifier(node) && node.text === PROJECT_MUTATIONS_FACTORY) {
-        if (declaration(node) || reexport(node)) allowed.set(name, (allowed.get(name) ?? 0) + 1); else mention(node);
+        if (declaration(node)) count("declaration");
+        else if (reexport(node)) count("re-export");
+        else if (imported(node)) count("import");
+        else if (called(node)) count("call");
+        else mention(node);
       } else if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(PROJECT_MUTATIONS_FACTORY)) {
         mention(node);
       }
@@ -453,7 +533,40 @@ function factoryMentions(root: string): string[] {
     };
     visit(source);
   }
-  for (const [name, count] of allowed) if (count !== 1) found.push(`${name}: ${count} allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`);
+  for (const [name, kind] of slots) {
+    const seen = allowed.get(`${name} ${kind}`) ?? 0;
+    if (seen !== 1) found.push(`${name}: ${seen} allowed ${kind}s of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`);
+  }
+  return found;
+}
+
+/**
+ * Every way {@link OFFLINE_PROJECT_MUTATIONS} reaches the composition other
+ * than a type-only import declaration (`import type { … } from`), as text
+ * lines; and an error line when it does not reach it at all, so the approval
+ * cannot go stale.
+ */
+function offlineCompositionUses(root: string): string[] {
+  const path = join(root, OFFLINE_PROJECT_MUTATIONS);
+  if (!existsSync(path)) return [`${OFFLINE_PROJECT_MUTATIONS}: missing`];
+  const guard = createGuard(root, true), text = readFileSync(path, "utf8");
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
+  const typeOnly = new Set<string>();
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement) && statement.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword && ts.isStringLiteral(statement.moduleSpecifier)
+      && guard.reaches(path, statement.moduleSpecifier.text)) typeOnly.add(statement.moduleSpecifier.text);
+  }
+  const found: string[] = [];
+  let reached = 0;
+  const literals = analyse(path, text).literals;
+  for (const specifier of literals) {
+    if (!guard.reaches(path, specifier)) continue;
+    reached += 1;
+    if (!typeOnly.has(specifier)) found.push(`${OFFLINE_PROJECT_MUTATIONS}: reaches ${specifier} beyond a type-only import`);
+  }
+  // Each type-only specifier appears once among the literals; a second literal of it is another kind of use.
+  for (const specifier of typeOnly) if (literals.filter(each => each === specifier).length !== 1) found.push(`${OFFLINE_PROJECT_MUTATIONS}: reaches ${specifier} beyond a type-only import`);
+  if (reached === 0) found.push(`${OFFLINE_PROJECT_MUTATIONS}: does not import the composition`);
   return found;
 }
 
@@ -479,8 +592,8 @@ describe("authorization contract stays unmounted", () => {
 
   it("keeps the narrow D3-1a to D3-1e importers to their listed targets and the browser clients off server paths", () => {
     for (const name of Object.keys(NARROW_IMPORTERS)) expect(Object.prototype.hasOwnProperty.call(APPROVED_IMPORTERS, name), name).toBe(true);
-    // A browser importer cannot escape the narrow check by being approved only.
-    for (const name of Object.keys(APPROVED_IMPORTERS)) if (BROWSER.test(name)) expect(Object.prototype.hasOwnProperty.call(NARROW_IMPORTERS, name), name).toBe(true);
+    // A browser or shared contract importer cannot escape the narrow check by being approved only.
+    for (const name of Object.keys(APPROVED_IMPORTERS)) if (BROWSER_SAFE.test(name)) expect(Object.prototype.hasOwnProperty.call(NARROW_IMPORTERS, name), name).toBe(true);
     expect(narrowViolations(repository, NARROW_IMPORTERS)).toEqual([]);
     // The tab coordination helper is browser code outside both lists because it imports nothing at all.
     expect(analyse(join(repository, TAB_COORDINATION), readFileSync(join(repository, TAB_COORDINATION), "utf8"))).toEqual({ literals: [], dynamic: [] });
@@ -510,6 +623,31 @@ describe("authorization contract stays unmounted", () => {
       `${client}: reaches @/server/modules/operations beyond ${contract}`, `${client}: browser code imports @/server/modules/operations`,
     ]);
     expect(narrowViolations(root, { "src/features/missing.ts": [contract] })).toEqual(["src/features/missing.ts: missing"]);
+    // D3-3b: a shared contract importer is held to the browser rule too.
+    const decoder = "src/shared/contracts/project-mutation-results.ts";
+    write("src/shared/contracts/project-mutations.ts", "export const m = 1;\n");
+    write(decoder, 'import { y } from "./operations";\nimport { m } from "./project-mutations";\n');
+    expect(narrowViolations(root, { [decoder]: [contract] })).toEqual([]);
+    write(decoder, 'import { y } from "./operations";\nimport "node:path";\nimport "../../server/paths";\nimport "../../cli/index";\n');
+    expect(narrowViolations(root, { [decoder]: [contract] })).toEqual([
+      `${decoder}: browser code imports node:path`, `${decoder}: browser code imports ../../server/paths`, `${decoder}: browser code imports ../../cli/index`,
+    ]);
+    write(decoder, 'import { y } from "./operations";\nimport { r } from "../../server/modules/operations/runner";\n');
+    expect(narrowViolations(root, { [decoder]: [contract] })).toEqual([
+      `${decoder}: reaches ../../server/modules/operations/runner beyond ${contract}`, `${decoder}: browser code imports ../../server/modules/operations/runner`,
+    ]);
+    // D3-3b: the browser project management model reaches the contract's ID validators and nothing on the server.
+    write("src/server/bootstrap/operations-runtime.ts", "export const b = 1;\n");
+    write(PROJECT_MANAGEMENT_MODEL, 'import { y } from "@/shared/contracts/operations";\nimport { m } from "@/shared/contracts/project-mutations";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([]);
+    write(PROJECT_MANAGEMENT_MODEL, 'import { y } from "@/shared/contracts/operations";\nimport { b } from "@/server/bootstrap/operations-runtime";\nimport "node:fs";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([
+      `${PROJECT_MANAGEMENT_MODEL}: browser code imports @/server/bootstrap/operations-runtime`, `${PROJECT_MANAGEMENT_MODEL}: browser code imports node:fs`,
+    ]);
+    write(PROJECT_MANAGEMENT_MODEL, 'import { r } from "@/server/modules/operations/runner";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([
+      `${PROJECT_MANAGEMENT_MODEL}: reaches @/server/modules/operations/runner beyond ${contract}`, `${PROJECT_MANAGEMENT_MODEL}: browser code imports @/server/modules/operations/runner`,
+    ]);
   });
 
   it("allows only the separate MCP listener to mount the request adapter, including indirect production importers", () => {
@@ -560,14 +698,43 @@ describe("authorization contract stays unmounted", () => {
     }
   });
 
-  it("allows only controller start, the unmounted offline composition and the CLI provider proof fixture to import the composition", () => {
+  it("allows only controller start, the unmounted offline composition, the offline project mutation types, the CLI provider proof fixture and the isolated browser proof composition to import the composition", () => {
     const approved = { "src/cli/index.ts": "controller start constructs the one shared runtime",
       "src/server/bootstrap/offline-operations-runtime.ts": "unmounted offline composition binds the real owner lock",
-      [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer" };
+      [OFFLINE_PROJECT_MUTATIONS]: "D3-3b offline project mutation composition types its options by the composition's ConfiguredProjectMutationOptions; a type-only import",
+      [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer",
+      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
     const guard = createGuard(repository, true);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);
     expect(guard.invalidImporters(approved)).toEqual([]);
+    // The offline project mutation composition reaches the composition by one type-only import declaration and nothing else.
+    expect(offlineCompositionUses(repository)).toEqual([]);
   }, 30_000);
+
+  it("would catch the offline project mutation composition importing the composition other than for a type", () => {
+    const root = mkdtempSync(join(tmpdir(), "offline-project-mutations-")); temporary.push(root);
+    const write = (text: string) => { mkdirSync(dirname(join(root, OFFLINE_PROJECT_MUTATIONS)), { recursive: true }); writeFileSync(join(root, OFFLINE_PROJECT_MUTATIONS), text); };
+    const composition = "../server/bootstrap/operations-runtime";
+    const typeImport = `import type { ConfiguredProjectMutationOptions } from "${composition}";\n`;
+    expect(offlineCompositionUses(root)).toEqual([`${OFFLINE_PROJECT_MUTATIONS}: missing`]);
+    write(typeImport);
+    expect(offlineCompositionUses(root)).toEqual([]);
+    write('import type { Other } from "../server/bootstrap/offline-operations-runtime";\n');
+    expect(offlineCompositionUses(root)).toEqual([`${OFFLINE_PROJECT_MUTATIONS}: does not import the composition`]);
+    const beyond = (specifier: string) => `${OFFLINE_PROJECT_MUTATIONS}: reaches ${specifier} beyond a type-only import`;
+    for (const [text, expected] of [
+      [`import { buildOperationsRuntime } from "${composition}";\n`, [beyond(composition)]],
+      [`import { type ConfiguredProjectMutationOptions } from "${composition}";\n`, [beyond(composition)]],
+      [`import "${composition}";\n`, [beyond(composition)]],
+      [`export type { ConfiguredProjectMutationOptions } from "${composition}";\n`, [beyond(composition)]],
+      [`${typeImport}const runtime = await import("${composition}.js");\n`, [beyond(`${composition}.js`)]],
+      [`${typeImport}import { buildOperationsRuntime } from "${composition}";\n`, [beyond(composition)]],
+      [`${typeImport}type Built = typeof import("@/server/bootstrap/operations-runtime");\n`, [beyond("@/server/bootstrap/operations-runtime")]],
+    ] as const) {
+      write(text);
+      expect(offlineCompositionUses(root), text).toEqual(expected);
+    }
+  });
 
   it("keeps the CLI provider proof fixture, an approved composition importer, out of production reach", () => {
     // Apart from tests, only the runtime reader fixture imports it, and nothing
@@ -579,6 +746,44 @@ describe("authorization contract stays unmounted", () => {
     expect(fixtureGuard.invalidImporters(fixtureImporters)).toEqual([]);
     expect(createGuard(repository, false, RUNTIME_READER_FIXTURE).violations(ALLOWLIST)).toEqual([]);
   }, 30_000);
+
+  it("keeps the isolated browser proof composition, an approved composition importer, out of production reach", () => {
+    // Only the browser proof fixture and the session restart worker import it; the fixture is imported by tests, the
+    // runtime reader fixture (held to tests above) and the factor helpers, which only tests import.
+    const compositionImporters = {
+      [BROWSER_PROOF_FIXTURE]: "browser proof fixture composes the isolated listener and its operations; test support",
+      [SESSION_RESTART_WORKER]: "session restart proof worker composes the isolated listener in its child process; test support",
+    };
+    const compositionGuard = createGuard(repository, false, ISOLATED_BROWSER_COMPOSITION);
+    expect(compositionGuard.violations(ALLOWLIST, compositionImporters)).toEqual([]);
+    expect(compositionGuard.invalidImporters(compositionImporters)).toEqual([]);
+    const fixtureImporters = {
+      [RUNTIME_READER_FIXTURE]: "runtime reader proof fixture uses the browser proof fixture's BrowserClient; test support",
+      [BROWSER_FACTOR_HELPERS]: "factor proof helpers run their cases around the browser proof fixture; test support",
+    };
+    const fixtureGuard = createGuard(repository, false, BROWSER_PROOF_FIXTURE);
+    expect(fixtureGuard.violations(ALLOWLIST, fixtureImporters)).toEqual([]);
+    expect(fixtureGuard.invalidImporters(fixtureImporters)).toEqual([]);
+    expect(createGuard(repository, false, BROWSER_FACTOR_HELPERS).violations(ALLOWLIST)).toEqual([]);
+  }, 30_000);
+
+  it("would catch another proof fixture or a production file importing the composition beside the isolated browser proof composition, and a stale approval", () => {
+    const root = mkdtempSync(join(tmpdir(), "isolated-browser-composition-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const approved = { [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
+    write(ISOLATED_BROWSER_COMPOSITION, 'import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";\n');
+    expect(createGuard(root, true).violations(ALLOWLIST, approved)).toEqual([]);
+    expect(createGuard(root, true).invalidImporters(approved)).toEqual([]);
+    // The approval names one exact file: its importer, a sibling proof fixture and a production file are each caught.
+    for (const name of [BROWSER_PROOF_FIXTURE, "packages/auth-provider-better-auth-proof/test/other-fixture.ts", "src/server/helper.ts"]) {
+      write(name, 'import "@/server/bootstrap/operations-runtime";\n');
+      expect(createGuard(root, true).violations(ALLOWLIST, approved), name).toEqual([`${name}: imports @/server/bootstrap/operations-runtime`]);
+      rmSync(join(root, name));
+    }
+    // A composition fixture that stops importing the composition is a stale entry.
+    write(ISOLATED_BROWSER_COMPOSITION, "export {};\n");
+    expect(createGuard(root, true).invalidImporters(approved)).toEqual([`${ISOLATED_BROWSER_COMPOSITION}: approved importer must be a real inventory file importing the module`]);
+  });
 
   it("allows exactly the session describe command to mount the offline composition", () => {
     const target = "src/server/bootstrap/offline-operations-runtime.ts";
@@ -641,39 +846,63 @@ describe("authorization contract stays unmounted", () => {
       .toEqual([`${KNOWLEDGE_CONTENT_PORTS}: reaches none of src/server/modules/operations/index.ts`]);
   }, 30_000);
 
-  it("lets no production file import the project mutation ports, which stay on the module's public index", () => {
-    // Positive: the ports exist (the approved and narrow entries check what they import) and no production file imports them.
+  it("lets exactly the composition import the project mutation ports, which stay on the module's public index", () => {
+    // Positive: the composition is a real importer and no other production file imports the ports.
     expect(existsSync(join(repository, PROJECT_MUTATION_PORTS))).toBe(true);
-    expect(createGuard(repository, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
-    // Negative controls on temporary trees: every production importer is caught, directly or through a helper.
+    const guard = createGuard(repository, false, PROJECT_MUTATION_PORTS);
+    expect(guard.violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS)).toEqual([]);
+    expect(guard.invalidImporters(PROJECT_MUTATION_PORTS_IMPORTERS)).toEqual([]);
+    // Without the approval only the composition is reported (once per specifier: its import and its type re-export).
+    const unapproved = guard.violations(ALLOWLIST);
+    expect(unapproved.length).toBeGreaterThan(0);
+    expect(new Set(unapproved)).toEqual(new Set([`${COMPOSITION}: imports ./project-mutations`]));
+    // Negative controls on temporary trees: every other production importer is caught, directly or through a helper.
     const tree = (files: Readonly<Record<string, string>>) => {
       const root = mkdtempSync(join(tmpdir(), "project-mutation-ports-")); temporary.push(root);
       for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
       return root;
     };
     const ports = { [PROJECT_MUTATION_PORTS]: 'import type { ProjectMutationPorts } from "../modules/operations";\n' };
-    expect(createGuard(tree(ports), false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
-    for (const name of [COMPOSITION, "src/server/bootstrap/offline-operations-runtime.ts", "src/cli/index.ts", "src/server/http-server.ts", "src/server/transports/operations-http.ts",
-      "src/server/transports/operations-mcp.ts", "src/cli/session-describe.ts", "src/server/control-service.ts"]) {
-      const root = tree({ ...ports, [name]: 'import { projectMutationPorts } from "@/server/bootstrap/project-mutations";\n' });
-      expect(createGuard(root, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST), name).toEqual([`${name}: imports @/server/bootstrap/project-mutations`]);
+    const composed = { ...ports, [COMPOSITION]: 'import { projectMutationPorts } from "./project-mutations";\nexport type { ProjectMutationOptions } from "./project-mutations";\n' };
+    expect(createGuard(tree(ports), false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS)).toEqual([]);
+    expect(createGuard(tree(composed), false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS)).toEqual([]);
+    expect(createGuard(tree(composed), false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([
+      `${COMPOSITION}: imports ./project-mutations`, `${COMPOSITION}: imports ./project-mutations`,
+    ]);
+    // Every client of the mutations (D3-3b) and every other entry point reaches them as runtime operations only.
+    for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/cli/index.ts", "src/cli/session-describe.ts", "src/cli/project-mutations.ts",
+      OFFLINE_PROJECT_MUTATIONS, "src/server/http-server.ts", "src/server/transports/operations-http.ts", "src/server/transports/operations-mcp.ts",
+      "src/server/transports/project-mcp-tools.ts", "src/server/control-service.ts", "src/features/projects/project-reads-client.ts",
+      "src/shared/contracts/project-mutation-results.ts"]) {
+      const root = tree({ ...composed, [name]: 'import { projectMutationPorts } from "@/server/bootstrap/project-mutations";\n' });
+      expect(createGuard(root, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS), name)
+        .toEqual([`${name}: imports @/server/bootstrap/project-mutations`]);
     }
-    const composed = tree({ ...ports, [COMPOSITION]: 'import "./project-mutations.js";\n' });
-    expect(createGuard(composed, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([`${COMPOSITION}: imports ./project-mutations.js`]);
-    const typeOnly = tree({ ...ports, "src/server/bootstrap/helper.ts": 'type P = import("./project-mutations").Ports;\n' });
-    expect(createGuard(typeOnly, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual(["src/server/bootstrap/helper.ts: imports ./project-mutations"]);
+    const relativeImport = tree({ ...composed, "src/server/bootstrap/helper.ts": 'import "./project-mutations.js";\n' });
+    expect(createGuard(relativeImport, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS))
+      .toEqual(["src/server/bootstrap/helper.ts: imports ./project-mutations.js"]);
+    const typeOnly = tree({ ...composed, "src/server/bootstrap/helper.ts": 'type P = import("./project-mutations").Ports;\n' });
+    expect(createGuard(typeOnly, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS))
+      .toEqual(["src/server/bootstrap/helper.ts: imports ./project-mutations"]);
     // Neighbours with similar names are not the ports.
-    const neighbours = tree({ ...ports, [COMPOSITION]: 'import "@/server/bootstrap/project-mutations-other";\nimport "@/shared/contracts/project-mutations";\n' });
+    const neighbours = tree({ ...ports, "src/cli/index.ts": 'import "@/server/bootstrap/project-mutations-other";\nimport "@/shared/contracts/project-mutations";\nimport "./project-mutations";\n' });
     expect(createGuard(neighbours, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
-    // Its tests stay exempt only while no production file reaches them.
+    // The approval is the composition's alone: a composition that stops importing the ports is a stale entry.
+    expect(createGuard(tree({ ...ports, [COMPOSITION]: "export {};\n" }), false, PROJECT_MUTATION_PORTS).invalidImporters(PROJECT_MUTATION_PORTS_IMPORTERS))
+      .toEqual([`${COMPOSITION}: approved importer must be a real inventory file importing the module`]);
+    // Its tests stay exempt only while no production file reaches them, the approved composition included.
     const portsTest = "src/server/bootstrap/project-mutations.test.ts";
-    const isolated = tree({ ...ports, [portsTest]: 'import "./project-mutations";\n' });
-    expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
-    writeFileSync(join(isolated, COMPOSITION), 'import "./project-mutations.test";\n');
-    expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([`${portsTest}: imports ./project-mutations`]);
+    for (const reacher of ["src/server/http-server.ts", COMPOSITION]) {
+      const isolated = tree({ ...composed, [portsTest]: 'import "./project-mutations";\n' });
+      expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS)).toEqual([]);
+      const text = reacher === COMPOSITION ? `${composed[COMPOSITION]}import "./project-mutations.test";\n` : 'import "./bootstrap/project-mutations.test";\n';
+      writeFileSync(join(isolated, reacher), text);
+      expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS), reacher)
+        .toEqual([`${portsTest}: imports ./project-mutations`]);
+    }
     // An allowlisted loader that names it in text is caught as a computed import.
-    const computed = tree({ ...ports, "src/server/modules/authentication/provider-runtime.ts": 'const name = "project-mutations"; await import(`../../bootstrap/${name}`);\n' });
-    expect(createGuard(computed, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST))
+    const computed = tree({ ...composed, "src/server/modules/authentication/provider-runtime.ts": 'const name = "project-mutations"; await import(`../../bootstrap/${name}`);\n' });
+    expect(createGuard(computed, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST, PROJECT_MUTATION_PORTS_IMPORTERS))
       .toEqual(["src/server/modules/authentication/provider-runtime.ts: target name in allowlisted text scan"]);
     // The narrow check: the public index passes; the definitions, the projection, the runner or the contract do not.
     const narrow = { [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"] };
@@ -694,8 +923,8 @@ describe("authorization contract stays unmounted", () => {
       .toEqual([`${PROJECT_MUTATION_PORTS}: reaches none of src/server/modules/operations/index.ts`]);
   }, 30_000);
 
-  it("lets no production file construct the project mutations", () => {
-    // Positive: only the definition and the public index name the factory in production.
+  it("lets exactly the composition construct the project mutations, once", () => {
+    // Positive: in production only the definition, the public index and the composition's one import and one call name the factory.
     expect(factoryMentions(repository)).toEqual([]);
     // Negative controls on temporary trees.
     const tree = (files: Readonly<Record<string, string>>) => {
@@ -703,45 +932,80 @@ describe("authorization contract stays unmounted", () => {
       for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
       return root;
     };
+    const compositionImport = 'import {\n  createListenerBoundary, createProjectMutations, createProjectReads,\n} from "../modules/operations";\n';
+    const composed = `${compositionImport}export function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  const operations = createProjectMutations(ports);\n  return operations;\n}\n`;
     const base = {
       [PROJECT_MUTATIONS_DEFINITION]: "export function createProjectMutations(ports: unknown) { return ports; }\n",
       [OPERATIONS_INDEX]: 'export {\n  createProjectMutations,\n  type ProjectMutationPorts,\n} from "./project-mutations";\n',
       // A comment is not a mention.
-      [PROJECT_MUTATION_PORTS]: '// D3-3b passes these ports to createProjectMutations.\nimport type { ProjectMutationPorts } from "../modules/operations";\n',
+      [PROJECT_MUTATION_PORTS]: '// The composition passes these ports to createProjectMutations.\nimport type { ProjectMutationPorts } from "../modules/operations";\n',
+      [COMPOSITION]: composed,
     };
     expect(factoryMentions(tree(base))).toEqual([]);
-    const cases: ReadonlyArray<readonly [string, string, readonly number[]]> = [
-      [COMPOSITION, 'import { createProjectMutations } from "../modules/operations";\nconst operations = createProjectMutations(ports);\n', [1, 2]],
-      [PROJECT_MUTATION_PORTS, 'import { createProjectMutations as build } from "../modules/operations";\nexport const operations = build;\n', [1]],
-      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module.createProjectMutations(ports);\n', [2]],
-      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module["createProjectMutations"](ports);\n', [2]],
-      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nconst key = `createProjectMutations${""}`;\n', [2]],
-      [PROJECT_MUTATION_PORTS, 'import type * as module from "../modules/operations";\ntype Built = ReturnType<typeof module.createProjectMutations>;\n', [2]],
-      ["src/server/bootstrap/helper.ts", 'export { createProjectMutations } from "../modules/operations";\n', [1]],
-      ["src/cli/index.ts", 'const { createProjectMutations } = await import("../server/modules/operations");\n', [1]],
+    const names = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${line}`);
+    const missing = (name: string, kind: string, seen = 0) => `${name}: ${seen} allowed ${kind}s of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`;
+    const cases: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+      // The composition: only the plain import from the public index and one direct call inside the exported composition function.
+      [COMPOSITION, compositionImport, [missing(COMPOSITION, "call")]],
+      [COMPOSITION, `export function ${COMPOSITION_FUNCTION}() {}\n`, [missing(COMPOSITION, "import"), missing(COMPOSITION, "call")]],
+      [COMPOSITION, `${composed}export function other(ports: unknown) { return createProjectMutations(ports); }\n`, names(COMPOSITION, 8)],
+      [COMPOSITION, `${composed}const early = createProjectMutations({});\n`, names(COMPOSITION, 8)],
+      [COMPOSITION, `${compositionImport}export function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  return [createProjectMutations(ports), createProjectMutations(ports)];\n}\n`,
+        [missing(COMPOSITION, "call", 2)]],
+      [COMPOSITION, `${compositionImport}export function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  const build = () => createProjectMutations(ports);\n  return build();\n}\n`,
+        [...names(COMPOSITION, 5), missing(COMPOSITION, "call")]],
+      [COMPOSITION, `${compositionImport}function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  return createProjectMutations(ports);\n}\n`,
+        [...names(COMPOSITION, 5), missing(COMPOSITION, "call")]],
+      [COMPOSITION, `${compositionImport}export function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  const build = createProjectMutations;\n  return build(ports);\n}\n`,
+        [...names(COMPOSITION, 5), missing(COMPOSITION, "call")]],
+      [COMPOSITION, `${composed}type Built = ReturnType<typeof createProjectMutations>;\n`, names(COMPOSITION, 8)],
+      [COMPOSITION, `${composed}export { createProjectMutations } from "../modules/operations";\n`, names(COMPOSITION, 8)],
+      [COMPOSITION, composed.replace("createProjectMutations, createProjectReads", "createProjectMutations as build, createProjectReads").replace("createProjectMutations(ports)", "build(ports)"),
+        [...names(COMPOSITION, 2), missing(COMPOSITION, "import"), missing(COMPOSITION, "call")]],
+      [COMPOSITION, composed.replace("createListenerBoundary, createProjectMutations,", "createListenerBoundary, type createProjectMutations,"),
+        [...names(COMPOSITION, 2), missing(COMPOSITION, "import")]],
+      [COMPOSITION, composed.replace('from "../modules/operations"', 'from "../modules/operations/project-mutations"'), [...names(COMPOSITION, 2), missing(COMPOSITION, "import")]],
+      [COMPOSITION, `${composed}import { createProjectMutations as again } from "../modules/operations";\n`, names(COMPOSITION, 8)],
+      [COMPOSITION, `${composed}const key = "createProjectMutations";\n`, names(COMPOSITION, 8)],
+      // Every other production file, the CLI and transport clients of D3-3b among them.
+      [PROJECT_MUTATION_PORTS, 'import { createProjectMutations as build } from "../modules/operations";\nexport const operations = build;\n', names(PROJECT_MUTATION_PORTS, 1)],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module.createProjectMutations(ports);\n', names(PROJECT_MUTATION_PORTS, 2)],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module["createProjectMutations"](ports);\n', names(PROJECT_MUTATION_PORTS, 2)],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nconst key = `createProjectMutations${""}`;\n', names(PROJECT_MUTATION_PORTS, 2)],
+      [PROJECT_MUTATION_PORTS, 'import type * as module from "../modules/operations";\ntype Built = ReturnType<typeof module.createProjectMutations>;\n', names(PROJECT_MUTATION_PORTS, 2)],
+      ["src/server/bootstrap/helper.ts", 'export { createProjectMutations } from "../modules/operations";\n', names("src/server/bootstrap/helper.ts", 1)],
+      ["src/server/bootstrap/offline-operations-runtime.ts", `import { createProjectMutations } from "../modules/operations";\nexport function ${COMPOSITION_FUNCTION}(p: unknown) { return createProjectMutations(p); }\n`,
+        names("src/server/bootstrap/offline-operations-runtime.ts", 1, 2)],
+      ["src/cli/index.ts", 'const { createProjectMutations } = await import("../server/modules/operations");\n', names("src/cli/index.ts", 1)],
+      ["src/cli/session-describe.ts", 'import { createProjectMutations } from "../server/modules/operations";\n', names("src/cli/session-describe.ts", 1)],
+      ["src/cli/project-mutations.ts", 'import { createProjectMutations } from "../server/modules/operations";\n', names("src/cli/project-mutations.ts", 1)],
+      [OFFLINE_PROJECT_MUTATIONS, 'import { createProjectMutations } from "../server/modules/operations";\n', names(OFFLINE_PROJECT_MUTATIONS, 1)],
+      ["src/server/transports/project-mcp-tools.ts", 'export const name = "createProjectMutations";\n', names("src/server/transports/project-mcp-tools.ts", 1)],
       // The module's own production files are scanned too.
-      ["src/server/modules/operations/runner.ts", 'import { createProjectMutations } from "./project-mutations";\n', [1]],
+      ["src/server/modules/operations/runner.ts", 'import { createProjectMutations } from "./project-mutations";\n', names("src/server/modules/operations/runner.ts", 1)],
     ];
-    for (const [name, text, lines] of cases) {
-      expect(factoryMentions(tree({ ...base, [name]: text })), `${name}: ${text}`).toEqual(lines.map(line => `${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${line}`));
+    for (const [name, text, expected] of cases) {
+      expect(factoryMentions(tree({ ...base, [name]: text })), `${name}: ${text}`).toEqual(expected);
     }
     // The definition and the index may name it only as the one declaration and the one plain re-export.
     expect(factoryMentions(tree({ ...base, [PROJECT_MUTATIONS_DEFINITION]: `${base[PROJECT_MUTATIONS_DEFINITION]}export const built = createProjectMutations({});\n` })))
-      .toEqual([`${PROJECT_MUTATIONS_DEFINITION}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`]);
+      .toEqual(names(PROJECT_MUTATIONS_DEFINITION, 2));
     expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createProjectMutations as build } from "./project-mutations";\nexport { createProjectMutations } from "./other";\n' })))
-      .toEqual([`${OPERATIONS_INDEX}: names ${PROJECT_MUTATIONS_FACTORY} at line 1`, `${OPERATIONS_INDEX}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`,
-        `${OPERATIONS_INDEX}: 0 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
+      .toEqual([...names(OPERATIONS_INDEX, 1, 2), missing(OPERATIONS_INDEX, "re-export")]);
     // A rename or a removed re-export cannot leave the check empty.
     expect(factoryMentions(tree({ ...base, [PROJECT_MUTATIONS_DEFINITION]: "export function buildProjectMutations() {}\n" })))
-      .toEqual([`${PROJECT_MUTATIONS_DEFINITION}: 0 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
+      .toEqual([missing(PROJECT_MUTATIONS_DEFINITION, "declaration")]);
     expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: `${base[OPERATIONS_INDEX]}export { createProjectMutations } from "./project-mutations";\n` })))
-      .toEqual([`${OPERATIONS_INDEX}: 2 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
-    // Tests may construct the operations while no production file reaches them.
+      .toEqual([missing(OPERATIONS_INDEX, "re-export", 2)]);
+    // A composition that no longer exists or no longer names the factory is a missing import and call, not an empty pass.
+    const withoutComposition = Object.fromEntries(Object.entries(base).filter(([name]) => name !== COMPOSITION));
+    expect(factoryMentions(tree(withoutComposition))).toEqual([missing(COMPOSITION, "import"), missing(COMPOSITION, "call")]);
+    // Tests may construct the operations while no production file reaches them, the composition included.
     const definitionsTest = "src/server/modules/operations/project-mutations.test.ts";
     const isolated = tree({ ...base, [definitionsTest]: 'import { createProjectMutations } from "./project-mutations";\ncreateProjectMutations({});\n' });
     expect(factoryMentions(isolated)).toEqual([]);
-    writeFileSync(join(isolated, COMPOSITION), 'import "../modules/operations/project-mutations.test";\n');
-    expect(factoryMentions(isolated)).toEqual([`${definitionsTest}: names ${PROJECT_MUTATIONS_FACTORY} at line 1`, `${definitionsTest}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`]);
+    writeFileSync(join(isolated, COMPOSITION), `${composed}import "../modules/operations/project-mutations.test";\n`);
+    expect(factoryMentions(isolated)).toEqual(names(definitionsTest, 1, 2));
   }, 30_000);
 
   it("text-scans allowlisted production files for computed composition imports", () => {

@@ -15,6 +15,10 @@ import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
   parseKnowledgeAttachment, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest,
 } from "@/shared/contracts/knowledge-attachment-operations";
+import {
+  parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
+} from "@/shared/contracts/project-mutations";
+import { ProjectMutationResultError, parseProjectMutationResult } from "@/shared/contracts/project-mutation-results";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
 
@@ -131,15 +135,56 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * the filename, media type, size and digest sent, a manifest report derived
  * from the manifest sent); any other 200 answer is `malformed_response` or
  * `mismatched_response`, for an upload with the effect `unknown`.
- * `legacyKnowledgeTransport`
- * prepares the same exclusive credential for the deferred legacy route and
- * checks the tab handle; it sends nothing. `tabCoordinationEnd` gives the
- * handle's end signal alone, never its port.
+ *
+ * Registrations beyond the first 16 (D3-3b). `projectRegistrations` reads
+ * every registration of one project with sequential `project.status` pages
+ * under the same credential and binding: the first page without
+ * `afterRegistrationId`, each next one strictly after the last ID it was
+ * given (an exclusive keyset on registration ID order). Every page must
+ * have the requested form (detail or compact), at most 16 entries in
+ * strictly ascending ID order, above every ID of the earlier pages, and a
+ * truncated page must be full. The project's name, status, revision and
+ * `writable` must be the same on every page, otherwise the read is
+ * `project_changed`; more than 5,000 registrations, the catalogue's bound,
+ * is `too_many_registrations`. A stale binding refusal starts the read once
+ * more from the first page, as for the list. `projectStatus` is the detail
+ * form of the same read.
+ *
+ * `projectHeader` is the one-page form for a caller that needs only the
+ * project's name, status, revision and `writable` (the Knowledge header): it
+ * sends the first detail page's request alone (`{ projectId, compact: false }`),
+ * checks that page as the paged read checks its first page, registrations
+ * and the truncation bound included, and returns the header fields only. It
+ * never asks for a further page, so its cost does not grow with the project's
+ * registrations; a stale binding refusal repeats its one request once, as for
+ * every read.
+ *
+ * Project mutations (D3-3b). `projectMutation` sends one of the six project
+ * and registration mutations as `POST /api/operations/<id>` under the same
+ * credential, bounds and tab coordination as a Knowledge write. Its input
+ * must pass the shared `parseProjectMutation` and fit 256 KiB for
+ * `project.create` and `registration.attach` (a Godot Web configuration may
+ * travel with them) or the listener's 64 KiB for the others; the body sent is
+ * the caller's input as serialized once, never the parsed copy. An
+ * idempotency key, when given, travels in `Idempotency-Key` only, in the
+ * runner's grammar. The request is sent at most once, whatever happens
+ * after: no stale binding refusal, capacity refusal, transport failure or
+ * conflict repeats it. A success is delivered only as the checked copy of
+ * `parseProjectMutationResult` for the parsed body that was sent; any other
+ * 200 answer is `malformed_response` or `mismatched_response` with the
+ * effect `unknown`, as is a failure after sending that the controller did
+ * not classify. A cancellation rejects with the signal's reason, as every
+ * request here does; after the request was sent its outcome is unknown to
+ * the caller.
+ *
+ * Nothing here sends to the retired `/api/knowledge` route: every request is
+ * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
+ * signal alone, never its port.
  */
 
 export type {
-  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusResult, ProjectWorktreesResult, RegistrationId,
-  RegistrationStatus, RegistrationSummary, RegistrationWorktrees, SessionDescription,
+  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectMutationId, ProjectMutationResults, ProjectStatusResult, ProjectWorktreesResult,
+  RegistrationId, RegistrationStatus, RegistrationSummary, RegistrationWorktrees, SessionDescription,
 };
 
 export type ProjectReadCredential =
@@ -151,8 +196,11 @@ export type ProjectReadCredential =
 export type ProjectReadOperationId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
 type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
-/** `project.status` as this client requests it: never compact, so every registration is a detail entry. */
+/** `project.status` in its detail form, all pages: every registration is a detail entry and none is left out. */
 export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: RegistrationStatus[] };
+
+/** The header of one project from the first `project.status` page: no registration is returned. */
+export type ProjectStatusHeader = Pick<ProjectStatusResult, "projectId" | "name" | "status" | "revision" | "writable">;
 
 /**
  * A failed read. `status` is the released status of a controller error, the
@@ -209,6 +257,8 @@ const MAX_CATALOG_REGISTRATIONS = 5000;
 const MAX_LIST_ITEMS = MAX_CATALOG_PROJECTS + MAX_CATALOG_REGISTRATIONS;
 /** Every page but the last is full and non-empty; halving a page size from 100 to 1 takes 7 steps. */
 const MAX_LIST_REQUESTS = MAX_LIST_ITEMS + 8;
+/** `project.status` pages of one project: every page but the last is full, and the last may be empty. */
+const MAX_STATUS_PAGES = Math.ceil(MAX_CATALOG_REGISTRATIONS / MAX_PROJECT_REGISTRATIONS) + 1;
 
 /** The controller's bearer grammar (`classifyBearer`): exactly 105 characters. */
 const INSTALLATION_TOKEN = /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/;
@@ -381,12 +431,12 @@ const COORDINATION_HEADER = "Coordination-Session";
 const IDEMPOTENCY_HEADER = "Idempotency-Key";
 
 /**
- * One POST of one read, lifecycle or Knowledge request. Resolves with the parsed JSON of a 200 answer; never
+ * One POST of one read, lifecycle, Knowledge or project mutation request. Resolves with the parsed JSON of a 200 answer; never
  * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
  * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded;
  * `responseBytes` is the operation's own answer bound, when it has one.
  */
-async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId, input: object,
+async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId, input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
   checkAborted(signal);
@@ -449,6 +499,12 @@ const canonicalInstant = (value: unknown): string => {
 const instant = (value: unknown): string => { const raw = nonEmpty(value); if (!Number.isFinite(Date.parse(raw))) throw malformed(); return raw; };
 const port = (value: unknown): number => {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 65_535) throw malformed();
+  return value;
+};
+/** An observed mapping version, or null for a stored row not stamped yet. */
+const mappingVersion = (value: unknown): number | null => {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw malformed();
   return value;
 };
 
@@ -718,7 +774,7 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
 
 // Registrations ------------------------------------------------------------
 
-const SUMMARY_KEYS = ["registrationId", "name", "port", "phase", "worktreePath", "claim"];
+const SUMMARY_KEYS = ["registrationId", "name", "port", "phase", "worktreePath", "claim", "mappingVersion"];
 
 function parseSummary(value: unknown, extra: readonly string[] = [], optional: readonly string[] = []): { summary: RegistrationSummary; raw: Record<string, unknown> } {
   const raw = exact(value, [...SUMMARY_KEYS, ...extra], optional);
@@ -727,6 +783,7 @@ function parseSummary(value: unknown, extra: readonly string[] = [], optional: r
     summary: {
       registrationId: registrationIdOf(raw.registrationId), name: text(raw.name), port: port(raw.port),
       phase: oneOf(raw.phase, PHASES), worktreePath: nullableText(raw.worktreePath), claim: oneOf(raw.claim, CLAIMS),
+      mappingVersion: mappingVersion(raw.mappingVersion),
     },
   };
 }
@@ -841,32 +898,99 @@ function requestedProject(value: string): ProjectId {
   try { return parseProjectId(value); } catch { throw localError("invalid_project_id"); }
 }
 
-function parseStatus(value: unknown, requested: ProjectId, fullAuthority: boolean): ProjectStatusDetail {
+/** One validated `project.status` page of the requested project and form. */
+function parseStatusPage(value: unknown, requested: ProjectId, compact: boolean, fullAuthority: boolean): ProjectStatusResult {
   const body = exact(value, STATUS_KEYS);
   if (projectIdOf(body.projectId) !== requested) throw mismatched();
-  if (body.compact !== false) throw mismatched();
+  if (body.compact !== compact) throw mismatched();
   const revision = body.revision;
   if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) throw malformed();
   const writable = bool(body.writable);
   // Full authority holds knowledge:write everywhere.
   if (fullAuthority && !writable) throw mismatched();
-  const registrations = array(body.registrations, MAX_PROJECT_REGISTRATIONS).map(entry => parseStatusRegistration(entry, fullAuthority));
+  const registrations: Array<RegistrationStatus | RegistrationSummary> = array(body.registrations, MAX_PROJECT_REGISTRATIONS)
+    .map(entry => (compact ? parseSummary(entry).summary : parseStatusRegistration(entry, fullAuthority)));
   ascending(registrations.map(registration => registration.registrationId));
   const truncated = bool(body.registrationsTruncated);
   registrationBound(registrations, truncated);
   return {
     projectId: requested, name: text(body.name), status: oneOf(body.status, ["active", "archived"] as const), revision, writable,
-    compact: false, registrations, registrationsTruncated: truncated,
+    compact, registrations, registrationsTruncated: truncated,
   };
 }
 
-/** The detailed status of one project; never compact. */
-export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusDetail> {
+/** The request of the first page: no anchor. The detail form keeps the request `projectStatus` always sent. */
+const firstStatusPage = (requested: ProjectId, compact: boolean) => ({ projectId: requested, compact });
+
+/** Every page from the first, each one presenting `presentation` when given; see the module comment. */
+async function statusPages(prepared: Prepared, requested: ProjectId, compact: boolean, signal: AbortSignal | undefined,
+  presentation: string | undefined): Promise<ProjectStatusResult> {
+  const options = presentation === undefined ? {} : { presentation };
+  const registrations: Array<RegistrationStatus | RegistrationSummary> = [];
+  let first: ProjectStatusResult | null = null;
+  let after: RegistrationId | null = null;
+  for (let pages = 0; ; pages++) {
+    if (pages >= MAX_STATUS_PAGES) throw localError("too_many_registrations");
+    const input = after === null ? firstStatusPage(requested, compact) : { projectId: requested, compact, afterRegistrationId: after };
+    const page = parseStatusPage(await post(prepared, "project.status", input, signal, options), requested, compact, prepared.expected.fullAuthority);
+    const head: ProjectStatusResult = first ?? page;
+    if (page.name !== head.name || page.status !== head.status || page.revision !== head.revision || page.writable !== head.writable) {
+      throw localError("project_changed");
+    }
+    first = head;
+    for (const registration of page.registrations) {
+      // Strictly after the anchor and every earlier entry: the keyset is exclusive and ascending.
+      if (after !== null && !(after < registration.registrationId)) throw malformed();
+      after = registration.registrationId;
+      registrations.push(registration);
+    }
+    if (registrations.length > MAX_CATALOG_REGISTRATIONS) throw localError("too_many_registrations");
+    if (!page.registrationsTruncated) {
+      return {
+        projectId: requested, name: head.name, status: head.status, revision: head.revision, writable: head.writable, compact,
+        registrations, registrationsTruncated: false,
+      };
+    }
+  }
+}
+
+/**
+ * Every registration of one project the credential may read, in registration
+ * ID order: detail entries by default, summary entries with `compact`. See the
+ * module comment for the paging rules; `registrationsTruncated` is always
+ * false.
+ */
+export async function projectRegistrations(credential: ProjectReadCredential, projectId: string,
+  options: { compact?: boolean; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ProjectStatusResult> {
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
-  return coordinated(prepared, tab, signal, async presentation => parseStatus(
-    await post(prepared, "project.status", { projectId: requested, compact: false }, signal, presentation === undefined ? {} : { presentation }),
-    requested, prepared.expected.fullAuthority));
+  const { compact, signal, tab } = options;
+  if (compact !== undefined && typeof compact !== "boolean") throw localError("invalid_input");
+  return coordinated(prepared, tab, signal, presentation => statusPages(prepared, requested, compact === true, signal, presentation));
+}
+
+/** The detailed status of one project with every registration; never compact. */
+export async function projectStatus(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusDetail> {
+  const options: { compact: false; signal?: AbortSignal; tab?: TabCoordination } = { compact: false };
+  if (signal !== undefined) options.signal = signal;
+  if (tab !== undefined) options.tab = tab;
+  return await projectRegistrations(credential, projectId, options) as ProjectStatusDetail;
+}
+
+/**
+ * The header of one project from its first detailed `project.status` page
+ * alone, checked as the paged read checks that page; never a further page.
+ * See the module comment.
+ */
+export async function projectHeader(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusHeader> {
+  const prepared = prepare(credential);
+  const requested = requestedProject(projectId);
+  return coordinated(prepared, tab, signal, async presentation => {
+    const page = parseStatusPage(
+      await post(prepared, "project.status", firstStatusPage(requested, false), signal, presentation === undefined ? {} : { presentation }),
+      requested, false, prepared.expected.fullAuthority);
+    return { projectId: page.projectId, name: page.name, status: page.status, revision: page.revision, writable: page.writable };
+  });
 }
 
 // project.worktrees ----------------------------------------------------------
@@ -1047,17 +1171,55 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
   }, write);
 }
 
+// Project mutations ---------------------------------------------------------------
+
+/** The API listener's request ceilings: the one of create and attach, and the default. */
+const PROJECT_REGISTRATION_BODY_BYTES = 256 * 1024;
+const PROJECT_MUTATION_BODY_BYTES = 64 * 1024;
+
+/** Own names of the six mutations only. */
+export function isProjectMutationId(operation: unknown): operation is ProjectMutationId {
+  return typeof operation === "string" && (projectMutationIds as readonly string[]).includes(operation);
+}
+
+/** The checked copy of a mutation's success for the parsed body sent, or the fault it names. */
+function mutationAnswer<N extends ProjectMutationId>(operation: N, request: ProjectMutationInput<N>, answer: unknown): ProjectMutationResults[N] {
+  try { return parseProjectMutationResult(operation, request, answer); } catch (error) {
+    throw error instanceof ProjectMutationResultError && error.fault === "mismatched_result" ? mismatched() : malformed();
+  }
+}
+
 /**
- * The exclusive credential of `credential` for the deferred legacy Knowledge
- * route, after the same grammar check as every read and the tab handle's
- * scope and liveness checks; `live` tells whether the handle is still live.
- * Nothing is sent and the binding is never presented there.
+ * One project or registration mutation on the operations surface: `operation`
+ * one of the six, `input` its raw input (never carrying `idempotencyKey`), and
+ * at most one idempotency key in the runner's grammar. Resolves with the
+ * checked copy of the result; sends at most one request. With `tab` the
+ * request presents the tab's binding under the rules of the module comment.
  */
-export function legacyKnowledgeTransport(credential: ProjectReadCredential, tab: TabCoordination):
-  { headers: Record<string, string>; credentials: RequestCredentials; live: () => boolean } {
+export async function projectMutation<N extends ProjectMutationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ProjectMutationResults[N]> {
   const prepared = prepare(credential);
-  const port = portFor(tab, prepared);
-  return { headers: { ...prepared.headers }, credentials: prepared.credentials, live: () => port.live };
+  if (!isProjectMutationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: ProjectMutationInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseProjectMutation(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  const requestBytes = operation === "project.create" || operation === "registration.attach" ? PROJECT_REGISTRATION_BODY_BYTES : PROJECT_MUTATION_BODY_BYTES;
+  if (new TextEncoder().encode(serialized).byteLength > requestBytes) throw localError("request_too_large");
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return mutationAnswer(operation, request, answer);
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true);
 }
 
 /**

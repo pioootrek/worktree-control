@@ -1,6 +1,6 @@
 import type { KnowledgeFailure } from "@/shared/contracts/knowledge";
 import { IdentityError } from "@/server/modules/identity";
-import { KnowledgeError } from "./knowledge-service";
+import { KnowledgeError } from "./knowledge-error";
 
 export function knowledgeFailure(error: unknown): { status: number; body: KnowledgeFailure } {
   if (error instanceof KnowledgeError) {

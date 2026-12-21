@@ -11,7 +11,6 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
-import { composeIsolatedBrowserAuthentication } from "@/server/bootstrap/authentication";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { acquireControllerLock, type ControllerLock } from "@/server/controller-lock";
 import { openControllerStore } from "@/server/controller-storage";
@@ -25,6 +24,7 @@ import { createControllerServer } from "@/server/http-server";
 import { OwnedSqliteDatabase, SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime, type ProviderFactorLimits } from "@/server/modules/authentication";
 import { seedHuman } from "../account-seeds";
+import { composeIsolatedBrowser } from "../isolated-browser-composition";
 
 /** Everything the parent chooses, and nothing secret: secrets stay in the private file. */
 interface Boot {
@@ -128,8 +128,8 @@ const LIMITS: ProviderFactorLimits = {
   webauthn: { credentialIdBytes: 2048, clientDataBytes: 2048, attestationBytes: 16_384, authenticatorDataBytes: 8192, publicKeyBytes: 2048, signatureBytes: 2048,
     userHandleBytes: 64, challengeBytes: 64, transports: 8, credentials: 16, responseBytes: 65_536 },
 };
-const TRANSPORT = { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, knowledgeBodyBytes: 65_536, cookieBytes: 8192, bodyTimeoutMs: 10_000,
-  json: { maxDepth: 8, maxFields: 64 }, knowledgeJson: { maxDepth: 16, maxFields: 1024 }, reservedCompletionSlots: 0 };
+const TRANSPORT = { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, cookieBytes: 8192, bodyTimeoutMs: 10_000,
+  json: { maxDepth: 8, maxFields: 64 }, reservedCompletionSlots: 0 };
 
 async function challenger(): Promise<void> {
   const outcome = (attempt: () => void) => { try { attempt(); return "acquired"; } catch { return "refused"; } };
@@ -224,7 +224,7 @@ async function owner(): Promise<void> {
   }
   const authentication = await store.admission.run(() => new AuthenticationService(store));
   let maintenance = false;
-  const { identity: composed, browserAuthentication } = composeIsolatedBrowserAuthentication({ store, authentication, origin: ORIGIN, runtime, admission: store.admission,
+  const { identity: composed, browserAuthentication } = composeIsolatedBrowser({ store, authentication, origin: ORIGIN, runtime,
     trustedFixturePeer: "198.18.0.1", maintenance: () => maintenance, limits: TRANSPORT, maxInFlight: 8 });
   const released: Array<() => void> = [];
   const finish = runtime.finishBrowserRelease.bind(runtime), browser = runtime.browser.bind(runtime);

@@ -28,12 +28,15 @@ function operation<T>(f: ControllerFixture, name: string, input: unknown, option
   return f.requestResult<T>(`/api/operations/knowledge.${name}`, { method: "POST", body: JSON.stringify(input),
     headers: { "x-worktree-control-token": options.token ?? f.installationToken, ...(options.key !== undefined ? { "Idempotency-Key": options.key } : {}) } });
 }
-/** The legacy Knowledge route with one token in both of the fixture's credential headers and nothing else. */
+/** The retired legacy Knowledge route with one token in both of the fixture's credential headers and nothing else. */
 function legacy<T>(f: ControllerFixture, token: string, name: string, input: unknown): Promise<HttpResult<T>> {
   return f.requestResult<T>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: name, input }) });
 }
-/** The legacy route's one refusal of a retired name, after origin and authentication, before any dispatch. */
-const retiredLegacy = { status: 400, ok: false, body: { code: "invalid_request", error: "Invalid knowledge operation." } };
+/**
+ * The one answer of a retired route (D3-3b: `/api/knowledge` with its last names, `/api/identity/admin` with its last
+ * action): a 404 after the fixed cookie and credential refusals and before authentication, for every body and caller.
+ */
+const retiredRoute = { status: 404, ok: false, body: { code: "not_found" } };
 /** The operations surface in token mode does not accept a scoped `wts_` token, live or not, whatever its grant. */
 const notAcceptedHere = { status: 401, ok: false, body: { error: { category: "unauthenticated", reason: "credential_not_accepted_here" } } };
 
@@ -48,9 +51,9 @@ function attachmentInputs(projectId: string, recordId: string): Array<[name: str
 }
 
 /**
- * A scoped token reaches no Knowledge content and no attachment: each retired legacy name, the five attachment
- * names included, is refused after authentication, and the operations surface refuses the token itself, for a
- * read and a keyed write alike. A refusal is final: nothing here retries it with another credential.
+ * A scoped token reaches no Knowledge content and no attachment: the retired legacy route answers each name, the
+ * five attachment names included, with its 404 before authentication, and the operations surface refuses the token
+ * itself, for a read and a keyed write alike. A refusal is final: nothing here retries it with another credential.
  */
 async function expectScopedContentRefused(f: ControllerFixture, token: string, projectId: string, recordId: string, label: string): Promise<void> {
   const attachments = attachmentInputs(projectId, recordId);
@@ -60,7 +63,7 @@ async function expectScopedContentRefused(f: ControllerFixture, token: string, p
     // The legacy envelope carried the upload's key in its input; the name is refused before the input is read.
     ...attachments.map(([name, input]): [string, Record<string, unknown>] => [name, name === "create_attachment" ? { ...input, idempotencyKey: "escalation" } : input]),
   ];
-  for (const [name, input] of retired) expect(await legacy(f, token, name, input), `${label}: legacy ${name}`).toEqual(retiredLegacy);
+  for (const [name, input] of retired) expect(await legacy(f, token, name, input), `${label}: legacy ${name}`).toEqual(retiredRoute);
   const content: Array<{ name: string; input: Record<string, unknown>; key?: string }> = [
     { name: "tasks", input: { projectId } }, { name: "threads", input: { projectId } },
     { name: "create_task", input: { projectId, title: "Escalation", description: "Refused" }, key: "escalation" },
@@ -75,29 +78,39 @@ describe("built knowledge controller and CLI", () => {
   let fixture: ControllerFixture | undefined;
   afterEach(async () => { await fixture?.close(); fixture = undefined; });
 
-  it("keeps content, attachments and their keys across restart on the operations surface, and a legacy grant only on the surviving operations", async () => {
+  it("keeps content, attachments and their keys across restart on the operations surface, moves the project lifecycle to the mounted mutations, and lets a legacy grant confer nothing", async () => {
     // A synthetic agent seeded before the start, with one historical token and no grant. The token and grant
     // administration were removed (D3-1c, D3-1b), so both rows are written offline by the current installation
     // actor through the store writers: the token in the seeding pass, the grant on the stopped fixture below.
     fixture = await startControllerFixture(0, [], { agents: 1, agentTokenLabels: ["integration"] });
     const f = fixture, owner = { token: f.installationToken }, [principalId] = f.agentPrincipalIds, agent = f.agentTokens[0]!;
     expect(agent).toMatchObject({ principalId, token: expect.stringMatching(/^wts_/) });
-    const admin = <T>(input: unknown) => f.request<T>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(input) });
-    const { project } = await admin<{ project: { id: string } }>({ action: "create-knowledge-project", name: "Detached knowledge" });
-    const projectId = project.id;
+    // project.create without a registration, as the installation (D3-3b): /api/identity/admin is retired.
+    const project = await f.createProject("Detached knowledge");
+    expect(project).toEqual({ projectId: expect.any(String), name: "Detached knowledge", status: "active", revision: 1 });
+    const projectId = project.projectId;
     const revision = () => f.cli(["projects", "status", projectId]).then(text => (JSON.parse(text) as { revision: number }).revision);
     const initialRevision = await revision();
-    // A surviving legacy write (project archive, restore and linking stay on the legacy route until D3-3), probed
-    // without an effect: an expected revision that is never current passes the stored grant's check and then
-    // conflicts, and the store's transaction writes nothing. Each probe takes a fresh key, so none can replay.
+    expect(initialRevision).toBe(project.revision);
+    // The project lifecycle writes left the legacy route with D3-3b: project.archive and project.restore on the
+    // operations surface replace archive_project and restore_project. Every probe below starts nothing: an expected
+    // revision that is never current stops a caller who gets that far at the revision check, and each probe takes a
+    // fresh key, so none can replay.
     let probes = 0;
-    const archive = (token: string) => legacy<Record<string, unknown>>(f, token, "archive_project", { projectId, expectedRevision: initialRevision + 1000, idempotencyKey: `probe-${++probes}` });
-    const forbidden = { status: 403, ok: false, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } };
-    const granted = { status: 409, ok: false, body: { code: "revision_conflict", currentRevision: initialRevision } };
-    // Negative control: an issued agent token without a grant writes nothing.
-    expect(await archive(agent.token)).toEqual(forbidden);
-    // The removed grant, token and runtime credential administration is refused for the installation itself: an
-    // unsupported action on HTTP, an unknown command on the CLI, before any field, endpoint or database is read.
+    const staleChange = () => ({ projectId, expectedRevision: initialRevision + 1000 });
+    const archiveAs = (token: string) => f.operation<Record<string, unknown>>("project.archive", staleChange(), { token, key: `probe-${++probes}` });
+    const legacyArchive = (token: string) => legacy<Record<string, unknown>>(f, token, "archive_project", { ...staleChange(), idempotencyKey: `probe-${++probes}` });
+    const staleRevision = { status: 409, ok: false, body: { error: expect.objectContaining({ category: "conflict", reason: "revision_conflict" }) } };
+    // Positive control: the installation passes authorization and stops only at the stale revision.
+    expect(await archiveAs(owner.token)).toMatchObject(staleRevision);
+    // Negative controls: the operations surface does not accept the agent's token, for a project write or a project
+    // creation, and the retired route answers both tokens with the same 404 before authentication.
+    expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
+    expect(await f.operation("project.create", { name: "Escalation" }, { token: agent.token })).toMatchObject(notAcceptedHere);
+    for (const token of [agent.token, owner.token]) expect(await legacyArchive(token)).toEqual(retiredRoute);
+    // The removed grant, token, runtime credential and project administration is refused for the installation itself:
+    // the whole HTTP route is a 404 before authentication (D3-3b), and the identity command is removed, before any
+    // field, endpoint or database is read.
     for (const body of [
       { action: "list-knowledge-grants", principalId },
       { action: "grant-knowledge", principalId, projectId, permissions: ["knowledge:read", "knowledge:write"] },
@@ -106,19 +119,23 @@ describe("built knowledge controller and CLI", () => {
       { action: "revoke-token", credentialId: agent.credentialId },
       { action: "issue-runtime-credential", principalId, label: "retired", projects: [] },
       { action: "rotate-runtime-credential", credentialId: agent.credentialId, label: "retired", projects: [] },
+      { action: "create-knowledge-project", name: "Retired" },
     ]) {
-      const refused = await f.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner.token}` }, body: JSON.stringify(body) });
-      expect(refused.status, body.action).toBe(400);
-      expect(Object.keys(refused.body), body.action).toEqual(["error"]);
+      for (const token of [owner.token, agent.token]) {
+        expect(await f.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(body) }), body.action)
+          .toEqual(retiredRoute);
+      }
     }
     for (const args of [
       ["identity", "grant-knowledge", "--principal-id", principalId, "--project-id", projectId, "--permissions", "knowledge:read"],
       ["identity", "issue-agent-token", "--principal-id", principalId, "--label", "retired"],
       ["identity", "revoke-token", "--credential-id", agent.credentialId],
-    ]) await expect(f.cli(args), args[1]).rejects.toThrow("Available identity commands");
-    // No refused request wrote anything: the agent is still denied, and the stopped store holds no grant row and
-    // only the one active token (the refused revoke left it active; it is accepted below once granted).
-    expect(await archive(agent.token)).toEqual(forbidden);
+      ["identity", "create-knowledge-project", "--name", "Retired"],
+    ]) await expect(f.cli(args), args[1]).rejects.toThrow("The identity command was removed.");
+    // No refused request wrote anything: one project, at its revision, and the stopped store holds no grant row and
+    // only the one active token (the refused revoke left it active).
+    expect((JSON.parse(await f.cli(["projects", "list"])) as { items: Array<{ projectId: string | null }> }).items.map(item => item.projectId)).toEqual([projectId]);
+    expect(await revision()).toBe(initialRevision);
     await f.stop();
     expect(await f.legacyKnowledgeGrants(principalId)).toEqual([]);
     // The offline writer takes its authority only from the current installation token: the agent's own token
@@ -126,21 +143,23 @@ describe("built knowledge controller and CLI", () => {
     expect(() => issueLegacyAgentTokens(f.paths, agent.token, [{ principalId, label: "self" }])).toThrow("Only the current installation token");
     expect((await f.legacyAgentCredentials(principalId)).map(({ id, kind, status, revokedAt }) => ({ id, kind, status, revokedAt })))
       .toEqual([{ id: agent.credentialId, kind: "agent_token", status: "active", revokedAt: null }]);
-    // The legacy content and attachment permissions stay in the grant so that the checks below show they confer
-    // nothing any more; `knowledge:write` is what the surviving project writes read.
+    // Every legacy Knowledge permission stays in the grant so that the checks below show it confers nothing any
+    // more: no surviving route reads `knowledge:write` for a project write since D3-3b.
     expect(await f.writeLegacyKnowledgeGrants([{ principalId, projectId, permissions: ["knowledge:write", "knowledge:read", "attachments:write", "attachments:read"] }]))
       .toEqual([{ principalId, projectId, permissions: ["attachments:read", "attachments:write", "knowledge:read", "knowledge:write"], revokedAt: null }]);
     await f.restart();
-    // The token issued before the grant is now accepted: the controller rechecks the stored grant per request.
-    expect(await archive(agent.token)).toMatchObject(granted);
-    // The legacy `/mcp` catalogue keeps the same project writes under the same grant, and no content or attachment tool.
+    // The token stays live under the stored grant, which still opens no project write on either route.
+    expect(await f.legacyMcpSession(agent.token)).toEqual({ status: 200, message: null });
+    expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
+    expect(await legacyArchive(agent.token)).toEqual(retiredRoute);
+    // The legacy `/mcp` catalogue lists no Knowledge tool at all any more: the lifecycle writes left it with D3-3b, after
+    // the content and attachment tools.
     const scoped = await f.mcp(agent.token);
     try {
-      await expect(scoped.call("knowledge_archive_project", { projectId, expectedRevision: initialRevision + 1000, idempotencyKey: "mcp-probe" }))
-        .rejects.toThrow("Rewizja projektu wiedzy uległa zmianie.");
-      for (const name of ["knowledge_create_thread", "knowledge_threads", "knowledge_task", "knowledge_projects",
-        "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment", "knowledge_create_attachment"]) {
-        await expect(scoped.call(name, { projectId }), name).rejects.toThrow(`Tool ${name} not found`);
+      for (const name of ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime", "knowledge_create_thread", "knowledge_threads",
+        "knowledge_task", "knowledge_projects", "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment",
+        "knowledge_create_attachment"]) {
+        await expect(scoped.call(name, { ...staleChange(), idempotencyKey: "mcp-probe", runtimeProjectId: "retired" }), name).rejects.toThrow(`Tool ${name} not found`);
       }
     } finally { await scoped.close(); }
     expect(await revision()).toBe(initialRevision);
@@ -191,24 +210,40 @@ describe("built knowledge controller and CLI", () => {
     expect(await attachmentIds()).toEqual([uploaded.value.id]);
     const dashboard = await f.request<{ projects: unknown[] }>("/api/dashboard");
     expect(dashboard.projects).toEqual([]);
-    // Revocation through the same offline writer: after restart the agent is refused the surviving write it held,
-    // and still reaches nothing else, while the operator still reads what was retained.
+    // Revocation through the same offline writer: after restart the agent still reaches nothing, while the operator
+    // still reads what was retained.
     await f.stop();
     expect(await f.revokeLegacyKnowledgeGrant(principalId, projectId)).toMatchObject({ principalId, projectId, revokedAt: expect.any(String) });
     await f.restart();
-    expect(await archive(agent.token)).toEqual(forbidden);
+    expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
+    expect(await legacyArchive(agent.token)).toEqual(retiredRoute);
     await expectScopedContentRefused(f, agent.token, projectId, first.value.task.id, "revoked agent");
     expect(await revision()).toBe(initialRevision);
     expect(await attachmentIds()).toEqual([uploaded.value.id]);
     expect(await tasks()).toEqual([first.value.task.id]);
+    // The replacement lifecycle on its mounted paths: the installation archives on HTTP and the local operator
+    // restores through the private socket, each at the revision it observed. Each answer is the project at the next
+    // revision, a repeat under its key replays it, and the content survives both.
+    const archiveInput = { projectId, expectedRevision: initialRevision };
+    const archived = await f.operation<Record<string, unknown>>("project.archive", archiveInput, { key: "archive" });
+    expect(archived).toEqual({ status: 200, ok: true, body: { project: { projectId, name: "Detached knowledge", status: "archived", revision: initialRevision + 1 } } });
+    expect(await f.operation("project.archive", archiveInput, { key: "archive" })).toEqual(archived);
+    expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
+    const restore = ["projects", "restore", projectId, "--expected-revision", String(initialRevision + 1), "--idempotency-key", "restore"];
+    const restored = JSON.parse(await f.cli(restore)) as Record<string, unknown>;
+    expect(restored).toEqual({ project: { projectId, name: "Detached knowledge", status: "active", revision: initialRevision + 2 } });
+    expect(JSON.parse(await f.cli(restore))).toEqual(restored);
+    expect(await revision()).toBe(initialRevision + 2);
+    expect(await tasks()).toEqual([first.value.task.id]);
+    expect(await attachmentIds()).toEqual([uploaded.value.id]);
   });
   it("hands an approved decision and open question to a third MCP session and detects a stale CLI export", async () => {
     // Content runs on the operations surface (D3-2b): three separate /mcp/operations sessions of the installation
     // token, approval and supersession through its HTTP entry point, and the export through the operator's CLI.
     fixture = await startControllerFixture(0);
     const f = fixture, owner = f.installationToken;
-    const { project } = await f.request<{ project: { id: string } }>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${owner}` }, body: JSON.stringify({ action: "create-knowledge-project", name: "K4 synthetic" }) });
-    const projectId = project.id;
+    // project.create without a registration, as the installation (D3-3b).
+    const { projectId } = await f.createProject("K4 synthetic");
     const http = async <T>(name: string, input: unknown, key: string): Promise<T> => {
       const result = await operation<T>(f, name, input, { key });
       expect(result.status, name).toBe(200);
@@ -249,9 +284,9 @@ describe("built knowledge controller and CLI", () => {
 
   it("uploads, confirms keyed retries and downloads CLI attachments across restart and offline, and copies their snapshot bytes", async () => {
     fixture = await startControllerFixture(0);
-    const f = fixture, token = f.installationToken;
-    const { project } = await f.request<{ project: { id: string } }>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ action: "create-knowledge-project", name: "Durable files" }) });
-    const projectId = project.id;
+    const f = fixture;
+    // project.create without a registration, as the installation (D3-3b).
+    const { projectId } = await f.createProject("Durable files");
     // The task and the attachments through the operator's CLI on the operations surface (D3-2b, D3-2c).
     const task = JSON.parse(await f.cli(["knowledge", "create_task", "--json", JSON.stringify({ projectId, title: "Evidence", description: "Durable bytes" }), "--idempotency-key", "task"])) as Written<KnowledgeTask>;
     const target = { projectId, recordKind: "task", recordId: task.value.id };

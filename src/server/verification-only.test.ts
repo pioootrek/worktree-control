@@ -11,10 +11,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
 import { SystemGitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
 import { ProcessManager } from "./process-manager";
+import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
 import { ProjectTestCommandResolver } from "./test-command";
@@ -40,14 +42,15 @@ function fixture(godot = true) {
   const manager = new TestJobManager(store, nullLogWriter); cleanup.push(() => manager.shutdown());
   const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
   store.setServerCapacitySettings({ enabled: true, limit: 1 });
-  return { root, repository, store, service, start, stop, processes };
+  const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
+  return { root, repository, store, service, start, stop, processes, registrations };
 }
 
 describe("verification-only application workflow", () => {
   it.each([true, false])("registers %s and refuses runtime and TLS before ownership/capacity effects", async godot => {
     const f = fixture(godot);
-    const project = await f.service.addProject({ name: "Verification", repositoryPath: f.repository, port: 3210, launchPreset: godot ? "auto" : "none" });
-    expect(project).toMatchObject({ launchPreset: "none", executable: "", args: [], tlsMode: "off" });
+    const project = { id: await f.registrations.register("Verification", { repositoryPath: f.repository, port: 3210, launchPreset: godot ? "auto" : "none" }) };
+    expect(f.store.getProject(project.id)).toMatchObject({ launchPreset: "none", executable: "", args: [], tlsMode: "off" });
     for (const action of ["start", "restart", "switch", "stop"] as const) await expect(f.service.operate(project.id, action, f.repository)).rejects.toThrow("no managed server");
     await expect(f.service.claimProject({ projectId: project.id, worktreePath: f.repository, owner: "agent:mcp:test", reason: "verify", idempotencyKey: "claim" })).rejects.toThrow("Queue tests without a runtime claim");
     await expect(f.service.setProjectTls(project.id, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("no managed server");
@@ -67,7 +70,7 @@ describe("verification-only application workflow", () => {
 
   it("runs both Godot presets without a runtime claim and retains terminal source, history and metrics", async () => {
     const f = fixture();
-    const project = await f.service.addProject({ name: "Godot", repositoryPath: f.repository, port: 3210 });
+    const project = { id: await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210 }) };
     const snapshot = await f.service.projectSnapshot(project.id);
     expect(snapshot.testPresets[0].presets.map(p => [p.id, p.profile])).toEqual([["godot:check", "tooling"], ["godot:export-macos", "tooling"]]);
     const actor = { owner: "agent:mcp:verify" };
@@ -104,8 +107,7 @@ describe("verification-only HTTP/MCP handlers", () => {
     }
     const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
     const post = (path: string, body: unknown) => fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token" }, body: JSON.stringify(body) });
-    const added = await post("/api/projects", { name: "Godot", repositoryPath: f.repository, port: 3210, launchPreset: "none" });
-    expect(added.status).toBe(201);
+    await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210, launchPreset: "none" });
     const project = f.store.listProjects()[0];
     for (const operation of ["start", "restart"]) {
       const refused = await post(`/api/projects/${project.id}/operation`, { operation, worktreePath: f.repository });

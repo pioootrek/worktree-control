@@ -172,8 +172,14 @@ async function run(number) {
       await command("git", ["worktree", "add", "-b", "alternate", alternate], main);
       const projectPort = await freePort();
       check(![port, mcpPort, ...projects.map(p => p.port)].includes(projectPort), "Fixture port collision.");
-      const added = await request("/api/projects", { name: `resource-${i}`, repositoryPath: main, port: projectPort, launchPreset: "node" });
-      projects.push({ id: added.project.id, main, alternate, port: projectPort });
+      // D3-3b retired POST /api/projects: the operator's `projects create` (project.create with a registration) reaches the
+      // running controller through its private socket, with no credential in any mode. The legacy runtime routes below
+      // address the registration ID, never the project ID it was created with.
+      const created = JSON.parse((await command(process.execPath, [cli, "projects", "create", "--name", `resource-${i}`, "--repository", main,
+        "--port", String(projectPort), "--preset", "node", "--data-dir", data, "--state-dir", state])).stdout);
+      check(created.registration?.projectId === created.project?.projectId && created.registration.port === projectPort
+        && created.registration.registrationId !== created.project.projectId, "projects create did not answer the fixture registration.");
+      projects.push({ id: created.registration.registrationId, main, alternate, port: projectPort });
     }
     await request("/api/dashboard");
     result.phases.registered = await sample(controller, "registered");

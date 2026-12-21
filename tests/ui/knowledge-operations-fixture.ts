@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Page, Request } from "@playwright/test";
 import type { ControllerDashboardResponse } from "../../src/shared/contracts";
-import { isLegacyKnowledgeOperation } from "../../src/shared/contracts/knowledge";
 import {
   isKnowledgeAttachmentName, knowledgeAttachmentNames, parseKnowledgeAttachment, type KnowledgeAttachmentName,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
@@ -30,13 +29,15 @@ import { mountDashboard, type FixtureRegistry } from "./dashboard-fixture";
  *   a faulty projection (`internal`/`invalid_projection`) and recorded as a violation. A test that needs a
  *   malformed or foreign reply sends it as an `OperationAnswer`, which is delivered exactly as given.
  * - `knowledge.attachments` lists nothing unless a handler answers it.
- * - The legacy `POST /api/knowledge` route serves the three names deferred to D3-3 only (project archive,
- *   restore and runtime linking), with the session's credential and neither a coordination presentation
- *   nor an idempotency header. No installation view sends them, so every request there is a violation in
- *   these tests unless a legacy handler answers it.
+ * - The legacy `/api/knowledge` route was retired in D3-3b with no alias: its last cases, project archive,
+ *   restore and runtime linking, are `project.archive`, `project.restore`, `registration.attach` and
+ *   `registration.move` on the operations surface. Every request there, for any method and credential, is
+ *   recorded in `legacy`, answered as the listener answers a retired path (404 `not_found`) and is a
+ *   violation.
  *
- * Anything else the page sends to either route is a violation: it is answered as the controller would
- * refuse it, recorded in `violations` and copied into the dashboard's `errors`, which the tests assert empty.
+ * Anything else the page sends that the controller would refuse is a violation too: it is answered as the
+ * controller would refuse it, recorded in `violations` and copied into the dashboard's `errors`, which the
+ * tests assert empty.
  * Project discovery (`project.list`, `project.status`) and `session.describe` stay with `mountDashboard`'s
  * registry; a handler may still answer them, for example to refuse one read.
  */
@@ -71,7 +72,7 @@ export interface KnowledgeCall {
   coordination: string | null;
 }
 
-/** One request to the legacy `/api/knowledge` route. */
+/** One request to the retired `/api/knowledge` route. */
 export interface LegacyKnowledgeCall {
   operation: string;
   input: Record<string, unknown>;
@@ -90,13 +91,6 @@ export interface LegacyKnowledgeCall {
 export type KnowledgeOutcome = { result: unknown } | OperationAnswer | "abort" | undefined;
 /** Answers a request to `/api/operations/<operation>`; `call.name` is the Knowledge suffix or the whole ID of another operation. */
 export type KnowledgeHandler = (call: KnowledgeCall, request: Request) => KnowledgeOutcome | Promise<KnowledgeOutcome>;
-/**
- * A legacy answer. `settled` runs once the fixture's fulfilment ends, with `false` when the page had already abandoned
- * the request.
- */
-export interface LegacyAnswer { status?: number; json: unknown; settled?: (delivered: boolean) => void }
-/** Answers a legacy request: a `LegacyAnswer`, `"abort"`, or `undefined` for the next handler. */
-export type LegacyHandler = (call: LegacyKnowledgeCall) => LegacyAnswer | "abort" | undefined | Promise<LegacyAnswer | "abort" | undefined>;
 
 /** The controller's released refusals the views map, each with the effect its operation may release. */
 export const knowledgeRefusal = {
@@ -115,7 +109,7 @@ export const knowledgeRefusal = {
 export interface KnowledgeOperationsFixture {
   /** Every admitted Knowledge request on the operations surface, in arrival order. */
   calls: KnowledgeCall[];
-  /** Every request to the legacy route, in arrival order. */
+  /** Every request to the retired route, in arrival order; each one is also a violation. */
   legacy: LegacyKnowledgeCall[];
   /** Requests the controller would refuse because the page broke the contract; also copied into the dashboard's `errors`. */
   violations: string[];
@@ -123,13 +117,11 @@ export interface KnowledgeOperationsFixture {
   committed: Map<string, { name: string; body: string }>;
   /** Registers a handler before the earlier ones; returns its removal. */
   handle(handler: KnowledgeHandler): () => void;
-  /** Registers a legacy handler before the earlier ones; returns its removal. */
-  handleLegacy(handler: LegacyHandler): () => void;
   /** The next keyed write that commits keeps its effect and retained answer, but its connection drops before the answer. */
   loseNextWrite(): void;
   /** The `mountDashboard` hook: answers one admitted request, or null to leave it to the registry. */
   serve(request: Request, operation: string): Promise<OperationAnswer | "abort" | null>;
-  /** Installs the legacy route on `page`; `mountKnowledgeDashboard` does this before the first page load. */
+  /** Installs the retired route's refusal on `page`; `mountKnowledgeDashboard` does this before the first page load. */
   installLegacy(page: Page): Promise<void>;
   /** Copies violations into `sink` from now on (the dashboard's `errors`), including the ones already recorded. */
   report(sink: string[]): void;
@@ -142,7 +134,6 @@ const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
 
 export function createKnowledgeOperations(): KnowledgeOperationsFixture {
   const handlers: KnowledgeHandler[] = [];
-  const legacyHandlers: LegacyHandler[] = [];
   const retained = new Map<string, { name: string; body: string; answer: OperationAnswer }>();
   const sinks: string[][] = [];
   let loseWrite = false;
@@ -219,7 +210,6 @@ export function createKnowledgeOperations(): KnowledgeOperationsFixture {
     violations: [],
     committed: new Map(),
     handle: handler => register(handlers, handler),
-    handleLegacy: handler => register(legacyHandlers, handler),
     loseNextWrite() { loseWrite = true; },
     report(sink) {
       sinks.push(sink);
@@ -292,31 +282,14 @@ export function createKnowledgeOperations(): KnowledgeOperationsFixture {
         let parsed: unknown;
         try { parsed = request.postDataJSON(); } catch { parsed = null; }
         const operation = isObject(parsed) && typeof parsed.operation === "string" ? parsed.operation : "";
-        const call: LegacyKnowledgeCall = {
+        fixture.legacy.push({
           operation, input: isObject(parsed) && isObject(parsed.input) ? parsed.input : {},
           authorization: headerOf(request, "authorization"), cookie: headerOf(request, "cookie"), productToken: headerOf(request, "x-worktree-control-token"),
           coordination: headerOf(request, COORDINATION_HEADER), idempotencyKey: headerOf(request, "idempotency-key"),
-        };
-        fixture.legacy.push(call);
-        const refuse = (message: string, status = 404, code = "unknown_operation") => {
-          violation(`/api/knowledge ${operation || "(no operation)"}: ${message}`);
-          return route.fulfill({ status, json: { code, error: "Refused by the fixture." } }).catch(() => undefined);
-        };
-        if (request.method() !== "POST") return refuse(`method ${request.method()}`, 405, "method_not_allowed");
-        if (!isLegacyKnowledgeOperation(operation)) return refuse("this operation left the legacy route in D3-2b or D3-2c");
-        if (call.coordination !== null) return refuse("presented a coordination session", 400, "invalid_request");
-        if (call.idempotencyKey !== null) return refuse("sent an Idempotency-Key header", 400, "invalid_request");
-        if (call.productToken !== null) return refuse("sent the product header", 401, "invalid_credential");
-        for (const handler of [...legacyHandlers]) {
-          const answer = await handler(call);
-          if (answer === undefined) continue;
-          // The page may abandon a superseded request before the fixture answers.
-          if (answer === "abort") return route.abort("failed").catch(() => undefined);
-          const delivered = await route.fulfill({ status: answer.status ?? 200, json: answer.json }).then(() => true, () => false);
-          answer.settled?.(delivered);
-          return;
-        }
-        return refuse("no fixture answer");
+        });
+        // Retired with no alias (D3-3b): the listener refuses the path before any authentication or dispatch.
+        violation(`/api/knowledge ${operation || "(no operation)"}: the route was retired in D3-3b`);
+        await route.fulfill({ status: 404, json: { code: "not_found" } }).catch(() => undefined);
       });
     },
   };
@@ -345,7 +318,7 @@ export const knowledgeRegistryProject = (projectId: string, name: string, status
 
 /**
  * `mountDashboard` with the Knowledge surface: the operations hook, the registry the views discover
- * their projects in, and the legacy route; violations reach the returned `errors`.
+ * their projects in, and the retired route's refusal; violations reach the returned `errors`.
  */
 export async function mountKnowledgeDashboard(page: Page, data: ControllerDashboardResponse,
   options: NonNullable<Parameters<typeof mountDashboard>[2]> & { registry: FixtureRegistry }, knowledge: KnowledgeOperationsFixture = createKnowledgeOperations()) {

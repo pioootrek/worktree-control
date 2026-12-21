@@ -15,6 +15,7 @@ import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./re
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
 import { createRemoteVerificationRuntime } from "./remote-verification-runtime";
+import { assessReconciledReceipts, remoteExecutionSettled } from "./remote-execution-settlement";
 import { controllerRestoreBoundary } from "../server/restore-requests";
 import { parseUserBackupOptions } from "./user-backup-options";
 import { UserSchedules, BackupOperations, RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted } from "../server/modules/backups";
@@ -23,7 +24,7 @@ import { parseBackupPolicyOptions, validateBackupPolicyDestination } from "./bac
 import { parseRemoteBackupOptions } from "./remote-backup-options";
 import { ResticBackupTransport } from "../server/infrastructure/backups";
 import type { ControllerLock } from "../server/controller-lock";
-import { parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
+import { assertLocalKnowledgeCommand, parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
 import { isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, runKnowledgeOperationCommand } from "./knowledge-operations";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
@@ -43,18 +44,18 @@ import {
   validatePublicControllerBackend,
 } from "./controller-addresses";
 import { writeCliLine } from "./output";
-import { cliInformation } from "./help";
+import { cliInformation, removedCommandRefusal } from "./help";
 import { runAuthCommand } from "./auth-management";
 import { isProviderCommandArgs, parseProviderArguments } from "./auth-provider-input";
 import { retainAuthenticationOwnership } from "../server/bootstrap/authentication-administration";
 import { ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import { bootstrapInstallationToken, bootstrapServiceInstallationToken } from "./first-run-token";
-import { runIdentityCommand } from "./identity-management";
 import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { runBackupCommand } from "./backup-management";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
 import { assertProjectAction, openProjectGateway, runDoctorCommand, runProjectCommand } from "./project-management";
+import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
 import { controllerAccessToken, localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
 import { mcpDiagnosticsAdminHandler } from "../server/mcp-diagnostics-admin";
@@ -71,7 +72,7 @@ import { ProjectLifecycle } from "../server/modules/lifecycle";
 import { AuthenticationService } from "../server/modules/authentication";
 import { authenticationAdminHandler } from "../server/authentication-admin";
 import { CONTROLLER_AUTHENTICATION_POLICY, createControllerAuthentication } from "../server/bootstrap/authentication";
-import { loadAttachmentLimits, KnowledgeService, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
+import { loadAttachmentLimits, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
 import { createMcpControllerServer } from "../server/mcp-http-server";
 import { GitCommandAdmission, SystemGitWorktreeReader } from "../server/git-worktrees";
 import { createControllerServer } from "../server/http-server";
@@ -118,6 +119,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   const locale = systemLocale(process.env);
   const command = process.argv[2] && !process.argv[2].startsWith("-") ? process.argv[2] : "start";
+  // A removed command (`identity`) is refused before any path, handoff check, lock, store, socket or network request.
+  const removed = removedCommandRefusal(process.argv.slice(2));
+  if (removed !== null) throw new Error(removed);
   if (command === "session" && isCoordinationCommand(process.argv.slice(3))) {
     // The operator coordination session (D1c-2), routed before every other parser: online only, through
     // the running controller's private socket, with its own path options and no offline fallback. Its
@@ -126,12 +130,21 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runCoordinationCommand(process.argv.slice(3), sessionOutput);
     return;
   }
+  if (command === "projects" && isProjectsMutation(process.argv.slice(3))) {
+    // The six project and registration writes (D3-3b), lock-first with their own path options. Parsing, the
+    // bounded Godot Web configuration read and the shared input parse precede any lock, socket or store; a
+    // failed standard output after the outcome is reported with effect committed.
+    sessionOutput = createThreadsCreateOutput();
+    await runProjectsMutationCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
   if (command === "session" || command === "projects") sessionOutput = createSessionDescribeOutput();
-  // The legacy `project list` is removed (`projects list` replaces it), with no alias: an unknown
-  // project action is refused before any path, handoff check, lock, store or controller request.
-  if (command === "project") assertProjectAction(process.argv.slice(3), locale);
+  // The legacy `project list`, `add` and `remove` are removed (`projects list`, `create`, `attach` and `detach`
+  // replace them), with no alias: an unknown project action is refused before any path, handoff check, lock,
+  // store or controller request.
+  if (command === "project") assertProjectAction(process.argv.slice(3));
   if (command === "knowledge" && process.argv[3] === "threads" && process.argv[4] === "create") {
-    // The operations thread write (D2b-2), routed before the legacy Knowledge parser and its pre-lock
+    // The operations thread write (D2b-2), routed before the local import commands and their pre-lock
     // handoff check: lock-first, with this finite command's output handling. Option values are opaque.
     // A failed standard output after the write is reported with effect committed.
     sessionOutput = createThreadsCreateOutput();
@@ -140,15 +153,19 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "knowledge" && isKnowledgeOperationsCommand(process.argv.slice(3))) {
     // The Knowledge content operations and the thread write on the operations surface (D3-2b), routed
-    // before the legacy parser and its pre-lock handoff check, lock-first with their own path options.
-    // A write reports a failed standard output after its outcome with effect committed. The removed
-    // `knowledge project` and `knowledge projects` are refused here and never reach /api/knowledge.
+    // before the local import commands and their pre-lock handoff check, lock-first with their own path
+    // options. A write reports a failed standard output after its outcome with effect committed. The
+    // removed `knowledge project`, `projects`, `archive_project`, `restore_project` and `link_runtime`
+    // are refused here with their replacements, before any path, file, lock, store or request.
     const args = process.argv.slice(3);
     const output = isKnowledgeOperationsMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     sessionOutput = output;
     await runKnowledgeOperationCommand(args, output);
     return;
   }
+  // Only the local Hub import commands remain; any other `knowledge` name is a usage error before any path,
+  // handoff check, lock, store or controller request. No legacy /api/knowledge request exists.
+  if (command === "knowledge") assertLocalKnowledgeCommand(parseKnowledgeCommandArgs(process.argv.slice(3)).args);
   if (command === "account") {
     // Account administration (D3-1a) and agent token issue and revoke (D3-1c), lock-first like the thread
     // write and parsed here with its own path options. A mutation reports a failed standard output after
@@ -224,7 +241,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const paths = knowledgeArgs
     ? resolveAppPaths(knowledgeArgs.dataDir, knowledgeArgs.stateDir)
     : resolveAppPaths(option("--data-dir"), option("--state-dir"));
-  if (["remote-verification", "knowledge", "auth", "identity", "backup", "project", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
+  if (["remote-verification", "knowledge", "auth", "backup", "project", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
   if (command === "mcp" && process.argv[3] === "diagnostics") {
     if (withoutPathOptions(process.argv.slice(4)).length) throw new Error("Usage: mcp diagnostics [--data-dir PATH] [--state-dir PATH]");
     const result = await requestAdminSocket(paths.adminSocketPath, { command: "mcp-diagnostics" }, 5000, 64 * 1024);
@@ -261,10 +278,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "vault") {
     await runDevVaultCommand(withoutPathOptions(process.argv.slice(3)), { write: writeCliLine });
-    return;
-  }
-  if (command === "identity") {
-    await runIdentityCommand(withoutPathOptions(process.argv.slice(3)), paths, { write: writeCliLine });
     return;
   }
   if (command === "backup") {
@@ -392,8 +405,13 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const devVault = createDevVault(store.devVault, identity, paths, lifecycle);
   const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
-  // Remains enforced even if the worker configuration is omitted on restart.
-  if (hasUnconfirmedRemoteExecution(store.remoteConnection.receipts(), id => store.getTestRun(id), receipt => recovery.isReconciled(receipt))) {
+  // Remains enforced even if the worker configuration is omitted on restart. The trusted recovery policy reads the host,
+  // so it assesses the audited receipts once here, under the lock and outside admission; the test admission block and
+  // every registration settlement in this boot recognize only those receipts with the policy's inputs (assignment, local
+  // run ID, recovery journal) unchanged; reports and ACKs the worker collects later do not invalidate them.
+  const startupReceipts = store.remoteConnection.receipts();
+  const reconciledReceipts = assessReconciledReceipts(startupReceipts, receipt => recovery.isReconciled(receipt));
+  if (hasUnconfirmedRemoteExecution(startupReceipts, id => store.getTestRun(id), receipt => reconciledReceipts.has(receipt))) {
     tests.blockAdmission("remote_execution_cleanup_unconfirmed");
   }
   try {
@@ -413,8 +431,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
     });
   } catch (error) { userSchedules?.close(); await backups.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error; }
-  // The five attachment operations are served by the operations runtime (D3-2c), over the storage passed to it below.
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
+  // Knowledge content (D3-2b), attachments (D3-2c) and the project lifecycle (D3-3b) are served by the operations
+  // runtime below; no legacy Knowledge application is composed.
   const gitAdmission = new GitCommandAdmission();
   const git = new SystemGitWorktreeReader(gitAdmission);
   let remoteVerification: ReturnType<typeof createRemoteVerificationRuntime>;
@@ -430,7 +448,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const commands = godotWebRuntime.commands;
   const godotWeb = godotWebRuntime.godotWeb;
   preview.service = godotWeb;
-  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, knowledge, remoteVerification?.controller, identity, godotWeb);
+  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, remoteVerification?.controller, identity, godotWeb);
   let browserAuthentication;
   let retention: OperationRetention | null = null;
   try {
@@ -438,7 +456,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       if (!publicOrigin) throw new Error("Account authentication requires a canonical HTTPS --public-url.");
       await authentication.prepareAccountMode();
       browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin,
-        knowledge, runtimeMutations: service, verification: service, configuration: service });
+        runtimeMutations: service, verification: service, configuration: service });
     }
     await store.admission.run(() => authentication.assertStartupPolicy());
     // Once per opened store (a handoff reopen is a new owner lifetime), before any listener:
@@ -506,6 +524,25 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectReads: { placement: processes, git }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    // The six project and registration mutations (D3-3b) over this controller's Git reader, launch commands and Godot
+    // Web validator. A move or detach takes the lifecycle's registration hold without waiting and never stops a
+    // server: a busy, running or unsettled registration is refused and the caller stops it separately.
+    projectMutations: {
+      git, commands, godotWeb,
+      acquireRegistration: async id => service.tryAcquireRegistration(id),
+      // Also refused while a remote execution of the registration, or of an unknown owner, has unconfirmed cleanup, over
+      // the receipts as they are in the writer's admitted phase: a terminal local run does not settle it.
+      registrationSettled: id => service.registrationSettled(id)
+        && remoteExecutionSettled(id, store.remoteConnection.receipts(), runId => store.getTestRun(runId), reconciledReceipts),
+      registrationDetached: (id, repositoryPath) => service.registrationDetached(id, repositoryPath),
+      // Called once per affected parent (both on a move). The dashboard refreshes the registration (all of them for a
+      // removal or a project's status), and the parent's scoped notification reaches only readers authorized for it.
+      changed: (projectId, registrationId, operationId) => {
+        events.publish(registrationId === null || operationId === "registration.detach"
+          ? { kinds: ["topology", "metadata"] } : { kinds: ["topology", "metadata"], projectIds: [registrationId] });
+        if (projectId !== null) events.publishKnowledge(projectId);
+      },
+    },
     listeners: { mcp: () => mcp?.server.listening === true, worker: () => remoteVerification?.listenerOpen() === true, api: () => operationListeners.api?.listening === true, unix: () => operationListeners.unix?.listening === true } });
   mcp?.mountOperations(operations);
   const controller = createControllerServer({

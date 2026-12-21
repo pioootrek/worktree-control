@@ -206,7 +206,9 @@ export interface AdminSocketReply {
     | "/api/operations/account.enroll" | "/api/operations/account.recover"
     | "/api/operations/role.list" | "/api/operations/role.grant" | "/api/operations/role.revoke"
     | "/api/operations/admin_role.grant" | "/api/operations/admin_role.revoke"
-    | "/api/operations/coordination.open" | "/api/operations/coordination.renew" | "/api/operations/coordination.close";
+    | "/api/operations/coordination.open" | "/api/operations/coordination.renew" | "/api/operations/coordination.close"
+    | "/api/operations/project.create" | "/api/operations/project.archive" | "/api/operations/project.restore"
+    | "/api/operations/registration.attach" | "/api/operations/registration.detach" | "/api/operations/registration.move";
   /** `headers` reads the response headers; a decoder that presents or receives a coordination session must check them. */
   decode(status: number | undefined, value: unknown, headers: AdminReplyHeaders): unknown;
   /** Sent as the singleton `Idempotency-Key` header; never generated here. */

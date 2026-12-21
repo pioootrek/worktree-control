@@ -15,12 +15,15 @@ import type { AnyOperation } from "./operation";
 import { createProjectMutations, type ProjectMutationPorts } from "./project-mutations";
 
 /**
- * D3-3a end to end: the six unmounted project and registration mutations
- * (`createProjectMutations`) over bootstrap's real ports
+ * D3-3a end to end: the six project and registration mutation definitions
+ * (`createProjectMutations`), built here directly over bootstrap's real ports
  * (`projectMutationPorts`) on the real SQLite store under strict admission,
  * released by the real composition's runner (`buildOperationsRuntime`) with
  * its grants, verifiers, resolver and retention. Writes go through
  * `mutationRelease`; replays by key through `mutationRelease` and `run`.
+ * Since D3-3b the composition registers its own six definitions; this suite's
+ * runtime has no project mutation options, so those answer unavailable and
+ * the definitions under test stay this suite's own.
  *
  * Focus: `project.create` with and without its first registration,
  * `registration.attach`, `project.archive` and `project.restore`; move and
@@ -222,7 +225,7 @@ const node = (repositoryPath: string, extra: Row = {}) => ({ repositoryPath, lau
 const npm = JSON.stringify(["run", "dev"]);
 
 describe("project mutations over the real store, ports, runner and composition", () => {
-  it("builds six unmounted definitions that the composition does not register", async () => {
+  it("builds six definitions over the real ports beside the six the composition registers as its own", async () => {
     const w = await world();
     expect(Object.keys(w.ops)).toEqual([...projectMutationIds]);
     for (const id of projectMutationIds) {
@@ -232,9 +235,25 @@ describe("project mutations over the real store, ports, runner and composition",
       expect(operation.retain, id).toBe(true);
       expect(operation.excludedListeners, id).toEqual(["worker"]);
       expect(typeof operation.acquire, id).toBe(id === "project.archive" || id === "project.restore" ? "undefined" : "function");
-      expect(w.c.registry.get(id), id).toBeUndefined();
+      // D3-3b: the composition registers the same declaration, but never this suite's instance.
+      const registered = w.c.registry.get(id);
+      expect(registered, id).toBeDefined();
+      expect(registered, id).not.toBe(operation);
+      expect(registered?.kind, id).toBe("mutation");
+      expect(registered?.excludedListeners, id).toEqual(["worker"]);
+      expect(w.c.registry.availableOn(id, "worker"), id).toBe(false);
     }
-    expect(w.c.registry.ids().filter(id => (projectMutationIds as readonly string[]).includes(id) || id.startsWith("registration."))).toEqual([]);
+    // Exactly these six: no other project write and no other registration operation is registered.
+    const projectWrites = w.c.registry.ids().filter(id => id.startsWith("registration.") || (id.startsWith("project.") && w.c.registry.get(id)?.kind === "mutation"));
+    expect(projectWrites).toEqual([...projectMutationIds].sort());
+    // The composed six run over the runtime's unavailable ports here: each refuses before any effect.
+    const before = await w.durable();
+    const operator = await w.mint("unix");
+    expect(await w.c.runner.run(w.c.registry.get("project.create") as never, operator, create("Alpha", node(w.repo("composed")))))
+      .toEqual({ ok: false, error: { category: "unavailable", status: 503, reason: "project_mutations_unavailable", retry: "none", effect: "not_started" } });
+    expect(await w.durable()).toEqual(before);
+    expect(w.gitCalls).toEqual([]);
+    expect(w.probed).toEqual([]);
   });
 
   it("creates a project with its first registration, alone through the socket and alone under the offline lock, granting nothing", async () => {

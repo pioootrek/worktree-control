@@ -16,7 +16,6 @@ import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { createBoundaryDriver, operationRoute, type Reply } from "@/server/modules/operations/http-boundary-driver";
 import { resolveAppPaths } from "@/server/paths";
 import { FRESH_LOGIN_WINDOW_MS } from "@/shared/contracts/operations";
@@ -128,7 +127,7 @@ async function accountsFixture(seed: "none" | "former-owner") {
       expect(authentication.mode()).toBe("better-auth");
       await authentication.prepareAccountMode();
       await owned.admission.run(() => authentication.assertStartupPolicy());
-      const browserAuthentication = await owner.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(owned, owner.identity) });
+      const browserAuthentication = await owner.prepareBrowserAuthentication({ origin: ORIGIN });
       // Once per opened store, before the runtime and any listener, as the controller does. It must succeed:
       // without it every keyed request would be refused as idempotency_unavailable.
       const retention = await initializeOperationRetention({ store: owned, now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });

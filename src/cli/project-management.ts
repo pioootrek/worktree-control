@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:net";
 import { readFileSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 
-import type { LaunchPreset, ProjectView } from "../shared/contracts";
+import type { ProjectView } from "../shared/contracts";
 import type { ProjectOverviewEntry, ProjectSummary } from "../server/bootstrap/project-administration";
 import type { WebExportStatus } from "../shared/contracts/godot-web";
 import { localizeServerMessage } from "../i18n/server-errors";
@@ -13,13 +13,11 @@ import { ControlService } from "../server/control-service";
 import { AdminRequestError, requestAdminSocket } from "../server/admin-socket";
 import { acquireControllerLock, ControllerAlreadyRunningError, type ControllerLock } from "../server/controller-lock";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
-import { detectLaunchPreset } from "../server/launch-command";
 import { nullLogWriter } from "../server/log-writer";
 import type { AppPaths } from "../server/paths";
 import { ProcessManager } from "../server/process-manager";
 import { ProjectLifecycle } from "../server/modules/lifecycle";
 import { createGodotWebRuntime } from "./godot-web-runtime";
-import { discoverProjectRegistrationTarget } from "../server/project-registration";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { controllerAccessToken, localDashboardEndpoint, readServiceAccess } from "./service-access";
 
@@ -28,8 +26,6 @@ const execFileAsync = promisify(execFile);
 export interface ProjectGateway {
   readonly mode: "controller" | "offline";
   dashboard(): Promise<ProjectOverview>;
-  addProject(input: ProjectAddInput): Promise<ProjectSummary>;
-  removeProject(projectId: string): Promise<ProjectSummary>;
   configureGodotWeb(projectId: string, config: unknown): Promise<ProjectSummary>;
   rebuildWebExport(projectId: string): Promise<WebExportStatus>;
   close(): Promise<void>;
@@ -52,8 +48,6 @@ function localizedOverview(overview: ProjectOverview, locale: Locale): ProjectOv
   };
 }
 
-export interface ProjectAddInput { name: string; repositoryPath: string; port: number; launchPreset: LaunchPreset; godotWeb?: unknown }
-
 /** Reads a bounded JSON configuration file named on the command line. */
 function readConfigFile(path: string): unknown {
   const absolute = resolve(path);
@@ -62,7 +56,6 @@ function readConfigFile(path: string): unknown {
 }
 
 export interface ProjectCommandDependencies {
-  isPortAvailable?: (port: number) => Promise<boolean>;
   write?: (line: string) => void;
 }
 
@@ -111,16 +104,29 @@ export async function openProjectGateway(paths: AppPaths, locale: Locale): Promi
 
 /**
  * The `project` actions the CLI parses. The legacy `list` is removed without an alias: the
- * `projects list` read (project.list) replaces it.
+ * `projects list` read (project.list) replaces it. `add` and `remove` are removed the same way
+ * (D3-3b): `projects create`, `projects attach` and `projects detach` replace them.
  */
-const PROJECT_ACTIONS: ReadonlySet<string> = new Set(["add", "godot-web", "rebuild-web", "remove"]);
+const PROJECT_ACTIONS: ReadonlySet<string> = new Set(["godot-web", "rebuild-web"]);
+
+/** The project usage; English only, like the `projects` family that replaces the removed actions. */
+export const PROJECT_USAGE = "Available project commands: godot-web <id>, rebuild-web <id>";
+
+/** The removed registration actions and their replacements. */
+export const REMOVED_PROJECT_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
+  add: "project add was removed. Use: projects create --name NAME --repository PATH, or projects attach PROJECT_ID --name NAME --repository PATH",
+  remove: "project remove was removed. Use: projects detach REGISTRATION_ID --expected-mapping-version N",
+});
 
 /**
- * Refuses an unknown `project` action, including the removed `list`, with the project usage.
- * The entry calls it before any path, handoff check, lock, store or controller request.
+ * Refuses an unknown `project` action, including the removed `list`, `add` and `remove`. The
+ * entry calls it before any path, handoff check, lock, store or controller request; a removed
+ * action names its replacement.
  */
-export function assertProjectAction(args: readonly string[], locale: Locale): void {
-  if (!PROJECT_ACTIONS.has(args[0] ?? "")) throw new Error(translate(locale, "cli.project.commands"));
+export function assertProjectAction(args: readonly string[]): void {
+  const action = args[0] ?? "";
+  if (Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action)) throw new Error(REMOVED_PROJECT_ACTIONS[action]);
+  if (!PROJECT_ACTIONS.has(action)) throw new Error(PROJECT_USAGE);
 }
 
 export async function runProjectCommand(
@@ -129,58 +135,9 @@ export async function runProjectCommand(
   locale: Locale,
   dependencies: ProjectCommandDependencies = {},
 ): Promise<void> {
-  assertProjectAction(args, locale);
+  assertProjectAction(args);
   const write = dependencies.write ?? ((line) => process.stdout.write(`${line}\n`));
   const action = args[0];
-  if (action === "add") {
-    const repositoryPath = positionalArgument(args, 1, ["--name", "--port", "--preset", "--godot-web-config"]);
-    if (!repositoryPath) throw new Error(translate(locale, "cli.project.addUsage"));
-    const preset = optionValue(args, "--preset", locale) ?? "auto";
-    if (preset !== "auto" && preset !== "node" && preset !== "django" && preset !== "none" && preset !== "godot-web") {
-      throw new Error(translate(locale, "cli.project.invalidPreset"));
-    }
-    const dashboard = await gateway.dashboard();
-    const requestedPort = optionValue(args, "--port", locale);
-    const configuredPorts = new Map(dashboard.projects.map(({ project }) => [project.port, project.name]));
-    const resolvedPath = resolve(repositoryPath);
-    let port: number;
-    if (requestedPort) {
-      port = parseProjectPort(requestedPort, locale);
-      const assignedProject = configuredPorts.get(port);
-      if (assignedProject) throw new Error(translate(locale, "cli.project.portAssigned", { port, name: assignedProject }));
-    } else {
-      let resolvedPreset = preset;
-      if (preset === "auto") {
-        const git = new SystemGitWorktreeReader();
-        try {
-          const { selectedWorktree } = await discoverProjectRegistrationTarget(git, resolvedPath);
-          resolvedPreset = detectLaunchPreset(selectedWorktree.path);
-        } finally {
-          git.close();
-        }
-      }
-      try {
-        port = await findAvailablePort(
-          new Set(configuredPorts.keys()),
-          resolvedPreset === "none" ? async () => true : dependencies.isPortAvailable ?? isPortAvailable,
-        );
-      } catch {
-        throw new Error(translate(locale, "cli.project.noAvailablePort"));
-      }
-    }
-    const configPath = optionValue(args, "--godot-web-config", locale);
-    if (configPath && preset !== "godot-web") throw new Error(translate(locale, "cli.project.godotWebConfigRequiresPreset"));
-    const project = await gateway.addProject({
-      name: optionValue(args, "--name", locale) ?? basename(resolvedPath),
-      repositoryPath: resolvedPath,
-      port,
-      launchPreset: preset,
-      ...(configPath ? { godotWeb: readConfigFile(configPath) } : {}),
-    });
-    write(translate(locale, "cli.project.added", { name: project.name, id: project.id, port: project.port }));
-    return;
-  }
-
   if (action === "godot-web") {
     const projectId = positionalArgument(args, 1, ["--config"]);
     const configPath = optionValue(args, "--config", locale);
@@ -199,15 +156,7 @@ export async function runProjectCommand(
     return;
   }
 
-  if (action === "remove") {
-    const projectId = positionalArgument(args, 1, []);
-    if (!projectId) throw new Error(translate(locale, "cli.project.removeUsage"));
-    const project = await gateway.removeProject(projectId);
-    write(translate(locale, "cli.project.removed", { name: project.name, id: project.id }));
-    return;
-  }
-
-  throw new Error(translate(locale, "cli.project.commands"));
+  throw new Error(PROJECT_USAGE);
 }
 
 export async function runDoctorCommand(
@@ -251,6 +200,11 @@ export async function runDoctorCommand(
   return healthy;
 }
 
+/**
+ * The legacy CLI port selection. No command calls it since `project add` was removed: the
+ * operation selects the port. It remains the reference of the equivalence test in
+ * `prepare-project-registration.test.ts`.
+ */
 export async function findAvailablePort(
   configured: ReadonlySet<number>,
   available: (port: number) => Promise<boolean> = isPortAvailable,
@@ -271,20 +225,12 @@ class OfflineProjectGateway implements ProjectGateway {
     return localizedOverview(await this.service.dashboard(), this.locale);
   }
 
-  addProject(input: ProjectAddInput): Promise<ProjectView> {
-    return this.service.addProject(input as Parameters<ControlService["addProject"]>[0]);
-  }
-
   configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView> {
     return this.service.configureGodotWeb(projectId, config);
   }
 
   rebuildWebExport(projectId: string): Promise<WebExportStatus> {
     return this.service.rebuildWebExport(projectId);
-  }
-
-  removeProject(projectId: string): Promise<ProjectView> {
-    return this.service.removeProject(projectId);
   }
 
   async close(): Promise<void> {
@@ -314,20 +260,12 @@ class AdminSocketProjectGateway implements ProjectGateway {
     return localizedOverview(await this.request<ProjectOverview>({ action: "dashboard" }), this.locale);
   }
 
-  async addProject(input: ProjectAddInput): Promise<ProjectSummary> {
-    return (await this.request<{ project: ProjectSummary }>({ action: "add", input })).project;
-  }
-
   async configureGodotWeb(projectId: string, config: unknown): Promise<ProjectSummary> {
     return (await this.request<{ project: ProjectSummary }>({ action: "configure-godot-web", projectId, config })).project;
   }
 
   async rebuildWebExport(projectId: string): Promise<WebExportStatus> {
     return (await this.request<{ webExport: WebExportStatus }>({ action: "rebuild-web-export", projectId })).webExport;
-  }
-
-  async removeProject(projectId: string): Promise<ProjectSummary> {
-    return (await this.request<{ project: ProjectSummary }>({ action: "remove", projectId })).project;
   }
 
   async close(): Promise<void> {}
@@ -361,11 +299,6 @@ class ControllerProjectGateway implements ProjectGateway {
     return this.request<ProjectOverview>("/api/dashboard");
   }
 
-  async addProject(input: ProjectAddInput): Promise<ProjectView> {
-    const result = await this.request<{ project: ProjectView }>("/api/projects", { method: "POST", body: JSON.stringify(input) });
-    return result.project;
-  }
-
   async configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView> {
     const result = await this.request<{ project: ProjectView }>(`/api/projects/${encodeURIComponent(projectId)}/godot-web`, { method: "POST", body: JSON.stringify({ config }) });
     return result.project;
@@ -374,11 +307,6 @@ class ControllerProjectGateway implements ProjectGateway {
   async rebuildWebExport(projectId: string): Promise<WebExportStatus> {
     const result = await this.request<{ webExport: WebExportStatus }>(`/api/projects/${encodeURIComponent(projectId)}/godot-web/rebuild`, { method: "POST", body: "{}" });
     return result.webExport;
-  }
-
-  async removeProject(projectId: string): Promise<ProjectView> {
-    const result = await this.request<{ project: ProjectView }>(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
-    return result.project;
   }
 
   async close(): Promise<void> {}
@@ -447,12 +375,6 @@ function positionalArgument(args: string[], targetIndex: number, optionsWithValu
     if (!args[index].startsWith("--")) positional.push(args[index]);
   }
   return positional[targetIndex];
-}
-
-function parseProjectPort(value: string, locale: Locale): number {
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error(translate(locale, "cli.project.invalidPort"));
-  return port;
 }
 
 function isPortAvailable(port: number): Promise<boolean> {

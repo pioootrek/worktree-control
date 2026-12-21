@@ -15,23 +15,21 @@ export function fail(status: number, code: string): never { throw new BoundaryEr
 export interface AuthenticationTransportLimits {
   passwordBodyBytes: number;
   webAuthnBodyBytes: number;
-  knowledgeBodyBytes: number;
   cookieBytes: number;
   bodyTimeoutMs: number;
   json: { maxDepth: number; maxFields: number };
-  knowledgeJson: { maxDepth: number; maxFields: number };
   /** In-flight slots that an initiating request may never take. */
   reservedCompletionSlots: number;
 }
 export function validateTransportLimits(limits: AuthenticationTransportLimits | undefined, maxInFlight: number): AuthenticationTransportLimits {
   const positive = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
   const ceiling = (value: { maxDepth?: unknown; maxFields?: unknown } | undefined) => positive(value?.maxDepth) && positive(value?.maxFields);
-  if (!limits || !positive(limits.passwordBodyBytes) || !positive(limits.webAuthnBodyBytes) || !positive(limits.knowledgeBodyBytes) || !positive(limits.cookieBytes)
-    || !positive(limits.bodyTimeoutMs) || !ceiling(limits.json) || !ceiling(limits.knowledgeJson)
+  if (!limits || !positive(limits.passwordBodyBytes) || !positive(limits.webAuthnBodyBytes) || !positive(limits.cookieBytes)
+    || !positive(limits.bodyTimeoutMs) || !ceiling(limits.json)
     || !Number.isSafeInteger(limits.reservedCompletionSlots) || limits.reservedCompletionSlots < 0 || limits.reservedCompletionSlots >= maxInFlight) {
     throw new Error("Invalid authentication transport limits.");
   }
-  return Object.freeze({ ...limits, json: Object.freeze({ ...limits.json }), knowledgeJson: Object.freeze({ ...limits.knowledgeJson }) });
+  return Object.freeze({ ...limits, json: Object.freeze({ ...limits.json }) });
 }
 
 /**

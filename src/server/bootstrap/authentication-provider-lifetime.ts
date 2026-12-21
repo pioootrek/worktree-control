@@ -7,8 +7,7 @@ import {
   type AuthenticationProviderRuntime, type AuthenticationProviderStorage, type AuthenticationService,
   type ProviderConfiguration, type ProviderMaintenanceState, type ProviderInvalidation,
 } from "../modules/authentication";
-import type { KnowledgeService } from "../modules/knowledge";
-import { ProviderConfigurationApplication, type ProviderConfigurationApplicationPort, ProviderKnowledgeApplication, ProviderRuntimeMutateApplication, ProviderVerificationApplication, type ProviderVerificationPort, type ProviderRuntimeMutatePort } from "../modules/authentication";
+import { ProviderConfigurationApplication, type ProviderConfigurationApplicationPort, ProviderRuntimeMutateApplication, ProviderVerificationApplication, type ProviderVerificationPort, type ProviderRuntimeMutatePort } from "../modules/authentication";
 import { AuthenticationHttp } from "../transports/authentication-http";
 import type { ProviderSessionAuthority } from "../modules/identity";
 import type { SqliteStateStore } from "../sqlite-store";
@@ -24,9 +23,8 @@ export const CONTROLLER_AUTHENTICATION_POLICY = Object.freeze({
   unreleasedSessions: 64, sessionRows: 4096, sessionReconcileBatch: 32,
   maxInFlight: 16,
   limits: Object.freeze({ passwordBodyBytes: 8192, webAuthnBodyBytes: 65_536,
-    knowledgeBodyBytes: 131_072, cookieBytes: 8192, bodyTimeoutMs: 10_000,
-    json: Object.freeze({ maxDepth: 8, maxFields: 128 }),
-    knowledgeJson: Object.freeze({ maxDepth: 16, maxFields: 2048 }), reservedCompletionSlots: 4 }),
+    cookieBytes: 8192, bodyTimeoutMs: 10_000,
+    json: Object.freeze({ maxDepth: 8, maxFields: 128 }), reservedCompletionSlots: 4 }),
 });
 
 /** Stage and mint happen in one synchronous admission. Sixteen handles match
@@ -158,8 +156,9 @@ export interface ControllerOperationSessionAuthority {
   resolveRequest: AuthenticationProviderRuntime["resolveRequest"];
 }
 
+/** The cookie Knowledge envelope was retired in D3-3b: Knowledge is reached through the operations routes only. */
 interface BrowserAuthenticationInput {
-  origin: string; knowledge: KnowledgeService; runtimeMutations?: ProviderRuntimeMutatePort; verification?: ProviderVerificationPort; configuration?: ProviderConfigurationApplicationPort;
+  origin: string; runtimeMutations?: ProviderRuntimeMutatePort; verification?: ProviderVerificationPort; configuration?: ProviderConfigurationApplicationPort;
   /** Temporary Unix fixtures only. A real listener derives its peer from the socket. */
   trustedFixturePeer?: string;
 }
@@ -426,7 +425,7 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
     providerSessionEligible: eligibility.providerSessionEligible,
     providerSessionEligibility,
     /** Server-owned adapter for converted browser workflows.
-     * Uses this exact runtime and identity; an HTTPS deployment origin must match pinned config.
+     * Uses this exact runtime; an HTTPS deployment origin must match pinned config.
      * The caller owns listener drain before dispose(), as in createControllerShutdown.
      */
     prepareBrowserAuthentication(input: BrowserAuthenticationInput): Promise<AuthenticationHttp> {
@@ -445,12 +444,11 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
         await d.store.admission.run(guard);
         if (value.disposed || !value.issuanceBounded) throw new AuthenticationProviderError("provider_unavailable", "Authentication provider is unavailable.");
         if (browser) {
-          if (browser.binding.origin !== binding.origin || browser.binding.knowledge !== binding.knowledge || browser.binding.runtimeMutations !== binding.runtimeMutations || browser.binding.verification !== binding.verification || browser.binding.configuration !== binding.configuration
+          if (browser.binding.origin !== binding.origin || browser.binding.runtimeMutations !== binding.runtimeMutations || browser.binding.verification !== binding.verification || browser.binding.configuration !== binding.configuration
             || browser.binding.trustedFixturePeer !== binding.trustedFixturePeer) throw new ProviderAdminError("configuration_invalid");
           return browser.adapter;
         }
         const adapter = new AuthenticationHttp({ origin: binding.origin, runtime: value, admission: d.store.admission,
-          knowledge: new ProviderKnowledgeApplication(d.store.admission, identity, binding.knowledge),
           configuration: binding.configuration && new ProviderConfigurationApplication(binding.configuration),
           verification: binding.verification && new ProviderVerificationApplication(binding.verification),
           runtimeMutations: binding.runtimeMutations && new ProviderRuntimeMutateApplication(binding.runtimeMutations),

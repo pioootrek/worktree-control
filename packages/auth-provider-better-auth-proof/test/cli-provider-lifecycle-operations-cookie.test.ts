@@ -10,7 +10,6 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
@@ -112,7 +111,7 @@ async function fixture() {
     for (const line of reply.headers["set-cookie"] ?? []) if (line.startsWith("__Secure-wtc.session_token=")) cookie = line.split(";")[0];
     return reply;
   };
-  const ready = async () => { httpOptions.browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(store, administration.identity) }); };
+  const ready = async () => { httpOptions.browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN }); };
   const login = () => call("/api/auth/sign-in/email", JSON.stringify({ email: HUMAN_EMAIL, password: HUMAN_PASSWORD }));
   /** The operator's account.recover on the controller's own provider lifetime: the password changes and every session of the human ends. */
   const recover = (newPassword: string) => operator({ root, store, administration, activeMode: authentication.mode() }, "account.recover", { accountId: human.principalId, newPassword });

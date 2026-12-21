@@ -17,12 +17,14 @@ describe.skipIf(!realResticAvailable)("real restic HTTPS REST transfer and sourc
   it("transfers only verified installation data, authenticates HTTPS, and recovers records/credentials/attachments after source deletion", async () => {
     remote = await resticFixture(); controller = await startControllerFixture(0, [], { backups: true, startupArguments: remote.startupArguments });
     const f = controller, r = remote, token = f.installationToken;
-    const { project } = await f.request<{ project: { id: string } }>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ action: "create-knowledge-project", name: "Remote recovery" }) });
+    // The Knowledge project through project.create without a registration, as the installation (D3-3b retired
+    // /api/identity/admin). Only its ID is carried into the recovery below.
+    const { projectId } = await f.createProject("Remote recovery");
     // Content and the attachment through the local operator's CLI on the operations surface (D3-2b, D3-2c): the
     // controller's private socket, no Knowledge credential, and the key is its own flag, never part of the input.
-    const task = JSON.parse(await f.cli(["knowledge", "create_task", "--json", JSON.stringify({ projectId: project.id, title: "Recovered task", description: "Remote source-independent data" }), "--idempotency-key", "task"])) as { value: { id: string } };
+    const task = JSON.parse(await f.cli(["knowledge", "create_task", "--json", JSON.stringify({ projectId, title: "Recovered task", description: "Remote source-independent data" }), "--idempotency-key", "task"])) as { value: { id: string } };
     const bytes = Buffer.from("remote fixture attachment bytes"), sha256 = createHash("sha256").update(bytes).digest("hex");
-    const attachment = JSON.parse(await f.cli(["knowledge", "create_attachment", "--json", JSON.stringify({ projectId: project.id, recordKind: "task", recordId: task.value.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256 }), "--idempotency-key", "attachment"])) as { value: { id: string; sha256: string } };
+    const attachment = JSON.parse(await f.cli(["knowledge", "create_attachment", "--json", JSON.stringify({ projectId, recordKind: "task", recordId: task.value.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256 }), "--idempotency-key", "attachment"])) as { value: { id: string; sha256: string } };
     expect(attachment.value.sha256).toBe(sha256);
     const copy = JSON.parse(await f.cli(["backup", "now", "--idempotency-key", "off-host-fixture"])) as BackupOperation;
     const confirmed = await waitFor(async () => { const status = JSON.parse(await f.cli(["backup", "remote", "status"])) as RemoteBackupStatus; return status.lastConfirmed?.backupId === copy.backupId ? status : null; }, 30000, () => "Real HTTPS transfer did not confirm.");
@@ -49,10 +51,10 @@ describe.skipIf(!realResticAvailable)("real restic HTTPS REST transfer and sourc
     await exec(process.execPath, [cli, "backup", "restore", recovered, "--idempotency-key", "remote-recovery", ...common], { env: environment, timeout: 30000 });
     // Existing restore validates schema/integrity/FK/domain/attachments; fresh CLI validates restored access and records.
     controller = await startControllerFixture(0, [], { restoredInstallation: { data, state, token } });
-    const tasks = JSON.parse(await controller.cli(["knowledge", "tasks", "--json", JSON.stringify({ projectId: project.id })])) as { items: Array<{ id: string }> };
+    const tasks = JSON.parse(await controller.cli(["knowledge", "tasks", "--json", JSON.stringify({ projectId })])) as { items: Array<{ id: string }> };
     expect(tasks.items.map(item => item.id)).toContain(task.value.id);
     // The download is an operations read too: the recovered controller's socket, no key and no Knowledge credential.
-    const downloaded = JSON.parse(await controller.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId: project.id, attachmentId: attachment.value.id })])) as { attachment: { id: string; sha256: string }; dataBase64: string };
+    const downloaded = JSON.parse(await controller.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId, attachmentId: attachment.value.id })])) as { attachment: { id: string; sha256: string }; dataBase64: string };
     expect(downloaded.attachment).toMatchObject({ id: attachment.value.id, sha256 });
     expect(Buffer.from(downloaded.dataBase64, "base64").equals(bytes)).toBe(true);
     console.log(JSON.stringify({ evidence: "isolated-https-rest-recovery", sourceInstallationDeleted: true, confirmedSnapshots: 1, remoteFiles, recoveredTasks: 1, recoveredAttachments: 1, recoveryMs: Date.now() - recoveryStart, ...r.provenance }));

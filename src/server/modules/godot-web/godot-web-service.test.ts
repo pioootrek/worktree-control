@@ -31,7 +31,8 @@ writeFileSync("out/index.wasm", "wasm");
 writeFileSync("out/index.pck", "pck");
 `;
 
-function fixture(options: { delayMs?: number; queueLimit?: number } = {}) {
+/** `dropFinalized` withholds the queue's finalization observer, leaving only the durable receipt as cleanup proof. */
+function fixture(options: { delayMs?: number; queueLimit?: number; dropFinalized?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "wtc-godot-web-service-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const worktreePath = join(root, "game");
   for (const directory of ["src", "control"]) mkdirSync(join(worktreePath, directory), { recursive: true });
@@ -65,7 +66,11 @@ function fixture(options: { delayMs?: number; queueLimit?: number } = {}) {
   const holder: { service?: GodotWebService } = {};
   const commands = new ProjectLaunchCommandResolver({ executable: "node", args: ["server.js"], publicDirectory: (id) => holder.service!.publicDirectory(id) });
   const notify = vi.fn();
-  const service = new GodotWebService({ storeRoot: join(root, "store"), store, git, processes, jobs, lifecycle, commands, logs: nullLogWriter, notify });
+  const queue = options.dropFinalized ? {
+    enqueue: (input: Parameters<TestJobManager["enqueue"]>[0]) => { const { finalized, ...rest } = input; void finalized; return jobs.enqueue(rest); },
+    cancel: (runId: string, actor: string) => jobs.cancel(runId, actor),
+  } : jobs;
+  const service = new GodotWebService({ storeRoot: join(root, "store"), store, git, processes, jobs: queue, lifecycle, commands, logs: nullLogWriter, notify });
   holder.service = service;
   cleanup.push(() => service.close());
   const setRuntime = (phase: RuntimeStatusSummary["phase"], path = worktreePath) => {
@@ -79,6 +84,75 @@ function fixture(options: { delayMs?: number; queueLimit?: number } = {}) {
 }
 
 describe("GodotWebService", () => {
+  /** Holds the export's source preflight (the second Git observation) until released. */
+  const holdPreflight = (f: ReturnType<typeof fixture>) => {
+    let entered!: () => void, release!: () => void;
+    const preflight = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const observe = f.git.observe;
+    let observations = 0;
+    vi.spyOn(f.git, "observe").mockImplementation(async () => {
+      if (++observations === 2) { entered(); await gate; }
+      return observe();
+    });
+    return { preflight, release };
+  };
+
+  it("refuses a live preview and an in-flight cancelled export, then settles without draining once cleanup is final", async () => {
+    const f = fixture();
+    const { preflight, release } = holdPreflight(f);
+    try {
+      expect(f.service.registrationSettled(f.project.id)).toBe(true);
+      f.setRuntime("running");
+      await preflight;
+      const runId = f.runs()[0].id;
+      expect(f.service.registrationSettled(f.project.id)).toBe(false);
+      // The check ended and cancelled nothing.
+      expect(f.store.getTestRun(runId)?.phase).toBe("queued");
+      expect(f.service.status(f.project.id)?.activeRunId).toBe(runId);
+      f.setRuntime("stopped");
+      await vi.waitFor(() => expect(f.store.getTestRun(runId)).toMatchObject({ phase: "cancelled", telemetry: { finalizedAt: null } }));
+      expect(f.service.registrationSettled(f.project.id)).toBe(false);
+      release();
+      await vi.waitFor(() => expect(f.store.getTestRun(runId)?.telemetry?.finalizedAt).toEqual(expect.any(String)));
+      await vi.waitFor(() => expect(f.service.registrationSettled(f.project.id)).toBe(true));
+      // A cancelled export is not permanently busy, and the ended entry stays for the later drain.
+      expect(f.service.ownsExportRun(f.project.id, runId)).toBe(true);
+      expect(existsSync(join(f.root, "store", f.project.id))).toBe(true);
+      await f.service.forget(f.project.id);
+      expect(f.service.ownsExportRun(f.project.id, runId)).toBe(false);
+      expect(existsSync(join(f.root, "store", f.project.id))).toBe(false);
+    } finally {
+      release();
+    }
+  }, 20_000);
+
+  it("settles on the durable receipt alone and keeps that proof for forget after the registration's run cascade", async () => {
+    const f = fixture({ dropFinalized: true });
+    const { preflight, release } = holdPreflight(f);
+    try {
+      f.setRuntime("running");
+      await preflight;
+      const runId = f.runs()[0].id;
+      f.setRuntime("stopped");
+      await vi.waitFor(() => expect(f.store.getTestRun(runId)?.phase).toBe("cancelled"));
+      expect(f.service.registrationSettled(f.project.id)).toBe(false);
+      release();
+      await vi.waitFor(() => expect(f.store.getTestRun(runId)?.telemetry?.finalizedAt).toEqual(expect.any(String)));
+      await vi.waitFor(() => expect(f.jobs.registrationSettled(f.project.id)).toBe(true));
+      expect(f.service.registrationSettled(f.project.id)).toBe(true);
+      // The detach commit removes the registration and cascades its test runs.
+      f.store.removeProject(f.project.id, "local-user");
+      expect(f.store.getTestRun(runId)).toBeNull();
+      expect(f.service.registrationSettled(f.project.id)).toBe(true);
+      await expect(f.service.forget(f.project.id)).resolves.toBeUndefined();
+      expect(f.service.ownsExportRun(f.project.id, runId)).toBe(false);
+      expect(existsSync(join(f.root, "store", f.project.id))).toBe(false);
+    } finally {
+      release();
+    }
+  }, 20_000);
+
   it("drains a finalized cancelled export after normal history retention removes its details", async () => {
     const f = fixture();
     let entered!: () => void, release!: () => void;

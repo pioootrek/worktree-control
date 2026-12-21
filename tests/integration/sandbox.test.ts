@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { SandboxDescriptor } from "../../src/cli/sandbox";
@@ -79,7 +80,7 @@ async function startSandbox(environment: Record<string, string> = {}, options: s
 }
 
 describe("worktree-control sandbox", () => {
-  it("serves Knowledge content and attachments to the installation token over HTTP and MCP, keeps the agent on the remaining legacy operations, then removes everything when its input closes", async () => {
+  it("serves Knowledge content, attachments and the project lifecycle to the installation token over HTTP and MCP, leaves the agent no Knowledge route, then removes everything when its input closes", async () => {
     // The agent also gets attachments:read, so the refusals below show that an attachment grant no longer reaches
     // the moved operations (D3-2c) on any route an agent token opens in token mode.
     const sandbox = await startSandbox({ WORKTREE_CONTROL_DATA_DIR: "/nonexistent/must-not-be-used" }, ["--permissions", "knowledge:read,knowledge:write,attachments:read"]);
@@ -95,12 +96,16 @@ describe("worktree-control sandbox", () => {
     const content = async (token: string, name: string, input: Record<string, unknown>, key?: string) => fetch(`${descriptor.url}/api/operations/knowledge.${name}`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(key !== undefined ? { "Idempotency-Key": key } : {}) }, body: JSON.stringify(input),
     });
+    // The retired legacy Knowledge route (D3-3b), which answers every name and caller with one 404 before authentication.
     const legacy = async (token: string, operation: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/knowledge`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ operation, input }),
     });
-    // A remaining legacy write that cannot take effect: `restore_project` authorizes `knowledge:write` first, then
-    // its update stops at a revision the project never reaches and rolls back inside its transaction.
-    const staleRestore = { projectId, expectedRevision: 1_000_000, idempotencyKey: "stale-restore" };
+    // The project lifecycle moved to the mounted project mutations (D3-3b), the key in the header as for content.
+    const mutation = async (token: string, name: string, input: Record<string, unknown>, key?: string) => fetch(`${descriptor.url}/api/operations/${name}`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(key !== undefined ? { "Idempotency-Key": key } : {}) }, body: JSON.stringify(input),
+    });
+    // A lifecycle write that cannot take effect: it stops at a revision the project never reaches.
+    const staleRestore = { projectId, expectedRevision: 1_000_000 };
     const created = await content(descriptor.installationToken, "create_task", { projectId, title: "Sandbox task", description: "From the integration test" }, "sandbox");
     expect(created.status).toBe(200);
     const task = (await created.json() as { value: { id: string; revision: number } }).value;
@@ -142,27 +147,35 @@ describe("worktree-control sandbox", () => {
       expect(refused.status, name).toBe(401);
       expect(await refused.json(), name).toMatchObject({ error: { category: "unauthenticated", reason: "credential_not_accepted_here" } });
     }
-    // The older route refuses every retired name after authentication, the five attachment names included, for both
-    // tokens alike; a remaining one still serves the agent under its grant.
+    // The older route was retired with its last names (D3-3b): every name, the content, attachment and lifecycle ones
+    // included, is one 404 before authentication, for both tokens and an invalid one alike, and nothing reads the grant.
     const retiredLegacy: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
       ["task", { projectId, taskId: task.id }], ["create_task", { projectId, title: "Retired", description: "Refused", idempotencyKey: "retired" }], ["project", { projectId }], ["projects", {}],
       ["attachment_policy", { projectId }], ["attachments", target], ["attachment", { projectId, attachmentId: attachment.id }],
       ["check_attachment_batch", { ...target, files: [{ filename: "proof.txt", size: bytes.length, sha256 }] }],
       ["create_attachment", { ...upload, filename: "retired.txt", idempotencyKey: "retired-attachment" }],
+      ["archive_project", { ...staleRestore, idempotencyKey: "retired-archive" }], ["restore_project", { ...staleRestore, idempotencyKey: "retired-restore" }],
+      ["link_runtime", { projectId, runtimeProjectId: "retired", idempotencyKey: "retired-link" }],
     ];
-    for (const token of [descriptor.agent.token, descriptor.installationToken]) {
+    for (const token of [descriptor.agent.token, descriptor.installationToken, "wrong"]) {
       for (const [operation, input] of retiredLegacy) {
         const response = await legacy(token, operation, input);
-        expect(response.status, operation).toBe(400);
-        expect(await response.json(), operation).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
+        expect(response.status, operation).toBe(404);
+        expect(await response.json(), operation).toEqual({ code: "not_found" });
       }
     }
-    // Past the agent's grant check, the stale revision is the only refusal; a repeat shows the project kept its revision.
-    const restore = await legacy(descriptor.agent.token, "restore_project", staleRestore);
+    // The replacement serves the installation only: past authorization the stale revision is its one refusal, and a
+    // repeat finds the project at the same revision. The agent's token is refused as a credential whatever its grant.
+    const restore = await mutation(descriptor.installationToken, "project.restore", staleRestore, "stale-restore");
     expect(restore.status).toBe(409);
-    const conflict = await restore.json() as { code: string; currentRevision: number };
-    expect(conflict).toMatchObject({ code: "revision_conflict", currentRevision: expect.any(Number) });
-    expect(await (await legacy(descriptor.agent.token, "restore_project", staleRestore)).json()).toEqual(conflict);
+    const conflict = await restore.json() as { error: { category: string; reason: string } };
+    expect(conflict).toMatchObject({ error: { category: "conflict", reason: "revision_conflict" } });
+    expect(await (await mutation(descriptor.installationToken, "project.restore", staleRestore, "stale-restore-again")).json()).toEqual(conflict);
+    for (const [name, input, key] of [["project.restore", staleRestore, "agent-restore"], ["project.archive", staleRestore, "agent-archive"], ["project.create", { name: "Escalation" }, undefined]] as const) {
+      const refused = await mutation(descriptor.agent.token, name, input, key);
+      expect(refused.status, name).toBe(401);
+      expect(await refused.json(), name).toMatchObject({ error: { category: "unauthenticated", reason: "credential_not_accepted_here" } });
+    }
     // None of the refused requests wrote: the project holds the one task and the one attachment the replay did not repeat.
     const tasks = await content(descriptor.installationToken, "tasks", { projectId });
     expect((await tasks.json() as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual([task.id]);
@@ -178,11 +191,11 @@ describe("worktree-control sandbox", () => {
     const administer = async (token: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(input),
     });
-    expect(await administer(descriptor.agent.token, { action: "create-knowledge-project", name: "Escalation" })).toHaveProperty("status", 403);
-    // The sandbox's private agent and token steps are not reachable over the network: every retired
-    // action, the token and runtime credential ones of D3-1c included, is unknown after authentication,
-    // to the agent and to the installation alike, and nothing reaches it without a valid credential.
+    // The sandbox's private agent and token steps are not reachable over the network: the administration route
+    // left with its last action, create-knowledge-project (D3-3b), so every action is one 404 before authentication,
+    // to the agent, the installation and an invalid credential alike.
     const retired: Record<string, unknown>[] = [
+      { action: "create-knowledge-project", name: "Escalation" },
       { action: "create-agent" },
       { action: "issue-agent-token", principalId: descriptor.agent.principalId, label: "self" },
       { action: "revoke-token", credentialId: "00000000-0000-4000-8000-000000000001" },
@@ -190,12 +203,13 @@ describe("worktree-control sandbox", () => {
       { action: "rotate-runtime-credential", credentialId: "00000000-0000-4000-8000-000000000001" },
     ];
     for (const body of retired) {
-      for (const token of [descriptor.agent.token, descriptor.installationToken]) {
+      for (const token of [descriptor.agent.token, descriptor.installationToken, "wrong"]) {
         const response = await administer(token, body);
-        expect(response.status, `${String(body.action)} after authentication`).toBe(400);
-        expect(await response.text(), String(body.action)).not.toMatch(/wts_|wsi_/);
+        expect(response.status, String(body.action)).toBe(404);
+        const text = await response.text();
+        expect(JSON.parse(text), String(body.action)).toEqual({ code: "not_found" });
+        expect(text, String(body.action)).not.toMatch(/wts_|wsi_/);
       }
-      expect((await administer("wrong", body)).status, `${String(body.action)} without a valid credential`).toBe(401);
     }
 
     // Content tools are served at /mcp/operations; the descriptor's mcpUrl still names the older listener.
@@ -203,6 +217,15 @@ describe("worktree-control sandbox", () => {
     const client = new Client({ name: "sandbox-integration", version: "1.0.0" });
     await client.connect(new StreamableHTTPClientTransport(operationsUrl, { requestInit: { headers: { Authorization: `Bearer ${descriptor.installationToken}` } } }));
     try {
+      // The lifecycle tool of the operations catalogue answers the same stale revision; its key is its own argument.
+      // A mutation refusal is a JSON-RPC error (-32000, the reason as message, data = the public error), not an isError
+      // result: the SDK client rejects with an McpError (SDK 1.30.0) whose data is the HTTP refusal's error. A result
+      // instead of the rejection leaves `lifecycle` undefined and fails the first assertion.
+      const lifecycle = await client.callTool({ name: "project_restore", arguments: { ...staleRestore, idempotencyKey: "mcp-stale-restore" } })
+        .then(() => undefined, (error: unknown) => error);
+      expect(lifecycle).toBeInstanceOf(McpError);
+      expect(lifecycle).toMatchObject({ code: -32000, message: "MCP error -32000: revision_conflict" });
+      expect({ error: (lifecycle as McpError).data }).toEqual(conflict);
       const result = await client.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } });
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ id: task.id, title: "Sandbox task" });
@@ -215,13 +238,13 @@ describe("worktree-control sandbox", () => {
     } finally {
       await client.close();
     }
-    // The agent keeps the older listener for the remaining operations only, and cannot open the operations one.
+    // The agent still opens the older listener, which lists no Knowledge tool any more: the lifecycle writes left it
+    // with D3-3b, after the content and attachment tools. It cannot open the operations listener.
     const scoped = new Client({ name: "sandbox-integration-agent", version: "1.0.0" });
     await scoped.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));
     try {
       const names = (await scoped.listTools()).tools.map(tool => tool.name);
-      expect(names).toContain("knowledge_restore_project");
-      expect(names.filter(name => name.includes("attachment"))).toEqual([]);
+      expect(names.filter(name => name.startsWith("knowledge_"))).toEqual([]);
       const moved: Array<[string, Record<string, unknown>]> = [
         ["knowledge_task", { projectId, taskId: task.id }],
         ["knowledge_attachment_policy", { projectId }],
@@ -229,14 +252,14 @@ describe("worktree-control sandbox", () => {
         ["knowledge_attachment", { projectId, attachmentId: attachment.id }],
         ["knowledge_check_attachment_batch", { ...target, files: [{ filename: "proof.txt", size: bytes.length, sha256 }] }],
         ["knowledge_create_attachment", { ...upload, filename: "legacy-mcp.txt", idempotencyKey: "legacy-mcp" }],
+        ["knowledge_archive_project", { ...staleRestore, idempotencyKey: "legacy-mcp-archive" }],
+        ["knowledge_restore_project", { ...staleRestore, idempotencyKey: "legacy-mcp-restore" }],
+        ["knowledge_link_runtime", { projectId, runtimeProjectId: "retired", idempotencyKey: "legacy-mcp-link" }],
       ];
       for (const [name, args] of moved) {
         expect(await scoped.callTool({ name, arguments: args }), name)
           .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
       }
-      const remaining = await scoped.callTool({ name: "knowledge_restore_project", arguments: staleRestore });
-      expect(remaining.isError).toBe(true);
-      expect(JSON.parse((remaining.content as unknown as Array<{ text: string }>)[0]!.text)).toEqual(conflict);
     } finally {
       await scoped.close();
     }
@@ -256,11 +279,12 @@ describe("worktree-control sandbox", () => {
     const [first, second] = [await startSandbox(), await startSandbox()];
     expect(first.descriptor.url).not.toBe(second.descriptor.url);
     expect(first.descriptor.project.id).not.toBe(second.descriptor.project.id);
-    const crossed = await fetch(`${second.descriptor.url}/api/knowledge`, {
-      method: "POST", headers: { Authorization: `Bearer ${first.descriptor.agent.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ operation: "restore_project", input: { projectId: second.descriptor.project.id, expectedRevision: 1_000_000, idempotencyKey: "crossed" } }),
-    });
-    expect(crossed.status).toBe(401);
+    // Another sandbox's agent token is no credential here: the legacy listener refuses it before any session (the
+    // retired Knowledge route would answer its 404 to any caller).
+    const crossedAgent = new Client({ name: "sandbox-crossed-agent", version: "1.0.0" });
+    await expect(crossedAgent.connect(new StreamableHTTPClientTransport(new URL(second.descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${first.descriptor.agent.token}` } } })))
+      .rejects.toMatchObject({ code: 401 });
+    await crossedAgent.close();
     const crossedInstallation = await fetch(`${second.descriptor.url}/api/operations/knowledge.tasks`, {
       method: "POST", headers: { Authorization: `Bearer ${first.descriptor.installationToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ projectId: second.descriptor.project.id }),

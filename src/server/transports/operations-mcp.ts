@@ -4,7 +4,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { CallToolRequestSchema, CancelledNotificationSchema, InitializeRequestSchema, JSONRPCNotificationSchema, JSONRPCRequestSchema, JSONRPCResultResponseSchema,
   ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, PingRequestSchema,
   ReadResourceRequestSchema, type ListResourcesResult, type ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
-import { canonicalJson, OperationError, publicError } from "../modules/operations";
+import { canonicalJson, MAX_PROJECT_REGISTRATIONS, OperationError, publicError } from "../modules/operations";
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
@@ -16,6 +16,7 @@ import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
 import { parseOperationsPath } from "./operations-path";
+import { PROJECT_MUTATION_MCP_TOOLS } from "./project-mcp-tools";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
   type ProjectResourceTarget } from "./operations-mcp-resources";
 
@@ -69,11 +70,11 @@ const PASSWORD_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1, m
 const PROVIDER_TEXT_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1 });
 const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an error or a retained record. The answer, and a replay under the same idempotencyKey while it is retained, is the receipt { accountId, revision } alone; revision names this change in the audit history. Without a configured provider a valid call answers unavailable/provider_unavailable. ${ACCOUNTS_NOTE}`;
 /**
- * One tool descriptor of the operations catalogue. `KNOWLEDGE_CONTENT_MCP_TOOLS`
- * and `KNOWLEDGE_ATTACHMENT_MCP_TOOLS` entries are used as built: those
- * modules already advertise the reserved `idempotencyKey` on each write only,
- * mark `knowledge_approve_memory` alone as `fullAuthorityOnly` and deeply
- * freeze every descriptor.
+ * One tool descriptor of the operations catalogue. `KNOWLEDGE_CONTENT_MCP_TOOLS`,
+ * `KNOWLEDGE_ATTACHMENT_MCP_TOOLS` and `PROJECT_MUTATION_MCP_TOOLS` entries are
+ * used as built: those modules already advertise the reserved `idempotencyKey`
+ * on each write only, mark `knowledge_approve_memory` alone as
+ * `fullAuthorityOnly` and deeply freeze every descriptor.
  */
 export type OperationsMcpToolDescriptor = {
   readonly name: string; readonly operation: string; readonly description: string;
@@ -94,10 +95,19 @@ const KNOWLEDGE_CONTENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDG
  * `M†`: every caller sees them, and the runner decides each call's authority.
  */
 const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDGE_ATTACHMENT_MCP_TOOLS;
+/**
+ * The six project and registration mutations (D3-3b) as catalogue entries,
+ * none of them `M†`: every caller sees them, and the runner decides each
+ * call's authority. All six are writes with the reserved key.
+ */
+const PROJECT_MUTATION_TOOLS: readonly OperationsMcpToolDescriptor[] = PROJECT_MUTATION_MCP_TOOLS;
+/** A registration ID, as the contract's ID grammar: an exclusive keyset anchor of `project_status`. */
+const REGISTRATION_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
 
 /**
  * Explicit descriptors of this module, sorted by operation ID; with the
- * Knowledge content and attachment tools they form `OPERATIONS_MCP_TOOLS`, which conformance
+ * Knowledge content and attachment tools and the project mutation tools they
+ * form `OPERATIONS_MCP_TOOLS`, which conformance
  * checks against registry.idsOn("mcp"). The schema only advertises the input;
  * the registered operation's parse is the one validation on every transport.
  *
@@ -205,9 +215,12 @@ const LOCAL_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: "project_status", operation: "project.status",
-    description: "Read one project's status: Knowledge revision, writability and each registration's placement and claim. compact omits the detail.",
+    description: `Read one project's status: Knowledge revision, writability and each registration's placement, claim and mappingVersion, at most ${MAX_PROJECT_REGISTRATIONS} registrations in registration ID order. compact omits the detail. When registrationsTruncated is true, ask again with the last registration's ID as afterRegistrationId: the page starts strictly after that ID, which need not exist any more; absent or null starts at the first.`,
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId"]),
-      properties: Object.freeze({ projectId: PROJECT_ID_SCHEMA, compact: Object.freeze({ type: "boolean" as const }) }) }),
+      properties: Object.freeze({
+        projectId: PROJECT_ID_SCHEMA, compact: Object.freeze({ type: "boolean" as const }),
+        afterRegistrationId: Object.freeze({ anyOf: Object.freeze([REGISTRATION_ID_SCHEMA, Object.freeze({ type: "null" as const })]) }),
+      }) }),
   }),
   Object.freeze({
     name: "project_worktrees", operation: "project.worktrees",
@@ -243,9 +256,9 @@ const LOCAL_TOOLS = Object.freeze([
     inputSchema: Object.freeze({ type: "object" as const, properties: Object.freeze({}), additionalProperties: false }),
   }),
 ]);
-/** The local descriptors and the Knowledge content and attachment tools, in one order by operation ID (UTF-16 code units). */
+/** The local descriptors, the Knowledge content and attachment tools and the project mutation tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {

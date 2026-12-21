@@ -638,9 +638,13 @@ async function trial() {
     // /api/knowledge route no longer serves `projects` or any content read.
     try { const ready = await api('/api/operations/project.list', {}); return ready.status === 200 && Array.isArray(ready.value?.items); } catch { return false; }
   }, 30_000, 'The synthetic controller did not become ready.');
-  const created = await api('/api/identity/admin', { action: 'create-knowledge-project', name: 'Coordination proxy fixture' });
-  const projectId = created.value?.project?.id;
-  check(created.status === 200 && typeof projectId === 'string', 'The synthetic Knowledge project was not created.');
+  // D3-3b: the synthetic Knowledge project comes from the shared `project.create` without a registration, unbound and
+  // as the installation (projects:create), like the readiness probe; /api/identity/admin is retired. It is created
+  // before the coordination and memory baselines, so the trial's counts never see it.
+  const created = await api('/api/operations/project.create', { name: 'Coordination proxy fixture' });
+  const projectId = created.value?.project?.projectId;
+  check(created.status === 200 && typeof projectId === 'string' && created.value.project.status === 'active' && created.value.registration === null,
+    'The synthetic Knowledge project was not created.');
   const titles = async () => {
     // D3-2b: the effect count reads the shared `knowledge.threads` operation, unbound and as the installation, so it
     // opens no coordination session and moves no limiter or attempt counter. One page holds every thread the trial

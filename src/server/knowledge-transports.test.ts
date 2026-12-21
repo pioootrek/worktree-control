@@ -12,7 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { scopedAgent, tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
-import { DEFAULT_ATTACHMENT_LIMITS, KnowledgeService } from "./modules/knowledge";
+import { DEFAULT_ATTACHMENT_LIMITS } from "./modules/knowledge";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
@@ -23,45 +23,43 @@ import { DirectoryBrowser } from "./directory-browser";
 import { listenAdminSocket } from "./admin-socket";
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
 import { initializeOperationRetention } from "./bootstrap/operation-retention";
-import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
+import { buildOperationsRuntime, type ConfiguredProjectMutationOptions } from "./bootstrap/operations-runtime";
 import { acquireControllerLock } from "./controller-lock";
 import { createOperationsHttp } from "./transports/operations-http";
 import { createOperationsMcp } from "./transports/operations-mcp";
-import { runIdentityCommand } from "../cli/identity-management";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
 import { runKnowledgeOperationCommand } from "../cli/knowledge-operations";
+import { runProjectsMutationCommand } from "../cli/project-mutations";
 import { writeServiceAccess } from "../cli/service-access";
 import { resolveAppPaths, type AppPaths } from "./paths";
 import type { KnowledgePermission } from "./modules/identity";
 import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
-import { knowledgeSchemas, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
+import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 
 /**
- * Real Knowledge transports after D3-2c.
+ * Real Knowledge transports after D3-3b.
  *
- * The legacy `/api/knowledge` route, the legacy `/mcp` tools and the legacy
- * `knowledge` CLI serve only `archive_project`, `restore_project` and
- * `link_runtime` until D3-3, under token-mode installation and scoped agent
- * credentials. A deliberately stale `expectedRevision` is their
- * non-mutating probe: a caller who is authorized reaches the revision check
- * (`revision_conflict`, nothing written), any other is refused before it.
- * The 34 retired names, the five attachment names included, are one
- * authenticated refusal with no effect.
+ * The legacy `/api/knowledge` route, the legacy `/mcp` Knowledge tools and
+ * the legacy `knowledge` CLI names are retired with their last operations,
+ * `archive_project`, `restore_project` and `link_runtime`: every one of the
+ * 37 names is a terminal refusal with no authentication, authorization or
+ * effect, under token-mode installation and scoped agent credentials alike.
+ * The stored legacy grants and roles remain for the SSE Knowledge filter.
  *
- * The attachment flows these legacy suites used to carry run on the mounted
- * operations: the real composition (`buildOperationsRuntime`) with
- * configured attachment storage over a real SQLite store under strict
+ * The flows these legacy suites used to carry run on the mounted operations:
+ * the real composition (`buildOperationsRuntime`) with configured attachment
+ * storage and project mutations over a real SQLite store under strict
  * admission and retention, served by the real operations HTTP adapter (API),
  * the real operations MCP adapter and the real admin socket that the
- * operator CLI (`knowledge <name>`) reaches while the controller lock is
- * held. Agents hold account tokens and project grants (better-auth); token
- * mode accepts the installation token alone. This file reaches the
- * operations module only through the composition's values, never by import.
- * Body ceilings, the shared large-request budget and the built CLI have
- * their own suites.
+ * operator CLI (`knowledge <name>`, `projects <write>`) reaches while the
+ * controller lock is held. Agents hold account tokens and project grants
+ * (better-auth); token mode accepts the installation token alone. This file
+ * reaches the operations module only through the composition's values,
+ * never by import. Body ceilings, the shared large-request budget, the
+ * registration writes and the built CLI have their own suites.
  */
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -87,13 +85,12 @@ async function setup(clock?: () => string) {
   }
   const events = new EventStream();
   cleanups.push(() => events.close());
-  // D3-2c: no attachment service; the legacy route serves the three project lifecycle writes only.
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
   /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
   const seed = new LegacyKnowledgeContentService(store, identity, undefined, undefined, events.publishKnowledge);
   const git = { list: vi.fn(() => { throw new Error("Knowledge must not scan Git"); }) };
   const processes = new ProcessManager();
-  const service = new ControlService(store, git as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, knowledge);
+  // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
+  const service = new ControlService(store, git as never, processes);
   const web = createControllerServer({ service, identity, authentication, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy" });
   for (const controller of [web, mcp]) {
@@ -108,29 +105,21 @@ async function setup(clock?: () => string) {
     await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     clients.push(client); cleanups.push(() => client.close());
   }
-  const http = (operation: string, input: unknown, token = installationToken, origin?: string) => fetch(`${base}/api/knowledge`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) }, body: JSON.stringify({ operation, input }) });
-  const call = async (index: number, operation: string, input: Record<string, unknown>) => {
-    const result = await clients[index].callTool({ name: `knowledge_${operation}`, arguments: input });
-    const text = (result.content as Array<{ text: string }>)[0].text;
-    return { result, value: JSON.parse(text) };
-  };
+  /** The retired envelope (D3-3b), as its clients sent it; `token` null sends no credential. */
+  const http = (operation: string, input: unknown, token: string | null = installationToken, origin?: string) => fetch(`${base}/api/knowledge`, {
+    method: "POST", headers: { ...(token === null ? {} : { Authorization: `Bearer ${token}` }), "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify({ operation, input }),
+  });
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
   // Historical agent tokens by the installation actor, on the setup clock (D3-1c removed the identity service's writers).
   const tokens = accounts.agentTokens;
-  /**
-   * The non-mutating probe of the remaining writes: the current revision plus
-   * seven under a fresh key. An authorized caller gets `revision_conflict`
-   * and the store rolls back; every other caller is refused first.
-   */
-  let probes = 0;
-  const stale = (projectId = project.id) => ({ projectId, expectedRevision: store.getKnowledgeProject(projectId)!.revision + 7, idempotencyKey: `stale-${++probes}` });
-  return { store, identity, knowledge, seed, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, call, paths, git, service, events, stale, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
+  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
 }
 
 /**
  * Test-only writers for the legacy Knowledge grant and role rows that the
- * legacy Knowledge router still reads until D3-3. Their administration was
+ * SSE Knowledge filter still reads. Their administration was
  * removed (D3-1b: `role.grant` replaced it), so these write through the
  * store's own writers, never raw SQL, with the removed writers' revision and
  * active-row preconditions. They prove nothing about how a grant is issued.
@@ -173,23 +162,32 @@ function seedTask(f: Fixture, title: string) {
   return f.seed.createTask(f.project.id, { title, description: title }, { idempotencyKey: `seed-${title}` }, f.installation).value;
 }
 
-/** The five attachment names D3-2c retires from the legacy routes (dispositions rows 7.33 to 7.37), declared here by hand. */
+/** The five attachment names D3-2c retired from the legacy routes (dispositions rows 7.33 to 7.37), declared here by hand. */
 const RETIRED_ATTACHMENTS = ["attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"] as const;
-/** The three names the legacy routes still serve until D3-3 (rows 7.30 to 7.32), in registration order. */
-const REMAINING = ["archive_project", "restore_project", "link_runtime"] as const;
-/** Rows 7.1–7.29 and 7.33–7.37: 26 content operations, thread creation, the two project reads and the attachment family. */
-const RETIRED = ["create_thread", "project", "projects", ...knowledgeContentNames, ...RETIRED_ATTACHMENTS] as const;
+/**
+ * The three project lifecycle names retired with the legacy routes in D3-3b (rows 7.30 to 7.32), declared here by hand:
+ * the shared contract no longer names them. `project.archive`, `project.restore`, `registration.attach` and
+ * `registration.move` replace them.
+ */
+const RETIRED_LIFECYCLE = ["archive_project", "restore_project", "link_runtime"] as const;
+/** Rows 7.1–7.29: 26 content operations, thread creation and the two project reads (D3-2b). */
+const RETIRED_CONTENT = ["create_thread", "project", "projects", ...knowledgeContentNames] as const;
+const RETIRED = [...RETIRED_CONTENT, ...RETIRED_ATTACHMENTS, ...RETIRED_LIFECYCLE] as const;
+/** The CLI names the operations command removed with their replacement; the others run on the operations surface. */
+const REMOVED_CLI_NAMES: ReadonlySet<string> = new Set(["project", "projects", ...RETIRED_LIFECYCLE]);
 
-describe("real knowledge HTTP, MCP and CLI", () => {
-  it("serves exactly the three remaining operations and refuses every retired one, the attachment family included, after authentication with no effect", async () => {
+describe("retired legacy Knowledge HTTP, MCP and CLI (D3-3b)", () => {
+  it("refuses every one of the 37 legacy Knowledge names on the legacy route, the legacy /mcp listener and the local command, before authentication and with no effect", async () => {
     const f = await setup(), projectId = f.project.id;
     const thread = f.seed.createThread(projectId, { title: "Seed", body: "Seed" }, { idempotencyKey: "seed-thread" }, f.installation).value;
     const task = seedTask(f, "Retired");
-    expect(RETIRED).toHaveLength(34);
-    expect(new Set(RETIRED).size).toBe(34);
-    expect(Object.keys(legacyKnowledgeSchemas)).toEqual([...REMAINING]);
-    expect(new Set([...RETIRED, ...REMAINING])).toEqual(new Set(Object.keys(knowledgeSchemas)));
-    // Envelopes the full contract still accepts: the refusal below is the allowlist, not input validation.
+    expect(RETIRED).toHaveLength(37);
+    expect(new Set(RETIRED).size).toBe(37);
+    // The shared contract keeps the input contract the operations schemas extend; the lifecycle names left it.
+    expect(new Set(Object.keys(knowledgeSchemas))).toEqual(new Set([...RETIRED_CONTENT, ...RETIRED_ATTACHMENTS]));
+    for (const name of RETIRED_LIFECYCLE) expect(Object.prototype.hasOwnProperty.call(knowledgeSchemas, name), name).toBe(false);
+    const revision = f.store.getKnowledgeProject(projectId)!.revision;
+    // Envelopes their old handlers accepted: the refusal below is the route, not input validation.
     const valid: Partial<Record<string, Record<string, unknown>>> = {
       projects: {}, project: { projectId },
       create_thread: { projectId, title: "New", body: "Body", idempotencyKey: "retired-thread" },
@@ -204,8 +202,13 @@ describe("real knowledge HTTP, MCP and CLI", () => {
       check_attachment_batch: { projectId, recordKind: "task", recordId: task.id, files: [{ filename: "proof.txt", size: 5, sha256: "a".repeat(64) }] },
       attachment: { projectId, attachmentId: "retired-attachment" },
       create_attachment: { projectId, recordKind: "task", recordId: task.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: Buffer.from("proof").toString("base64"), idempotencyKey: "retired-upload" },
+      archive_project: { projectId, expectedRevision: revision, idempotencyKey: "retired-archive" },
+      restore_project: { projectId, expectedRevision: revision, idempotencyKey: "retired-restore" },
+      link_runtime: { projectId, expectedRevision: revision, runtimeProjectId: null, idempotencyKey: "retired-link" },
     };
-    for (const [name, input] of Object.entries(valid)) expect(knowledgeSchemas[name as KnowledgeOperation].safeParse(input).success, name).toBe(true);
+    for (const [name, input] of Object.entries(valid)) {
+      if (Object.prototype.hasOwnProperty.call(knowledgeSchemas, name)) expect(knowledgeSchemas[name as KnowledgeOperation].safeParse(input).success, name).toBe(true);
+    }
     const snapshot = () => {
       const db = ownedFixtureDatabase(f.store);
       try {
@@ -215,107 +218,53 @@ describe("real knowledge HTTP, MCP and CLI", () => {
           attachments: db.prepare("SELECT count(*) AS count FROM knowledge_attachments").get(),
           tasks: f.store.listTasks(projectId, 100, 0, {}).items, threads: f.store.listThreads(projectId, 100, 0, {}).items,
           replies: f.store.listReplies(projectId, thread.id, 100, 0).items, project: f.store.getKnowledgeProject(projectId),
+          projects: f.store.listKnowledgeProjects(null, 100, 0).items,
         };
       } finally { db.close(); }
     };
     const before = snapshot();
     expect(before.attachments).toEqual({ count: 0 });
     const authorize = vi.spyOn(f.identity, "authorizeKnowledge");
-    const anonymous = (name: string, input: unknown) => fetch(`${f.base}/api/knowledge`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operation: name, input }) });
+    const fetches = vi.spyOn(globalThis, "fetch");
     for (const name of RETIRED) {
       const input = valid[name] ?? { projectId };
-      // Authenticated as the installation or a scoped agent: one fixed refusal, no dispatch.
-      for (const token of [f.installationToken, f.agentTokens[0]]) {
-        const response = await f.http(name, input, token);
-        expect(response.status, name).toBe(400);
-        expect(await response.json(), name).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
+      // The installation, a scoped agent, an invalid secret, no credential and a foreign origin: one terminal 404.
+      for (const [token, origin] of [[f.installationToken], [f.agentTokens[0]], ["legacy"], [null], [f.agentTokens[0], "https://foreign.test"]] as Array<[string | null, string?]>) {
+        const response = await f.http(name, input, token, origin);
+        expect(response.status, name).toBe(404);
+        expect(await response.json(), name).toEqual({ code: "not_found" });
       }
-      // The boundary refusals keep their order: origin, then authentication, before the allowlist.
-      expect((await f.http(name, input, "legacy")).status, name).toBe(401);
-      expect((await anonymous(name, input)).status, name).toBe(401);
-      expect((await f.http(name, input, f.agentTokens[0], "https://foreign.test")).status, name).toBe(403);
-      expect(await f.clients[0].callTool({ name: `knowledge_${name}`, arguments: input }), name)
-        .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool knowledge_${name} not found` }] });
+      // No /mcp session lists a Knowledge tool, so the tool methods themselves are unknown there.
+      for (const client of f.clients) await expect(client.callTool({ name: `knowledge_${name}`, arguments: input }), name).rejects.toMatchObject({ code: -32601 });
+      // The local command names the replacement before any credential, file, lock or request.
+      const fetchesBefore = fetches.mock.calls.length;
+      await expect(runKnowledgeCommand([name, "--json", JSON.stringify(input)], f.paths, { write: () => undefined }), name)
+        .rejects.toThrow(REMOVED_CLI_NAMES.has(name) ? `knowledge ${name} was removed. Use: projects ` : `knowledge ${name} runs on the operations surface`);
+      expect(fetches.mock.calls.length, name).toBe(fetchesBefore);
     }
-    // The legacy CLI refuses the attachment names before any request: they run on the operations surface (D3-2c).
-    for (const name of RETIRED_ATTACHMENTS) {
-      await expect(runKnowledgeCommand([name, "--json", JSON.stringify(valid[name])], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => undefined }), name)
-        .rejects.toThrow(`knowledge ${name} runs on the operations surface`);
+    // The identity administration route left with its last action, create-knowledge-project (D3-3b), after the role
+    // administration (D3-1b): one terminal 404 for the agent and the installation alike.
+    const principalId = f.agents[0];
+    const role = { action: "set-knowledge-role", principalId, projectId, role: "reader", expectedRevision: 0 };
+    for (const token of [f.agentTokens[0], f.installationToken]) {
+      for (const body of [role, { ...role, permissions: ["knowledge:approve"] }, { action: "revoke-knowledge-role", principalId, projectId, expectedRevision: 1 },
+        { action: "list-knowledge-roles", principalId }, { action: "create-knowledge-project", name: "Escalation" }]) {
+        const response = await fetch(`${f.base}/api/identity/admin`, {
+          method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        expect(response.status, body.action).toBe(404);
+        expect(await response.json(), body.action).toEqual({ code: "not_found" });
+      }
     }
+    fetches.mockRestore();
     expect(authorize).not.toHaveBeenCalled();
-    expect(snapshot()).toEqual(before);
-    for (const client of f.clients) {
-      const names = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("knowledge_"));
-      expect(names).toEqual(REMAINING.map(name => `knowledge_${name}`));
-    }
-    // Positive control for the same spy: a remaining write is dispatched and authorized on both transports. The stale
-    // revision stops it at the revision check, so nothing is written.
-    const revision = before.project!.revision;
-    const viaHttp = await f.http("archive_project", f.stale(), f.agentTokens[0]);
-    expect(viaHttp.status).toBe(409);
-    expect(await viaHttp.json()).toMatchObject({ code: "revision_conflict", currentRevision: revision });
-    expect((await f.call(1, "restore_project", f.stale())).value).toMatchObject({ code: "revision_conflict", currentRevision: revision });
-    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ principalId: f.agents[0] }), projectId, "knowledge:write", { allowArchived: true });
-    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ principalId: f.agents[1] }), projectId, "knowledge:write", { allowArchived: true });
     authorize.mockRestore();
+    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
     expect(snapshot()).toEqual(before);
     expect(f.store.listProjects()).toEqual([]);
     expect(f.git.list).not.toHaveBeenCalled();
-    expect((await f.clients[0].listTools()).tools.some(tool => tool.name === "claim_project")).toBe(false);
-  });
-
-  it("applies stored legacy roles and grants to the remaining writes and their retries across HTTP, MCP and online CLI", async () => {
-    const f = await setup(), projectId = f.project.id, principalId = f.agents[0];
-    const cli = { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => undefined };
-    const viaCli = (operation: string, input: unknown) => runKnowledgeCommand([operation, "--json", JSON.stringify(input)], f.paths, cli);
-    // The grant carries knowledge:write: authorized on every transport, stopped at the stale revision.
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0])).status).toBe(409);
-    expect((await f.call(0, "restore_project", f.stale())).value.code).toBe("revision_conflict");
-    await expect(viaCli("archive_project", f.stale())).rejects.toThrow("revision_conflict");
-    // Two real writes to retry later: an archive on HTTP and the restore on MCP.
-    const revision = f.store.getKnowledgeProject(projectId)!.revision;
-    const archive = { projectId, expectedRevision: revision, idempotencyKey: "role-archive" };
-    const restore = { projectId, expectedRevision: revision + 1, idempotencyKey: "role-restore" };
-    expect((await f.http("archive_project", archive, f.agentTokens[0])).status).toBe(200);
-    expect((await f.call(0, "restore_project", restore)).value).toMatchObject({ replayed: false, value: { status: "active", revision: revision + 2 } });
-    expect((await f.call(0, "archive_project", archive)).value).toMatchObject({ replayed: true });
-    const admin = (body: unknown, token = f.installationToken) => fetch(`${f.base}/api/identity/admin`, {
-      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
-    });
-    const role = { action: "set-knowledge-role", principalId, projectId, role: "reader", expectedRevision: 0 };
-    // The legacy role administration was removed (D3-1b): unsupported for the agent and the installation alike, writing nothing.
-    for (const token of [f.agentTokens[0], f.installationToken]) {
-      for (const body of [role, { ...role, permissions: ["knowledge:approve"] }, { action: "revoke-knowledge-role", principalId, projectId, expectedRevision: 1 },
-        { action: "list-knowledge-roles", principalId }]) expect((await admin(body, token)).status, body.action).toBe(400);
-    }
-    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toBeNull();
-    // The stored role the legacy Knowledge router still reads, written by the test-only store writer.
-    f.legacy.role(principalId, projectId, "reader", 0);
-    expect(() => f.legacy.role(principalId, projectId, "reader", 0)).toThrow("Stale");
-    // The reader role drops knowledge:write: refused before the revision check, and an identical retry is refused, never replayed.
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0])).status).toBe(403);
-    expect((await f.call(0, "restore_project", f.stale())).value.code).toBe("knowledge_forbidden");
-    await expect(viaCli("archive_project", f.stale())).rejects.toThrow("knowledge_forbidden");
-    expect((await f.http("archive_project", archive, f.agentTokens[0])).status).toBe(403);
-    expect((await f.call(0, "restore_project", restore)).value.code).toBe("knowledge_forbidden");
-    await expect(viaCli("restore_project", restore)).rejects.toThrow("knowledge_forbidden");
-    // The removed CLI command is unknown before any request; the binding stays until the test writer revokes it.
-    await expect(runIdentityCommand(["revoke-knowledge-role", "--principal-id", principalId, "--project-id", projectId, "--expected-revision", "1"], f.paths,
-      { environment: { WORKTREE_CONTROL_TOKEN: f.installationToken }, write: () => {} })).rejects.toThrow("Available identity commands");
-    expect(f.store.getKnowledgeRoleBinding(principalId, projectId)).toMatchObject({ role: "reader", revision: 1, revokedAt: null });
-    // A revoked binding leaves no access on that project.
-    f.legacy.revokeRole(principalId, projectId, 1);
-    expect((await f.call(0, "restore_project", f.stale())).value.code).toBe("knowledge_forbidden");
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0])).status).toBe(403);
-    await expect(viaCli("archive_project", f.stale())).rejects.toThrow("knowledge_forbidden");
-    // A grant on the private project authorizes the same agent there, and only there.
-    expect((await f.call(0, "archive_project", f.stale(f.privateProject.id))).value.code).toBe("knowledge_forbidden");
-    f.legacy.grant(principalId, f.privateProject.id, ["knowledge:write"]);
-    expect((await f.call(0, "archive_project", f.stale(f.privateProject.id))).value).toMatchObject({ code: "revision_conflict" });
-    // Another caller's authority and existing MCP session are unaffected.
-    expect((await f.call(1, "restore_project", f.stale())).value.code).toBe("revision_conflict");
-    expect(f.store.getKnowledgeProject(projectId)).toMatchObject({ status: "active", revision: revision + 2 });
-    expect((await f.clients[0].listTools()).tools.some(t => t.name.includes("knowledge_role"))).toBe(false);
+    // The agents' sessions stay open and authenticated, with nothing registered for them on this listener.
+    for (const client of f.clients) await expect(client.listTools()).rejects.toMatchObject({ code: -32601 });
   });
 
   it.each(["grant", "role", "credential", "expiry"] as const)("filters SSE with current %s state without recording passive credential usage", async kind => {
@@ -359,58 +308,6 @@ describe("real knowledge HTTP, MCP and CLI", () => {
       expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(0);
     } finally { abort.abort(); await read; used.mockRestore(); }
   });
-
-  it("enforces project scope, current grants, conflicts, strict input and byte limits on the remaining operations", async () => {
-    const f = await setup(), projectId = f.project.id, task = seedTask(f, "Scope");
-    // Scope and boundary refusals, each before the revision check the stale probe would reach.
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0])).status).toBe(409);
-    expect((await f.http("archive_project", f.stale(f.privateProject.id), f.agentTokens[0])).status).toBe(403);
-    expect((await f.http("archive_project", f.stale(), "legacy")).status).toBe(401);
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0], "https://foreign.test")).status).toBe(403);
-    const revision = f.store.getKnowledgeProject(projectId)!.revision;
-    const archive = { projectId, expectedRevision: revision, idempotencyKey: "archive" };
-    const archived = await f.http("archive_project", archive, f.agentTokens[0]);
-    expect(archived.status).toBe(200);
-    expect(await archived.json()).toMatchObject({ replayed: false, value: { id: projectId, status: "archived", revision: revision + 1 } });
-    expect(await (await f.http("archive_project", archive, f.agentTokens[0])).json()).toMatchObject({ replayed: true });
-    expect((await f.call(0, "archive_project", archive)).value).toMatchObject({ replayed: true, value: { status: "archived", revision: revision + 1 } });
-    expect((await f.http("archive_project", { ...archive, expectedRevision: revision + 1 }, f.agentTokens[0])).status).toBe(409);
-    const stale = await f.call(1, "restore_project", { projectId, expectedRevision: revision, idempotencyKey: "stale" });
-    expect(stale.value).toMatchObject({ code: "revision_conflict", currentRevision: revision + 1 });
-    expect((await f.call(0, "restore_project", { projectId, expectedRevision: revision + 1, idempotencyKey: "restore" })).value.value).toMatchObject({ status: "active", revision: revision + 2 });
-    // Runtime linking stays the installation's alone; an agent with knowledge:write is refused before any lookup.
-    const link = { projectId, expectedRevision: revision + 2, runtimeProjectId: "missing-runtime", idempotencyKey: "link" };
-    expect((await f.call(0, "link_runtime", link)).value.code).toBe("knowledge_forbidden");
-    expect((await f.http("link_runtime", link)).status).toBe(404);
-    expect(f.store.getKnowledgeProject(projectId)!.revision).toBe(revision + 2);
-    expect((await f.http("archive_project", { projectId, idempotencyKey: "no-revision" })).status).toBe(400);
-    expect((await f.http("restore_project", { ...f.stale(), author: "human:owner" })).status).toBe(400);
-    expect((await f.http("restore_project", { ...f.stale(), projectId: "x".repeat(70_000) })).status).toBe(413);
-    // No attachment allowance is left on the legacy route: a former upload or manifest above its 64 KiB body is refused
-    // by size, before the name is read, for the installation and an agent alike.
-    const upload = { projectId, recordKind: "task", recordId: task.id, filename: "large.bin", mediaType: "application/octet-stream",
-      dataBase64: Buffer.alloc(96 * 1024, 7).toString("base64"), idempotencyKey: "large" };
-    const manifest = { projectId, recordKind: "task", recordId: task.id,
-      files: Array.from({ length: 1000 }, (_, index) => ({ filename: `proof-${index}.txt`, size: 1, sha256: "a".repeat(64) })) };
-    for (const [name, input] of [["create_attachment", upload], ["check_attachment_batch", manifest]] as const) {
-      expect(Buffer.byteLength(JSON.stringify({ operation: name, input }))).toBeGreaterThan(65_536);
-      for (const token of [f.installationToken, f.agentTokens[0]]) {
-        const response = await f.http(name, input, token);
-        expect(response.status, name).toBe(413);
-        expect(await response.json(), name).toMatchObject({ code: "limit_exceeded" });
-      }
-    }
-    const database = ownedFixtureDatabase(f.store);
-    expect(database.prepare("SELECT count(*) AS count FROM knowledge_attachments").get()).toEqual({ count: 0 });
-    // A revoked grant refuses the cached retry and every new write, on every transport.
-    f.legacy.revokeGrant(f.agents[0], projectId);
-    const replay = await f.call(0, "archive_project", archive);
-    expect(replay.result.isError).toBe(true); expect(replay.value.code).toBe("knowledge_forbidden");
-    expect((await f.call(0, "restore_project", f.stale())).value.code).toBe("knowledge_forbidden");
-    expect((await f.http("archive_project", f.stale(), f.agentTokens[0])).status).toBe(403);
-    await expect(runKnowledgeCommand(["archive_project", "--json", JSON.stringify(f.stale())], f.paths, { environment: { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentTokens[0] }, write: () => undefined })).rejects.toThrow("knowledge_forbidden");
-    expect(f.store.getKnowledgeProject(projectId)!.revision).toBe(revision + 2);
-  });
 });
 
 // The mounted attachment operations (D3-2c) -----------------------------------
@@ -448,7 +345,9 @@ function written(released: Answer): Row {
  * The real composition with attachment storage in its own temporary data,
  * state, key and object paths, two Knowledge projects (P and Q) and nothing
  * else, mounted on the operations API, the operations MCP listener and the
- * admin socket behind the held controller lock.
+ * admin socket behind the held controller lock. The project mutations are
+ * configured with ports that fail any test which reaches Git, the launch
+ * resolver or a registration hold: no registration exists here.
  */
 async function operationsWorld(mode: "token" | "better-auth" = "better-auth", limits: KnowledgeAttachmentLimits = DEFAULT_ATTACHMENT_LIMITS) {
   const root = mkdtempSync(join(tmpdir(), "knowledge-attachment-transports-"));
@@ -489,6 +388,18 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
   const revoke = (account: string) => admitted(() => { database.prepare("DELETE FROM account_grants WHERE account_id=?").run(account); });
 
   const published: string[] = [];
+  const projectChanges: Array<[projectId: string | null, registrationId: string | null, operation: string]> = [];
+  const untouched = (port: string) => vi.fn(() => { throw new Error(`${port} must not be reached without a registration`); });
+  const mutationPorts = { canonicalRepositoryPath: untouched("git"), list: untouched("git"), resolve: untouched("commands"),
+    acquireRegistration: untouched("acquireRegistration"), registrationSettled: untouched("registrationSettled"), registrationDetached: untouched("registrationDetached") };
+  const projectMutations: ConfiguredProjectMutationOptions = {
+    git: { canonicalRepositoryPath: mutationPorts.canonicalRepositoryPath, list: mutationPorts.list } as unknown as ConfiguredProjectMutationOptions["git"],
+    commands: { resolve: mutationPorts.resolve } as unknown as ConfiguredProjectMutationOptions["commands"],
+    acquireRegistration: mutationPorts.acquireRegistration as unknown as ConfiguredProjectMutationOptions["acquireRegistration"],
+    changed: (projectId, registrationId, operation) => { projectChanges.push([projectId, registrationId, operation]); },
+    registrationSettled: mutationPorts.registrationSettled as unknown as ConfiguredProjectMutationOptions["registrationSettled"],
+    registrationDetached: mutationPorts.registrationDetached,
+  };
   const composed = buildOperationsRuntime({
     store, activeMode: mode, now: () => NOW, logs,
     listeners: { api: () => true, mcp: () => true, worker: () => true, unix: () => true },
@@ -498,6 +409,7 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     provider: null, retention,
     knowledge: { changed: (projectId: string) => { published.push(projectId); } },
     attachments: { objectDirectory: objects, limits },
+    projectMutations,
   } as Parameters<typeof buildOperationsRuntime>[0]);
   if (!composed.supported) throw new Error(`expected ${mode} to be supported`);
 
@@ -529,18 +441,20 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     });
     request.on("error", reject); request.end(body);
   });
-  /** One operation on the API listener as the bearer `secret`; `key` is the Idempotency-Key header. */
-  const http = async (name: string, input: Row, secret: string, key?: string): Promise<Answer> => {
-    const reply = await send(ports.api, `/api/operations/knowledge.${name}`, JSON.stringify(input),
+  /** One operation, by full ID, on the API listener as the bearer `secret`; `key` is the Idempotency-Key header. */
+  const operation = async (id: string, input: Row, secret: string, key?: string): Promise<Answer> => {
+    const reply = await send(ports.api, `/api/operations/${id}`, JSON.stringify(input),
       { "Content-Type": "application/json", Authorization: `Bearer ${secret}`, ...(key === undefined ? {} : { "Idempotency-Key": key }) });
     if (reply.status === 200) return { ok: true, value: reply.body };
     expect((reply.body.error as Row | undefined)?.status).toBe(reply.status);
     return { ok: false, error: reply.body.error };
   };
+  /** One Knowledge operation on the API listener. */
+  const http = (name: string, input: Row, secret: string, key?: string) => operation(`knowledge.${name}`, input, secret, key);
   let rpcId = 0;
-  /** One `tools/call` of `knowledge_<name>`; `key` is the reserved idempotencyKey argument. */
-  const mcp = async (name: string, input: Row, secret: string, key?: string): Promise<Answer> => {
-    const message = { jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name: `knowledge_${name}`, arguments: key === undefined ? input : { ...input, idempotencyKey: key } } };
+  /** One `tools/call` of `tool`; `key` is the reserved idempotencyKey argument. */
+  const tool = async (name: string, input: Row, secret: string, key?: string): Promise<Answer> => {
+    const message = { jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: key === undefined ? input : { ...input, idempotencyKey: key } } };
     const reply = await send(ports.mcp, "/mcp/operations", JSON.stringify(message),
       { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${secret}` });
     if (reply.status !== 200) return { ok: false, error: reply.body.error };
@@ -549,13 +463,13 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     if (body.result?.isError) return { ok: false, error: body.result.structuredContent?.error };
     return { ok: true, value: body.result?.structuredContent };
   };
-  /** `knowledge <name> --json INPUT` as the operator: exactly one printed DTO or one refusal. */
-  const cli = async (name: string, input: Row, key?: string): Promise<Answer> => {
+  /** One `tools/call` of `knowledge_<name>`. */
+  const mcp = (name: string, input: Row, secret: string, key?: string) => tool(`knowledge_${name}`, input, secret, key);
+  /** One operator CLI command as the operator: exactly one printed DTO or one refusal. */
+  const command = async (name: string, run: (output: { write(line: string): void; reportError(line: string): void }) => Promise<void>): Promise<Answer> => {
     const lines: string[] = [], errors: string[] = [];
-    const args = [name, "--json", JSON.stringify(input), ...(key === undefined ? [] : ["--idempotency-key", key]),
-      "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
     let thrown: unknown;
-    try { await runKnowledgeOperationCommand(args, { write: line => { lines.push(line); }, reportError: line => { errors.push(line); } }); }
+    try { await run({ write: line => { lines.push(line); }, reportError: line => { errors.push(line); } }); }
     catch (error) { thrown = error; }
     if (thrown === undefined && errors.length === 0) {
       expect(lines, name).toHaveLength(1);
@@ -567,6 +481,12 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
     expect(refusals, name).toHaveLength(1);
     return { ok: false, error: refusals[0] };
   };
+  const pathOptions = () => ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
+  /** `knowledge <name> --json INPUT` as the operator. */
+  const cli = (name: string, input: Row, key?: string): Promise<Answer> => command(name, output => runKnowledgeOperationCommand(
+    [name, "--json", JSON.stringify(input), ...(key === undefined ? [] : ["--idempotency-key", key]), ...pathOptions()], output));
+  /** `projects <args>` as the operator, through the running controller's private socket. */
+  const projectsCli = (args: string[]): Promise<Answer> => command(`projects ${args[0]}`, output => runProjectsMutationCommand([...args, ...pathOptions()], output));
   /** The same request on API and MCP as `secret`, and on the CLI as the operator: one answer. */
   const everywhere = async (name: string, input: Row, secret: string): Promise<Answer> => {
     const viaHttp = await http(name, input, secret);
@@ -587,7 +507,11 @@ async function operationsWorld(mode: "token" | "better-auth" = "better-auth", li
   const legacyIdempotency = () => count("SELECT count(*) AS n FROM knowledge_idempotency");
   const records = () => admitted(() => (database.prepare("SELECT idempotency_key,principal,state FROM operation_idempotency ORDER BY idempotency_key").all() as Row[])
     .map(row => `${String(row.idempotency_key)} ${String(row.principal)} ${String(row.state)}`));
-  return { installationToken, published, agent, grant, revoke, http, mcp, cli, everywhere, client, task, attachmentRows, legacyIdempotency, records };
+  /** The project history rows of the lifecycle writes: who changed a project's status, and how they authenticated. */
+  const projectHistory = () => admitted(() => database.prepare(
+    "SELECT project_id, operation, principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'project' ORDER BY id").all() as Row[]);
+  return { installationToken, published, projectChanges, mutationPorts, agent, grant, revoke, operation, http, tool, mcp, cli, projectsCli, everywhere, client, task,
+    attachmentRows, legacyIdempotency, records, projectHistory };
 }
 
 /** A text upload to task `recordId` of project P, without the transport's key. */
@@ -780,5 +704,38 @@ describe("Knowledge attachment operations on HTTP, MCP and the operator CLI (D3-
     expect(await w.mcp("create_attachment", textUpload(T, "agent.txt", "agent"), bot, "t-3")).toMatchObject(unauthenticated);
     expect(await w.attachmentRows()).toBe(1);
     expect(await w.records()).toEqual(["t-1 installation completed"]);
+  });
+});
+
+describe("project lifecycle writes on the operations surface that replace the legacy Knowledge ones (D3-3b)", () => {
+  it("token mode: the installation token archives and restores on API and MCP and the operator on the CLI, each attributed in history; an agent token is no credential", async () => {
+    const w = await operationsWorld("token");
+    const bot = await w.agent("bot", [["operator", P]]);
+    const summary = (status: "active" | "archived", revision: number) => ({ project: { projectId: P, name: P, status, revision } });
+    // The installation archives on the API; the same key on MCP replays the retained answer with no second effect.
+    const archived = await w.operation("project.archive", { projectId: P, expectedRevision: 1 }, w.installationToken, "lifecycle-archive");
+    expect(value(archived)).toEqual(summary("archived", 2));
+    expect(await w.tool("project_archive", { projectId: P, expectedRevision: 1 }, w.installationToken, "lifecycle-archive")).toEqual(archived);
+    // It restores on MCP, and the operator archives again through the private socket of the running controller.
+    expect(value(await w.tool("project_restore", { projectId: P, expectedRevision: 2 }, w.installationToken, "lifecycle-restore"))).toEqual(summary("active", 3));
+    expect(value(await w.projectsCli(["archive", P, "--expected-revision", "3", "--idempotency-key", "lifecycle-operator"]))).toEqual(summary("archived", 4));
+    // A stale revision is the same conflict on both listeners and writes nothing.
+    const stale = await w.operation("project.restore", { projectId: P, expectedRevision: 3 }, w.installationToken);
+    expect(stale).toMatchObject({ ok: false, error: { category: "conflict", status: 409, reason: "revision_conflict" } });
+    expect(await w.tool("project_restore", { projectId: P, expectedRevision: 3 }, w.installationToken)).toEqual(stale);
+    // The agent token, granted on the project, is no credential in this mode: refused before any operation runs.
+    const unauthenticated = { ok: false, error: { category: "unauthenticated", status: 401 } };
+    expect(await w.operation("project.restore", { projectId: P, expectedRevision: 4 }, bot)).toMatchObject(unauthenticated);
+    expect(await w.tool("project_restore", { projectId: P, expectedRevision: 4 }, bot, "agent-restore")).toMatchObject(unauthenticated);
+    // Each fresh write once, by its authenticated author; the project Q and the replay changed nothing.
+    expect(await w.projectHistory()).toEqual([
+      { project_id: P, operation: "archived", principal_id: "installation", authentication_method: "installation_token" },
+      { project_id: P, operation: "updated", principal_id: "installation", authentication_method: "installation_token" },
+      { project_id: P, operation: "archived", principal_id: OPERATOR_PRINCIPAL_ID, authentication_method: "local_socket" },
+    ]);
+    expect(w.projectChanges).toEqual([[P, null, "project.archive"], [P, null, "project.restore"], [P, null, "project.archive"]]);
+    expect(await w.records()).toEqual(["lifecycle-archive installation completed", "lifecycle-operator operator completed", "lifecycle-restore installation completed"]);
+    // No registration exists: neither Git, the launch resolver nor a registration hold was reached.
+    for (const [port, spy] of Object.entries(w.mutationPorts)) expect(spy, port).not.toHaveBeenCalled();
   });
 });

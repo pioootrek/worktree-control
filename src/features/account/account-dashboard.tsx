@@ -25,7 +25,7 @@ const accountTabSnapshot = (): AccountTab => {
 const rolesProjectSnapshot = (): string | null => new URLSearchParams(window.location.search).get("rolesProject");
 // Wait for the browser URL before mounting a privileged panel during hydration.
 const serverAccountTabSnapshot = () => null;
-/** Knowledge reads and writes with the account session's cookie alone: no bearer, no separate or scoped credential. */
+/** Knowledge and Projects read and write with the account session's cookie alone: no bearer, no separate or scoped credential. */
 const ACCOUNT_CREDENTIAL: ProjectReadCredential = Object.freeze({ kind: "session" });
 /** Account mode has no event stream, so Knowledge never receives a change notification; the same object every render. */
 const NO_KNOWLEDGE_CHANGE = { version: 0, projectIds: [] as string[] };
@@ -41,8 +41,9 @@ export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" |
 /**
  * The account-mode work area. Every right comes from the backend, and every
  * denial is shown as a current-authority answer, never inferred from the
- * principal kind or a role. Projects is a read-only view of the shared project
- * reads; no runtime action is offered there. There is no SSE in account mode;
+ * principal kind or a role. Projects is a view of the shared project reads with
+ * the shared project management dialog, which offers only the writes the
+ * session's permissions allow; no runtime action is offered there. There is no SSE in account mode;
  * panels poll with bounded intervals and mutations refresh their own target.
  */
 export function AccountDashboard({ session, coordination, onSignOut, onSessionLost }: {
@@ -55,9 +56,10 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
 }) {
   const { t, locale, setLocale } = useI18n();
   const { dark, toggle: toggleTheme } = useTheme();
-  // A lost login of Knowledge ends this signed-in generation with the plain session-lost notice; the root ignores a
-  // report from an earlier generation. Stable for the generation, so a re-render changes no Knowledge prop.
-  const knowledgeSessionLost = useCallback(() => onSessionLost(), [onSessionLost]);
+  // A lost login of Knowledge or Projects (its reads and its management dialog) ends this signed-in generation with the
+  // plain session-lost notice; the root ignores a report from an earlier generation. Stable for the generation, so a
+  // re-render changes no prop of either.
+  const plainSessionLost = useCallback(() => onSessionLost(), [onSessionLost]);
   const tab = useSyncExternalStore(subscribeLocation, accountTabSnapshot, serverAccountTabSnapshot);
   const rolesProject = useSyncExternalStore(subscribeLocation, rolesProjectSnapshot, serverAccountTabSnapshot);
   /** A tab change drops the Roles project; opening a project in the Roles view records it, so Back returns to the previous one. */
@@ -106,7 +108,15 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
         </div>
       </header>
       <main className="mx-auto max-w-5xl px-3 py-5 sm:px-5">
-        {tab === "projects" && <AccountProjects coordination={coordination} onSessionLost={onSessionLost} />}
+        {tab === "projects" && (
+          // Keyed like Knowledge: the reads and the management dialog belong to this account's session alone.
+          <AccountProjects
+            key={`${session.principal.id}:${session.expiresAt}`}
+            credential={ACCOUNT_CREDENTIAL}
+            coordination={coordination}
+            onSessionLost={plainSessionLost}
+          />
+        )}
         {tab === "knowledge" && (
           // The tab's coordination handle of this generation, as the project reads present it; never a second one.
           <KnowledgeDashboard
@@ -115,7 +125,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
             coordination={coordination}
             access="account"
             change={NO_KNOWLEDGE_CHANGE}
-            onSessionLost={knowledgeSessionLost}
+            onSessionLost={plainSessionLost}
           />
         )}
         {tab === "accounts" && (

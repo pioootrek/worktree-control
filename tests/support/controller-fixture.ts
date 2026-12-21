@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { ProjectMutationResults, ProjectMutationSummary } from "../../src/shared/contracts/project-mutations";
 import type { LegacyAgentCredential, LegacyAgentToken, LegacyAgentTokenInput } from "./legacy-agent-tokens";
 import type { LegacyKnowledgeGrant, LegacyKnowledgeGrantInput } from "./legacy-knowledge-grants";
 
@@ -15,11 +16,23 @@ const repositoryRoot = resolve(import.meta.dirname, "../..");
 const WAIT_MS = 15_000;
 export type ServerMode = "normal" | "gate" | "early-exit" | "timeout" | "stubborn-descendant";
 export type FixtureProjectKind = "node" | "django";
-export interface FixtureProject { id: string; name: string; port: number; main: string; alternate: string; kind: FixtureProjectKind }
+/**
+ * One fixture repository, registered with `project.create` (D3-3b) under a parent project of the same name.
+ *
+ * - `id` is the registration ID. The deferred runtime paths still address it: `/api/projects/<id>/...`, the legacy
+ *   `/mcp` runtime tools, test runs and the dashboard snapshot's `project.id`.
+ * - `projectId` is the parent project: Knowledge, roles, `project.status` and the project mutations address it.
+ *   It is never the registration ID.
+ * - `mappingVersion` is the registration's mapping version as `project.create` answered it. A detach or move takes
+ *   the version observed at that time, which a move advances.
+ */
+export interface FixtureProject { id: string; projectId: string; mappingVersion: number; name: string; port: number; main: string; alternate: string; kind: FixtureProjectKind }
 export interface FixtureTestEvent { event: "start" | "finish" | "cancel"; identity: string; mode: string; pid: number; at: number }
 export interface HttpResult<T> { status: number; ok: boolean; body: T & { error?: string } }
 export interface FixtureMcpClient { call<T>(name: string, args?: Record<string, unknown>): Promise<T>; close(): Promise<void> }
 export interface FixtureCliResult { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }
+/** The answer to one legacy `/mcp` initialize: 200 once a session opened (the fixture closes it again), otherwise the listener's status and message. */
+export interface FixtureLegacyMcpSession { status: number; message: string | null }
 export interface ControllerFixture {
   endpoint: string; accessUrl: string; projects: FixtureProject[];
   paths: { base: string; data: string; state: string };
@@ -30,6 +43,7 @@ export interface ControllerFixture {
   cliResult(args: string[], input?: unknown): Promise<FixtureCliResult>;
   /** New installations run in token mode; this installation token authorizes every transport. */
   installationToken: string;
+  /** The project created offline with `projects create --name "Scheduled discussions"` before the first start when `userBackups` is set. */
   userBackupProjectId?: string;
   /** Active agents seeded before the first start when `agents` is set; they hold no grant, and a credential only through `agentTokenLabels`. */
   agentPrincipalIds: readonly string[];
@@ -62,8 +76,25 @@ export interface ControllerFixture {
   request<T>(path: string, init?: RequestInit): Promise<T>;
   requestResult<T>(path: string, init?: RequestInit): Promise<HttpResult<T>>;
   /**
+   * One `POST /api/operations/<operationId>` with `input` as its body, the token (by default the installation
+   * token) in the fixture's own token header only, and an optional key in `Idempotency-Key`.
+   */
+  operation<T>(operationId: string, input: unknown, options?: { token?: string; key?: string }): Promise<HttpResult<T>>;
+  /**
+   * A project without a registration, through `project.create` on the operations surface as the installation
+   * (installation permission `projects:create`); `/api/identity/admin` and its `create-knowledge-project` were
+   * retired (D3-3b). Throws unless the answer is one active project of that name and no registration.
+   */
+  createProject(name: string, key?: string): Promise<ProjectMutationSummary>;
+  /**
+   * Whether `token` opens a session on the legacy `/mcp` listener now: a credential check without any tool,
+   * read or write. A live scoped agent token opens one even with nothing registered (its tool methods are then
+   * unknown); a revoked or unknown one is refused before any session.
+   */
+  legacyMcpSession(token: string): Promise<FixtureLegacyMcpSession>;
+  /**
    * An MCP session on the fixture's MCP listener: the legacy `/mcp` catalogue by default, or the operations
-   * catalogue at `/mcp/operations` (D3-2b Knowledge content, project reads). A tool refusal with a structured
+   * catalogue at `/mcp/operations` (D3-2b Knowledge content, project reads, D3-3b project mutations). A tool refusal with a structured
    * public error, as `/mcp/operations` answers a read, throws with that error as JSON.
    */
   mcp(token?: string, path?: "/mcp" | "/mcp/operations"): Promise<FixtureMcpClient>;
@@ -173,10 +204,19 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
   const tokenHistory=new Set([token]);
   let userBackupProjectId: string | undefined;
   if (options.userBackups) {
-    const created = await exec(process.execPath, [artifactCli, "identity", "create-knowledge-project", "--name", "Scheduled discussions"], {
-      cwd: repositoryRoot, env: { ...runtimeEnvironment, WORKTREE_CONTROL_TOKEN: token, WORKTREE_CONTROL_DATA_DIR: data, WORKTREE_CONTROL_STATE_DIR: state }, timeout: 30000,
-    });
-    userBackupProjectId = (JSON.parse(created.stdout) as { project: { id: string } }).project.id;
+    // Before the first start, so its ID can be named in the startup policy: the operator's offline `projects create`
+    // (project.create without a registration) under the controller lock, with no credential and no key. The retired
+    // `identity create-knowledge-project` is refused before any path or lock (D3-3b).
+    try {
+      const created = await exec(process.execPath, [artifactCli, "projects", "create", "--name", "Scheduled discussions", "--data-dir", data, "--state-dir", state], {
+        cwd: repositoryRoot, env: { ...runtimeEnvironment, WORKTREE_CONTROL_TOKEN: token }, timeout: 30000,
+      });
+      const answer = JSON.parse(created.stdout) as ProjectMutationResults["project.create"];
+      if (answer.registration !== null || answer.project?.name !== "Scheduled discussions" || answer.project.status !== "active" || typeof answer.project.projectId !== "string") {
+        throw new Error("The offline projects create did not answer one active project without a registration.");
+      }
+      userBackupProjectId = answer.project.projectId;
+    } catch (error) { await rm(base, { recursive: true, force: true }); throw error; }
   }
   let agentPrincipalIds: readonly string[] = [], agentTokens: readonly LegacyAgentToken[] = [];
   if (options.agents !== undefined) {
@@ -244,14 +284,41 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
   const issueTokens = async (requests: readonly LegacyAgentTokenInput[]) =>
     (await legacyTokens(requests.map(request => request.principalId))).issueLegacyAgentTokens({ data, state }, token, requests);
   const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => { const result = await requestResult<T>(path, init); if (!result.ok) throw new Error(result.body.error ?? `HTTP ${result.status}`); return result.body; };
+  const operation = <T>(operationId: string, input: unknown, operationOptions: { token?: string; key?: string } = {}) => requestResult<T>(`/api/operations/${operationId}`, {
+    method: "POST", body: JSON.stringify(input),
+    headers: { "x-worktree-control-token": operationOptions.token ?? token, ...(operationOptions.key !== undefined ? { "Idempotency-Key": operationOptions.key } : {}) },
+  });
+  /** The safe part of an operations refusal for a fixture error: category and reason only, never the input. */
+  const refusalOf = (result: HttpResult<unknown>) => {
+    const error = (result.body as { error?: unknown }).error;
+    const { category, reason } = typeof error === "object" && error !== null ? error as { category?: unknown; reason?: unknown } : {};
+    return `${result.status} ${String(category)}/${String(reason)}`;
+  };
+  const createProject = async (name: string, key?: string): Promise<ProjectMutationSummary> => {
+    const created = await operation<ProjectMutationResults["project.create"]>("project.create", { name }, { key });
+    const { project, registration } = created.body;
+    if (created.status !== 200 || registration !== null || project?.name !== name || project.status !== "active" || typeof project.projectId !== "string") {
+      throw new Error(`Fixture project ${name} was not created: ${refusalOf(created)}.`);
+    }
+    return project;
+  };
   try {
     await start(); const projects: FixtureProject[] = [];
     for (let index = 0; index < repositories.length; index += 1) {
-      const name = `project-${String.fromCharCode(97 + index)}`;
-      const result = await request<{ project: { id: string } }>("/api/projects", { method: "POST", body: JSON.stringify({ name, repositoryPath: repositories[index]!.main, port: ports[index], launchPreset: kinds[index] }) });
-      projects.push({ id: result.project.id, name, port: ports[index]!, kind: kinds[index]!, ...repositories[index]! });
+      const name = `project-${String.fromCharCode(97 + index)}`, port = ports[index]!;
+      // project.create with its first registration (D3-3b; POST /api/projects is retired), as the installation.
+      // The registration and its parent project carry the same name and distinct IDs.
+      const created = await operation<ProjectMutationResults["project.create"]>("project.create",
+        { name, registration: { repositoryPath: repositories[index]!.main, port, launchPreset: kinds[index] } });
+      const { project, registration } = created.body;
+      if (created.status !== 200 || !registration || project?.name !== name || project.status !== "active" || registration.projectId !== project.projectId
+        || registration.registrationId === project.projectId || registration.name !== name || registration.port !== port
+        || !Number.isSafeInteger(registration.mappingVersion) || registration.mappingVersion < 1) {
+        throw new Error(`Fixture registration ${name} was not created: ${refusalOf(created)}.`);
+      }
+      projects.push({ id: registration.registrationId, projectId: project.projectId, mappingVersion: registration.mappingVersion, name, port, kind: kinds[index]!, ...repositories[index]! });
     }
-    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, installationToken: token, userBackupProjectId, agentPrincipalIds, agentTokens,
+    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, operation, createProject, installationToken: token, userBackupProjectId, agentPrincipalIds, agentTokens,
       paths: { base, data, state },
       processState: () => ({ pid: lastProcess?.pid, code: lastProcess?.exitCode ?? null, signal: lastProcess?.signalCode ?? null }),
       signal(signal) { if (!child?.kill(signal)) throw new Error("Fixture controller signal was not delivered."); },
@@ -308,6 +375,25 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
           const value = JSON.parse(part.text) as T & { error?: string };
           return value;
         }, close: () => client.close() };
+      },
+      async legacyMcpSession(probeToken) {
+        const client = new Client({ name: `credential-probe-${randomUUID()}`, version: "1" });
+        const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${probeToken}` } } });
+        try { await client.connect(transport); }
+        catch (error) {
+          await client.close().catch(() => undefined);
+          if (!(error instanceof StreamableHTTPError) || typeof error.code !== "number") throw error;
+          // The listener's JSON-RPC error body follows the transport's own prefix; only its message is kept.
+          let message: string | null = null;
+          try {
+            const parsed = JSON.parse(error.message.slice(error.message.indexOf("{"))) as { error?: { message?: unknown } };
+            message = typeof parsed.error?.message === "string" ? parsed.error.message : null;
+          } catch { /* A body that is no JSON carries no message. */ }
+          return { status: error.code, message };
+        }
+        // The probe leaves no session behind: the DELETE ends it on the listener before the client closes.
+        try { await transport.terminateSession(); } finally { await client.close(); }
+        return { status: 200, message: null };
       },
       async cli(args, environment = {}, pathMode = "environment", currentDirectory = repositoryRoot) {
         const pathArgs = pathMode === "flags" ? ["--data-dir", data, "--state-dir", state] : [];
@@ -372,7 +458,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
 export async function endpointIdentity(project: FixtureProject, expectedIdentity?: string): Promise<{ identity: string; boot: string; pid: number }> {
   return waitFor(async () => { try { const response = await fetch(`http://127.0.0.1:${project.port}`); if (!response.ok) return null; const identity = await response.json() as { identity: string; boot: string; pid: number }; return expectedIdentity && identity.identity !== expectedIdentity ? null : identity; } catch { return null; } }, 10_000, () => `Project ${project.name} did not become ready${expectedIdentity ? ` as ${expectedIdentity}` : ""}.`);
 }
-export async function endpointUnavailable(project: FixtureProject, timeoutMs = 10_000): Promise<void> {
+export async function endpointUnavailable(project: Pick<FixtureProject, "port" | "name">, timeoutMs = 10_000): Promise<void> {
   await waitFor(() => connectionRefused(project.port), timeoutMs, () => `Project ${project.name} listener closure remained unconfirmed.`);
 }
 async function connectionRefused(port: number): Promise<true | null> {

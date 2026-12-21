@@ -20,6 +20,7 @@ import { resolveAppPaths } from "@/server/paths";
 import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { createOperationsHttp } from "@/server/transports/operations-http";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
+import { MAX_PROJECT_REGISTRATIONS } from "./project-reads";
 
 /**
  * D2a transport parity: the three project reads through the production
@@ -36,9 +37,10 @@ const tree = (path: string) => ({ path, branch: "main", head: "b".repeat(40), sh
 
 /**
  * `repository` maps a registration name to its repository path; `git` replaces the fixture listing with a real reader;
- * `extraProjects` adds that many Knowledge projects without registrations.
+ * `extraProjects` adds that many Knowledge projects without registrations; `extraRegistrations` adds that many registrations to `project-a`.
  */
-async function fixture(mode: "open" | "token" | "better-auth" | "legacy", setup: { repository?: (name: string) => string; git?: WorktreeGit; extraProjects?: number } = {}) {
+async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
+  setup: { repository?: (name: string) => string; git?: WorktreeGit; extraProjects?: number; extraRegistrations?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), "project-reads-transports-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath, undefined, { admission: "strict" });
@@ -62,7 +64,8 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy", setup:
       db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
       return id;
     };
-    return { a: register("alpha", "project-a"), b: register("beta-repo", "project-b"), loose: register("loose", null) };
+    const named = { a: register("alpha", "project-a"), b: register("beta-repo", "project-b"), loose: register("loose", null) };
+    return { ...named, bulk: Array.from({ length: setup.extraRegistrations ?? 0 }, (_, index) => register(`bulk-${index}`, "project-a")) };
   });
   const gates = new Map<string, ReturnType<typeof deferred<unknown[]>>>();
   const git = {
@@ -124,7 +127,8 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy", setup:
     db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
     db.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
   });
-  return { built, ids, git, gates, placement, admission, post, rpc, mcp, client, grant, revoke, grantNow, revokeNow, reparent };
+  const mappingVersion = (id: string) => admission.run(() => (db.prepare("SELECT mapping_version AS version FROM projects WHERE id=?").get(id) as { version: number }).version);
+  return { built, ids, git, gates, placement, admission, post, rpc, mcp, client, grant, revoke, grantNow, revokeNow, reparent, mappingVersion };
 }
 const refusal = (category: string, status: number, reason: string, retry = "none") => ({ error: { category, status, reason, retry, effect: null } });
 const inputs = { "project.list": {}, "project.status": { projectId: "project-a" }, "project.worktrees": { projectId: "project-b" } } as const;
@@ -266,6 +270,50 @@ describe("project reads over every transport (D2a)", () => {
     expect(f.git.listTrees.mock.calls.map(([path]) => path)).toEqual(["/repo/alpha", "/repo/alpha"]);
   });
 
+  it("better-auth: pages project.status past 16 registrations by afterRegistrationId alike on API and MCP, with each mapping version", async () => {
+    const f = await fixture("better-auth", { extraRegistrations: MAX_PROJECT_REGISTRATIONS + 1 }), c = await f.client();
+    await f.grant("reader", "project-a");
+    const all = [f.ids.a, ...f.ids.bulk].sort();
+    type Page = { registrations: { registrationId: string; mappingVersion: number | null; launch?: unknown }[]; registrationsTruncated: boolean };
+    /** The API answer, checked equal to the MCP tool's. */
+    const status = async (input: Record<string, unknown>) => {
+      const api = await f.post("api", "project.status", input);
+      const viaMcp = await c.callTool({ name: "project_status", arguments: input });
+      expect(viaMcp.structuredContent, JSON.stringify(input)).toEqual(api.body);
+      expect(Boolean(viaMcp.isError)).toBe(api.status !== 200);
+      return api;
+    };
+    for (const compact of [true, false]) {
+      const first = await status({ projectId: "project-a", compact });
+      expect(first.status).toBe(200);
+      const page1 = first.body as Page;
+      expect([page1.registrations.map(r => r.registrationId), page1.registrationsTruncated]).toEqual([all.slice(0, MAX_PROJECT_REGISTRATIONS), true]);
+      const second = await status({ projectId: "project-a", compact, afterRegistrationId: page1.registrations.at(-1)!.registrationId });
+      const page2 = second.body as Page;
+      expect([second.status, page2.registrations.map(r => r.registrationId), page2.registrationsTruncated]).toEqual([200, all.slice(MAX_PROJECT_REGISTRATIONS), false]);
+      for (const entry of [...page1.registrations, ...page2.registrations]) {
+        expect(entry.mappingVersion).toBe(await f.mappingVersion(entry.registrationId));
+        expect("launch" in entry).toBe(!compact);
+      }
+    }
+    // The list's first page of the project carries the same versions; the reader sees no parentless item, full authority does.
+    const listed = (await f.post("api", "project.list", {})).body as { items: ({ projectId: string | null } & Page)[] };
+    expect(listed.items.map(item => [item.projectId, item.registrationsTruncated])).toEqual([["project-a", true]]);
+    for (const entry of listed.items[0].registrations) expect(entry.mappingVersion).toBe(await f.mappingVersion(entry.registrationId));
+    const full = (await f.post("unix", "project.list", {})).body as { items: ({ projectId: string | null } & Page)[] };
+    expect(full.items.find(item => item.projectId === null)?.registrations).toEqual([expect.objectContaining({ registrationId: f.ids.loose, mappingVersion: await f.mappingVersion(f.ids.loose) })]);
+    // Full authority pages the same registrations over unix.
+    const unixPage = (await f.post("unix", "project.status", { projectId: "project-a", compact: true, afterRegistrationId: all[MAX_PROJECT_REGISTRATIONS - 1] })).body as Page;
+    expect(unixPage.registrations.map(r => r.registrationId)).toEqual(all.slice(MAX_PROJECT_REGISTRATIONS));
+    // A malformed anchor, and a hidden project whatever the anchor, answer alike on both transports.
+    for (const bad of ["a b", "", 7]) expect(await status({ projectId: "project-a", afterRegistrationId: bad })).toEqual({ status: 400, body: refusal("invalid_request", 400, "invalid_cursor") });
+    for (const anchor of [f.ids.b, all[0]]) {
+      const hidden = await status({ projectId: "project-b", afterRegistrationId: anchor }), missing = await status({ projectId: "nope", afterRegistrationId: anchor });
+      expect(hidden).toEqual({ status: 404, body: refusal("not_found", 404, "resource_not_found") }); expect(missing).toEqual(hidden);
+    }
+    expect(f.git.listTrees).not.toHaveBeenCalled();
+  });
+
   it("legacy: no registry exists, so every listener refuses the project reads without running them", async () => {
     const f = await fixture("legacy");
     for (const listener of ["api", "unix"] as const) {
@@ -311,7 +359,7 @@ describe("project reads over every transport (D2a)", () => {
 
     const listed = await f.post("api", "project.list", {});
     expect(listed).toEqual({ status: 200, body: { nextCursor: null, items: [{ projectId: "project-a", name: "project-a", status: "active", registrationsTruncated: false,
-      registrations: [{ registrationId: f.ids.a, name: "alpha", port: expect.any(Number), phase: "stopped", worktreePath: null, claim: "none" }] }] } });
+      registrations: [{ registrationId: f.ids.a, name: "alpha", port: expect.any(Number), phase: "stopped", worktreePath: null, claim: "none", mappingVersion: await f.mappingVersion(f.ids.a) }] }] } });
     expect((await c.callTool({ name: "project_list", arguments: {} })).structuredContent).toEqual(listed.body);
     const status = await f.post("api", "project.status", { projectId: "project-a" });
     expect(status).toMatchObject({ status: 200, body: { projectId: "project-a", writable: false, registrations: [{ registrationId: f.ids.a, launch: { executable: "node", args: ["server.js"] } }] } });

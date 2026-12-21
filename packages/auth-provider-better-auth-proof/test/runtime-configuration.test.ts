@@ -1,6 +1,5 @@
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { ControlService } from "@/server/control-service";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { acquireControllerLock } from "@/server/controller-lock";
@@ -282,7 +281,7 @@ describe("real provider human profile selection and timeout-only configuration",
         loadProvider: async input => { loaded = await loadAuthenticationProvider(input); return loaded; } });
       const service = new ControlService(store, f.git, { snapshot: () => ({ phase: "stopped", pid: null }), statusSummary: () => ({ ownsProcess: false }) } as unknown as ProcessManager,
         undefined, undefined, undefined, undefined, f.testCommands as unknown as ProjectTestCommandResolver, undefined, undefined, undefined, undefined, composition.identity);
-      await composition.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(store, composition.identity), configuration: service });
+      await composition.prepareBrowserAuthentication({ origin: ORIGIN, configuration: service });
       const actor = await loaded!.authenticate(new Headers({ cookie })); expect(actor).not.toBeNull();
       expect(await service.humanConfigurationOperation(actor!, timeout(f))).toEqual({ ...receipt.body, replayed: true });
       expect(await store.admission.run(() => store.getProjectConfigurationRevision(f.a.id))).toBe(base(f) + 1);

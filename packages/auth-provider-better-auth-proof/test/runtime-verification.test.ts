@@ -9,7 +9,6 @@ import { AuthenticationService, loadAuthenticationProvider, type AuthenticationP
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { acquireControllerLock } from "@/server/controller-lock";
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 import type { CompactEnvelope } from "@/server/modules/status";
@@ -219,7 +218,7 @@ describe("real provider human finite verification",()=>{
       manager=await store.admission.run(()=>new TestJobManager(store!,nullLogWriter));
       const service=new ControlService(store,f.git,{snapshot:()=>({phase:"stopped",pid:null,logs:[]}),statusSummary:()=>({phase:"stopped",worktreePath:null,startedAt:null,ownsProcess:false,failureCode:null})} as unknown as ProcessManager,
         undefined,undefined,undefined,undefined,f.testCommands as unknown as ProjectTestCommandResolver,manager,undefined,undefined,undefined,composition.identity);
-      await composition.prepareBrowserAuthentication({origin:ORIGIN,knowledge:new KnowledgeService(store,composition.identity),verification:service,trustedFixturePeer:"198.19.5.1"});
+      await composition.prepareBrowserAuthentication({origin:ORIGIN,verification:service,trustedFixturePeer:"198.19.5.1"});
       const actor=await runtime!.authenticate(new Headers({cookie}));expect(actor).toBeTruthy();
       expect(await service.humanVerificationOperation(actor!,{operation:"status",runId:saved.id})).toMatchObject({status:{phase:"interrupted"}});
       expect(await service.humanVerificationOperation(actor!,f.enqueueInput)).toMatchObject({status:{runId:saved.id,phase:"interrupted"}});

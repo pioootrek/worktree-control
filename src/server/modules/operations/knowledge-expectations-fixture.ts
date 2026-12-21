@@ -15,7 +15,9 @@
  *   catalogue lists it for full authority only. No attachment tool is `M†`.
  * - Rows 7.13 and 7.14 (`project`, `projects`) are `project.status` and
  *   `project.list`; rows 7.30 to 7.32 (`archive_project`, `restore_project`,
- *   `link_runtime`) are not mounted Knowledge operations.
+ *   `link_runtime`) are not mounted Knowledge operations: D3-3b replaced them
+ *   with `project.archive`, `project.restore`, `registration.attach` and
+ *   `registration.move`.
  */
 
 /** The 26 content operation IDs in UTF-16 code unit order, as `OperationRegistry.ids()` sorts them. */
@@ -181,11 +183,13 @@ export const EXPECTED_KNOWLEDGE_TOOLS: readonly string[] = Object.freeze([
 export const EXPECTED_KNOWLEDGE_AGENT_TOOLS: readonly string[] = Object.freeze(EXPECTED_KNOWLEDGE_TOOLS.filter(name => name !== "knowledge_approve_memory"));
 
 /**
- * The legacy `/api/knowledge` and `/mcp` names retired so far: the 26
- * content suffixes, `create_thread`, `project` and `projects` (#08 of D3-2b)
- * and the five attachment names (#11 of D3-2c). Each answers an
- * authenticated envelope with `400 invalid_request` and no effect, and none
- * is a `/mcp` tool any longer.
+ * Every legacy `/api/knowledge` and `/mcp` Knowledge name, all retired: the
+ * 26 content suffixes, `create_thread`, `project` and `projects` (#08 of
+ * D3-2b), the five attachment names (#11 of D3-2c) and the last three,
+ * `archive_project`, `restore_project` and `link_runtime` (D3-3b), which
+ * left with the `/api/knowledge` route itself. None is a `/mcp` tool any
+ * longer, and `/api/knowledge` answers `404 not_found` before admission for
+ * every name.
  */
 export const RETIRED_LEGACY_KNOWLEDGE_OPERATIONS: readonly string[] = Object.freeze([
   "memories", "memory", "create_memory", "update_memory", "approve_memory", "archive_memory", "restore_memory", "supersede_memory",
@@ -193,10 +197,6 @@ export const RETIRED_LEGACY_KNOWLEDGE_OPERATIONS: readonly string[] = Object.fre
   "tasks", "task", "relations", "history", "create_thread", "create_reply", "create_task", "task_from_thread", "update_task",
   "task_state", "update_task_state",
   "attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment",
-]);
-
-/** The three legacy names that stay on `/api/knowledge` and `/mcp` until D3-3. */
-export const REMAINING_LEGACY_KNOWLEDGE_OPERATIONS: readonly string[] = Object.freeze([
   "archive_project", "restore_project", "link_runtime",
 ]);
 
@@ -227,8 +227,8 @@ export function checkKnowledgeExpectations(): void {
   if (EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY.join() !== "knowledge.approve_memory") fail("approve_memory alone is full authority only");
   if (EXPECTED_KNOWLEDGE_TOOLS.join() !== EXPECTED_KNOWLEDGE_IDS.map(id => `knowledge_${id.slice("knowledge.".length)}`).join()) fail("one tool per ID in ID order");
   if (EXPECTED_KNOWLEDGE_AGENT_TOOLS.length !== 31) fail("31 agent tools");
-  if (RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.length !== 34 || new Set(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS).size !== 34) fail("34 distinct retired names");
+  if (RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.length !== 37 || new Set(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS).size !== 37) fail("37 distinct retired names");
   if (!EXPECTED_KNOWLEDGE_IDS.every(id => RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.includes(id.slice("knowledge.".length)))) fail("every mounted suffix retired");
-  if (REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.join() !== "archive_project,restore_project,link_runtime"
-    || REMAINING_LEGACY_KNOWLEDGE_OPERATIONS.some(name => RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.includes(name))) fail("three remaining names");
+  if (RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.slice(-3).join() !== "archive_project,restore_project,link_runtime"
+    || RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.slice(-3).some(name => EXPECTED_KNOWLEDGE_IDS.includes(`knowledge.${name}`))) fail("the last three retired names, never mounted");
 }

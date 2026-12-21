@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
-import type { ProjectListItem, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
-import { aggregateMatchesSession, installationCredential, joinRegistry, OPEN_ACCESS } from "./installation-session";
+import { ProjectReadError, type ProjectListItem, type ProjectStatusResult, type RegistrationSummary, type SessionDescription } from "@/features/projects/project-reads-client";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -72,6 +72,20 @@ describe("joinRegistry", () => {
   });
 });
 
+describe("registrationParents", () => {
+  it("maps every listed registration to its item's project, a parentless one to null, and the first listing wins", () => {
+    const parents = registrationParents([
+      item("k-web", "Web knowledge", [registration("api"), registration("web")]),
+      item("k-empty", "Empty knowledge", []),
+      item(null, "Registry solo", [registration("solo")]),
+      item("k-late", "Late knowledge", [registration("web")]),
+    ]);
+    expect([...parents]).toEqual([["api", "k-web"], ["web", "k-web"], ["solo", null]]);
+    expect(parents.has("unlisted")).toBe(false);
+    expect(registrationParents([]).size).toBe(0);
+  });
+});
+
 describe("aggregateMatchesSession", () => {
   const session = { mode: "token" } as SessionDescription;
   const aggregate = (mode?: "open" | "token") => ({ projects: [], ...(mode ? { authentication: { mode, listen: "127.0.0.1:1" } } : {}) }) as unknown as ControllerDashboardResponse;
@@ -79,5 +93,80 @@ describe("aggregateMatchesSession", () => {
     expect(aggregateMatchesSession(session, aggregate("token"))).toBe(true);
     expect(aggregateMatchesSession(session, aggregate())).toBe(true);
     expect(aggregateMatchesSession(session, aggregate("open"))).toBe(false);
+  });
+});
+
+describe("expandTruncated", () => {
+  const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => registration(`${prefix}${String(index).padStart(5, "0")}`));
+  const status = (projectId: string, registrations: RegistrationSummary[], registrationsTruncated = false) =>
+    ({ projectId, name: projectId, status: "active", revision: 1, writable: true, compact: true, registrations, registrationsTruncated }) as ProjectStatusResult;
+  const options = { stopped: () => false, fatal: (cause: unknown) => cause instanceof ProjectReadError && cause.status === 401 };
+
+  it("reads only truncated projects, one at a time in list order, and replaces their registrations", async () => {
+    const many = ids("m", 20);
+    const reads: string[] = [];
+    let active = 0;
+    const read = vi.fn(async (projectId: string) => {
+      expect(active).toBe(0);
+      active += 1;
+      reads.push(projectId);
+      await Promise.resolve();
+      active -= 1;
+      return status(projectId, projectId === "k-many" ? many : ids("o", 17));
+    });
+    const items = [
+      item("k-many", "Many", many.slice(0, 16), true),
+      item("k-small", "Small", [registration("s")]),
+      item(null, "Solo", [registration("solo")]),
+      item("k-bare", "Bare", []),
+      item("k-other", "Other", ids("o", 16), true),
+    ];
+    const result = await expandTruncated(items, read, options);
+    expect(reads).toEqual(["k-many", "k-other"]);
+    expect(result!.map(entry => [entry.projectId, entry.registrations.length, entry.registrationsTruncated])).toEqual([
+      ["k-many", 20, false], ["k-small", 1, false], [null, 1, false], ["k-bare", 0, false], ["k-other", 17, false],
+    ]);
+    const joined = joinRegistry(result!, result!.flatMap(entry => entry.registrations.map(summary => snapshot(summary.registrationId))));
+    expect(joined.incomplete).toEqual([]);
+    expect(joined.projects).toHaveLength(20 + 1 + 1 + 17);
+  });
+
+  it("keeps the list's registrations and stays truncated when the read fails, answers for another project or is incomplete", async () => {
+    const listed = ids("a", 16);
+    const items = [item("k-a", "A", listed, true), item("k-b", "B", ids("b", 16), true), item("k-c", "C", ids("c", 16), true)];
+    const read = async (projectId: string) => {
+      if (projectId === "k-a") throw new ProjectReadError(403, "project_forbidden", "forbidden", "none");
+      if (projectId === "k-b") return status("k-other", ids("b", 18));
+      return status("k-c", ids("c", 16), true);
+    };
+    const result = await expandTruncated(items, read, options);
+    expect(result).toEqual(items);
+    expect(result![0]!.registrations).toBe(listed);
+  });
+
+  it("rethrows a fatal failure and resolves null once stopped", async () => {
+    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", ids("b", 16), true)];
+    const refused = new ProjectReadError(401, "unauthenticated", "unauthenticated", "reauthenticate");
+    await expect(expandTruncated(items, async () => { throw refused; }, options)).rejects.toBe(refused);
+    let stopped = false;
+    const read = vi.fn(async (projectId: string) => { stopped = true; return status(projectId, ids("a", 17)); });
+    expect(await expandTruncated(items, read, { ...options, stopped: () => stopped })).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps every registration ID once: one listed under another item stays there and marks the expanded project", async () => {
+    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", [registration("moved")])];
+    const result = await expandTruncated(items, async () => status("k-a", [...ids("a", 17), registration("moved")]), options);
+    expect(result![0]!.registrations.map(entry => entry.registrationId)).not.toContain("moved");
+    expect(result![0]!.registrationsTruncated).toBe(true);
+    expect(result![1]!.registrations.map(entry => entry.registrationId)).toEqual(["moved"]);
+  });
+
+  it("stops expanding at the listing's registration bound", async () => {
+    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", ids("b", 16), true)];
+    const read = vi.fn(async (projectId: string) => status(projectId, ids(projectId === "k-a" ? "a" : "b", MAX_LISTED_REGISTRATIONS)));
+    const result = await expandTruncated(items, read, options);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(result).toEqual(items);
   });
 });

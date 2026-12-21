@@ -244,27 +244,24 @@ even when upgrading a database where the strings happen to match.
 | Project DELETE, socket and CLI project remove, dashboard removal | `registration.detach` removes only the machine registration. Verify the project, history, grants and content remain. Confirm the removal through the resolver. |
 | `wait_for_status_change` with a project target | `project.wait` uses a project cursor. Retire only the project target from the legacy wait while run waits still depend on it. |
 
-Two runner dependencies move forward. The Git and port checks require
-asynchronous preparation before an admitted mutation can write. The
-existing delivery path refuses mutations with `acquire`. Prove fresh
-authorization after preparation and cleanup of the lease and reservation
-on every exit before enabling these callers. The project wait also needs
-delivery after an idle period before the general stream work in D3-8.
+D3-3a landed through [PR #210](https://github.com/pioootrek/worktree-control/pull/210)
+at `80c1383d`. It added preparation, reauthorization and lease cleanup
+to mutation delivery. D3-3b mounts the six writes, bringing the registry
+to 58 operations. The project wait still needs delivery after an idle
+period before the general stream work in D3-8.
 
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| `legacyKnowledgeSchemas` in `KnowledgeService.execute` and `registerKnowledgeTools` | After D3-2c only `archive_project`, `restore_project` and `link_runtime` share the old `/api/knowledge` routers and `/mcp` catalogue. | D3-3 replaces archive and restore, removes linking and retires the empty dispatch. |
-| `/api/identity/admin` in `http-server.ts` | `identity-management.ts` still sends `create-knowledge-project` | D3-3 replaces project creation |
-| `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for port selection in `project add` and for the local `doctor` report | D3-3 replaces port selection. D3-8 removes the aggregate dependency of the local report |
+| `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
 | `/api/runtime/mutate`, `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | Human leases, configuration and verification have their own authority and receipts | D3-4 replaces claims, D3-5 runtime effects, D3-6 configuration and D3-7 tests |
 | `ControlService.scopedProjects`, `scopedProjectStatus` and `scopedWorktrees` | Direct service tests cover scoped data disclosure and lease ownership. No HTTP, CLI or MCP caller remains | D3-4 moves the lease assertions to the coordination and claim operations and removes the helpers |
 | `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | The wait uses a session-bound cursor and a compact status view | D3-3 moves `project.wait` after D1c |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
-| Internal `IdentityService.describeIdentity` calls | `provider-knowledge-application.ts`, `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-3, D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
+| Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 | Intent origin lookup and proof (`6d680061`, deferred D2) | first real cancellation/recovery consumer | D3-7 |

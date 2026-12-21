@@ -26,7 +26,10 @@ import { absorb, isThenable } from "./synchronous";
  * except discovery, which runs as the query's work.
  */
 
-/** Registrations listed per project; more set `registrationsTruncated`. */
+/**
+ * Registrations listed per project; more set `registrationsTruncated`. `project.status`
+ * reaches the rest by `afterRegistrationId`, an exclusive keyset on registration IDs.
+ */
 export const MAX_PROJECT_REGISTRATIONS = 16;
 /** Worktrees released by one `project.worktrees` call, across its registrations. */
 export const MAX_PROJECT_WORKTREES = 64;
@@ -179,10 +182,13 @@ function relation(registration: Placed): RegistrationSummary["claim"] {
   return registration.claim === null ? "none" : "other";
 }
 
+/** A stored 0 is an unstamped row: no mutation can name its mapping, so none is released. */
+const observedMappingVersion = (version: number): number | null => (version === 0 ? null : version);
+
 function summary(registration: Placed): RegistrationSummary {
   return {
     registrationId: registration.id, name: registration.name, port: registration.port, phase: registration.phase,
-    worktreePath: registration.worktreePath, claim: relation(registration),
+    worktreePath: registration.worktreePath, claim: relation(registration), mappingVersion: observedMappingVersion(registration.mappingVersion),
   };
 }
 
@@ -270,7 +276,7 @@ function listOperation(ports: ProjectReadPorts): ReadOperation<ListInput, ListIn
 
 // project.status ----------------------------------------------------------
 
-interface StatusInput { projectId: ProjectId; compact: boolean }
+interface StatusInput { projectId: ProjectId; compact: boolean; afterRegistrationId: RegistrationId | null }
 interface StatusInternal { input: StatusInput; project: CatalogProject; registrations: Placed[]; truncated: boolean }
 
 const LAUNCH_KEYS = Object.freeze(["executable", "args"] as const);
@@ -297,16 +303,20 @@ function statusOperation(ports: ProjectReadPorts): ReadOperation<StatusInput, St
     excludedListeners: Object.freeze(["worker"] as const),
     requirement: Object.freeze({ require: onProject("project:read", "project") }),
     parse(raw) {
-      const { input, projectId } = projectInput(raw, ["projectId", "compact"]);
+      const { input, projectId } = projectInput(raw, ["projectId", "compact", "afterRegistrationId"]);
       if (input.compact !== undefined && typeof input.compact !== "boolean") throw new OperationError("invalid_request", "invalid_input");
-      return { projectId, compact: input.compact === true };
+      const after = input.afterRegistrationId === undefined || input.afterRegistrationId === null ? null : tryId(registrationId, input.afterRegistrationId);
+      if (after === undefined) throw new OperationError("invalid_request", "invalid_cursor");
+      return { projectId, compact: input.compact === true, afterRegistrationId: after };
     },
     resources: input => ({ project: { kind: "project", id: input.projectId } }),
     read(input, scope) {
       // Resolved and visible in this same admitted phase, so the row exists.
       const project = projectRow(port(() => ports.catalog.project(input.projectId), "project_read_failed"));
       if (!project || project.id !== input.projectId) throw corrupt();
-      const listed = bounded(registrations(ports.catalog, scope.now, project.id));
+      // An exclusive keyset on the sorted IDs: the anchor need not exist, so a registration moved or detached between pages loses no other.
+      const after = input.afterRegistrationId;
+      const listed = bounded(registrations(ports.catalog, scope.now, project.id).filter(registration => after === null || registration.id > after));
       return { input, project, registrations: listed.items.map(registration => placed(ports.placement, registration)), truncated: listed.truncated };
     },
     publicKeys: statusKeys,

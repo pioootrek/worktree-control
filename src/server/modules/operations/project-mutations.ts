@@ -15,8 +15,8 @@ import { absorb, isThenable } from "./synchronous";
  * (D3-3a; dispositions section 3.2, rows 2.1 and 2.2 of section 5.2):
  * `project.create`, `project.archive`, `project.restore`,
  * `registration.attach`, `registration.detach` and `registration.move`.
- * Unmounted: built once by bootstrap over `ProjectMutationPorts`; no route,
- * tool or command registers them yet (D3-3b).
+ * Bootstrap builds them once over `ProjectMutationPorts`, and D3-3b registers
+ * them for the HTTP, MCP and CLI transports in `operations-runtime.ts`.
  *
  * Every definition is a retained mutation with an admitted effect that
  * declares its commit point, excluded from the worker listener. `parse` is a

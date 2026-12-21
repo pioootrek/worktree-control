@@ -12,9 +12,8 @@ import { resolveAppPaths } from "../server/paths";
 import {
   isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, KNOWLEDGE_ATTACHMENT_BATCH_FIELDS, KNOWLEDGE_READ_INPUT_BYTES, KNOWLEDGE_WRITE_INPUT_BYTES,
   knowledgeOperationInputBytes, knowledgeOperationJsonCeiling, legacyKnowledgeRefusal, parseKnowledgeOperationCommand, readKnowledgeOperationInput,
-  runKnowledgeOperationCommand,
+  REMOVED_KNOWLEDGE_OPERATIONS, runKnowledgeOperationCommand,
 } from "./knowledge-operations";
-import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas } from "../shared/contracts/knowledge";
 import { answersKnowledgeRequest, knowledgeOperationResponseBytes, OPERATIONS_RESPONSE_BYTES } from "./session-describe";
 
 const cleanup: (() => void)[] = [];
@@ -52,7 +51,7 @@ describe("knowledge <name> parsing (D3-2b)", () => {
 
   it("refuses duplicates, unknown flags, a second name, a missing value, two sources and a key on a read", () => {
     for (const args of [[], ["--json", "{}"], ["tasks", "--json", "{}", "--json", "{}"], ["tasks", "--other", "x"], ["tasks", "task"], ["tasks", "--json"],
-      ["create_task", "--json", "{}", "--input-file", "f"], ["tasks", "--idempotency-key", "k"], ["unknown_operation"], ["archive_project"],
+      ["create_task", "--json", "{}", "--input-file", "f"], ["tasks", "--idempotency-key", "k"], ["unknown_operation"],
       ["plan-import"], ["create_task", "--data-dir"]]) {
       expect(() => parseKnowledgeOperationCommand(args), args.join(" ")).toThrow(/^Usage: knowledge </);
     }
@@ -66,26 +65,50 @@ describe("knowledge <name> parsing (D3-2b)", () => {
     expect(isKnowledgeOperationsMutation(["projects"])).toBe(false);
   });
 
-  it("leaves Hub imports and project archive, restore and linking to the legacy command", () => {
-    const legacy = Object.keys(legacyKnowledgeSchemas);
-    for (const name of ["plan-import", "execute-import", ...legacy]) {
+  it("leaves only the Hub imports to the local command", () => {
+    for (const name of ["plan-import", "execute-import"]) {
       expect(isKnowledgeOperationsCommand([name]), name).toBe(false);
       expect(isKnowledgeOperationsCommand(["--data-dir", "/d", name, "--json", "{}"]), name).toBe(false);
       expect(legacyKnowledgeRefusal(name), name).toBeUndefined();
-    }
-    // The legacy command's one allowlist is the shared contract's: project archive, restore and linking (D3-3).
-    expect([...legacy].sort()).toEqual(["archive_project", "link_runtime", "restore_project"]);
-    // No moved or removed name is in it, so neither command can serve one twice.
-    for (const name of ["project", "projects", "create_thread", ...knowledgeContentNames, ...knowledgeAttachmentNames]) {
-      expect(isLegacyKnowledgeOperation(name), name).toBe(false);
     }
     // `threads create` is routed before this command; `threads` alone is the read.
     expect(isKnowledgeOperationsCommand(["threads", "--json", "{}"])).toBe(true);
   });
 
-  it("gives the legacy command a terminal refusal for every moved or removed name", () => {
-    expect(legacyKnowledgeRefusal("project")).toMatch(/^knowledge project was removed/);
-    expect(legacyKnowledgeRefusal("projects")).toMatch(/^knowledge projects was removed/);
+  it("refuses the removed project lifecycle names before their flags, naming the projects replacements (D3-3b)", () => {
+    expect(REMOVED_KNOWLEDGE_OPERATIONS).toEqual(["project", "projects", "archive_project", "restore_project", "link_runtime"]);
+    const replacements: Record<string, string[]> = {
+      archive_project: ["projects archive PROJECT_ID --expected-revision N"],
+      restore_project: ["projects restore PROJECT_ID --expected-revision N"],
+      link_runtime: ["projects attach PROJECT_ID --name NAME --repository PATH", "projects move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N"],
+    };
+    for (const [name, uses] of Object.entries(replacements)) {
+      const message = legacyKnowledgeRefusal(name)!;
+      expect(message, name).toMatch(new RegExp(`^knowledge ${name} was removed\\. Use: `));
+      for (const use of uses) expect(message, name).toContain(use);
+      // Routed here wherever the name stands, and refused before any flag, file or path is read.
+      for (const args of [[name], ["--state-dir", "/s", name, "--input-file", "/nonexistent"], [name, "--bogus", "x", "--json"], [name, "extra"]]) {
+        expect(isKnowledgeOperationsCommand(args), args.join(" ")).toBe(true);
+        expect(isKnowledgeOperationsMutation(args), args.join(" ")).toBe(false);
+        expect(() => parseKnowledgeOperationCommand(args), args.join(" ")).toThrow(message);
+      }
+    }
+  });
+
+  it("refuses a removed lifecycle name in the command before any path, file or input read", async () => {
+    const root = temporary(), paths = resolveAppPaths(join(root, "data"), join(root, "state"));
+    const lines: string[] = [], errors: string[] = [];
+    const output = { write: (line: string) => { lines.push(line); }, reportError: (line: string) => { errors.push(line); } };
+    for (const name of ["archive_project", "restore_project", "link_runtime"]) {
+      await expect(runKnowledgeOperationCommand([name, "--input-file", join(root, "missing.json"), "--data-dir", paths.dataDirectory,
+        "--state-dir", paths.stateDirectory], output), name).rejects.toThrow(legacyKnowledgeRefusal(name)!);
+    }
+    expect(lines).toEqual([]); expect(errors).toEqual([]);
+    expect(existsSync(paths.dataDirectory)).toBe(false); expect(existsSync(paths.stateDirectory)).toBe(false);
+  });
+
+  it("gives the local import command a terminal refusal for every moved or removed name", () => {
+    for (const name of REMOVED_KNOWLEDGE_OPERATIONS) expect(legacyKnowledgeRefusal(name), name).toMatch(new RegExp(`^knowledge ${name} was removed\\. Use: projects `));
     for (const name of ["create_thread", ...knowledgeContentNames, ...knowledgeAttachmentNames]) {
       expect(legacyKnowledgeRefusal(name), name).toMatch(/runs on the operations surface/);
     }

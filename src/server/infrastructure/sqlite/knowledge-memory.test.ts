@@ -22,8 +22,8 @@ import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeTaskContext, Knowled
  * `runKnowledgeContent` (`./fixtures/knowledge-content-fixture`).
  * Authorization (write needs read, export needs `knowledge:export`, approval
  * is human-only), replay by key and change notifications moved to the
- * operations runner with the retired `KnowledgeService` content methods; they
- * are covered by `modules/operations/knowledge-content-boundaries.test.ts`,
+ * operations runner when D3-2b retired the direct content methods (D3-3b
+ * retired the rest of the legacy Knowledge service); they are covered by `modules/operations/knowledge-content-boundaries.test.ts`,
  * `knowledge-approval.test.ts` and `knowledge-content.test.ts`. This suite
  * keeps the store and domain behaviour: revisions, approval pinning,
  * supersession, search, bounded context, exports, project scoping and

@@ -23,6 +23,8 @@ function resolved(environment: Record<string, string> = {}): ResolvedTestEnviron
   };
 }
 
+/** A complete, clean source observation of a fixture worktree, shared by every suite in this file. */
+const cleanSource = (): TestSourceObservation => ({ observedAt: new Date().toISOString(), head: "aaa", branch: "main", dirty: false, statusDigest: "empty", statusEntries: 0, complete: true, errorCode: null });
 const directories: string[] = [];
 const managers: TestJobManager[] = [];
 
@@ -72,7 +74,6 @@ describe("TestJobManager", () => {
       store.close();
     }
   },15_000);
-  const cleanSource = (): TestSourceObservation => ({ observedAt: new Date().toISOString(), head: "aaa", branch: "main", dirty: false, statusDigest: "empty", statusEntries: 0, complete: true, errorCode: null });
 
   it("blocks all new execution after uncertain remote process recovery without signalling unknown processes", async () => {
     const { store, project, manager, worktree, command } = fixture();
@@ -510,5 +511,69 @@ describe("TestJobManager trusted settle hook", () => {
     const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/settle-fail"), command: command(5), environment: resolved(), actor: "local-user",
       settle: async () => { throw new Error("hook failed"); } });
     await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"));
+  });
+
+  describe("registrationSettled", () => {
+    it("refuses only the registration with queued, running or finalizing work and settles after its final receipt", async () => {
+      const { store, project, manager, worktree, command } = fixture();
+      const other = store.addProject({ name: "Other", repositoryPath: join(project.repositoryPath, "other"), port: 3211, executable: "node", args: [] });
+      expect(manager.registrationSettled(project.id)).toBe(true);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let settling = false;
+      const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/settled"), command: command(10), environment: resolved(), actor: "local-user",
+        settle: async () => { settling = true; await gate; } });
+      try {
+        expect(manager.registrationSettled(project.id)).toBe(false);
+        expect(manager.registrationSettled(other.id)).toBe(true);
+        await vi.waitFor(() => expect(settling).toBe(true));
+        expect(manager.registrationSettled(project.id)).toBe(false);
+        expect(manager.registrationSettled(other.id)).toBe(true);
+      } finally { release(); }
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.telemetry?.finalizedAt).toEqual(expect.any(String)));
+      await vi.waitFor(() => expect(manager.registrationSettled(project.id)).toBe(true));
+      // The check cancelled nothing.
+      expect(store.getTestRun(run.id)?.phase).toBe("passed");
+    });
+
+    it("stays unsettled for a run recorded as cancelled during preflight until its finalization is durable", async () => {
+      const { store, project, manager, worktree, command } = fixture();
+      let entered!: () => void, release!: () => void;
+      const preflight = new Promise<void>((resolve) => { entered = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      manager.configureSourceObserver(async (_run, stage) => {
+        if (stage === "preflight") { entered(); await gate; }
+        return cleanSource();
+      });
+      const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/cancelled"), command: command(10), environment: resolved(), actor: "local-user", sourceObservation: cleanSource() });
+      try {
+        await preflight;
+        await manager.cancel(run.id, "local-user");
+        expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", telemetry: { finalizedAt: null } });
+        expect(store.countTestRuns(["queued", "running"], project.id)).toBe(0);
+        expect(manager.registrationSettled(project.id)).toBe(false);
+      } finally { release(); }
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.telemetry?.finalizedAt).toEqual(expect.any(String)));
+      await vi.waitFor(() => expect(manager.registrationSettled(project.id)).toBe(true));
+      expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", startedAt: null });
+    });
+
+    it("stays unsettled while process cleanup is unconfirmed and settles after a confirmed retry", async () => {
+      const { store, project, manager, worktree, command } = fixture();
+      const job = command(20);
+      job.args = ["-e", "console.log('ready'); setInterval(() => {}, 1000)"];
+      const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/unconfirmed"), command: job, environment: resolved(), actor: "local-user" });
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.logs).toContain("ready"));
+      const stop = vi.spyOn(OwnedProcessGroup.prototype, "stop").mockRejectedValue(new Error("inspection unavailable"));
+      try {
+        await manager.cancel(run.id, "local-user");
+        await vi.waitFor(() => expect(store.getTestRun(run.id)?.telemetry?.cleanup).toBe("failed"));
+        expect(manager.registrationSettled(project.id)).toBe(false);
+      } finally { stop.mockRestore(); }
+      await manager.cancel(run.id, "local-user");
+      await vi.waitFor(() => expect(store.getTestRun(run.id)?.telemetry?.finalizedAt).toEqual(expect.any(String)));
+      await vi.waitFor(() => expect(manager.registrationSettled(project.id)).toBe(true));
+      expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", telemetry: { cleanup: "confirmed" } });
+    });
   });
 });

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isKnowledgeContentWrite, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { legacyKnowledgeSchemas, knowledgeSchemas, type LegacyKnowledgeOperation } from "@/shared/contracts/knowledge";
+import { knowledgeSchemas } from "@/shared/contracts/knowledge";
 import { knowledgeAttachmentNames } from "@/shared/contracts/knowledge-attachment-operations";
 import { decodeKnowledgeBase64, knowledgeSha256Hex } from "./knowledge-attachment-answers";
 
@@ -50,7 +50,7 @@ const humanDescription = (accountId: string) => ({
 const project = (projectId: string, name: string, status = "active") => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
 const parentless = (registrationId: string) => ({
   projectId: null, name: "loose", status: null, registrationsTruncated: false,
-  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none" }],
+  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1 }],
 });
 const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 7, writable: true, compact: false, registrations: [], registrationsTruncated: false };
 const thread = { id: "t1", projectId: "alpha", title: "Title", body: "Body", revision: 1, createdBy: "installation", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2030-01-01T00:00:00.000Z" };
@@ -169,7 +169,17 @@ const mutates = (op: string) => op.startsWith("coordination.") || op === "knowle
 interface Call { path: string; op: string; headers: Headers; init: RequestInit; body: string }
 type Override = (call: Call) => Response | Promise<Response> | undefined;
 
-/** A controller double for the operations surface and the legacy route. */
+/**
+ * The project writes the retired `/api/knowledge` route served until D3-3b: archive and restore are project
+ * mutations now and runtime linking is gone. Pinned here, never imported: the legacy schemas are removed.
+ */
+const RETIRED_PROJECT_WRITES: readonly (readonly [string, Input])[] = [
+  ["archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
+  ["restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
+  ["link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null }],
+];
+
+/** A controller double for the operations surface; any other path is answered 404 and recorded as `unrouted`. */
 class Server {
   account = "ada";
   capacity = true;
@@ -187,13 +197,14 @@ class Server {
   writes(op: string) { return this.calls.filter(call => call.op === op).length; }
 
   private async handle(path: string, init: RequestInit): Promise<Response> {
-    const call: Call = { path, op: path === "/api/knowledge" ? "legacy" : path.replace("/api/operations/", ""), headers: new Headers(init.headers), init, body: String(init.body) };
+    const routed = path.startsWith("/api/operations/");
+    const call: Call = { path, op: routed ? path.replace("/api/operations/", "") : "unrouted", headers: new Headers(init.headers), init, body: String(init.body) };
     this.calls.push(call);
     for (const override of this.overrides) {
       const answer = override(call);
       if (answer !== undefined) return answer;
     }
-    if (call.op === "legacy") return json(200, { limits: { fileBytes: 1, projectBytes: 1, projectFiles: 1 } });
+    if (!routed) return json(404, {});
     const presented = call.headers.get("coordination-session");
     const entry = presented === null ? undefined : this.sessions.get(presented);
     if (call.op === "coordination.open") {
@@ -248,16 +259,17 @@ afterEach(() => {
 });
 
 describe("knowledge client: routing", () => {
-  it("covers exactly the 26 content operations, thread creation, the five attachment operations and the three deferred legacy writes", async () => {
+  it("covers exactly the 26 content operations, thread creation and the five attachment operations", async () => {
     const { reads } = await setup("token");
-    expect(Object.keys(legacyKnowledgeSchemas).sort()).toEqual(["archive_project", "link_runtime", "restore_project"]);
-    const routed = [...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames, ...Object.keys(legacyKnowledgeSchemas)].sort();
-    const rest = Object.keys(knowledgeSchemas).filter(name => !routed.includes(name)).sort();
+    const retired = RETIRED_PROJECT_WRITES.map(([name]) => name);
+    const routed = [...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames];
+    // The legacy contract may still list the retired writes until their schemas are removed; nothing routes them.
+    const rest = Object.keys(knowledgeSchemas).filter(name => !routed.includes(name) && !retired.includes(name)).sort();
     expect(rest).toEqual(["project", "projects"]);
     expect([...knowledgeContentNames, ...knowledgeAttachmentNames].every(name => reads.isKnowledgeOperationName(name))).toBe(true);
     expect(reads.isKnowledgeOperationName("create_thread")).toBe(true);
     expect(knowledgeAttachmentNames.filter(name => reads.isKnowledgeWrite(name))).toEqual(["create_attachment"]);
-    for (const name of [...Object.keys(legacyKnowledgeSchemas), "project", "projects", "constructor", "__proto__"]) expect(reads.isKnowledgeOperationName(name)).toBe(false);
+    for (const name of [...retired, "project", "projects", "constructor", "__proto__"]) expect(reads.isKnowledgeOperationName(name)).toBe(false);
   });
 
   it("sends a content read to its own operation with the raw input, the bearer alone and the tab's binding", async () => {
@@ -327,25 +339,23 @@ describe("knowledge client: routing", () => {
     expect(server.fetch).not.toHaveBeenCalled();
   });
 
-  it("sends only the deferred operations to the legacy route, as before, with the session's credential alone and no binding", async () => {
-    const { server, client, token } = await setup("account");
-    await client.knowledgeRequest(token, "link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null });
-    await client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
-    expect(server.ops()).toEqual(["legacy", "legacy"]);
-    for (const call of server.calls) {
-      expect(call.headers.get("authorization")).toBeNull();
-      expect(call.headers.get("coordination-session")).toBeNull();
-      expect(call.headers.get("idempotency-key")).toBeNull();
-      expect(call.init.credentials).toBe("same-origin");
+  it("refuses the retired project writes in every mode before any request, as a definite failure without a lost login", async () => {
+    for (const mode of ["account", "token", "open"] as const) {
+      const { server, client, token, lost } = await setup(mode);
+      for (const [operation, input] of RETIRED_PROJECT_WRITES) {
+        const error = await rejection(client.knowledgeRequest(token, operation as never, input as never));
+        expect(error, operation).toBeInstanceOf(client.KnowledgeClientError);
+        expect(error, operation).not.toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+        expect(error, operation).toMatchObject({ status: 0, reason: "unsupported_operation", failure: { code: "unsupported_operation" } });
+        expect(client.isKnowledgeSessionLoss(error)).toBe(false);
+      }
+      // No binding is opened for them and nothing reaches any route.
+      expect(server.fetch).not.toHaveBeenCalled();
+      expect(lost).not.toHaveBeenCalled();
+      // The session keeps working: a later read goes to its own operation.
+      await client.knowledgeRequest(token, "tasks", { projectId: "alpha" });
+      expect(server.calls.every(call => call.path.startsWith("/api/operations/"))).toBe(true);
     }
-    expect(JSON.parse(server.calls[1]!.body)).toEqual({ operation: "archive_project", input: { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 } });
-  });
-
-  it("uses the installation bearer alone on the legacy route and no cookie", async () => {
-    const { server, client, token } = await setup("token");
-    await client.knowledgeRequest(token, "restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
-    expect(server.calls[0]!.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
-    expect(server.calls[0]!.init.credentials).toBe("omit");
   });
 });
 
@@ -407,16 +417,6 @@ describe("knowledge client: refusals", () => {
     expect(await rejection(client.knowledgeRequest(token, "task", { projectId: "alpha", taskId: "t" }))).toMatchObject({ status: 0, failure: { code: "transport_failed" } });
   });
 
-  it("copies only the checked fields of a legacy refusal", async () => {
-    const { server, client, token } = await setup("token");
-    server.overrides.push(() => json(409, { code: "revision_conflict", error: "Changed", currentRevision: 3, secret: "s", details: { violations: [{ constraint: "fileBytes" }], recovery: "Reload" } }));
-    const error = await rejection(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }));
-    expect(error).toBeInstanceOf(client.KnowledgeClientError);
-    expect(error).toMatchObject({ status: 409 });
-    expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "revision_conflict", error: "Changed", currentRevision: 3, details: { violations: [{ constraint: "fileBytes" }], recovery: "Reload" } });
-    server.overrides.splice(0, 1, () => json(500, {}));
-    expect(await rejection(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }))).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-  });
 });
 
 describe("knowledge client: tab coordination", () => {
@@ -504,7 +504,7 @@ describe("knowledge client: tab coordination", () => {
 describe("knowledge client: session loss", () => {
   it("reports a lost login once, also for concurrent failures, and keeps the code the views map", async () => {
     const { server, client, token, lost } = await setup("token");
-    server.overrides.push(call => call.op.startsWith("knowledge.") || call.op === "legacy" ? lostLogin("not_started") : undefined);
+    server.overrides.push(call => call.op.startsWith("knowledge.") ? lostLogin("not_started") : undefined);
     const results = await Promise.all([
       rejection(client.knowledgeRequest(token, "tasks", { projectId: "alpha" })),
       rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" })),
@@ -616,6 +616,27 @@ describe("knowledge client: project discovery", () => {
     expect(await rejection(client.knowledgeProject(token, "-bad"))).toMatchObject({ status: 0, failure: { code: "invalid_project_id" } });
     server.overrides.push(call => call.op === "project.status" ? refusal("not_found", 404, "project_not_found", "none") : undefined);
     expect(await rejection(client.knowledgeProject(token, "alpha"))).toMatchObject({ status: 404, failure: { code: "project_not_found" } });
+  });
+
+  it("reads the header from the first project.status page alone, never the further registrations", async () => {
+    const { server, client, token } = await setup("token");
+    const row = (registrationId: string) => ({
+      registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", mappingVersion: 1,
+      selectedWorktreePath: "/work/main", startedAt: AT, managedServer: true, launch: { executable: "pnpm", args: ["dev"] },
+    });
+    const registrations = Array.from({ length: 16 }, (_, index) => row(`r${String(index).padStart(4, "0")}`));
+    server.overrides.push(call => call.op === "project.status" ? json(200, { ...statusBody, registrations, registrationsTruncated: true }) : undefined);
+    await expect(client.knowledgeProject(token, "alpha")).resolves.toEqual({ id: "alpha", name: "Alpha", status: "active", revision: 7, writable: true });
+    const statuses = server.calls.filter(call => call.op === "project.status");
+    expect(statuses).toHaveLength(1);
+    expect(JSON.parse(statuses[0]!.body)).toEqual({ projectId: "alpha", compact: false });
+  });
+
+  it("checks the header's one page as the paged read checks its first page", async () => {
+    const { server, client, token } = await setup("token");
+    server.overrides.push(call => call.op === "project.status" ? json(200, { ...statusBody, registrations: [], registrationsTruncated: true }) : undefined);
+    expect(await rejection(client.knowledgeProject(token, "alpha"))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    expect(server.writes("project.status")).toBe(1);
   });
 
   it("reports a lost login of discovery to the session", async () => {
@@ -742,118 +763,6 @@ describe("knowledge client: effects of a submitted write", () => {
     const released = await rejection(client.knowledgeRequest(token, "create_task", { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D" }));
     expect(released).toBeInstanceOf(client.KnowledgeClientError);
     expect(client.isKnowledgeSessionLoss(released)).toBe(true);
-  });
-
-  it("keeps the key of a legacy write whose refusal is torn, and not of a released legacy refusal", async () => {
-    const { server, client, token } = await setup("token");
-    const archive = () => client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
-    server.overrides.push(() => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }));
-    const torn = await rejection(archive());
-    expect(torn).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-    expect(torn).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
-    server.overrides.splice(0, 1, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }));
-    const released = await rejection(archive());
-    expect(released).toBeInstanceOf(client.KnowledgeClientError);
-    expect(released).toMatchObject({ status: 409, failure: { code: "revision_conflict", currentRevision: 2 } });
-    expect(server.ops()).toEqual(["legacy", "legacy"]);
-  });
-
-  /** One input of each legacy write, with its key: every deferred operation is a write. */
-  const LEGACY_WRITES: readonly [LegacyKnowledgeOperation, Input][] = [
-    ["archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
-    ["restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
-    ["link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null }],
-  ];
-  const textual = (status: number, body: string) => () => new Response(body, { status, headers: { "Content-Type": "text/plain" } });
-
-  it("keeps the effect of a legacy write open after a torn or foreign 401, and reports the lost login once", async () => {
-    const { server, client, token, lost } = await setup("token");
-    const answers = [
-      textual(401, "Unauthorized"),
-      // The route's own body in another media type is not the route's answer.
-      textual(401, JSON.stringify({ code: "invalid_credential", error: "Denied." })),
-      () => new Response('{"code":"invalid_cred', { status: 401, headers: JSON_HEADERS }),
-      // The operations envelope is not a legacy refusal.
-      () => lostLogin("not_started"),
-    ];
-    for (const answer of answers) {
-      server.overrides.splice(0, server.overrides.length, answer);
-      for (const [operation, input] of LEGACY_WRITES) {
-        const error = await rejection(client.knowledgeRequest(token, operation, input as never));
-        expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-        expect(error).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 401 });
-        expect(client.isKnowledgeSessionLoss(error)).toBe(false);
-      }
-    }
-    expect(lost).toHaveBeenCalledTimes(1);
-    expect(server.ops()).toEqual(Array.from({ length: answers.length * LEGACY_WRITES.length }, () => "legacy"));
-    // A foreign refusal of another status keeps the effect open as well.
-    server.overrides.splice(0, server.overrides.length, textual(409, JSON.stringify({ code: "revision_conflict", error: "Changed." })));
-    expect(await rejection(client.knowledgeRequest(token, "archive_project", LEGACY_WRITES[0]![1] as never)))
-      .toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
-  });
-
-  it("keeps a released legacy 401 a definite lost login", async () => {
-    const { server, client, token, lost } = await setup("token");
-    server.overrides.push(() => json(401, { code: "invalid_credential", error: "An active knowledge credential is required." }));
-    for (const [operation, input] of LEGACY_WRITES) {
-      const error = await rejection(client.knowledgeRequest(token, operation, input as never));
-      expect(error).toBeInstanceOf(client.KnowledgeClientError);
-      expect(error).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
-      expect(client.isKnowledgeSessionLoss(error)).toBe(true);
-    }
-    expect(lost).toHaveBeenCalledTimes(1);
-    expect(server.ops()).toEqual(Array.from({ length: LEGACY_WRITES.length }, () => "legacy"));
-  });
-
-  it("delivers nothing of a legacy answer after the tab handle ended, and keeps a sent write's possible effect", async () => {
-    const [archive, archiveInput] = LEGACY_WRITES[0]!;
-    const [link, linkInput] = LEGACY_WRITES[2]!;
-    const cases: readonly [LegacyKnowledgeOperation, Input, () => Response, "committed" | "unknown" | null][] = [
-      [archive, archiveInput, () => json(200, { project: { id: "alpha", revision: 2 } }), "committed"],
-      [link, linkInput, () => json(200, { project: { id: "alpha", revision: 2 } }), "committed"],
-      [archive, archiveInput, () => json(200, [1]), "unknown"],
-      [archive, archiveInput, textual(200, "OK"), "unknown"],
-      [archive, archiveInput, () => json(500, { code: "internal_error", error: "Failed." }), "unknown"],
-      [link, linkInput, () => json(503, {}), "unknown"],
-      [archive, archiveInput, textual(401, "Unauthorized"), "unknown"],
-      [link, linkInput, () => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }), "unknown"],
-      // A definite refusal stays a refusal, without its body or a lost login.
-      [archive, archiveInput, () => json(401, { code: "invalid_credential", error: "Denied." }), null],
-      [archive, archiveInput, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }), null],
-    ];
-    for (const [operation, input, answer, effect] of cases) {
-      const { server, client, tabs, token, lost } = await setup("token");
-      server.overrides.push(() => { tabs.endTabCoordination(); return answer(); });
-      const error = await rejection(client.knowledgeRequest(token, operation, input as never));
-      if (effect === null) {
-        expect(error).toBeInstanceOf(client.KnowledgeClientError);
-        expect(error).not.toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-        expect(error).toMatchObject({ status: 0, reason: "coordination_ended" });
-        expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "coordination_ended", error: "Knowledge request refused." });
-      } else {
-        expect(error).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-        expect(error).toMatchObject({ effect, reason: "coordination_ended", status: 0 });
-      }
-      expect(client.isKnowledgeSessionLoss(error)).toBe(false);
-      expect(lost).not.toHaveBeenCalled();
-      expect(server.ops()).toEqual(["legacy"]);
-    }
-  });
-
-  it("keeps a live legacy write's answers as before", async () => {
-    const { server, client, token, lost } = await setup("token");
-    const [archive, archiveInput] = LEGACY_WRITES[0]!;
-    server.overrides.push(() => json(200, { project: { id: "alpha", revision: 2 } }));
-    await expect(client.knowledgeRequest(token, archive, archiveInput as never)).resolves.toEqual({ project: { id: "alpha", revision: 2 } });
-    server.overrides.splice(0, 1, () => json(500, { code: "internal_error", error: "Failed." }));
-    const failed = await rejection(client.knowledgeRequest(token, archive, archiveInput as never));
-    expect(failed).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
-    expect(failed).toMatchObject({ effect: "unknown", reason: "internal_error", status: 500 });
-    server.overrides.splice(0, 1, () => json(200, [1]));
-    expect(await rejection(client.knowledgeRequest(token, archive, archiveInput as never))).toMatchObject({ effect: "unknown", reason: "malformed_response", status: 0 });
-    expect(lost).not.toHaveBeenCalled();
-    expect(server.ops()).toEqual(["legacy", "legacy", "legacy"]);
   });
 
   it("never gives an unsent write the effect of its failed binding establishment", async () => {
@@ -1286,11 +1195,11 @@ describe("knowledge client: account reads take turns", () => {
     await held.arrived;
     const input = { projectId: "alpha", idempotencyKey: KEY, title: "T", description: "D", priority: "now" as const };
     await expect(client.knowledgeRequest(token, "create_task", input)).resolves.toMatchObject({ value: { id: "k1" } });
-    await expect(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 })).resolves.toBeDefined();
+    await expect(client.knowledgeRequest(token, "create_thread", { projectId: "alpha", idempotencyKey: KEY, title: "Title", body: "Body" })).resolves.toEqual({ value: thread });
     const other = client.createKnowledgeSession(credential, tab);
     other.activate();
     await expect(client.knowledgeIdentity(other.credential, "account")).resolves.toMatchObject({ principal: { id: "ada" } });
-    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.create_task", "legacy", "session.describe"]);
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list", "knowledge.create_task", "knowledge.create_thread", "session.describe"]);
     held.answer(listed());
     await page;
 
@@ -1361,7 +1270,7 @@ describe("knowledge client: attachments (D3-2c)", () => {
   /** Canonical base64 of `count` times three bytes of `a`. */
   const letters = (count: number) => "YWFh".repeat(count);
 
-  it("sends the five operations to their own operations with the raw input, the bearer alone and the tab's binding, never the legacy route", async () => {
+  it("sends the five operations to their own operations with the raw input, the bearer alone and the tab's binding", async () => {
     const { server, client, token } = await setup("token");
     for (const [name, input, answer] of READS) {
       await expect(request(client, token, name, input), name).resolves.toEqual(answer);

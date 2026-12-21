@@ -341,10 +341,16 @@ describe("actual built CLI provider administration (isolated controller, zero ma
   it("administers an operator-created human's project and admin roles through the actual built CLI, with no provider load for local metadata", async () => {
     const f = fixture = await startControllerFixture(0);
     const { generation } = body(await f.cliResult(["auth", "status"]));
-    // The content project comes from the existing installation-authorized CLI, independent of any account or enrollment.
-    const created = body(await f.cliResult(["identity", "create-knowledge-project", "--name", "Human integration"]));
-    const projectId = created.project.id as string;
-    expect(typeof projectId).toBe("string");
+    // The content project comes from the operator's `projects create` (project.create without a registration),
+    // through the controller's private socket, independent of any account or enrollment. The retired identity
+    // command (D3-3b) is refused before any path, lock or request and creates nothing.
+    const removed = await f.cliResult(["identity", "create-knowledge-project", "--name", "Human integration"]);
+    expect(removed).toMatchObject({ code: 1, signal: null, stdout: "" });
+    expect(removed.stderr).toContain("The identity command was removed. Use projects create --name NAME for a project");
+    const created = body(await f.cliResult(["projects", "create", "--name", "Human integration"]));
+    expect(created).toEqual({ project: { projectId: expect.any(String), name: "Human integration", status: "active", revision: 1 }, registration: null });
+    const projectId = created.project.projectId as string;
+    expect(JSON.parse((await f.cliResult(["projects", "list"])).stdout)).toMatchObject({ items: [{ projectId, name: "Human integration", registrations: [] }] });
     await configure(f);
     await transition(f, "better-auth", generation);
     const id = await createHuman(f);

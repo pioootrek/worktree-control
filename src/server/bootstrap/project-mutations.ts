@@ -20,7 +20,9 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
 /**
  * The ports of the six project and registration mutations (D3-3a; dispositions
  * section 3.2, rows 2.1 and 2.2 of section 5.2) over the store owner's
- * connection. Unmounted: no production module imports it yet.
+ * connection. Mounted by `operations-runtime.ts` (D3-3b) with the
+ * controller's options; without them the runtime uses
+ * `unavailableProjectMutationPorts` below.
  *
  * The operations in `modules/operations` verify the author, the requirement,
  * the resolution and the expected transitions, and call these ports in this
@@ -55,10 +57,18 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
  *    exactly once, then one store write. Only the shared typed DTOs leave it.
  *    Move and detach read the registration row as the store maps it after
  *    the transition preflight, so the removal behind a detach cannot fail on
- *    an unreadable row past the commit point.
- * 3. `changed`, after a successful fresh finalize only: one call of the
- *    `changed` option per affected parent (both on a move; `null` for a
- *    parentless registration). Total: a throw or a rejection stays here.
+ *    an unreadable row past the commit point. Then, last before the commit
+ *    point and under the hold, the `registrationSettled` option (D3-3b), once
+ *    and synchronously: `false` is `conflict`/`tests_pending`; a throw, a
+ *    thenable or any other answer is `internal`/`registration_settlement_failed`,
+ *    never an allowance. A detach keeps the row's repository path in its
+ *    preparation for step 3 only; no result, refusal or log carries it.
+ * 3. `changed`, after a successful fresh finalize only: for a detach still
+ *    under its hold, first the `registrationDetached` option once with the
+ *    registration ID and the kept path (the path is forgotten either way),
+ *    then one call of the `changed` option per affected parent (both on a
+ *    move; `null` for a parentless registration). Total: a throw or a
+ *    rejection stays here.
  *
  * Refusals are fixed `OperationError`s without causes; no repository path,
  * Git output or stored text reaches a reason.
@@ -78,10 +88,13 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
  * | archive of an archived, restore of an active project | `conflict` / `project_already_archived`, `project_already_active` |
  * | archive, restore at the largest safe revision | `conflict` / `revision_exhausted` |
  * | move: a stored registration name too long for a result | `payload_too_large` / `result_too_large` |
- * | move, detach: a stored registration row the store cannot map (its JSON configuration), an unreadable parent, name or port | `internal` / `invalid_stored_registration` |
+ * | move, detach: a stored registration row the store cannot map (its JSON configuration), an unreadable parent, name or port; detach with `registrationDetached`: no repository path in the row | `internal` / `invalid_stored_registration` |
+ * | move, detach: `registrationSettled` answers false | `conflict` / `tests_pending` |
+ * | move, detach: `registrationSettled` throws or answers anything but a boolean | `internal` / `registration_settlement_failed` |
  *
  * Construction touches no store method. Throws `TypeError` when
- * `acquireRegistration` or `changed` is not a function.
+ * `acquireRegistration` or `changed` is not a function, or when
+ * `registrationSettled` or `registrationDetached` is given and is not one.
  */
 export interface ProjectMutationOptions {
   git: RegistrationPreparationOptions["git"];
@@ -94,6 +107,21 @@ export interface ProjectMutationOptions {
   acquireRegistration(id: string): Promise<{ release(): void } | null>;
   /** Change notification per affected parent; may throw or return a promise, neither reaches the caller. */
   changed(projectId: string | null, registrationId: string | null, operationId: string): unknown;
+  /**
+   * Whether the registration's in-memory runtime work outside the store has
+   * settled (D3-3b; bootstrap adapts the service's `registrationSettled`).
+   * Called synchronously in the admitted phase of a move or detach, under the
+   * hold, last before the commit point. Optional only for synthetic fixtures:
+   * the operations runtime requires it on configured mutations.
+   */
+  registrationSettled?(id: string): boolean;
+  /**
+   * The service's cleanup after a committed detach (D3-3b; bootstrap adapts
+   * `registrationDetached`), called once from a successful fresh finalize
+   * while the hold is still held. May throw or return a promise; neither
+   * reaches the caller. Optional only for synthetic fixtures, as above.
+   */
+  registrationDetached?(id: string, repositoryPath: string): unknown;
 }
 
 /** As the operations contract's ID grammar. */
@@ -122,6 +150,8 @@ const OPERATIONS: ReadonlySet<string> = new Set<ProjectMutationId>([
 
 const error = (category: ErrorCategory, reason: string) => new OperationError(category, reason);
 const internal = (reason: string) => error("internal", reason);
+/** A settlement answer that is no boolean: fixed, detail-free, never an allowance. */
+const settlementFailed = () => internal("registration_settlement_failed");
 const notFound = () => error("not_found", "resource_not_found");
 const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
 /** A registration hold whose release threw or answered asynchronously: fixed, detail-free. */
@@ -168,6 +198,8 @@ interface Slot {
   executed: boolean;
   /** A move's source parent as `execute` read it before the commit point. */
   priorParent?: string | null;
+  /** A detach's repository path, read before the commit point, kept for `registrationDetached` alone. */
+  detachedPath?: string;
 }
 interface Author { principalId: string; authenticationMethod: KnowledgeProvenanceMethod }
 
@@ -316,8 +348,12 @@ function newRegistration(id: string, name: string, prepared: PreparedRegistratio
 }
 
 export function projectMutationPorts(store: SqliteStateStore, options: ProjectMutationOptions): ProjectMutationPorts {
-  const { acquireRegistration, changed } = options;
+  const { acquireRegistration, changed, registrationSettled, registrationDetached } = options;
   if (typeof acquireRegistration !== "function" || typeof changed !== "function") throw new TypeError("Project mutation ports need acquireRegistration and changed.");
+  if ((registrationSettled !== undefined && typeof registrationSettled !== "function")
+    || (registrationDetached !== undefined && typeof registrationDetached !== "function")) {
+    throw new TypeError("Project mutation ports need registrationSettled and registrationDetached to be functions when given.");
+  }
   const generate = options.id ?? randomUUID;
   if (typeof generate !== "function") throw new TypeError("Project mutation ports need an ID generator.");
   const slots = new WeakMap<object, Slot>();
@@ -447,12 +483,26 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
     return { parent, name: storedRegistrationName(own(row, "name")), port: storedPort(own(row, "port")) };
   };
 
+  /**
+   * The runtime's own settlement of the held registration, last before the
+   * commit point: only a synchronous `true` lets the change go on.
+   */
+  const settled = (registrationId: string): void => {
+    if (registrationSettled === undefined) return;
+    let answer: unknown;
+    try { answer = Reflect.apply(registrationSettled, options, [registrationId]); } catch { throw settlementFailed(); }
+    if (isThenable(answer)) { absorb(answer); throw settlementFailed(); }
+    if (answer === false) throw error("conflict", "tests_pending");
+    if (answer !== true) throw settlementFailed();
+  };
+
   const move = (input: ProjectMutationInput<"registration.move">, scope: ProjectMutationScope, now: string, author: Author): ProjectMutationResults["registration.move"] => {
     const slot = prepared(input, "registration.move", "transition");
     if (slot.value.registrationId !== input.registrationId) throw internal("preparation_missing");
     const writer = store.registrationTransitionWriter();
     transitionRefusal(writer.preflight(input.registrationId, input.expectedMappingVersion, input.destinationProjectId, now));
     const { parent, name, port } = current(input.registrationId);
+    settled(input.registrationId);
     slot.priorParent = parent;
     scope.commit();
     const mappingVersion = writer.move(input.registrationId, input.expectedMappingVersion, input.destinationProjectId, author.principalId, now);
@@ -466,7 +516,14 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
     transitionRefusal(writer.preflight(input.registrationId, input.expectedMappingVersion, null, now));
     const parent = currentParent(input.registrationId);
     // The removal's own read of the row, done first. No name is checked: a detach result carries none.
-    storedRow(input.registrationId);
+    const row = storedRow(input.registrationId);
+    let path: unknown;
+    if (registrationDetached !== undefined) {
+      try { path = own(row, "repositoryPath"); } catch { path = undefined; }
+      if (typeof path !== "string" || path.length === 0) throw internal("invalid_stored_registration");
+    }
+    settled(input.registrationId);
+    if (typeof path === "string") slot.detachedPath = path;
     scope.commit();
     writer.detach(input.registrationId, input.expectedMappingVersion, author.principalId, now);
     return { registrationId: input.registrationId, projectId: parent, detached: true };
@@ -500,6 +557,24 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
     } catch { /* A missed refresh never changes the outcome. */ }
   };
 
+  /**
+   * The service's cleanup of a committed detach, once, only while the
+   * attempt's hold is held. The kept path is forgotten before the call and
+   * never leaves except as its argument.
+   */
+  const detached = (input: unknown): void => {
+    const slot = typeof input === "object" && input !== null ? slots.get(input) : undefined;
+    if (!slot) return;
+    const path = slot.detachedPath;
+    slot.detachedPath = undefined;
+    if (registrationDetached === undefined || typeof path !== "string" || slot.operation !== "registration.detach" || !slot.executed
+      || slot.released || slot.hold === null || slot.value?.kind !== "transition") return;
+    try {
+      const returned: unknown = Reflect.apply(registrationDetached, options, [slot.value.registrationId, path]);
+      if (isThenable(returned)) absorb(returned);
+    } catch { /* A failed cleanup never changes the durable outcome. */ }
+  };
+
   return Object.freeze({
     principal(id: string): unknown {
       principals ??= store.knowledgeThreadWriter();
@@ -521,6 +596,7 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
         slot.released = true;
         if (slots.get(input) === slot) slots.delete(input);
         slot.value = null;
+        slot.detachedPath = undefined;
         const hold = slot.hold;
         slot.hold = null;
         // A failure is latched before the call, so a release that throws past `holdOf` still counts as failed.
@@ -587,6 +663,7 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
             break;
           }
           case "registration.detach": {
+            detached(request.input);
             const value = result as ProjectMutationResults["registration.detach"];
             targets.push([value.projectId, value.registrationId]);
             break;
@@ -597,5 +674,33 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
         for (const [projectId, registrationId] of targets) notify(projectId, registrationId, operation);
       } catch { /* Total: a malformed result notifies nothing more. */ }
     },
+  } satisfies ProjectMutationPorts);
+}
+
+/** The fixed answer of every project mutation on a runtime without project mutation options. */
+const mutationsUnavailable = () => error("unavailable", "project_mutations_unavailable");
+
+/**
+ * The ports of a runtime composed without project mutation options (D3-3b):
+ * tests and offline callers that are no project client. The six definitions
+ * stay registered over them and fail closed with the fixed
+ * `unavailable`/`project_mutations_unavailable`, before the commit point and
+ * with no effect: `prepare` refuses before any Git, port, hold or admission
+ * work, and `execute` (archive and restore, which prepare nothing) refuses
+ * before `scope.commit()`. `principal` reads the store's thread writer lazily,
+ * as the configured ports do, so the author check keeps its own answers;
+ * `changed` is never reached and does nothing. Construction touches no store
+ * method.
+ */
+export function unavailableProjectMutationPorts(store: SqliteStateStore): ProjectMutationPorts {
+  let principals: ReturnType<SqliteStateStore["knowledgeThreadWriter"]> | null = null;
+  return Object.freeze({
+    principal(id: string): unknown {
+      principals ??= store.knowledgeThreadWriter();
+      return principals.principal(id);
+    },
+    async prepare(): Promise<{ release(): void }> { throw mutationsUnavailable(); },
+    execute(): never { throw mutationsUnavailable(); },
+    changed(): void { /* Nothing was written. */ },
   } satisfies ProjectMutationPorts);
 }
