@@ -15,5 +15,5 @@ export { assessTaskState, OWNER_CONSENT_METHODS, taskStateSources } from "./task
 export type { TaskStateFacts } from "./task-state-assessment";
 export { runKnowledgeContent } from "./content";
 export type { KnowledgeContentScope } from "./content-scope";
-export { runKnowledgeAttachment } from "./attachment-content";
-export type { KnowledgeAttachmentScope } from "./attachment-content";
+export { KnowledgeAttachmentFault, runKnowledgeAttachment } from "./attachment-content";
+export type { KnowledgeAttachmentFaultKind, KnowledgeAttachmentScope } from "./attachment-content";

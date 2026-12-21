@@ -44,7 +44,42 @@ import { KnowledgeError } from "./knowledge-error";
  *
  * Reads only observe storage: a download never creates, narrows or syncs a
  * directory, so the runner may repeat it (read and release) without effects.
+ *
+ * Three refusals are a {@link KnowledgeAttachmentFault}, not a
+ * `KnowledgeError`, so that the bootstrap ports can answer each with its own
+ * fixed public reason: an archived project (`project_archived`, at every
+ * check of the batch check and the upload, the late ones after publication
+ * and inside the metadata transaction included), an unsafe object path or
+ * directory mode on a download (`storage_unsafe`) and a missing or damaged
+ * object or invalid stored metadata on a download (`integrity`).
  */
+
+/** The discriminant of a {@link KnowledgeAttachmentFault}. */
+export type KnowledgeAttachmentFaultKind = "project_archived" | "storage_unsafe" | "integrity";
+
+/** One fixed message per kind; none names a path, a digest or a record. */
+const FAULT_MESSAGES: Readonly<Record<KnowledgeAttachmentFaultKind, string>> = Object.freeze({
+  project_archived: "Projekt wiedzy jest zarchiwizowany.",
+  storage_unsafe: "Unsafe attachment object path.",
+  integrity: "Attachment integrity check failed.",
+});
+
+/**
+ * A typed refusal of the attachment operations, discriminated by its own
+ * read-only `kind`. Its message is fixed per kind and it carries no cause,
+ * path or details. An unknown kind is a programming error (`TypeError`).
+ */
+export class KnowledgeAttachmentFault extends Error {
+  declare readonly kind: KnowledgeAttachmentFaultKind;
+
+  constructor(kind: KnowledgeAttachmentFaultKind) {
+    if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(FAULT_MESSAGES, kind)) throw new TypeError("Unknown Knowledge attachment fault.");
+    super(FAULT_MESSAGES[kind]);
+    this.name = "KnowledgeAttachmentFault";
+    // An own, non-writable data property: the ports read it as such and nothing can change it later.
+    Object.defineProperty(this, "kind", { value: kind, enumerable: true, writable: false, configurable: false });
+  }
+}
 
 /** What the operations runner lends one Knowledge attachment call. */
 export interface KnowledgeAttachmentScope {
@@ -181,10 +216,11 @@ function checkBatch(store: KnowledgeStore, limits: KnowledgeAttachmentLimits, in
  *
  * The lookup changes nothing on disk (`readableAttachmentObjectPath`). An
  * object root or shard that is group- or other-writable, as older releases
- * left it under umask 002, gives "Unsafe attachment object path." and keeps
- * its mode, while a publication or a backup narrows the same owned directory
- * to 0700. A missing root, shard or object gives "Attachment integrity check
- * failed." and nothing is created.
+ * left it under umask 002, or a symbolic link or non-file in the path, is the
+ * `storage_unsafe` fault and keeps its mode, while a publication or a backup
+ * narrows the same owned directory to 0700. A missing root, shard or object,
+ * content that differs from the recorded size or hash, and an invalid stored
+ * hash or size are the `integrity` fault; nothing is created.
  */
 function download(store: KnowledgeStore, objectDirectory: string, input: Input<"attachment">) {
   const attachment = store.getAttachment(input.projectId, input.attachmentId);
@@ -235,8 +271,16 @@ function usage(store: KnowledgeStore, projectId: string): KnowledgeQuotaUsage {
   return { bytes: store.attachmentBytesForProject(projectId), files: store.attachmentCountForProject(projectId) };
 }
 
+/**
+ * An archived project is the `project_archived` fault wherever it is met: the
+ * operation refuses it first, so through the operations surface only a late
+ * archival (after publication or inside the metadata transaction) reaches it.
+ * Any other non-active state stays the earlier `invalid_request`.
+ */
 function requireActiveProject(store: KnowledgeStore, projectId: string): void {
-  if (store.getKnowledgeProject(projectId)?.status !== "active") throw new KnowledgeError("invalid_request", "Projekt wiedzy jest zarchiwizowany.");
+  const status = store.getKnowledgeProject(projectId)?.status;
+  if (status === "archived") throw new KnowledgeAttachmentFault("project_archived");
+  if (status !== "active") throw new KnowledgeError("invalid_request", "Projekt wiedzy jest zarchiwizowany.");
 }
 
 function requireTarget(store: KnowledgeStore, projectId: string, recordKind: KnowledgeAttachmentRecordKind, recordId: string): void {
@@ -299,8 +343,8 @@ function retained(found: unknown): KnowledgeAttachment | null {
   return value as KnowledgeAttachment;
 }
 
-const unsafe = () => new KnowledgeError("invalid_request", "Unsafe attachment object path.");
-const corrupt = () => new KnowledgeError("invalid_request", "Attachment integrity check failed.");
+const unsafe = () => new KnowledgeAttachmentFault("storage_unsafe");
+const corrupt = () => new KnowledgeAttachmentFault("integrity");
 
 function readObject(objectDirectory: string, attachment: KnowledgeAttachment): Buffer {
   const { sha256, size } = attachment;

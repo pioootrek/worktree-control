@@ -1,10 +1,10 @@
 // test-tier: heavy (durable SQLite stores)
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { KnowledgeError, type KnowledgeAttachmentScope } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentFault, KnowledgeError, type KnowledgeAttachmentFaultKind, type KnowledgeAttachmentScope } from "@/server/modules/knowledge";
 import { resolveAppPaths } from "@/server/paths";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -212,6 +212,35 @@ describe("knowledgeAttachmentPorts (D3-2c)", () => {
     }
   });
 
+  it("translates a KnowledgeAttachmentFault by its own kind to a fixed category and reason, without its message or a cause", () => {
+    const table: Array<[kind: KnowledgeAttachmentFaultKind, category: string, reason: string]> = [
+      ["project_archived", "conflict", "project_archived"],
+      ["storage_unsafe", "unavailable", "attachment_storage_unsafe"],
+      ["integrity", "internal", "attachment_integrity"],
+    ];
+    const through = (thrown: unknown) => {
+      const store = { getAttachment() { throw thrown; } } as unknown as SqliteStateStore;
+      return caught(() => knowledgeAttachmentPorts(store, () => undefined, { objectDirectory: "/tmp/objects", limits: LIMITS }).execute(download(), readScope)) as Error & Row;
+    };
+    for (const [kind, category, reason] of table) {
+      const thrown = new KnowledgeAttachmentFault(kind);
+      const error = through(thrown);
+      expect(error, kind).toMatchObject({ name: "OperationError", category, reason, effect: null, retry: "none" });
+      expect(error, kind).not.toBe(thrown);
+      expect(error.cause, kind).toBeUndefined();
+      const visible = JSON.stringify({ message: error.message, ...Object.fromEntries(Object.entries(error)) });
+      expect(visible, kind).not.toMatch(/zarchiwizowany|Unsafe|integrity check|objects/);
+    }
+    // A kind outside the table, or one that is not an own data property, is never trusted.
+    const forged = (descriptor: PropertyDescriptor) => Object.defineProperty(Object.create(KnowledgeAttachmentFault.prototype), "kind", descriptor) as unknown;
+    for (const fault of [forged({ value: "toString" }), forged({ value: "invalid_request" }), forged({ get() { throw new Error("read"); } }), Object.create(KnowledgeAttachmentFault.prototype)]) {
+      expect(through(fault)).toMatchObject({ name: "OperationError", category: "internal", reason: "unexpected_knowledge_error" });
+    }
+    // An inherited kind is not an own property either.
+    const inherited = Object.create(Object.assign(Object.create(KnowledgeAttachmentFault.prototype), { kind: "integrity" })) as unknown;
+    expect(through(inherited)).toMatchObject({ category: "internal", reason: "unexpected_knowledge_error" });
+  });
+
   it("keeps the content family's table unchanged: idempotency_conflict there is still internal", () => {
     const thrown = new KnowledgeError("idempotency_conflict", "secret");
     const store = { getTask() { throw thrown; } } as unknown as SqliteStateStore;
@@ -339,5 +368,80 @@ describe("Knowledge attachment operations in the production composition (D3-2c)"
     expect(f.objectFiles()).toBe(1);
     expect(f.notifications).toEqual([P]);
     expect(await f.legacyIdempotency()).toBe(0);
+  });
+});
+
+describe("Knowledge attachment download and late archival faults in the production composition (D3-2c)", () => {
+  const bytes = Buffer.from("hello");
+  /** One stored attachment on the configured directory, through the registered upload. */
+  async function stored() {
+    const f = await storeFixture();
+    const c = compose(f, { objectDirectory: f.objects, limits: LIMITS });
+    const context = await installation(c);
+    const T = await task(c, context);
+    const created = await run(c, "knowledge.create_attachment", context,
+      { projectId: P, recordKind: "task", recordId: T, filename: "proof.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256: sha(bytes) }, "u-1");
+    if (!created.ok) throw new Error(`upload refused: ${created.error.reason}`);
+    const attachment = (created.value as { value: KnowledgeAttachment }).value;
+    const shard = join(f.objects, attachment.sha256.slice(0, 2));
+    const path = join(shard, attachment.sha256);
+    const update = (sql: string, value: unknown) => f.admitted(() => ownedFixtureDatabase(f.store).prepare(sql).run(value, attachment.id));
+    f.notifications.length = 0;
+    return { f, c, context, attachment, shard, path, update, download: () => run(c, "knowledge.attachment", context, { projectId: P, attachmentId: attachment.id }) };
+  }
+  type Stored = Awaited<ReturnType<typeof stored>>;
+  const UNSAFE = { ok: false, error: { category: "unavailable", status: 503, reason: "attachment_storage_unsafe", retry: "none", effect: null } };
+  const INTEGRITY = { ok: false, error: { category: "internal", status: 500, reason: "attachment_integrity", retry: "none", effect: null } };
+  /** The whole answer, and that it names neither a storage path nor the digest. */
+  const answered = async (s: Stored, expected: unknown) => {
+    const result = await s.download();
+    expect(result).toEqual(expected);
+    expect(JSON.stringify(result)).not.toMatch(new RegExp(`${s.f.root}|${s.attachment.sha256.slice(0, 12)}|objects`));
+  };
+
+  it.each<[string, (s: Stored) => void | Promise<void>]>([
+    ["a group-writable object root", s => chmodSync(s.f.objects, 0o775)],
+    ["a group-writable shard", s => chmodSync(s.shard, 0o775)],
+    ["an object replaced by a symbolic link", s => { const other = join(s.f.objects, "other"); writeFileSync(other, bytes); unlinkSync(s.path); symlinkSync(other, s.path); }],
+  ])("answers a download over %s with unavailable/attachment_storage_unsafe, read-only", async (_name, damage) => {
+    const s = await stored();
+    await damage(s);
+    const modes = () => [s.f.objects, s.shard].map(directory => lstatSync(directory).mode & 0o7777);
+    const before = modes();
+    await answered(s, UNSAFE);
+    await answered(s, UNSAFE);
+    // Nothing narrowed, created or written; no second record and no notification.
+    expect(modes()).toEqual(before);
+    expect(existsSync(s.f.paths.knowledgeAttachmentDirectory)).toBe(false);
+    expect(await s.f.attachmentRows()).toBe(1);
+    expect(s.f.notifications).toEqual([]);
+  });
+
+  it.each<[string, (s: Stored) => void | Promise<unknown>]>([
+    ["a missing object", s => unlinkSync(s.path)],
+    ["a missing shard", s => rmSync(s.shard, { recursive: true })],
+    ["changed content of the same size", s => { unlinkSync(s.path); writeFileSync(s.path, "HELLO", { mode: 0o600 }); }],
+    ["a truncated object", s => { unlinkSync(s.path); writeFileSync(s.path, "hell", { mode: 0o600 }); }],
+    ["an invalid stored digest", s => s.update("UPDATE knowledge_attachments SET sha256=? WHERE id=?", s.attachment.sha256.toUpperCase())],
+    ["a stored size that differs from the object", s => s.update("UPDATE knowledge_attachments SET size=? WHERE id=?", 4)],
+  ])("answers a download of %s with internal/attachment_integrity, creating nothing", async (_name, damage) => {
+    const s = await stored();
+    await damage(s);
+    const files = s.f.objectFiles();
+    await answered(s, INTEGRITY);
+    await answered(s, INTEGRITY);
+    expect(s.f.objectFiles()).toBe(files);
+    expect(existsSync(s.f.paths.knowledgeAttachmentDirectory)).toBe(false);
+    expect(await s.f.attachmentRows()).toBe(1);
+    expect(s.f.notifications).toEqual([]);
+  });
+
+  it("keeps a valid download and the earlier refusals unchanged", async () => {
+    const s = await stored();
+    expect(await s.download()).toMatchObject({ ok: true, value: { attachment: s.attachment, dataBase64: bytes.toString("base64") } });
+    expect(await run(s.c, "knowledge.attachment", s.context, { projectId: P, attachmentId: "missing" }))
+      .toEqual({ ok: false, error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none", effect: null } });
+    expect(await run(s.c, "knowledge.attachment", s.context, { projectId: "project-b", attachmentId: s.attachment.id }))
+      .toEqual({ ok: false, error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none", effect: null } });
   });
 });

@@ -14,7 +14,7 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { KnowledgeAttachmentRequest } from "@/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmentManifestEntry } from "@/shared/contracts/knowledge-attachments";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
-import { runKnowledgeAttachment, type KnowledgeAttachmentScope } from "./attachment-content";
+import { KnowledgeAttachmentFault, runKnowledgeAttachment, type KnowledgeAttachmentFaultKind, type KnowledgeAttachmentScope } from "./attachment-content";
 import { publishKnowledgeAttachment } from "./durable-attachments";
 import { KnowledgeAttachmentService } from "./legacy-attachment-fixture";
 import type { KnowledgeOperationsMutationContext, KnowledgeTask, KnowledgeThread } from "./contracts";
@@ -114,6 +114,24 @@ function knowledgeRefusal(call: () => unknown, code: string): KnowledgeError {
   return error as KnowledgeError;
 }
 
+/** A typed fault of the given kind, with its fixed message and no cause. */
+function faultRefusal(call: () => unknown, kind: KnowledgeAttachmentFaultKind): KnowledgeAttachmentFault {
+  const error = refusal(call);
+  expectFault(error, kind);
+  return error as KnowledgeAttachmentFault;
+}
+const FAULT_MESSAGES: Record<KnowledgeAttachmentFaultKind, string> = {
+  project_archived: "Projekt wiedzy jest zarchiwizowany.",
+  storage_unsafe: "Unsafe attachment object path.",
+  integrity: "Attachment integrity check failed.",
+};
+function expectFault(error: unknown, kind: KnowledgeAttachmentFaultKind): void {
+  expect(error).toBeInstanceOf(KnowledgeAttachmentFault);
+  expect(error).not.toBeInstanceOf(KnowledgeError);
+  expect(error).toMatchObject({ name: "KnowledgeAttachmentFault", kind, message: FAULT_MESSAGES[kind] });
+  expect((error as Error).cause).toBeUndefined();
+}
+
 const run = (f: ReturnType<typeof fixture>, value: KnowledgeAttachmentRequest, s: ReturnType<typeof scope>) => runKnowledgeAttachment(f.store, f.objects, LIMITS, value, s.scope);
 
 describe("knowledge.create_attachment", () => {
@@ -189,7 +207,7 @@ describe("knowledge.create_attachment", () => {
     const f = fixture();
     f.archive();
     const s = scope();
-    knowledgeRefusal(() => run(f, upload(), s), "invalid_request");
+    faultRefusal(() => run(f, upload(), s), "project_archived");
     expect(existsSync(f.objects)).toBe(false);
     expect(s.commits).toEqual([]);
   });
@@ -271,7 +289,8 @@ describe("knowledge.create_attachment", () => {
 
     const archived = fixture();
     const archiving = scope({ recheck: call => { if (call === 2) archived.archive(); } });
-    knowledgeRefusal(() => run(archived, upload(), archiving), "invalid_request");
+    faultRefusal(() => run(archived, upload(), archiving), "project_archived");
+    expect(archiving.commits).toHaveLength(1);
     expect(archived.rows()).toEqual([]);
     expect(archived.store.getKnowledgeProject(A)?.status).toBe("active");
   });
@@ -279,7 +298,8 @@ describe("knowledge.create_attachment", () => {
   it("checks the project and target again after publication", () => {
     const f = fixture();
     const s = scope({ recheck: call => { if (call === 1) f.archive(); } });
-    knowledgeRefusal(() => run(f, upload(), s), "invalid_request");
+    faultRefusal(() => run(f, upload(), s), "project_archived");
+    expect(existsSync(join(f.objects, sha("evidence").slice(0, 2), sha("evidence")))).toBe(true);
     expect(s.commits).toEqual([]);
     expect(f.rows()).toEqual([]);
   });
@@ -383,7 +403,7 @@ describe("knowledge.check_attachment_batch", () => {
     const f = fixture();
     const { retries } = committed(f);
     f.archive();
-    knowledgeRefusal(() => run(f, batch([entry("proof.txt", "evidence", { mediaType: "text/plain", idempotencyKey: "key-1" })]), scope({ retries })), "invalid_request");
+    faultRefusal(() => run(f, batch([entry("proof.txt", "evidence", { mediaType: "text/plain", idempotencyKey: "key-1" })]), scope({ retries })), "project_archived");
   });
 });
 
@@ -434,7 +454,7 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     f.store.saveAttachment({ id: "imported-empty", projectId: A, recordKind: "task", recordId: TASK, filename: "empty.txt", mediaType: "text/plain",
       size: 0, sha256: sha(""), createdBy: "agent-1", createdAt: NOW }, f.context(A));
     f.database.prepare("UPDATE knowledge_attachments SET sha256=? WHERE id=?").run(sha("x"), "imported-empty");
-    knowledgeRefusal(() => run(f, download("imported-empty"), scope()), "invalid_request");
+    faultRefusal(() => run(f, download("imported-empty"), scope()), "integrity");
   });
 
   it("lists an empty page for a missing target and refuses an unknown or foreign attachment", () => {
@@ -445,27 +465,28 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     knowledgeRefusal(() => run(f, download("attachment-1", B), scope()), "not_found");
   });
 
-  it.each<[string, (f: ReturnType<typeof fixture>, path: string, value: KnowledgeAttachment) => void, string]>([
-    ["a missing object", (_f, path) => unlinkSync(path), "Attachment integrity check failed."],
-    ["changed content of the same size", (_f, path) => { rmSync(path); writeFileSync(path, "Evidence"); }, "Attachment integrity check failed."],
-    ["a truncated object", (_f, path) => { rmSync(path); writeFileSync(path, "evid"); }, "Attachment integrity check failed."],
-    ["a grown object", (_f, path) => { rmSync(path); writeFileSync(path, "evidence!"); }, "Attachment integrity check failed."],
-    ["an object replaced by a symbolic link", (f, path) => { const other = join(f.objects, "other"); writeFileSync(other, "evidence"); rmSync(path); symlinkSync(other, path); }, "Unsafe attachment object path."],
-    ["an object replaced by a directory", (_f, path) => { rmSync(path); mkdirSync(path); }, "Unsafe attachment object path."],
+  it.each<[string, (f: ReturnType<typeof fixture>, path: string, value: KnowledgeAttachment) => void, KnowledgeAttachmentFaultKind]>([
+    ["a missing object", (_f, path) => unlinkSync(path), "integrity"],
+    ["changed content of the same size", (_f, path) => { rmSync(path); writeFileSync(path, "Evidence"); }, "integrity"],
+    ["a truncated object", (_f, path) => { rmSync(path); writeFileSync(path, "evid"); }, "integrity"],
+    ["a grown object", (_f, path) => { rmSync(path); writeFileSync(path, "evidence!"); }, "integrity"],
+    ["an object replaced by a symbolic link", (f, path) => { const other = join(f.objects, "other"); writeFileSync(other, "evidence"); rmSync(path); symlinkSync(other, path); }, "storage_unsafe"],
+    ["an object replaced by a directory", (_f, path) => { rmSync(path); mkdirSync(path); }, "storage_unsafe"],
     ["a shard replaced by a symbolic link", (f, path, value) => {
       const shard = join(f.objects, value.sha256.slice(0, 2)), moved = join(f.objects, "moved");
       renameSync(shard, moved); symlinkSync(moved, shard); void path;
-    }, "Unsafe attachment object path."],
-    ["a corrupt stored hash", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET sha256=? WHERE id=?").run(`../../${"0".repeat(58)}`, value.id); }, "Attachment integrity check failed."],
-    ["an uppercase stored hash", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET sha256=? WHERE id=?").run(value.sha256.toUpperCase(), value.id); }, "Attachment integrity check failed."],
-    ["a stored size above 10 MiB", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET size=? WHERE id=?").run(10 * 1024 * 1024 + 1, value.id); }, "Attachment integrity check failed."],
-    ["a stored size that differs from the object", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET size=? WHERE id=?").run(9, value.id); }, "Attachment integrity check failed."],
-  ])("refuses to download %s", (_name, damage, message) => {
+    }, "storage_unsafe"],
+    ["a corrupt stored hash", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET sha256=? WHERE id=?").run(`../../${"0".repeat(58)}`, value.id); }, "integrity"],
+    ["an uppercase stored hash", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET sha256=? WHERE id=?").run(value.sha256.toUpperCase(), value.id); }, "integrity"],
+    ["a stored size above 10 MiB", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET size=? WHERE id=?").run(10 * 1024 * 1024 + 1, value.id); }, "integrity"],
+    ["a stored size that differs from the object", (f, _path, value) => { f.database.prepare("UPDATE knowledge_attachments SET size=? WHERE id=?").run(9, value.id); }, "integrity"],
+  ])("refuses to download %s", (_name, damage, kind) => {
     const f = fixture();
     const { value, path } = stored(f);
     damage(f, path, value);
-    const error = knowledgeRefusal(() => run(f, download(value.id), scope()), "invalid_request");
-    expect(error.message).toBe(message);
+    const error = faultRefusal(() => run(f, download(value.id), scope()), kind);
+    // The fault names no storage path, digest or record.
+    expect(JSON.stringify({ message: error.message, ...error })).not.toMatch(new RegExp(`${value.sha256.slice(0, 8)}|${value.id}|attachments/`, "i"));
   });
 
   /** The object directory and everything under it as lstat sees it (without atime), never following a link. */
@@ -493,10 +514,7 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     expect(tree(f.objects)).toEqual(before);
     return outcomes;
   }
-  const unsafePath = (outcome: unknown) => {
-    expect(outcome).toBeInstanceOf(KnowledgeError);
-    expect(outcome).toMatchObject({ code: "invalid_request", message: "Unsafe attachment object path." });
-  };
+  const unsafePath = (outcome: unknown) => expectFault(outcome, "storage_unsafe");
 
   it("downloads repeatedly without changing the object directory", () => {
     const f = fixture();
@@ -544,7 +562,7 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     const f = fixture();
     const { value, path } = stored(f);
     remove(f, path);
-    for (const outcome of observed(f, value.id)) expect(outcome).toMatchObject({ code: "invalid_request", message: "Attachment integrity check failed." });
+    for (const outcome of observed(f, value.id)) expectFault(outcome, "integrity");
     expect(existsSync(dirname(path))).toBe(false);
   });
 
@@ -556,5 +574,27 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     expect(attachmentObjectPath(f.objects, { sha256: value.sha256, size: value.size })).toBe(path);
     for (const directory of [f.objects, dirname(path)]) expect(lstatSync(directory).mode & 0o777).toBe(0o700);
     expect(observed(f, value.id)).toEqual([0, 1].map(() => ({ attachment: value, disposition: "attachment", dataBase64: b64("evidence") })));
+  });
+});
+
+describe("KnowledgeAttachmentFault", () => {
+  it("carries only its own read-only kind and a fixed message, and refuses an unknown kind", () => {
+    for (const kind of Object.keys(FAULT_MESSAGES) as KnowledgeAttachmentFaultKind[]) {
+      const fault = new KnowledgeAttachmentFault(kind);
+      expectFault(fault, kind);
+      expect(Object.getOwnPropertyDescriptor(fault, "kind")).toEqual({ value: kind, enumerable: true, writable: false, configurable: false });
+      expect(() => { (fault as { kind: string }).kind = "integrity"; }).toThrow(TypeError);
+      expect(Object.keys(fault).sort()).toEqual(["kind", "name"]);
+    }
+    for (const kind of ["toString", "invalid_request", "", undefined]) expect(() => new KnowledgeAttachmentFault(kind as never)).toThrow(TypeError);
+  });
+
+  it("leaves a missing project, which is not archived, as the earlier invalid_request", () => {
+    const f = fixture();
+    const missing = vi.spyOn(f.store, "getKnowledgeProject").mockReturnValue(null);
+    const s = scope();
+    knowledgeRefusal(() => run(f, upload(), s), "invalid_request");
+    expect(missing).toHaveBeenCalled();
+    expect(existsSync(f.objects)).toBe(false);
   });
 });

@@ -272,9 +272,10 @@ describe("knowledge.create_attachment: access lost past the commit point, refuse
     expect(w.published).toEqual([P]);
   });
 
-  it("a project archived after publication is refused by the service's own check: before the commit point not started, past it unknown, with no row either way", async () => {
+  it("a project archived after publication keeps the reason project_archived: before the commit point a not-started conflict, past it unknown after the rollback, with no row either way", async () => {
     const w = await world();
     const bot = await w.agent("bot", [["operator", P]]);
+    await w.agent("peer", []);
     const T = await w.task();
     w.published.length = 0;
     // Through the store's own project write, inside the admitted phase (not the fixture's helper, which admits again).
@@ -282,13 +283,19 @@ describe("knowledge.create_attachment: access lost past the commit point, refuse
       const project = w.f.store.getKnowledgeProject(P)!;
       w.f.store.saveKnowledgeProject({ ...project, status: "archived", revision: project.revision + 1 }, "fixture");
     };
-    // The runner's rechecks pass (archiving is no authorization rule); the service's capacity and target admission refuses,
-    // through the ports' translation of its invalid_request. The operation's own archived refusal (conflict/project_archived)
-    // runs only before publication.
-    expect(await w.call(w.hooked({ beforeCheck: archive }), bot, upload(T), "k-1")).toEqual(failed(notStarted("invalid_request", 400, "invalid_input")));
+    // The runner's rechecks pass (archiving is no authorization rule); the service's own project check refuses with its
+    // typed project_archived fault, which the ports translate to conflict/project_archived. Nothing started: no record.
+    expect(await w.call(w.hooked({ beforeCheck: archive }), bot, upload(T), "k-1")).toEqual(failed(notStarted("conflict", 409, "project_archived")));
     expect(await w.f.records()).toEqual([]);
+    expect(w.objectFiles()).toEqual([DIGEST]);
     await w.f.setProjectStatus(P, "active");
-    expect(await w.call(w.hooked({ afterCommit: archive }), bot, upload(T), "k-2")).toEqual(failed(unknownOutcome("invalid_input")));
+    // Past the commit point the same refusal comes from inside the metadata transaction: the started marker survives
+    // the rollback as unknown and the reason is kept.
+    const seen: Row[] = [];
+    const inTransaction = () => { seen.push({ state: w.stateNow("k-2") }); grants.insert(w.f.database, "peer", "reader", Q); };
+    expect(await w.call(w.hooked({ afterCommit: archive, inTransaction }), bot, upload(T), "k-2")).toEqual(failed(unknownOutcome("project_archived")));
+    expect(seen).toEqual([{ state: "started" }]);
+    expect(await w.grantCount("peer")).toBe(0);
     expect(await w.f.records()).toEqual(["k-2 account:bot unknown"]);
     // Archived now: the operation's own refusal, before anything is published.
     expect(await w.run("create_attachment", bot, upload(T), "k-3")).toEqual(failed(notStarted("conflict", 409, "project_archived")));

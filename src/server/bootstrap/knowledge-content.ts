@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { SqliteStateStore } from "../sqlite-store";
-import { attachmentLimits, KnowledgeError, runKnowledgeAttachment, runKnowledgeContent } from "../modules/knowledge";
+import { attachmentLimits, KnowledgeAttachmentFault, KnowledgeError, runKnowledgeAttachment, runKnowledgeContent } from "../modules/knowledge";
 import { OperationError, type KnowledgeAttachmentPorts, type KnowledgeContentPorts } from "../modules/operations";
 import type { KnowledgeAttachmentLimits } from "../../shared/contracts/knowledge-attachments";
 
@@ -70,10 +70,13 @@ export interface KnowledgeAttachmentConfiguration {
  *
  * - `execute` is `runKnowledgeAttachment` over the store, the configured
  *   object directory and a frozen copy of the configured limits, validated
- *   once here. Only a `KnowledgeError` is translated, to a fixed category
- *   and reason without its message, revision or details (the violations and
- *   recovery of a capacity refusal included); every other throw passes
- *   unchanged, the runner's own `OperationError`s included.
+ *   once here. Only a `KnowledgeError` and the module's typed
+ *   `KnowledgeAttachmentFault` are translated, each to a fixed category and
+ *   reason without its message, revision, details or cause (the violations
+ *   and recovery of a capacity refusal included, and never a storage path);
+ *   every other throw passes unchanged, the runner's own `OperationError`s
+ *   included. The runner gives a translation after the commit point the
+ *   effect `unknown` (`outcome_unknown`) and keeps its reason.
  * - Without `attachments` (no storage configured) the five definitions stay
  *   registered and `execute` refuses every call with
  *   `unavailable`/`attachments_unavailable` before touching the store or the
@@ -87,6 +90,13 @@ export interface KnowledgeAttachmentConfiguration {
  * | `invalid_request` | `invalid_request` / `invalid_input` |
  * | `limit_exceeded` | `payload_too_large` / `limit_exceeded` |
  * | any other code | `internal` / `unexpected_knowledge_error` |
+ *
+ * | `KnowledgeAttachmentFault` kind | Category / reason |
+ * | --- | --- |
+ * | `project_archived` (a late archival of the batch check or the upload) | `conflict` / `project_archived` |
+ * | `storage_unsafe` (download: unsafe path or directory mode) | `unavailable` / `attachment_storage_unsafe` |
+ * | `integrity` (download: missing or damaged object, invalid stored metadata) | `internal` / `attachment_integrity` |
+ * | any other kind | `internal` / `unexpected_knowledge_error` |
  *
  * Throws `TypeError` when `changed` is not a function, or when `attachments`
  * is given without an absolute `objectDirectory` or with limits outside the
@@ -103,6 +113,7 @@ export function knowledgeAttachmentPorts(store: SqliteStateStore, changed: (proj
       try {
         return runKnowledgeAttachment(store, storage.objectDirectory, storage.limits, request, scope);
       } catch (error) {
+        if (error instanceof KnowledgeAttachmentFault) throw faulted(error);
         throw error instanceof KnowledgeError ? translated(error, ATTACHMENT_REFUSALS) : error;
       }
     },
@@ -161,6 +172,22 @@ const ATTACHMENT_REFUSALS: Readonly<Record<string, Refusal>> = Object.freeze({
   ...CONTENT_REFUSALS,
   idempotency_conflict: ["conflict", "idempotency_conflict"],
 });
+
+type Fault = readonly [category: "conflict" | "unavailable" | "internal", reason: string];
+/** The attachment family's typed faults, by kind. */
+const ATTACHMENT_FAULTS: Readonly<Record<string, Fault>> = Object.freeze({
+  project_archived: ["conflict", "project_archived"],
+  storage_unsafe: ["unavailable", "attachment_storage_unsafe"],
+  integrity: ["internal", "attachment_integrity"],
+});
+
+/** The fixed public form of an attachment fault; its kind is read as an own data property only. */
+function faulted(error: KnowledgeAttachmentFault): OperationError {
+  const descriptor = Object.getOwnPropertyDescriptor(error, "kind");
+  const kind: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
+  const fault = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ATTACHMENT_FAULTS, kind) ? ATTACHMENT_FAULTS[kind] : undefined;
+  return fault ? new OperationError(fault[0], fault[1]) : new OperationError("internal", "unexpected_knowledge_error");
+}
 
 /** The fixed public form of a Knowledge refusal; its code is read as an own data property only. */
 function translated(error: KnowledgeError, table: Readonly<Record<string, Refusal>>): OperationError {
