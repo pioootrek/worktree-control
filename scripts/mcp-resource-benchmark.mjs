@@ -109,8 +109,8 @@ async function run(number) {
     // get_server_capacity read.
     const reconnected = content(await ipc(ownedClient, 'call', { name: 'get_server_capacity', arguments: {} }));
     assert.equal(typeof reconnected.used, 'number', 'The reconnected session reads server capacity.');
-    // D3-3c retired the project target of wait_for_status_change: the long wait is project_wait on /mcp/operations, in
-    // a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
+    // Since D3-3c the original /mcp wait accepts only test runs, so project sampling uses project_wait on /mcp/operations,
+    // in a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
     // long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact
     // status page; nothing changes the fixture project afterwards, so the long wait ends by timeout with that cursor.
     const budgetBefore = await budget();
