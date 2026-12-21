@@ -559,6 +559,17 @@ continue with `project_status` using the last registration ID as
 `afterRegistrationId`. A timeout with `changed: false` omits `status`.
 Use `retryAfterMs` to pace the next call. A cursor grants no access.
 
+On the controller host, the equivalent command is
+`worktree-control projects wait my-project --cursor unobserved --timeout-ms 10000`.
+It requires the running controller's private socket. A stopped controller
+cannot observe runtime changes.
+
+Keep using the same coordination session for successive waits. With no
+session, the cursor belongs to the caller's account, the installation or
+the local operator. A controller restart or a change of binding gives you
+a fresh snapshot. A change to a registration beyond the first page also
+changes the cursor, even when the first page looks identical.
+
 On the original `/mcp` connection, use `wait_for_status_change` only with
 a test `runId`. Supplying `projectId` there fails even alongside a run ID.
 Waiting on the operations endpoint does not renew a claim held on `/mcp`.

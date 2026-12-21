@@ -3314,7 +3314,11 @@ The answer carries `projectId`, `epoch`, `cursor`, `retryAfterMs` and
 `changed`. Only a change includes `status`, the first compact
 `project.status` page. Waiting holds no database admission between
 observations. The controller shares its budget of 128 waiters and 64
-targets with run waits, with up to four waiters per session. A further
+targets with run waits. A project wait uses the same binding for the
+cursor and for the limit of four waits. That binding identifies the
+coordination session and its generation when present. Without a session
+it identifies the durable principal. The controller epoch changes on
+restart, invalidating all previously issued project cursors. A further
 limit of 16 simultaneous `project.wait` calls leaves capacity for other
 requests on a listener with 32 slots.
 
