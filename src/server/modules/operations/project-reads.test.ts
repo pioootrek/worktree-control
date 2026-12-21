@@ -5,17 +5,21 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProcessManager } from "@/server/process-manager";
-import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { AccountGrantsQueries } from "@/server/infrastructure/sqlite/account-grants-queries";
-import { ProjectDirectoryQueries } from "@/server/infrastructure/sqlite/project-directory-queries";
+import { ProjectCatalogQueries, ProjectDirectoryQueries } from "@/server/infrastructure/sqlite/project-directory-queries";
+import { initializeSchema } from "@/server/infrastructure/sqlite/migrations";
+import { inspectSchema } from "@/server/infrastructure/sqlite/schema-inspection";
+import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite/migration-registry";
+import { schemaAt49 } from "@/server/infrastructure/sqlite/fixtures/released-schema";
 import { GitCommandCapacityError } from "@/server/git-worktrees";
 import { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeGit } from "./adapters/worktree-discovery";
 import { sqliteGrants } from "./adapters/sqlite-grants";
 import { SqliteResourceResolver } from "./adapters/sqlite-resolver";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationRegistry, type Operation } from "./operation";
-import type { ProjectListResult } from "@/shared/contracts/operations";
+import type { ProjectListResult, ProjectStatusResult } from "@/shared/contracts/operations";
 import { createWorld } from "./operations-fixture";
 import { createProjectReads, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
 import { OperationRunner, type RunResult } from "./runner";
@@ -186,8 +190,8 @@ describe("project reads (D2a)", () => {
     expect(listed).toEqual({ ok: true, replayed: false, value: { nextCursor: null, items: [{
       projectId: "project-a", name: "Name project-a", status: "active", registrationsTruncated: false,
       registrations: [
-        { registrationId: f.ids.alpha, name: "alpha", port: expect.any(Number), phase: "running", worktreePath: "/code/alpha-feature", claim: "other" },
-        { registrationId: f.ids.alpha2, name: "alpha2", port: expect.any(Number), phase: "stopped", worktreePath: null, claim: "none" },
+        { registrationId: f.ids.alpha, name: "alpha", port: expect.any(Number), phase: "running", worktreePath: "/code/alpha-feature", claim: "other", mappingVersion: expect.any(Number) },
+        { registrationId: f.ids.alpha2, name: "alpha2", port: expect.any(Number), phase: "stopped", worktreePath: null, claim: "none", mappingVersion: expect.any(Number) },
       ].sort((l, r) => (l.registrationId < r.registrationId ? -1 : 1)),
     }] } });
     // A hidden project answers exactly like a missing one.
@@ -253,7 +257,7 @@ describe("project reads (D2a)", () => {
     const compact = await f.runner.run(f.status, f.human("maint", "maintainer"), { projectId: "project-a", compact: true });
     if (!compact.ok) throw new Error(compact.error.reason);
     expect(compact.value.compact).toBe(true);
-    for (const entry of compact.value.registrations) expect(Object.keys(entry).sort()).toEqual(["claim", "name", "phase", "port", "registrationId", "worktreePath"]);
+    for (const entry of compact.value.registrations) expect(Object.keys(entry).sort()).toEqual(["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"]);
   });
 
   it("validates input with the operation's own parse on every call", async () => {
@@ -371,6 +375,184 @@ describe("project reads (D2a)", () => {
     expect([second.worktrees.length, second.worktreesTruncated, second.discovery]).toEqual([MAX_PROJECT_WORKTREES - 40, true, "complete"]);
     // Exactly the released trees were read, nothing past the budget.
     expect(new Set(f.git.worktreeDirty.mock.calls.map(([path]) => path))).toEqual(new Set(found.value.registrations.flatMap(entry => entry.worktrees.map(tree => tree.path))));
+  });
+});
+
+describe("project.status registration pages and mapping versions (D3-3b)", () => {
+  type StatusRun = RunResult<ProjectStatusResult>;
+  /** `count` registrations under `parent`, in registration ID order. */
+  const many = (f: Fixture, count: number, parent = "project-empty") => Array.from({ length: count }, (_, i) => {
+    const id = f.store.addProject({ name: `page-${i}`, repositoryPath: `/code/page-${i}`, port: ports++, executable: "node", args: ["--page", String(i)] }).id;
+    f.reparent(id, parent);
+    return id;
+  }).sort();
+  const ok = (result: StatusRun) => { if (!result.ok) throw new Error(result.error.reason); return result.value; };
+  const idsOf = (value: ProjectStatusResult) => value.registrations.map(registration => registration.registrationId as string);
+  const stored = (f: Fixture, id: string) => (f.database.prepare("SELECT mapping_version AS version FROM projects WHERE id=?").get(id) as { version: number }).version;
+  /** Every page of one project, following the last ID of each truncated page. */
+  async function pages(f: Fixture, context: AuthenticationContext, input: Record<string, unknown>) {
+    const seen: Array<[string[], boolean]> = [];
+    let after: string | undefined;
+    for (;;) {
+      const value = ok(await f.runner.run(f.status, context, { ...input, ...(after === undefined ? {} : { afterRegistrationId: after }) }));
+      seen.push([idsOf(value), value.registrationsTruncated]);
+      if (!value.registrationsTruncated) return seen;
+      after = idsOf(value).at(-1);
+    }
+  }
+
+  it("pages past the first 16 registrations with an exclusive keyset, compact and detail alike, reading placement only for the page", async () => {
+    const f = fixture(), installation = f.world.installation("api").context;
+    const all = many(f, 2 * MAX_PROJECT_REGISTRATIONS + 1);
+    const expected: Array<[string[], boolean]> = [
+      [all.slice(0, MAX_PROJECT_REGISTRATIONS), true], [all.slice(MAX_PROJECT_REGISTRATIONS, 2 * MAX_PROJECT_REGISTRATIONS), true], [all.slice(2 * MAX_PROJECT_REGISTRATIONS), false],
+    ];
+    expect(await pages(f, installation, { projectId: "project-empty", compact: true })).toEqual(expected);
+    expect(await pages(f, installation, { projectId: "project-empty" })).toEqual(expected);
+    // `registrationsTruncated` means more after this page: exactly 16 left is a full last page, after the last ID an empty one.
+    const tail = ok(await f.runner.run(f.status, installation, { projectId: "project-empty", afterRegistrationId: all[MAX_PROJECT_REGISTRATIONS] }));
+    expect([idsOf(tail), tail.registrationsTruncated]).toEqual([all.slice(MAX_PROJECT_REGISTRATIONS + 1), false]);
+    const end = ok(await f.runner.run(f.status, installation, { projectId: "project-empty", afterRegistrationId: all.at(-1), compact: true }));
+    expect(end).toMatchObject({ projectId: "project-empty", registrations: [], registrationsTruncated: false, compact: true });
+    // A later page keeps the detail projection and its gates.
+    const second = ok(await f.runner.run(f.status, installation, { projectId: "project-empty", afterRegistrationId: all[MAX_PROJECT_REGISTRATIONS - 1] }));
+    for (const entry of second.registrations as unknown as Record<string, unknown>[]) {
+      expect(entry).toMatchObject({ managedServer: true, launch: { executable: "node", args: ["--page", expect.any(String)] }, mappingVersion: stored(f, entry.registrationId as string) });
+    }
+    // Placement is read only for the registrations of the page asked for.
+    const summaries = f.placement.statusSummary as unknown as ReturnType<typeof vi.fn>;
+    summaries.mockClear();
+    ok(await f.runner.run(f.status, installation, { projectId: "project-empty", afterRegistrationId: all[2], compact: true }));
+    expect(summaries.mock.calls.map(([id]) => id)).toEqual(all.slice(3, 3 + MAX_PROJECT_REGISTRATIONS));
+  });
+
+  it("starts after an anchor that names no registration, another project's, or one that left the project between pages", async () => {
+    const f = fixture(), installation = f.world.installation("api").context;
+    const all = many(f, MAX_PROJECT_REGISTRATIONS + 4);
+    const after = async (anchor: string) => {
+      const value = ok(await f.runner.run(f.status, installation, { projectId: "project-empty", compact: true, afterRegistrationId: anchor }));
+      return [idsOf(value), value.registrationsTruncated];
+    };
+    const expected = (anchor: string) => {
+      const rest = all.filter(id => id > anchor);
+      return [rest.slice(0, MAX_PROJECT_REGISTRATIONS), rest.length > MAX_PROJECT_REGISTRATIONS];
+    };
+    for (const anchor of [`${all[5]}0`, "0", "zz", f.ids.beta, f.ids.parentless, "x".repeat(160)]) expect(await after(anchor), anchor).toEqual(expected(anchor));
+    expect(await after("0")).toEqual([all.slice(0, MAX_PROJECT_REGISTRATIONS), true]);
+    expect(await after("zz")).toEqual([[], false]);
+    // The anchor moves to another project and an earlier registration is detached: the next page still starts after the anchor.
+    const anchor = all[MAX_PROJECT_REGISTRATIONS - 1];
+    f.reparent(anchor, "project-b");
+    f.reparent(all[3], null);
+    expect(await after(anchor)).toEqual([all.slice(MAX_PROJECT_REGISTRATIONS), false]);
+    const remaining = all.filter(id => id !== anchor && id !== all[3]);
+    expect(await pages(f, installation, { projectId: "project-empty" }))
+      .toEqual([[remaining.slice(0, MAX_PROJECT_REGISTRATIONS), true], [remaining.slice(MAX_PROJECT_REGISTRATIONS), false]]);
+  });
+
+  it("refuses a malformed anchor as invalid_cursor before resolving the project, accepts null as absent, and changes no other read", async () => {
+    const f = fixture(), installation = f.world.installation("api").context, zero = f.agent("zero");
+    for (const bad of ["", "a b", "../x", "-lead", "x".repeat(161), 7, true, {}, [], ["x"]]) {
+      for (const [context, projectId] of [[installation, "project-a"], [installation, "nope"], [zero, "project-a"]] as const) {
+        expect(await f.runner.run(f.status, context, { projectId, afterRegistrationId: bad }), `${JSON.stringify(bad)} ${projectId}`)
+          .toMatchObject({ ok: false, error: { category: "invalid_request", reason: "invalid_cursor" } });
+      }
+    }
+    expect(f.placement.statusSummary).not.toHaveBeenCalled();
+    for (const compact of [true, false]) {
+      expect(await f.runner.run(f.status, installation, { projectId: "project-a", compact, afterRegistrationId: null }))
+        .toEqual(await f.runner.run(f.status, installation, { projectId: "project-a", compact }));
+    }
+    // The anchor belongs to project.status only.
+    expect(await f.runner.run(f.list as unknown as Operation<unknown, unknown, object>, installation, { afterRegistrationId: f.ids.alpha }))
+      .toMatchObject({ ok: false, error: { category: "invalid_request", reason: "unexpected_input" } });
+    expect(await f.runner.run(f.worktrees as unknown as Operation<unknown, unknown, object>, installation, { projectId: "project-a", afterRegistrationId: f.ids.alpha }))
+      .toMatchObject({ ok: false, error: { category: "invalid_request", reason: "unexpected_input" } });
+    expect(f.git.listTrees).not.toHaveBeenCalled();
+  });
+
+  it("releases each registration's stored mapping version on list, detail and compact, apart from the project revision, and a move advances it", async () => {
+    const f = fixture(), installation = f.world.installation("api").context;
+    const listed = await f.runner.run(f.list, installation, {});
+    if (!listed.ok) throw new Error(listed.error.reason);
+    const entries = listed.value.items.flatMap(item => item.registrations);
+    expect(entries.map(entry => entry.registrationId).sort()).toEqual(Object.values(f.ids).sort());
+    for (const entry of entries) expect([entry.registrationId, entry.mappingVersion]).toEqual([entry.registrationId, stored(f, entry.registrationId)]);
+    // The parentless item carries its version too, to full authority.
+    expect(listed.value.items.find(item => item.projectId === null)?.registrations).toEqual([expect.objectContaining({ registrationId: f.ids.parentless, mappingVersion: stored(f, f.ids.parentless) })]);
+    for (const compact of [true, false]) {
+      const status = ok(await f.runner.run(f.status, installation, { projectId: "project-a", compact }));
+      expect(status.revision).toBe(1);
+      expect(status.registrations.map(entry => [entry.registrationId, entry.mappingVersion])).toEqual([f.ids.alpha, f.ids.alpha2].sort().map(id => [id, stored(f, id)]));
+      // Every row was stamped and then reparented, so no version coincides with the revision.
+      for (const entry of status.registrations) expect(entry.mappingVersion).toBeGreaterThan(status.revision);
+    }
+    const before = stored(f, f.ids.alpha2);
+    f.reparent(f.ids.alpha2, "project-b");
+    const moved = ok(await f.runner.run(f.status, installation, { projectId: "project-b", compact: true }));
+    const entry = moved.registrations.find(registration => registration.registrationId === f.ids.alpha2);
+    expect(entry?.mappingVersion).toBe(stored(f, f.ids.alpha2));
+    expect(entry!.mappingVersion!).toBeGreaterThan(before);
+    expect(idsOf(ok(await f.runner.run(f.status, installation, { projectId: "project-a" })))).toEqual([f.ids.alpha]);
+  });
+
+  it("releases an unstamped stored row with mappingVersion null, as a parentless item to full authority only", async () => {
+    // Schema 49 with a registration, then the structural steps: the row keeps 0 in both stamps and no parent.
+    const database = schemaAt49(unmanagedFixtureDatabase());
+    try {
+      database.prepare(`INSERT INTO projects(id,name,repository_path,port,executable,args_json,healthcheck_path,startup_timeout_ms,created_at,updated_at)
+        VALUES('legacy','legacy','/code/legacy',5499,'node','[]','/',45000,?,?)`).run(AT, AT);
+      initializeSchema(database, false, candidate => { inspectSchema(candidate, SUPPORTED_SCHEMA_VERSION); });
+      expect(database.prepare("SELECT parent_project_id AS parent,mapping_version AS version FROM projects WHERE id='legacy'").get()).toEqual({ parent: null, version: 0 });
+      const world = createWorld();
+      const placement = { statusSummary: vi.fn(() => ({ phase: "stopped", worktreePath: null, startedAt: null })) };
+      const reads = createProjectReads({ catalog: new ProjectCatalogQueries(database), placement, discovery: { discover: vi.fn(async () => []) } });
+      const list = new OperationRegistry().register(reads.list);
+      const runner = new OperationRunner({ ...world.runtime(), grants: sqliteGrants(new AccountGrantsQueries(database)),
+        resolver: new SqliteResourceResolver(new ProjectDirectoryQueries(database)) });
+      for (const context of [world.installation("api").context, world.operator()]) {
+        expect(await runner.run(list, context, {})).toEqual({ ok: true, replayed: false, value: { nextCursor: null, items: [{
+          projectId: null, name: "legacy", status: null, registrationsTruncated: false,
+          registrations: [{ registrationId: "legacy", name: "legacy", port: 5499, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: null }],
+        }] } });
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  it("keeps project visibility, permission gates and parentless restrictions on every page", async () => {
+    const f = fixture(), installation = f.world.installation("api").context;
+    const all = [f.ids.alpha, f.ids.alpha2, ...many(f, MAX_PROJECT_REGISTRATIONS + 2, "project-a")].sort();
+    const reader = f.agent("reader", "reader");
+    // The reader pages its own project in full, with launch (config:read) and never a holder (no claims:manage).
+    expect((await pages(f, reader, { projectId: "project-a" })).flatMap(([ids]) => ids)).toEqual(all);
+    const second = ok(await f.runner.run(f.status, reader, { projectId: "project-a", afterRegistrationId: all[MAX_PROJECT_REGISTRATIONS - 1] }));
+    for (const entry of second.registrations) expect(entry).toHaveProperty("launch");
+    for (const entry of [...ok(await f.runner.run(f.status, reader, { projectId: "project-a" })).registrations, ...second.registrations]) expect(entry).not.toHaveProperty("claimHolder");
+    // Its list holds the project's first page and no parentless item; full authority sees that item with its version.
+    const listed = await f.runner.run(f.list, reader, {});
+    if (!listed.ok) throw new Error(listed.error.reason);
+    expect(listed.value.items.map(item => [item.projectId, item.registrations.map(r => r.registrationId), item.registrationsTruncated]))
+      .toEqual([["project-a", all.slice(0, MAX_PROJECT_REGISTRATIONS), true]]);
+    const full = await f.runner.run(f.list, installation, {});
+    expect(full.ok && full.value.items.filter(item => item.projectId === null)).toEqual([expect.objectContaining({ registrations: [expect.objectContaining({ registrationId: f.ids.parentless })] })]);
+    // No project page reaches the parentless registration, and its ID names no project.
+    for (const anchor of ["0", f.ids.parentless]) {
+      expect(idsOf(ok(await f.runner.run(f.status, installation, { projectId: "project-a", afterRegistrationId: anchor })))).not.toContain(f.ids.parentless);
+    }
+    expect(await f.runner.run(f.status, installation, { projectId: f.ids.parentless, afterRegistrationId: "0" })).toEqual(notFound);
+    // A hidden project answers like a missing one whatever the anchor, even one of its own registrations.
+    for (const anchor of [f.ids.beta, "0", all[0]]) {
+      expect(await f.runner.run(f.status, reader, { projectId: "project-b", afterRegistrationId: anchor })).toEqual(notFound);
+      expect(await f.runner.run(f.status, reader, { projectId: "nope", afterRegistrationId: anchor })).toEqual(notFound);
+    }
+    // Visible without project:read is forbidden on a later page too.
+    expect(await f.runner.run(f.status, f.agent("secrets-only", "secrets"), { projectId: "project-a", afterRegistrationId: all[0] }))
+      .toMatchObject({ ok: false, error: { category: "forbidden", reason: "permission_denied" } });
+    // Authority is decided on every page: revoked between pages, the next one is the missing-resource answer.
+    f.revoke("reader");
+    expect(await f.runner.run(f.status, reader, { projectId: "project-a", afterRegistrationId: all[MAX_PROJECT_REGISTRATIONS - 1] })).toEqual(notFound);
   });
 });
 

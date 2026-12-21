@@ -201,6 +201,12 @@ export interface RegistrationSummary {
   /** The running worktree, otherwise the selected one, otherwise null. */
   worktreePath: string | null;
   claim: ClaimRelation;
+  /**
+   * The registration's observed mapping version, the `expectedMappingVersion`
+   * of `registration.detach` and `registration.move`. Null for a stored row
+   * not stamped yet, which neither mutation accepts. Never a project revision.
+   */
+  mappingVersion: number | null;
 }
 
 /** One `project.list` item: a project, or (full authority only) a parentless registration with `projectId` null. */
@@ -236,6 +242,12 @@ export interface RegistrationStatus extends RegistrationSummary {
   /** Only with `claims:manage` on the project, and only when a claim exists. */
   claimHolder?: ClaimHolder;
 }
+/**
+ * Input of `project.status`. `afterRegistrationId` starts the registration page
+ * strictly after that ID in registration ID order; it need not name an existing
+ * registration. Absent or null starts at the first.
+ */
+export interface ProjectStatusInput { projectId: ProjectId; compact?: boolean; afterRegistrationId?: RegistrationId | null }
 export interface ProjectStatusResult {
   projectId: ProjectId;
   name: string;
@@ -244,8 +256,9 @@ export interface ProjectStatusResult {
   revision: number;
   writable: boolean;
   compact: boolean;
-  /** Detail entries, or summary entries when `compact`. */
+  /** Detail entries, or summary entries when `compact`; sorted by registration ID, at most `MAX_PROJECT_REGISTRATIONS`, after `afterRegistrationId`. */
   registrations: Array<RegistrationStatus | RegistrationSummary>;
+  /** More registrations follow this page: ask again with the last one's ID as `afterRegistrationId`. */
   registrationsTruncated: boolean;
 }
 
