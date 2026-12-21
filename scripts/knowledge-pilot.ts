@@ -44,27 +44,36 @@ assert.equal(issued.status.mode, "token");
 assert.match(issued.token, /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/);
 const installationToken = issued.token;
 writeFileSync(join(root, "installation-token"), installationToken, { mode: 0o600 });
-// The one surviving legacy identity command, which only the installation authority may run, with a project name
-// one character over the limit, so the accepted credential is refused inside IdentityService after authentication
-// and nothing is written. The agent administration (create-agent, list-agents) was retired with owner sessions
-// (D3-1a), the Knowledge role commands such as list-knowledge-roles with the legacy grants (D3-1b), and the agent
-// token commands such as issue-agent-token with the legacy token issuers (D3-1c). The three outcomes are distinct:
-// a missing credential, an invalid credential, and an authenticated installation refused only for the probe's name.
-const identityProbe = ["identity", "create-knowledge-project", "--name", `Pilot credential probe ${"x".repeat(98)}`];
-assert.equal(identityProbe[3]!.length, 121);
-const refused = cli(identityProbe);
+// D3-3b removed the `identity` command with its last action, create-knowledge-project: it is refused before any path,
+// lock or store whatever credential is presented, with exit 1, the removal on stderr and nothing on stdout. Earlier
+// families retired its other actions: the agent administration with owner sessions (D3-1a), the Knowledge role
+// commands with the legacy grants (D3-1b) and the agent token commands with the legacy token issuers (D3-1c).
+const wrongToken = `wsi_${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}_${"0".repeat(64)}`;
+const removedIdentity = ["identity", "create-knowledge-project", "--name", "Pilot credential probe"];
+const identityRuns = [cli(removedIdentity), cli(removedIdentity, wrongToken), cli(removedIdentity, installationToken)];
+for (const run of identityRuns) {
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.match(run.stderr, /^The identity command was removed\. Use projects create --name NAME for a project/);
+}
+// The offline installation-authority credential probe is `remote-verification revoke-token` of a credential ID that
+// names no worker token: it authenticates under the persisted mode, then refuses inside IdentityService and writes
+// nothing. The three outcomes are distinct: a missing credential, an invalid credential, and an authenticated
+// installation refused only because no such worker token exists.
+const credentialProbe = ["remote-verification", "revoke-token", "--credential-id", "00000000-0000-4000-8000-000000000000"];
+const refused = cli(credentialProbe);
 assert.equal(refused.status, 1);
 assert.match(refused.stderr, /requires a credential/);
-const wrongCredential = cli(identityProbe, `wsi_${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}_${"0".repeat(64)}`);
+const wrongCredential = cli(credentialProbe, wrongToken);
 assert.equal(wrongCredential.status, 1);
 assert.match(wrongCredential.stderr, /Nieprawidłowe lub nieaktywne poświadczenie/); // IdentityError invalid_credential
-const accepted = cli(identityProbe, installationToken);
+const accepted = cli(credentialProbe, installationToken);
 assert.equal(accepted.status, 1);
-assert.match(accepted.stderr, /Nazwa projektu wiedzy musi mieć od 1 do 120 znaków/); // IdentityError invalid_request, after authentication
-assert.doesNotMatch(accepted.stderr, /requires a credential|Nieprawidłowe lub nieaktywne poświadczenie|wymaga uprawnień instalacji|Available identity commands/);
+assert.match(accepted.stderr, /Nie znaleziono tokenu workera/); // IdentityError invalid_request, after authentication and the installation check
+assert.doesNotMatch(accepted.stderr, /requires a credential|Nieprawidłowe lub nieaktywne poświadczenie|wymaga uprawnień instalacji|Usage: remote-verification/);
 assert.equal(accepted.stdout, "");
-for (const run of [refused, wrongCredential, accepted]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
-const checks: string[] = ["CLI initializes token mode; offline identity CLI rejects missing and wrong credentials and authenticates the installation token without a write"];
+for (const run of [...identityRuns, refused, wrongCredential, accepted]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
+const checks: string[] = ["CLI initializes token mode; the removed identity command is refused for every credential; offline remote-verification rejects missing and wrong credentials and authenticates the installation token without a write"];
 // The Hub import runs as the CLI's `knowledge execute-import` does (row 7.41): as the reserved operator with
 // `local_lock`, under this real held controller lock, with no credential, identity service or grant. The installation
 // token is used only by the credential probe above and by the logical transfer below, which stay installation acts.
