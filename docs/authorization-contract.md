@@ -2072,11 +2072,26 @@ a parent. The source project can be archived. A destination must be active
 and different from the source. A move changes only the
 `source` mapping and confirms its destination and fresh version. A detach
 confirms removal of the `registration` mapping. The runner checks historical
-and resulting authority on release and replay. Moving back or recreating a
-registration under the same ID cannot make an earlier receipt current again.
-Moving a registration keeps its historical Vault data with it, as agreed
-in `ce8aa214`. An existing Vault prevents detachment. Detachment preserves
-the project, its grants, Knowledge content and history.
+and resulting authority on release and replay. Moving back assigns a new
+version, so an earlier move receipt stays ineligible for replay.
+
+**Detach receipts.** As specified under [Expected transitions](#expected-transitions),
+the confirmed result of removal is `null`. While a registration with that
+ID exists, a replay of the original detach returns `resource_changed` after
+the historical permission check. If a later registration with the same ID
+is itself detached, the ID is absent again. A caller still authorized for
+the original project can replay the original receipt with its original key
+and expected mapping version. The receipt describes only that first removal.
+It carries no information about the later parent. A replay performs no
+write and sends no new notification. Creation and attachment generate IDs
+on the server.
+
+**Registration data.** Moving a registration keeps its historical Vault
+data with it, as agreed in `ce8aa214`. Its test history and storage samples
+also follow the registration. An existing Vault prevents detachment.
+Detachment preserves the project, its grants, Knowledge content and Knowledge
+history. The existing registration removal cascades still apply to the
+registration's own records, including its test runs.
 
 **Lifecycle.** Moving and detaching take the existing lifecycle lock without
 waiting. A live or still owned process, pending start, scan or maintenance
